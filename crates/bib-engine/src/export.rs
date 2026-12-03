@@ -15,6 +15,11 @@
 //!   names); paths are built component by component under the destination, so nothing
 //!   can escape it. Existing symbolic links in the way are never followed.
 //! * Symbolic links in the scan are reported as skipped rather than recreated.
+//!
+//! With [`ExportOptions::write_manifest`], every recovered file is hashed while it is
+//! written and the destination receives `recovery-manifest.sha256` (`sha256sum -c`
+//! format: `<sha256>  <relative path>`) and `recovery-report.json` (what was recovered,
+//! from where, and what was skipped or failed).
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -24,8 +29,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bib_fs::EntryKind;
+use bib_fs::{EntryKind, EntrySource, RecoveryHealth};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::devices::{Source, SourceOrigin};
 use crate::error::{EngineError, Result};
@@ -74,7 +80,15 @@ pub struct ExportOptions {
     pub set_times: bool,
     /// Cooperative cancellation.
     pub stop_flag: Arc<AtomicBool>,
+    /// Hash every recovered file and write [`MANIFEST_NAME`] and [`REPORT_NAME`] into
+    /// the destination folder.
+    pub write_manifest: bool,
 }
+
+/// File name of the SHA-256 manifest written by [`ExportOptions::write_manifest`].
+pub const MANIFEST_NAME: &str = "recovery-manifest.sha256";
+/// File name of the JSON report written by [`ExportOptions::write_manifest`].
+pub const REPORT_NAME: &str = "recovery-report.json";
 
 impl Default for ExportOptions {
     fn default() -> Self {
@@ -85,6 +99,7 @@ impl Default for ExportOptions {
             deleted_only: false,
             set_times: true,
             stop_flag: Arc::new(AtomicBool::new(false)),
+            write_manifest: false,
         }
     }
 }
@@ -132,6 +147,126 @@ pub struct ExportReport {
     pub errors: Vec<ExportIssue>,
     /// `true` when stopped through the stop flag.
     pub cancelled: bool,
+    /// Every file written, with its SHA-256 (only with
+    /// [`ExportOptions::write_manifest`]).
+    pub files: Vec<RecoveredFile>,
+    /// The manifest written, if any.
+    pub manifest_path: Option<String>,
+    /// The JSON report written, if any.
+    pub report_path: Option<String>,
+}
+
+/// One file written by an export.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RecoveredFile {
+    /// Path relative to the destination folder, `/`-separated.
+    pub path: String,
+    /// Lowercase hex SHA-256 of the written bytes.
+    pub sha256: String,
+    /// Bytes written.
+    pub size: u64,
+    /// Session id of the entry.
+    pub entry_id: i64,
+    /// Path of the entry in the scan.
+    pub original_path: String,
+    /// How the entry was found.
+    pub source: EntrySource,
+    /// Health state recorded by the scan (`intact`, `partial`, ...).
+    pub health: String,
+}
+
+#[derive(Serialize)]
+struct ReportDoc<'a> {
+    tool: &'static str,
+    version: &'static str,
+    generated_at_ms: i64,
+    source: String,
+    session: Option<String>,
+    out_dir: &'a str,
+    files_recovered: u64,
+    bytes_written: u64,
+    cancelled: bool,
+    manifest: String,
+    files: &'a [RecoveredFile],
+    skipped: &'a [ExportIssue],
+    errors: &'a [ExportIssue],
+}
+
+fn health_name(h: &RecoveryHealth) -> String {
+    match h {
+        RecoveryHealth::Intact => "intact".into(),
+        RecoveryHealth::Partial { .. } => "partial".into(),
+        RecoveryHealth::Overwritten => "overwritten".into(),
+        RecoveryHealth::Unknown => "unknown".into(),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// `/`-separated path of `path` below `root`.
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Writes the manifest and the JSON report into `root` (never replacing a recovered
+/// file of the same name: a numbered name is used instead).
+fn write_manifest_files(
+    ctx: &RecoveryContext,
+    root: &Path,
+    report: &mut ExportReport,
+) -> std::io::Result<()> {
+    let (mut f, manifest) = create_file(root, MANIFEST_NAME, ConflictPolicy::KeepBoth)?
+        .ok_or_else(|| std::io::Error::other("manifest name unavailable"))?;
+    let mut text = String::new();
+    for r in &report.files {
+        text.push_str(&r.sha256);
+        text.push_str("  ");
+        text.push_str(&r.path);
+        text.push('\n');
+    }
+    f.write_all(text.as_bytes())?;
+    f.flush()?;
+    report.manifest_path = Some(manifest.to_string_lossy().into_owned());
+    let manifest_name = manifest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| MANIFEST_NAME.to_string());
+    let doc = ReportDoc {
+        tool: "BringItBack",
+        version: env!("CARGO_PKG_VERSION"),
+        generated_at_ms: crate::util::now_ms(),
+        source: ctx.source().origin().display(),
+        session: ctx
+            .session()
+            .path()
+            .map(|p| p.to_string_lossy().into_owned()),
+        out_dir: &report.out_dir,
+        files_recovered: report.files_recovered,
+        bytes_written: report.bytes_written,
+        cancelled: report.cancelled,
+        manifest: manifest_name,
+        files: &report.files,
+        skipped: &report.skipped,
+        errors: &report.errors,
+    };
+    let json = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
+    let (mut f, path) = create_file(root, REPORT_NAME, ConflictPolicy::KeepBoth)?
+        .ok_or_else(|| std::io::Error::other("report name unavailable"))?;
+    f.write_all(&json)?;
+    f.flush()?;
+    report.report_path = Some(path.to_string_lossy().into_owned());
+    Ok(())
 }
 
 // ---------------------------------------------------------------------- names
@@ -663,6 +798,7 @@ pub fn export_entries(
                 continue;
             }
         };
+        let mut hasher = opts.write_manifest.then(Sha256::new);
         let mut offset = 0u64;
         while offset < e.size {
             if opts.stop_flag.load(Ordering::Relaxed) {
@@ -680,6 +816,9 @@ pub fn export_entries(
                 }
                 let chunk = buf.get(..n).unwrap_or_default();
                 file.write_all(chunk)?;
+                if let Some(h) = hasher.as_mut() {
+                    h.update(chunk);
+                }
                 Ok(n)
             });
             match res {
@@ -708,11 +847,31 @@ pub fn export_entries(
             report.errors.push(issue(err.to_string()));
         } else {
             report.files_recovered += 1;
+            if let Some(h) = hasher {
+                report.files.push(RecoveredFile {
+                    path: relative(&root, &path),
+                    sha256: hex(&h.finalize()),
+                    size: offset,
+                    entry_id: e.id,
+                    original_path: e.path.clone(),
+                    source: e.source,
+                    health: health_name(&e.health),
+                });
+            }
         }
         prog.files_done += 1;
         progress(&prog);
     }
     report.dirs_created = created.len() as u64;
+    if opts.write_manifest {
+        if let Err(err) = write_manifest_files(ctx, &root, &mut report) {
+            report.errors.push(ExportIssue {
+                entry_id: 0,
+                path: MANIFEST_NAME.into(),
+                reason: format!("could not write the recovery manifest: {err}"),
+            });
+        }
+    }
     if opts.set_times {
         for (dir, mtime) in created.iter().rev() {
             if let Some(t) = mtime.and_then(ms_to_time) {

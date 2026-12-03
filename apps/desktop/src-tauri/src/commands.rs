@@ -1,198 +1,199 @@
-//! IPC commands invoked from `src/api/bridge.ts`.
-//!
-//! The recovery engine (`bib-engine`) is developed in a separate lane. Until
-//! it is wired in, engine-backed commands return `BridgeError::EngineUnavailable`
-//! so the UI shows an honest message instead of fake data. Commands that need
-//! no engine (describing a destination folder, revealing a path) are real.
+//! IPC commands invoked from `src/api/bridge.ts`. Each one runs the matching
+//! [`Backend`] method on a blocking thread so slow drives never stall the UI.
 
-use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter, State};
 
-use tauri::AppHandle;
-
+use crate::backend::{absolute, Backend, EventSink};
 use crate::error::{BridgeError, BridgeResult};
 use crate::models::*;
 
-/// Largest hex-viewer read the UI may request in one call.
-pub const MAX_HEX_READ: u64 = 64 * 1024;
-
-fn not_wired<T>() -> BridgeResult<T> {
-    Err(BridgeError::EngineUnavailable)
+/// Emits bridge events as Tauri events (`bib://scan/<id>`, `bib://recovery/<id>`,
+/// `bib://imaging/<id>`), the names `bridge.ts` listens on.
+pub struct TauriSink {
+    app: AppHandle,
 }
 
-/// Rejects relative paths and anything that isn't valid UTF-8 before it reaches the engine.
-fn absolute(path: &str) -> BridgeResult<PathBuf> {
-    let p = PathBuf::from(path);
-    if !p.is_absolute() {
-        return Err(BridgeError::InvalidInput(format!(
-            "“{path}” is not a full path."
-        )));
+impl TauriSink {
+    pub fn new(app: AppHandle) -> Self {
+        Self { app }
     }
-    Ok(p)
+}
+
+impl EventSink for TauriSink {
+    fn scan_event(&self, session_id: &str, event: &ScanEvent) {
+        let _ = self.app.emit(&format!("bib://scan/{session_id}"), event);
+    }
+
+    fn recovery_progress(&self, progress: &RecoveryProgress) {
+        let _ = self
+            .app
+            .emit(&format!("bib://recovery/{}", progress.job_id), progress);
+    }
+
+    fn imaging_progress(&self, progress: &ImagingProgress) {
+        let _ = self
+            .app
+            .emit(&format!("bib://imaging/{}", progress.job_id), progress);
+    }
+}
+
+async fn blocking<T, F>(backend: &State<'_, Backend>, f: F) -> BridgeResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Backend) -> BridgeResult<T> + Send + 'static,
+{
+    let b = backend.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || f(b))
+        .await
+        .map_err(|e| BridgeError::Engine(format!("The operation stopped unexpectedly: {e}")))?
 }
 
 /* ------------------------------- sources -------------------------------- */
 
 #[tauri::command]
-pub async fn list_devices() -> BridgeResult<Vec<DeviceInfo>> {
-    not_wired()
+pub async fn list_devices(state: State<'_, Backend>) -> BridgeResult<Vec<DeviceInfo>> {
+    blocking(&state, |b| b.list_devices()).await
 }
 
 #[tauri::command]
-pub async fn unlock_volume(req: UnlockRequest) -> BridgeResult<Vec<DeviceInfo>> {
-    // The secret is dropped here; the engine will take ownership and zeroize it.
-    drop(req);
-    not_wired()
+pub async fn unlock_volume(
+    state: State<'_, Backend>,
+    req: UnlockRequest,
+) -> BridgeResult<Vec<DeviceInfo>> {
+    blocking(&state, move |b| b.unlock_volume(req)).await
 }
 
 #[tauri::command]
-pub async fn open_disk_image(path: String) -> BridgeResult<DeviceInfo> {
-    let p = absolute(&path)?;
-    if !p.is_file() {
-        return Err(BridgeError::InvalidInput(format!(
-            "“{path}” isn't a disk image file."
-        )));
-    }
-    not_wired()
+pub async fn open_disk_image(state: State<'_, Backend>, path: String) -> BridgeResult<DeviceInfo> {
+    blocking(&state, move |b| b.open_disk_image(&path)).await
 }
 
 /* ------------------------------- scanning ------------------------------- */
 
 #[tauri::command]
-pub async fn start_scan(req: StartScanRequest) -> BridgeResult<ScanSession> {
-    let _ = req;
-    not_wired()
+pub async fn start_scan(
+    state: State<'_, Backend>,
+    req: StartScanRequest,
+) -> BridgeResult<ScanSession> {
+    blocking(&state, move |b| b.start_scan(req)).await
 }
 
 #[tauri::command]
-pub async fn pause_scan(session_id: String) -> BridgeResult<()> {
-    let _ = session_id;
-    not_wired()
+pub async fn pause_scan(state: State<'_, Backend>, session_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.pause_scan(&session_id)).await
 }
 
 #[tauri::command]
-pub async fn resume_scan(session_id: String) -> BridgeResult<()> {
-    let _ = session_id;
-    not_wired()
+pub async fn resume_scan(state: State<'_, Backend>, session_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.resume_scan(&session_id)).await
 }
 
 #[tauri::command]
-pub async fn cancel_scan(session_id: String) -> BridgeResult<()> {
-    let _ = session_id;
-    not_wired()
+pub async fn cancel_scan(state: State<'_, Backend>, session_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.cancel_scan(&session_id)).await
 }
 
 #[tauri::command]
-pub async fn save_session(session_id: String, path: String) -> BridgeResult<()> {
-    let _ = (session_id, absolute(&path)?);
-    not_wired()
+pub async fn save_session(
+    state: State<'_, Backend>,
+    session_id: String,
+    path: String,
+) -> BridgeResult<()> {
+    blocking(&state, move |b| b.save_session(&session_id, &path)).await
 }
 
 #[tauri::command]
-pub async fn load_session(path: String) -> BridgeResult<ScanSession> {
-    let _ = absolute(&path)?;
-    not_wired()
+pub async fn load_session(state: State<'_, Backend>, path: String) -> BridgeResult<ScanSession> {
+    blocking(&state, move |b| b.load_session(&path)).await
 }
 
 #[tauri::command]
-pub async fn get_entries(session_id: String) -> BridgeResult<Vec<FsEntry>> {
-    let _ = session_id;
-    not_wired()
+pub async fn get_entries(
+    state: State<'_, Backend>,
+    session_id: String,
+) -> BridgeResult<Vec<FsEntry>> {
+    blocking(&state, move |b| b.get_entries(&session_id)).await
 }
 
 #[tauri::command]
-pub async fn set_checkpoint(session_id: String, xid: Option<u64>) -> BridgeResult<ScanSession> {
-    let _ = (session_id, xid);
-    not_wired()
+pub async fn set_checkpoint(
+    state: State<'_, Backend>,
+    session_id: String,
+    xid: Option<u64>,
+) -> BridgeResult<ScanSession> {
+    blocking(&state, move |b| b.set_checkpoint(&session_id, xid)).await
 }
 
 /* ------------------------------ inspection ------------------------------ */
 
 #[tauri::command]
-pub async fn get_preview(session_id: String, entry_id: String) -> BridgeResult<PreviewPayload> {
-    let _ = (session_id, entry_id);
-    not_wired()
+pub async fn get_preview(
+    state: State<'_, Backend>,
+    session_id: String,
+    entry_id: String,
+) -> BridgeResult<PreviewPayload> {
+    blocking(&state, move |b| b.get_preview(&session_id, &entry_id)).await
 }
 
 #[tauri::command]
-pub async fn get_history(session_id: String, entry_id: String) -> BridgeResult<Vec<HistoryPoint>> {
-    let _ = (session_id, entry_id);
-    not_wired()
+pub async fn get_history(
+    state: State<'_, Backend>,
+    session_id: String,
+    entry_id: String,
+) -> BridgeResult<Vec<HistoryPoint>> {
+    blocking(&state, move |b| b.get_history(&session_id, &entry_id)).await
 }
 
 #[tauri::command]
-pub async fn get_extents(session_id: String, entry_id: String) -> BridgeResult<Vec<ExtentRun>> {
-    let _ = (session_id, entry_id);
-    not_wired()
+pub async fn get_extents(
+    state: State<'_, Backend>,
+    session_id: String,
+    entry_id: String,
+) -> BridgeResult<Vec<ExtentRun>> {
+    blocking(&state, move |b| b.get_extents(&session_id, &entry_id)).await
 }
 
 #[tauri::command]
 pub async fn read_hex(
+    state: State<'_, Backend>,
     session_id: String,
     entry_id: String,
     offset: u64,
     length: u64,
 ) -> BridgeResult<HexBlock> {
-    if length == 0 || length > MAX_HEX_READ {
-        return Err(BridgeError::InvalidInput(format!(
-            "Hex reads must be between 1 and {MAX_HEX_READ} bytes."
-        )));
-    }
-    let _ = (session_id, entry_id, offset);
-    not_wired()
+    blocking(&state, move |b| {
+        b.read_hex(&session_id, &entry_id, offset, length)
+    })
+    .await
 }
 
 /* ------------------------------- recovery ------------------------------- */
 
-/// Describes a folder the user picked. Free space and the owning device come
-/// from the engine's volume table once it is wired in.
 #[tauri::command]
-pub async fn describe_path(path: String) -> BridgeResult<DestinationInfo> {
-    let p = absolute(&path)?;
-    let (dir, label) = if p.is_dir() {
-        (p.clone(), display_name(&p))
-    } else {
-        // A save-dialog target that doesn't exist yet: describe its parent folder.
-        let parent = p
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| p.clone());
-        (parent, display_name(&p))
-    };
-    let meta = std::fs::metadata(&dir)?;
-    Ok(DestinationInfo {
-        path,
-        label,
-        device_id: None,
-        device_name: None,
-        free_bytes: None,
-        writable: meta.is_dir() && !meta.permissions().readonly(),
-    })
-}
-
-fn display_name(p: &Path) -> String {
-    p.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| p.display().to_string())
+pub async fn describe_path(
+    state: State<'_, Backend>,
+    path: String,
+) -> BridgeResult<DestinationInfo> {
+    blocking(&state, move |b| b.describe_path(&path)).await
 }
 
 #[tauri::command]
-pub async fn check_destination(path: String, session_id: String) -> BridgeResult<DestinationCheck> {
-    let _ = (absolute(&path)?, session_id);
-    // The same-device guard needs the engine's mapping from paths to physical
-    // devices; refusing here is safer than guessing.
-    not_wired()
+pub async fn check_destination(
+    state: State<'_, Backend>,
+    path: String,
+    session_id: String,
+) -> BridgeResult<DestinationCheck> {
+    blocking(&state, move |b| b.check_destination(&path, &session_id)).await
 }
 
 #[tauri::command]
-pub async fn start_recovery(plan: RecoveryPlan) -> BridgeResult<String> {
-    let _ = absolute(&plan.destination)?;
-    not_wired()
+pub async fn start_recovery(state: State<'_, Backend>, plan: RecoveryPlan) -> BridgeResult<String> {
+    blocking(&state, move |b| b.start_recovery(plan)).await
 }
 
 #[tauri::command]
-pub async fn cancel_recovery(job_id: String) -> BridgeResult<()> {
-    let _ = job_id;
-    not_wired()
+pub async fn cancel_recovery(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.cancel_recovery(&job_id)).await
 }
 
 #[tauri::command]
@@ -208,21 +209,25 @@ pub async fn reveal_path(app: AppHandle, path: String) -> BridgeResult<()> {
 
 #[tauri::command]
 pub async fn check_image_destination(
+    state: State<'_, Backend>,
     path: String,
     device_id: String,
 ) -> BridgeResult<DestinationCheck> {
-    let _ = (absolute(&path)?, device_id);
-    not_wired()
+    blocking(&state, move |b| {
+        b.check_image_destination(&path, &device_id)
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn create_disk_image(req: ImagingRequest) -> BridgeResult<String> {
-    let _ = absolute(&req.destination)?;
-    not_wired()
+pub async fn create_disk_image(
+    state: State<'_, Backend>,
+    req: ImagingRequest,
+) -> BridgeResult<String> {
+    blocking(&state, move |b| b.create_disk_image(req)).await
 }
 
 #[tauri::command]
-pub async fn cancel_imaging(job_id: String) -> BridgeResult<()> {
-    let _ = job_id;
-    not_wired()
+pub async fn cancel_imaging(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.cancel_imaging(&job_id)).await
 }

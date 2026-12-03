@@ -1,37 +1,79 @@
-//! The `bib-preview` URI scheme streams recovered bytes (thumbnails, images,
-//! PDFs, audio and video) straight from the engine to the webview without
-//! base64-encoding them over IPC.
+//! The `bib-preview` URI scheme streams recovered bytes (images, PDFs, audio and video)
+//! straight from the engine to the webview, without base64 over IPC and without
+//! extracting anything first.
 //!
-//! URL shape (after `convertFileSrc`):
-//!   bib-preview://localhost/file/<session>/<entry>         full content, Range supported
-//!   bib-preview://localhost/thumb/<session>/<entry>?size=N  JPEG thumbnail
+//! URL shape (the UI builds them with `convertFileSrc`, which percent-encodes the path):
+//!   bib-preview://localhost/file/<session>/<entry>          full content, `Range` supported
+//!   bib-preview://localhost/thumb/<session>/<entry>?size=N  grid thumbnail
 //! On Windows/Android the same paths are served from http://bib-preview.localhost/.
+//!
+//! [`serve`] is plain Rust (tested without a webview); [`handle`] adapts it to Tauri.
 
-use tauri::http::{header, Request, Response, StatusCode};
-use tauri::{Runtime, UriSchemeContext, UriSchemeResponder};
+use crate::backend::Backend;
+use crate::models::PreviewKind;
 
 pub const SCHEME: &str = "bib-preview";
 
+/// Largest body of one response. Media elements and pdf.js ask for ranges and follow
+/// up for the rest.
+pub const MAX_CHUNK: u64 = 8 << 20;
+/// Files up to this size are sent whole when no `Range` is given.
+pub const MAX_WHOLE: u64 = 64 << 20;
+
 #[derive(Debug, PartialEq, Eq)]
-pub enum PreviewRoute<'a> {
+pub enum PreviewRoute {
     File {
-        session: &'a str,
-        entry: &'a str,
+        session: String,
+        entry: String,
     },
     Thumb {
-        session: &'a str,
-        entry: &'a str,
+        session: String,
+        entry: String,
         size: u32,
     },
 }
 
-/// Parses the request path. Only the two known shapes are accepted; anything
+/// Decodes `%XX` escapes; `None` for malformed escapes or invalid UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if c == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && s != "."
+        && s != ".."
+}
+
+/// Parses the request path (percent-encoded as a whole by `convertFileSrc`, so the
+/// query may arrive inside the path). Only the two known shapes are accepted; anything
 /// else (including `..` segments) is rejected.
-pub fn route<'a>(path: &'a str, query: Option<&str>) -> Option<PreviewRoute<'a>> {
-    let mut parts = path.trim_start_matches('/').split('/');
+pub fn route(path: &str, query: Option<&str>) -> Option<PreviewRoute> {
+    let decoded = percent_decode(path.trim_start_matches('/'))?;
+    let (path, inner_query) = match decoded.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (decoded, None),
+    };
+    let query = inner_query.or_else(|| query.map(str::to_string));
+    let mut parts = path.split('/');
     let kind = parts.next()?;
-    let session = parts.next().filter(|s| !s.is_empty() && *s != "..")?;
-    let entry = parts.next().filter(|s| !s.is_empty() && *s != "..")?;
+    let session = parts.next().filter(|s| valid_id(s))?.to_string();
+    let entry = parts.next().filter(|s| valid_id(s))?.to_string();
     if parts.next().is_some() {
         return None;
     }
@@ -39,6 +81,7 @@ pub fn route<'a>(path: &'a str, query: Option<&str>) -> Option<PreviewRoute<'a>>
         "file" => Some(PreviewRoute::File { session, entry }),
         "thumb" => {
             let size = query
+                .as_deref()
                 .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("size=")))
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(256)
@@ -53,31 +96,251 @@ pub fn route<'a>(path: &'a str, query: Option<&str>) -> Option<PreviewRoute<'a>>
     }
 }
 
-fn respond(status: StatusCode, body: &'static str) -> Response<Vec<u8>> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header("Cross-Origin-Resource-Policy", "same-origin")
-        .body(body.as_bytes().to_vec())
-        .expect("static response is valid")
+/// A parsed `Range: bytes=...` header against a body of `size` bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RangeSpec {
+    /// No (or an unsupported) range header: the whole body.
+    Whole,
+    /// Inclusive byte range.
+    Bytes(u64, u64),
+    /// Not satisfiable (416).
+    Unsatisfiable,
 }
 
-pub fn handle<R: Runtime>(
-    _ctx: UriSchemeContext<'_, R>,
-    request: Request<Vec<u8>>,
-    responder: UriSchemeResponder,
+/// Parses the first range of a `Range` header (RFC 9110 `bytes=a-b`, `a-`, `-n`).
+pub fn parse_range(header: Option<&str>, size: u64) -> RangeSpec {
+    let Some(h) = header else {
+        return RangeSpec::Whole;
+    };
+    let Some(spec) = h.trim().strip_prefix("bytes=") else {
+        return RangeSpec::Whole;
+    };
+    let first = spec.split(',').next().unwrap_or("").trim();
+    let Some((a, b)) = first.split_once('-') else {
+        return RangeSpec::Whole;
+    };
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() {
+        // Suffix: the last `n` bytes.
+        let Ok(n) = b.parse::<u64>() else {
+            return RangeSpec::Whole;
+        };
+        if n == 0 || size == 0 {
+            return RangeSpec::Unsatisfiable;
+        }
+        return RangeSpec::Bytes(size.saturating_sub(n), size - 1);
+    }
+    let Ok(start) = a.parse::<u64>() else {
+        return RangeSpec::Whole;
+    };
+    if start >= size {
+        return RangeSpec::Unsatisfiable;
+    }
+    let end = if b.is_empty() {
+        size - 1
+    } else {
+        match b.parse::<u64>() {
+            Ok(e) if e >= start => e.min(size - 1),
+            _ => return RangeSpec::Whole,
+        }
+    };
+    RangeSpec::Bytes(start, end)
+}
+
+/// The parts of a request [`serve`] looks at.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub range: Option<&'a str>,
+}
+
+/// A protocol response, independent of the HTTP library.
+#[derive(Debug)]
+pub struct PreviewResponse {
+    pub status: u16,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
+impl PreviewResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn base_headers() -> Vec<(&'static str, String)> {
+    vec![
+        // Media is loaded cross-origin (tauri:// page, bib-preview:// resource).
+        ("Access-Control-Allow-Origin", "*".into()),
+        (
+            "Access-Control-Expose-Headers",
+            "Content-Range, Accept-Ranges, Content-Length".into(),
+        ),
+        ("Cross-Origin-Resource-Policy", "cross-origin".into()),
+        ("X-Content-Type-Options", "nosniff".into()),
+        ("Cache-Control", "no-store".into()),
+    ]
+}
+
+fn text(status: u16, body: &str) -> PreviewResponse {
+    let mut headers = base_headers();
+    headers.push(("Content-Type", "text/plain; charset=utf-8".into()));
+    headers.push(("Content-Length", body.len().to_string()));
+    PreviewResponse {
+        status,
+        headers,
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+const VIDEO_POSTER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#1f2328"/><circle cx="80" cy="45" r="20" fill="#ffffff" fill-opacity="0.18"/><path d="M73 34 L93 45 L73 56 Z" fill="#ffffff" fill-opacity="0.85"/></svg>"##;
+
+/// Answers one protocol request.
+pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
+    if req.method.eq_ignore_ascii_case("OPTIONS") {
+        let mut headers = base_headers();
+        headers.push(("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into()));
+        headers.push(("Access-Control-Allow-Headers", "Range".into()));
+        headers.push(("Access-Control-Max-Age", "600".into()));
+        return PreviewResponse {
+            status: 204,
+            headers,
+            body: Vec::new(),
+        };
+    }
+    let head_only = req.method.eq_ignore_ascii_case("HEAD");
+    if !head_only && !req.method.eq_ignore_ascii_case("GET") {
+        return text(405, "Method not allowed");
+    }
+    let Some(route) = route(req.path, req.query) else {
+        return text(404, "Unknown preview path");
+    };
+    let (session, entry, thumb) = match &route {
+        PreviewRoute::File { session, entry } => (session, entry, false),
+        PreviewRoute::Thumb { session, entry, .. } => (session, entry, true),
+    };
+    let info = match backend.stream_info(session, entry) {
+        Ok(i) => i,
+        Err(e) => return text(404, &e.to_string()),
+    };
+    if thumb {
+        match info.preview {
+            // The webview scales the original; small enough for a grid cell.
+            PreviewKind::Image if info.size <= MAX_WHOLE => {}
+            PreviewKind::Video => {
+                let mut headers = base_headers();
+                headers.push(("Content-Type", "image/svg+xml".into()));
+                headers.push(("Content-Length", VIDEO_POSTER.len().to_string()));
+                return PreviewResponse {
+                    status: 200,
+                    headers,
+                    body: if head_only {
+                        Vec::new()
+                    } else {
+                        VIDEO_POSTER.as_bytes().to_vec()
+                    },
+                };
+            }
+            _ => return text(404, "No thumbnail for this file"),
+        }
+    }
+    let size = info.size;
+    let range = if thumb {
+        RangeSpec::Whole
+    } else {
+        parse_range(req.range, size)
+    };
+    let (status, start, end) = match range {
+        RangeSpec::Unsatisfiable => {
+            let mut r = text(416, "Range not satisfiable");
+            r.headers.push(("Content-Range", format!("bytes */{size}")));
+            r.headers.push(("Accept-Ranges", "bytes".into()));
+            return r;
+        }
+        RangeSpec::Bytes(a, b) => (206, a, b.min(a.saturating_add(MAX_CHUNK - 1))),
+        RangeSpec::Whole if size == 0 => (200, 0, 0),
+        RangeSpec::Whole if size <= MAX_WHOLE => (200, 0, size - 1),
+        // Too large to send whole: start a ranged exchange.
+        RangeSpec::Whole => (206, 0, MAX_CHUNK - 1),
+    };
+    let len = if size == 0 { 0 } else { end - start + 1 };
+    let body = if head_only || len == 0 {
+        Vec::new()
+    } else {
+        match backend.read_entry(session, entry, start, usize::try_from(len).unwrap_or(0)) {
+            Ok(b) => b,
+            Err(e) => return text(500, &e.to_string()),
+        }
+    };
+    // The content may end early (damaged or shorter than recorded): say what was sent.
+    let sent = if head_only { len } else { body.len() as u64 };
+    let mut headers = base_headers();
+    headers.push(("Content-Type", info.mime.into()));
+    headers.push(("Accept-Ranges", "bytes".into()));
+    headers.push(("Content-Length", sent.to_string()));
+    if status == 206 && sent > 0 {
+        headers.push((
+            "Content-Range",
+            format!("bytes {start}-{}/{size}", start + sent - 1),
+        ));
+    }
+    PreviewResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub fn handle<R: tauri::Runtime>(
+    ctx: tauri::UriSchemeContext<'_, R>,
+    request: tauri::http::Request<Vec<u8>>,
+    responder: tauri::UriSchemeResponder,
 ) {
+    use tauri::http::{header, Response};
+    use tauri::Manager;
+
+    let Some(backend) = ctx
+        .app_handle()
+        .try_state::<Backend>()
+        .map(|s| s.inner().clone())
+    else {
+        let r = text(503, "BringItBack is still starting");
+        let mut b = Response::builder().status(r.status);
+        for (k, v) in r.headers {
+            b = b.header(k, v);
+        }
+        responder.respond(b.body(r.body).unwrap_or_default());
+        return;
+    };
+    let method = request.method().as_str().to_string();
     let uri = request.uri().clone();
+    let range = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     // Engine reads can be slow on failing drives; never block the protocol thread.
     std::thread::spawn(move || {
-        let response = match route(uri.path(), uri.query()) {
-            None => respond(StatusCode::NOT_FOUND, "Unknown preview path"),
-            Some(_route) => respond(
-                StatusCode::NOT_IMPLEMENTED,
-                "The recovery engine isn't connected in this build yet.",
-            ),
-        };
-        responder.respond(response);
+        let r = serve(
+            &backend,
+            PreviewRequest {
+                method: &method,
+                path: uri.path(),
+                query: uri.query(),
+                range: range.as_deref(),
+            },
+        );
+        let mut b = Response::builder().status(r.status);
+        for (k, v) in r.headers {
+            b = b.header(k, v);
+        }
+        responder.respond(b.body(r.body).unwrap_or_default());
     });
 }
 
@@ -85,33 +348,73 @@ pub fn handle<R: Runtime>(
 mod tests {
     use super::*;
 
+    fn file(s: &str, e: &str) -> Option<PreviewRoute> {
+        Some(PreviewRoute::File {
+            session: s.into(),
+            entry: e.into(),
+        })
+    }
+
     #[test]
     fn parses_routes() {
+        assert_eq!(route("/file/scan-1/abc", None), file("scan-1", "abc"));
+        // convertFileSrc percent-encodes the whole path, query included.
         assert_eq!(
-            route("/file/scan-1/abc", None),
-            Some(PreviewRoute::File {
-                session: "scan-1",
-                entry: "abc"
-            })
+            route("/file%2Fscan-1%2Fx7-42", None),
+            file("scan-1", "x7-42")
         );
         assert_eq!(
-            route("/thumb/scan-1/abc", Some("size=300")),
+            route("/thumb%2Fscan-1%2F42%3Fsize%3D300", None),
             Some(PreviewRoute::Thumb {
-                session: "scan-1",
-                entry: "abc",
+                session: "scan-1".into(),
+                entry: "42".into(),
                 size: 300
             })
         );
         assert_eq!(
             route("/thumb/s/e", Some("size=99999")),
             Some(PreviewRoute::Thumb {
-                session: "s",
-                entry: "e",
+                session: "s".into(),
+                entry: "e".into(),
                 size: 1024
             })
         );
         assert_eq!(route("/file/../etc", None), None);
+        assert_eq!(route("/file%2F..%2Fetc", None), None);
         assert_eq!(route("/file/s/e/extra", None), None);
         assert_eq!(route("/other/s/e", None), None);
+        assert_eq!(route("/file/s/e%ZZ", None), None);
+    }
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range(None, 100), RangeSpec::Whole);
+        assert_eq!(parse_range(Some("bytes=0-"), 100), RangeSpec::Bytes(0, 99));
+        assert_eq!(
+            parse_range(Some("bytes=10-19"), 100),
+            RangeSpec::Bytes(10, 19)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=90-500"), 100),
+            RangeSpec::Bytes(90, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-10"), 100),
+            RangeSpec::Bytes(90, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-500"), 100),
+            RangeSpec::Bytes(0, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=100-"), 100),
+            RangeSpec::Unsatisfiable
+        );
+        assert_eq!(parse_range(Some("bytes=5-1"), 100), RangeSpec::Whole);
+        assert_eq!(parse_range(Some("items=0-1"), 100), RangeSpec::Whole);
+        assert_eq!(
+            parse_range(Some("bytes=0-0, 5-9"), 100),
+            RangeSpec::Bytes(0, 0)
+        );
     }
 }

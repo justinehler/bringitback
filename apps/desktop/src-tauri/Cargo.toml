@@ -5,7 +5,7 @@ description = "BringItBack: free, open-source file and partition recovery"
 authors = ["Justin Ehler"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.88"
 publish = false
 
 [lib]
@@ -13,17 +13,43 @@ publish = false
 name = "bringitback_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "bringitback-desktop"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+# `desktop` is the Tauri shell (window, IPC commands, preview protocol). Without it the
+# crate builds only the engine bridge (`backend`, `models`, `preview` core), which is how
+# its tests run on machines without webkit2gtk:
+#   cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --no-default-features
+default = ["desktop"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-opener"]
+
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = [], optional = true }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
-tauri-plugin-opener = "2"
+tauri = { version = "2", features = [], optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-opener = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-# bib-engine = { path = "../../../crates/bib-engine" }  # wired up after the engine lane merges
+fs4 = "1"
+bib-engine = { path = "../../../crates/bib-engine" }
+bib-io = { path = "../../../crates/bib-io" }
+bib-fs = { path = "../../../crates/bib-fs" }
+bib-carver = { path = "../../../crates/bib-carver" }
+bib-partitions = { path = "../../../crates/bib-partitions" }
+
+[dev-dependencies]
+apfs-testgen = { path = "../../../crates/apfs-testgen" }
+sha2 = "0.10"
+tempfile = "3"
+
+[profile.test]
+opt-level = 1
 
 [profile.release]
 codegen-units = 1
