@@ -108,7 +108,23 @@ impl Carver {
         let mut hot_first = [false; 256];
         let mut hot_at: Vec<(usize, [bool; 256])> = Vec::new();
         let mut fast_skip = unaligned;
-        for (i, det) in self.detectors.iter().enumerate() {
+        // Detectors for this run: preferred custom rules, the built-ins,
+        // then the remaining custom rules.
+        let dets: Vec<&dyn Detector> = config
+            .custom_rules
+            .iter()
+            .filter(|r| r.prefer_over_builtin())
+            .map(|r| r as &dyn Detector)
+            .chain(self.detectors.iter().map(|d| d.as_ref()))
+            .chain(
+                config
+                    .custom_rules
+                    .iter()
+                    .filter(|r| !r.prefer_over_builtin())
+                    .map(|r| r as &dyn Detector),
+            )
+            .collect();
+        for (i, det) in dets.iter().enumerate() {
             if !det
                 .categories()
                 .iter()
@@ -139,12 +155,8 @@ impl Carver {
                 }
             }
         }
-        let aligned_only: Vec<bool> = self.detectors.iter().map(|d| d.aligned_only()).collect();
-        let max_sizes: Vec<u64> = self
-            .detectors
-            .iter()
-            .map(|d| config.max_file_size_for(d.kind()))
-            .collect();
+        let aligned_only: Vec<bool> = dets.iter().map(|d| d.aligned_only()).collect();
+        let max_sizes: Vec<u64> = dets.iter().map(|d| d.max_size(config)).collect();
 
         let chunk_len = ((config.read_chunk_size as u64 / block).max(1) * block).min(1 << 30);
         let mut buf = vec![0u8; chunk_len as usize + HEAD_LEN];
@@ -203,7 +215,7 @@ impl Carver {
                 // flag, so check it after any detector ran (and periodically).
                 let mut check_stop = c % 65_536 < step;
                 for &di in &table[usize::from(head[0])] {
-                    let det = &self.detectors[di];
+                    let det = dets[di];
                     if (aligned_only[di] && c % block != 0) || !det.probe(head) {
                         continue;
                     }

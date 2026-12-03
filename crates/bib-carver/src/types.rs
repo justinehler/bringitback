@@ -199,6 +199,8 @@ pub enum SignatureKind {
     Mp3,
     /// UTF-8 text heuristic.
     Text,
+    /// A user-defined signature rule (see [`crate::custom_rules`]).
+    Custom,
 }
 
 const MIB: u64 = 1 << 20;
@@ -206,7 +208,7 @@ const GIB: u64 = 1 << 30;
 
 impl SignatureKind {
     /// Every detector family.
-    pub const ALL: [SignatureKind; 18] = [
+    pub const ALL: [SignatureKind; 19] = [
         SignatureKind::Jpeg,
         SignatureKind::Png,
         SignatureKind::Gif,
@@ -225,6 +227,7 @@ impl SignatureKind {
         SignatureKind::Ogg,
         SignatureKind::Mp3,
         SignatureKind::Text,
+        SignatureKind::Custom,
     ];
 
     /// The default upper bound on the size of a single carved file of this
@@ -250,6 +253,7 @@ impl SignatureKind {
             SignatureKind::Ogg => 8 * GIB,
             SignatureKind::Mp3 => 2 * GIB,
             SignatureKind::Text => 16 * MIB,
+            SignatureKind::Custom => 4 * GIB,
         }
     }
 
@@ -274,6 +278,7 @@ impl SignatureKind {
             SignatureKind::Ogg => "ogg",
             SignatureKind::Mp3 => "mp3",
             SignatureKind::Text => "text",
+            SignatureKind::Custom => "custom",
         }
     }
 }

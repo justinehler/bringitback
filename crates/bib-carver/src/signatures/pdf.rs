@@ -24,7 +24,7 @@ impl Detector for Pdf {
         SignatureKind::Pdf
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"%")
     }
 

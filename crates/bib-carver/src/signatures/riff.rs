@@ -53,7 +53,7 @@ impl Detector for WebP {
         SignatureKind::WebP
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"R")
     }
 
@@ -89,7 +89,7 @@ impl Detector for Avi {
         SignatureKind::Avi
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"R")
     }
 
@@ -142,7 +142,7 @@ impl Detector for Wav {
         SignatureKind::Wav
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"R")
     }
 

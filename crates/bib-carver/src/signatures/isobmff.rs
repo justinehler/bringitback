@@ -113,7 +113,7 @@ impl Detector for Isobmff {
         SignatureKind::Isobmff
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         // First letter of ftyp/free/wide/mdat/moov/skip/pnot.
         Lead::At {
             offset: 4,

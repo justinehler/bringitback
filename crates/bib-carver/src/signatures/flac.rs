@@ -35,7 +35,7 @@ impl Detector for Flac {
         SignatureKind::Flac
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"f")
     }
 

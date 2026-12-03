@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::custom_rules::CompiledRule;
 use crate::dedup::ExtentIndex;
 use crate::types::{CategorySet, SignatureKind};
 
@@ -71,6 +72,11 @@ pub struct CarveConfig {
     /// Size of each sequential read during the scan, in bytes. Rounded down to
     /// a multiple of the block size.
     pub read_chunk_size: usize,
+    /// User-defined signature rules (see [`crate::custom_rules`]), carved
+    /// alongside the built-in detectors. Rules run after the built-in
+    /// detectors at the same position unless
+    /// [`crate::custom_rules::CustomRule::prefer_over_builtin`] is set.
+    pub custom_rules: Vec<CompiledRule>,
 }
 
 impl Default for CarveConfig {
@@ -90,6 +96,7 @@ impl Default for CarveConfig {
             known_extents: None,
             overlap_policy: OverlapPolicy::Retain,
             read_chunk_size: 4 << 20,
+            custom_rules: Vec::new(),
         }
     }
 }

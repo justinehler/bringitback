@@ -14,7 +14,7 @@ impl Detector for Gif {
         SignatureKind::Gif
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"G")
     }
 

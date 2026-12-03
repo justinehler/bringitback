@@ -94,7 +94,7 @@ impl Detector for Mp3 {
         SignatureKind::Mp3
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"I\xFF")
     }
 

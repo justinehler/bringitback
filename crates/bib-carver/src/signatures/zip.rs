@@ -114,7 +114,7 @@ impl Detector for Zip {
         SignatureKind::Zip
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"P")
     }
 

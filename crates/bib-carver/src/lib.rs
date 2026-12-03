@@ -19,6 +19,13 @@
 //! Hits that overlap extents already recovered from filesystem metadata can be
 //! flagged or filtered with an [`ExtentIndex`].
 //!
+//! The *Pro Pack* modules build on the same [`ReadAt`] sources:
+//! [`raw_thumb`] (embedded RAW previews), [`archive_peek`] (ZIP/TAR
+//! listings), [`sqlite_carve`] (deleted SQLite rows, including `-wal`
+//! frames), [`search`] (raw text/hex search), [`custom_rules`] (user
+//! signatures plugged into [`CarveConfig::custom_rules`]) and
+//! [`camera_video`] (reassembly of fragmented, interleaved camera videos).
+//!
 //! Any [`bib_io::BlockDevice`] is a carving source: `dyn BlockDevice` implements
 //! [`ReadAt`] (so `&dyn BlockDevice` and `Arc<dyn BlockDevice>` can be passed
 //! directly) and [`DeviceSource`] wraps a concrete device.
@@ -58,14 +65,22 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod archive_peek;
+mod bmff;
+pub mod camera_video;
 mod config;
 mod crc;
+pub mod custom_rules;
 mod dedup;
 mod engine;
+pub mod raw_thumb;
 mod reader;
+pub mod search;
 mod signatures;
 mod source;
+pub mod sqlite_carve;
 mod types;
+mod util;
 
 pub use config::{CarveConfig, OverlapPolicy};
 pub use dedup::{ExtentIndex, ExtentRange};

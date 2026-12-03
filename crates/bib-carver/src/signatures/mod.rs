@@ -4,6 +4,7 @@
 //! candidate (`head`) and only then walks the file structure through a
 //! bounded [`Src`] to find the exact end of the file.
 
+use crate::config::CarveConfig;
 use crate::source::Src;
 use crate::types::{Confidence, FileCategory, SignatureKind};
 
@@ -86,19 +87,19 @@ impl Format {
 }
 
 /// Which bytes may start a signature.
-pub(crate) enum Lead {
+pub(crate) enum Lead<'a> {
     /// Only candidates starting with one of these bytes.
-    Bytes(&'static [u8]),
+    Bytes(&'a [u8]),
     /// Any first byte, but the byte at `offset` must be one of `bytes`
     /// (for magics that are not at offset zero, such as ISOBMFF box types).
-    At { offset: usize, bytes: &'static [u8] },
+    At { offset: usize, bytes: &'a [u8] },
     /// Any first byte.
     Any,
 }
 
 pub(crate) trait Detector: Send + Sync {
     fn kind(&self) -> SignatureKind;
-    fn lead(&self) -> Lead;
+    fn lead(&self) -> Lead<'_>;
     /// Categories this detector can report.
     fn categories(&self) -> &'static [FileCategory];
     /// Only probe block-aligned positions, even when scanning unaligned.
@@ -111,6 +112,10 @@ pub(crate) trait Detector: Send + Sync {
         true
     }
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection>;
+    /// Maximum carved size for this detector under `config`.
+    fn max_size(&self, config: &CarveConfig) -> u64 {
+        config.max_file_size_for(self.kind())
+    }
 }
 
 /// All detectors in priority order (first match wins at a position).
