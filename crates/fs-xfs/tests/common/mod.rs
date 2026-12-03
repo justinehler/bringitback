@@ -131,11 +131,9 @@ impl Builder {
             rootino: 0,
             label: "bibxfs",
         };
-        for ag in 0..AGCOUNT as usize {
+        for used_ag in &mut b.used {
             // Headers, btree roots, reserved blocks.
-            for blk in 0..8 {
-                b.used[ag][blk] = true;
-            }
+            used_ag[..8].fill(true);
         }
         // Internal log in AG 0.
         let log = b.alloc(0, 32);

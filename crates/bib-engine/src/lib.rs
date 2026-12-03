@@ -80,5 +80,6 @@ pub fn default_registry() -> DriverRegistry {
         .with(Arc::new(fs_ntfs::NtfsDriver::new()))
         .with(Arc::new(fs_ext::ExtDriver::new()))
         .with(Arc::new(fs_btrfs::BtrfsDriver::new()))
+        .with(Arc::new(fs_hfsplus::HfsPlusDriver::new()))
         .with(Arc::new(fs_xfs::XfsDriver::new()))
 }

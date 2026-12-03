@@ -127,6 +127,7 @@ dependencies = [
  "fs-btrfs",
  "fs-ext",
  "fs-fat",
+ "fs-hfsplus",
  "fs-ntfs",
  "fs-xfs",
  "plist",

@@ -13,7 +13,7 @@ name = "bib"
 path = "src/main.rs"
 
 [dependencies]
-bib-engine = { path = "../bib-engine" }
+bib-engine.workspace = true
 bib-fs.workspace = true
 bib-io.workspace = true
 bib-partitions.workspace = true

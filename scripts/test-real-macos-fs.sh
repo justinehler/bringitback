@@ -148,6 +148,7 @@ PY
   assert_recovered_sha "$out_del" "$sha_del" "macOS $label deleted 128 KiB binary"
 }
 
+test_macos_fat_fs "JHFSPLUS" "HFS+J" "48m"
 test_macos_fat_fs "EXFAT" "ExFAT" "32m"
 test_macos_fat_fs "FAT32" "MS-DOS FAT32" "64m"
 

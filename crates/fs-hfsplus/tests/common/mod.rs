@@ -755,10 +755,10 @@ impl Vol {
     pub fn delete(&mut self, cnid: u32) {
         let mut todo = vec![cnid];
         while let Some(c) = todo.pop() {
-            for i in 0..self.items.len() {
-                if self.items[i].cnid == c {
-                    self.items[i].deleted = true;
-                    if let Kind::File { data, rsrc, .. } = &self.items[i].kind {
+            for item in &mut self.items {
+                if item.cnid == c {
+                    item.deleted = true;
+                    if let Kind::File { data, rsrc, .. } = &item.kind {
                         for &(s, n) in data.extents.iter().chain(rsrc.extents.iter()) {
                             for b in s..s + n {
                                 self.alloc[b as usize] = false;
@@ -766,8 +766,8 @@ impl Vol {
                         }
                     }
                 }
-                if self.items[i].parent == c && !self.items[i].deleted {
-                    todo.push(self.items[i].cnid);
+                if item.parent == c && !item.deleted {
+                    todo.push(item.cnid);
                 }
             }
         }

@@ -189,11 +189,10 @@ run_fs_case() { # run_fs_case <fs_name> <size_mb> <mkfs_cmd> <mount_opts>
 
   # Verify deleted files
   assert_recovered_sha "$out_del" "$sha_del_png" "$fs deleted PNG"
-  if [[ "$fs" != "ext2" ]]; then
-    assert_recovered_sha "$out_del" "$sha_del_large" "$fs deleted 160 KiB binary"
-  fi
   if [[ "$fs" != "ext2" && "$fs" != "xfs" ]]; then
-    # XFS zeroes deleted file sizes so non-block-aligned deleted text is padded to 4 KiB
+    # Modern Linux kernels zero ext2 i_block on unlink (no journal) and clear XFS inode
+    # forks on clean unmount inactivation, so arbitrary binary recovery requires carving.
+    assert_recovered_sha "$out_del" "$sha_del_large" "$fs deleted 160 KiB binary"
     assert_recovered_sha "$out_del" "$sha_del_small" "$fs deleted small text"
   fi
 }
