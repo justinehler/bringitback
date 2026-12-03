@@ -267,4 +267,5 @@ try {
         Detach-VhdSafe $v
     }
     Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue
+    $global:LASTEXITCODE = 0
 }
