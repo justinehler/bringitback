@@ -22,12 +22,15 @@ use std::time::{Duration, Instant};
 
 use bib_engine::{
     deduplicate, deduplicate_session, export_entries, verify_entry_content, ConflictPolicy,
-    ContentStatus, DriverRegistry, EngineEvent, EntryDetails, ExportOptions, RecoveryContext,
-    ScanConfig, ScanSession as EngineSession, ScanStatus, Scanner, SessionEntry, Source,
-    SourceInfo, TargetChoice, UnlockCredentials,
+    ContentStatus as EngineContentStatus, DriverRegistry, EngineEvent, EntryDetails, ExportOptions,
+    RecoveryContext, ScanConfig, ScanSession as EngineSession, ScanStatus, Scanner, SessionEntry,
+    Source, SourceInfo, TargetChoice, UnlockCredentials,
 };
 use bib_fs::{EntryKind, FilesystemKind as EngineFs, HistoryKind, HistoryPoint as EngineHistory};
-use bib_io::{BlockDevice, DeviceDescriptor, DiskImager, ImagingOptions, SliceBlockDevice};
+use bib_io::{
+    read_smart_health, BlockDevice, DeviceDescriptor, DiskImager, ImagingOptions, SliceBlockDevice,
+    SmartHealth,
+};
 
 use crate::error::{BridgeError, BridgeResult};
 use crate::models::*;
@@ -472,6 +475,7 @@ struct Inner {
     sink: Arc<dyn EventSink>,
     images: Mutex<Vec<OpenedImage>>,
     physical: Mutex<Vec<DeviceDescriptor>>,
+    smart_cache: Mutex<HashMap<String, (Instant, SmartHealth)>>,
     unlocked: Mutex<HashMap<String, UnlockCredentials>>,
     sessions: Mutex<HashMap<String, Arc<ScanHandle>>>,
     jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -513,6 +517,7 @@ impl Backend {
                 sink,
                 images: Mutex::new(Vec::new()),
                 physical: Mutex::new(Vec::new()),
+                smart_cache: Mutex::new(HashMap::new()),
                 unlocked: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 jobs: Mutex::new(HashMap::new()),
@@ -589,13 +594,48 @@ impl Backend {
             .collect()
     }
 
+    fn smart_for_devices(&self, devices: &[DeviceDescriptor]) -> HashMap<String, SmartHealth> {
+        const SMART_TTL: Duration = Duration::from_secs(60);
+        let mut results = HashMap::new();
+        let mut to_query = Vec::new();
+        {
+            let cache = lock(&self.inner.smart_cache);
+            for d in devices {
+                if let Some((at, health)) = cache.get(&d.path) {
+                    if at.elapsed() < SMART_TTL {
+                        results.insert(d.path.clone(), health.clone());
+                        continue;
+                    }
+                }
+                to_query.push(d.path.clone());
+            }
+        }
+        if !to_query.is_empty() {
+            let fetched: Vec<(String, SmartHealth)> = std::thread::scope(|s| {
+                let handles: Vec<_> = to_query
+                    .iter()
+                    .map(|path| s.spawn(move || (path.clone(), read_smart_health(path))))
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            let now = Instant::now();
+            let mut cache = lock(&self.inner.smart_cache);
+            for (path, health) in fetched {
+                cache.insert(path.clone(), (now, health.clone()));
+                results.insert(path, health);
+            }
+        }
+        results
+    }
+
     /// Physical drives (from the operating system) and every opened disk image.
     pub fn list_devices(&self) -> BridgeResult<Vec<DeviceInfo>> {
         let unlocked = lock(&self.inner.unlocked).clone();
-        let mut out: Vec<DeviceInfo> = self
-            .refresh_physical()
+        let physical = self.refresh_physical();
+        let smart = self.smart_for_devices(&physical);
+        let mut out: Vec<DeviceInfo> = physical
             .iter()
-            .map(convert::physical_device)
+            .map(|d| convert::physical_device(d, smart.get(&d.path)))
             .collect();
         for d in &mut out {
             for p in &mut d.partitions {
@@ -1568,11 +1608,11 @@ impl Backend {
         ctx: &RecoveryContext,
         e: &SessionEntry,
         kind: PreviewKind,
-        status: ContentStatus,
+        status: EngineContentStatus,
         url: &dyn Fn(&str) -> String,
     ) -> PreviewPayload {
         let ext = e.extension.clone().unwrap_or_default();
-        if status == ContentStatus::ZeroedTrim {
+        if status == EngineContentStatus::ZeroedTrim {
             return PreviewPayload::None {
                 reason: "This file's blocks read back as zeros: the drive erased them after the \
                          file was deleted (TRIM). Its name and details are known, but its \
@@ -1585,7 +1625,7 @@ impl Backend {
                 reason: "This file is empty.".into(),
             };
         }
-        if status == ContentStatus::HeaderMismatch && kind != PreviewKind::None {
+        if status == EngineContentStatus::HeaderMismatch && kind != PreviewKind::None {
             return PreviewPayload::None {
                 reason: format!(
                     "The data where this file was no longer looks like a .{ext} file; its \
@@ -1793,7 +1833,7 @@ impl Backend {
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
         let (e, d) = self.details(&h, &view, id)?;
         let vol = self.view_vol(&h, &view);
-        let lost = d.content_status == Some(ContentStatus::ZeroedTrim);
+        let lost = d.content_status == Some(EngineContentStatus::ZeroedTrim);
         let state = |sparse: bool| {
             if sparse {
                 ExtentState::Sparse
@@ -1813,7 +1853,7 @@ impl Backend {
                 logical_offset: 0,
                 physical_offset: vol.target_offset.saturating_add(c.offset),
                 length: e.size,
-                state: if d.content_status == Some(ContentStatus::Verified) {
+                state: if d.content_status == Some(EngineContentStatus::Verified) {
                     ExtentState::Intact
                 } else {
                     ExtentState::Unknown
@@ -2046,7 +2086,7 @@ impl Backend {
                 let damaged = matches!(
                     e.health,
                     bib_fs::RecoveryHealth::Partial { .. } | bib_fs::RecoveryHealth::Overwritten
-                ) || d.content_status == Some(ContentStatus::ZeroedTrim);
+                ) || d.content_status == Some(EngineContentStatus::ZeroedTrim);
                 if damaged && !plan.include_partial && e.kind == EntryKind::File {
                     p.skipped += 1;
                 } else {
@@ -2064,7 +2104,7 @@ impl Backend {
                 deleted_only: false,
                 set_times: plan.preserve_timestamps,
                 stop_flag: Arc::clone(stop),
-                write_manifest: true,
+                write_manifest: plan.write_manifest,
             };
             let mut last = Instant::now();
             let sink = &self.inner.sink;

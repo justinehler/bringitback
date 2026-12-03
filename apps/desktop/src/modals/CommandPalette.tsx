@@ -176,7 +176,7 @@ function usePaletteItems(q: string, close: () => void): Item[] {
             <>
               <span className="truncate font-mono">{displayPath(s.entries, e)}</span>
               <span className="font-mono">{formatBytes(e.size)}</span>
-              <HealthBadge health={e.health} compact />
+              <HealthBadge health={e.health} contentStatus={e.contentStatus} compact />
             </>
           ) : (
             <span className="truncate font-mono">{displayPath(s.entries, e)}</span>

@@ -1,15 +1,20 @@
 //! Engine types -> wire models (`models.rs`).
 
 use bib_engine::{
-    ContentStatus, EntryCategory, EntryDetails, SessionEntry, SourceInfo, VolumeInfo,
+    ContentStatus as EngineContentStatus, EntryCategory, EntryDetails, SessionEntry, SourceInfo,
+    VolumeInfo,
 };
 use bib_fs::{EntryKind, EntrySource, FilesystemKind as EngineFs, ProbeResult, RecoveryHealth};
-use bib_io::{BusType, DeviceDescriptor, DevicePartition};
+use bib_io::{
+    BusType, DeviceDescriptor, DevicePartition, SmartHealth, SmartStatus as IoSmartStatus,
+};
 use serde_json::Value;
 
+use crate::models::ContentStatus as WireContentStatus;
 use crate::models::EntryKind as EntryKind2;
 use crate::models::EntrySource as EntrySource2;
 use crate::models::RecoveryHealth as RecoveryHealth2;
+use crate::models::SmartStatus as WireSmartStatus;
 use crate::models::*;
 
 /* ---------------------------------- time ---------------------------------- */
@@ -58,6 +63,7 @@ pub fn fs_kind(k: EngineFs) -> FilesystemKind {
         EngineFs::Fat12 | EngineFs::Fat16 | EngineFs::Fat32 => FilesystemKind::Fat32,
         EngineFs::Ext2 | EngineFs::Ext3 | EngineFs::Ext4 => FilesystemKind::Ext4,
         EngineFs::Btrfs => FilesystemKind::Btrfs,
+        EngineFs::Xfs => FilesystemKind::Xfs,
         _ => FilesystemKind::Unknown,
     }
 }
@@ -79,6 +85,8 @@ pub fn fs_from_os_name(name: &str) -> FilesystemKind {
         FilesystemKind::Ext4
     } else if n.contains("btrfs") {
         FilesystemKind::Btrfs
+    } else if n.contains("xfs") {
+        FilesystemKind::Xfs
     } else {
         FilesystemKind::Unknown
     }
@@ -92,7 +100,7 @@ fn encryption_kind(fs: EngineFs, scheme: &str) -> EncryptionKind {
         EncryptionKind::Bitlocker
     } else if matches!(
         fs,
-        EngineFs::Ext2 | EngineFs::Ext3 | EngineFs::Ext4 | EngineFs::Btrfs
+        EngineFs::Ext2 | EngineFs::Ext3 | EngineFs::Ext4 | EngineFs::Btrfs | EngineFs::Xfs
     ) {
         EncryptionKind::Luks
     } else {
@@ -193,8 +201,41 @@ pub fn image_advisory() -> Advisory {
     }
 }
 
+pub fn smart_advisory(h: &SmartHealth) -> Advisory {
+    Advisory {
+        code: AdvisoryCode::SmartWarning,
+        level: AdvisoryLevel::Caution,
+        title: if h.status == IoSmartStatus::Failing {
+            "Drive is failing — image this drive first".into()
+        } else {
+            "Drive health warning — image this drive first".into()
+        },
+        body: h.summary.clone(),
+    }
+}
+
+pub fn smart_info(h: &SmartHealth) -> Option<SmartInfo> {
+    let status = match h.status {
+        IoSmartStatus::Healthy => WireSmartStatus::Healthy,
+        IoSmartStatus::Warning => WireSmartStatus::Warning,
+        IoSmartStatus::Failing => WireSmartStatus::Failing,
+        IoSmartStatus::Unknown => WireSmartStatus::Unknown,
+    };
+    if status == WireSmartStatus::Unknown && h.temperature_c.is_none() && h.power_on_hours.is_none()
+    {
+        return None;
+    }
+    Some(SmartInfo {
+        status,
+        recommend_image_first: h.recommend_image_first,
+        temperature_c: h.temperature_c,
+        power_on_hours: h.power_on_hours,
+        summary: h.summary.clone(),
+    })
+}
+
 /// A physical drive reported by the operating system.
-pub fn physical_device(d: &DeviceDescriptor) -> DeviceInfo {
+pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> DeviceInfo {
     let is_system = d
         .partitions
         .iter()
@@ -205,6 +246,9 @@ pub fn physical_device(d: &DeviceDescriptor) -> DeviceInfo {
         .map(|p| os_partition(d, p, is_system))
         .collect();
     let mut advisories = Vec::new();
+    if let Some(h) = smart.filter(|h| h.recommend_image_first) {
+        advisories.push(smart_advisory(h));
+    }
     if d.trim_likely {
         advisories.push(trim_advisory());
     }
@@ -233,6 +277,7 @@ pub fn physical_device(d: &DeviceDescriptor) -> DeviceInfo {
             supported: d.is_ssd,
             enabled: d.trim_likely,
         },
+        smart: smart.and_then(smart_info),
         partitions,
         advisories,
         image_path: None,
@@ -390,6 +435,7 @@ pub fn image_device(id: &str, info: &SourceInfo, unlocked: &dyn Fn(&str) -> bool
             supported: false,
             enabled: false,
         },
+        smart: None,
         partitions,
         advisories: vec![image_advisory()],
         image_path: Some(info.path.clone()),
@@ -494,12 +540,21 @@ pub fn mime_type(ext: Option<&str>) -> &'static str {
     }
 }
 
+fn content_status(s: Option<EngineContentStatus>) -> Option<WireContentStatus> {
+    match s? {
+        EngineContentStatus::Verified => Some(WireContentStatus::Verified),
+        EngineContentStatus::HeaderMismatch => Some(WireContentStatus::HeaderMismatch),
+        EngineContentStatus::ZeroedTrim => Some(WireContentStatus::ZeroedTrim),
+        EngineContentStatus::Unchecked => None,
+    }
+}
+
 fn health(
     h: &RecoveryHealth,
     deleted: bool,
-    status: Option<ContentStatus>,
+    status: Option<EngineContentStatus>,
 ) -> (RecoveryHealth2, f64) {
-    if status == Some(ContentStatus::ZeroedTrim) {
+    if status == Some(EngineContentStatus::ZeroedTrim) {
         return (RecoveryHealth2::Overwritten, 0.0);
     }
     match h {
@@ -512,7 +567,7 @@ fn health(
         RecoveryHealth::Unknown if !deleted => (RecoveryHealth2::Intact, 1.0),
         RecoveryHealth::Unknown => (
             RecoveryHealth2::Unknown,
-            if status == Some(ContentStatus::Verified) {
+            if status == Some(EngineContentStatus::Verified) {
                 0.9
             } else {
                 0.5
@@ -697,6 +752,11 @@ pub fn fs_meta(e: &SessionEntry, d: &EntryDetails, vol: VolumeCtx, parent_inode:
             },
             generation: u64_of(m, "transid").unwrap_or(0),
         },
+        EngineFs::Xfs => FsMeta::Xfs {
+            inode,
+            parent_inode,
+            ag_number: u64_of(m, "ag").and_then(|v| u32::try_from(v).ok()),
+        },
         _ => FsMeta::Raw {
             signature: "metadata".into(),
             offset: 0,
@@ -764,6 +824,7 @@ pub fn fs_entry(
         deleted_at: deleted_at(e, d),
         deleted: e.deleted,
         health,
+        content_status: content_status(d.content_status),
         recoverable,
         source: entry_source(e, d, vol),
         preview: preview_kind(e.kind, e.extension.as_deref()),
@@ -813,6 +874,7 @@ mod tests {
         assert_eq!(fs_from_os_name("ext4"), FilesystemKind::Ext4);
         assert_eq!(fs_from_os_name("NTFS"), FilesystemKind::Ntfs);
         assert_eq!(fs_from_os_name("btrfs"), FilesystemKind::Btrfs);
+        assert_eq!(fs_from_os_name("xfs"), FilesystemKind::Xfs);
         assert_eq!(fs_from_os_name("swap"), FilesystemKind::Unknown);
     }
 }

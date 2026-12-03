@@ -177,6 +177,12 @@ function metaRows(m: FsMeta): Array<[string, string]> {
         ["Subvolume", m.subvolume],
         ["Generation", m.generation.toLocaleString("en-US")],
       ];
+    case "xfs":
+      return [
+        ["Inode", m.inode.toLocaleString("en-US")],
+        ["Parent inode", m.parentInode.toLocaleString("en-US")],
+        ...(m.agNumber !== undefined ? ([["Allocation group", String(m.agNumber)]] as Array<[string, string]>) : []),
+      ];
     case "raw":
       return [
         ["Signature", m.signature],
@@ -193,6 +199,17 @@ function MetaTable({ entry }: { entry: FsEntry }) {
   if (s.tier === "snapshot") rows.push(["Found in", s.name]);
   if (s.tier === "carved") rows.push(["Carve confidence", s.confidence]);
   rows.push(["Logical size", `${entry.size.toLocaleString("en-US")} bytes`]);
+  if (entry.contentStatus) {
+    const statusText =
+      entry.contentStatus === "verified"
+        ? "Verified"
+        : entry.contentStatus === "zeroedTrim"
+          ? "Zeroed (TRIM)"
+          : entry.contentStatus === "headerMismatch"
+            ? "Header mismatch"
+            : "Unreadable";
+    rows.push(["Content check", statusText]);
+  }
   if (entry.health !== "intact") rows.push(["Recoverable", `${Math.round(entry.recoverable * 100)}%`]);
   return (
     <dl className="grid grid-cols-[minmax(110px,auto)_1fr] overflow-hidden rounded-[8px] border border-line text-[12px]">

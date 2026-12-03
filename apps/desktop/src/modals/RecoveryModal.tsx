@@ -24,6 +24,7 @@ export function RecoveryModal() {
   const [hierarchy, setHierarchy] = useState(true);
   const [timestamps, setTimestamps] = useState(true);
   const [includePartial, setIncludePartial] = useState(true);
+  const [writeManifest, setWriteManifest] = useState(true);
   const [progress, setProgress] = useState<RecoveryProgress | null>(null);
   const [starting, setStarting] = useState(false);
   const unsub = useRef<Unsubscribe | null>(null);
@@ -101,6 +102,7 @@ export function RecoveryModal() {
         preserveHierarchy: hierarchy,
         preserveTimestamps: timestamps,
         includePartial,
+        writeManifest,
       });
       unsub.current = await bridge().onRecoveryProgress(jobId, setProgress);
       setProgress({ jobId, state: "running", filesDone: 0, filesTotal: recoverIds.length, bytesDone: 0, bytesTotal: stats.bytes, currentFile: null, recovered: 0, partial: 0, skipped: 0, failed: [], destination: dest.path });
@@ -246,6 +248,7 @@ export function RecoveryModal() {
             <Switch checked={hierarchy} onChange={setHierarchy} label="Keep folder structure" />
             <Switch checked={timestamps} onChange={setTimestamps} label="Keep original dates" />
             <Switch checked={includePartial} onChange={setIncludePartial} label="Include partial files" />
+            <Switch checked={writeManifest} onChange={setWriteManifest} label="Write SHA-256 manifest" description="Saves checksums and a recovery report in the output folder." />
           </section>
         </div>
       )}

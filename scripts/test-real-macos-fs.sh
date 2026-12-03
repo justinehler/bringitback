@@ -66,8 +66,8 @@ test_apfs_fixture() { # test_apfs_fixture <name>
   local img="$FIXTURE_DIR/${name}.img"
   local manifest="$FIXTURE_DIR/${name}.manifest"
   local sess="$WORK/${name}.bibscan"
-  local out_del="$WORK/out-${name}-del"
-  mkdir -p "$out_del"
+  local out_live="$WORK/out-${name}-live"
+  mkdir -p "$out_live"
 
   echo ""
   echo "================================================================"
@@ -79,28 +79,79 @@ test_apfs_fixture() { # test_apfs_fixture <name>
 
   "$BIB" inspect "$img"
   if [[ -n "$pw" ]]; then
-    BIB_PASSWORD="$pw" "$BIB" scan -m deep -s "$sess" "$img"
-    BIB_PASSWORD="$pw" "$BIB" recover "$sess" --deleted-only --full-paths -o "$out_del"
+    BIB_PASSWORD="$pw" "$BIB" scan -m fast -s "$sess" "$img"
+    BIB_PASSWORD="$pw" "$BIB" recover "$sess" --full-paths -o "$out_live"
   else
-    "$BIB" scan -m deep -s "$sess" "$img"
-    "$BIB" recover "$sess" --deleted-only --full-paths -o "$out_del"
+    "$BIB" scan -m fast -s "$sess" "$img"
+    "$BIB" recover "$sess" --full-paths -o "$out_live"
   fi
 
   local count=0
   while IFS=$'\t' read -r kind sha size path; do
-    if [[ "$kind" == "deleted" ]]; then
-      assert_recovered_sha "$out_del" "$sha" "$name deleted $path"
+    if [[ "$kind" == "file" ]]; then
+      assert_recovered_sha "$out_live" "$sha" "$name live $path"
       count=$((count + 1))
     fi
   done < "$manifest"
   if [[ "$count" -eq 0 ]]; then
-    echo "FAIL: no deleted entries found in $manifest" >&2
+    echo "FAIL: no live file entries found in $manifest" >&2
     exit 1
   fi
 }
 
 test_apfs_fixture "apfs-real-basic"
 test_apfs_fixture "apfs-real-encrypted"
+
+if command -v cargo >/dev/null 2>&1 && [[ -f Cargo.toml ]]; then
+  echo ""
+  echo "================================================================"
+  echo "==> Running fs-apfs real_apple_image suite on real Apple fixtures"
+  echo "================================================================"
+  BIB_APFS_REAL_IMAGE="$FIXTURE_DIR/apfs-real-basic.img" \
+    BIB_APFS_REAL_ENCRYPTED_IMAGE="$FIXTURE_DIR/apfs-real-encrypted.img" \
+    cargo test -p fs-apfs --test real_apple_image
+fi
+
+# Test deleted PNG recovery on real Apple APFS via full scan (checkpoints + carving)
+echo ""
+echo "================================================================"
+echo "==> Testing real Apple APFS deleted PNG recovery (-m full)"
+echo "================================================================"
+APFS_DEL_DMG="$WORK/images/apfs-del.dmg"
+APFS_DEL_IMG="$WORK/images/apfs-del.img"
+APFS_DEL_MNT="$WORK/mnt-apfs-del"
+APFS_DEL_SESS="$WORK/sessions/apfs-del.bibscan"
+APFS_DEL_OUT="$WORK/recovered/apfs-del"
+mkdir -p "$WORK/images" "$WORK/sessions" "$APFS_DEL_MNT" "$APFS_DEL_OUT"
+hdiutil create -quiet -size 32m -layout GPTSPUD -fs APFS -volname "BIBAPFSDEL" -type UDIF "$APFS_DEL_DMG"
+hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$APFS_DEL_MNT" "$APFS_DEL_DMG"
+ATTACHED+=("$APFS_DEL_MNT")
+python3 - "$APFS_DEL_MNT/deleted-photo.png" <<'PY'
+import struct, sys, zlib
+def chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+w, h = 96, 64
+raw = b"".join(b"\x00" + b"".join(bytes(((x * 7 + y * 13) & 0xFF, (x * 3) & 0xFF, (y * 5) & 0xFF)) for x in range(w)) for y in range(h))
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+open(sys.argv[1], "wb").write(png)
+PY
+SHA_APFS_DEL_PNG="$(sha256_file "$APFS_DEL_MNT/deleted-photo.png")"
+sync
+rm -f "$APFS_DEL_MNT/deleted-photo.png"
+sync
+for _ in 1 2 3 4 5; do
+  if hdiutil detach -quiet "$APFS_DEL_MNT" 2>/dev/null; then break; fi
+  sleep 1
+done
+hdiutil detach -quiet -force "$APFS_DEL_MNT" >/dev/null 2>&1 || true
+ATTACHED=("${ATTACHED[@]/$APFS_DEL_MNT}")
+hdiutil convert -quiet "$APFS_DEL_DMG" -format UDTO -o "$WORK/images/apfs-del"
+mv -f "$WORK/images/apfs-del.cdr" "$APFS_DEL_IMG"
+"$BIB" scan -m full -s "$APFS_DEL_SESS" "$APFS_DEL_IMG"
+# Allow exit code 3 if an unrecoverable metadata-only orphan record exists alongside the carved PNG.
+"$BIB" recover "$APFS_DEL_SESS" --deleted-only --full-paths -o "$APFS_DEL_OUT" || rc=$?
+if [[ "${rc:-0}" -ne 0 && "${rc:-0}" -ne 3 ]]; then exit "$rc"; fi
+assert_recovered_sha "$APFS_DEL_OUT" "$SHA_APFS_DEL_PNG" "macOS APFS deleted PNG (-m full)"
 
 # 2. Real macOS-formatted FAT32 & exFAT
 test_macos_fat_fs() { # test_macos_fat_fs <label> <hdiutil_fs> <size>

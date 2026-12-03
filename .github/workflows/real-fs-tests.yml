@@ -47,7 +47,7 @@ jobs:
         run: .\scripts\test-real-windows-fs.ps1 -BibPath target\release\bib.exe
 
   macos-kernel-fs:
-    name: Real macOS Kernel FS (APFS Plain + FileVault + exFAT/FAT32)
+    name: Real macOS Kernel FS (APFS Plain + FileVault + HFS+J + exFAT/FAT32)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

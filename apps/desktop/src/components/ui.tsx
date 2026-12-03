@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { Check, Minus, X } from "lucide-react";
-import type { FilesystemKind, RecoveryHealth } from "@/api/bridge";
+import type { ContentStatus, FilesystemKind, RecoveryHealth } from "@/api/bridge";
 import { FS_LABEL } from "@/lib/format";
 
 export function cx(...c: Array<string | false | null | undefined>) {
@@ -181,13 +181,14 @@ const HEALTH: Record<RecoveryHealth, { label: string; dot: string; text: string;
   unknown: { label: "Unknown", dot: "bg-subtle", text: "text-muted", bg: "bg-hover" },
 };
 
-export function HealthBadge({ health, compact }: { health: RecoveryHealth; compact?: boolean }) {
+export function HealthBadge({ health, contentStatus, compact }: { health: RecoveryHealth; contentStatus?: ContentStatus; compact?: boolean }) {
   const h = HEALTH[health];
-  if (compact) return <span className={cx("inline-block size-2 rounded-full", h.dot)} title={h.label} />;
+  const label = contentStatus === "zeroedTrim" ? "Zeroed (TRIM)" : h.label;
+  if (compact) return <span className={cx("inline-block size-2 rounded-full", h.dot)} title={label} />;
   return (
     <span className={cx("inline-flex h-5 items-center gap-1.5 rounded-full px-2 text-[11.5px] font-medium", h.bg, h.text)}>
       <span className={cx("size-1.5 rounded-full", h.dot)} />
-      {h.label}
+      {label}
     </span>
   );
 }
@@ -338,11 +339,11 @@ export function Modal({
   );
 }
 
-export function Callout({ tone, icon, title, children }: { tone: "caution" | "info" | "danger" | "success"; icon: ReactNode; title: ReactNode; children?: ReactNode }) {
+export function Callout({ tone, icon, title, action, children }: { tone: "caution" | "info" | "danger" | "success"; icon: ReactNode; title: ReactNode; action?: ReactNode; children?: ReactNode }) {
   return (
     <div
       className={cx(
-        "flex gap-2.5 rounded-[9px] border px-3 py-2.5",
+        "flex items-start gap-2.5 rounded-[9px] border px-3 py-2.5",
         tone === "caution" && "border-partial/25 bg-partial-soft",
         tone === "info" && "border-active/25 bg-active-soft",
         tone === "danger" && "border-overwritten/30 bg-overwritten-soft",
@@ -350,10 +351,11 @@ export function Callout({ tone, icon, title, children }: { tone: "caution" | "in
       )}
     >
       <div className={cx("mt-px shrink-0", tone === "caution" && "text-partial", tone === "info" && "text-active", tone === "danger" && "text-overwritten", tone === "success" && "text-intact")}>{icon}</div>
-      <div className="min-w-0 text-[12.5px] leading-[1.5]">
+      <div className="min-w-0 flex-1 text-[12.5px] leading-[1.5]">
         <div className="font-semibold text-fg">{title}</div>
         {children && <div className="mt-0.5 text-muted">{children}</div>}
       </div>
+      {action && <div className="shrink-0 self-center">{action}</div>}
     </div>
   );
 }

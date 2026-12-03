@@ -92,6 +92,9 @@ function DeviceCard({ device }: { device: DeviceInfo }) {
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="truncate text-[14px] font-semibold tracking-[-0.01em]">{device.name}</h3>
+            {device.smart?.recommendImageFirst && (
+              <Tag tone="caution">{device.smart.status === "failing" ? "Drive failing" : "SMART warning"}</Tag>
+            )}
             {device.trim.enabled && <Tag tone="caution">TRIM on</Tag>}
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[12px] text-muted">
@@ -124,7 +127,19 @@ function DeviceCard({ device }: { device: DeviceInfo }) {
       {device.advisories.length > 0 && (
         <div className="flex flex-col gap-2 px-4 pb-3">
           {device.advisories.map((a) => (
-            <Callout key={a.code} tone={a.level === "caution" ? "caution" : "info"} icon={a.level === "caution" ? <ShieldAlert size={15} /> : <Info size={15} />} title={a.title}>
+            <Callout
+              key={a.code}
+              tone={a.code === "smartWarning" && device.smart?.status === "failing" ? "danger" : a.level === "caution" ? "caution" : "info"}
+              icon={a.level === "caution" ? <ShieldAlert size={15} /> : <Info size={15} />}
+              title={a.title}
+              action={
+                a.code === "smartWarning" && device.media !== "image" ? (
+                  <Button size="sm" variant="secondary" icon={<HardDriveDownload size={13} />} onClick={() => setImagerOpen(true, device.id)}>
+                    Image first
+                  </Button>
+                ) : undefined
+              }
+            >
               {a.body}
             </Callout>
           ))}

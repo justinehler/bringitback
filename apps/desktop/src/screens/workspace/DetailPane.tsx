@@ -174,11 +174,19 @@ function FilePreview({ entry }: { entry: FsEntry }) {
       {entry.health === "partial" && (
         <Callout tone="caution" icon={<AlertTriangle size={15} />} title={`Partially overwritten (${pct}% intact)`} />
       )}
-      {entry.health === "overwritten" && (
+      {entry.contentStatus === "zeroedTrim" ? (
+        <Callout tone="danger" icon={<ShieldAlert size={15} />} title="Zeroed by TRIM">
+          The SSD erased this file's blocks after deletion. Its data reads back as zeros and can't be recovered.
+        </Callout>
+      ) : entry.health === "overwritten" ? (
         <Callout tone="danger" icon={<ShieldAlert size={15} />} title="Overwritten">
           File data has been replaced.
         </Callout>
-      )}
+      ) : entry.contentStatus === "headerMismatch" ? (
+        <Callout tone="caution" icon={<AlertTriangle size={15} />} title="Header doesn't match file type">
+          Starting bytes don't match this format. Blocks may have been reused.
+        </Callout>
+      ) : null}
 
       {error ? (
         <div className="rounded-[9px] border border-line px-4 py-6 text-center text-[12.5px] text-muted">{error}</div>
@@ -205,7 +213,7 @@ function FilePreview({ entry }: { entry: FsEntry }) {
 
       <Facts
         rows={[
-          ["Status", <HealthBadge key="h" health={entry.health} />],
+          ["Status", <HealthBadge key="h" health={entry.health} contentStatus={entry.contentStatus} />],
           ["Size", formatBytes(entry.size)],
           ["Modified", formatDateTime(entry.modified)],
           ...(entry.created && entry.created !== entry.modified ? ([["Created", formatDateTime(entry.created)]] as Array<[string, React.ReactNode]>) : []),

@@ -79,5 +79,6 @@ export const FS_LABEL: Record<string, string> = {
   fat32: "FAT32",
   ext4: "ext4",
   btrfs: "Btrfs",
+  xfs: "XFS",
   unknown: "Unknown",
 };

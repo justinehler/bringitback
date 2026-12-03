@@ -340,6 +340,7 @@ fn open_scan_preview_hex_recover_save_and_reload() {
     let trimmed = find(&entries, "trimmed.jpg");
     assert!(trimmed.deleted);
     assert_eq!(trimmed.health, RecoveryHealth::Overwritten);
+    assert_eq!(trimmed.content_status, Some(ContentStatus::ZeroedTrim));
     assert_eq!(trimmed.recoverable, 0.0);
     let notes = find(&entries, "notes.md");
     assert_eq!(notes.preview, PreviewKind::Text);
@@ -525,6 +526,7 @@ fn open_scan_preview_hex_recover_save_and_reload() {
         preserve_hierarchy: false,
         preserve_timestamps: true,
         include_partial,
+        write_manifest: true,
     };
     let err = b
         .start_recovery(plan(
@@ -674,6 +676,7 @@ fn checkpoints_switch_the_visible_tree() {
             preserve_hierarchy: true,
             preserve_timestamps: false,
             include_partial: true,
+            write_manifest: true,
         })
         .unwrap();
     let fin = wait_job(&s.sink.recovery, |p: &RecoveryProgress| {

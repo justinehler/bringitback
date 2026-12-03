@@ -6,7 +6,7 @@
  * exact up to 2^53 bytes (8 PiB), which covers every device we can address.
  */
 
-export type FilesystemKind = "apfs" | "hfsplus" | "ntfs" | "exfat" | "fat32" | "ext4" | "btrfs" | "unknown";
+export type FilesystemKind = "apfs" | "hfsplus" | "ntfs" | "exfat" | "fat32" | "ext4" | "btrfs" | "xfs" | "unknown";
 
 export type MediaKind = "ssd" | "hdd" | "flash" | "image";
 export type BusKind = "usb" | "thunderbolt" | "nvme" | "sata" | "sd" | "image";
@@ -49,6 +49,16 @@ export interface PartitionInfo {
   advisories: Advisory[];
 }
 
+export type SmartStatus = "healthy" | "warning" | "failing" | "unknown";
+
+export interface SmartInfo {
+  status: SmartStatus;
+  recommendImageFirst: boolean;
+  temperatureC?: number;
+  powerOnHours?: number;
+  summary: string;
+}
+
 export interface DeviceInfo {
   id: string;
   name: string;
@@ -64,6 +74,7 @@ export interface DeviceInfo {
   isRemovable: boolean;
   isSystem: boolean;
   trim: { supported: boolean; enabled: boolean };
+  smart?: SmartInfo;
   partitions: PartitionInfo[];
   advisories: Advisory[];
   /** Set for disk images opened from a file. */
@@ -146,7 +157,10 @@ export type FsMeta =
   | { fs: "fat32"; firstCluster: number }
   | { fs: "ext4"; inode: number; parentInode: number; generation: number; extentsFlag: boolean }
   | { fs: "btrfs"; inode: number; subvolume: string; generation: number }
+  | { fs: "xfs"; inode: number; parentInode: number; agNumber?: number }
   | { fs: "raw"; signature: string; offset: number };
+
+export type ContentStatus = "verified" | "headerMismatch" | "zeroedTrim" | "unreadable";
 
 export type PreviewKind = "image" | "text" | "pdf" | "video" | "audio" | "none";
 
@@ -163,6 +177,7 @@ export interface FsEntry {
   deletedAt: string | null;
   deleted: boolean;
   health: RecoveryHealth;
+  contentStatus?: ContentStatus;
   /** Estimated recoverable fraction 0..1 (1 for intact). */
   recoverable: number;
   source: EntrySource;
@@ -249,6 +264,7 @@ export interface RecoveryPlan {
   preserveHierarchy: boolean;
   preserveTimestamps: boolean;
   includePartial: boolean;
+  writeManifest?: boolean;
 }
 
 export interface RecoveryProgress {

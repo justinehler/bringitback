@@ -21,13 +21,17 @@ use std::process::ExitCode;
 
 use bib_engine::helper::{serve, HelperPolicy};
 use bib_engine::scanner::describe_target;
+use bib_engine::verify::verify_deleted;
 use bib_engine::{
     default_registry, export_entries, ConflictPolicy, EngineError, EngineEvent, EntryCategory,
     ExportOptions, RecoveryContext, ScanConfig, ScanMode, ScanSession, ScanStatus, Scanner,
     SessionEntry, SessionFilter, SortKey, Source, TargetChoice, UnlockCredentials,
 };
 use bib_fs::{EntryKind, EntrySource, RecoveryHealth};
-use bib_io::{BusType, DeviceDescriptor, DiskImager, ImagingOptions};
+use bib_io::{
+    read_smart_health, BusType, DeviceDescriptor, DiskImager, ImagingOptions, SmartHealth,
+    SmartStatus,
+};
 use bib_partitions::PartitionScheme;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -48,6 +52,9 @@ struct Cli {
 enum Cmd {
     /// List drives and partitions
     Devices {
+        /// Also query read-only SMART health for each drive
+        #[arg(long)]
+        smart: bool,
         /// JSON output
         #[arg(long)]
         json: bool,
@@ -171,6 +178,9 @@ struct ScanArgs {
     /// Start over instead of resuming an existing session
     #[arg(long)]
     new: bool,
+    /// Probe deleted files to detect TRIM-zeroed or overwritten blocks
+    #[arg(long)]
+    verify: bool,
     /// JSON output
     #[arg(long)]
     json: bool,
@@ -287,6 +297,9 @@ struct RecoverArgs {
     /// Allow writing to the source drive (unsafe)
     #[arg(long)]
     allow_same_device: bool,
+    /// Write recovery-manifest.sha256 and recovery-report.json to the output folder
+    #[arg(long)]
+    manifest: bool,
     #[command(flatten)]
     target: TargetArgs,
     #[command(flatten)]
@@ -324,7 +337,7 @@ type CliResult<T = ExitCode> = Result<T, EngineError>;
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.cmd {
-        Cmd::Devices { json } => devices(json),
+        Cmd::Devices { smart, json } => devices(smart, json),
         Cmd::Inspect { source, json } => inspect(&source, json),
         Cmd::Scan(a) => scan(a),
         Cmd::List(a) => list(a),
@@ -381,17 +394,49 @@ fn device_flags(d: &DeviceDescriptor) -> String {
     f.join(", ")
 }
 
-fn devices(json: bool) -> CliResult {
+#[derive(Serialize)]
+struct DeviceWithSmart<'a> {
+    #[serde(flatten)]
+    device: &'a DeviceDescriptor,
+    smart: SmartHealth,
+}
+
+fn smart_label(s: SmartStatus) -> &'static str {
+    match s {
+        SmartStatus::Healthy => "healthy",
+        SmartStatus::Warning => "WARNING",
+        SmartStatus::Failing => "FAILING",
+        SmartStatus::Unknown => "unavailable",
+    }
+}
+
+fn devices(smart: bool, json: bool) -> CliResult {
     let devs = bib_engine::list_devices()?;
+    let smart_map: Vec<Option<SmartHealth>> = if smart {
+        devs.iter()
+            .map(|d| Some(read_smart_health(&d.path)))
+            .collect()
+    } else {
+        vec![None; devs.len()]
+    };
     if json {
-        print_json(&devs)?;
+        if smart {
+            let enriched: Vec<DeviceWithSmart<'_>> = devs
+                .iter()
+                .zip(smart_map.into_iter().flatten())
+                .map(|(device, smart)| DeviceWithSmart { device, smart })
+                .collect();
+            print_json(&enriched)?;
+        } else {
+            print_json(&devs)?;
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if devs.is_empty() {
         println!("No drives found. Disk images can be opened directly: bib inspect <image>");
         return Ok(ExitCode::SUCCESS);
     }
-    for d in &devs {
+    for (d, sh) in devs.iter().zip(smart_map.iter()) {
         println!(
             "{:<22} {:>9}  {:<11} {}  ({})",
             d.path,
@@ -400,6 +445,15 @@ fn devices(json: bool) -> CliResult {
             d.name,
             device_flags(d)
         );
+        if let Some(h) = sh {
+            println!("  SMART: {} — {}", smart_label(h.status), h.summary);
+            if h.recommend_image_first {
+                println!(
+                    "  Recommend imaging first: bib image {} <image.img>",
+                    d.path
+                );
+            }
+        }
         for p in &d.partitions {
             let fs = p.fs_type.as_deref().unwrap_or("");
             let label = p
@@ -619,6 +673,8 @@ fn run_scan(
 struct ScanReport {
     summary: bib_engine::ScanSummary,
     stats: bib_engine::SessionStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified: Option<bib_engine::VerifyReport>,
 }
 
 fn scan(a: ScanArgs) -> CliResult {
@@ -631,15 +687,40 @@ fn scan(a: ScanArgs) -> CliResult {
         remove_session(&path)?;
     }
     let mut session = ScanSession::open_or_create(&path)?;
-    let config = a.target.config(a.unlock.credentials());
+    let creds = a.unlock.credentials();
+    let config = a.target.config(creds.clone());
     let summary = run_scan(&source, &config, &mut session, a.json)?;
+    let verified = if a.verify && summary.status == ScanStatus::Completed {
+        let reg = default_registry();
+        let ctx = RecoveryContext::with_source(&reg, session, source, creds.as_ref())?;
+        let r = verify_deleted(&ctx, 50_000, &|| false)?;
+        let stats = ctx.session().get_stats()?;
+        return finish_scan(a.json, &path, &config, summary, stats, Some(r));
+    } else {
+        None
+    };
     let stats = session.get_stats()?;
+    finish_scan(a.json, &path, &config, summary, stats, verified)
+}
+
+fn finish_scan(
+    json: bool,
+    path: &Path,
+    config: &ScanConfig,
+    summary: bib_engine::ScanSummary,
+    stats: bib_engine::SessionStats,
+    verified: Option<bib_engine::VerifyReport>,
+) -> CliResult {
     let code = match summary.status {
         ScanStatus::Completed => ExitCode::SUCCESS,
         _ => ExitCode::from(3),
     };
-    if a.json {
-        print_json(&ScanReport { summary, stats })?;
+    if json {
+        print_json(&ScanReport {
+            summary,
+            stats,
+            verified,
+        })?;
         return Ok(code);
     }
     let status = match summary.status {
@@ -661,6 +742,15 @@ fn scan(a: ScanArgs) -> CliResult {
             "  {} carved files, {} duplicates of files found by name",
             fmt::count(stats.carved_files),
             fmt::count(stats.carved_duplicates)
+        );
+    }
+    if let Some(v) = verified {
+        println!(
+            "  verified {} deleted: {} intact, {} zeroed (TRIM), {} mismatched",
+            fmt::count(v.checked),
+            fmt::count(v.verified),
+            fmt::count(v.zeroed),
+            fmt::count(v.mismatched)
         );
     }
     if let Some(e) = &summary.error {
@@ -830,6 +920,7 @@ fn recover(a: RecoverArgs) -> CliResult {
         allow_same_device: a.allow_same_device,
         preserve_paths,
         deleted_only: a.filter.deleted_only,
+        write_manifest: a.manifest,
         ..ExportOptions::default()
     };
     let mut progress = fmt::Progress::new(a.json);
@@ -863,6 +954,9 @@ fn recover(a: RecoverArgs) -> CliResult {
     );
     if !report.skipped.is_empty() {
         println!("  {} skipped", fmt::count(report.skipped.len() as u64));
+    }
+    if let Some(m) = &report.manifest_path {
+        println!("  manifest: {m}");
     }
     for e in report.errors.iter().take(20) {
         println!("  failed: {} — {}", e.path, e.reason);

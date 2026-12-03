@@ -17,6 +17,7 @@ pub enum FilesystemKind {
     Fat32,
     Ext4,
     Btrfs,
+    Xfs,
     Unknown,
 }
 
@@ -118,6 +119,27 @@ pub struct TrimInfo {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmartStatus {
+    Healthy,
+    Warning,
+    Failing,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartInfo {
+    pub status: SmartStatus,
+    pub recommend_image_first: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature_c: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_on_hours: Option<u64>,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
@@ -136,6 +158,8 @@ pub struct DeviceInfo {
     pub is_removable: bool,
     pub is_system: bool,
     pub trim: TrimInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smart: Option<SmartInfo>,
     pub partitions: Vec<PartitionInfo>,
     pub advisories: Vec<Advisory>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -354,10 +378,25 @@ pub enum FsMeta {
         subvolume: String,
         generation: u64,
     },
+    Xfs {
+        inode: u64,
+        parent_inode: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ag_number: Option<u32>,
+    },
     Raw {
         signature: String,
         offset: u64,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContentStatus {
+    Verified,
+    HeaderMismatch,
+    ZeroedTrim,
+    Unreadable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +438,8 @@ pub struct FsEntry {
     pub deleted_at: Option<String>,
     pub deleted: bool,
     pub health: RecoveryHealth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_status: Option<ContentStatus>,
     pub recoverable: f64,
     pub source: EntrySource,
     pub preview: PreviewKind,
@@ -550,6 +591,10 @@ pub enum ConflictStrategy {
     Overwrite,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryPlan {
@@ -560,6 +605,8 @@ pub struct RecoveryPlan {
     pub preserve_hierarchy: bool,
     pub preserve_timestamps: bool,
     pub include_partial: bool,
+    #[serde(default = "default_true")]
+    pub write_manifest: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
