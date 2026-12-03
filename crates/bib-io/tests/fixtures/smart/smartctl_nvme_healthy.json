@@ -1,0 +1,80 @@
+{
+  "json_format_version": [
+    1,
+    0
+  ],
+  "smartctl": {
+    "version": [
+      7,
+      4
+    ],
+    "pre_release": false,
+    "svn_revision": "5530",
+    "platform_info": "x86_64-linux-6.8.0-45-generic",
+    "build_info": "(local build)",
+    "argv": [
+      "smartctl",
+      "-j",
+      "-H",
+      "-A",
+      "/dev/nvme0"
+    ],
+    "drive_database_version": {
+      "string": "7.3/5528"
+    },
+    "exit_status": 0
+  },
+  "local_time": {
+    "time_t": 1764770000,
+    "asctime": "Wed Dec  3 12:33:20 2025 UTC"
+  },
+  "device": {
+    "name": "/dev/nvme0",
+    "info_name": "/dev/nvme0",
+    "type": "nvme",
+    "protocol": "NVMe"
+  },
+  "model_name": "Samsung SSD 980 PRO 1TB",
+  "serial_number": "S5GXNX0R000000X",
+  "firmware_version": "5B2QGXA7",
+  "smart_support": {
+    "available": true,
+    "enabled": true
+  },
+  "smart_status": {
+    "passed": true,
+    "nvme": {
+      "value": 0
+    }
+  },
+  "nvme_smart_health_information_log": {
+    "critical_warning": 0,
+    "temperature": 36,
+    "available_spare": 100,
+    "available_spare_threshold": 10,
+    "percentage_used": 2,
+    "data_units_read": 23456789,
+    "data_units_written": 34567890,
+    "host_reads": 345678901,
+    "host_writes": 456789012,
+    "controller_busy_time": 1234,
+    "power_cycles": 987,
+    "power_on_hours": 4321,
+    "unsafe_shutdowns": 45,
+    "media_errors": 0,
+    "num_err_log_entries": 0,
+    "warning_temp_time": 0,
+    "critical_comp_time": 0,
+    "temperature_sensors": [
+      36,
+      41
+    ]
+  },
+  "temperature": {
+    "current": 36
+  },
+  "power_cycle_count": 987,
+  "power_on_time": {
+    "hours": 4321
+  }
+}

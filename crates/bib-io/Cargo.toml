@@ -11,6 +11,15 @@ repository.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# Image formats: deflate/zlib (QCOW2, VMDK, DMG), XML plists (DMG, `diskutil`) and zstd
+# (QCOW2 compression type 1). All pure Rust.
+miniz_oxide.workspace = true
+plist = { version = "1.7", default-features = false }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Encoder used only to build LZFSE-compressed DMG test fixtures.
+lzfse_rust = "0.2"
 
 [lints]
 workspace = true

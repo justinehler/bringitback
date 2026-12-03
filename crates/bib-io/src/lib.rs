@@ -10,6 +10,10 @@
 //!   partition or image file, as shown to the user before a scan.
 //! - [`DiskImager`]: copies any [`BlockDevice`] to a raw image file with bad-sector
 //!   skipping, progress, cancellation and a JSON bad-sector map.
+//! - [`images`]: read-only virtual, backup and forensic image formats (split raw, VHD,
+//!   VHDX, QCOW2, VMDK, UDIF `.dmg`) and [`open_image_auto`].
+//! - [`smart`]: cross-platform SMART health ([`read_smart_health`]), so a failing drive
+//!   can be imaged before it is scanned.
 //!
 //! Errors are plain [`std::io::Error`]s, so drivers convert them with `?`.
 //! Nothing in this crate ever writes to a source device.
@@ -28,12 +32,16 @@
 pub mod descriptor;
 pub mod device;
 pub mod imager;
+pub mod images;
+pub mod smart;
 
 pub use descriptor::{BusType, DeviceDescriptor, DevicePartition};
 pub use device::{
     BlockDevice, FileBlockDevice, MemoryBlockDevice, SliceBlockDevice, TolerantBlockDevice,
 };
 pub use imager::{BadRange, DiskImager, ImagingOptions, ImagingProgress, ImagingReport};
+pub use images::{detect_image_format, open_device_auto, open_image, open_image_auto, ImageFormat};
+pub use smart::{read_smart_health, SmartHealth, SmartStatus};
 
 /// Result type of every [`BlockDevice`] operation.
 pub type Result<T, E = std::io::Error> = std::result::Result<T, E>;

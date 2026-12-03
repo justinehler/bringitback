@@ -1,0 +1,37 @@
+{
+  "json_format_version": [
+    1,
+    0
+  ],
+  "smartctl": {
+    "version": [
+      7,
+      4
+    ],
+    "pre_release": false,
+    "svn_revision": "5530",
+    "platform_info": "x86_64-linux-6.8.0-45-generic",
+    "build_info": "(local build)",
+    "argv": [
+      "smartctl",
+      "-j",
+      "-H",
+      "-A",
+      "/dev/nvme1n1"
+    ],
+    "drive_database_version": {
+      "string": "7.3/5528"
+    },
+    "exit_status": 2,
+    "messages": [
+      {
+        "string": "Smartctl open device: /dev/nvme1n1 failed: Permission denied",
+        "severity": "error"
+      }
+    ]
+  },
+  "local_time": {
+    "time_t": 1764770000,
+    "asctime": "Wed Dec  3 12:33:20 2025 UTC"
+  }
+}
