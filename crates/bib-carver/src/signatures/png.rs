@@ -16,7 +16,7 @@ impl Detector for Png {
         SignatureKind::Png
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(&[0x89])
     }
 

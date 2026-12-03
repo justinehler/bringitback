@@ -26,7 +26,7 @@ impl Detector for Ogg {
         SignatureKind::Ogg
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"O")
     }
 

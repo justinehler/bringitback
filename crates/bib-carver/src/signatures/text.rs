@@ -24,7 +24,7 @@ impl Detector for Text {
         SignatureKind::Text
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Any
     }
 

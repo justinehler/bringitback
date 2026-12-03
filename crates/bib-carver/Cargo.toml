@@ -12,6 +12,7 @@ repository.workspace = true
 [dependencies]
 bib-io.workspace = true
 memchr.workspace = true
+miniz_oxide.workspace = true
 
 [dev-dependencies]
 bib-io.workspace = true

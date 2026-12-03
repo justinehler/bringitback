@@ -13,7 +13,7 @@ impl Detector for Sqlite {
         SignatureKind::Sqlite
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"S")
     }
 

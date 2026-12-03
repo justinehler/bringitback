@@ -51,6 +51,38 @@ let summary = Carver::new().carve_stream(
 
 Enable the text heuristic by adding `FileCategory::Text` to `CarveConfig::enabled_categories`.
 
+## Pro Pack
+
+Analysis tools that work on carved hits, recovered files or whole devices. All of them read through `ReadAt`,
+bound every length they trust, and never panic on hostile input.
+
+| Module | Entry point | What it does |
+| --- | --- | --- |
+| `raw_thumb` | `extract_raw_preview(reader, max_bytes)` | Largest valid embedded JPEG from CR2, NEF, ARW, DNG, ORF, PEF, RW2 (IFD0/SubIFD/EXIF walk: `0x0201`/`0x0202`, JPEG strips, `JpgFromRaw`), CR3 (`PRVW`/`THMB` boxes, JPEG tracks) and RAF (offsets at 84/88). Lossless sensor JPEG is rejected; the result is trimmed to `FF D9`. |
+| `archive_peek` | `peek_archive(reader, max_entries)` | Entry names, sizes and directories of ZIP (central directory incl. ZIP64, or local headers when the end was lost), OOXML/iWork/EPUB detection, TAR (USTAR, GNU long names, PAX) and TAR.GZ (streaming `miniz_oxide`). |
+| `sqlite_carve` | `carve_sqlite_deleted(db, wal, max_records)` | Deleted rows from freeblocks (rebuilding the 4 clobbered header bytes from the schema), unallocated space, freelist trunk/leaf pages, orphan pages, and superseded `-wal` frames; maps pages to tables via `sqlite_master`, applies column affinity, and drops stale copies of live rows. |
+| `search` | `search_raw(reader, query, opts, on_hit)` | Streaming UTF-8 / UTF-16LE / UTF-16BE (optionally case-insensitive) and hex search with chunk-overlap, `memchr` anchoring, cancellation, hit caps, context bytes and bad-sector tolerance. |
+| `custom_rules` | `compile_custom_rules(toml)` -> `CarveConfig::custom_rules` | User signatures in TOML (`header_hex` with `??` wildcards, `header_offset`, `footer_hex`, `max_size`, category, MIME) carved by the normal engine as `SignatureKind::Custom`. |
+| `camera_video` | `scan_camera_videos(reader, opts)` | Rebuilds MP4/MOV files whose clusters were interleaved with `.LRV` proxies and other files (GoPro, DJI, Sony, Canon): pairs detached `moov`s with their `ftyp`, then places each cluster by verifying H.264/HEVC NAL framing (or MJPEG sample starts) against the `stco`/`co64`/`stsz`/`stsc` layout, auto-detecting the cluster size. Output is a segment list readable via `read_reassembled_range`, `ReassembledReader` or `export_reassembled`, byte-identical to the original file. |
+
+Confidence in `camera_video` is deliberately conservative: `High` means every video sample was verified and
+every fragment boundary was pinned by verified structure. A lone cluster that sits entirely inside one NAL unit
+between two fragment boundaries cannot be placed by structure alone; such files are still completed but reported
+as `Medium`.
+
+```toml
+[[rule]]
+name        = "Example CAD drawing"
+extension   = "cadx"
+category    = "document"
+mime_type   = "application/x-example-cad"
+header_hex  = "43 41 44 58 ?? 00 0D 0A"
+footer_hex  = "45 4E 44 43 41 44 58 21"
+max_size    = "256 MiB"
+```
+
+The SQLite fixtures in `tests/fixtures/` are real databases produced by `tests/fixtures/make_sqlite_fixtures.py`.
+
 ## Workspace integration
 
 `bib-carver` is a member of the BringItBack workspace. Any `bib_io::BlockDevice` can be carved directly:

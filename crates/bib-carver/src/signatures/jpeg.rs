@@ -17,7 +17,7 @@ impl Detector for Jpeg {
         SignatureKind::Jpeg
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(&[0xFF])
     }
 

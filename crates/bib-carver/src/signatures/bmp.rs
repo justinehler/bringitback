@@ -14,7 +14,7 @@ impl Detector for Bmp {
         SignatureKind::Bmp
     }
 
-    fn lead(&self) -> Lead {
+    fn lead(&self) -> Lead<'_> {
         Lead::Bytes(b"B")
     }
 
