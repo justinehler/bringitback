@@ -66,6 +66,6 @@ Set `BIB_REQUIRE_REAL_IMAGE=1` to fail if the fixture is absent (enabled automat
 
 Tagging `v*` triggers `.github/workflows/release.yml`, building installers and standalone CLI archives for **macOS** (universal `.dmg`), **Windows** (`.exe` / `.msi`), and **Linux** (`.deb`, `.rpm`, `.tar.gz`), along with SHA-256 `checksums.txt`.
 
-## License
+## License & Brand
 
-[MIT](LICENSE)
+The source code is licensed under the [MIT License](LICENSE). The **BringItBack** name and lifebuoy-drive logo in `assets/brand/` are copyright Justin Ehler and identify official releases from this repository — forks and modified distributions should use their own name and branding.

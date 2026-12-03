@@ -75,8 +75,13 @@ PY
 # Assert that at least one file under $1 has exact SHA-256 $2 (and print its path)
 assert_recovered_sha() { # assert_recovered_sha <dir> <expected_sha> <label>
   local dir="$1" expected="$2" label="$3"
-  local match
-  match="$(find "$dir" -type f -print0 | xargs -0 -r sha256sum | awk -v s="$expected" '$1 == s {print $2; exit}')"
+  local match="" f
+  while IFS= read -r -d '' f; do
+    if [[ "$(sha256_file "$f")" == "$expected" ]]; then
+      match="$f"
+      break
+    fi
+  done < <(find "$dir" -type f -print0)
   if [[ -z "$match" ]]; then
     echo "FAIL [$label]: expected SHA-256 $expected not found in $dir" >&2
     echo "Files recovered in $dir:" >&2

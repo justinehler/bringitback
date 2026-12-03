@@ -113,7 +113,13 @@ function Assert-RecoveredSha {
     Write-Host "FAIL [$Label]: expected SHA-256 $ExpectedSha not found in $Dir"
     Write-Host "Recovered files:"
     foreach ($f in $files) {
-        Write-Host ("  " + $f.FullName + " (" + $f.Length + " bytes)")
+        $fh = Get-Sha256 $f.FullName
+        Write-Host ("  " + $f.FullName + " (" + $f.Length + " bytes, sha256=" + $fh + ")")
+        if ($f.Length -le 256) {
+            $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
+            $hex = ($bytes | ForEach-Object { $_.ToString("x2") }) -join " "
+            Write-Host ("    hex: " + $hex)
+        }
     }
     throw "Recovery assertion failed for $Label"
 }
