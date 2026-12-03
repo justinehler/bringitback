@@ -8,7 +8,8 @@
 
 <p align="center">
   <strong>Free, open-source file and partition recovery for macOS, Windows, and Linux.</strong><br>
-  MIT licensed · Strictly read-only · Safe Rust core · Desktop app &amp; CLI
+  MIT licensed · Strictly read-only · Safe Rust core · Desktop app &amp; CLI<br>
+  <a href="https://ehler.ca/BringItBack">ehler.ca/BringItBack</a>
 </p>
 
 ---

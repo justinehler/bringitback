@@ -185,10 +185,24 @@ function Test-WindowsFs {
     Copy-Item $delLarge (Join-Path $root "Trash\deleted-payload.bin")
     Copy-Item $delPng (Join-Path $root "Media\deleted-photo.png")
 
+    # Flush Windows Cache Manager to the VHD (detach & re-attach guarantees all file
+    # data and resident MFT attributes actually hit disk before deletion, just like real
+    # files deleted after being saved).
+    Write-VolumeCache -DriveLetter $letter
+    Detach-VhdSafe $vhd
+    Start-Sleep -Milliseconds 300
+    Invoke-Diskpart @(
+        "select vdisk file=`"$vhd`"",
+        "attach vdisk",
+        "select partition 1",
+        "assign letter=$letter"
+    ) | Out-Null
+
     # Delete target files through the real Windows kernel
     Remove-Item -Force (Join-Path $root "Documents\deleted-note.txt")
     Remove-Item -Force (Join-Path $root "Trash\deleted-payload.bin")
     Remove-Item -Force (Join-Path $root "Media\deleted-photo.png")
+    Write-VolumeCache -DriveLetter $letter
 
     Detach-VhdSafe $vhd
     Start-Sleep -Milliseconds 500

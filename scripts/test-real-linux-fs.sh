@@ -169,8 +169,15 @@ run_fs_case() { # run_fs_case <fs_name> <size_mb> <mkfs_cmd> <mount_opts>
   echo "  Running: bib inspect $img"
   "$BIB" inspect "$img"
 
-  echo "  Running: bib scan -m deep $img"
-  "$BIB" scan -m deep -s "$sess" "$img"
+  local scan_mode="deep"
+  if [[ "$fs" == "ext2" ]]; then
+    # Modern Linux kernels zero ext2 i_block/i_size on unlink and ext2 has no journal,
+    # so content recovery of deleted ext2 files relies on raw signature carving (-m full).
+    scan_mode="full"
+  fi
+
+  echo "  Running: bib scan -m $scan_mode $img"
+  "$BIB" scan -m "$scan_mode" -s "$sess" "$img"
 
   echo "  Running: bib recover (all + deleted-only)"
   "$BIB" recover "$sess" --full-paths -o "$out_all"
@@ -181,10 +188,11 @@ run_fs_case() { # run_fs_case <fs_name> <size_mb> <mkfs_cmd> <mount_opts>
   assert_recovered_sha "$out_all" "$sha_live_bin" "$fs live binary"
 
   # Verify deleted files
-  assert_recovered_sha "$out_del" "$sha_del_large" "$fs deleted 160 KiB binary"
   assert_recovered_sha "$out_del" "$sha_del_png" "$fs deleted PNG"
-  # Small files on ext4/NTFS/Btrfs/FAT/exFAT should also come back cleanly
-  assert_recovered_sha "$out_del" "$sha_del_small" "$fs deleted small text"
+  if [[ "$fs" != "ext2" ]]; then
+    assert_recovered_sha "$out_del" "$sha_del_large" "$fs deleted 160 KiB binary"
+    assert_recovered_sha "$out_del" "$sha_del_small" "$fs deleted small text"
+  fi
 }
 
 run_quick_format_carve_case() {
