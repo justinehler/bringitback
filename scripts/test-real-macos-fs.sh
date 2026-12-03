@@ -109,12 +109,12 @@ test_macos_fat_fs() { # test_macos_fat_fs <label> <hdiutil_fs> <size>
   echo "================================================================"
   echo "==> Testing real macOS $label ($fs_arg) CLI recovery"
   echo "================================================================"
-  local dmg="$WORK/${label}.dmg"
-  local img="$WORK/${label}.img"
+  local dmg="$WORK/images/${label}.dmg"
+  local img="$WORK/images/${label}.img"
   local mnt="$WORK/mnt-${label}"
-  local sess="$WORK/${label}.bibscan"
-  local out_del="$WORK/out-${label}-del"
-  mkdir -p "$mnt" "$out_del"
+  local sess="$WORK/sessions/${label}.bibscan"
+  local out_del="$WORK/recovered/${label}-del"
+  mkdir -p "$WORK/images" "$WORK/sessions" "$mnt" "$out_del"
 
   hdiutil create -quiet -size "$size" -layout GPTSPUD -fs "$fs_arg" -volname "BIB${label}" -type UDIF "$dmg"
   hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$mnt" "$dmg"
@@ -135,8 +135,8 @@ PY
   hdiutil detach -quiet "$mnt"
   ATTACHED=("${ATTACHED[@]/$mnt}")
 
-  hdiutil convert -quiet "$dmg" -format UDTO -o "$WORK/${label}"
-  mv -f "$WORK/${label}.cdr" "$img"
+  hdiutil convert -quiet "$dmg" -format UDTO -o "$WORK/images/${label}"
+  mv -f "$WORK/images/${label}.cdr" "$img"
 
   "$BIB" inspect "$img"
   "$BIB" scan -m deep -s "$sess" "$img"

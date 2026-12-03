@@ -133,11 +133,13 @@ function Test-WindowsFs {
     Write-Host "==> Testing real Windows kernel $FsName ($SizeMb MB fixed VHD)"
     Write-Host "================================================================"
 
-    $vhd = Join-Path $Work "$FsName.vhd"
-    $sess = Join-Path $Work "$FsName.bibscan"
-    $outAll = Join-Path $Work "out-$FsName-all"
-    $outDel = Join-Path $Work "out-$FsName-del"
-    New-Item -ItemType Directory -Path $outAll, $outDel | Out-Null
+    $imgDir = Join-Path $Work "images"
+    $sessDir = Join-Path $Work "sessions"
+    $vhd = Join-Path $imgDir "$FsName.vhd"
+    $sess = Join-Path $sessDir "$FsName.bibscan"
+    $outAll = Join-Path $Work "recovered\$FsName-all"
+    $outDel = Join-Path $Work "recovered\$FsName-del"
+    New-Item -ItemType Directory -Force -Path $imgDir, $sessDir, $outAll, $outDel | Out-Null
 
     $letter = Get-FreeDriveLetter
     $AttachedVhds.Add($vhd)
@@ -221,9 +223,9 @@ function Test-WindowsFs {
         Detach-VhdSafe $vhd
         Start-Sleep -Milliseconds 500
 
-        $sessQf = Join-Path $Work "ntfs-qf.bibscan"
-        $outQf = Join-Path $Work "out-ntfs-qf"
-        New-Item -ItemType Directory -Path $outQf | Out-Null
+        $sessQf = Join-Path $sessDir "ntfs-qf.bibscan"
+        $outQf = Join-Path $Work "recovered\ntfs-qf"
+        New-Item -ItemType Directory -Force -Path $outQf | Out-Null
 
         & $Bib scan -m full -s $sessQf $vhd
         if ($LASTEXITCODE -ne 0) { throw "bib scan -m full failed on quick-formatted NTFS" }

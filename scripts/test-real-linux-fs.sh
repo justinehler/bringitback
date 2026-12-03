@@ -93,12 +93,12 @@ run_fs_case() { # run_fs_case <fs_name> <size_mb> <mkfs_cmd> <mount_opts>
   echo "==> Testing real Linux kernel $fs (${size_mb} MiB)"
   echo "================================================================"
 
-  local img="$WORK/${fs}.img"
+  local img="$WORK/images/${fs}.img"
   local mnt="$WORK/mnt-${fs}"
-  local sess="$WORK/${fs}.bibscan"
-  local out_all="$WORK/out-${fs}-all"
-  local out_del="$WORK/out-${fs}-del"
-  mkdir -p "$mnt" "$out_all" "$out_del"
+  local sess="$WORK/sessions/${fs}.bibscan"
+  local out_all="$WORK/recovered/${fs}-all"
+  local out_del="$WORK/recovered/${fs}-del"
+  mkdir -p "$WORK/images" "$WORK/sessions" "$mnt" "$out_all" "$out_del"
 
   truncate -s "${size_mb}M" "$img"
   eval "$mkfs_cmd \"\$img\"" >/dev/null
@@ -187,11 +187,11 @@ run_quick_format_carve_case() {
   echo "================================================================"
   echo "==> Testing real Linux FAT32 -> Quick Format -> Full Carve Recovery"
   echo "================================================================"
-  local img="$WORK/quickformat-fat32.img"
+  local img="$WORK/images/quickformat-fat32.img"
   local mnt="$WORK/mnt-qf"
-  local sess="$WORK/qf.bibscan"
-  local out="$WORK/out-qf"
-  mkdir -p "$mnt" "$out"
+  local sess="$WORK/sessions/qf.bibscan"
+  local out="$WORK/recovered/qf"
+  mkdir -p "$WORK/images" "$WORK/sessions" "$mnt" "$out"
 
   truncate -s 64M "$img"
   mkfs.fat -F 32 -n "OLDVOL" "$img" >/dev/null
