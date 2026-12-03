@@ -1,0 +1,818 @@
+//! Engine types -> wire models (`models.rs`).
+
+use bib_engine::{
+    ContentStatus, EntryCategory, EntryDetails, SessionEntry, SourceInfo, VolumeInfo,
+};
+use bib_fs::{EntryKind, EntrySource, FilesystemKind as EngineFs, ProbeResult, RecoveryHealth};
+use bib_io::{BusType, DeviceDescriptor, DevicePartition};
+use serde_json::Value;
+
+use crate::models::EntryKind as EntryKind2;
+use crate::models::EntrySource as EntrySource2;
+use crate::models::RecoveryHealth as RecoveryHealth2;
+use crate::models::*;
+
+/* ---------------------------------- time ---------------------------------- */
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` for milliseconds since the Unix epoch.
+pub fn iso_ms(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    // Civil-from-days (Howard Hinnant), valid for the whole i64 day range we use.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3_600_000,
+        rem / 60_000 % 60,
+        rem / 1000 % 60,
+        rem % 1000
+    )
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/* ------------------------------- filesystems ------------------------------ */
+
+pub fn fs_kind(k: EngineFs) -> FilesystemKind {
+    match k {
+        EngineFs::Apfs => FilesystemKind::Apfs,
+        EngineFs::HfsPlus => FilesystemKind::Hfsplus,
+        EngineFs::Ntfs => FilesystemKind::Ntfs,
+        EngineFs::ExFat => FilesystemKind::Exfat,
+        EngineFs::Fat12 | EngineFs::Fat16 | EngineFs::Fat32 => FilesystemKind::Fat32,
+        EngineFs::Ext2 | EngineFs::Ext3 | EngineFs::Ext4 => FilesystemKind::Ext4,
+        EngineFs::Btrfs => FilesystemKind::Btrfs,
+        _ => FilesystemKind::Unknown,
+    }
+}
+
+/// Filesystem named by an operating system (`lsblk` FSTYPE, `diskutil` content, ...).
+pub fn fs_from_os_name(name: &str) -> FilesystemKind {
+    let n = name.to_ascii_lowercase();
+    if n.contains("apfs") {
+        FilesystemKind::Apfs
+    } else if n.contains("hfs") || n.contains("apple_journaled") {
+        FilesystemKind::Hfsplus
+    } else if n.contains("ntfs") || n.contains("basic data") || n == "microsoft basic data" {
+        FilesystemKind::Ntfs
+    } else if n.contains("exfat") {
+        FilesystemKind::Exfat
+    } else if n.contains("fat") || n == "msdos" || n == "dos_fat_32" {
+        FilesystemKind::Fat32
+    } else if n.starts_with("ext") {
+        FilesystemKind::Ext4
+    } else if n.contains("btrfs") {
+        FilesystemKind::Btrfs
+    } else {
+        FilesystemKind::Unknown
+    }
+}
+
+fn encryption_kind(fs: EngineFs, scheme: &str) -> EncryptionKind {
+    let s = scheme.to_ascii_lowercase();
+    if s.contains("luks") {
+        EncryptionKind::Luks
+    } else if s.contains("bitlocker") || fs == EngineFs::Ntfs {
+        EncryptionKind::Bitlocker
+    } else if matches!(
+        fs,
+        EngineFs::Ext2 | EngineFs::Ext3 | EngineFs::Ext4 | EngineFs::Btrfs
+    ) {
+        EncryptionKind::Luks
+    } else {
+        EncryptionKind::Filevault
+    }
+}
+
+pub fn encryption_info(p: &ProbeResult, unlocked: bool) -> Option<EncryptionInfo> {
+    if !p.encrypted {
+        return None;
+    }
+    let info = p.encryption_info.as_ref();
+    let mut accepts = Vec::new();
+    if info.is_none_or(|i| i.unlockable_with_password) {
+        accepts.push(UnlockMethod::Password);
+    }
+    if info.is_none_or(|i| i.unlockable_with_recovery_key) {
+        accepts.push(UnlockMethod::RecoveryKey);
+    }
+    Some(EncryptionInfo {
+        kind: encryption_kind(p.kind, info.map(|i| i.scheme.as_str()).unwrap_or("")),
+        locked: !unlocked,
+        accepts,
+        hint: info.and_then(|i| i.hardware_locked_reason.clone()),
+    })
+}
+
+/* --------------------------------- devices -------------------------------- */
+
+pub fn bus_kind(b: BusType, removable: bool) -> BusKind {
+    match b {
+        BusType::Usb => BusKind::Usb,
+        BusType::Thunderbolt => BusKind::Thunderbolt,
+        BusType::Nvme => BusKind::Nvme,
+        BusType::Sd | BusType::Mmc => BusKind::Sd,
+        BusType::Image | BusType::Virtual => BusKind::Image,
+        BusType::Sata | BusType::Ata | BusType::Scsi | BusType::Sas => BusKind::Sata,
+        _ if removable => BusKind::Usb,
+        _ => BusKind::Sata,
+    }
+}
+
+fn media_kind(d: &DeviceDescriptor) -> MediaKind {
+    match d.bus_type {
+        BusType::Image | BusType::Virtual => MediaKind::Image,
+        BusType::Sd | BusType::Mmc => MediaKind::Flash,
+        BusType::Usb if d.is_removable && d.is_ssd => MediaKind::Flash,
+        _ if d.is_ssd => MediaKind::Ssd,
+        _ => MediaKind::Hdd,
+    }
+}
+
+const SYSTEM_MOUNTS: [&str; 7] = [
+    "/",
+    "/boot",
+    "/boot/efi",
+    "/System/Volumes/Data",
+    "/System/Volumes/Preboot",
+    "C:\\",
+    "C:",
+];
+
+fn is_system_mount(m: &str) -> bool {
+    SYSTEM_MOUNTS.iter().any(|s| s.eq_ignore_ascii_case(m))
+}
+
+pub fn trim_advisory() -> Advisory {
+    Advisory {
+        code: AdvisoryCode::Trim,
+        level: AdvisoryLevel::Caution,
+        title: "TRIM is on for this SSD".into(),
+        body: "SSDs with TRIM usually erase deleted files' blocks within minutes. BringItBack \
+               still rebuilds names, folders and history from metadata and checks every file's \
+               content, but files whose blocks were erased read back as zeros and can't be \
+               recovered."
+            .into(),
+    }
+}
+
+pub fn system_advisory() -> Advisory {
+    Advisory {
+        code: AdvisoryCode::SystemVolume,
+        level: AdvisoryLevel::Caution,
+        title: "This is your startup disk".into(),
+        body: "Everything your computer does writes to this disk and can overwrite deleted \
+               files. Recover to a different drive, and avoid installing or downloading \
+               anything here until you're done."
+            .into(),
+    }
+}
+
+pub fn image_advisory() -> Advisory {
+    Advisory {
+        code: AdvisoryCode::ImageReadOnly,
+        level: AdvisoryLevel::Info,
+        title: "Opened read-only".into(),
+        body: "BringItBack only reads this disk image; it never changes it.".into(),
+    }
+}
+
+/// A physical drive reported by the operating system.
+pub fn physical_device(d: &DeviceDescriptor) -> DeviceInfo {
+    let is_system = d
+        .partitions
+        .iter()
+        .any(|p| p.mount_point.as_deref().is_some_and(is_system_mount));
+    let partitions = d
+        .partitions
+        .iter()
+        .map(|p| os_partition(d, p, is_system))
+        .collect();
+    let mut advisories = Vec::new();
+    if d.trim_likely {
+        advisories.push(trim_advisory());
+    }
+    if is_system {
+        advisories.push(system_advisory());
+    }
+    DeviceInfo {
+        id: d.id.clone(),
+        name: d.name.clone(),
+        model: d.name.clone(),
+        vendor: String::new(),
+        serial: None,
+        node: d.path.clone(),
+        bus: bus_kind(d.bus_type, d.is_removable),
+        media: media_kind(d),
+        size: d.size_bytes,
+        sector_size: if d.sector_size == 0 {
+            512
+        } else {
+            d.sector_size
+        },
+        is_internal: d.is_internal,
+        is_removable: d.is_removable,
+        is_system,
+        trim: TrimInfo {
+            supported: d.is_ssd,
+            enabled: d.trim_likely,
+        },
+        partitions,
+        advisories,
+        image_path: None,
+    }
+}
+
+fn os_partition(d: &DeviceDescriptor, p: &DevicePartition, system_disk: bool) -> PartitionInfo {
+    let fs = p
+        .fs_type
+        .as_deref()
+        .map(fs_from_os_name)
+        .unwrap_or(FilesystemKind::Unknown);
+    let mut advisories = Vec::new();
+    if system_disk && p.mount_point.as_deref().is_some_and(is_system_mount) {
+        advisories.push(system_advisory());
+    }
+    let encryption = p.fs_type.as_deref().and_then(|t| {
+        let t = t.to_ascii_lowercase();
+        let kind = if t.contains("luks") {
+            Some(EncryptionKind::Luks)
+        } else if t.contains("bitlocker") {
+            Some(EncryptionKind::Bitlocker)
+        } else {
+            None
+        };
+        kind.map(|kind| EncryptionInfo {
+            kind,
+            locked: true,
+            accepts: vec![UnlockMethod::Password, UnlockMethod::RecoveryKey],
+            hint: None,
+        })
+    });
+    PartitionInfo {
+        id: partition_id(&d.id, Some(p.index)),
+        device_id: d.id.clone(),
+        name: p
+            .label
+            .clone()
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| format!("Partition {}", p.index)),
+        node: p.path.clone().unwrap_or_else(|| p.id.clone()),
+        fs,
+        size: p.size_bytes,
+        used: None,
+        offset: p.offset_bytes,
+        mount_point: p.mount_point.clone(),
+        container_id: None,
+        role: None,
+        encryption,
+        advisories,
+    }
+}
+
+/// `"<device>:p<n>"` for a partition, `"<device>:whole"` for the whole device.
+pub fn partition_id(device_id: &str, partition: Option<u32>) -> String {
+    match partition {
+        Some(n) => format!("{device_id}:p{n}"),
+        None => format!("{device_id}:whole"),
+    }
+}
+
+/// Splits a [`partition_id`] into the device id and partition number.
+pub fn split_partition_id(id: &str) -> Option<(&str, Option<u32>)> {
+    let (dev, part) = id.rsplit_once(':')?;
+    if part == "whole" {
+        return Some((dev, None));
+    }
+    let n = part.strip_prefix('p')?.parse().ok()?;
+    Some((dev, Some(n)))
+}
+
+fn volume_name(v: &VolumeInfo) -> String {
+    let fs_label = v
+        .filesystem
+        .as_ref()
+        .and_then(|f| f.label.clone())
+        .filter(|l| !l.trim().is_empty());
+    let part_label = v
+        .partition_info
+        .as_ref()
+        .and_then(|p| p.name.clone())
+        .filter(|l| !l.trim().is_empty());
+    fs_label
+        .or(part_label)
+        .unwrap_or_else(|| match v.partition {
+            Some(n) => format!("Partition {n}"),
+            None => "Whole disk".into(),
+        })
+}
+
+/// An opened disk image with every volume probed by the engine.
+pub fn image_device(id: &str, info: &SourceInfo, unlocked: &dyn Fn(&str) -> bool) -> DeviceInfo {
+    let name = std::path::Path::new(&info.path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| info.path.clone());
+    let partitions = info
+        .volumes
+        .iter()
+        .map(|v| {
+            let pid = partition_id(id, v.partition);
+            let fs = v
+                .filesystem
+                .as_ref()
+                .map(|f| fs_kind(f.kind))
+                .unwrap_or(FilesystemKind::Unknown);
+            let role = v
+                .filesystem
+                .as_ref()
+                .and_then(|f| f.details.get("role"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            PartitionInfo {
+                encryption: v
+                    .filesystem
+                    .as_ref()
+                    .and_then(|f| encryption_info(f, unlocked(&pid))),
+                id: pid.clone(),
+                device_id: id.to_string(),
+                name: volume_name(v),
+                node: match v.partition {
+                    Some(n) => format!("{name} · partition {n}"),
+                    None => format!("{name} · whole disk"),
+                },
+                fs,
+                size: v.len_bytes,
+                used: None,
+                offset: v.offset_bytes,
+                mount_point: None,
+                container_id: (fs == FilesystemKind::Apfs).then(|| pid.clone()),
+                role,
+                advisories: Vec::new(),
+            }
+        })
+        .collect();
+    DeviceInfo {
+        id: id.to_string(),
+        name: name.clone(),
+        model: "Disk image".into(),
+        vendor: String::new(),
+        serial: None,
+        node: info.path.clone(),
+        bus: BusKind::Image,
+        media: MediaKind::Image,
+        size: info.size_bytes,
+        sector_size: if info.descriptor.sector_size == 0 {
+            512
+        } else {
+            info.descriptor.sector_size
+        },
+        is_internal: false,
+        is_removable: false,
+        is_system: false,
+        trim: TrimInfo {
+            supported: false,
+            enabled: false,
+        },
+        partitions,
+        advisories: vec![image_advisory()],
+        image_path: Some(info.path.clone()),
+    }
+}
+
+/* --------------------------------- entries -------------------------------- */
+
+fn is_code_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "py"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "kt"
+            | "swift"
+            | "go"
+            | "rb"
+            | "php"
+            | "sh"
+            | "css"
+            | "html"
+            | "htm"
+            | "sql"
+    )
+}
+
+pub fn file_category(e: &SessionEntry) -> FileCategory {
+    match e.category {
+        EntryCategory::Photo => FileCategory::Photo,
+        EntryCategory::Video => FileCategory::Video,
+        EntryCategory::Audio => FileCategory::Audio,
+        EntryCategory::Document => FileCategory::Document,
+        EntryCategory::Archive => FileCategory::Archive,
+        EntryCategory::Database => FileCategory::Database,
+        EntryCategory::Text => {
+            if e.extension.as_deref().is_some_and(is_code_extension) {
+                FileCategory::Code
+            } else {
+                FileCategory::Text
+            }
+        }
+        EntryCategory::Folder | EntryCategory::Other => FileCategory::Other,
+    }
+}
+
+/// What the preview pane can show for an extension (the webview decodes the media).
+pub fn preview_kind(kind: EntryKind, ext: Option<&str>) -> PreviewKind {
+    if kind != EntryKind::File {
+        return PreviewKind::None;
+    }
+    match ext.unwrap_or_default() {
+        "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "gif" | "webp" | "bmp" | "svg" | "ico"
+        | "avif" => PreviewKind::Image,
+        #[cfg(target_os = "macos")]
+        "heic" | "heif" | "tif" | "tiff" => PreviewKind::Image,
+        "pdf" => PreviewKind::Pdf,
+        "mp4" | "m4v" | "mov" | "webm" => PreviewKind::Video,
+        "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "oga" | "opus" => PreviewKind::Audio,
+        e if EntryCategory::from_extension(e) == EntryCategory::Text => PreviewKind::Text,
+        _ => PreviewKind::None,
+    }
+}
+
+/// MIME type for the preview protocol.
+pub fn mime_type(ext: Option<&str>) -> &'static str {
+    match ext.unwrap_or_default() {
+        "jpg" | "jpeg" | "jpe" | "jfif" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "tif" | "tiff" => "image/tiff",
+        "pdf" => "application/pdf",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "txt" | "log" | "md" | "csv" | "tsv" => "text/plain; charset=utf-8",
+        "json" => "application/json",
+        "html" | "htm" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn health(
+    h: &RecoveryHealth,
+    deleted: bool,
+    status: Option<ContentStatus>,
+) -> (RecoveryHealth2, f64) {
+    if status == Some(ContentStatus::ZeroedTrim) {
+        return (RecoveryHealth2::Overwritten, 0.0);
+    }
+    match h {
+        RecoveryHealth::Intact => (RecoveryHealth2::Intact, 1.0),
+        RecoveryHealth::Partial { intact_ratio } => (
+            RecoveryHealth2::Partial,
+            f64::from(*intact_ratio).clamp(0.0, 1.0),
+        ),
+        RecoveryHealth::Overwritten => (RecoveryHealth2::Overwritten, 0.0),
+        RecoveryHealth::Unknown if !deleted => (RecoveryHealth2::Intact, 1.0),
+        RecoveryHealth::Unknown => (
+            RecoveryHealth2::Unknown,
+            if status == Some(ContentStatus::Verified) {
+                0.9
+            } else {
+                0.5
+            },
+        ),
+    }
+}
+
+fn u64_of(v: &Value, key: &str) -> Option<u64> {
+    v.get(key).and_then(Value::as_u64)
+}
+
+fn confidence(c: &str) -> CarveConfidence {
+    match c {
+        "high" => CarveConfidence::High,
+        "medium" => CarveConfidence::Medium,
+        _ => CarveConfidence::Low,
+    }
+}
+
+fn source_detail(fs: EngineFs, src: EntrySource) -> String {
+    match (src, fs) {
+        (EntrySource::DeletedFast, EngineFs::Ntfs) => "MFT record no longer in use".into(),
+        (EntrySource::DeletedFast, EngineFs::Fat12 | EngineFs::Fat16 | EngineFs::Fat32) => {
+            "Directory entry marked deleted".into()
+        }
+        (EntrySource::DeletedFast, EngineFs::ExFat) => "Directory entry set marked unused".into(),
+        (EntrySource::DeletedFast, EngineFs::Ext2 | EngineFs::Ext3 | EngineFs::Ext4) => {
+            "Deleted inode still describes the file".into()
+        }
+        (EntrySource::DeletedFast, _) => "Still described by current metadata".into(),
+        (EntrySource::DeletedJournal, _) => "Reconstructed from the file-system journal".into(),
+        (EntrySource::DeletedOrphan, EngineFs::Apfs) => {
+            "Rebuilt from orphaned B-tree nodes in free space".into()
+        }
+        (EntrySource::DeletedOrphan, _) => "Rebuilt from orphaned metadata".into(),
+        _ => String::new(),
+    }
+}
+
+/// What the converter needs to know about the scanned volume.
+#[derive(Debug, Clone, Copy)]
+pub struct VolumeCtx {
+    pub fs: EngineFs,
+    /// Offset of the scanned target on the device (extents are target-relative).
+    pub target_offset: u64,
+}
+
+fn entry_source(e: &SessionEntry, d: &EntryDetails, vol: VolumeCtx) -> EntrySource2 {
+    let meta = &d.fs_meta;
+    let xid = || {
+        u64_of(meta, "snapshot_xid")
+            .or_else(|| u64_of(meta, "xid"))
+            .or_else(|| u64_of(meta, "transid"))
+            .or_else(|| u64_of(meta, "journal_tid"))
+            .unwrap_or(0)
+    };
+    match e.source {
+        EntrySource::Live => EntrySource2::Live,
+        EntrySource::RawCarved => match &e.carved {
+            Some(c) => EntrySource2::Carved {
+                signature: c.signature.clone(),
+                confidence: confidence(&c.confidence),
+                offset: vol.target_offset.saturating_add(c.offset),
+            },
+            None => EntrySource2::Orphan {
+                detail: "Folder of files found by signature".into(),
+            },
+        },
+        EntrySource::DeletedCheckpoint => EntrySource2::Checkpoint { xid: xid() },
+        EntrySource::DeletedSnapshot => EntrySource2::Snapshot {
+            xid: xid(),
+            name: meta
+                .get("snapshot_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Snapshot")
+                .to_string(),
+        },
+        EntrySource::DeletedOrphan => EntrySource2::Orphan {
+            detail: source_detail(vol.fs, e.source),
+        },
+        EntrySource::DeletedFast | EntrySource::DeletedJournal => EntrySource2::DeletedRecord {
+            detail: source_detail(vol.fs, e.source),
+        },
+    }
+}
+
+fn flag_names(meta: &Value, keys: &[(&str, &str)]) -> Vec<String> {
+    keys.iter()
+        .filter(|(k, _)| meta.get(*k).and_then(Value::as_bool) == Some(true))
+        .map(|(_, n)| (*n).to_string())
+        .collect()
+}
+
+fn ntfs_attributes(meta: &Value) -> Vec<String> {
+    const BITS: [(u64, &str); 8] = [
+        (0x1, "read-only"),
+        (0x2, "hidden"),
+        (0x4, "system"),
+        (0x20, "archive"),
+        (0x200, "sparse"),
+        (0x400, "reparse point"),
+        (0x800, "compressed"),
+        (0x4000, "encrypted"),
+    ];
+    let mut out: Vec<String> = match u64_of(meta, "file_attributes") {
+        Some(a) => BITS
+            .iter()
+            .filter(|(b, _)| a & b != 0)
+            .map(|(_, n)| (*n).to_string())
+            .collect(),
+        None => Vec::new(),
+    };
+    if meta.get("resident").and_then(Value::as_bool) == Some(true) {
+        out.push("resident data".into());
+    }
+    out
+}
+
+/// Driver metadata for the inspector. `parent_inode` is the parent's inode when known.
+pub fn fs_meta(e: &SessionEntry, d: &EntryDetails, vol: VolumeCtx, parent_inode: u64) -> FsMeta {
+    let m = &d.fs_meta;
+    if let Some(c) = &e.carved {
+        return FsMeta::Raw {
+            signature: c.signature.clone(),
+            offset: vol.target_offset.saturating_add(c.offset),
+        };
+    }
+    let inode = u64_of(m, "inode").unwrap_or(0);
+    match vol.fs {
+        EngineFs::Apfs => FsMeta::Apfs {
+            oid: u64_of(m, "oid").unwrap_or(inode),
+            xid: u64_of(m, "xid").unwrap_or(0),
+            inode,
+            parent_inode,
+            flags: flag_names(
+                m,
+                &[
+                    ("compressed", "compressed"),
+                    ("encrypted", "encrypted"),
+                    ("orphan", "orphaned"),
+                    ("stale_record", "stale record"),
+                    ("content_lost", "content lost"),
+                    ("size_estimated", "size estimated"),
+                ],
+            ),
+            crypto_id: m
+                .get("crypto")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get(0))
+                .and_then(Value::as_u64),
+        },
+        EngineFs::HfsPlus => FsMeta::Hfsplus {
+            cnid: u32::try_from(u64_of(m, "cnid").unwrap_or(inode)).unwrap_or(0),
+            parent_cnid: u32::try_from(parent_inode).unwrap_or(0),
+        },
+        EngineFs::Ntfs => FsMeta::Ntfs {
+            mft_record: u64_of(m, "mft_record").unwrap_or(0),
+            sequence: u16::try_from(u64_of(m, "sequence").unwrap_or(0)).unwrap_or(0),
+            parent_record: u64_of(m, "parent_record").unwrap_or(parent_inode),
+            attributes: ntfs_attributes(m),
+        },
+        EngineFs::ExFat => FsMeta::Exfat {
+            first_cluster: u32::try_from(u64_of(m, "first_cluster").unwrap_or(0)).unwrap_or(0),
+            entry_set: u8::try_from(u64_of(m, "secondary_count").unwrap_or(0)).unwrap_or(0),
+            no_fat_chain: m.get("no_fat_chain").and_then(Value::as_bool) == Some(true),
+        },
+        EngineFs::Fat12 | EngineFs::Fat16 | EngineFs::Fat32 => FsMeta::Fat32 {
+            first_cluster: u32::try_from(u64_of(m, "first_cluster").unwrap_or(0)).unwrap_or(0),
+        },
+        EngineFs::Ext2 | EngineFs::Ext3 | EngineFs::Ext4 => FsMeta::Ext4 {
+            inode,
+            parent_inode,
+            generation: u32::try_from(u64_of(m, "generation").unwrap_or(0)).unwrap_or(0),
+            extents_flag: m.get("storage").and_then(Value::as_str) == Some("extents"),
+        },
+        EngineFs::Btrfs => FsMeta::Btrfs {
+            inode,
+            subvolume: match u64_of(m, "tree_id") {
+                Some(5) | None => "top level".into(),
+                Some(t) => format!("subvolume {t}"),
+            },
+            generation: u64_of(m, "transid").unwrap_or(0),
+        },
+        _ => FsMeta::Raw {
+            signature: "metadata".into(),
+            offset: 0,
+        },
+    }
+}
+
+/// When a deleted entry was deleted, if the filesystem recorded it (ext `dtime`).
+fn deleted_at(e: &SessionEntry, d: &EntryDetails) -> Option<String> {
+    if !e.deleted {
+        return None;
+    }
+    d.fs_meta
+        .get("dtime")
+        .and_then(Value::as_i64)
+        .filter(|t| *t > 0)
+        .map(|t| iso_ms(t.saturating_mul(1000)))
+}
+
+/// Wire id of an entry: the session row id, prefixed with `x<xid>-` in history views.
+pub fn entry_wire_id(view: Option<u64>, id: i64) -> String {
+    match view {
+        None => id.to_string(),
+        Some(x) => format!("x{x}-{id}"),
+    }
+}
+
+/// Splits [`entry_wire_id`].
+pub fn parse_entry_id(s: &str) -> Option<(Option<u64>, i64)> {
+    match s.strip_prefix('x') {
+        Some(rest) => {
+            let (x, id) = rest.split_once('-')?;
+            Some((Some(x.parse().ok()?), id.parse().ok()?))
+        }
+        None => Some((None, s.parse().ok()?)),
+    }
+}
+
+pub fn fs_entry(
+    e: &SessionEntry,
+    d: &EntryDetails,
+    vol: VolumeCtx,
+    view: Option<u64>,
+    parent_inode: u64,
+) -> FsEntry {
+    let (health, recoverable) = health(&e.health, e.deleted, d.content_status);
+    let kind = if e.kind == EntryKind::Directory {
+        EntryKind2::Folder
+    } else {
+        EntryKind2::File
+    };
+    FsEntry {
+        id: entry_wire_id(view, e.id),
+        parent_id: e.parent_id.map(|p| entry_wire_id(view, p)),
+        name: e.name.clone(),
+        kind,
+        category: file_category(e),
+        size: if kind == EntryKind2::Folder {
+            0
+        } else {
+            e.size
+        },
+        created: e.created.map(iso_ms),
+        modified: e.modified.map(iso_ms),
+        deleted_at: deleted_at(e, d),
+        deleted: e.deleted,
+        health,
+        recoverable,
+        source: entry_source(e, d, vol),
+        preview: preview_kind(e.kind, e.extension.as_deref()),
+        meta: fs_meta(e, d, vol, parent_inode),
+        dimensions: None,
+        duration_sec: None,
+    }
+}
+
+/// `true` for entries the default (deduplicated) view hides: carved hits overlapping
+/// files recovered from metadata, and cross-tier duplicates.
+pub fn is_hidden_duplicate(e: &SessionEntry, d: &EntryDetails) -> bool {
+    d.duplicate_of.is_some() || e.carved.as_ref().is_some_and(|c| c.overlaps_known_extent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_dates() {
+        assert_eq!(iso_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso_ms(951_782_400_000), "2000-02-29T00:00:00.000Z");
+        assert_eq!(iso_ms(1_767_225_600_123), "2026-01-01T00:00:00.123Z");
+        assert_eq!(iso_ms(-1), "1969-12-31T23:59:59.999Z");
+    }
+
+    #[test]
+    fn ids_round_trip() {
+        assert_eq!(parse_entry_id(&entry_wire_id(None, 42)), Some((None, 42)));
+        assert_eq!(
+            parse_entry_id(&entry_wire_id(Some(7), 42)),
+            Some((Some(7), 42))
+        );
+        assert_eq!(parse_entry_id("x7"), None);
+        assert_eq!(parse_entry_id("abc"), None);
+        assert_eq!(split_partition_id("img-ab:p2"), Some(("img-ab", Some(2))));
+        assert_eq!(split_partition_id("disk4:whole"), Some(("disk4", None)));
+        assert_eq!(split_partition_id("disk4"), None);
+    }
+
+    #[test]
+    fn os_filesystem_names() {
+        assert_eq!(fs_from_os_name("apfs"), FilesystemKind::Apfs);
+        assert_eq!(fs_from_os_name("vfat"), FilesystemKind::Fat32);
+        assert_eq!(fs_from_os_name("exfat"), FilesystemKind::Exfat);
+        assert_eq!(fs_from_os_name("ext4"), FilesystemKind::Ext4);
+        assert_eq!(fs_from_os_name("NTFS"), FilesystemKind::Ntfs);
+        assert_eq!(fs_from_os_name("btrfs"), FilesystemKind::Btrfs);
+        assert_eq!(fs_from_os_name("swap"), FilesystemKind::Unknown);
+    }
+}

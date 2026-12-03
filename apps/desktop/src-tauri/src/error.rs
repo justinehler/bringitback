@@ -1,3 +1,5 @@
+use bib_engine::EngineError;
+use bib_fs::BibFsError;
 use serde::Serialize;
 
 /// Errors returned to the UI as `{ code, message }` (see `BridgeError` in `src/api/types.ts`).
@@ -9,15 +11,70 @@ pub enum BridgeError {
     #[error("{0}")]
     InvalidInput(String),
     #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    SameDevice(String),
+    #[error("{0}")]
+    BadCredentials(String),
+    #[error("{0}")]
+    Busy(String),
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("{0}")]
+    Engine(String),
+    #[error("{0}")]
     Io(#[from] std::io::Error),
 }
 
 impl BridgeError {
-    fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::EngineUnavailable => "engineUnavailable",
             Self::InvalidInput(_) => "invalidInput",
+            Self::NotFound(_) => "notFound",
+            Self::SameDevice(_) => "sameDevice",
+            Self::BadCredentials(_) => "badCredentials",
+            Self::Busy(_) => "busy",
+            Self::Unsupported(_) => "unsupported",
+            Self::Engine(_) => "engine",
             Self::Io(_) => "io",
+        }
+    }
+}
+
+/// Capitalizes the first letter of an engine message for display.
+fn sentence(msg: String) -> String {
+    let mut c = msg.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => msg,
+    }
+}
+
+impl From<EngineError> for BridgeError {
+    fn from(e: EngineError) -> Self {
+        match e {
+            EngineError::Io(io) => match io.kind() {
+                std::io::ErrorKind::PermissionDenied => Self::Io(std::io::Error::new(
+                    io.kind(),
+                    format!(
+                        "{}. Reading a drive directly needs administrator rights; you can \
+                         also open a disk image of it instead.",
+                        sentence(io.to_string())
+                    ),
+                )),
+                _ => Self::Io(io),
+            },
+            EngineError::Fs(BibFsError::BadCredentials) => Self::BadCredentials(
+                "That password or recovery key didn't unlock the volume. Check it and try again."
+                    .into(),
+            ),
+            EngineError::NotFound(m) => Self::NotFound(sentence(m)),
+            EngineError::InvalidArgument(m) => Self::InvalidInput(sentence(m)),
+            EngineError::SameDevice(m) => Self::SameDevice(sentence(m)),
+            EngineError::Unsupported(m) => Self::Unsupported(sentence(m)),
+            EngineError::Cancelled => Self::Busy("The operation was cancelled.".into()),
+            other => Self::Engine(sentence(other.to_string())),
         }
     }
 }
