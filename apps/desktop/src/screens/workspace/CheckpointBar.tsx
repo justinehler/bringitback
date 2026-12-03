@@ -20,9 +20,9 @@ export function CheckpointBar() {
     <div className="shrink-0 border-b border-line bg-sunken/60 px-3 py-2.5">
       <div className="flex items-center gap-2 text-[12px]">
         <History size={14} className="text-active" />
-        <span className="font-medium">{active === null ? "Showing the latest state, merged with every checkpoint" : `Showing the volume as it was at transaction ${active.toLocaleString("en-US")}`}</span>
+        <span className="font-medium">{active === null ? "Latest (merged checkpoints)" : `Transaction ${active.toLocaleString("en-US")}`}</span>
         {switching && <Spinner size={12} />}
-        {scanning && <span className="text-subtle">Switching becomes available when the scan finishes.</span>}
+        {scanning && <span className="text-subtle">Available after scan finishes</span>}
       </div>
       <div className="scroll-quiet mt-2 flex gap-1.5 overflow-x-auto pb-0.5" role="radiogroup" aria-label="Checkpoint">
         <CpButton selected={active === null} disabled={scanning || switching} onClick={() => void setCheckpoint(null)} title="Latest" sub="Merged view" />

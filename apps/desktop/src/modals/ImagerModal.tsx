@@ -90,7 +90,7 @@ export function ImagerModal() {
       onClose={() => !running && setOpen(false)}
       dismissable={!running}
       width={540}
-      title={done ? "Disk image saved" : running ? "Creating disk image…" : "Create a safe disk image"}
+      title={done ? "Disk image saved" : running ? "Creating disk image…" : "Create disk image"}
       icon={done ? <CheckCircle2 size={16} className="text-intact" /> : undefined}
       footer={
         done ? (
@@ -143,7 +143,7 @@ export function ImagerModal() {
         </div>
       ) : (
         <div className="flex flex-col gap-5">
-          <p className="text-[12.5px] text-muted">Copies every sector of a drive to a file. If a drive is failing or clicking, image it first and scan the copy, so the original is read only once.</p>
+          <p className="text-[12.5px] text-muted">Copies every sector to a file so you can scan the copy instead of a failing drive.</p>
           <section className="flex flex-col gap-2">
             <h3 className="text-[12.5px] font-semibold">Drive to copy</h3>
             <div className="flex flex-col overflow-hidden rounded-[9px] border border-line" role="radiogroup" aria-label="Drive to copy">
@@ -219,12 +219,9 @@ export function ImagerModal() {
           </section>
 
           <section className="flex flex-col gap-3 border-t border-line pt-4">
-            <Switch checked={skipBad} onChange={setSkipBad} label="Skip unreadable sectors" description="Fills them with zeros and keeps going, instead of stopping at the first error." />
+            <Switch checked={skipBad} onChange={setSkipBad} label="Skip unreadable sectors" />
             <div className="flex items-center justify-between gap-4">
-              <div>
-                <div className="text-[13px]">Read retries</div>
-                <div className="mt-0.5 text-[12px] text-muted">More retries can rescue weak sectors but stress a failing drive.</div>
-              </div>
+              <div className="text-[13px]">Read retries</div>
               <Segmented label="Read retries" size="sm" value={retries} onChange={setRetries} options={[{ value: "0", label: "0" }, { value: "1", label: "1" }, { value: "3", label: "3" }]} />
             </div>
           </section>

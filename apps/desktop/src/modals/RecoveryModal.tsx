@@ -6,12 +6,6 @@ import { formatBytes, formatCount } from "@/lib/format";
 import { revealLabel } from "@/lib/platform";
 import { useApp } from "@/state/store";
 
-const CONFLICT_HELP: Record<ConflictStrategy, string> = {
-  keepBoth: "If a file with the same name exists, the recovered copy gets a number added to its name.",
-  skip: "If a file with the same name exists, it's left alone and the recovered copy is skipped.",
-  overwrite: "If a file with the same name exists, it's replaced by the recovered copy.",
-};
-
 export function RecoveryModal() {
   const open = useApp((s) => s.recoveryOpen);
   const setOpen = useApp((s) => s.setRecoveryOpen);
@@ -156,7 +150,7 @@ export function RecoveryModal() {
             <Button variant="ghost" onClick={close}>
               Cancel
             </Button>
-            <Button variant="primary" disabled={blocked || starting} onClick={() => void start()} icon={starting ? <Spinner size={13} /> : undefined}>
+            <Button variant="primary" className="!bg-brand hover:!bg-brand-hover disabled:!bg-line-strong" disabled={blocked || starting} onClick={() => void start()} icon={starting ? <Spinner size={13} /> : undefined}>
               Recover {formatCount(stats.recoverable)} {stats.recoverable === 1 ? "file" : "files"}
             </Button>
           </>
@@ -172,7 +166,7 @@ export function RecoveryModal() {
             <Stat label="Partial" value={stats.partial} tone="partial" />
             <Stat label="Overwritten" value={stats.overwritten} tone="overwritten" />
           </div>
-          {stats.overwritten > 0 && <p className="-mt-3 text-[12px] text-muted">Overwritten files have no intact data left and will be skipped.</p>}
+          {stats.overwritten > 0 && <p className="-mt-3 text-[12px] text-muted">{formatCount(stats.overwritten)} overwritten files will be skipped.</p>}
 
           <section className="flex flex-col gap-2">
             <h3 className="text-[12.5px] font-semibold">Save recovered files to</h3>
@@ -218,26 +212,26 @@ export function RecoveryModal() {
             </div>
 
             {dest?.sameDevice && (
-              <Callout tone="danger" icon={<OctagonAlert size={16} />} title={`This folder is on ${dest.deviceName ?? sourceDevice?.name ?? "the drive you're scanning"}`}>
-                Saving here could overwrite the very files you're trying to get back. Choose a folder on a different drive.
+              <Callout tone="danger" icon={<OctagonAlert size={16} />} title={`Same drive as scan (${dest.deviceName ?? sourceDevice?.name ?? "source"})`}>
+                Choose a folder on a different drive so recovered files don't overwrite lost data.
               </Callout>
             )}
             {dest && !dest.sameDevice && noSpace && (
               <Callout tone="caution" icon={<AlertTriangle size={16} />} title="Not enough free space">
-                These files need {formatBytes(stats.bytes)}, but only {formatBytes(dest.freeBytes ?? 0)} is free there.
+                Needs {formatBytes(stats.bytes)} · {formatBytes(dest.freeBytes ?? 0)} available.
               </Callout>
             )}
             {dest && !dest.writable && (
-              <Callout tone="danger" icon={<ShieldAlert size={16} />} title="BringItBack can't write to this folder">
-                Choose another folder, or check its permissions.
+              <Callout tone="danger" icon={<ShieldAlert size={16} />} title="Folder isn't writable">
+                Choose another folder or check permissions.
               </Callout>
             )}
           </section>
 
           <section className="flex flex-col gap-2">
-            <h3 className="text-[12.5px] font-semibold">If a file already exists</h3>
+            <h3 className="text-[12.5px] font-semibold">Existing files</h3>
             <Segmented
-              label="If a file already exists"
+              label="Existing files"
               value={conflict}
               onChange={setConflict}
               options={[
@@ -246,13 +240,12 @@ export function RecoveryModal() {
                 { value: "overwrite", label: "Replace" },
               ]}
             />
-            <p className="text-[12px] text-muted">{CONFLICT_HELP[conflict]}</p>
           </section>
 
-          <section className="flex flex-col gap-3 border-t border-line pt-4">
-            <Switch checked={hierarchy} onChange={setHierarchy} label="Keep folder structure" description="Recreates the original folders inside the destination." />
-            <Switch checked={timestamps} onChange={setTimestamps} label="Keep original dates" description="Restores created and modified dates where they were found." />
-            <Switch checked={includePartial} onChange={setIncludePartial} label="Include partly overwritten files" description="Damaged parts are left blank. Photos and videos often still open." />
+          <section className="flex flex-col gap-2.5 border-t border-line pt-4">
+            <Switch checked={hierarchy} onChange={setHierarchy} label="Keep folder structure" />
+            <Switch checked={timestamps} onChange={setTimestamps} label="Keep original dates" />
+            <Switch checked={includePartial} onChange={setIncludePartial} label="Include partial files" />
           </section>
         </div>
       )}

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, CornerDownLeft } from "lucide-react";
 import { bridge, type ExtentRun, type FsEntry, type FsMeta, type HexBlock, type HistoryPoint } from "@/api/bridge";
 import { IconButton, Spinner, cx } from "@/components/ui";
-import { formatBytes, formatDateTime, hex } from "@/lib/format";
+import { formatBytes, formatCount, formatDateTime, hex } from "@/lib/format";
 import { useApp } from "@/state/store";
 
 export function Inspector({ entry }: { entry: FsEntry }) {
@@ -64,6 +64,62 @@ export function Inspector({ entry }: { entry: FsEntry }) {
           <HexViewer entry={entry} runs={extents ?? []} />
         </Section>
       )}
+      <Section title="Disk map">
+        <DiskMap />
+      </Section>
+    </div>
+  );
+}
+
+function DiskMap() {
+  const s = useApp((st) => st.session)!;
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const n = s.map.buckets;
+  const maxHits = Math.max(1, ...s.map.hits);
+  const bucketBytes = s.bytesTotal ? s.bytesTotal / n : 0;
+  const scannedTo = s.bytesTotal ? (s.bytesScanned / s.bytesTotal) * n : 0;
+
+  return (
+    <div className="flex flex-col gap-1.5 rounded-[8px] border border-line bg-surface p-2.5">
+      <div className="flex h-8 items-end gap-[1px]" onMouseLeave={() => setHoverIdx(null)}>
+        {Array.from({ length: n }, (_, i) => {
+          const hits = s.map.hits[i] ?? 0;
+          const dmg = s.map.damaged[i] ?? 0;
+          const scanned = i < scannedTo;
+          const hPct = hits > 0 ? Math.max(14, (Math.log(1 + hits) / Math.log(1 + maxHits)) * 100) : 10;
+          return (
+            <div
+              key={i}
+              onMouseEnter={() => setHoverIdx(i)}
+              className={cx(
+                "flex-1 rounded-t-[1px] transition-opacity",
+                hits > 0 ? (dmg > 0 ? "bg-partial/85" : "bg-intact/80") : scanned ? "bg-line-strong" : "bg-line/70",
+                hoverIdx !== null && hoverIdx !== i && "opacity-45",
+              )}
+              style={{ height: `${hPct}%` }}
+            />
+          );
+        })}
+      </div>
+      <div className="flex justify-between font-mono text-[10.5px] text-subtle">
+        {hoverIdx !== null ? (
+          <>
+            <span>
+              {formatBytes(hoverIdx * bucketBytes)} – {formatBytes((hoverIdx + 1) * bucketBytes)}
+            </span>
+            <span>
+              {formatCount(s.map.hits[hoverIdx] ?? 0)} files
+              {(s.map.damaged[hoverIdx] ?? 0) > 0 ? ` · ${formatCount(s.map.damaged[hoverIdx] ?? 0)} damaged` : ""}
+            </span>
+          </>
+        ) : (
+          <>
+            <span>0 B</span>
+            <span>Hover slices for sector density</span>
+            <span>{formatBytes(s.bytesTotal)}</span>
+          </>
+        )}
+      </div>
     </div>
   );
 }

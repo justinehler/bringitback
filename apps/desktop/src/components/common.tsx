@@ -20,15 +20,26 @@ import {
 import { bridge, type DeviceInfo, type FileCategory, type FsEntry } from "@/api/bridge";
 import { cx } from "./ui";
 
-/** The BringItBack mark: a platter with a return arrow. Drawn on a 32-unit grid so it stays crisp at 16–20px. */
-export function LogoMark({ size = 22, className }: { size?: number; className?: string }) {
+/** The BringItBack lifebuoy + hard drive mark. */
+export function LogoMark({ size = 24, className }: { size?: number; className?: string }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" fill="none" className={className} aria-hidden>
-      <rect width="32" height="32" rx="8" fill="var(--accent)" />
-      <path d="M9.4 20.4A8 8 0 1 0 8.6 13" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" />
-      <path d="M7.2 8.6 8.4 13.4l4.6-1.6" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx="16" cy="16" r="2.7" fill="#fff" />
-    </svg>
+    <img
+      src="/bringitback.svg"
+      alt=""
+      width={size}
+      height={size}
+      draggable={false}
+      className={cx("shrink-0 select-none dark:hidden", className)}
+    />
+  );
+}
+
+export function LogoMarkAdaptive({ size = 24, className }: { size?: number; className?: string }) {
+  return (
+    <>
+      <img src="/bringitback.svg" alt="" width={size} height={size} draggable={false} className={cx("shrink-0 select-none dark:hidden", className)} />
+      <img src="/bringitback-dark.svg" alt="" width={size} height={size} draggable={false} className={cx("hidden shrink-0 select-none dark:block", className)} />
+    </>
   );
 }
 

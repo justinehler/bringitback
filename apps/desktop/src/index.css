@@ -24,6 +24,9 @@
   --accent-hover: #1b55d6;
   --accent-soft: rgba(36, 99, 235, 0.1);
   --accent-fg: #ffffff;
+  --brand: #fa4609;
+  --brand-hover: #df3b04;
+  --brand-navy: #12385e;
   --intact: #0a8a5f;
   --intact-soft: rgba(16, 163, 112, 0.12);
   --partial: #b45d09;
@@ -52,6 +55,9 @@
   --accent-hover: #6a9fff;
   --accent-soft: rgba(75, 139, 255, 0.15);
   --accent-fg: #ffffff;
+  --brand: #ff5a1f;
+  --brand-hover: #ff703d;
+  --brand-navy: #f8fafc;
   --intact: #3ccf98;
   --intact-soft: rgba(60, 207, 152, 0.13);
   --partial: #f2b33d;
@@ -83,6 +89,9 @@
   --color-accent-hover: var(--accent-hover);
   --color-accent-soft: var(--accent-soft);
   --color-accent-fg: var(--accent-fg);
+  --color-brand: var(--brand);
+  --color-brand-hover: var(--brand-hover);
+  --color-brand-navy: var(--brand-navy);
   --color-intact: var(--intact);
   --color-intact-soft: var(--intact-soft);
   --color-partial: var(--partial);
@@ -199,14 +208,6 @@
   }
   50% {
     opacity: 0.35;
-  }
-}
-@keyframes bib-kenburns {
-  from {
-    transform: scale(1.02) translate(0, 0);
-  }
-  to {
-    transform: scale(1.12) translate(-2%, -1.5%);
   }
 }
 .anim-pop {

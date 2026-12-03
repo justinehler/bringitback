@@ -38,7 +38,7 @@ export function pathOf(entries: Entries, id: string | null): FsEntry[] {
 }
 
 export function displayPath(entries: Entries, e: FsEntry): string {
-  if (e.source.tier === "carved") return `Raw data at offset ${e.source.offset.toLocaleString("en-US")}`;
+  if (e.source.tier === "carved") return `Raw scan · 0x${e.source.offset.toString(16)}`;
   const parts = pathOf(entries, e.parentId).filter((p) => p.parentId !== null || p.source.tier === "orphan");
   return "/" + parts.map((p) => p.name).join("/");
 }
@@ -62,6 +62,8 @@ function inView(e: FsEntry, v: SmartView): boolean {
       return true;
     case "deleted":
       return e.deleted;
+    case "category":
+      return v.category === "document" ? e.category === "document" || e.category === "text" || e.category === "code" : e.category === v.category;
     case "carved":
       if (e.source.tier !== "carved") return false;
       if (!v.category) return true;
@@ -144,6 +146,7 @@ export function useListing(): ListingResult {
 export interface ViewCounts {
   all: number;
   deleted: number;
+  byCategory: Record<"photo" | "video" | "document" | "audio" | "archive", number>;
   carved: number;
   carvedBy: Record<"photo" | "video" | "document" | "archive" | "audio", number>;
   checkpoints: number;
@@ -155,11 +158,21 @@ export function useViewCounts(): ViewCounts {
   const entries = useApp((s) => s.entries);
   return useMemo(() => {
     void rev;
-    const c: ViewCounts = { all: 0, deleted: 0, carved: 0, carvedBy: { photo: 0, video: 0, document: 0, archive: 0, audio: 0 }, checkpoints: 0, lost: 0 };
+    const c: ViewCounts = {
+      all: 0,
+      deleted: 0,
+      byCategory: { photo: 0, video: 0, document: 0, audio: 0, archive: 0 },
+      carved: 0,
+      carvedBy: { photo: 0, video: 0, document: 0, archive: 0, audio: 0 },
+      checkpoints: 0,
+      lost: 0,
+    };
     for (const e of entries.values()) {
       if (e.kind !== "file") continue;
       c.all++;
       if (e.deleted) c.deleted++;
+      const cat = e.category === "text" || e.category === "code" ? "document" : e.category;
+      if (cat in c.byCategory) c.byCategory[cat as keyof ViewCounts["byCategory"]]++;
       if (e.source.tier === "carved") {
         c.carved++;
         const k = e.category === "text" ? "document" : e.category;

@@ -121,15 +121,13 @@ export function VideoPreview({ p }: { p: VideoPayload }) {
             draggable={false}
             className="size-full object-cover"
             style={{
-              animation: "bib-kenburns 14s linear infinite alternate",
-              animationPlayState: playing && !inDamage ? "running" : "paused",
-              filter: inDamage ? "grayscale(1) contrast(2.5) brightness(0.55)" : undefined,
+              filter: inDamage ? "grayscale(1) contrast(2.2) brightness(0.55)" : undefined,
             }}
           />
         )}
         {inDamage && (
           <div className="absolute inset-0 flex items-center justify-center bg-[repeating-linear-gradient(0deg,rgba(255,255,255,0.05)_0_2px,transparent_2px_6px)]">
-            <span className="rounded-[6px] bg-black/70 px-2.5 py-1.5 text-[12px] font-medium text-white">This part of the video was overwritten</span>
+            <span className="rounded-[6px] bg-black/75 px-2.5 py-1 text-[12px] font-medium text-white">Overwritten segment</span>
           </div>
         )}
         {!playing && !inDamage && (

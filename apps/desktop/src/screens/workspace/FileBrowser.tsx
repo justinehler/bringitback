@@ -27,12 +27,25 @@ export function sourceLabel(s: EntrySource): string {
 }
 
 const VIEW_TITLE: Record<string, string> = {
-  all: "All found",
+  all: "All files",
   deleted: "Deleted files",
-  checkpoints: "From checkpoints & snapshots",
+  checkpoints: "Checkpoints & snapshots",
   lost: "Lost folders",
 };
-const CARVED_TITLE: Record<string, string> = { photo: "Carved photos", video: "Carved videos", document: "Carved documents", archive: "Carved archives", audio: "Carved audio" };
+const CATEGORY_TITLE: Record<string, string> = {
+  photo: "Photos",
+  video: "Videos",
+  document: "Documents",
+  audio: "Audio",
+  archive: "Archives",
+};
+const CARVED_TITLE: Record<string, string> = {
+  photo: "Raw carved · Photos",
+  video: "Raw carved · Videos",
+  document: "Raw carved · Documents",
+  archive: "Raw carved · Archives",
+  audio: "Raw carved · Audio",
+};
 
 export function FileBrowser() {
   const listing = useListing();
@@ -77,7 +90,14 @@ function Breadcrumb() {
   useApp((s) => s.rev);
 
   if (!folderId) {
-    const title = view?.kind === "carved" ? (view.category ? CARVED_TITLE[view.category] : "Raw carved files") : VIEW_TITLE[view?.kind ?? "all"];
+    const title =
+      view?.kind === "carved"
+        ? view.category
+          ? CARVED_TITLE[view.category]
+          : "Raw carved"
+        : view?.kind === "category"
+          ? CATEGORY_TITLE[view.category]
+          : VIEW_TITLE[view?.kind ?? "deleted"];
     return <h2 className="truncate text-[13.5px] font-semibold">{title}</h2>;
   }
   const { lost } = roots(entries, children);
@@ -121,8 +141,11 @@ const CATEGORY_OPTIONS: Array<{ value: FileCategory | "all"; label: string }> = 
 function FilterBar() {
   const filters = useApp((s) => s.filters);
   const setFilters = useApp((s) => s.setFilters);
+  const view = useApp((s) => s.view);
   const active = filtersActive(filters);
   const inputRef = useRef<HTMLInputElement>(null);
+  const inDeletedView = view?.kind === "deleted";
+  const inTypedView = view?.kind === "category" || (view?.kind === "carved" && view.category !== null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -137,24 +160,25 @@ function FilterBar() {
   }, []);
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2">
-      <label className="flex h-7 w-[200px] items-center gap-1.5 rounded-[7px] border border-line bg-sunken px-2 focus-within:border-accent">
+    <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-3 py-1.5">
+      <label className="flex h-7 w-[168px] shrink-0 items-center gap-1.5 rounded-[7px] border border-line bg-sunken px-2 focus-within:border-accent">
         <Search size={13} className="text-subtle" />
         <input
           ref={inputRef}
           value={filters.text}
           onChange={(e) => setFilters({ text: e.target.value })}
           onKeyDown={(e) => e.key === "Escape" && (setFilters({ text: "" }), e.currentTarget.blur())}
-          placeholder="Filter by name"
+          placeholder="Filter"
           aria-label="Filter by name"
           className="min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-subtle"
         />
       </label>
-      <Chip active={filters.deletedOnly} onClick={() => setFilters({ deletedOnly: !filters.deletedOnly })}>
-        <Trash2 size={12} />
-        Deleted only
-      </Chip>
-      <div className="mx-0.5 h-4 w-px bg-line-strong" />
+      {!inDeletedView && (
+        <Chip active={filters.deletedOnly} onClick={() => setFilters({ deletedOnly: !filters.deletedOnly })}>
+          <Trash2 size={12} />
+          Deleted
+        </Chip>
+      )}
       {HEALTH_FILTERS.map((h) => {
         const on = filters.health.includes(h);
         return (
@@ -164,19 +188,20 @@ function FilterBar() {
           </Chip>
         );
       })}
-      <div className="mx-0.5 h-4 w-px bg-line-strong" />
-      <select
-        value={filters.category}
-        onChange={(e) => setFilters({ category: e.target.value as FileCategory | "all" })}
-        aria-label="File type"
-        className={cx("h-7 rounded-[7px] border bg-sunken px-2 text-[12.5px] outline-none focus:border-accent", filters.category !== "all" ? "border-accent/50 text-fg" : "border-line text-muted")}
-      >
-        {CATEGORY_OPTIONS.map((o) => (
-          <option key={o.value} value={o.value}>
-            {o.label}
-          </option>
-        ))}
-      </select>
+      {!inTypedView && (
+        <select
+          value={filters.category}
+          onChange={(e) => setFilters({ category: e.target.value as FileCategory | "all" })}
+          aria-label="File type"
+          className={cx("h-7 rounded-[7px] border bg-sunken px-2 text-[12.5px] outline-none focus:border-accent", filters.category !== "all" ? "border-accent/50 text-fg" : "border-line text-muted")}
+        >
+          {CATEGORY_OPTIONS.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+      )}
       {active && (
         <Button size="sm" variant="ghost" icon={<FilterX size={13} />} onClick={() => setFilters({ deletedOnly: false, health: [], category: "all", text: "" })}>
           Clear
@@ -498,35 +523,33 @@ function EmptyState({ listing }: { listing: ListingResult }) {
   const scanning = session.state === "running";
   void listing;
 
-  let title = "Nothing here";
+  let title = "No files";
   let body: React.ReactNode = null;
   if (filtersActive(filters)) {
-    title = "No files match these filters";
+    title = "No matching files";
     body = (
       <Button size="sm" onClick={() => setFilters({ deletedOnly: false, health: [], category: "all", text: "" })}>
         Clear filters
       </Button>
     );
   } else if (scanning) {
-    title = "Searching…";
-    body = <p className="text-[12.5px] text-muted">Files appear here as soon as they're found. You can preview and select them while the scan runs.</p>;
+    title = "Scanning…";
   } else if (view?.kind === "carved" && session.mode === "quick") {
-    title = "Raw carving runs only in a deep scan";
+    title = "Raw carving requires a deep scan";
     body = (
       <Button size="sm" variant="primary" onClick={() => void startScan(session.deviceId, session.partitionId, "deep")}>
-        Start a deep scan
+        Start deep scan
       </Button>
     );
   } else if (view?.kind === "lost") {
     title = "No lost folders";
-    body = <p className="text-[12.5px] text-muted">Every deleted file the scan found still has its original folder.</p>;
   } else if (view?.kind === "checkpoints") {
-    title = "No files from older checkpoints";
+    title = "No older checkpoints found";
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-      <div className="text-[14px] font-medium">{title}</div>
-      <div className="max-w-[44ch]">{body}</div>
+      <div className="text-[13.5px] font-medium text-muted">{title}</div>
+      {body && <div className="max-w-[44ch]">{body}</div>}
     </div>
   );
 }
@@ -534,26 +557,22 @@ function EmptyState({ listing }: { listing: ListingResult }) {
 function StatusBar({ listing }: { listing: ListingResult }) {
   const sel = useSelectionSummary();
   const clear = useApp((s) => s.clearSelection);
-  const setRecoveryOpen = useApp((s) => s.setRecoveryOpen);
   const folders = listing.items.length - listing.fileCount;
   return (
-    <div className="flex h-10 shrink-0 items-center gap-3 border-t border-line bg-canvas/60 px-3 text-[12px] text-muted">
+    <div className="flex h-9 shrink-0 items-center gap-3 border-t border-line bg-canvas/60 px-3 text-[12px] text-muted">
       <span className="tnum">
         {formatCount(listing.fileCount)} {listing.fileCount === 1 ? "file" : "files"}
-        {folders > 0 && `, ${formatCount(folders)} ${folders === 1 ? "folder" : "folders"}`}
+        {folders > 0 && ` · ${formatCount(folders)} ${folders === 1 ? "folder" : "folders"}`}
       </span>
       {sel.count > 0 && (
         <>
-          <div className="h-4 w-px bg-line-strong" />
+          <div className="h-3.5 w-px bg-line-strong" />
           <span className="tnum font-medium text-fg">
             {formatCount(sel.count)} selected <span className="font-mono font-normal text-muted">({formatBytes(sel.bytes)})</span>
           </span>
           {sel.overwritten > 0 && <span className="text-overwritten">{formatCount(sel.overwritten)} overwritten</span>}
-          <Button size="sm" variant="ghost" onClick={clear}>
+          <Button size="sm" variant="ghost" onClick={clear} className="ml-auto">
             Clear selection
-          </Button>
-          <Button size="sm" variant="primary" className="ml-auto" onClick={() => setRecoveryOpen(true)}>
-            Recover {formatCount(sel.count)} {sel.count === 1 ? "file" : "files"}
           </Button>
         </>
       )}

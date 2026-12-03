@@ -31,9 +31,8 @@ export function DetailPane() {
     >
       {!entry ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 px-8 text-center">
-          <MousePointerClick size={22} className="text-subtle" />
-          <div className="text-[13px] font-medium">{focusedId ? "This file is no longer in view" : "Select a file to preview it"}</div>
-          <p className="text-[12.5px] text-muted">Photos, videos, documents and text open right here, before you recover anything.</p>
+          <MousePointerClick size={20} className="text-subtle" />
+          <div className="text-[13px] font-medium text-muted">{focusedId ? "File not in current view" : "No file selected"}</div>
         </div>
       ) : (
         <>
@@ -133,13 +132,11 @@ function FilePreview({ entry }: { entry: FsEntry }) {
   return (
     <div className="flex flex-col gap-4">
       {entry.health === "partial" && (
-        <Callout tone="caution" icon={<AlertTriangle size={16} />} title={`Partly overwritten, about ${pct}% intact`}>
-          Newer data has replaced part of this file. You can still recover it; the damaged part will be missing or blank.
-        </Callout>
+        <Callout tone="caution" icon={<AlertTriangle size={15} />} title={`Partially overwritten (${pct}% intact)`} />
       )}
       {entry.health === "overwritten" && (
-        <Callout tone="danger" icon={<ShieldAlert size={16} />} title="Overwritten">
-          The file's name and details survived, but its contents have been replaced by newer data.
+        <Callout tone="danger" icon={<ShieldAlert size={15} />} title="Overwritten">
+          File data has been replaced.
         </Callout>
       )}
 
@@ -178,10 +175,15 @@ function FilePreview({ entry }: { entry: FsEntry }) {
       />
 
       <div className="flex gap-2">
-        <Button variant="primary" disabled={entry.health === "overwritten"} onClick={() => setRecoveryOpen(true, [entry.id])}>
-          Recover this file
+        <Button
+          variant="primary"
+          className="!bg-brand hover:!bg-brand-hover disabled:!bg-line-strong"
+          disabled={entry.health === "overwritten"}
+          onClick={() => setRecoveryOpen(true, [entry.id])}
+        >
+          Recover
         </Button>
-        <Button onClick={() => toggleSelect([entry.id], !selected)}>{selected ? "Remove from selection" : "Add to selection"}</Button>
+        <Button onClick={() => toggleSelect([entry.id], !selected)}>{selected ? "Deselect" : "Select"}</Button>
       </div>
     </div>
   );

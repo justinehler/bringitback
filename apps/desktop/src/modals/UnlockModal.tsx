@@ -87,7 +87,7 @@ export function UnlockModal() {
           void submit();
         }}
       >
-        <p className="text-[12.5px] text-muted">This volume is encrypted with {kind}. Unlock it to scan for deleted files. Unlocking is read-only and lasts until you quit BringItBack.</p>
+        <p className="text-[12.5px] text-muted">{kind} encrypted · read-only unlock. Your password is never saved.</p>
         {(partition?.encryption?.accepts.length ?? 0) > 1 && (
           <Segmented
             label="Unlock with"
@@ -134,8 +134,7 @@ export function UnlockModal() {
             </span>
           )}
         </label>
-        <p className="text-[11.5px] text-subtle">Your password is only used to unlock this volume. BringItBack never saves it.</p>
-        {mode === "mock" && <p className="rounded-[7px] bg-active-soft px-2.5 py-1.5 text-[11.5px] text-active">Sample data: any password of 4 or more characters unlocks this volume, except “wrong”.</p>}
+        {mode === "mock" && <p className="rounded-[7px] bg-active-soft px-2.5 py-1.5 text-[11.5px] text-active">Demo: enter any 4+ characters to unlock.</p>}
       </form>
     </Modal>
   );

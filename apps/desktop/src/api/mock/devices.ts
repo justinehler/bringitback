@@ -6,24 +6,15 @@ const TB = 1_000_000_000_000;
 const TRIM_ADVISORY: Advisory = {
   code: "trim",
   level: "caution",
-  title: "Deleted files on this SSD are usually unrecoverable",
-  body:
-    "This internal SSD has TRIM enabled. After a file is deleted, macOS tells the drive those blocks are free and the drive erases them in the background, often within minutes. BringItBack can still find files kept in APFS snapshots and recent checkpoints, and anything not yet erased. Stop using the Mac as much as possible until the scan finishes.",
-};
-
-const SYSTEM_ADVISORY: Advisory = {
-  code: "systemVolume",
-  level: "info",
-  title: "Signed system volume",
-  body: "This read-only volume holds macOS itself. Your own files live on the Data volume.",
+  title: "TRIM enabled on this SSD",
+  body: "Deleted files may already be erased. Snapshots and recent checkpoints can still be checked.",
 };
 
 const QUICK_FORMAT_ADVISORY: Advisory = {
   code: "quickFormatted",
   level: "info",
-  title: "Card was formatted in camera on Nov 29",
-  body:
-    "A quick format only clears the file table; the photos themselves are usually still on the card. Run Deep Scan & Carve to find them, and don't take new pictures on this card until you're done.",
+  title: "Quick-formatted volume",
+  body: "File data is likely still intact. Deep scan recommended.",
 };
 
 function part(p: Omit<PartitionInfo, "advisories" | "encryption"> & Partial<Pick<PartitionInfo, "advisories" | "encryption">>): PartitionInfo {
@@ -199,7 +190,6 @@ export function initialDevices(): DeviceInfo[] {
           mountPoint: "/",
           containerId: "disk3",
           role: "System",
-          advisories: [SYSTEM_ADVISORY],
         }),
       ],
     },
@@ -223,14 +213,7 @@ export function imageDevice(path: string): DeviceInfo {
     isSystem: false,
     trim: { supported: false, enabled: false },
     imagePath: path,
-    advisories: [
-      {
-        code: "imageReadOnly",
-        level: "info",
-        title: "Opened read-only",
-        body: "Scanning an image never changes the original drive. This is the safest way to work on a failing disk.",
-      },
-    ],
+    advisories: [],
     partitions: [
       part({
         id: "img-data",

@@ -6,6 +6,7 @@ export type ThemePref = "system" | "light" | "dark";
 export type SmartView =
   | { kind: "all" }
   | { kind: "deleted" }
+  | { kind: "category"; category: "photo" | "video" | "document" | "audio" | "archive" }
   | { kind: "carved"; category: "photo" | "video" | "document" | "archive" | "audio" | null }
   | { kind: "checkpoints" }
   | { kind: "lost" };
@@ -52,6 +53,7 @@ interface State {
   selection: Set<string>;
   detailTab: DetailTab;
   inspectorEnabled: boolean;
+  advancedOpen: boolean;
 
   unlockPartitionId: string | null;
   recoveryOpen: boolean;
@@ -82,6 +84,7 @@ interface Actions {
   clearSelection(): void;
   setDetailTab(t: DetailTab): void;
   toggleInspector(): void;
+  setAdvancedOpen(v: boolean): void;
   openUnlock(pid: string | null): void;
   setRecoveryOpen(v: boolean, ids?: string[]): void;
   setImagerOpen(v: boolean, deviceId?: string): void;
@@ -163,6 +166,7 @@ export const useApp = create<State & Actions>((set, get) => {
     selection: new Set(),
     detailTab: "preview",
     inspectorEnabled: false,
+    advancedOpen: false,
     unlockPartitionId: null,
     recoveryOpen: false,
     recoveryIds: null,
@@ -303,6 +307,9 @@ export const useApp = create<State & Actions>((set, get) => {
     toggleInspector() {
       const on = !get().inspectorEnabled;
       set({ inspectorEnabled: on, detailTab: on ? "inspector" : "preview" });
+    },
+    setAdvancedOpen(advancedOpen) {
+      set({ advancedOpen });
     },
     openUnlock(pid) {
       set({ unlockPartitionId: pid });
