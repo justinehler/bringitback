@@ -421,7 +421,9 @@ fn devices(json: bool) -> CliResult {
         }
     }
     if devs.iter().any(|d| d.trim_likely) {
-        println!("\nTRIM: deleted files on these SSDs are usually erased by the drive itself; expect little to recover.");
+        println!(
+            "\nNote: TRIM is likely active on marked SSDs. Deleted files may already be zeroed."
+        );
     }
     Ok(ExitCode::SUCCESS)
 }

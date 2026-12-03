@@ -1,0 +1,60 @@
+name: Real-OS Filesystem Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-fs-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-kernel-fs:
+    name: Real Linux Kernel FS (ext4/ext3/ext2/Btrfs/FAT32/exFAT/NTFS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install filesystem tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq e2fsprogs btrfs-progs dosfstools exfatprogs ntfs-3g
+      - name: Build bib CLI (release)
+        run: cargo build --release -p bib-cli
+      - name: Run real Linux kernel recovery suite
+        run: bash scripts/test-real-linux-fs.sh target/release/bib
+
+  windows-kernel-fs:
+    name: Real Windows Kernel FS (NTFS/exFAT/FAT32 + Quick Format)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build bib CLI (release)
+        run: cargo build --release -p bib-cli
+      - name: Run real Windows kernel recovery suite
+        shell: pwsh
+        run: .\scripts\test-real-windows-fs.ps1 -BibPath target\release\bib.exe
+
+  macos-kernel-fs:
+    name: Real macOS Kernel FS (APFS Plain + FileVault + exFAT/FAT32)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build bib CLI (release)
+        run: cargo build --release -p bib-cli
+      - name: Run real macOS kernel recovery suite
+        shell: bash
+        run: bash scripts/test-real-macos-fs.sh target/release/bib

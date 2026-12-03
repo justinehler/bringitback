@@ -163,6 +163,18 @@ impl XtsKey {
     }
 }
 
+/// Constant-time equality for equal-length authentication tags and key-wrap IVs.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Unwraps an RFC 3394 AES key wrap. Returns `None` when the integrity check fails
 /// (wrong key), an error for malformed input.
 pub fn aes_unwrap(kek: &[u8], wrapped: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
@@ -194,7 +206,7 @@ pub fn aes_unwrap(kek: &[u8], wrapped: &[u8]) -> Result<Option<Zeroizing<Vec<u8>
             b.zeroize();
         }
     }
-    if a == KW_IV {
+    if ct_eq(&a, &KW_IV) {
         Ok(Some(r))
     } else {
         Ok(None)

@@ -130,7 +130,13 @@ impl Inode {
             let base = i64::from(le32(b, base_off) as i32);
             if has_extra(extra_off) {
                 let extra = le32(b, extra_off);
-                let epoch = i64::from(extra & 3);
+                let raw_epoch = i64::from(extra & 3);
+                // Older Linux kernels set epoch=3 on pre-1970 negative timestamps.
+                let epoch = if raw_epoch == 3 && base < 0 {
+                    0
+                } else {
+                    raw_epoch
+                };
                 Timestamp {
                     secs: base + (epoch << 32),
                     nanos: (extra >> 2).min(999_999_999),

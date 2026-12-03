@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::checksum::verify_block_checksum;
-use crate::crypto::{aes_unwrap, hmac_sha256, pbkdf2_sha256, XtsKey, XTS_UNIT};
+use crate::crypto::{aes_unwrap, ct_eq, hmac_sha256, pbkdf2_sha256, XtsKey, XTS_UNIT};
 use crate::error::{Error, Result};
 use crate::io::BlockDevice;
 use crate::types::{obj_type, ObjPhys, PRange};
@@ -289,7 +289,7 @@ impl KeyBlob {
             key_src.extend_from_slice(salt);
             let key = Sha256::digest(&key_src);
             // The HMAC covers the encoded `[3]` element.
-            blob.hmac_valid = hmac_sha256(&key, inner.raw) == mac;
+            blob.hmac_valid = ct_eq(&hmac_sha256(&key, inner.raw), mac);
         }
         Ok(blob)
     }
@@ -508,6 +508,7 @@ impl VolumeEncryption {
                     .unwrap_or_else(|| "no wrapped volume key".into()),
             )
         })?;
+        let normalized_prk = normalize_recovery_key(secret);
         let mut tried = false;
         // Prefer records of the requested kind, then try the others.
         let mut order: Vec<&UnlockRecord> = self.records.iter().collect();
@@ -517,11 +518,21 @@ impl VolumeEncryption {
                 continue;
             }
             tried = true;
-            let Some(kek) = unwrap_kek(&rec.kek, secret)? else {
-                continue;
-            };
-            if let Some(vek) = unwrap_vek(vek_blob, &kek)? {
-                return VolumeKey::new(&vek[..]);
+            let mut candidates: Vec<&[u8]> = vec![secret];
+            if (recovery_key || rec.is_recovery_key) && normalized_prk.is_some() {
+                if let Some(norm) = normalized_prk.as_deref() {
+                    if norm != secret {
+                        candidates.push(norm);
+                    }
+                }
+            }
+            for cand in candidates {
+                let Some(kek) = unwrap_kek(&rec.kek, cand)? else {
+                    continue;
+                };
+                if let Some(vek) = unwrap_vek(vek_blob, &kek)? {
+                    return VolumeKey::new(&vek[..]);
+                }
             }
         }
         if !tried {
@@ -532,6 +543,28 @@ impl VolumeEncryption {
         }
         Err(Error::BadCredentials)
     }
+}
+
+/// Normalizes a 24-character macOS FileVault Personal Recovery Key to uppercase
+/// `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`, stripping whitespace and hyphens first.
+fn normalize_recovery_key(raw: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let s = std::str::from_utf8(raw).ok()?;
+    let alnum: String = s
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' ' | '\t' | '\r' | '\n'))
+        .collect();
+    if alnum.len() != 24 || !alnum.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let upper = alnum.to_ascii_uppercase();
+    let mut formatted = Vec::with_capacity(29);
+    for (i, chunk) in upper.as_bytes().chunks(4).enumerate() {
+        if i > 0 {
+            formatted.push(b'-');
+        }
+        formatted.extend_from_slice(chunk);
+    }
+    Some(Zeroizing::new(formatted))
 }
 
 /// Derives the password key and unwraps a KEK; `None` if the password is wrong.
@@ -661,6 +694,50 @@ mod tests {
         assert!(enc.unlock(b"hunter2", false).is_ok());
         assert!(matches!(
             enc.unlock(b"wrong", false),
+            Err(Error::BadCredentials)
+        ));
+    }
+
+    #[test]
+    fn recovery_key_normalization_unlocks() {
+        let prk = b"ABCD-EF12-3456-7890-WXYZ-1234";
+        let vek = [7u8; 32];
+        let kek = [9u8; 32];
+        let salt = [3u8; 16];
+        let mut dk = [0u8; 32];
+        pbkdf2_sha256(prk, &salt, 500, &mut dk).unwrap();
+        let kek_blob = KeyBlob {
+            uuid: PERSONAL_RECOVERY_KEY_UUID,
+            flags: [0; 8],
+            wrapped: aes_wrap(&dk, &kek).unwrap(),
+            iterations: 500,
+            kdf_salt: salt.to_vec(),
+            hmac_valid: true,
+        };
+        let vek_blob = KeyBlob {
+            uuid: [2; 16],
+            flags: [0; 8],
+            wrapped: aes_wrap(&kek, &vek).unwrap(),
+            iterations: 0,
+            kdf_salt: Vec::new(),
+            hmac_valid: true,
+        };
+        let enc = VolumeEncryption {
+            volume_uuid: [2; 16],
+            vek: Some(vek_blob),
+            records: vec![UnlockRecord {
+                user_uuid: PERSONAL_RECOVERY_KEY_UUID,
+                is_recovery_key: true,
+                kek: kek_blob,
+            }],
+            hint: None,
+            problem: None,
+        };
+        assert!(enc.unlockable_with_recovery_key());
+        assert!(enc.unlock(b"abcdef1234567890wxyz1234", true).is_ok());
+        assert!(enc.unlock(b"abcd ef12 3456 7890 wxyz 1234", true).is_ok());
+        assert!(matches!(
+            enc.unlock(b"0000-0000-0000-0000-0000-0000", true),
             Err(Error::BadCredentials)
         ));
     }

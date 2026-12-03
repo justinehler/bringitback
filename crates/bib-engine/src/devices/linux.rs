@@ -84,10 +84,10 @@ pub(crate) fn list_from_sysfs(
         let is_ssd = !rotational && !matches!(bus, BusType::Virtual);
         let model = read_trimmed(&dir.join("device/model")).or(info.model.clone());
         let partitions = partitions(&dir, &name, dev_dir, mounts, lsblk);
-        let dev_path = dev_dir.join(&name);
+        let dev_path = join_linux_dev(dev_dir, &name);
         out.push(DeviceDescriptor {
             id: name.clone(),
-            path: dev_path.to_string_lossy().into_owned(),
+            path: dev_path,
             name: model.unwrap_or_else(|| name.clone()),
             size_bytes: sectors.saturating_mul(512),
             sector_size: read_u64(&dir.join("queue/logical_block_size"))
@@ -106,6 +106,16 @@ pub(crate) fn list_from_sysfs(
         });
     }
     out
+}
+
+fn join_linux_dev(dev_dir: &Path, name: &str) -> String {
+    let base = dev_dir.to_string_lossy();
+    let base = base.trim_end_matches(['/', '\\']);
+    if base.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("{base}/{name}")
+    }
 }
 
 fn partitions(
@@ -128,7 +138,7 @@ fn partitions(
             }
             let index = u32::try_from(read_u64(&sub.join("partition"))?).ok()?;
             let info = lsblk.get(&name).cloned().unwrap_or_default();
-            let path = dev_dir.join(&name).to_string_lossy().into_owned();
+            let path = join_linux_dev(dev_dir, &name);
             Some(DevicePartition {
                 id: name,
                 index,

@@ -206,30 +206,46 @@ fn ms_to_time(ms: i64) -> Option<SystemTime> {
 /// Canonical form of `p`, which may not exist yet: its nearest existing ancestor is
 /// canonicalized and the rest appended (`..` in the missing part is rejected).
 fn canonical_destination(p: &Path) -> Result<PathBuf> {
-    let abs = std::path::absolute(p)?;
-    let mut existing = abs.as_path();
+    // Join with cwd directly instead of calling `std::path::absolute`, because Windows's
+    // `GetFullPathNameW` collapses `missing/..` lexically before we can reject it.
+    let raw = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(p)
+    };
+    let mut existing = PathBuf::new();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                existing = parent;
+    let mut missing = false;
+    for comp in raw.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                existing.push(comp.as_os_str());
+                continue;
             }
-            _ => break,
+            _ => {}
+        }
+        if !missing {
+            let candidate = existing.join(comp.as_os_str());
+            if candidate.exists() {
+                existing = candidate;
+                continue;
+            }
+            missing = true;
+        }
+        match comp {
+            Component::ParentDir => {
+                return Err(EngineError::InvalidArgument(format!(
+                    "destination {} contains '..' in a folder that does not exist yet",
+                    p.display()
+                )));
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => rest.push(name.to_os_string()),
+            Component::RootDir | Component::Prefix(_) => {}
         }
     }
-    let tail_has_parent = abs
-        .strip_prefix(existing)
-        .map(|t| t.components().any(|c| c == Component::ParentDir))
-        .unwrap_or(false);
-    if tail_has_parent {
-        return Err(EngineError::InvalidArgument(format!(
-            "destination {} contains '..' in a folder that does not exist yet",
-            p.display()
-        )));
-    }
-    let mut out = std::fs::canonicalize(existing)?;
-    for name in rest.iter().rev() {
+    let mut out = std::fs::canonicalize(&existing)?;
+    for name in rest {
         out.push(name);
     }
     Ok(out)

@@ -57,7 +57,7 @@ fn b(d: &Dictionary, k: &str) -> Option<bool> {
     d.get(k).and_then(Value::as_boolean)
 }
 
-/// `(whole disk id, partition ids)` from `diskutil list -plist`.
+/// `(whole disk id, partition or APFS volume ids)` from `diskutil list -plist`.
 pub(crate) fn whole_disks(listing: &Dictionary) -> Vec<(String, Vec<String>)> {
     listing
         .get("AllDisksAndPartitions")
@@ -68,16 +68,18 @@ pub(crate) fn whole_disks(listing: &Dictionary) -> Vec<(String, Vec<String>)> {
                 .filter_map(Value::as_dictionary)
                 .filter_map(|d| {
                     let id = s(d, "DeviceIdentifier")?.to_string();
-                    let parts = d
-                        .get("Partitions")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_dictionary)
-                                .filter_map(|p| s(p, "DeviceIdentifier").map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let mut parts: Vec<String> = Vec::new();
+                    for key in ["Partitions", "APFSVolumes"] {
+                        if let Some(a) = d.get(key).and_then(Value::as_array) {
+                            for p in a.iter().filter_map(Value::as_dictionary) {
+                                if let Some(pid) = s(p, "DeviceIdentifier") {
+                                    if !parts.iter().any(|x| x == pid) {
+                                        parts.push(pid.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Some((id, parts))
                 })
                 .collect()
@@ -216,6 +218,10 @@ mod tests {
    <dict><key>DeviceIdentifier</key><string>disk4s1</string><key>Size</key><integer>209715200</integer></dict>
    <dict><key>DeviceIdentifier</key><string>disk4s2</string><key>Size</key><integer>1000000000</integer></dict>
   </array><key>Size</key><integer>1000204886016</integer></dict>
+ <dict><key>Content</key><string>EF57347C-0000-11AA-AA11-00306543ECAC</string><key>DeviceIdentifier</key><string>disk5</string>
+  <key>APFSVolumes</key><array>
+   <dict><key>DeviceIdentifier</key><string>disk5s1</string><key>Size</key><integer>1000000000</integer></dict>
+  </array><key>Size</key><integer>1000000000</integer></dict>
 </array></dict></plist>"#;
 
     const INFO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -238,9 +244,11 @@ mod tests {
     fn parses_diskutil_plists() {
         let listing = parse_dict(LIST.as_bytes()).unwrap();
         let disks = whole_disks(&listing);
-        assert_eq!(disks.len(), 1);
+        assert_eq!(disks.len(), 2);
         assert_eq!(disks[0].0, "disk4");
         assert_eq!(disks[0].1, vec!["disk4s1", "disk4s2"]);
+        assert_eq!(disks[1].0, "disk5");
+        assert_eq!(disks[1].1, vec!["disk5s1"]);
         let info = parse_dict(INFO.as_bytes()).unwrap();
         let part = parse_dict(PART.as_bytes()).unwrap();
         let d = descriptor(
