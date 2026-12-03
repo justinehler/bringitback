@@ -59,6 +59,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
+detach_retry() {
+  local target="$1" i
+  for i in 1 2 3 4 5; do
+    if hdiutil detach -quiet "$target" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  hdiutil detach -quiet -force "$target"
+}
+
 # Deterministic pseudo-random bytes: AES-128-CTR keystream over zeros, keyed by a seed.
 prng() { # prng <seed> <bytes>
   local key
@@ -179,7 +190,7 @@ make_basic() {
   cd "$WORK"
 
   echo "==> detaching and converting to raw image"
-  hdiutil detach -quiet "$MNT"
+  detach_retry "$MNT"
   hdiutil convert -quiet "$WORK/$NAME.dmg" -format UDTO -o "$WORK/$NAME"
   mv -f "$WORK/$NAME.cdr" "$OUT/$NAME.img"
   mv -f "$MANIFEST" "$OUT/$NAME.manifest"
@@ -267,8 +278,8 @@ make_encrypted() {
   rm -f "$MNT/Trash/deleted-secret.bin"
 
   echo "==> detaching and converting to raw image"
-  diskutil unmount "$VOLDEV" >/dev/null
-  hdiutil detach -quiet "$WHOLE"
+  diskutil unmount force "$VOLDEV" >/dev/null 2>&1 || diskutil unmount "$VOLDEV" >/dev/null 2>&1 || true
+  detach_retry "$WHOLE"
   hdiutil convert -quiet "$WORK/$NAME.dmg" -format UDTO -o "$WORK/$NAME"
   mv -f "$WORK/$NAME.cdr" "$OUT/$NAME.img"
   mv -f "$MANIFEST" "$OUT/$NAME.manifest"

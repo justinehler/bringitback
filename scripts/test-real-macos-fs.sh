@@ -132,7 +132,11 @@ PY
   sync
   rm -f "$mnt/Trash/deleted-mac.bin"
   sync
-  hdiutil detach -quiet "$mnt"
+  for _ in 1 2 3 4 5; do
+    if hdiutil detach -quiet "$mnt" 2>/dev/null; then break; fi
+    sleep 1
+  done
+  hdiutil detach -quiet -force "$mnt" >/dev/null 2>&1 || true
   ATTACHED=("${ATTACHED[@]/$mnt}")
 
   hdiutil convert -quiet "$dmg" -format UDTO -o "$WORK/images/${label}"

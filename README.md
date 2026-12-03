@@ -1,16 +1,29 @@
-<p align="center">
+<div align="center">
+
+<a href="https://ehler.ca/BringItBack">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-horizontal-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/brand/logo-horizontal-light.svg">
     <img alt="BringItBack" src="assets/brand/logo-horizontal-light.svg" width="420">
   </picture>
+</a>
+
+<hr>
+
+<p><strong>BringItBack is a free, open-source file and partition recovery tool for macOS, Windows, and Linux.</strong></p>
+
+<p>
+  <a href="https://ehler.ca/BringItBack">Website</a> ·
+  <a href="https://github.com/justinehler/bringitback/releases">Releases</a> ·
+  <a href="https://github.com/justinehler/bringitback/issues">Report an issue</a>
 </p>
 
-<p align="center">
-  <strong>Free, open-source file and partition recovery for macOS, Windows, and Linux.</strong><br>
-  MIT licensed · Strictly read-only · Safe Rust core · Desktop app &amp; CLI<br>
-  <a href="https://ehler.ca/BringItBack">ehler.ca/BringItBack</a>
+<p>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-555555?style=flat-square"></a>
+  <img alt="Status: prerelease" src="https://img.shields.io/badge/status-prerelease-e09f3e?style=flat-square">
 </p>
+
+</div>
 
 ---
 
