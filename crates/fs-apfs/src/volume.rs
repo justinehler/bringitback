@@ -2,18 +2,21 @@
 //! extended attributes and file contents.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::btree::{read_object_block, BTree, NodeSource, Walk};
 use crate::container::ApfsContainer;
+use crate::crypto::{aes_unwrap, XtsKey, XTS_UNIT};
 use crate::decmpfs::{self, Compression, DecmpfsHeader, DECMPFS_CHUNK_SIZE};
 use crate::error::{Error, Result};
 use crate::io::BlockDevice;
+use crate::keybag::VolumeKey;
 use crate::omap::Omap;
 use crate::types::{
-    ino, j_type, normalize_name, obj_type, AnyDrecKey, ApfsSuperblock, FsRecord, InodeVal, JKey,
-    XattrData, XattrDstream, XattrKey, XattrVal, DECMPFS_EA_NAME, RESOURCE_FORK_EA_NAME,
-    SYMLINK_EA_NAME,
+    ino, j_type, normalize_name, obj_type, AnyDrecKey, ApfsSuperblock, CryptoStateVal, FsRecord,
+    InodeVal, JKey, XattrData, XattrDstream, XattrKey, XattrVal, APFS_FS_ONEKEY, DECMPFS_EA_NAME,
+    FEXT_CRYPTO_ID_IS_TWEAK, RESOURCE_FORK_EA_NAME, SYMLINK_EA_NAME,
 };
 use crate::util::{block_offset, c_string};
 
@@ -110,6 +113,23 @@ fn cmp_jkey(key: &[u8], obj_id: u64, kind: Option<u8>) -> Ordering {
     }
 }
 
+/// One snapshot of a volume (`j_snap_metadata_val_t`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    /// Transaction id the snapshot captures.
+    pub xid: u64,
+    /// Snapshot name.
+    pub name: String,
+    /// Physical address of the snapshot's volume superblock.
+    pub sblock_oid: u64,
+    /// Creation time (ns since 1970).
+    pub create_time: u64,
+    /// Change time (ns since 1970).
+    pub change_time: u64,
+    /// Snapshot flags.
+    pub flags: u32,
+}
+
 /// A read-only APFS volume. Cheap to clone.
 #[derive(Debug, Clone)]
 pub struct ApfsVolume {
@@ -120,26 +140,39 @@ pub struct ApfsVolume {
     omap: Option<Arc<Omap>>,
     fs_tree: Option<BTree>,
     open_error: Option<String>,
+    tree_xid: u64,
+    key: Option<Arc<VolumeKey>>,
+    snapshot: Option<Arc<SnapshotInfo>>,
 }
 
 impl ApfsVolume {
     /// Opens the volume whose superblock has virtual object id `fs_oid`.
     ///
     /// The superblock must be readable. If the volume's object map or file-system tree
-    /// cannot be opened (for example because the volume is encrypted), the volume still
-    /// opens so its metadata can be inspected; tree accessors then return the error.
+    /// cannot be opened (for example because the volume is encrypted and locked), the
+    /// volume still opens so its metadata can be inspected; tree accessors then return
+    /// the error. Encrypted volumes become readable once their key was registered with
+    /// [`ApfsContainer::unlock_volume`].
     pub fn open(container: ApfsContainer, fs_oid: u64) -> Result<Self> {
         let xid = container.xid();
         let mapping = container
             .resolve_virtual(fs_oid)?
             .filter(|m| !m.is_deleted())
             .ok_or_else(|| Error::NotFound(format!("volume superblock {fs_oid} at xid {xid}")))?;
+        Self::open_at(container, mapping.paddr, Some(xid))
+    }
+
+    /// Opens the volume whose superblock is at physical block `paddr` (for example a
+    /// volume superblock found by carving when the container object map is lost). The
+    /// file-system tree is resolved at `tree_xid` (default: the superblock's own xid)
+    /// through the volume object map named in the superblock.
+    pub fn open_at(container: ApfsContainer, paddr: u64, tree_xid: Option<u64>) -> Result<Self> {
         let bs = container.block_size();
         let dev = Arc::clone(container.device());
         let block = read_object_block(
             dev.as_ref(),
             bs,
-            mapping.paddr,
+            paddr,
             container.verifies_checksums(),
             "apfs_superblock_t",
         )?;
@@ -152,43 +185,106 @@ impl ApfsVolume {
             });
         }
         let verify = container.verifies_checksums();
-        let (omap, fs_tree, open_error) =
-            match Omap::open(Arc::clone(&dev), bs, sb.omap_oid, verify) {
-                Err(e) => (None, None, Some(format!("volume object map: {e}"))),
-                Ok(omap) => {
-                    let omap = Arc::new(omap);
-                    let source = if sb.root_tree_type & obj_type::OBJ_STORAGETYPE_MASK
-                        == obj_type::OBJ_PHYSICAL
-                    {
-                        NodeSource::Physical
-                    } else {
-                        NodeSource::Virtual {
-                            omap: Arc::clone(&omap),
-                            xid,
-                        }
-                    };
-                    match BTree::open(Arc::clone(&dev), bs, source, sb.root_tree_oid, verify) {
-                        Ok(t) => (Some(omap), Some(t), None),
-                        Err(e) => {
-                            let why = if sb.is_encrypted() {
-                                format!("file-system tree of encrypted volume: {e}")
-                            } else {
-                                format!("file-system tree: {e}")
-                            };
-                            (Some(omap), None, Some(why))
-                        }
+        let omap = Omap::open(Arc::clone(&dev), bs, sb.omap_oid, verify)
+            .map(Arc::new)
+            .map_err(|e| format!("volume object map: {e}"));
+        let xid = tree_xid.unwrap_or(sb.o.xid);
+        Ok(Self::assemble(
+            container, sb.o.oid, paddr, sb, omap, xid, None,
+        ))
+    }
+
+    fn assemble(
+        container: ApfsContainer,
+        fs_oid: u64,
+        sb_paddr: u64,
+        sb: ApfsSuperblock,
+        omap: std::result::Result<Arc<Omap>, String>,
+        tree_xid: u64,
+        snapshot: Option<Arc<SnapshotInfo>>,
+    ) -> Self {
+        let bs = container.block_size();
+        let dev = Arc::clone(container.device());
+        let verify = container.verifies_checksums();
+        let key = if sb.is_encrypted() {
+            container.volume_key(&sb.vol_uuid)
+        } else {
+            None
+        };
+        let (omap, fs_tree, open_error) = match omap {
+            Err(e) => (None, None, Some(e)),
+            Ok(omap) => {
+                let source = if sb.root_tree_type & obj_type::OBJ_STORAGETYPE_MASK
+                    == obj_type::OBJ_PHYSICAL
+                {
+                    NodeSource::Physical
+                } else {
+                    NodeSource::Virtual {
+                        omap: Arc::clone(&omap),
+                        xid: tree_xid,
+                        crypto: key.as_ref().map(|k| Arc::new(k.xts().clone())),
+                    }
+                };
+                match BTree::open(Arc::clone(&dev), bs, source, sb.root_tree_oid, verify) {
+                    Ok(t) => (Some(omap), Some(t), None),
+                    Err(e) => {
+                        let why = if sb.is_encrypted() && key.is_none() {
+                            format!("volume is encrypted and locked: {e}")
+                        } else {
+                            format!("file-system tree: {e}")
+                        };
+                        (Some(omap), None, Some(why))
                     }
                 }
-            };
-        Ok(Self {
+            }
+        };
+        Self {
             container,
             fs_oid,
-            sb_paddr: mapping.paddr,
+            sb_paddr,
             sb: Arc::new(sb),
             omap,
             fs_tree,
             open_error,
-        })
+            tree_xid,
+            key,
+            snapshot,
+        }
+    }
+
+    /// Re-opens the volume (for example after its key was registered).
+    pub fn reopen(&self) -> Self {
+        Self::assemble(
+            self.container.clone(),
+            self.fs_oid,
+            self.sb_paddr,
+            (*self.sb).clone(),
+            self.omap
+                .clone()
+                .ok_or_else(|| self.open_error.clone().unwrap_or_default()),
+            self.tree_xid,
+            self.snapshot.clone(),
+        )
+    }
+
+    /// Transaction id at which the file-system tree is resolved.
+    pub fn tree_xid(&self) -> u64 {
+        self.tree_xid
+    }
+
+    /// The snapshot this view shows, if it is a snapshot view.
+    pub fn snapshot_info(&self) -> Option<&SnapshotInfo> {
+        self.snapshot.as_deref()
+    }
+
+    /// `true` if the volume is encrypted and its key is available.
+    pub fn is_unlocked(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// The unlocked volume key, if any.
+    pub fn key(&self) -> Option<&Arc<VolumeKey>> {
+        self.key.as_ref()
     }
 
     /// The container this volume belongs to.
@@ -246,8 +342,8 @@ impl ApfsVolume {
             .open_error
             .clone()
             .unwrap_or_else(|| "volume tree unavailable".into());
-        if self.sb.is_encrypted() {
-            Error::Unsupported(msg)
+        if self.sb.is_encrypted() && self.key.is_none() {
+            Error::Locked(msg)
         } else {
             Error::Corrupt(msg)
         }
@@ -467,12 +563,7 @@ impl ApfsVolume {
     }
 
     fn stream_reader(&self, s: &XattrDstream) -> Result<ExtentReader> {
-        Ok(ExtentReader {
-            dev: Arc::clone(self.container.device()),
-            block_size: self.container.block_size(),
-            extents: self.extents(s.xattr_obj_id)?,
-            size: s.dstream.size,
-        })
+        self.extent_reader(self.extents(s.xattr_obj_id)?, s.dstream.size)
     }
 
     /// Target of symbolic link `id`.
@@ -503,74 +594,46 @@ impl ApfsVolume {
         } else {
             Vec::new()
         };
-        Ok(FileReader {
-            inner: ReaderKind::Plain(ExtentReader {
-                dev: Arc::clone(self.container.device()),
-                block_size: self.container.block_size(),
-                extents,
-                size,
-            }),
-        })
+        self.stream_from_extents(extents, size)
     }
 
     fn open_compressed(&self, inode: &Inode, xattr: &[u8]) -> Result<FileReader> {
         let header = DecmpfsHeader::parse(xattr)?;
-        let kind = header.compression();
-        let size = header.uncompressed_size;
-        if !kind.uses_resource_fork() {
-            let max_inline = 1u64 << 26;
-            if size > max_inline {
-                return Err(Error::LimitExceeded(format!(
-                    "inline compressed size {size}"
-                )));
-            }
-            let payload = xattr
-                .get(decmpfs::DECMPFS_HEADER_SIZE..)
-                .unwrap_or_default();
-            let data = if size == 0 {
-                Vec::new()
-            } else {
-                decmpfs::decode_unit(kind, payload, size as usize)?
-            };
-            return Ok(FileReader {
-                inner: ReaderKind::Inline(Arc::new(data)),
-            });
-        }
-        let rsrc = self
-            .xattrs(inode.id)?
-            .into_iter()
-            .find(|x| x.name == RESOURCE_FORK_EA_NAME)
-            .ok_or_else(|| Error::corrupt("compressed file without resource fork"))?;
-        let rsrc = match rsrc.data {
-            XattrData::Stream(s) => self.stream_reader(&s)?,
-            XattrData::Embedded(b) => ExtentReader::from_bytes(b),
+        let rsrc = if header.compression().uses_resource_fork() {
+            let x = self
+                .xattrs(inode.id)?
+                .into_iter()
+                .find(|x| x.name == RESOURCE_FORK_EA_NAME)
+                .ok_or_else(|| Error::corrupt("compressed file without resource fork"))?;
+            Some(match x.data {
+                XattrData::Stream(s) => {
+                    ResourceFork::Extents(self.extents(s.xattr_obj_id)?, s.dstream.size)
+                }
+                XattrData::Embedded(b) => ResourceFork::Embedded(b),
+            })
+        } else {
+            None
         };
-        let chunk_count = usize::try_from(size.div_ceil(DECMPFS_CHUNK_SIZE))
-            .map_err(|_| Error::LimitExceeded("compressed file too large".into()))?;
-        if chunk_count > 1 << 24 {
-            return Err(Error::LimitExceeded(format!(
-                "{chunk_count} compressed chunks"
-            )));
-        }
-        let mut prefix = vec![0u8; 16];
-        let n = rsrc.read_at(0, &mut prefix)?;
-        prefix.truncate(n);
-        let table_len = decmpfs::resource_fork_table_len(kind, chunk_count, &prefix)?;
-        if table_len as u64 > rsrc.size {
-            return Err(Error::corrupt("resource fork shorter than its chunk table"));
-        }
-        let mut table = vec![0u8; table_len];
-        rsrc.read_exact(0, &mut table)?;
-        let chunks = decmpfs::resource_fork_chunks(kind, &table, rsrc.size, chunk_count)?;
-        Ok(FileReader {
-            inner: ReaderKind::Chunked(Box::new(ChunkedReader {
-                rsrc,
-                kind,
-                size,
-                chunks,
-                cache: Mutex::new(None),
-            })),
-        })
+        self.open_compressed_parts(xattr, rsrc)
+    }
+
+    /// Opens a transparently compressed file from its `com.apple.decmpfs` attribute
+    /// value and, for resource-fork compression types, its resource fork. Used for
+    /// inodes reconstructed by carving, whose records are no longer in any tree.
+    pub fn open_compressed_parts(
+        &self,
+        xattr: &[u8],
+        rsrc: Option<ResourceFork>,
+    ) -> Result<FileReader> {
+        let header = DecmpfsHeader::parse(xattr)?;
+        let rsrc = match rsrc {
+            Some(ResourceFork::Extents(ext, size)) if header.compression().uses_resource_fork() => {
+                Some(self.extent_reader(ext, size)?)
+            }
+            Some(ResourceFork::Embedded(b)) => Some(ExtentReader::from_bytes(b)),
+            _ => None,
+        };
+        compressed_reader(xattr, rsrc)
     }
 
     /// Reads the whole content of inode `id` into memory (capped at `max_len` bytes).
@@ -580,6 +643,15 @@ impl ApfsVolume {
 
     /// Lists the volume's snapshots `(xid, name)` from the snapshot metadata tree.
     pub fn snapshots(&self) -> Result<Vec<(u64, String)>> {
+        Ok(self
+            .snapshot_list()?
+            .into_iter()
+            .map(|s| (s.xid, s.name))
+            .collect())
+    }
+
+    /// Lists the volume's snapshots, oldest first.
+    pub fn snapshot_list(&self) -> Result<Vec<SnapshotInfo>> {
         if self.sb.snap_meta_tree_oid == 0 {
             return Ok(Vec::new());
         }
@@ -590,7 +662,8 @@ impl ApfsVolume {
         } else {
             NodeSource::Virtual {
                 omap: Arc::clone(self.omap()?),
-                xid: self.container.xid(),
+                xid: self.tree_xid,
+                crypto: None,
             }
         };
         let tree = BTree::open(
@@ -601,13 +674,256 @@ impl ApfsVolume {
             self.container.verifies_checksums(),
         )?;
         let mut out = Vec::new();
-        tree.for_each(|k, v| {
+        tree.for_each_tolerant(|k, v| {
             if let Ok(FsRecord::SnapMetadata(key, val)) = FsRecord::parse(k, v, None) {
-                out.push((key.hdr.obj_id, val.name));
+                out.push(SnapshotInfo {
+                    xid: key.hdr.obj_id,
+                    name: val.name,
+                    sblock_oid: val.sblock_oid,
+                    create_time: val.create_time,
+                    change_time: val.change_time,
+                    flags: val.flags,
+                });
             }
             Ok(Walk::Continue)
         })?;
+        out.sort_by_key(|s| s.xid);
         Ok(out)
+    }
+
+    /// Opens a read-only view of the volume as captured by the snapshot with
+    /// transaction id `snap_xid`. The snapshot's superblock is read from its physical
+    /// copy; its file-system tree is resolved through this volume's object map, which
+    /// retains every mapping a snapshot still needs.
+    pub fn open_snapshot(&self, snap_xid: u64) -> Result<Self> {
+        let info = self
+            .snapshot_list()?
+            .into_iter()
+            .find(|s| s.xid == snap_xid)
+            .ok_or_else(|| Error::NotFound(format!("snapshot with xid {snap_xid}")))?;
+        let block = read_object_block(
+            self.container.device().as_ref(),
+            self.container.block_size(),
+            info.sblock_oid,
+            self.container.verifies_checksums(),
+            "snapshot apfs_superblock_t",
+        )?;
+        let sb = ApfsSuperblock::parse(&block)?;
+        let omap = self
+            .omap()
+            .cloned()
+            .map_err(|e| format!("volume object map: {e}"));
+        Ok(Self::assemble(
+            self.container.clone(),
+            self.fs_oid,
+            info.sblock_oid,
+            sb,
+            omap,
+            snap_xid,
+            Some(Arc::new(info)),
+        ))
+    }
+
+    /// Builds a reader over `extents` of a stream of `size` bytes, decrypting with the
+    /// volume key when the volume is encrypted.
+    pub fn stream_from_extents(&self, extents: Vec<FileExtent>, size: u64) -> Result<FileReader> {
+        Ok(FileReader {
+            inner: ReaderKind::Plain(self.extent_reader(extents, size)?),
+        })
+    }
+
+    fn extent_reader(&self, extents: Vec<FileExtent>, size: u64) -> Result<ExtentReader> {
+        let crypto = match &self.key {
+            None if self.sb.is_encrypted() => {
+                return Err(Error::Locked(format!(
+                    "volume {:?} is encrypted and locked",
+                    self.sb.volname
+                )))
+            }
+            None => None,
+            Some(k) => Some(Arc::new(self.extent_crypto(k, &extents))),
+        };
+        Ok(ExtentReader {
+            dev: Arc::clone(self.container.device()),
+            block_size: self.container.block_size(),
+            extents,
+            size,
+            crypto,
+        })
+    }
+
+    /// Keys for the extents of one stream: the volume key, plus per-file keys from
+    /// `APFS_TYPE_CRYPTO_STATE` records on volumes that do not use a single key.
+    fn extent_crypto(&self, key: &Arc<VolumeKey>, extents: &[FileExtent]) -> ExtentCrypto {
+        let mut per_file = HashMap::new();
+        if self.sb.fs_flags & APFS_FS_ONEKEY == 0 {
+            for e in extents.iter().take(64) {
+                if e.flags & FEXT_CRYPTO_ID_IS_TWEAK != 0
+                    || e.crypto_id == 0
+                    || per_file.contains_key(&e.crypto_id)
+                {
+                    continue;
+                }
+                if let Some(k) = self.per_file_key(key, e.crypto_id) {
+                    per_file.insert(e.crypto_id, Arc::new(k));
+                }
+            }
+        }
+        ExtentCrypto {
+            volume: Arc::clone(key),
+            per_file,
+        }
+    }
+
+    /// Unwraps the per-file key of crypto state `crypto_id` with the volume key.
+    fn per_file_key(&self, key: &VolumeKey, crypto_id: u64) -> Option<XtsKey> {
+        let recs = self.records(crypto_id, Some(j_type::CRYPTO_STATE)).ok()?;
+        recs.into_iter().find_map(|r| match r {
+            FsRecord::CryptoState(_, CryptoStateVal { persistent_key, .. }) => {
+                let raw = key.raw();
+                let kek = raw.get(..32).unwrap_or(raw);
+                let unwrapped = aes_unwrap(kek, &persistent_key).ok()??;
+                XtsKey::new(&unwrapped).ok()
+            }
+            _ => None,
+        })
+    }
+}
+
+/// Builds the reader of a compressed file from its `com.apple.decmpfs` value and (for
+/// resource-fork types) a reader of its resource fork.
+fn compressed_reader(xattr: &[u8], rsrc: Option<ExtentReader>) -> Result<FileReader> {
+    let header = DecmpfsHeader::parse(xattr)?;
+    let kind = header.compression();
+    let size = header.uncompressed_size;
+    if !kind.uses_resource_fork() {
+        let max_inline = 1u64 << 26;
+        if size > max_inline {
+            return Err(Error::LimitExceeded(format!(
+                "inline compressed size {size}"
+            )));
+        }
+        let payload = xattr
+            .get(decmpfs::DECMPFS_HEADER_SIZE..)
+            .unwrap_or_default();
+        let data = if size == 0 {
+            Vec::new()
+        } else {
+            decmpfs::decode_unit(kind, payload, size as usize)?
+        };
+        return Ok(FileReader {
+            inner: ReaderKind::Inline(Arc::new(data)),
+        });
+    }
+    let rsrc = rsrc.ok_or_else(|| Error::corrupt("compressed file without resource fork"))?;
+    let chunk_count = usize::try_from(size.div_ceil(DECMPFS_CHUNK_SIZE))
+        .map_err(|_| Error::LimitExceeded("compressed file too large".into()))?;
+    if chunk_count > 1 << 24 {
+        return Err(Error::LimitExceeded(format!(
+            "{chunk_count} compressed chunks"
+        )));
+    }
+    let mut prefix = vec![0u8; 16];
+    let n = rsrc.read_at(0, &mut prefix)?;
+    prefix.truncate(n);
+    let table_len = decmpfs::resource_fork_table_len(kind, chunk_count, &prefix)?;
+    if table_len as u64 > rsrc.size {
+        return Err(Error::corrupt("resource fork shorter than its chunk table"));
+    }
+    let mut table = vec![0u8; table_len];
+    rsrc.read_exact(0, &mut table)?;
+    let chunks = decmpfs::resource_fork_chunks(kind, &table, rsrc.size, chunk_count)?;
+    Ok(FileReader {
+        inner: ReaderKind::Chunked(Box::new(ChunkedReader {
+            rsrc,
+            kind,
+            size,
+            chunks,
+            cache: Mutex::new(None),
+        })),
+    })
+}
+
+/// Opens a stream described by explicit extents, outside any volume tree (for inodes
+/// reconstructed by carving). With `key`, extents are decrypted as on a one-key
+/// (FileVault) volume: the extent's `crypto_id` is the XTS tweak base.
+pub fn reader_from_extents(
+    dev: Arc<dyn BlockDevice>,
+    block_size: u32,
+    extents: Vec<FileExtent>,
+    size: u64,
+    key: Option<Arc<VolumeKey>>,
+) -> FileReader {
+    FileReader {
+        inner: ReaderKind::Plain(ExtentReader {
+            dev,
+            block_size,
+            extents,
+            size,
+            crypto: key.map(|volume| {
+                Arc::new(ExtentCrypto {
+                    volume,
+                    per_file: HashMap::new(),
+                })
+            }),
+        }),
+    }
+}
+
+/// Opens a compressed file from its `com.apple.decmpfs` value and resource fork,
+/// outside any volume tree (see [`reader_from_extents`]).
+pub fn reader_from_decmpfs(
+    dev: Arc<dyn BlockDevice>,
+    block_size: u32,
+    key: Option<Arc<VolumeKey>>,
+    xattr: &[u8],
+    rsrc: Option<ResourceFork>,
+) -> Result<FileReader> {
+    let rsrc = match rsrc {
+        Some(ResourceFork::Extents(ext, size)) => {
+            match reader_from_extents(dev, block_size, ext, size, key).inner {
+                ReaderKind::Plain(r) => Some(r),
+                _ => None,
+            }
+        }
+        Some(ResourceFork::Embedded(b)) => Some(ExtentReader::from_bytes(b)),
+        None => None,
+    };
+    compressed_reader(xattr, rsrc)
+}
+
+/// Where a compressed file's resource fork lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceFork {
+    /// Stored inline in the extended attribute.
+    Embedded(Vec<u8>),
+    /// Stored in a data stream: extents and logical size.
+    Extents(Vec<FileExtent>, u64),
+}
+
+/// Keys used to decrypt one stream.
+#[derive(Debug)]
+struct ExtentCrypto {
+    volume: Arc<VolumeKey>,
+    per_file: HashMap<u64, Arc<XtsKey>>,
+}
+
+impl ExtentCrypto {
+    /// Key and first XTS unit of extent `e`. One-key volumes (macOS FileVault) use the
+    /// volume key with the extent's `crypto_id` as tweak base; per-file keys use the
+    /// extent's physical block as tweak base.
+    fn for_extent(&self, e: &FileExtent, units_per_block: u64) -> (&XtsKey, u64) {
+        match self.per_file.get(&e.crypto_id) {
+            Some(k) => (k, e.phys_block_num.saturating_mul(units_per_block)),
+            None => {
+                let base = if e.crypto_id != 0 {
+                    e.crypto_id
+                } else {
+                    e.phys_block_num
+                };
+                (self.volume.xts(), base.saturating_mul(units_per_block))
+            }
+        }
     }
 }
 
@@ -618,6 +934,7 @@ struct ExtentReader {
     block_size: u32,
     extents: Vec<FileExtent>,
     size: u64,
+    crypto: Option<Arc<ExtentCrypto>>,
 }
 
 impl ExtentReader {
@@ -640,6 +957,7 @@ impl ExtentReader {
                 flags: 0,
             }],
             size,
+            crypto: None,
         }
     }
 
@@ -656,7 +974,7 @@ impl ExtentReader {
             let (chunk_end, phys) = match ext {
                 Some(e) if pos < e.logical_addr.saturating_add(e.len) => {
                     let ce = e.logical_addr.saturating_add(e.len).min(end);
-                    (ce, Some((e.phys_block_num, pos - e.logical_addr)))
+                    (ce, Some((e, pos - e.logical_addr)))
                 }
                 _ => {
                     // Hole until the next extent (or end).
@@ -669,17 +987,59 @@ impl ExtentReader {
                 break;
             };
             match phys {
-                Some((block, within)) if block != 0 => {
-                    let off = block_offset(block, self.block_size)?
-                        .checked_add(within)
-                        .ok_or_else(|| Error::corrupt("extent offset overflows"))?;
-                    self.dev.read_exact_at(off, dst)?;
+                Some((e, within)) if e.phys_block_num != 0 => {
+                    let base = block_offset(e.phys_block_num, self.block_size)?;
+                    match &self.crypto {
+                        None => {
+                            let off = base
+                                .checked_add(within)
+                                .ok_or_else(|| Error::corrupt("extent offset overflows"))?;
+                            self.dev.read_exact_at(off, dst)?;
+                        }
+                        Some(c) => self.read_decrypted(c, e, base, within, dst)?,
+                    }
                 }
                 _ => dst.fill(0),
             }
             pos = chunk_end;
         }
         Ok((end - offset) as usize)
+    }
+
+    /// Reads `dst.len()` bytes at byte `within` of encrypted extent `e` (whose data
+    /// starts at device offset `base`): whole 512-byte XTS units are read and decrypted.
+    fn read_decrypted(
+        &self,
+        c: &ExtentCrypto,
+        e: &FileExtent,
+        base: u64,
+        within: u64,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        const MAX_UNITS_PER_READ: u64 = 2048; // 1 MiB of ciphertext at a time
+        let unit = XTS_UNIT as u64;
+        let units_per_block = u64::from(self.block_size) / unit;
+        let (key, first_unit) = c.for_extent(e, units_per_block);
+        let mut done = 0usize;
+        while done < dst.len() {
+            let pos = within + done as u64;
+            let u0 = pos / unit;
+            let want_end = within + dst.len() as u64;
+            let u1 = want_end.div_ceil(unit).min(u0 + MAX_UNITS_PER_READ);
+            let mut cipher = vec![0u8; ((u1 - u0) * unit) as usize];
+            let off = base
+                .checked_add(u0 * unit)
+                .ok_or_else(|| Error::corrupt("extent offset overflows"))?;
+            self.dev.read_exact_at(off, &mut cipher)?;
+            key.decrypt(&mut cipher, first_unit.wrapping_add(u0))?;
+            let skip = (pos - u0 * unit) as usize;
+            let n = (cipher.len() - skip).min(dst.len() - done);
+            if let (Some(d), Some(s)) = (dst.get_mut(done..done + n), cipher.get(skip..skip + n)) {
+                d.copy_from_slice(s);
+            }
+            done += n;
+        }
+        Ok(())
     }
 
     fn read_exact(&self, offset: u64, buf: &mut [u8]) -> Result<()> {

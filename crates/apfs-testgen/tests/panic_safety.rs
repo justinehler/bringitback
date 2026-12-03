@@ -39,7 +39,9 @@ fn exercise(image: Vec<u8>, verify: bool, fixture: &Fixture) -> Reach {
     };
     reach.opened = true;
     let _ = c.spaceman().map(|s| (s.free_ranges(), s.is_allocated(100)));
-    let _ = c.omap().entries_tolerant();
+    if let Ok(o) = c.omap() {
+        let _ = o.entries_tolerant();
+    }
     for cp in c.checkpoints().to_vec() {
         let Ok(cc) = c.at_checkpoint(cp.xid) else {
             reach.errors += 1;
@@ -250,4 +252,64 @@ fn self_referencing_index_node_terminates() {
     let v = c.volume(0).unwrap();
     assert!(v.for_each_record(|_| Ok(Walk::Continue)).is_err());
     let _ = v.for_each_record_tolerant(|_| Ok(Walk::Continue)).unwrap();
+}
+
+/// Mutated images driven through the whole `bib-fs` deep scan (carving, recovered
+/// volumes, orphan placement, snapshots, decryption) and content reads.
+#[test]
+fn mutated_images_never_panic_in_deep_driver_scans() {
+    use bib_fs::{
+        FilesystemDriver, ScanEvent, ScanMode, ScanOptions as BibScan, UnlockCredentials,
+    };
+    let fixtures = [
+        fixtures::orphaned_leaves(),
+        fixtures::snapshots(),
+        fixtures::stale_records(),
+        fixtures::encrypted(),
+    ];
+    let n = (iterations() / 10).max(5);
+    let mut rng = Prng::new(0xDEE9_5CA9);
+    for f in &fixtures {
+        let blocks = metadata_blocks(f);
+        let bs = f.block_size as usize;
+        for iter in 0..n {
+            let seed = rng.next_u64();
+            let mut r = Prng::new(seed);
+            let mut img = f.image.clone();
+            for _ in 0..1 + r.next_u64() % 3 {
+                let b = blocks[(r.next_u64() % blocks.len() as u64) as usize] as usize;
+                let off = f.container_offset as usize + b * bs;
+                for _ in 0..1 + r.next_u64() % 8 {
+                    let pos = (r.next_u64() % bs as u64) as usize;
+                    img[off + pos] = r.next_u64() as u8;
+                }
+                if !r.next_u64().is_multiple_of(3) {
+                    set_block_checksum(&mut img[off..off + bs]);
+                }
+            }
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(img));
+                let Ok(mut fs) = fs_apfs::ApfsDriver::new().open(dev) else {
+                    return;
+                };
+                let _ = fs.unlock(&UnlockCredentials {
+                    password: f.password.clone(),
+                    recovery_key: None,
+                });
+                let _ = fs.history_points();
+                let mut entries = Vec::new();
+                let _ = fs.scan(&BibScan::new(ScanMode::DeepMetadata), &mut |ev| {
+                    if let ScanEvent::EntriesBatch(b) = ev {
+                        entries.extend(b);
+                    }
+                });
+                let mut buf = vec![0u8; 4096];
+                for e in entries.iter().take(200) {
+                    let _ = fs.read_entry_at(e, 0, &mut buf);
+                    let _ = fs.read_entry_at(e, e.size.saturating_sub(1), &mut buf);
+                }
+            }));
+            assert!(result.is_ok(), "panic at iteration {iter}, seed {seed:#x}");
+        }
+    }
 }

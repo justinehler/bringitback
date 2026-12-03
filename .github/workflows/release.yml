@@ -24,7 +24,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CLI_PACKAGE: bib-cli
-  CLI_BIN: bringitback
+  CLI_BIN: bib
   DESKTOP_DIR: apps/desktop
 
 jobs:
@@ -114,12 +114,17 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             librsvg2-dev patchelf rpm
 
+      - uses: pnpm/action-setup@v4
+        if: steps.detect.outputs.desktop == 'true'
+        with:
+          version: 10
+
       - uses: actions/setup-node@v4
         if: steps.detect.outputs.desktop == 'true'
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: ${{ env.DESKTOP_DIR }}/package-lock.json
+          cache: pnpm
+          cache-dependency-path: ${{ env.DESKTOP_DIR }}/pnpm-lock.yaml
 
       - name: Build desktop bundles
         if: steps.detect.outputs.desktop == 'true'
@@ -136,8 +141,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          npm ci
-          npx tauri build --target "${{ matrix.tauri_target }}" --bundles "${{ matrix.tauri_bundles }}"
+          pnpm install --frozen-lockfile
+          pnpm exec tauri build --target "${{ matrix.tauri_target }}" --bundles "${{ matrix.tauri_bundles }}"
 
       - name: Collect desktop bundles
         if: steps.detect.outputs.desktop == 'true'

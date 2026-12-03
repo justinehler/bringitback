@@ -7,14 +7,15 @@
 //! usable one. Older checkpoints remain available through
 //! [`ApfsContainer::checkpoints`] and [`ApfsContainer::at_checkpoint`].
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
 
 use crate::btree::read_object_block;
 use crate::checksum::verify_block_checksum;
 use crate::error::{Error, Result};
 use crate::gpt::{self, ScanOptions};
 use crate::io::{BlockDevice, SliceBlockDevice};
+use crate::keybag::{VolumeEncryption, VolumeKey};
 use crate::omap::{Omap, OmapMapping};
 use crate::spaceman::Spaceman;
 use crate::types::{
@@ -56,6 +57,11 @@ pub struct OpenOptions {
     pub allow_signature_scan: bool,
     /// Parameters for the signature scan.
     pub scan: ScanOptions,
+    /// When no checkpoint's container object map can be read, still open the newest
+    /// checkpoint (without an object map) so that volume superblocks and file-system
+    /// trees can be recovered by carving (default `true`). Ignored when
+    /// `checkpoint_xid` asks for one specific checkpoint.
+    pub allow_degraded: bool,
 }
 
 impl Default for OpenOptions {
@@ -66,6 +72,7 @@ impl Default for OpenOptions {
             container_offset: None,
             allow_signature_scan: true,
             scan: ScanOptions::default(),
+            allow_degraded: true,
         }
     }
 }
@@ -85,6 +92,10 @@ pub struct CheckpointInfo {
     pub maps_valid: bool,
 }
 
+/// Unlocked volume keys, shared by every clone of a container (and so by every
+/// checkpoint and snapshot view of it), keyed by volume UUID.
+type KeyRing = Arc<RwLock<HashMap<[u8; 16], Arc<VolumeKey>>>>;
+
 /// A read-only APFS container mounted at one checkpoint. Cheap to clone.
 #[derive(Debug, Clone)]
 pub struct ApfsContainer {
@@ -95,8 +106,10 @@ pub struct ApfsContainer {
     block_zero: Option<NxSuperblock>,
     checkpoints: Arc<Vec<CheckpointInfo>>,
     current: usize,
-    omap: Arc<Omap>,
+    /// `Err(reason)` when the object map is unreadable (degraded mount).
+    omap: std::result::Result<Arc<Omap>, String>,
     verify: bool,
+    keys: KeyRing,
 }
 
 fn parse_nx_block(block: &[u8]) -> Option<NxSuperblock> {
@@ -209,6 +222,7 @@ impl ApfsContainer {
             None => (0..checkpoints.len()).rev().collect(),
         };
         let mut last_err = None;
+        let degraded_index = order.first().copied();
         for i in order {
             let Some(cp) = checkpoints.get(i) else {
                 continue;
@@ -228,14 +242,32 @@ impl ApfsContainer {
                         block_zero,
                         checkpoints,
                         current: i,
-                        omap: Arc::new(omap),
+                        omap: Ok(Arc::new(omap)),
                         verify: opts.verify_checksums,
+                        keys: KeyRing::default(),
                     })
                 }
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| Error::NotFound("no usable checkpoint".into())))
+        let err = last_err.unwrap_or_else(|| Error::NotFound("no usable checkpoint".into()));
+        match degraded_index {
+            Some(current) if opts.allow_degraded && opts.checkpoint_xid.is_none() => Ok(Self {
+                dev,
+                offset,
+                location,
+                block_size,
+                block_zero,
+                checkpoints,
+                current,
+                omap: Err(format!(
+                    "container object map unreadable in every checkpoint: {err}"
+                )),
+                verify: opts.verify_checksums,
+                keys: KeyRing::default(),
+            }),
+            _ => Err(err),
+        }
     }
 
     /// Returns the same container mounted at checkpoint `xid`.
@@ -257,7 +289,7 @@ impl ApfsContainer {
         )?;
         Ok(Self {
             current: i,
-            omap: Arc::new(omap),
+            omap: Ok(Arc::new(omap)),
             ..self.clone()
         })
     }
@@ -323,9 +355,55 @@ impl ApfsContainer {
         self.superblock().uuid
     }
 
-    /// The container object map of the mounted checkpoint.
-    pub fn omap(&self) -> &Arc<Omap> {
-        &self.omap
+    /// The container object map of the mounted checkpoint (an error when the container
+    /// was opened degraded because no object map could be read).
+    pub fn omap(&self) -> Result<&Arc<Omap>> {
+        self.omap.as_ref().map_err(|e| Error::Corrupt(e.clone()))
+    }
+
+    /// `true` if the container was opened without a readable object map: volumes can
+    /// then only be recovered from carved volume superblocks.
+    pub fn is_degraded(&self) -> bool {
+        self.omap.is_err()
+    }
+
+    /// Key records of the volume with UUID `volume_uuid` (from the container keybag).
+    pub fn volume_encryption(&self, volume_uuid: &[u8; 16]) -> VolumeEncryption {
+        let sb = self.superblock();
+        VolumeEncryption::load(
+            self.dev.as_ref(),
+            self.block_size,
+            sb.keylocker,
+            &sb.uuid,
+            volume_uuid,
+        )
+    }
+
+    /// Unlocks the volume with UUID `volume_uuid` with a password (or, when
+    /// `recovery_key` is set, a personal recovery key). The key is remembered by this
+    /// container and every clone of it, so volumes opened afterwards are readable.
+    pub fn unlock_volume(
+        &self,
+        volume_uuid: &[u8; 16],
+        secret: &str,
+        recovery_key: bool,
+    ) -> Result<()> {
+        let enc = self.volume_encryption(volume_uuid);
+        let key = enc.unlock(secret.as_bytes(), recovery_key)?;
+        self.add_volume_key(volume_uuid, key);
+        Ok(())
+    }
+
+    /// Registers an already unwrapped volume key.
+    pub fn add_volume_key(&self, volume_uuid: &[u8; 16], key: VolumeKey) {
+        if let Ok(mut ring) = self.keys.write() {
+            ring.insert(*volume_uuid, Arc::new(key));
+        }
+    }
+
+    /// The unlocked key of volume `volume_uuid`, if any.
+    pub fn volume_key(&self, volume_uuid: &[u8; 16]) -> Option<Arc<VolumeKey>> {
+        self.keys.read().ok()?.get(volume_uuid).cloned()
     }
 
     /// Reads one raw block (no checksum verification).
@@ -350,7 +428,7 @@ impl ApfsContainer {
 
     /// Resolves a virtual object id through the container object map.
     pub fn resolve_virtual(&self, oid: u64) -> Result<Option<OmapMapping>> {
-        self.omap.lookup(oid, self.xid())
+        self.omap()?.lookup(oid, self.xid())
     }
 
     /// Finds an ephemeral object in the mounted checkpoint's map.

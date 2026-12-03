@@ -1,0 +1,949 @@
+//! `bib`: the BringItBack command-line recovery tool.
+//!
+//! Every command reads sources strictly read-only. `--json` switches any command to
+//! machine-readable output on stdout; progress goes to stderr only on a terminal.
+
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented
+)]
+
+mod fmt;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use bib_engine::helper::{serve, HelperPolicy};
+use bib_engine::scanner::describe_target;
+use bib_engine::{
+    default_registry, export_entries, ConflictPolicy, EngineError, EngineEvent, EntryCategory,
+    ExportOptions, RecoveryContext, ScanConfig, ScanMode, ScanSession, ScanStatus, Scanner,
+    SessionEntry, SessionFilter, SortKey, Source, TargetChoice, UnlockCredentials,
+};
+use bib_fs::{EntryKind, EntrySource, RecoveryHealth};
+use bib_io::{BusType, DeviceDescriptor, DiskImager, ImagingOptions};
+use bib_partitions::PartitionScheme;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
+
+#[derive(Parser)]
+#[command(
+    name = "bib",
+    version,
+    about = "BringItBack — read-only file and partition recovery",
+    propagate_version = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List drives and partitions
+    Devices {
+        /// JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show partitions, filesystems, encryption and checkpoints
+    Inspect {
+        /// Disk image or device
+        source: PathBuf,
+        /// JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan a drive or image and save the results to a session
+    Scan(ScanArgs),
+    /// List the contents of a saved session
+    List(ListArgs),
+    /// Recover files from a session (or scan a source and recover in one step)
+    Recover(RecoverArgs),
+    /// Copy a drive to an image file, skipping unreadable sectors
+    Image(ImageArgs),
+    /// Serve read-only device access over stdin/stdout (used by the desktop app)
+    Helper {
+        /// Required: the helper only ever runs read-only
+        #[arg(long, required = true)]
+        read_only: bool,
+        /// Also serve regular files, not just device nodes
+        #[arg(long)]
+        allow_files: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    /// Live files and recently deleted ones (seconds)
+    Fast,
+    /// Adds checkpoints, snapshots and journals
+    Deep,
+    /// Deep plus signature carving of the whole volume
+    Full,
+    /// Signature carving only
+    Carve,
+}
+
+impl From<ModeArg> for ScanMode {
+    fn from(m: ModeArg) -> Self {
+        match m {
+            ModeArg::Fast => ScanMode::FastOnly,
+            ModeArg::Deep => ScanMode::DeepMetadata,
+            ModeArg::Full => ScanMode::FullWithCarve,
+            ModeArg::Carve => ScanMode::CarveOnly,
+        }
+    }
+}
+
+#[derive(Args, Clone)]
+struct UnlockArgs {
+    /// Volume password
+    #[arg(long, env = "BIB_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+    /// Recovery key
+    #[arg(long, env = "BIB_RECOVERY_KEY", hide_env_values = true)]
+    recovery_key: Option<String>,
+}
+
+impl UnlockArgs {
+    fn credentials(&self) -> Option<UnlockCredentials> {
+        (self.password.is_some() || self.recovery_key.is_some()).then(|| UnlockCredentials {
+            password: self.password.clone(),
+            recovery_key: self.recovery_key.clone(),
+        })
+    }
+}
+
+#[derive(Args, Clone)]
+struct TargetArgs {
+    /// Partition number to scan (default: the first with a filesystem)
+    #[arg(long, short = 'p', conflicts_with = "whole")]
+    partition: Option<u32>,
+    /// Scan the whole device instead of a partition
+    #[arg(long)]
+    whole: bool,
+    /// Scan depth
+    #[arg(long, short = 'm', value_enum, default_value = "fast")]
+    mode: ModeArg,
+    /// Scan this checkpoint or snapshot (id from `bib inspect`)
+    #[arg(long)]
+    history: Option<String>,
+    /// Also carve plain-text files
+    #[arg(long)]
+    text: bool,
+}
+
+impl TargetArgs {
+    fn config(&self, creds: Option<UnlockCredentials>) -> ScanConfig {
+        ScanConfig {
+            target: match (self.partition, self.whole) {
+                (Some(n), _) => TargetChoice::Partition(n),
+                (None, true) => TargetChoice::WholeDevice,
+                (None, false) => TargetChoice::Auto,
+            },
+            mode: self.mode.into(),
+            credentials: creds,
+            history_id: self.history.clone(),
+            carve_text: self.text,
+            ..ScanConfig::default()
+        }
+    }
+}
+
+#[derive(Args)]
+struct ScanArgs {
+    /// Disk image or device
+    source: PathBuf,
+    #[command(flatten)]
+    target: TargetArgs,
+    #[command(flatten)]
+    unlock: UnlockArgs,
+    /// Session file (default: <source name>.bibscan in the current folder)
+    #[arg(long, short = 's')]
+    session: Option<PathBuf>,
+    /// Start over instead of resuming an existing session
+    #[arg(long)]
+    new: bool,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SortArg {
+    Path,
+    Name,
+    Size,
+    Modified,
+}
+
+#[derive(Args)]
+struct FilterArgs {
+    /// Only deleted files (including carved ones)
+    #[arg(long)]
+    deleted_only: bool,
+    /// Only raw carved files
+    #[arg(long)]
+    raw: bool,
+    /// Name contains (path, if it contains '/')
+    #[arg(long, short = 'q')]
+    search: Option<String>,
+    /// photo, video, audio, document, archive, database, text, other
+    #[arg(long, value_parser = parse_category)]
+    category: Option<EntryCategory>,
+    /// Include carved copies of files that were also found by name
+    #[arg(long)]
+    duplicates: bool,
+}
+
+fn parse_category(s: &str) -> Result<EntryCategory, String> {
+    EntryCategory::parse(s).ok_or_else(|| format!("unknown category {s:?}"))
+}
+
+impl FilterArgs {
+    fn filter(&self) -> SessionFilter {
+        SessionFilter {
+            search: self.search.clone(),
+            deleted_only: self.deleted_only,
+            source: self.raw.then_some(EntrySource::RawCarved),
+            category: self.category,
+            hide_duplicates: !self.duplicates,
+            ..SessionFilter::default()
+        }
+    }
+}
+
+#[derive(Args)]
+struct ListArgs {
+    /// Session file
+    session: PathBuf,
+    #[command(flatten)]
+    filter: FilterArgs,
+    /// Sort order
+    #[arg(long, value_enum, default_value = "path")]
+    sort: SortArg,
+    /// Sort descending
+    #[arg(long)]
+    desc: bool,
+    /// Skip this many rows
+    #[arg(long, default_value_t = 0)]
+    offset: u64,
+    /// Rows to show
+    #[arg(long, short = 'n', default_value_t = 100)]
+    limit: u64,
+    /// Include folders
+    #[arg(long)]
+    folders: bool,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ConflictArg {
+    KeepBoth,
+    Skip,
+    Overwrite,
+}
+
+impl From<ConflictArg> for ConflictPolicy {
+    fn from(c: ConflictArg) -> Self {
+        match c {
+            ConflictArg::KeepBoth => ConflictPolicy::KeepBoth,
+            ConflictArg::Skip => ConflictPolicy::Skip,
+            ConflictArg::Overwrite => ConflictPolicy::Overwrite,
+        }
+    }
+}
+
+#[derive(Args)]
+struct RecoverArgs {
+    /// Session file, or a disk image / device to scan first
+    input: PathBuf,
+    /// Destination folder (must be on another drive)
+    #[arg(long, short = 'o')]
+    out: PathBuf,
+    /// Entry ids to recover (from `bib list`)
+    #[arg(long = "id", num_args = 1..)]
+    ids: Vec<i64>,
+    /// Paths to recover (files or whole folders)
+    #[arg(long = "path", num_args = 1..)]
+    paths: Vec<String>,
+    #[command(flatten)]
+    filter: FilterArgs,
+    /// Recreate full paths for selected entries
+    #[arg(long)]
+    full_paths: bool,
+    /// When a file exists
+    #[arg(long, value_enum, default_value = "keep-both")]
+    conflict: ConflictArg,
+    /// Allow writing to the source drive (unsafe)
+    #[arg(long)]
+    allow_same_device: bool,
+    #[command(flatten)]
+    target: TargetArgs,
+    #[command(flatten)]
+    unlock: UnlockArgs,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct ImageArgs {
+    /// Device or image to copy
+    source: PathBuf,
+    /// Destination image file
+    dest: PathBuf,
+    /// Write a JSON map of unreadable ranges
+    #[arg(long)]
+    map: Option<PathBuf>,
+    /// Do not retry failed reads sector by sector (faster on dying drives)
+    #[arg(long)]
+    no_retry: bool,
+    /// Replace an existing destination file
+    #[arg(long)]
+    overwrite: bool,
+    /// Allow writing the image to the source drive (unsafe)
+    #[arg(long)]
+    allow_same_device: bool,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+type CliResult<T = ExitCode> = Result<T, EngineError>;
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.cmd {
+        Cmd::Devices { json } => devices(json),
+        Cmd::Inspect { source, json } => inspect(&source, json),
+        Cmd::Scan(a) => scan(a),
+        Cmd::List(a) => list(a),
+        Cmd::Recover(a) => recover(a),
+        Cmd::Image(a) => image(a),
+        Cmd::Helper {
+            read_only,
+            allow_files,
+        } => helper(read_only, allow_files),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("bib: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn print_json<T: Serialize>(v: &T) -> CliResult<()> {
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, v)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- devices / inspect
+
+fn scheme_name(s: PartitionScheme) -> &'static str {
+    match s {
+        PartitionScheme::Gpt => "GPT",
+        PartitionScheme::Mbr => "MBR",
+        PartitionScheme::Apm => "Apple Partition Map",
+        _ => "no partition table",
+    }
+}
+
+fn device_flags(d: &DeviceDescriptor) -> String {
+    if d.bus_type == BusType::Virtual {
+        return "virtual".into();
+    }
+    let mut f = vec![if d.is_internal {
+        "internal"
+    } else {
+        "external"
+    }];
+    if d.is_removable {
+        f.push("removable");
+    }
+    f.push(if d.is_ssd { "SSD" } else { "HDD" });
+    if d.trim_likely {
+        f.push("TRIM");
+    }
+    f.join(", ")
+}
+
+fn devices(json: bool) -> CliResult {
+    let devs = bib_engine::list_devices()?;
+    if json {
+        print_json(&devs)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if devs.is_empty() {
+        println!("No drives found. Disk images can be opened directly: bib inspect <image>");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for d in &devs {
+        println!(
+            "{:<22} {:>9}  {:<11} {}  ({})",
+            d.path,
+            fmt::bytes(d.size_bytes),
+            format!("{:?}", d.bus_type).to_ascii_uppercase(),
+            d.name,
+            device_flags(d)
+        );
+        for p in &d.partitions {
+            let fs = p.fs_type.as_deref().unwrap_or("");
+            let label = p
+                .label
+                .as_deref()
+                .map(|l| format!("\"{l}\""))
+                .unwrap_or_default();
+            let mp = p
+                .mount_point
+                .as_deref()
+                .map(|m| format!("on {m}"))
+                .unwrap_or_default();
+            println!(
+                "  {:<20} {:>9}  {:<11} {label} {mp}",
+                p.path.as_deref().unwrap_or(&p.id),
+                fmt::bytes(p.size_bytes),
+                fs
+            );
+        }
+    }
+    if devs.iter().any(|d| d.trim_likely) {
+        println!("\nTRIM: deleted files on these SSDs are usually erased by the drive itself; expect little to recover.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn inspect(source: &Path, json: bool) -> CliResult {
+    let info = bib_engine::open_source(source)?;
+    if json {
+        print_json(&info)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "{} — {}, {}",
+        info.path,
+        fmt::bytes(info.size_bytes),
+        scheme_name(info.scheme)
+    );
+    if info.descriptor.trim_likely {
+        println!("TRIM is likely enabled: deleted file contents may already be erased.");
+    }
+    for v in &info.volumes {
+        let name = match v.partition {
+            Some(n) => format!("#{n}"),
+            None => "whole".into(),
+        };
+        let part = v
+            .partition_info
+            .as_ref()
+            .map(|p| format!("{:?}", p.type_hint))
+            .unwrap_or_default();
+        match &v.filesystem {
+            Some(fs) => {
+                let label = fs
+                    .label
+                    .as_deref()
+                    .map(|l| format!(" \"{l}\""))
+                    .unwrap_or_default();
+                println!(
+                    "  {name:<6} {:<6}{label}  {} at {}  {part}",
+                    fs.kind.display_name(),
+                    fmt::bytes(v.len_bytes),
+                    v.offset_bytes
+                );
+                if let Some(enc) = fs.encryption_info.as_ref().filter(|_| fs.encrypted) {
+                    let mut line = format!("         encrypted ({})", enc.scheme);
+                    if let Some(r) = &enc.hardware_locked_reason {
+                        line.push_str(&format!(": {r}"));
+                    } else {
+                        line.push_str(": unlock with --password or --recovery-key");
+                    }
+                    println!("{line}");
+                } else if fs.encrypted {
+                    println!("         encrypted: unlock with --password or --recovery-key");
+                }
+            }
+            None => println!(
+                "  {name:<6} {:<6}  {} at {}  {part}",
+                "-",
+                fmt::bytes(v.len_bytes),
+                v.offset_bytes
+            ),
+        }
+        if !v.history_points.is_empty() {
+            let latest = v
+                .history_points
+                .iter()
+                .map(|h| h.sequence)
+                .max()
+                .unwrap_or(0);
+            println!(
+                "         {} history point(s), newest #{latest}: {}",
+                v.history_points.len(),
+                v.history_points
+                    .iter()
+                    .map(|h| h.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if let Some(e) = &v.open_error {
+            println!("         could not open: {e}");
+        }
+    }
+    for w in &info.warnings {
+        println!("warning: {w}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- scan
+
+fn default_session_path(source: &Path) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "scan".into());
+    PathBuf::from(format!("{stem}.bibscan"))
+}
+
+fn remove_session(path: &Path) -> CliResult<()> {
+    if path.exists() {
+        if !ScanSession::is_session_file(path) {
+            return Err(EngineError::InvalidArgument(format!(
+                "{} exists and is not a scan session; not replacing it",
+                path.display()
+            )));
+        }
+        std::fs::remove_file(path)?;
+    }
+    for ext in ["-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(ext);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+    Ok(())
+}
+
+/// Runs a scan with live progress on stderr.
+fn run_scan(
+    source: &Source,
+    config: &ScanConfig,
+    session: &mut ScanSession,
+    quiet: bool,
+) -> CliResult<bib_engine::ScanSummary> {
+    let mut progress = fmt::Progress::new(quiet);
+    let mut phase = String::new();
+    let mut entries = 0u64;
+    let mut carved = 0u64;
+    let mut warnings = Vec::new();
+    let summary =
+        Scanner::new(default_registry()).run(source, config, session, &mut |ev| match ev {
+            EngineEvent::Started(s) => {
+                if !quiet {
+                    let fs = s
+                        .filesystem
+                        .as_ref()
+                        .map(|f| f.kind.display_name())
+                        .unwrap_or("no filesystem");
+                    eprintln!(
+                        "{} {} ({fs}, {}){}",
+                        if s.resumed { "Resuming" } else { "Scanning" },
+                        describe_target(&s.target),
+                        fmt::bytes(s.target.len_bytes),
+                        if config.mode.carves() {
+                            ", carving"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+            EngineEvent::PhaseChanged { phase: p } => phase = p,
+            EngineEvent::Progress(p) => {
+                entries = p.entries_found;
+                carved = p.carved_found;
+                let label = if p.phase.is_empty() { &phase } else { &p.phase };
+                let size = if p.phase == "carving" {
+                    format!(
+                        " {} / {}",
+                        fmt::bytes(p.bytes_done),
+                        fmt::bytes(p.bytes_total)
+                    )
+                } else {
+                    String::new()
+                };
+                progress.update(
+                    &format!(
+                        "{label:<12} {}{size} · {} files · {} carved",
+                        fmt::percent(p.bytes_done, p.bytes_total),
+                        fmt::count(entries),
+                        fmt::count(carved)
+                    ),
+                    false,
+                );
+            }
+            EngineEvent::EntriesBatch(b) => entries += b.len() as u64,
+            EngineEvent::Warning(w) => warnings.push(w),
+            _ => {}
+        });
+    progress.finish();
+    if !quiet {
+        for w in warnings.iter().take(20) {
+            eprintln!("warning: {w}");
+        }
+        if warnings.len() > 20 {
+            eprintln!("… {} more warnings in the session", warnings.len() - 20);
+        }
+    }
+    summary
+}
+
+#[derive(Serialize)]
+struct ScanReport {
+    summary: bib_engine::ScanSummary,
+    stats: bib_engine::SessionStats,
+}
+
+fn scan(a: ScanArgs) -> CliResult {
+    let source = Source::open(&a.source)?;
+    let path = a
+        .session
+        .clone()
+        .unwrap_or_else(|| default_session_path(&a.source));
+    if a.new {
+        remove_session(&path)?;
+    }
+    let mut session = ScanSession::open_or_create(&path)?;
+    let config = a.target.config(a.unlock.credentials());
+    let summary = run_scan(&source, &config, &mut session, a.json)?;
+    let stats = session.get_stats()?;
+    let code = match summary.status {
+        ScanStatus::Completed => ExitCode::SUCCESS,
+        _ => ExitCode::from(3),
+    };
+    if a.json {
+        print_json(&ScanReport { summary, stats })?;
+        return Ok(code);
+    }
+    let status = match summary.status {
+        ScanStatus::Completed => "Scan complete",
+        ScanStatus::Cancelled => "Scan stopped (resume with the same command)",
+        ScanStatus::Failed => "Scan failed (resume with the same command)",
+        ScanStatus::Running => "Scan interrupted",
+    };
+    println!("{status} in {:.1}s", summary.elapsed_ms as f64 / 1000.0);
+    println!(
+        "  {} files ({}), {} deleted ({})",
+        fmt::count(stats.files),
+        fmt::bytes(stats.total_bytes),
+        fmt::count(stats.deleted_files),
+        fmt::bytes(stats.deleted_bytes)
+    );
+    if stats.carved_files > 0 || config.mode.carves() {
+        println!(
+            "  {} carved files, {} duplicates of files found by name",
+            fmt::count(stats.carved_files),
+            fmt::count(stats.carved_duplicates)
+        );
+    }
+    if let Some(e) = &summary.error {
+        println!("  error: {e}");
+    }
+    println!("Session saved to {}", path.display());
+    println!(
+        "Next: bib list {0}   ·   bib recover {0} --out <folder on another drive>",
+        path.display()
+    );
+    Ok(code)
+}
+
+// ---------------------------------------------------------------- list
+
+fn status_of(e: &SessionEntry) -> String {
+    if let Some(c) = &e.carved {
+        return if c.overlaps_known_extent {
+            "carved*".into()
+        } else {
+            "carved".into()
+        };
+    }
+    let base = if e.deleted { "deleted" } else { "live" };
+    match e.health {
+        RecoveryHealth::Partial { intact_ratio } if e.deleted => {
+            format!("{base} {:.0}%", intact_ratio * 100.0)
+        }
+        RecoveryHealth::Overwritten if e.deleted => format!("{base}, overwritten"),
+        _ => base.into(),
+    }
+}
+
+fn list(a: ListArgs) -> CliResult {
+    let session = ScanSession::open(&a.session)?;
+    let mut filter = a.filter.filter();
+    if !a.folders {
+        filter.kind = Some(EntryKind::File);
+    }
+    filter.sort = match a.sort {
+        SortArg::Path => SortKey::Path,
+        SortArg::Name => SortKey::Name,
+        SortArg::Size => SortKey::Size,
+        SortArg::Modified => SortKey::Modified,
+    };
+    filter.descending = a.desc;
+    filter.offset = a.offset;
+    filter.limit = a.limit.max(1);
+    let page = session.query_entries(&filter)?;
+    if a.json {
+        print_json(&page)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if page.entries.is_empty() {
+        println!("No matching entries.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "{:>8}  {:>9}  {:<16}  {:<10}  PATH",
+        "ID", "SIZE", "MODIFIED", "STATUS"
+    );
+    for e in &page.entries {
+        let size = if e.kind == EntryKind::Directory {
+            "-".into()
+        } else {
+            fmt::bytes(e.size)
+        };
+        println!(
+            "{:>8}  {:>9}  {:<16}  {:<10}  {}",
+            e.id,
+            size,
+            fmt::date(e.modified),
+            status_of(e),
+            e.path
+        );
+    }
+    let first = page.offset + 1;
+    let last = page.offset + page.entries.len() as u64;
+    println!(
+        "Showing {}–{} of {}{}",
+        fmt::count(first),
+        fmt::count(last),
+        fmt::count(page.total),
+        if last < page.total {
+            format!(" (next: --offset {last})")
+        } else {
+            String::new()
+        }
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- recover
+
+fn select_ids(ctx: &RecoveryContext, a: &RecoverArgs) -> CliResult<(Vec<i64>, bool)> {
+    let session = ctx.session();
+    if !a.ids.is_empty() || !a.paths.is_empty() {
+        let mut ids = a.ids.clone();
+        for p in &a.paths {
+            let p = if p.starts_with('/') {
+                p.trim_end_matches('/').to_string()
+            } else {
+                format!("/{}", p.trim_end_matches('/'))
+            };
+            let found = session.find_by_path(&p)?;
+            if found.is_empty() {
+                return Err(EngineError::NotFound(format!(
+                    "no entry at {p} (see bib list)"
+                )));
+            }
+            ids.extend(found.iter().map(|e| e.id));
+        }
+        return Ok((ids, a.full_paths));
+    }
+    // Everything matching the filters, with full paths.
+    let mut filter = a.filter.filter();
+    filter.kind = Some(EntryKind::File);
+    filter.limit = bib_engine::session::MAX_PAGE;
+    let mut ids = Vec::new();
+    loop {
+        let page = session.query_entries(&filter)?;
+        let n = page.entries.len() as u64;
+        ids.extend(page.entries.into_iter().map(|e| e.id));
+        filter.offset += n;
+        if n == 0 || filter.offset >= page.total {
+            break;
+        }
+    }
+    Ok((ids, true))
+}
+
+fn recover(a: RecoverArgs) -> CliResult {
+    let registry = default_registry();
+    let creds = a.unlock.credentials();
+    let ctx = if ScanSession::is_session_file(&a.input) {
+        RecoveryContext::open(&registry, ScanSession::open(&a.input)?, creds.as_ref())?
+    } else {
+        let source = Source::open(&a.input)?;
+        // Refuse a bad destination before spending time on the scan.
+        bib_engine::check_destination(&source, &a.out, a.allow_same_device)?;
+        let mut session = ScanSession::in_memory()?;
+        let summary = run_scan(
+            &source,
+            &a.target.config(creds.clone()),
+            &mut session,
+            a.json,
+        )?;
+        if summary.status != ScanStatus::Completed {
+            return Err(EngineError::InvalidArgument(format!(
+                "the scan did not complete: {}",
+                summary.error.unwrap_or_else(|| "stopped".into())
+            )));
+        }
+        RecoveryContext::with_source(&registry, session, source, creds.as_ref())?
+    };
+    let (ids, preserve_paths) = select_ids(&ctx, &a)?;
+    if ids.is_empty() {
+        if a.json {
+            print_json(&bib_engine::ExportReport::default())?;
+        } else {
+            println!("Nothing to recover with these filters.");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let opts = ExportOptions {
+        conflict: a.conflict.into(),
+        allow_same_device: a.allow_same_device,
+        preserve_paths,
+        deleted_only: a.filter.deleted_only,
+        ..ExportOptions::default()
+    };
+    let mut progress = fmt::Progress::new(a.json);
+    let report = export_entries(&ctx, &ids, &a.out, &opts, &mut |p| {
+        progress.update(
+            &format!(
+                "Recovering {}/{} files · {} / {}",
+                fmt::count(p.files_done),
+                fmt::count(p.files_total),
+                fmt::bytes(p.bytes_done),
+                fmt::bytes(p.bytes_total)
+            ),
+            false,
+        );
+    })?;
+    progress.finish();
+    let code = if report.errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    };
+    if a.json {
+        print_json(&report)?;
+        return Ok(code);
+    }
+    println!(
+        "Recovered {} files ({}) to {}",
+        fmt::count(report.files_recovered),
+        fmt::bytes(report.bytes_written),
+        report.out_dir
+    );
+    if !report.skipped.is_empty() {
+        println!("  {} skipped", fmt::count(report.skipped.len() as u64));
+    }
+    for e in report.errors.iter().take(20) {
+        println!("  failed: {} — {}", e.path, e.reason);
+    }
+    if report.errors.len() > 20 {
+        println!("  … {} more failures", report.errors.len() - 20);
+    }
+    Ok(code)
+}
+
+// ---------------------------------------------------------------- image
+
+fn image(a: ImageArgs) -> CliResult {
+    let source = Source::open(&a.source)?;
+    let dest_dir = a
+        .dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    bib_engine::check_destination(&source, dest_dir, a.allow_same_device)?;
+    let imager = DiskImager::new(ImagingOptions {
+        retry_bad_sectors: !a.no_retry,
+        overwrite: a.overwrite,
+        mapfile: a.map.clone(),
+        ..ImagingOptions::default()
+    });
+    let mut progress = fmt::Progress::new(a.json);
+    let report = imager.image_to_path(source.raw_device().as_ref(), &a.dest, &mut |p| {
+        progress.update(
+            &format!(
+                "Imaging {} {} / {} · {} unreadable",
+                fmt::percent(p.bytes_done, p.bytes_total),
+                fmt::bytes(p.bytes_done),
+                fmt::bytes(p.bytes_total),
+                fmt::bytes(p.bad_bytes)
+            ),
+            false,
+        );
+    })?;
+    progress.finish();
+    if a.json {
+        print_json(&report)?;
+    } else {
+        println!(
+            "Imaged {} to {}{}",
+            fmt::bytes(report.bytes_done),
+            a.dest.display(),
+            if report.bad_bytes > 0 {
+                format!(
+                    " ({} unreadable, written as zeros)",
+                    fmt::bytes(report.bad_bytes)
+                )
+            } else {
+                String::new()
+            }
+        );
+        if let Some(m) = &a.map {
+            println!("Bad-sector map: {}", m.display());
+        }
+    }
+    Ok(if report.completed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    })
+}
+
+// ---------------------------------------------------------------- helper
+
+fn helper(read_only: bool, allow_files: bool) -> CliResult {
+    if !read_only {
+        return Err(EngineError::InvalidArgument(
+            "the helper only runs with --read-only".into(),
+        ));
+    }
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    serve(
+        &mut stdin.lock(),
+        &mut stdout.lock(),
+        &HelperPolicy {
+            allow_regular_files: allow_files,
+        },
+    )?;
+    Ok(ExitCode::SUCCESS)
+}

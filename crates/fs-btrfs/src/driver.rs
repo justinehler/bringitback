@@ -1,0 +1,1704 @@
+//! BringItBack driver: [`BtrfsDriver`] implements [`bib_fs::FilesystemDriver`].
+//!
+//! # Namespace
+//!
+//! The top-level filesystem tree (id 5) is the root of every path: its root directory
+//! is not emitted and its children are `/name` with no parent. Every other subvolume
+//! appears as a directory at the place it is linked (`ROOT_REF`), so `/home/user/a.txt`
+//! may live in subvolume `home`. Read-only snapshots (other than the default
+//! subvolume) are not part of the live namespace: they are [`HistoryKind::Snapshot`]
+//! points instead. Subvolumes whose link cannot be resolved live under
+//! [`ORPHAN_DIR`].
+//!
+//! # Entry ids
+//!
+//! `id = (slot << 40) | inode`, where `slot` is 1 for tree 5 and `tree_id - 254` for
+//! subvolumes. An inode of an older generation whose number was reused by a different
+//! live inode gets a synthetic id with the top bit set (a hash of tree, inode and
+//! inode generation), so ids are unique and stable across scans.
+//!
+//! # Deleted-file recovery
+//!
+//! In [`ScanMode::DeepMetadata`] and above a live scan adds, in this order:
+//!
+//! 1. **Tier 1A** — the four superblock backup roots ([`HistoryKind::Generation`]):
+//!    every filesystem tree of an older generation is diffed against the live tree
+//!    ([`EntrySource::DeletedCheckpoint`]), with original names and paths;
+//! 2. **Tier 1B** — read-only snapshots diffed against their source subvolume
+//!    ([`EntrySource::DeletedSnapshot`]);
+//! 3. **Tier 2** — a sweep of the metadata and system chunks (the whole device,
+//!    including unallocated space, in [`ScanMode::FullWithCarve`]) for orphaned
+//!    copy-on-write leaves
+//!    ([`EntrySource::DeletedOrphan`]); records are merged per tree, nested deleted
+//!    directories are rebuilt and detached subtrees are placed under [`ORPHAN_DIR`].
+//!
+//! Deleted entries are scored against the live extent tree (see [`crate::alloc`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use bib_fs::{
+    read_from_extents, AllocationBitmap, BibFsError, BlockDevice, EntryKind, EntrySource,
+    ExtentRun, FilesystemDriver, FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs,
+    ProbeConfidence, ProbeResult, RecoveryHealth, ScanEvent, ScanMode, ScanOptions,
+    UnlockCredentials, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
+};
+use serde_json::{json, Value};
+
+use crate::alloc::{AllocIndex, DiskRun};
+use crate::btree::RootPtr;
+use crate::checksum::Verify;
+use crate::chunk::PhysRange;
+use crate::compress::decompress;
+use crate::fstree::{normalize_extents, TreeData, ROOT_DIR_INO};
+use crate::structs::{
+    chunk_type, objectid, BackupRoot, Compression, ExtentBody, FileExtent, InodeItem, RootRef,
+    S_IFDIR, S_IFREG,
+};
+use crate::sweep::{normalize_ranges, sweep};
+use crate::util::{fnv64, format_uuid, from_hex, sanitize_name, to_hex};
+use crate::volume::{choose_superblock, read_superblocks, BtrfsFs, OpenOptions, RootTree};
+
+/// Prefix of generation history ids.
+pub const GENERATION_PREFIX: &str = "generation:";
+/// Prefix of snapshot history ids.
+pub const SNAPSHOT_PREFIX: &str = "snapshot:";
+/// Bits of an entry id holding the inode number.
+pub const INO_BITS: u32 = 40;
+const SLOT_LIMIT: u64 = 1 << 23;
+const MAX_PATH_DEPTH: usize = 4096;
+/// Largest disk extent read for decompression.
+const MAX_DISK_EXTENT: u64 = 16 << 20;
+
+/// Builds the entry id of `ino` in filesystem tree `tree`.
+pub fn entry_id(tree: u64, ino: u64) -> u64 {
+    let slot = if tree == objectid::FS_TREE {
+        Some(1)
+    } else if tree >= objectid::FIRST_FREE {
+        Some(tree - 254)
+    } else {
+        None
+    };
+    match slot {
+        Some(s) if s < SLOT_LIMIT && ino < (1 << INO_BITS) => (s << INO_BITS) | ino,
+        _ => synthetic_id(tree, ino, 0),
+    }
+}
+
+/// Id for an inode that cannot use [`entry_id`] (reused inode number, huge ids).
+pub fn synthetic_id(tree: u64, ino: u64, generation: u64) -> u64 {
+    (1 << 63) | (fnv64(&[tree, ino, generation]) >> 1)
+}
+
+/// The Btrfs filesystem driver.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BtrfsDriver;
+
+impl BtrfsDriver {
+    /// Creates the driver.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+const KINDS: &[FilesystemKind] = &[FilesystemKind::Btrfs];
+
+impl FilesystemDriver for BtrfsDriver {
+    fn kind(&self) -> FilesystemKind {
+        FilesystemKind::Btrfs
+    }
+
+    fn supported_kinds(&self) -> &'static [FilesystemKind] {
+        KINDS
+    }
+
+    fn probe(&self, dev: &dyn BlockDevice) -> Option<ProbeResult> {
+        let cands = read_superblocks(dev);
+        let chosen = choose_superblock(&cands).or_else(|| cands.first())?;
+        let sb = chosen.sb.as_ref()?;
+        let confidence = if chosen.is_good() && chosen.csum == Verify::Ok {
+            if chosen.mirror == 0 {
+                ProbeConfidence::Definite
+            } else {
+                ProbeConfidence::High
+            }
+        } else if chosen.is_good() {
+            ProbeConfidence::High
+        } else if chosen.valid {
+            ProbeConfidence::Medium
+        } else {
+            ProbeConfidence::Low
+        };
+        Some(ProbeResult {
+            kind: FilesystemKind::Btrfs,
+            confidence,
+            label: (!sb.label.is_empty()).then(|| sb.label.clone()),
+            uuid: Some(format_uuid(&sb.fsid)),
+            block_size: sb.sectorsize,
+            total_bytes: sb.total_bytes,
+            encrypted: false,
+            encryption_info: None,
+            details: json!({
+                "generation": sb.generation,
+                "superblock_mirror": chosen.mirror,
+                "superblock_offset": chosen.offset,
+                "checksum_type": sb.csum_type.name(),
+                "checksum_valid": chosen.csum == Verify::Ok,
+                "primary_superblock_damaged": chosen.mirror != 0,
+                "nodesize": sb.nodesize,
+            }),
+        })
+    }
+
+    fn open(&self, dev: Arc<dyn BlockDevice>) -> Result<Box<dyn MountedFs>, BibFsError> {
+        let fs = BtrfsFs::open(dev, OpenOptions::default())?;
+        let info = build_info(&fs);
+        Ok(Box::new(BtrfsMounted {
+            fs,
+            info,
+            alloc: OnceLock::new(),
+            cache: Mutex::new(None),
+        }))
+    }
+}
+
+fn build_info(fs: &BtrfsFs) -> ProbeResult {
+    let sb = fs.superblock();
+    let roots = fs.roots();
+    let subvols: Vec<Value> = roots
+        .fs_trees()
+        .into_iter()
+        .filter_map(|id| {
+            let r = roots.item(id)?;
+            Some(json!({
+                "id": id,
+                "name": roots.name_of(id),
+                "snapshot": r.is_snapshot(),
+                "readonly": r.is_readonly(),
+                "deleted": roots.is_deleted(id),
+                "uuid": format_uuid(&r.uuid),
+                "generation": r.generation,
+            }))
+        })
+        .collect();
+    ProbeResult {
+        kind: FilesystemKind::Btrfs,
+        confidence: if fs.superblock_csum() == Verify::Ok {
+            ProbeConfidence::Definite
+        } else {
+            ProbeConfidence::High
+        },
+        label: (!sb.label.is_empty()).then(|| sb.label.clone()),
+        uuid: Some(format_uuid(&sb.fsid)),
+        block_size: sb.sectorsize,
+        total_bytes: sb.total_bytes,
+        encrypted: false,
+        encryption_info: None,
+        details: json!({
+            "generation": fs.generation(),
+            "superblock_generation": sb.generation,
+            "superblock_mirror": fs.superblock_mirror(),
+            "checksum_type": sb.csum_type.name(),
+            "nodesize": sb.nodesize,
+            "sectorsize": sb.sectorsize,
+            "num_devices": sb.num_devices,
+            "devid": sb.dev_item.devid,
+            "chunks": fs.chunk_map().len(),
+            "incompat_flags": sb.incompat_flags,
+            "compat_ro_flags": sb.compat_ro_flags,
+            "default_subvolume": roots.default_subvol,
+            "backup_generations": fs.backup_roots().iter().map(|b| b.tree_root_gen).collect::<Vec<_>>(),
+            "subvolumes": subvols,
+            "warnings": fs.warnings(),
+        }),
+    }
+}
+
+/// An opened Btrfs filesystem.
+struct BtrfsMounted {
+    fs: BtrfsFs,
+    info: ProbeResult,
+    alloc: OnceLock<Result<Arc<AllocIndex>, String>>,
+    cache: Mutex<Option<CachedExtent>>,
+}
+
+/// The last decompressed extent: (disk_bytenr, disk_num_bytes, bytes).
+type CachedExtent = (u64, u64, Arc<Vec<u8>>);
+
+/// Which state of the filesystem a scan reports.
+enum Target {
+    Live,
+    Generation(BackupRoot),
+    Snapshot(u64),
+}
+
+/// Where a subvolume's root directory sits in the namespace.
+#[derive(Debug, Clone, Default)]
+struct Mount {
+    /// Path of the root directory (`""` for the top-level tree).
+    path: String,
+    /// Entry id of the root directory (`None` for the top-level tree).
+    id: Option<u64>,
+    /// Entries needed to display the root directory, ancestors first.
+    chain: Vec<FsEntry>,
+    /// Name used for detached entries: `/$Orphans/<label>/...`.
+    label: String,
+}
+
+/// The live filesystem trees of one scan.
+#[derive(Default)]
+struct LiveView {
+    trees: BTreeMap<u64, TreeData>,
+    mounts: HashMap<u64, Mount>,
+    leaves: HashSet<u64>,
+}
+
+/// Entries produced by a phase, and every id emitted so far with its path.
+#[derive(Default)]
+struct Sink {
+    out: Vec<FsEntry>,
+    emitted: HashMap<u64, String>,
+}
+
+impl Sink {
+    fn push(&mut self, e: FsEntry) {
+        if let std::collections::hash_map::Entry::Vacant(v) = self.emitted.entry(e.id) {
+            v.insert(e.path.clone());
+            self.out.push(e);
+        }
+    }
+}
+
+/// Which copy of an inode an entry describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ver {
+    /// The live tree.
+    Live,
+    /// The tree being diffed (an older generation, a snapshot or orphaned leaves).
+    Old,
+}
+
+/// What a directory resolved to.
+#[derive(Debug, Clone)]
+struct Resolved {
+    id: Option<u64>,
+    path: String,
+}
+
+/// Emission context for one filesystem tree.
+struct Ctx<'a> {
+    m: &'a BtrfsMounted,
+    /// Tree id used for entry ids and labels.
+    tree: u64,
+    /// The tree being reported.
+    primary: &'a TreeData,
+    /// Its live counterpart, if any.
+    live: Option<&'a TreeData>,
+    mount: &'a Mount,
+    /// Source of entries that are not live.
+    source: EntrySource,
+    /// Where `Old` entries were found (`fs_meta.found_in`).
+    origin: String,
+    alloc: Option<&'a AllocIndex>,
+}
+
+impl Ctx<'_> {
+    fn version(&self, ino: u64) -> Option<Ver> {
+        let p = self.primary.inode(ino);
+        let l = self.live.and_then(|t| t.inode(ino));
+        match (p, l) {
+            (Some(p), Some(l)) if p.generation == l.generation => Some(Ver::Live),
+            (None, Some(_)) => Some(Ver::Live),
+            (Some(_), _) => Some(Ver::Old),
+            (None, None) => (self.primary.extents.contains_key(&ino)
+                || self.primary.name(ino).is_some())
+            .then_some(Ver::Old),
+        }
+    }
+
+    fn tree_of(&self, ver: Ver) -> &TreeData {
+        match ver {
+            Ver::Live => self.live.unwrap_or(self.primary),
+            Ver::Old => self.primary,
+        }
+    }
+
+    fn id(&self, ino: u64, ver: Ver) -> u64 {
+        if ver == Ver::Old {
+            if let (Some(p), Some(l)) = (
+                self.primary.inode(ino),
+                self.live.and_then(|t| t.inode(ino)),
+            ) {
+                if p.generation != l.generation {
+                    return synthetic_id(self.tree, ino, p.generation);
+                }
+            }
+        }
+        entry_id(self.tree, ino)
+    }
+
+    fn orphan_root(&self) -> String {
+        format!("{ORPHAN_DIR}/{}", self.mount.label)
+    }
+
+    /// Ensures entries for `ino` and all its ancestors are in `sink`; returns where
+    /// `ino` is. `as_dir` marks inodes known only as someone's parent.
+    fn resolve(&self, ino: u64, as_dir: bool, sink: &mut Sink) -> Resolved {
+        struct Link {
+            ino: u64,
+            ver: Option<Ver>,
+            id: u64,
+            name: Option<String>,
+        }
+        let mut chain: Vec<Link> = Vec::new();
+        let mut cur = ino;
+        // Base of the chain: a resolved directory, or `None` when the top of the chain
+        // is detached.
+        let base: Option<Resolved> = loop {
+            if cur == ROOT_DIR_INO {
+                if self
+                    .mount
+                    .chain
+                    .last()
+                    .is_some_and(|e| !sink.emitted.contains_key(&e.id))
+                {
+                    for e in &self.mount.chain {
+                        sink.push(e.clone());
+                    }
+                }
+                break Some(Resolved {
+                    id: self.mount.id,
+                    path: self.mount.path.clone(),
+                });
+            }
+            let ver = self.version(cur);
+            let id = match ver {
+                Some(v) => self.id(cur, v),
+                None => entry_id(self.tree, cur),
+            };
+            if let Some(path) = sink.emitted.get(&id) {
+                break Some(Resolved {
+                    id: Some(id),
+                    path: path.clone(),
+                });
+            }
+            if chain.len() >= MAX_PATH_DEPTH || chain.iter().any(|l| l.ino == cur) {
+                break None;
+            }
+            let name = ver.and_then(|v| {
+                self.tree_of(v)
+                    .name(cur)
+                    .or_else(|| self.primary.name(cur))
+                    .map(|n| (n.parent, sanitize_name(&n.name, &format!("#{cur}"))))
+            });
+            match name {
+                Some((parent, n)) => {
+                    chain.push(Link {
+                        ino: cur,
+                        ver,
+                        id,
+                        name: Some(n),
+                    });
+                    cur = parent;
+                }
+                None => {
+                    chain.push(Link {
+                        ino: cur,
+                        ver,
+                        id,
+                        name: None,
+                    });
+                    break None;
+                }
+            }
+        };
+        let mut parent = base;
+        let mut last = Resolved {
+            id: None,
+            path: String::new(),
+        };
+        let len = chain.len();
+        for (i, link) in chain.into_iter().rev().enumerate() {
+            let is_target = i + 1 == len;
+            let name = link
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("#{}", link.ino));
+            let (path, parent_id) = match &parent {
+                Some(p) => (format!("{}/{name}", p.path), p.id),
+                None => (format!("{}/{name}", self.orphan_root()), None),
+            };
+            let entry = self.make_entry(
+                link.ino,
+                link.ver.unwrap_or(Ver::Old),
+                link.id,
+                parent_id,
+                name,
+                path.clone(),
+                !is_target || as_dir || link.ver.is_none(),
+            );
+            sink.push(entry);
+            last = Resolved {
+                id: Some(link.id),
+                path: sink.emitted.get(&link.id).cloned().unwrap_or(path),
+            };
+            parent = Some(last.clone());
+        }
+        if len == 0 {
+            if let Some(p) = parent {
+                return p;
+            }
+        }
+        last
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_entry(
+        &self,
+        ino: u64,
+        ver: Ver,
+        id: u64,
+        parent_id: Option<u64>,
+        name: String,
+        path: String,
+        as_dir: bool,
+    ) -> FsEntry {
+        let t = self.tree_of(ver);
+        let raw = t.file_extents(ino);
+        let stored = t.inodes.get(&ino);
+        let synthetic = stored.is_none();
+        let inode = stored.map(|v| v.val).unwrap_or_else(|| {
+            let size = raw.iter().map(|e| e.end()).max().unwrap_or(0);
+            InodeItem {
+                mode: if as_dir && raw.is_empty() {
+                    S_IFDIR | 0o755
+                } else {
+                    S_IFREG | 0o644
+                },
+                size,
+                nlink: 1,
+                ..InodeItem::default()
+            }
+        });
+        let kind = if inode.is_dir() {
+            EntryKind::Directory
+        } else if inode.is_regular() {
+            EntryKind::File
+        } else if inode.is_symlink() {
+            EntryKind::Symlink
+        } else {
+            EntryKind::Other
+        };
+        let size = if kind == EntryKind::Directory {
+            0
+        } else {
+            inode.size
+        };
+        let mut c = Content::default();
+        if kind != EntryKind::Directory {
+            c = self.content(normalize_extents(raw, Some(size)), size);
+        }
+        let deleted = ver == Ver::Old && self.source != EntrySource::Live;
+        let health = if !deleted {
+            RecoveryHealth::Intact
+        } else if kind == EntryKind::Directory {
+            RecoveryHealth::Unknown
+        } else if c.disk_runs.is_empty() {
+            if c.has_inline || size == 0 {
+                RecoveryHealth::Intact
+            } else {
+                RecoveryHealth::Unknown
+            }
+        } else {
+            self.alloc
+                .map(|a| a.score(self.m.fs.chunk_map(), &c.disk_runs))
+                .unwrap_or(RecoveryHealth::Unknown)
+        };
+        let ts = |t: crate::structs::Timespec| json!({"sec": t.sec, "nsec": t.nsec});
+        let mut meta = json!({
+            "tree_id": self.tree,
+            "inode": ino,
+            "inode_generation": inode.generation,
+            "transid": inode.transid,
+            "leaf_generation": t.inodes.get(&ino).map(|v| v.gen),
+            "found_in": if deleted { self.origin.as_str() } else { "live" },
+            "mode": inode.mode,
+            "uid": inode.uid,
+            "gid": inode.gid,
+            "nlink": inode.nlink,
+            "rdev": inode.rdev,
+            "flags": inode.flags,
+            "nbytes": inode.nbytes,
+            "atime": ts(inode.atime),
+            "ctime": ts(inode.ctime),
+            "mtime": ts(inode.mtime),
+            "otime": ts(inode.otime),
+            "synthetic_inode": synthetic,
+            "compression": c.compressions.iter().map(|&x| Compression::from_raw(x).name()).collect::<Vec<_>>(),
+            "encrypted": c.encrypted,
+        });
+        if c.needs_decode {
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("decode".into(), Value::Array(c.decode));
+            }
+        }
+        FsEntry {
+            id,
+            parent_id,
+            name,
+            path,
+            kind,
+            size,
+            created: inode.otime.to_ms(),
+            modified: inode.mtime.to_ms(),
+            accessed: inode.atime.to_ms(),
+            deleted,
+            source: if deleted {
+                self.source
+            } else {
+                EntrySource::Live
+            },
+            health,
+            extents: if c.needs_decode { Vec::new() } else { c.runs },
+            fs_meta: meta,
+        }
+    }
+
+    fn content(&self, exts: Vec<FileExtent>, size: u64) -> Content {
+        let map = self.m.fs.chunk_map();
+        let mut c = Content::default();
+        for e in &exts {
+            if e.encryption != 0 {
+                c.encrypted = true;
+            }
+            if e.compression != Compression::None {
+                c.compressions.insert(e.compression.raw());
+            }
+            let fo = e.file_offset;
+            match &e.body {
+                ExtentBody::Inline(d) => {
+                    c.needs_decode = true;
+                    c.has_inline = true;
+                    c.decode.push(json!([
+                        "i",
+                        fo,
+                        e.ram_bytes,
+                        e.compression.raw(),
+                        to_hex(d)
+                    ]));
+                }
+                ExtentBody::Regular {
+                    disk_bytenr: 0,
+                    num_bytes,
+                    ..
+                } => c.runs.push(ExtentRun {
+                    logical_offset: fo,
+                    phys_offset: None,
+                    len: *num_bytes,
+                }),
+                ExtentBody::Regular {
+                    disk_bytenr,
+                    disk_num_bytes,
+                    offset,
+                    num_bytes,
+                } => {
+                    let compressed = e.compression != Compression::None;
+                    c.disk_runs.push(DiskRun {
+                        extent_start: *disk_bytenr,
+                        extent_len: *disk_num_bytes,
+                        generation: e.generation,
+                        used_start: if compressed {
+                            *disk_bytenr
+                        } else {
+                            disk_bytenr.saturating_add(*offset)
+                        },
+                        used_len: if compressed {
+                            *disk_num_bytes
+                        } else {
+                            *num_bytes
+                        },
+                    });
+                    c.decode.push(json!([
+                        "r",
+                        fo,
+                        disk_bytenr,
+                        disk_num_bytes,
+                        offset,
+                        num_bytes,
+                        e.ram_bytes,
+                        e.compression.raw()
+                    ]));
+                    if compressed {
+                        c.needs_decode = true;
+                    } else {
+                        let phys = disk_bytenr
+                            .checked_add(*offset)
+                            .and_then(|l| map.map_range(l, *num_bytes));
+                        match phys {
+                            Some(list) => {
+                                let mut lo = fo;
+                                for p in list {
+                                    c.runs.push(ExtentRun {
+                                        logical_offset: lo,
+                                        phys_offset: Some(p.phys),
+                                        len: p.len,
+                                    });
+                                    lo = lo.saturating_add(p.len);
+                                }
+                            }
+                            None => c.runs.push(ExtentRun {
+                                logical_offset: fo,
+                                phys_offset: None,
+                                len: *num_bytes,
+                            }),
+                        }
+                    }
+                }
+                ExtentBody::Prealloc { num_bytes, .. } => c.runs.push(ExtentRun {
+                    logical_offset: fo,
+                    phys_offset: None,
+                    len: *num_bytes,
+                }),
+            }
+        }
+        c.runs.retain(|r| r.logical_offset < size.max(1));
+        c
+    }
+}
+
+/// Content description of one file.
+#[derive(Default)]
+struct Content {
+    runs: Vec<ExtentRun>,
+    decode: Vec<Value>,
+    disk_runs: Vec<DiskRun>,
+    needs_decode: bool,
+    has_inline: bool,
+    encrypted: bool,
+    compressions: BTreeSet<u8>,
+}
+
+/// Batches entries and tracks counts for [`ScanEvent`]s.
+struct Emitter<'a> {
+    emit: &'a mut dyn FnMut(ScanEvent),
+    found: u64,
+}
+
+impl Emitter<'_> {
+    fn phase(&mut self, phase: &str) {
+        (self.emit)(ScanEvent::PhaseChanged {
+            phase: phase.to_string(),
+        });
+    }
+
+    fn warn(&mut self, msg: String) {
+        (self.emit)(ScanEvent::Warning(msg));
+    }
+
+    fn progress(&mut self, phase: &str, done: u64, total: u64) {
+        (self.emit)(ScanEvent::Progress {
+            phase: phase.to_string(),
+            bytes_done: done,
+            bytes_total: total,
+            entries_found: self.found,
+        });
+    }
+
+    /// Emits the entries of a phase, parents before children, in batches.
+    fn flush(&mut self, sink: &mut Sink, opts: &ScanOptions) -> Result<(), BibFsError> {
+        let mut list = std::mem::take(&mut sink.out);
+        list.sort_by(|a, b| {
+            (a.path.matches('/').count(), &a.path, a.id).cmp(&(
+                b.path.matches('/').count(),
+                &b.path,
+                b.id,
+            ))
+        });
+        while !list.is_empty() {
+            opts.check_cancelled()?;
+            let rest = list.split_off(list.len().min(DEFAULT_BATCH_SIZE));
+            self.found += list.len() as u64;
+            (self.emit)(ScanEvent::EntriesBatch(list));
+            list = rest;
+        }
+        opts.check_cancelled()
+    }
+}
+
+fn tree_label(roots: &RootTree, tree: u64) -> String {
+    if tree == objectid::FS_TREE {
+        return "top-level".into();
+    }
+    match roots.refs.get(&tree) {
+        Some((_, r)) => format!(
+            "{} (subvol {tree})",
+            sanitize_name(&r.name, &format!("subvol-{tree}"))
+        ),
+        None => format!("subvol-{tree}"),
+    }
+}
+
+impl BtrfsMounted {
+    fn alloc(&self) -> Result<Arc<AllocIndex>, String> {
+        self.alloc
+            .get_or_init(|| {
+                AllocIndex::build(&self.fs, &|| false)
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string())
+            })
+            .clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ctx<'a>(
+        &'a self,
+        tree: u64,
+        primary: &'a TreeData,
+        live: Option<&'a TreeData>,
+        mount: &'a Mount,
+        source: EntrySource,
+        origin: &str,
+        alloc: Option<&'a AllocIndex>,
+    ) -> Ctx<'a> {
+        Ctx {
+            m: self,
+            tree,
+            primary,
+            live,
+            mount,
+            source,
+            origin: origin.to_string(),
+            alloc,
+        }
+    }
+
+    /// Builds the mount of `tree` whose root directory data is `data`, linked by
+    /// `link` (`(parent tree, ref)`) into the live namespace `view`.
+    #[allow(clippy::too_many_arguments)]
+    fn mount_for(
+        &self,
+        tree: u64,
+        data: &TreeData,
+        live_data: Option<&TreeData>,
+        link: Option<&(u64, RootRef)>,
+        view: &LiveView,
+        source: EntrySource,
+        origin: &str,
+        label: String,
+    ) -> Mount {
+        if tree == objectid::FS_TREE {
+            return Mount {
+                label,
+                ..Mount::default()
+            };
+        }
+        let mut chain = Vec::new();
+        let mut placed: Option<(String, Option<u64>, String)> = None;
+        if let Some((ptree, rr)) = link {
+            if let (Some(pdata), Some(pmount)) = (view.trees.get(ptree), view.mounts.get(ptree)) {
+                if *ptree != tree {
+                    let pctx = self.ctx(
+                        *ptree,
+                        pdata,
+                        Some(pdata),
+                        pmount,
+                        EntrySource::Live,
+                        "live",
+                        None,
+                    );
+                    let mut sink = Sink::default();
+                    let res = pctx.resolve(rr.dirid, true, &mut sink);
+                    if !res.path.starts_with(ORPHAN_DIR) || pmount.path.starts_with(ORPHAN_DIR) {
+                        let name = sanitize_name(&rr.name, &format!("subvol-{tree}"));
+                        chain = sink.out;
+                        placed = Some((format!("{}/{name}", res.path), res.id, name));
+                    }
+                }
+            }
+        }
+        let (path, parent_id, name) =
+            placed.unwrap_or_else(|| (format!("{ORPHAN_DIR}/{label}"), None, label.clone()));
+        let id = entry_id(tree, ROOT_DIR_INO);
+        let tmp = Mount {
+            path: String::new(),
+            id: None,
+            chain: Vec::new(),
+            label: label.clone(),
+        };
+        let ctx = self.ctx(tree, data, live_data, &tmp, source, origin, None);
+        let ver = if live_data.is_some_and(|l| l.inode(ROOT_DIR_INO).is_some()) {
+            Ver::Live
+        } else {
+            Ver::Old
+        };
+        let mut root = ctx.make_entry(ROOT_DIR_INO, ver, id, parent_id, name, path.clone(), true);
+        root.kind = EntryKind::Directory;
+        root.size = 0;
+        chain.push(root);
+        Mount {
+            path,
+            id: Some(id),
+            chain,
+            label,
+        }
+    }
+
+    /// Loads every live filesystem tree and places subvolumes in the namespace.
+    fn live_view(
+        &self,
+        opts: &ScanOptions,
+        em: &mut Emitter<'_>,
+        record_leaves: bool,
+    ) -> Result<LiveView, BibFsError> {
+        let roots = self.fs.roots();
+        let stop = || opts.is_cancelled();
+        let mut view = LiveView::default();
+        for tree in roots.fs_trees() {
+            if roots.is_history_snapshot(tree) || roots.is_deleted(tree) {
+                continue;
+            }
+            let Some(item) = roots.item(tree) else {
+                continue;
+            };
+            let mut leaves = Vec::new();
+            let mut rec = |b: u64| leaves.push(b);
+            let cb: Option<&mut dyn FnMut(u64)> = if record_leaves { Some(&mut rec) } else { None };
+            match self.fs.load_fs_tree(item, &stop, cb) {
+                Ok(data) => {
+                    if data.damaged > 0 {
+                        em.warn(format!(
+                            "tree {tree}: {} damaged blocks or records skipped",
+                            data.damaged
+                        ));
+                    }
+                    view.trees.insert(tree, data);
+                }
+                Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
+                Err(e) => em.warn(format!("tree {tree} unreadable: {e}")),
+            }
+            view.leaves.extend(leaves);
+        }
+        opts.check_cancelled()?;
+        // Place subvolumes, parents first.
+        view.mounts.insert(
+            objectid::FS_TREE,
+            Mount {
+                label: tree_label(roots, objectid::FS_TREE),
+                ..Mount::default()
+            },
+        );
+        let mut pending: Vec<u64> = view
+            .trees
+            .keys()
+            .copied()
+            .filter(|&t| t != objectid::FS_TREE)
+            .collect();
+        for _pass in 0..64 {
+            let before = pending.len();
+            let mut still = Vec::new();
+            for t in pending {
+                let link = roots.refs.get(&t);
+                let ready = link.is_some_and(|(p, _)| view.mounts.contains_key(p));
+                if !ready && link.is_some_and(|(p, _)| view.trees.contains_key(p)) {
+                    still.push(t);
+                    continue;
+                }
+                let Some(data) = view.trees.get(&t) else {
+                    continue;
+                };
+                let m = self.mount_for(
+                    t,
+                    data,
+                    Some(data),
+                    link,
+                    &view,
+                    EntrySource::Live,
+                    "live",
+                    tree_label(roots, t),
+                );
+                view.mounts.insert(t, m);
+            }
+            pending = still;
+            if pending.is_empty() || pending.len() == before {
+                break;
+            }
+        }
+        for t in pending {
+            if let Some(data) = view.trees.get(&t) {
+                let m = self.mount_for(
+                    t,
+                    data,
+                    Some(data),
+                    None,
+                    &view,
+                    EntrySource::Live,
+                    "live",
+                    tree_label(roots, t),
+                );
+                view.mounts.insert(t, m);
+            }
+        }
+        Ok(view)
+    }
+
+    fn emit_live(&self, view: &LiveView, sink: &mut Sink) {
+        for (&tree, data) in &view.trees {
+            let Some(mount) = view.mounts.get(&tree) else {
+                continue;
+            };
+            for e in &mount.chain {
+                sink.push(e.clone());
+            }
+            let ctx = self.ctx(
+                tree,
+                data,
+                Some(data),
+                mount,
+                EntrySource::Live,
+                "live",
+                None,
+            );
+            let mut inos: Vec<u64> = data.inodes.keys().copied().collect();
+            inos.sort_unstable();
+            for ino in inos {
+                if ino != ROOT_DIR_INO {
+                    ctx.resolve(ino, false, sink);
+                }
+            }
+        }
+    }
+
+    /// Emits the inodes of `ctx.primary` that are gone from the live tree (and, with
+    /// `include_live`, the others as they are today).
+    fn emit_diff(&self, ctx: &Ctx<'_>, include_live: bool, sink: &mut Sink) -> usize {
+        let before = sink.out.len();
+        for ino in ctx.primary.known_inodes() {
+            if ino == ROOT_DIR_INO {
+                continue;
+            }
+            match ctx.version(ino) {
+                Some(Ver::Live) => {
+                    if include_live && ctx.primary.inode(ino).is_some() {
+                        ctx.resolve(ino, false, sink);
+                    }
+                }
+                Some(Ver::Old)
+                    if ctx.primary.inode(ino).is_some()
+                        || ctx.primary.extents.contains_key(&ino) =>
+                {
+                    ctx.resolve(ino, false, sink);
+                }
+                Some(Ver::Old) | None => {}
+            }
+        }
+        sink.out.len() - before
+    }
+
+    /// Diffs every filesystem tree of an older generation against the live view.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_generation(
+        &self,
+        b: &BackupRoot,
+        view: &LiveView,
+        opts: &ScanOptions,
+        include_live: bool,
+        alloc: Option<&AllocIndex>,
+        em: &mut Emitter<'_>,
+        sink: &mut Sink,
+    ) -> Result<(), BibFsError> {
+        let gen = b.tree_root_gen;
+        let origin = format!("{GENERATION_PREFIX}{gen}");
+        let stop = || opts.is_cancelled();
+        let live_roots = self.fs.roots();
+        let old_roots = match self.fs.load_root_tree(
+            RootPtr {
+                bytenr: b.tree_root,
+                level: b.tree_root_level,
+                generation: Some(gen),
+            },
+            &stop,
+        ) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                em.warn(format!(
+                    "generation {gen}: root tree unreadable ({e}); trying its top-level tree"
+                ));
+                None
+            }
+        };
+        let mut trees: Vec<(u64, crate::structs::RootItem)> = Vec::new();
+        match &old_roots {
+            Some(r) => {
+                for t in r.fs_trees() {
+                    if r.is_history_snapshot(t) {
+                        continue;
+                    }
+                    if let Some(item) = r.item(t) {
+                        trees.push((t, *item));
+                    }
+                }
+            }
+            None => trees.push((
+                objectid::FS_TREE,
+                crate::structs::RootItem {
+                    generation: b.fs_root_gen,
+                    bytenr: b.fs_root,
+                    level: b.fs_root_level,
+                    root_dirid: ROOT_DIR_INO,
+                    ..Default::default()
+                },
+            )),
+        }
+        for (tree, item) in trees {
+            opts.check_cancelled()?;
+            let live = view.trees.get(&tree);
+            let unchanged = live
+                .and_then(|l| l.root)
+                .is_some_and(|r| r.bytenr == item.bytenr && r.generation == item.generation);
+            if unchanged && !include_live {
+                continue;
+            }
+            let old = match self.fs.load_fs_tree(&item, &stop, None) {
+                Ok(d) => d,
+                Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
+                Err(e) => {
+                    em.warn(format!("generation {gen}: tree {tree} unreadable: {e}"));
+                    continue;
+                }
+            };
+            if old.damaged > 0 {
+                em.warn(format!(
+                    "generation {gen}: tree {tree}: {} stale or damaged blocks skipped",
+                    old.damaged
+                ));
+            }
+            let fallback;
+            let mount = match view.mounts.get(&tree) {
+                Some(m) => m,
+                None => {
+                    let link = old_roots.as_ref().and_then(|r| r.refs.get(&tree));
+                    let label = old_roots
+                        .as_ref()
+                        .map(|r| tree_label(r, tree))
+                        .unwrap_or_else(|| tree_label(live_roots, tree));
+                    fallback = self.mount_for(
+                        tree,
+                        &old,
+                        live,
+                        link,
+                        view,
+                        EntrySource::DeletedCheckpoint,
+                        &origin,
+                        label,
+                    );
+                    &fallback
+                }
+            };
+            let ctx = self.ctx(
+                tree,
+                &old,
+                live,
+                mount,
+                EntrySource::DeletedCheckpoint,
+                &origin,
+                alloc,
+            );
+            self.emit_diff(&ctx, include_live, sink);
+        }
+        Ok(())
+    }
+
+    /// Diffs snapshot `snap` against its live source subvolume.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_snapshot(
+        &self,
+        snap: u64,
+        view: &LiveView,
+        opts: &ScanOptions,
+        include_live: bool,
+        alloc: Option<&AllocIndex>,
+        em: &mut Emitter<'_>,
+        sink: &mut Sink,
+    ) -> Result<(), BibFsError> {
+        let roots = self.fs.roots();
+        let Some(item) = roots.item(snap).copied() else {
+            return Err(BibFsError::NotFound(format!("snapshot {snap}")));
+        };
+        let origin = format!("{SNAPSHOT_PREFIX}{snap}");
+        let source = roots
+            .by_uuid(&item.parent_uuid)
+            .filter(|s| view.trees.contains_key(s) && *s != snap);
+        let live = source.and_then(|s| view.trees.get(&s));
+        if let (Some(l), false) = (live.and_then(|l| l.root), include_live) {
+            if l.bytenr == item.bytenr {
+                return Ok(());
+            }
+        }
+        let stop = || opts.is_cancelled();
+        let data = match self.fs.load_fs_tree(&item, &stop, None) {
+            Ok(d) => d,
+            Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
+            Err(e) => {
+                em.warn(format!("snapshot {snap} unreadable: {e}"));
+                return Ok(());
+            }
+        };
+        let fallback;
+        let (tree, mount) = match source.and_then(|s| view.mounts.get(&s).map(|m| (s, m))) {
+            Some(x) => x,
+            None => {
+                fallback = self.mount_for(
+                    snap,
+                    &data,
+                    None,
+                    roots.refs.get(&snap),
+                    view,
+                    EntrySource::DeletedSnapshot,
+                    &origin,
+                    tree_label(roots, snap),
+                );
+                (snap, &fallback)
+            }
+        };
+        let ctx = self.ctx(
+            tree,
+            &data,
+            live,
+            mount,
+            EntrySource::DeletedSnapshot,
+            &origin,
+            alloc,
+        );
+        self.emit_diff(&ctx, include_live, sink);
+        Ok(())
+    }
+
+    /// Tier 2: sweeps for orphaned leaves and emits what they describe.
+    fn scan_orphans(
+        &self,
+        view: &LiveView,
+        opts: &ScanOptions,
+        alloc: Option<&AllocIndex>,
+        em: &mut Emitter<'_>,
+        sink: &mut Sink,
+    ) -> Result<(), BibFsError> {
+        let fs = &self.fs;
+        let roots = fs.roots();
+        let dev = fs.dev();
+        let stop = || opts.is_cancelled();
+        // Blocks reachable from any current tree are not orphans.
+        let mut live = view.leaves.clone();
+        let reader = fs.reader();
+        for t in roots.fs_trees() {
+            if view.trees.contains_key(&t) {
+                continue;
+            }
+            if let Some(item) = roots.item(t) {
+                reader.record_blocks(
+                    RootPtr {
+                        bytenr: item.bytenr,
+                        level: item.level,
+                        generation: Some(item.generation),
+                    },
+                    &mut live,
+                    &stop,
+                );
+            }
+        }
+        let map = fs.chunk_map();
+        let dev_len = dev.len();
+        // DeepMetadata reads only metadata and system chunks; FullWithCarve reads the
+        // whole device, including unallocated space left by deleted (balanced) chunks.
+        let ranges = if opts.mode == ScanMode::FullWithCarve {
+            vec![PhysRange {
+                phys: 0,
+                len: dev_len,
+            }]
+        } else {
+            map.stripe_extents(chunk_type::METADATA | chunk_type::SYSTEM)
+        };
+        let ranges = normalize_ranges(ranges, dev_len);
+        let phase = "orphaned leaves";
+        let mut last_report = 0u64;
+        let res = {
+            let mut progress = |done: u64, total: u64| {
+                if done - last_report >= 64 << 20 || done == total {
+                    last_report = done;
+                    em.progress(phase, done, total);
+                }
+            };
+            sweep(
+                dev.as_ref(),
+                fs.node_check(),
+                fs.superblock().sectorsize,
+                &ranges,
+                &live,
+                &stop,
+                &mut progress,
+            )?
+        };
+        if res.read_errors > 0 {
+            em.warn(format!(
+                "orphan sweep: {} unreadable regions skipped",
+                res.read_errors
+            ));
+        }
+        for (tree, data) in &res.trees {
+            opts.check_cancelled()?;
+            if roots.is_history_snapshot(*tree) {
+                continue;
+            }
+            let live_data = view.trees.get(tree);
+            let fallback;
+            let mount = match view.mounts.get(tree) {
+                Some(m) => m,
+                None => {
+                    fallback = Mount {
+                        path: format!("{ORPHAN_DIR}/{}", tree_label(roots, *tree)),
+                        id: None,
+                        chain: Vec::new(),
+                        label: tree_label(roots, *tree),
+                    };
+                    &fallback
+                }
+            };
+            let ctx = self.ctx(
+                *tree,
+                data,
+                live_data,
+                mount,
+                EntrySource::DeletedOrphan,
+                "orphan",
+                alloc,
+            );
+            self.emit_diff(&ctx, false, sink);
+        }
+        Ok(())
+    }
+
+    fn parse_target(&self, h: &str) -> Result<Target, BibFsError> {
+        let nf = || BibFsError::NotFound(format!("history point {h:?}"));
+        if let Some(g) = h.strip_prefix(GENERATION_PREFIX) {
+            let g: u64 = g.parse().map_err(|_| nf())?;
+            if g == self.fs.generation() {
+                return Ok(Target::Live);
+            }
+            return self
+                .fs
+                .backup_roots()
+                .into_iter()
+                .find(|b| b.tree_root_gen == g)
+                .map(Target::Generation)
+                .ok_or_else(nf);
+        }
+        if let Some(s) = h.strip_prefix(SNAPSHOT_PREFIX) {
+            let s: u64 = s.parse().map_err(|_| nf())?;
+            if self
+                .fs
+                .roots()
+                .item(s)
+                .is_some_and(|r| r.is_snapshot() && objectid::is_fs_tree(s))
+            {
+                return Ok(Target::Snapshot(s));
+            }
+        }
+        Err(nf())
+    }
+
+    fn snapshot_ids(&self) -> Vec<u64> {
+        let roots = self.fs.roots();
+        let mut v: Vec<(u64, u64)> = roots
+            .fs_trees()
+            .into_iter()
+            .filter_map(|t| {
+                let r = roots.item(t)?;
+                r.is_snapshot().then_some((r.otransid.max(r.generation), t))
+            })
+            .collect();
+        v.sort_unstable();
+        v.into_iter().map(|(_, t)| t).collect()
+    }
+
+    fn generation_timestamp(&self, roots: &RootTree) -> Option<i64> {
+        roots
+            .fs_trees()
+            .into_iter()
+            .filter_map(|t| roots.item(t)?.ctime.to_ms())
+            .max()
+    }
+
+    /// Decoded content of one compressed extent, cached for sequential reads.
+    fn extent_bytes(
+        &self,
+        disk_bytenr: u64,
+        disk_len: u64,
+        ram: u64,
+        comp: u8,
+    ) -> Result<Arc<Vec<u8>>, BibFsError> {
+        if let Ok(guard) = self.cache.lock() {
+            if let Some((b, l, data)) = guard.as_ref() {
+                if *b == disk_bytenr && *l == disk_len {
+                    return Ok(Arc::clone(data));
+                }
+            }
+        }
+        if disk_len > MAX_DISK_EXTENT {
+            return Err(BibFsError::LimitExceeded(format!(
+                "compressed extent of {disk_len} bytes"
+            )));
+        }
+        let ranges = self
+            .fs
+            .chunk_map()
+            .map_range(disk_bytenr, disk_len)
+            .ok_or_else(|| BibFsError::Corrupt(format!("extent {disk_bytenr} is not mapped")))?;
+        let mut raw = Vec::with_capacity(disk_len as usize);
+        for r in ranges {
+            let mut part = vec![0u8; r.len as usize];
+            self.fs.dev().read_exact_at(r.phys, &mut part)?;
+            raw.extend_from_slice(&part);
+        }
+        let decoded = decompress(
+            Compression::from_raw(comp),
+            &raw,
+            usize::try_from(ram).unwrap_or(usize::MAX),
+            self.fs.superblock().sectorsize,
+        );
+        let data = Arc::new(decoded.data);
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = Some((disk_bytenr, disk_len, Arc::clone(&data)));
+        }
+        Ok(data)
+    }
+
+    fn read_decoded(
+        &self,
+        entry: &FsEntry,
+        decode: &[Value],
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, BibFsError> {
+        let size = entry.size;
+        if offset >= size {
+            return Ok(0);
+        }
+        let end = offset.saturating_add(buf.len() as u64).min(size);
+        let total = usize::try_from(end - offset).unwrap_or(0);
+        let Some(buf) = buf.get_mut(..total) else {
+            return Ok(0);
+        };
+        buf.fill(0);
+        let bad = || BibFsError::Corrupt("malformed extent description in fs_meta".into());
+        let num = |v: &Value, i: usize| v.get(i).and_then(Value::as_u64);
+        let sector = self.fs.superblock().sectorsize;
+        for ext in decode {
+            let kind = ext.get(0).and_then(Value::as_str).ok_or_else(bad)?;
+            let fo = num(ext, 1).ok_or_else(bad)?;
+            if fo >= end {
+                continue;
+            }
+            match kind {
+                "i" => {
+                    let ram = num(ext, 2).ok_or_else(bad)?;
+                    let comp = num(ext, 3).ok_or_else(bad)?;
+                    let raw = ext
+                        .get(4)
+                        .and_then(Value::as_str)
+                        .and_then(from_hex)
+                        .ok_or_else(bad)?;
+                    let data = if comp == 0 {
+                        raw
+                    } else {
+                        decompress(
+                            Compression::from_raw(comp as u8),
+                            &raw,
+                            usize::try_from(ram).unwrap_or(0),
+                            sector,
+                        )
+                        .data
+                    };
+                    copy_part(&data, 0, fo, offset, end, buf);
+                }
+                "r" => {
+                    let db = num(ext, 2).ok_or_else(bad)?;
+                    let dnb = num(ext, 3).ok_or_else(bad)?;
+                    let off = num(ext, 4).ok_or_else(bad)?;
+                    let nb = num(ext, 5).ok_or_else(bad)?;
+                    let ram = num(ext, 6).ok_or_else(bad)?;
+                    let comp = num(ext, 7).ok_or_else(bad)?;
+                    let ext_end = fo.saturating_add(nb);
+                    if ext_end <= offset || db == 0 {
+                        continue;
+                    }
+                    if comp == 0 {
+                        let s = fo.max(offset);
+                        let e = ext_end.min(end);
+                        if s >= e {
+                            continue;
+                        }
+                        let logical = db
+                            .checked_add(off)
+                            .and_then(|x| x.checked_add(s - fo))
+                            .ok_or_else(bad)?;
+                        let Some(ranges) = self.fs.chunk_map().map_range(logical, e - s) else {
+                            continue;
+                        };
+                        let mut dst = usize::try_from(s - offset).unwrap_or(usize::MAX);
+                        for r in ranges {
+                            let n = usize::try_from(r.len).unwrap_or(0);
+                            if let Some(part) = buf.get_mut(dst..dst.saturating_add(n)) {
+                                self.fs.dev().read_exact_at(r.phys, part)?;
+                            }
+                            dst = dst.saturating_add(n);
+                        }
+                    } else {
+                        let data = self.extent_bytes(db, dnb, ram, comp as u8)?;
+                        let visible = data
+                            .get(usize::try_from(off).unwrap_or(usize::MAX)..)
+                            .unwrap_or_default();
+                        let visible = visible
+                            .get(..usize::try_from(nb).unwrap_or(usize::MAX).min(visible.len()))
+                            .unwrap_or_default();
+                        copy_part(visible, 0, fo, offset, end, buf);
+                    }
+                }
+                _ => return Err(bad()),
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// Copies the part of `data` (file bytes starting at `fo + skip`) that overlaps the
+/// read window `[offset, end)` into `buf` (which starts at `offset`).
+fn copy_part(data: &[u8], skip: u64, fo: u64, offset: u64, end: u64, buf: &mut [u8]) {
+    let start = fo.saturating_add(skip);
+    let data_end = start.saturating_add(data.len() as u64);
+    let s = start.max(offset);
+    let e = data_end.min(end);
+    if s >= e {
+        return;
+    }
+    let (Ok(src_s), Ok(dst_s), Ok(n)) = (
+        usize::try_from(s - start),
+        usize::try_from(s - offset),
+        usize::try_from(e - s),
+    ) else {
+        return;
+    };
+    if let (Some(dst), Some(src)) = (
+        buf.get_mut(dst_s..dst_s.saturating_add(n)),
+        data.get(src_s..src_s.saturating_add(n)),
+    ) {
+        dst.copy_from_slice(src);
+    }
+}
+
+impl MountedFs for BtrfsMounted {
+    fn info(&self) -> ProbeResult {
+        self.info.clone()
+    }
+
+    fn unlock(&mut self, _creds: &UnlockCredentials) -> Result<(), BibFsError> {
+        Ok(())
+    }
+
+    fn history_points(&self) -> Result<Vec<HistoryPoint>, BibFsError> {
+        let fs = &self.fs;
+        let mut out = Vec::new();
+        let cur = fs.generation();
+        out.push(HistoryPoint {
+            id: format!("{GENERATION_PREFIX}{cur}"),
+            kind: HistoryKind::Generation,
+            label: format!("Generation {cur} (current)"),
+            sequence: cur,
+            timestamp: self.generation_timestamp(fs.roots()),
+            entry_count: None,
+        });
+        for b in fs.backup_roots() {
+            let ptr = RootPtr {
+                bytenr: b.tree_root,
+                level: b.tree_root_level,
+                generation: Some(b.tree_root_gen),
+            };
+            let timestamp = fs
+                .load_root_tree(ptr, &|| false)
+                .ok()
+                .and_then(|r| self.generation_timestamp(&r));
+            out.push(HistoryPoint {
+                id: format!("{GENERATION_PREFIX}{}", b.tree_root_gen),
+                kind: HistoryKind::Generation,
+                label: format!("Generation {} (superblock backup root)", b.tree_root_gen),
+                sequence: b.tree_root_gen,
+                timestamp,
+                entry_count: None,
+            });
+        }
+        let roots = fs.roots();
+        for t in self.snapshot_ids() {
+            let Some(r) = roots.item(t) else {
+                continue;
+            };
+            let name = roots.name_of(t).unwrap_or_else(|| format!("subvol-{t}"));
+            let src = roots
+                .by_uuid(&r.parent_uuid)
+                .map(|s| {
+                    if s == objectid::FS_TREE {
+                        "top level".to_string()
+                    } else {
+                        roots.name_of(s).unwrap_or_else(|| format!("subvol-{s}"))
+                    }
+                })
+                .unwrap_or_else(|| "a deleted subvolume".into());
+            out.push(HistoryPoint {
+                id: format!("{SNAPSHOT_PREFIX}{t}"),
+                kind: HistoryKind::Snapshot,
+                label: format!(
+                    "Snapshot {name} of {src}{}",
+                    if r.is_readonly() { " (read-only)" } else { "" }
+                ),
+                sequence: r.otransid.max(1),
+                timestamp: r.otime.to_ms(),
+                entry_count: None,
+            });
+        }
+        out.sort_by(|a, b| (a.sequence, &a.id).cmp(&(b.sequence, &b.id)));
+        Ok(out)
+    }
+
+    fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
+        let target = match &opts.history_id {
+            None => Target::Live,
+            Some(h) => self.parse_target(h)?,
+        };
+        let mut em = Emitter { emit, found: 0 };
+        for w in self.fs.warnings() {
+            em.warn(w.clone());
+        }
+        if opts.history_id.is_none() && opts.mode != ScanMode::FastOnly {
+            let points = self.history_points()?;
+            (em.emit)(ScanEvent::HistoryPoints(points));
+        }
+        let deep = opts.mode != ScanMode::FastOnly;
+        em.phase("live tree");
+        let view = self.live_view(opts, &mut em, matches!(target, Target::Live) && deep)?;
+        let mut sink = Sink::default();
+        let needs_alloc = deep || !matches!(target, Target::Live);
+        let alloc = if needs_alloc {
+            match self.alloc() {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    em.warn(format!(
+                        "extent tree unreadable, recovery health unknown: {e}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let alloc = alloc.as_deref();
+        match target {
+            Target::Live => {
+                if opts.include_live {
+                    self.emit_live(&view, &mut sink);
+                }
+                em.flush(&mut sink, opts)?;
+                em.progress("live tree", em.found, 0);
+                if deep {
+                    for b in self.fs.backup_roots() {
+                        opts.check_cancelled()?;
+                        em.phase(&format!("generation {}", b.tree_root_gen));
+                        self.scan_generation(&b, &view, opts, false, alloc, &mut em, &mut sink)?;
+                        em.flush(&mut sink, opts)?;
+                    }
+                    for s in self.snapshot_ids().into_iter().rev() {
+                        if !self.fs.roots().is_history_snapshot(s) {
+                            continue;
+                        }
+                        opts.check_cancelled()?;
+                        em.phase(&format!("snapshot {s}"));
+                        self.scan_snapshot(s, &view, opts, false, alloc, &mut em, &mut sink)?;
+                        em.flush(&mut sink, opts)?;
+                    }
+                    em.phase("orphaned leaves");
+                    self.scan_orphans(&view, opts, alloc, &mut em, &mut sink)?;
+                    em.flush(&mut sink, opts)?;
+                }
+            }
+            Target::Generation(b) => {
+                em.phase(&format!("generation {}", b.tree_root_gen));
+                self.scan_generation(
+                    &b,
+                    &view,
+                    opts,
+                    opts.include_live,
+                    alloc,
+                    &mut em,
+                    &mut sink,
+                )?;
+                em.flush(&mut sink, opts)?;
+            }
+            Target::Snapshot(s) => {
+                em.phase(&format!("snapshot {s}"));
+                self.scan_snapshot(s, &view, opts, opts.include_live, alloc, &mut em, &mut sink)?;
+                em.flush(&mut sink, opts)?;
+            }
+        }
+        em.progress("done", em.found, em.found);
+        Ok(())
+    }
+
+    fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
+        match self.alloc() {
+            Ok(a) => Ok(Some(Box::new(SharedBitmap(a)))),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn read_entry_at(
+        &self,
+        entry: &FsEntry,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, BibFsError> {
+        if entry.kind == EntryKind::Directory {
+            return Err(BibFsError::InvalidArgument(
+                "directories have no content".into(),
+            ));
+        }
+        if entry.fs_meta.get("encrypted").and_then(Value::as_bool) == Some(true) {
+            return Err(BibFsError::Unsupported(format!(
+                "{} uses Btrfs extent encryption",
+                entry.path
+            )));
+        }
+        if let Some(decode) = entry.fs_meta.get("decode").and_then(Value::as_array) {
+            return self.read_decoded(entry, decode, offset, buf);
+        }
+        Ok(read_from_extents(
+            self.fs.dev().as_ref(),
+            &entry.extents,
+            entry.size,
+            offset,
+            buf,
+        )?)
+    }
+
+    fn read_raw_bytes(&self, phys_offset: u64, buf: &mut [u8]) -> Result<usize, BibFsError> {
+        Ok(self.fs.dev().read_at(phys_offset, buf)?)
+    }
+}
+
+/// The allocation bitmap shared with the engine.
+struct SharedBitmap(Arc<AllocIndex>);
+
+impl AllocationBitmap for SharedBitmap {
+    fn block_size(&self) -> u32 {
+        self.0.bitmap().block_size()
+    }
+
+    fn is_range_allocated(&self, phys_offset: u64, len: u64) -> RecoveryHealth {
+        self.0.bitmap().is_range_allocated(phys_offset, len)
+    }
+}

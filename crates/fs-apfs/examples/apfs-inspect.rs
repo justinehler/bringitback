@@ -1,7 +1,8 @@
 //! Minimal read-only inspector: `cargo run -p fs-apfs --example apfs-inspect -- IMAGE [PATH]`.
 //!
-//! Prints the container checkpoints and volumes, then lists the directory tree (or the
-//! given path) of every readable volume.
+//! Prints the container checkpoints and volumes (with their snapshots), then lists the
+//! directory tree (or the given path) of every readable volume. Encrypted volumes are
+//! unlocked with the password in `$BIB_APFS_PASSWORD`, if set.
 
 use fs_apfs::{ApfsContainer, ApfsVolume, FileBlockDevice, Walk};
 
@@ -24,7 +25,7 @@ fn walk(vol: &ApfsVolume, dir: u64, prefix: &str, depth: usize) -> fs_apfs::Resu
                 } else {
                     ""
                 };
-                println!("{path}  [{} bytes]{comp}", i.size());
+                println!("{path}  [{} bytes]{comp}", i.logical_size());
             }
             None => println!("{path}  [missing inode {}]", e.file_id),
         }
@@ -62,6 +63,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
+        let vol = match std::env::var("BIB_APFS_PASSWORD") {
+            Ok(pw) if vol.is_encrypted() => {
+                match container.unlock_volume(&vol.uuid(), &pw, false) {
+                    Ok(()) => println!("unlocked volume {:?}", vol.name()),
+                    Err(e) => println!("cannot unlock volume {:?}: {e}", vol.name()),
+                }
+                vol.reopen()
+            }
+            _ => vol,
+        };
         let sb = vol.superblock();
         println!(
             "volume {:?} role {:#x} files {} dirs {} encrypted {} case-insensitive {}",
@@ -72,6 +83,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             vol.is_encrypted(),
             vol.is_case_insensitive()
         );
+        for snap in vol.snapshot_list().unwrap_or_default() {
+            println!("  snapshot {:?} at xid {}", snap.name, snap.xid);
+        }
+        if let Err(e) = vol.fs_tree() {
+            println!("  tree unavailable: {e}");
+        }
         if let Some(p) = &path {
             match vol.resolve_path(p)? {
                 Some(i) => println!("{p}: {i:#?}"),

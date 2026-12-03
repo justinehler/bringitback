@@ -1,0 +1,30 @@
+[package]
+name = "bib-cli"
+description = "BringItBack command-line recovery tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bib"
+path = "src/main.rs"
+
+[dependencies]
+bib-engine = { path = "../bib-engine" }
+bib-fs.workspace = true
+bib-io.workspace = true
+bib-partitions.workspace = true
+clap = { version = "4.5", features = ["derive", "env"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+apfs-testgen.workspace = true
+sha2.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

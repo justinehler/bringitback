@@ -1,0 +1,844 @@
+//! The progressive scan orchestrator.
+//!
+//! [`Scanner::run`] scans one target (a partition or the whole device) of a [`Source`]:
+//!
+//! 1. probes and opens the filesystem, unlocking it when credentials are given;
+//! 2. runs the driver's metadata scan **and** `bib-carver` signature carving at the same
+//!    time on two threads, so raw hits show up early (DMDE-style) while the directory
+//!    tree is still being rebuilt;
+//! 3. stores everything in the [`ScanSession`] as it arrives and streams
+//!    [`EngineEvent`]s to the caller;
+//! 4. indexes the extents of every recovered file and flags carved hits that overlap
+//!    them ([`CarvedInfo::overlaps_known_extent`](crate::session::CarvedInfo)); a final
+//!    pass re-checks every hit against the complete index, so the deduplicated view is
+//!    exact once the scan completes.
+//!
+//! Scans are resumable: the metadata pass is idempotent (entries already stored are
+//! skipped) and carving restarts from the last saved checkpoint.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bib_carver::{
+    CarveConfig, CarveProgress, CarveSummary, CarvedFile, Carver, ExtentIndex, ExtentRange,
+    FileCategory,
+};
+use bib_fs::{
+    score_extents, AllocationBitmap, BibFsError, DriverRegistry, HistoryPoint, MountedFs,
+    ProbeResult, RecoveryHealth, ScanEvent, ScanOptions, UnlockCredentials,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::devices::{open_volume, Source, Target, TargetSpec};
+use crate::error::{EngineError, Result};
+use crate::session::{ScanMeta, ScanSession, SessionEntry};
+use crate::util::now_ms;
+
+/// How deep a scan goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanMode {
+    /// Live tree plus deleted entries current metadata still describes. Seconds.
+    #[default]
+    FastOnly,
+    /// Adds history (checkpoints, snapshots, journals) and orphaned metadata.
+    DeepMetadata,
+    /// Deep metadata plus signature carving of the whole target.
+    FullWithCarve,
+    /// Signature carving only (no filesystem needed).
+    CarveOnly,
+}
+
+impl ScanMode {
+    /// The driver scan mode, or `None` when no metadata pass runs.
+    pub fn metadata_mode(self) -> Option<bib_fs::ScanMode> {
+        match self {
+            ScanMode::FastOnly => Some(bib_fs::ScanMode::FastOnly),
+            ScanMode::DeepMetadata => Some(bib_fs::ScanMode::DeepMetadata),
+            ScanMode::FullWithCarve => Some(bib_fs::ScanMode::FullWithCarve),
+            ScanMode::CarveOnly => None,
+        }
+    }
+
+    /// `true` when the mode includes signature carving.
+    pub fn carves(self) -> bool {
+        matches!(self, ScanMode::FullWithCarve | ScanMode::CarveOnly)
+    }
+
+    fn metadata_rank(self) -> u8 {
+        match self {
+            ScanMode::CarveOnly => 0,
+            ScanMode::FastOnly => 1,
+            ScanMode::DeepMetadata => 2,
+            ScanMode::FullWithCarve => 3,
+        }
+    }
+
+    /// Parses `fast`, `deep`, `full` or `carve` (or the serde names).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fast" | "fast_only" | "quick" => Some(ScanMode::FastOnly),
+            "deep" | "deep_metadata" => Some(ScanMode::DeepMetadata),
+            "full" | "full_with_carve" => Some(ScanMode::FullWithCarve),
+            "carve" | "carve_only" | "raw" => Some(ScanMode::CarveOnly),
+            _ => None,
+        }
+    }
+
+    /// Short name (`fast`, `deep`, `full`, `carve`).
+    pub fn short_name(self) -> &'static str {
+        match self {
+            ScanMode::FastOnly => "fast",
+            ScanMode::DeepMetadata => "deep",
+            ScanMode::FullWithCarve => "full",
+            ScanMode::CarveOnly => "carve",
+        }
+    }
+}
+
+/// State of a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanStatus {
+    /// In progress (or interrupted without a clean stop).
+    Running,
+    /// Everything requested was scanned.
+    Completed,
+    /// Stopped by the user; resumable.
+    Cancelled,
+    /// Stopped by an error; what was found is kept and the scan is resumable.
+    Failed,
+}
+
+/// Which part of the source to scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetChoice {
+    /// The first partition with a recognized filesystem, else the whole device.
+    #[default]
+    Auto,
+    /// The whole device (superfloppy, bare volume image, raw carving).
+    WholeDevice,
+    /// One partition (1-based number from the partition table).
+    Partition(u32),
+}
+
+/// What to scan and how.
+#[derive(Debug, Clone)]
+pub struct ScanConfig {
+    /// Target selection.
+    pub target: TargetChoice,
+    /// Depth.
+    pub mode: ScanMode,
+    /// Password or recovery key for encrypted volumes.
+    pub credentials: Option<UnlockCredentials>,
+    /// Scan this history point instead of the current state.
+    pub history_id: Option<String>,
+    /// Cooperative cancellation.
+    pub stop_flag: Arc<AtomicBool>,
+    /// Also carve plain text (noisy; off by default).
+    pub carve_text: bool,
+}
+
+impl Default for ScanConfig {
+    fn default() -> Self {
+        Self {
+            target: TargetChoice::Auto,
+            mode: ScanMode::FastOnly,
+            credentials: None,
+            history_id: None,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            carve_text: false,
+        }
+    }
+}
+
+/// Progress of one phase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanProgress {
+    /// `carving`, or the driver's phase name.
+    pub phase: String,
+    /// Work done (bytes for carving).
+    pub bytes_done: u64,
+    /// Total work (`0` if unknown).
+    pub bytes_total: u64,
+    /// Filesystem entries stored so far in this run.
+    pub entries_found: u64,
+    /// Carved hits stored so far in this run.
+    pub carved_found: u64,
+}
+
+/// What a scan is about to do.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScanStart {
+    /// Scanned target.
+    pub target: TargetSpec,
+    /// Filesystem found on it.
+    pub filesystem: Option<ProbeResult>,
+    /// Requested mode.
+    pub mode: ScanMode,
+    /// `true` when continuing an earlier scan of this session.
+    pub resumed: bool,
+    /// A metadata pass will run.
+    pub metadata: bool,
+    /// Carving will run, starting at this target offset.
+    pub carve_from: Option<u64>,
+}
+
+/// The result of [`Scanner::run`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScanSummary {
+    /// Final state.
+    pub status: ScanStatus,
+    /// Requested mode.
+    pub mode: ScanMode,
+    /// Scanned target.
+    pub target: TargetSpec,
+    /// Filesystem found on it.
+    pub filesystem: Option<ProbeResult>,
+    /// Filesystem entries stored in this run.
+    pub entries_found: u64,
+    /// Of which deleted.
+    pub deleted_found: u64,
+    /// Carved hits stored in this run.
+    pub carved_found: u64,
+    /// Carved hits in the session overlapping recovered files.
+    pub carved_duplicates: u64,
+    /// Warnings in this run.
+    pub warnings: u64,
+    /// Bytes carved in this run.
+    pub carve_bytes_scanned: u64,
+    /// Unreadable bytes met while carving.
+    pub unreadable_bytes: u64,
+    /// Wall time in milliseconds.
+    pub elapsed_ms: u64,
+    /// `true` when an earlier scan of this session was continued.
+    pub resumed: bool,
+    /// Why the scan failed, if it did.
+    pub error: Option<String>,
+    /// Session file, unless in memory.
+    pub session_path: Option<String>,
+}
+
+/// Streaming output of [`Scanner::run`]. Serialized as `{"type": ..., "data": ...}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum EngineEvent {
+    /// The target was opened and work is about to start.
+    Started(ScanStart),
+    /// A phase started (`carving`, or a driver phase such as `live tree`).
+    PhaseChanged {
+        /// Phase name.
+        phase: String,
+    },
+    /// Progress of a phase.
+    Progress(ScanProgress),
+    /// Filesystem entries just stored (session ids).
+    EntriesBatch(Vec<SessionEntry>),
+    /// Carved hits just stored, or re-checked against recovered extents (upsert by id).
+    CarvedBatch(Vec<SessionEntry>),
+    /// History points of the volume.
+    HistoryPoints(Vec<HistoryPoint>),
+    /// A non-fatal problem.
+    Warning(String),
+    /// The scan ended (also on cancellation and failure).
+    Completed(ScanSummary),
+}
+
+/// Runs scans with a set of filesystem drivers.
+#[derive(Debug, Clone, Default)]
+pub struct Scanner {
+    registry: DriverRegistry,
+}
+
+enum Msg {
+    Fs(ScanEvent),
+    FsDone(std::result::Result<(), BibFsError>),
+    Hit(CarvedFile),
+    Carve(CarveProgress),
+    CarveDone(std::result::Result<CarveSummary, String>),
+}
+
+/// Carved hits are written in batches of this size.
+const CARVE_BATCH: usize = 128;
+/// Minimum interval between carving checkpoint writes.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(1);
+
+struct RunState<'a> {
+    session: &'a mut ScanSession,
+    emit: &'a mut dyn FnMut(EngineEvent),
+    bitmap: Option<Box<dyn AllocationBitmap>>,
+    index: ExtentIndex,
+    pending: Vec<ExtentRange>,
+    hits: Vec<CarvedFile>,
+    entries: u64,
+    deleted: u64,
+    carved: u64,
+    warnings: u64,
+    carve_start: u64,
+    carve_total: u64,
+    carve_scanned: u64,
+    last_checkpoint: Instant,
+}
+
+impl RunState<'_> {
+    fn warn(&mut self, w: String) -> Result<()> {
+        self.session.add_warning(&w)?;
+        self.warnings += 1;
+        (self.emit)(EngineEvent::Warning(w));
+        Ok(())
+    }
+
+    fn merge_pending(&mut self, force: bool) {
+        if !self.pending.is_empty()
+            && (force || self.pending.len() >= 4096usize.max(self.index.len() / 4))
+        {
+            self.index.extend(self.pending.drain(..));
+        }
+    }
+
+    fn flush_hits(&mut self) -> Result<()> {
+        if self.hits.is_empty() {
+            return Ok(());
+        }
+        self.merge_pending(self.index.is_empty());
+        let batch: Vec<(CarvedFile, u64)> = self
+            .hits
+            .drain(..)
+            .map(|h| {
+                let o = self.index.overlap_bytes(h.offset, h.size);
+                (h, o)
+            })
+            .collect();
+        let stored = self.session.insert_carved(&batch)?;
+        self.carved += stored.iter().filter(|e| e.carved.is_some()).count() as u64;
+        if !stored.is_empty() {
+            (self.emit)(EngineEvent::CarvedBatch(stored));
+        }
+        Ok(())
+    }
+
+    fn progress(&mut self, phase: String, done: u64, total: u64) {
+        (self.emit)(EngineEvent::Progress(ScanProgress {
+            phase,
+            bytes_done: done,
+            bytes_total: total,
+            entries_found: self.entries,
+            carved_found: self.carved,
+        }));
+    }
+
+    fn handle(&mut self, msg: Msg, out: &mut Outcome) -> Result<()> {
+        match msg {
+            Msg::Fs(ScanEvent::EntriesBatch(mut batch)) => {
+                for e in &mut batch {
+                    if e.deleted && e.health == RecoveryHealth::Unknown {
+                        if let Some(b) = &self.bitmap {
+                            e.health = score_extents(b.as_ref(), &e.extents);
+                        }
+                    }
+                    self.pending.extend(
+                        e.extents
+                            .iter()
+                            .filter_map(|x| Some(ExtentRange::new(x.phys_offset?, x.len))),
+                    );
+                }
+                self.merge_pending(false);
+                let stored = self.session.insert_fs_entries(&batch)?;
+                self.entries += stored.len() as u64;
+                self.deleted += stored.iter().filter(|e| e.deleted).count() as u64;
+                if !stored.is_empty() {
+                    (self.emit)(EngineEvent::EntriesBatch(stored));
+                }
+            }
+            Msg::Fs(ScanEvent::PhaseChanged { phase }) => {
+                (self.emit)(EngineEvent::PhaseChanged { phase });
+            }
+            Msg::Fs(ScanEvent::Progress {
+                phase,
+                bytes_done,
+                bytes_total,
+                ..
+            }) => self.progress(phase, bytes_done, bytes_total),
+            Msg::Fs(ScanEvent::HistoryPoints(points)) => {
+                self.session.add_history_points(&points)?;
+                (self.emit)(EngineEvent::HistoryPoints(points));
+            }
+            Msg::Fs(ScanEvent::Warning(w)) => self.warn(w)?,
+            Msg::FsDone(r) => out.metadata = Some(r),
+            Msg::Hit(h) => {
+                self.hits.push(h);
+                if self.hits.len() >= CARVE_BATCH {
+                    self.flush_hits()?;
+                }
+            }
+            Msg::Carve(p) => {
+                self.flush_hits()?;
+                self.carve_scanned = p.bytes_scanned;
+                let pos = self.carve_start.saturating_add(p.bytes_scanned);
+                if self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY {
+                    self.session.set_carve_checkpoint(pos, self.carve_total)?;
+                    self.last_checkpoint = Instant::now();
+                }
+                self.progress("carving".into(), pos, self.carve_total);
+            }
+            Msg::CarveDone(r) => {
+                self.flush_hits()?;
+                if let Ok(s) = &r {
+                    self.carve_scanned = s.bytes_scanned;
+                    self.session.set_carve_checkpoint(
+                        self.carve_start.saturating_add(s.bytes_scanned),
+                        self.carve_total,
+                    )?;
+                }
+                out.carve = Some(r);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Outcome {
+    metadata: Option<std::result::Result<(), BibFsError>>,
+    carve: Option<std::result::Result<CarveSummary, String>>,
+}
+
+impl Scanner {
+    /// A scanner using `registry`'s drivers.
+    pub fn new(registry: DriverRegistry) -> Self {
+        Self { registry }
+    }
+
+    /// A scanner with every built-in driver.
+    pub fn with_default_drivers() -> Self {
+        Self::new(crate::default_registry())
+    }
+
+    /// The drivers in use.
+    pub fn registry(&self) -> &DriverRegistry {
+        &self.registry
+    }
+
+    fn resolve_target(
+        &self,
+        source: &Source,
+        config: &ScanConfig,
+        existing: Option<&ScanMeta>,
+    ) -> Result<Target> {
+        if let Some(m) = existing {
+            if m.source_size != source.len() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "this session belongs to a {}-byte source, not this {}-byte one",
+                    m.source_size,
+                    source.len()
+                )));
+            }
+            match config.target {
+                TargetChoice::Partition(n) if Some(n) != m.target.partition => {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "this session scanned {}, not partition {n}",
+                        describe_target(&m.target)
+                    )))
+                }
+                TargetChoice::WholeDevice if m.target.partition.is_some() => {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "this session scanned {}, not the whole device",
+                        describe_target(&m.target)
+                    )))
+                }
+                _ => {}
+            }
+            if m.history_id != config.history_id {
+                return Err(EngineError::InvalidArgument(
+                    "this session scanned a different history point".into(),
+                ));
+            }
+            let t = source.target(m.target.partition)?;
+            if t.spec != m.target {
+                return Err(EngineError::InvalidArgument(format!(
+                    "{} no longer matches the session (partition table changed?)",
+                    describe_target(&m.target)
+                )));
+            }
+            return Ok(t);
+        }
+        match config.target {
+            TargetChoice::Auto => Ok(source.auto_target(&self.registry)?.0),
+            TargetChoice::WholeDevice => source.target(None),
+            TargetChoice::Partition(n) => source.target(Some(n)),
+        }
+    }
+
+    /// Scans `source` as configured, storing results in `session` and streaming events
+    /// to `emit`. Cancellation and scan failures end with an [`EngineEvent::Completed`]
+    /// whose status says so; `Err` is returned only when the scan cannot start (no such
+    /// partition, wrong password, session for another source, ...) or the session
+    /// cannot be written.
+    pub fn run(
+        &self,
+        source: &Source,
+        config: &ScanConfig,
+        session: &mut ScanSession,
+        emit: &mut dyn FnMut(EngineEvent),
+    ) -> Result<ScanSummary> {
+        let started = Instant::now();
+        let existing = session.scan_meta()?;
+        let target = self.resolve_target(source, config, existing.as_ref())?;
+        let resumed = existing.is_some();
+
+        let done_rank = existing
+            .as_ref()
+            .and_then(|m| m.metadata_mode)
+            .map_or(0, ScanMode::metadata_rank);
+        let want_metadata =
+            config.mode.metadata_mode().is_some() && config.mode.metadata_rank() > done_rank;
+        let want_carve = config.mode.carves() && !existing.as_ref().is_some_and(|m| m.carve_done);
+
+        // Probe and open the filesystem (needed for metadata, and for the block size,
+        // volume details and health scoring otherwise).
+        let mut early_warnings: Vec<String> = Vec::new();
+        let best = self.registry.best_match(target.device.as_ref());
+        let mut fs: Option<Box<dyn MountedFs>> = None;
+        match &best {
+            Some(m) => match open_volume(m, Arc::clone(&target.device)) {
+                Ok(f) => fs = Some(f),
+                Err(e) => early_warnings
+                    .push(format!("{} volume could not be opened: {e}", m.result.kind)),
+            },
+            None if want_metadata => early_warnings.push(format!(
+                "no supported filesystem found on {}",
+                describe_target(&target.spec)
+            )),
+            None => {}
+        }
+        if want_metadata && fs.is_none() && !config.mode.carves() {
+            return Err(EngineError::NotFound(format!(
+                "no readable filesystem on {}; scan with carve mode to recover files by signature",
+                describe_target(&target.spec)
+            )));
+        }
+        if let Some(f) = fs.as_mut() {
+            if f.info().encrypted {
+                match &config.credentials {
+                    Some(c) => match f.unlock(c) {
+                        Ok(()) => {}
+                        Err(BibFsError::BadCredentials) => {
+                            return Err(EngineError::Fs(BibFsError::BadCredentials))
+                        }
+                        Err(e) => early_warnings.push(format!("could not unlock the volume: {e}")),
+                    },
+                    None => early_warnings.push(
+                        "the volume is encrypted: file names are listed, but contents need a \
+                         password or recovery key"
+                            .into(),
+                    ),
+                }
+            }
+        }
+        let filesystem = fs
+            .as_ref()
+            .map(|f| f.info())
+            .or_else(|| best.map(|m| m.result));
+        if let Some(info) = &filesystem {
+            session.set_volume(info)?;
+        }
+
+        let now = now_ms();
+        let mut meta = existing.clone().unwrap_or(ScanMeta {
+            source_path: source.origin().display(),
+            source_size: source.len(),
+            target: target.spec,
+            mode: config.mode,
+            history_id: config.history_id.clone(),
+            status: ScanStatus::Running,
+            started_at: now,
+            updated_at: now,
+            finished_at: None,
+            metadata_mode: None,
+            carve_done: false,
+            carve_checkpoint: 0,
+            carve_total: 0,
+            error: None,
+        });
+        meta.mode = config.mode;
+        meta.status = ScanStatus::Running;
+        meta.updated_at = now;
+        meta.finished_at = None;
+        meta.error = None;
+        let run_metadata = want_metadata && fs.is_some();
+        let block_size = filesystem
+            .as_ref()
+            .map(|f| u64::from(f.block_size))
+            .filter(|b| b.is_power_of_two() && *b >= 512 && *b <= 1 << 20)
+            .unwrap_or(512);
+        let carve_start = if want_carve {
+            meta.carve_checkpoint - meta.carve_checkpoint % block_size
+        } else {
+            0
+        };
+        meta.carve_total = target.spec.len_bytes;
+        session.put_scan_meta(&meta)?;
+
+        emit(EngineEvent::Started(ScanStart {
+            target: target.spec,
+            filesystem: filesystem.clone(),
+            mode: config.mode,
+            resumed,
+            metadata: run_metadata,
+            carve_from: want_carve.then_some(carve_start),
+        }));
+
+        let bitmap = match fs.as_ref() {
+            Some(f) if run_metadata => {
+                match catch_unwind(AssertUnwindSafe(|| f.allocation_bitmap())) {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(e)) => {
+                        early_warnings.push(format!("allocation bitmap unavailable: {e}"));
+                        None
+                    }
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+
+        let mut state = RunState {
+            session,
+            emit,
+            bitmap,
+            index: ExtentIndex::default(),
+            pending: Vec::new(),
+            hits: Vec::new(),
+            entries: 0,
+            deleted: 0,
+            carved: 0,
+            warnings: 0,
+            carve_start,
+            carve_total: target.spec.len_bytes,
+            carve_scanned: 0,
+            last_checkpoint: Instant::now(),
+        };
+        for w in early_warnings {
+            state.warn(w)?;
+        }
+        if want_carve && !run_metadata {
+            // Overlaps are judged against files recovered by an earlier pass.
+            let mut ranges = Vec::new();
+            state
+                .session
+                .for_each_extent(&mut |o, l| ranges.push(ExtentRange::new(o, l)))?;
+            state.index.extend(ranges);
+        }
+
+        // Internal stop flag: raised by the caller's flag or by a session write error.
+        let stop = Arc::new(AtomicBool::new(config.stop_flag.load(Ordering::Relaxed)));
+        let mut outcome = Outcome::default();
+        let mut first_error: Option<EngineError> = None;
+        let (tx, rx) = sync_channel::<Msg>(256);
+        std::thread::scope(|s| {
+            if let (true, Some(f)) = (run_metadata, fs.as_deref()) {
+                let tx = tx.clone();
+                let opts = ScanOptions {
+                    mode: config.mode.metadata_mode().unwrap_or_default(),
+                    include_live: true,
+                    history_id: config.history_id.clone(),
+                    stop_flag: Arc::clone(&stop),
+                };
+                s.spawn(move || {
+                    let r = catch_unwind(AssertUnwindSafe(|| {
+                        f.scan(&opts, &mut |ev| {
+                            let _ = tx.send(Msg::Fs(ev));
+                        })
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(BibFsError::Other("the filesystem driver crashed".into()))
+                    });
+                    let _ = tx.send(Msg::FsDone(r));
+                });
+            }
+            if want_carve {
+                let tx = tx.clone();
+                let dev = Arc::clone(&target.device);
+                let mut cc = CarveConfig {
+                    block_size,
+                    start_offset: carve_start,
+                    stop_flag: Arc::clone(&stop),
+                    ..CarveConfig::default()
+                };
+                if config.carve_text {
+                    cc.enabled_categories.insert(FileCategory::Text);
+                }
+                s.spawn(move || {
+                    let hit_tx = tx.clone();
+                    let r = catch_unwind(AssertUnwindSafe(|| {
+                        Carver::new().carve_stream(
+                            dev.as_ref(),
+                            &cc,
+                            |h| {
+                                let _ = hit_tx.send(Msg::Hit(h));
+                            },
+                            |p| {
+                                let _ = hit_tx.send(Msg::Carve(p));
+                            },
+                        )
+                    }));
+                    let r = match r {
+                        Ok(Ok(s)) => Ok(s),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("the carver crashed".into()),
+                    };
+                    let _ = tx.send(Msg::CarveDone(r));
+                });
+            }
+            drop(tx);
+            loop {
+                if config.stop_flag.load(Ordering::Relaxed) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(msg) => {
+                        if first_error.is_none() {
+                            if let Err(e) = state.handle(msg, &mut outcome) {
+                                stop.store(true, Ordering::Relaxed);
+                                first_error = Some(e);
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+        if let Some(e) = first_error {
+            meta.status = ScanStatus::Failed;
+            meta.error = Some(e.to_string());
+            meta.updated_at = now_ms();
+            let _ = state.session.put_scan_meta(&meta);
+            return Err(e);
+        }
+        state.flush_hits()?;
+
+        let mut error: Option<String> = None;
+        if run_metadata {
+            state.session.resolve_parents()?;
+            match outcome.metadata.take() {
+                Some(Ok(())) => {
+                    let prev = meta.metadata_mode.map_or(0, ScanMode::metadata_rank);
+                    if config.mode.metadata_rank() > prev {
+                        meta.metadata_mode = Some(config.mode);
+                    }
+                }
+                Some(Err(BibFsError::Cancelled)) | None => {}
+                Some(Err(e)) => {
+                    let msg = format!("metadata scan stopped: {e}");
+                    state.warn(msg.clone())?;
+                    error = Some(msg);
+                }
+            }
+        }
+        let mut unreadable = 0u64;
+        if want_carve {
+            match outcome.carve.take() {
+                Some(Ok(s)) => {
+                    unreadable = s.unreadable_bytes;
+                    if !s.cancelled {
+                        meta.carve_done = true;
+                    }
+                    meta.carve_checkpoint = carve_start.saturating_add(s.bytes_scanned);
+                }
+                Some(Err(e)) => {
+                    let msg = format!("carving stopped: {e}");
+                    state.warn(msg.clone())?;
+                    error.get_or_insert(msg);
+                }
+                None => {}
+            }
+        }
+
+        // Final deduplication pass against the complete extent index.
+        let mut duplicates = 0u64;
+        if want_carve || run_metadata {
+            state.merge_pending(true);
+            let mut changed = Vec::new();
+            for (id, off, size, old) in state.session.carved_ranges()? {
+                let o = state.index.overlap_bytes(off, size);
+                if o > 0 {
+                    duplicates += 1;
+                }
+                if o != old {
+                    changed.push((id, o));
+                }
+            }
+            if !changed.is_empty() {
+                state.session.update_overlaps(&changed)?;
+                let mut updated = Vec::with_capacity(changed.len());
+                for (id, _) in &changed {
+                    if let Some(e) = state.session.get_entry(*id)? {
+                        updated.push(e);
+                    }
+                }
+                for chunk in updated.chunks(1024) {
+                    (state.emit)(EngineEvent::CarvedBatch(chunk.to_vec()));
+                }
+            }
+        }
+        let bad = source.unreadable_sectors().len();
+        if bad > 0 {
+            state.warn(format!("{bad} unreadable sector(s) were read as zeros"))?;
+        }
+
+        // Without a readable filesystem the metadata part cannot run at all (carving
+        // stands in for it), so it does not keep the scan from completing.
+        let metadata_complete = config.mode.metadata_mode().is_none()
+            || fs.is_none()
+            || meta.metadata_mode.map_or(0, ScanMode::metadata_rank) >= config.mode.metadata_rank();
+        let complete = metadata_complete && (!config.mode.carves() || meta.carve_done);
+        // A stop request that arrives after everything finished still counts as done.
+        meta.status = if error.is_some() {
+            ScanStatus::Failed
+        } else if complete {
+            ScanStatus::Completed
+        } else {
+            ScanStatus::Cancelled
+        };
+        meta.error = error.clone();
+        meta.updated_at = now_ms();
+        meta.finished_at = Some(meta.updated_at);
+        state.session.put_scan_meta(&meta)?;
+
+        let summary = ScanSummary {
+            status: meta.status,
+            mode: config.mode,
+            target: target.spec,
+            filesystem,
+            entries_found: state.entries,
+            deleted_found: state.deleted,
+            carved_found: state.carved,
+            carved_duplicates: duplicates,
+            warnings: state.warnings,
+            carve_bytes_scanned: state.carve_scanned,
+            unreadable_bytes: unreadable,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            resumed,
+            error,
+            session_path: state
+                .session
+                .path()
+                .map(|p| p.to_string_lossy().into_owned()),
+        };
+        (state.emit)(EngineEvent::Completed(summary.clone()));
+        Ok(summary)
+    }
+}
+
+/// `partition 2` or `the whole device`.
+pub fn describe_target(t: &TargetSpec) -> String {
+    match t.partition {
+        Some(n) => format!("partition {n}"),
+        None => "the whole device".into(),
+    }
+}

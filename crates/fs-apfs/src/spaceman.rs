@@ -4,6 +4,9 @@
 //! device record points (directly, or through CIB address blocks) at chunk-info blocks;
 //! each chunk-info entry points at a bitmap block with one bit per container block.
 
+use std::sync::Arc;
+
+use crate::btree::{BTree, NodeSource, Walk};
 use crate::container::ApfsContainer;
 use crate::error::{Error, Result};
 use crate::types::{obj_type, ChunkInfo, ChunkInfoBlock, CibAddrBlock, SpacemanPhys, SD_MAIN};
@@ -131,6 +134,47 @@ impl Spaceman {
             .copied()
             .ok_or_else(|| Error::corrupt("bitmap block shorter than chunk"))?;
         Ok(byte & (1 << (bit % 8)) != 0)
+    }
+
+    /// Block ranges `(start, count)` released by recent transactions but still waiting
+    /// in the internal-pool and main free queues: the bitmap still marks them allocated,
+    /// yet nothing has reused them.
+    pub fn free_queue_ranges(&self) -> Result<Vec<(u64, u64)>> {
+        let map: Vec<(u64, u64)> = self
+            .container
+            .checkpoint()
+            .mappings
+            .iter()
+            .map(|m| (m.cpm_oid, m.cpm_paddr))
+            .collect();
+        let map = Arc::new(map);
+        let mut out = Vec::new();
+        for q in self.phys.fq.iter().take(crate::types::SFQ_COUNT - 1) {
+            if q.tree_oid == 0 || q.count == 0 {
+                continue;
+            }
+            let tree = BTree::open(
+                Arc::clone(self.container.device()),
+                self.container.block_size(),
+                NodeSource::Ephemeral(Arc::clone(&map)),
+                q.tree_oid,
+                self.container.verifies_checksums(),
+            )?;
+            tree.for_each_with_ghosts(|k, v| {
+                // spaceman_free_queue_key_t { xid, paddr }; the value is the length,
+                // absent (a ghost) for single blocks.
+                let paddr = u64_at(k, 8, "spaceman_free_queue_key_t")?;
+                let len = match v {
+                    Some(v) => u64_at(v, 0, "spaceman_free_queue_entry_t")?,
+                    None => 1,
+                };
+                if out.len() < 1 << 22 {
+                    out.push((paddr, len));
+                }
+                Ok(Walk::Continue)
+            })?;
+        }
+        Ok(out)
     }
 
     /// Returns every free block range `(start, count)` on the main device.

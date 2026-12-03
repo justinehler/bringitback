@@ -1,11 +1,14 @@
-//! Verifies `fs-apfs` against a real APFS image created by Apple's own APFS
-//! implementation (`scripts/generate-macos-fixtures.sh`).
+//! Verifies `fs-apfs` against real APFS images created by Apple's own APFS
+//! implementation (`scripts/generate-macos-fixtures.sh`): an unencrypted volume and a
+//! volume with native (FileVault, software-key) encryption.
 //!
-//! The image is not committed. The test looks for it at `$APFS_RESCUE_REAL_IMAGE`, then at
-//! `/tmp/apfs-rescue-real/apfs-real-basic.img` and `/tmp/apfs-real-basic.img`; the manifest
-//! is expected next to the image with a `.manifest` extension. When no image is present
-//! the test is skipped, unless `APFS_RESCUE_REQUIRE_REAL_IMAGE=1` (set in macOS CI, which
-//! generates the image first), in which case it fails.
+//! The images are not committed. The tests look for the unencrypted image at
+//! `$BIB_APFS_REAL_IMAGE` (or `$APFS_RESCUE_REAL_IMAGE`), then under
+//! `/tmp/bib-apfs-real/`, `/tmp/apfs-rescue-real/` and `/tmp/`; the encrypted image at
+//! `$BIB_APFS_REAL_ENCRYPTED_IMAGE`, then `apfs-real-encrypted.img` in the same
+//! directories. Each manifest is expected next to its image with a `.manifest`
+//! extension. When an image is absent its tests are skipped, unless
+//! `BIB_REQUIRE_REAL_IMAGE=1` (set in macOS CI, which generates the images first).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,22 +26,49 @@ fn sha256_hex(data: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn find_image() -> Option<PathBuf> {
+fn find_named(vars: &[&str], file: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    for var in ["BIB_APFS_REAL_IMAGE", "APFS_RESCUE_REAL_IMAGE"] {
+    for var in vars {
         if let Ok(p) = std::env::var(var) {
             candidates.push(PathBuf::from(p));
         }
     }
-    candidates.push(PathBuf::from("/tmp/bib-apfs-real/apfs-real-basic.img"));
-    candidates.push(PathBuf::from("/tmp/apfs-rescue-real/apfs-real-basic.img"));
-    candidates.push(PathBuf::from("/tmp/apfs-real-basic.img"));
+    for dir in [
+        "/tmp/bib-apfs-real",
+        "/tmp/apfs-rescue-real",
+        "/tmp/bib-apfs-fixtures",
+        "/tmp",
+    ] {
+        candidates.push(Path::new(dir).join(file));
+    }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+fn find_image() -> Option<PathBuf> {
+    find_named(
+        &["BIB_APFS_REAL_IMAGE", "APFS_RESCUE_REAL_IMAGE"],
+        "apfs-real-basic.img",
+    )
+}
+
+fn find_encrypted_image() -> Option<PathBuf> {
+    find_named(
+        &["BIB_APFS_REAL_ENCRYPTED_IMAGE"],
+        "apfs-real-encrypted.img",
+    )
+}
+
+fn skip_or_fail(what: &str) {
+    if std::env::var("BIB_REQUIRE_REAL_IMAGE").as_deref() == Ok("1") {
+        panic!("BIB_REQUIRE_REAL_IMAGE=1 but no real {what} was found");
+    }
+    eprintln!("skipping: no real Apple {what} (run scripts/generate-macos-fixtures.sh)");
 }
 
 #[derive(Default, Debug)]
 struct Manifest {
     volume: String,
+    password: Option<String>,
     dirs: Vec<String>,
     files: Vec<(String, String, u64)>,
     symlinks: Vec<(String, String)>,
@@ -58,6 +88,7 @@ fn load_manifest(image: &Path) -> Manifest {
         let f: Vec<&str> = line.split('\t').collect();
         match f.as_slice() {
             ["volume", name] => m.volume = name.to_string(),
+            ["password", pw] => m.password = Some(pw.to_string()),
             ["dir", p] => m.dirs.push(p.to_string()),
             ["file", sha, size, p] => {
                 m.files
@@ -122,10 +153,7 @@ fn verify_contents(vol: &ApfsVolume, m: &Manifest) {
 #[test]
 fn real_apple_apfs_image() {
     let Some(image) = find_image() else {
-        if std::env::var("BIB_REQUIRE_REAL_IMAGE").as_deref() == Ok("1") {
-            panic!("BIB_REQUIRE_REAL_IMAGE=1 but no real APFS image was found");
-        }
-        eprintln!("skipping: no real Apple APFS image (run scripts/generate-macos-fixtures.sh)");
+        skip_or_fail("APFS image");
         return;
     };
     eprintln!("using real APFS image {}", image.display());
@@ -177,10 +205,15 @@ fn real_apple_apfs_image() {
     assert!(sm.free_blocks() > 0 && sm.free_blocks() < container.block_count());
 
     // --- Object map ---------------------------------------------------------------------
-    let entries = container.omap().entries().unwrap();
+    let entries = container.omap().unwrap().entries().unwrap();
     assert!(!entries.is_empty());
     for e in &entries {
-        let hit = container.omap().lookup(e.oid, e.xid).unwrap().unwrap();
+        let hit = container
+            .omap()
+            .unwrap()
+            .lookup(e.oid, e.xid)
+            .unwrap()
+            .unwrap();
         assert_eq!(hit.paddr, e.paddr);
     }
 
@@ -350,7 +383,7 @@ fn real_apple_image_mutations_never_panic() {
     for tree in [
         vol.fs_tree().unwrap(),
         vol.omap().unwrap().tree(),
-        container.omap().tree(),
+        container.omap().unwrap().tree(),
     ] {
         tree.for_each_node(|n| {
             blocks.push(n.paddr);
@@ -415,10 +448,7 @@ fn real_apple_image_through_bib_fs_driver() {
     use bib_partitions::{discover_partitions, PartitionTypeHint};
 
     let Some(image) = find_image() else {
-        if std::env::var("BIB_REQUIRE_REAL_IMAGE").as_deref() == Ok("1") {
-            panic!("BIB_REQUIRE_REAL_IMAGE=1 but no real APFS image was found");
-        }
-        eprintln!("skipping: no real Apple APFS image (run scripts/generate-macos-fixtures.sh)");
+        skip_or_fail("APFS image");
         return;
     };
     let m = load_manifest(&image);
@@ -470,5 +500,274 @@ fn real_apple_image_through_bib_fs_driver() {
             data.extend_from_slice(&buf[..n]);
         }
         assert_eq!(&sha256_hex(&data), sha, "SHA-256 of {p} through the driver");
+    }
+}
+
+/// Reads a whole entry through the driver in odd-sized pieces.
+fn read_entry(fs: &dyn bib_fs::MountedFs, e: &bib_fs::FsEntry) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut buf = vec![0u8; 65_537];
+    loop {
+        let n = fs
+            .read_entry_at(e, data.len() as u64, &mut buf)
+            .unwrap_or_else(|err| panic!("reading {}: {err}", e.path));
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+    }
+    data
+}
+
+/// Opens the APFS partition of a real image through the `bib-fs` contract.
+fn mount_real(image: &Path) -> Box<dyn bib_fs::MountedFs> {
+    use bib_fs::{FilesystemDriver, ProbeConfidence};
+    use bib_partitions::{discover_partitions, PartitionTypeHint};
+    let disk: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice::open(image).unwrap());
+    let table = discover_partitions(disk.as_ref()).unwrap();
+    let part = table
+        .partitions
+        .iter()
+        .find(|p| p.type_hint == PartitionTypeHint::Apfs)
+        .expect("APFS partition in the GPT");
+    let dev: Arc<dyn BlockDevice> = Arc::new(part.slice(Arc::clone(&disk)));
+    let driver = fs_apfs::ApfsDriver::new();
+    assert_eq!(
+        driver.probe(dev.as_ref()).unwrap().confidence,
+        ProbeConfidence::Definite
+    );
+    driver.open(dev).unwrap()
+}
+
+struct DeepScan {
+    entries: Vec<bib_fs::FsEntry>,
+    warnings: Vec<String>,
+    history: Vec<bib_fs::HistoryPoint>,
+}
+
+fn scan_all(fs: &dyn bib_fs::MountedFs, mode: bib_fs::ScanMode) -> DeepScan {
+    use bib_fs::ScanEvent;
+    let mut s = DeepScan {
+        entries: Vec::new(),
+        warnings: Vec::new(),
+        history: Vec::new(),
+    };
+    fs.scan(&bib_fs::ScanOptions::new(mode), &mut |ev| match ev {
+        ScanEvent::EntriesBatch(b) => s.entries.extend(b),
+        ScanEvent::Warning(w) => s.warnings.push(w),
+        ScanEvent::HistoryPoints(h) => s.history = h,
+        _ => {}
+    })
+    .unwrap();
+    let problems = bib_fs::conformance::check_entries(&s.entries);
+    assert!(problems.is_empty(), "{problems:#?}");
+    s
+}
+
+/// The deleted files of the real image survive in no checkpoint (Apple reused those
+/// tree nodes), only as stale inode values in tree-node free space plus an orphaned
+/// extent-reference tree: the deep scan must still bring them back byte for byte.
+#[test]
+fn real_apple_image_deep_scan_recovers_deleted_files() {
+    use bib_fs::{EntryKind, EntrySource, HistoryKind, RecoveryHealth, ScanMode};
+
+    let Some(image) = find_image() else {
+        skip_or_fail("APFS image");
+        return;
+    };
+    let m = load_manifest(&image);
+    assert!(!m.deleted.is_empty(), "manifest lists deleted files");
+    let fs = mount_real(&image);
+
+    // Fast scans report nothing deleted.
+    let fast = scan_all(fs.as_ref(), ScanMode::FastOnly);
+    assert!(fast.entries.iter().all(|e| !e.deleted));
+
+    let deep = scan_all(fs.as_ref(), ScanMode::DeepMetadata);
+    assert!(deep
+        .history
+        .iter()
+        .all(|h| h.kind == HistoryKind::Checkpoint || h.kind == HistoryKind::Snapshot));
+    assert!(deep.history.len() >= 2);
+    // Live files are reported exactly once and stay live.
+    let live: Vec<_> = deep.entries.iter().filter(|e| !e.deleted).collect();
+    assert_eq!(live.len(), fast.entries.len());
+    for (p, sha, size) in &m.deleted {
+        let name = p.rsplit('/').next().unwrap();
+        let hits: Vec<_> = deep
+            .entries
+            .iter()
+            .filter(|e| e.deleted && e.name == name && e.kind == EntryKind::File)
+            .collect();
+        assert_eq!(hits.len(), 1, "deleted {p} recovered once: {hits:#?}");
+        let e = hits[0];
+        assert_eq!(e.source, EntrySource::DeletedOrphan, "{p}");
+        assert_eq!(e.size, *size, "size of deleted {p}");
+        assert_eq!(e.health, RecoveryHealth::Intact, "{p}");
+        assert!(e.path.ends_with(&format!("/{name}")));
+        let data = read_entry(fs.as_ref(), e);
+        assert_eq!(&sha256_hex(&data), sha, "SHA-256 of recovered {p}");
+        eprintln!("recovered {p} at {} ({} bytes)", e.path, data.len());
+    }
+    // The deleted directory comes back too.
+    assert!(deep
+        .entries
+        .iter()
+        .any(|e| e.deleted && e.kind == EntryKind::Directory && e.name == "deleted-dir"));
+}
+
+/// The real image with APFS native encryption: keybag decryption, password unwrap,
+/// encrypted B-tree nodes and file extents, wrong-password rejection, and deep
+/// recovery of a deleted file from decrypted orphaned nodes.
+#[test]
+fn real_apple_encrypted_image() {
+    use fs_apfs::keybag::KeyBlob;
+
+    let Some(image) = find_encrypted_image() else {
+        skip_or_fail("encrypted APFS image");
+        return;
+    };
+    eprintln!("using real encrypted APFS image {}", image.display());
+    let m = load_manifest(&image);
+    let password = m
+        .password
+        .clone()
+        .expect("manifest records the test password");
+    let dev: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice::open(&image).unwrap());
+    let container = ApfsContainer::open_with(Arc::clone(&dev), OpenOptions::default()).unwrap();
+    assert!(
+        container.superblock().keylocker.block_count > 0,
+        "container keybag present"
+    );
+    let vols: Vec<_> = container
+        .volumes()
+        .into_iter()
+        .map(|v| v.unwrap())
+        .collect();
+    assert_eq!(vols.len(), 1);
+    let locked = &vols[0];
+    assert_eq!(locked.name(), m.volume);
+    assert!(locked.is_encrypted() && !locked.is_unlocked());
+    assert!(matches!(
+        locked.fs_tree().unwrap_err(),
+        fs_apfs::Error::Locked(_)
+    ));
+
+    // Keybags: the wrapped VEK and a password KEK record, all authenticated.
+    let enc = container.volume_encryption(&locked.uuid());
+    assert!(enc.problem.is_none(), "{:?}", enc.problem);
+    let vek: &KeyBlob = enc
+        .vek
+        .as_ref()
+        .expect("wrapped VEK in the container keybag");
+    assert!(vek.hmac_valid, "VEK blob HMAC");
+    assert!(!enc.records.is_empty());
+    for r in &enc.records {
+        assert!(r.kek.hmac_valid, "KEK blob HMAC");
+        assert!(r.kek.is_software_unwrappable());
+        assert!(r.kek.iterations >= 1000);
+    }
+    assert!(enc.unlockable_with_password());
+    assert!(enc.hardware_locked_reason().is_none());
+
+    // Wrong passwords are rejected; the right one unwraps the VEK.
+    assert!(matches!(
+        container.unlock_volume(&locked.uuid(), "not the password", false),
+        Err(fs_apfs::Error::BadCredentials)
+    ));
+    container
+        .unlock_volume(&locked.uuid(), &password, false)
+        .unwrap();
+    let vol = container.volume(0).unwrap();
+    assert!(vol.is_unlocked());
+    verify_contents(&vol, &m);
+    for (p, target) in &m.symlinks {
+        let inode = vol.resolve_path(p).unwrap().unwrap();
+        assert_eq!(
+            vol.read_link(inode.id).unwrap().as_deref(),
+            Some(target.as_str())
+        );
+    }
+    for p in &m.compressed {
+        let inode = vol.resolve_path(p).unwrap().unwrap();
+        assert!(vol.open_inode(&inode).unwrap().is_compressed(), "{p}");
+    }
+    // Every node of the decrypted fs-tree verifies.
+    let errs = vol
+        .fs_tree()
+        .unwrap()
+        .for_each_node(|n| {
+            assert!(verify_block_checksum(n.bytes()));
+            Ok(Walk::Continue)
+        })
+        .unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+
+    // --- Through the bib-fs driver ---------------------------------------------------
+    use bib_fs::{BibFsError, EntryKind, ScanMode, UnlockCredentials};
+    let mut fs = mount_real(&image);
+    let info = fs.info();
+    assert!(info.encrypted);
+    let ei = info.encryption_info.clone().unwrap();
+    assert!(ei.unlockable_with_password);
+    assert!(ei.hardware_locked_reason.is_none());
+    let before = scan_all(fs.as_ref(), ScanMode::FastOnly);
+    assert!(before.entries.is_empty());
+    assert!(
+        before.warnings.iter().any(|w| w.contains("encrypted")),
+        "{:?}",
+        before.warnings
+    );
+    assert!(matches!(
+        fs.unlock(&UnlockCredentials::default()),
+        Err(BibFsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        fs.unlock(&UnlockCredentials {
+            password: Some("wrong horse battery staple".into()),
+            recovery_key: None,
+        }),
+        Err(BibFsError::BadCredentials)
+    ));
+    fs.unlock(&UnlockCredentials {
+        password: Some(password.clone()),
+        recovery_key: None,
+    })
+    .unwrap();
+    assert_eq!(fs.info().details["volumes"][0]["unlocked"], true);
+    let live = scan_all(fs.as_ref(), ScanMode::FastOnly);
+    let by_path: std::collections::HashMap<_, _> =
+        live.entries.iter().map(|e| (e.path.clone(), e)).collect();
+    let full = |p: &str| format!("/{}/{}", m.volume, p.trim_start_matches('/'));
+    for d in &m.dirs {
+        assert_eq!(by_path[&full(d)].kind, EntryKind::Directory, "{d}");
+    }
+    for (p, sha, size) in &m.files {
+        let e = by_path
+            .get(&full(p))
+            .unwrap_or_else(|| panic!("file {p} missing"));
+        assert_eq!(e.size, *size, "size of {p}");
+        assert_eq!(
+            &sha256_hex(&read_entry(fs.as_ref(), e)),
+            sha,
+            "decrypted SHA-256 of {p}"
+        );
+    }
+    for (p, target) in &m.symlinks {
+        let e = by_path[&full(p)];
+        assert_eq!(read_entry(fs.as_ref(), e), target.as_bytes());
+    }
+    // Deep scan: the deleted file comes back from decrypted orphaned tree nodes.
+    let deep = scan_all(fs.as_ref(), ScanMode::DeepMetadata);
+    for (p, sha, size) in &m.deleted {
+        let name = p.rsplit('/').next().unwrap();
+        let e = deep
+            .entries
+            .iter()
+            .find(|e| e.deleted && e.name == name)
+            .unwrap_or_else(|| panic!("deleted {p} not recovered"));
+        assert_eq!(e.size, *size);
+        assert_eq!(&sha256_hex(&read_entry(fs.as_ref(), e)), sha, "{p}");
+        eprintln!("recovered encrypted {p} at {}", e.path);
     }
 }

@@ -1,0 +1,32 @@
+[package]
+name = "bib-engine"
+description = "Recovery engine of BringItBack: devices, progressive scans, scan sessions, previews and safe export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bib-io.workspace = true
+bib-partitions.workspace = true
+bib-fs.workspace = true
+bib-carver.workspace = true
+fs-apfs.workspace = true
+fs-fat.workspace = true
+fs-ntfs.workspace = true
+fs-ext.workspace = true
+fs-btrfs.workspace = true
+plist = { version = "1.7", default-features = false }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+apfs-testgen.workspace = true
+sha2.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

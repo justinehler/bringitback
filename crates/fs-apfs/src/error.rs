@@ -59,6 +59,10 @@ pub enum Error {
     LimitExceeded(String),
     /// The caller supplied an invalid argument.
     InvalidArgument(String),
+    /// The data is encrypted and its volume has not been unlocked.
+    Locked(String),
+    /// The supplied password or recovery key does not unwrap any key.
+    BadCredentials,
 }
 
 impl Error {
@@ -118,6 +122,8 @@ impl fmt::Display for Error {
             Error::Unsupported(m) => write!(f, "unsupported: {m}"),
             Error::LimitExceeded(m) => write!(f, "safety limit exceeded: {m}"),
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
+            Error::Locked(m) => write!(f, "encrypted and locked: {m}"),
+            Error::BadCredentials => write!(f, "wrong password or recovery key"),
         }
     }
 }
@@ -155,6 +161,8 @@ impl From<Error> for bib_fs::BibFsError {
             Error::Unsupported(m) => B::Unsupported(m),
             Error::LimitExceeded(m) => B::LimitExceeded(m),
             Error::InvalidArgument(m) => B::InvalidArgument(m),
+            Error::Locked(m) => B::Locked(m),
+            Error::BadCredentials => B::BadCredentials,
             other => B::Corrupt(other.to_string()),
         }
     }

@@ -12,6 +12,9 @@ publish = false
 [dependencies]
 fs-apfs.workspace = true
 miniz_oxide.workspace = true
+# Encoder for LZFSE-compressed (decmpfs type 11/12) fixture files; fs-apfs decodes
+# them with its own safe decoder.
+lzfse_rust = "0.2"
 
 [dev-dependencies]
 bib-fs.workspace = true

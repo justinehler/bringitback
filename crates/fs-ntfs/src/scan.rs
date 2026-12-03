@@ -1,0 +1,1014 @@
+//! Scanning: cataloguing the MFT, sweeping raw space for orphaned `FILE` records and
+//! rebuilding the directory tree.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use bib_fs::{
+    score_extents, BibFsError, BlockBitmap, EntryKind, EntrySource, FsEntry, RecoveryHealth,
+    ScanEvent, ScanMode, ScanOptions, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
+};
+use serde_json::{json, Map, Value};
+
+use crate::attr::{FileName, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
+use crate::catalog::{merge_file, sequence_matches, FileInfo, RecordLoc, Stream};
+use crate::driver::{
+    rec, NtfsMounted, JOURNAL_HISTORY_ID, KEY_MASK, MAX_STREAM_ENTRIES, STREAM_SHIFT, SWEEP_FLAG,
+};
+use crate::record::{flags, ref_record, ref_sequence, MftRecord, ParseOptions, FILE_MAGIC};
+use crate::usn::Journal;
+use crate::util::{filetime_ms, sanitize_name, Result};
+
+/// Records read per MFT chunk.
+const MFT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Bytes read per sweep chunk.
+const SWEEP_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Sweep granularity: records are aligned to at least one 512-byte sector.
+const SWEEP_STEP: usize = 512;
+/// Most records kept by one sweep.
+const MAX_SWEEP_RECORDS: usize = 1 << 20;
+/// Longest parent chain followed.
+const MAX_DEPTH: usize = 4096;
+/// Individual warnings emitted per kind of problem before summarizing.
+const WARN_SAMPLES: usize = 16;
+
+/// Batches entries and tracks counts for [`ScanEvent`]s.
+struct Emitter<'a> {
+    emit: &'a mut dyn FnMut(ScanEvent),
+    found: u64,
+}
+
+impl Emitter<'_> {
+    fn phase(&mut self, phase: &str) {
+        (self.emit)(ScanEvent::PhaseChanged {
+            phase: phase.to_string(),
+        });
+    }
+
+    fn warn(&mut self, msg: String) {
+        (self.emit)(ScanEvent::Warning(msg));
+    }
+
+    fn progress(&mut self, phase: &str, done: u64, total: u64) {
+        (self.emit)(ScanEvent::Progress {
+            phase: phase.to_string(),
+            bytes_done: done,
+            bytes_total: total,
+            entries_found: self.found,
+        });
+    }
+
+    fn entries(&mut self, mut list: Vec<FsEntry>, opts: &ScanOptions) -> Result<()> {
+        while !list.is_empty() {
+            opts.check_cancelled()?;
+            let rest = list.split_off(list.len().min(DEFAULT_BATCH_SIZE));
+            self.found += list.len() as u64;
+            (self.emit)(ScanEvent::EntriesBatch(list));
+            list = rest;
+        }
+        Ok(())
+    }
+}
+
+/// Every base record of the mounted MFT, merged with its extensions.
+pub(crate) struct Catalog {
+    pub(crate) files: BTreeMap<u64, FileInfo>,
+}
+
+pub(crate) fn scan(
+    fs: &NtfsMounted,
+    opts: &ScanOptions,
+    emit: &mut dyn FnMut(ScanEvent),
+) -> Result<()> {
+    opts.check_cancelled()?;
+    let journal_view = match opts.history_id.as_deref() {
+        None => false,
+        Some(JOURNAL_HISTORY_ID) => true,
+        Some(h) => return Err(BibFsError::NotFound(format!("history point {h:?}"))),
+    };
+    let mut em = Emitter { emit, found: 0 };
+    em.phase("mft");
+    for w in &fs.mft.warnings {
+        em.warn(w.clone());
+    }
+    let cat = catalog_mft(fs, opts, &mut em)?;
+
+    let bitmap = match fs.load_bitmap() {
+        Ok(b) => Some(b),
+        Err(e) => {
+            em.warn(format!(
+                "$Bitmap unusable, deleted files cannot be scored: {e}"
+            ));
+            None
+        }
+    };
+
+    em.phase("usn journal");
+    let hint = cat
+        .files
+        .values()
+        .find(|f| {
+            f.in_use()
+                && f.best_name().is_some_and(|n| {
+                    n.name.eq_ignore_ascii_case("$UsnJrnl")
+                        && ref_record(n.parent_ref) == rec::EXTEND
+                })
+        })
+        .map(|f| f.record);
+    let journal = match fs.load_journal(hint) {
+        Ok(j) => j,
+        Err(e) => {
+            em.warn(format!("$UsnJrnl unreadable: {e}"));
+            None
+        }
+    };
+    if let Some(j) = &journal {
+        if opts.history_id.is_none() {
+            (em.emit)(ScanEvent::HistoryPoints(vec![fs.journal_point(j)]));
+        }
+    }
+    if journal_view && journal.is_none() {
+        return Err(BibFsError::NotFound(
+            "the volume has no readable USN journal".into(),
+        ));
+    }
+
+    let sweep = if opts.mode != ScanMode::FastOnly && !journal_view {
+        em.phase("orphan sweep");
+        sweep_records(fs, &cat, opts, &mut em)?
+    } else {
+        Vec::new()
+    };
+
+    opts.check_cancelled()?;
+    em.phase("tree");
+    let ctx = TreeContext {
+        fs,
+        bitmap: bitmap.as_ref(),
+        journal: journal.as_ref(),
+        include_live: opts.include_live,
+        journal_view,
+    };
+    let entries = build_tree(&ctx, &cat, &sweep);
+    em.entries(entries, opts)?;
+    let found = em.found;
+    em.progress("tree", found, found);
+    Ok(())
+}
+
+/// Reads every MFT record and merges base records with their extensions.
+fn catalog_mft(fs: &NtfsMounted, opts: &ScanOptions, em: &mut Emitter<'_>) -> Result<Catalog> {
+    let dev = fs.dev.as_ref();
+    let rs = fs.mft.record_size as usize;
+    let count = fs.mft.record_count();
+    let total = fs.mft.size;
+    let chunk_records = (MFT_CHUNK_BYTES / rs).max(1) as u64;
+    let mut buf = vec![0u8; chunk_records as usize * rs];
+    // Base and extension records apart, so bases can be released as they are merged.
+    let mut bases: BTreeMap<u64, MftRecord> = BTreeMap::new();
+    let mut exts: HashMap<u64, MftRecord> = HashMap::new();
+    let mut ext_by_base: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut damaged = 0usize;
+    let mut misnumbered = 0usize;
+    let mut first = 0u64;
+    while first < count {
+        opts.check_cancelled()?;
+        let n = (count - first).min(chunk_records);
+        let Some(chunk) = buf.get_mut(..n as usize * rs) else {
+            break;
+        };
+        if let Err(e) = fs.mft.read_chunk(dev, first, chunk) {
+            em.warn(format!(
+                "MFT records {first}..{}: {e}; reading them one by one",
+                first + n
+            ));
+            for (i, slot) in chunk.chunks_exact_mut(rs).enumerate() {
+                match fs.mft.read_raw(dev, first + i as u64) {
+                    Ok(r) if r.len() == slot.len() => slot.copy_from_slice(&r),
+                    _ => slot.fill(0),
+                }
+            }
+        }
+        for (i, raw) in chunk.chunks_exact_mut(rs).enumerate() {
+            let idx = first + i as u64;
+            let magic = raw.get(..4).unwrap_or_default();
+            if magic != FILE_MAGIC && magic != b"BAAD" {
+                continue; // never used, or wiped
+            }
+            match MftRecord::parse(raw, ParseOptions::LEAN) {
+                Ok(r) => {
+                    if r.header.record_number.is_some_and(|n| u64::from(n) != idx) {
+                        misnumbered += 1;
+                    }
+                    if r.header.is_extension() {
+                        ext_by_base
+                            .entry(ref_record(r.header.base_ref))
+                            .or_default()
+                            .push(idx);
+                        exts.insert(idx, r);
+                    } else {
+                        bases.insert(idx, r);
+                    }
+                }
+                Err(e) => {
+                    damaged += 1;
+                    if damaged <= WARN_SAMPLES {
+                        em.warn(format!("MFT record {idx} skipped: {e}"));
+                    }
+                }
+            }
+        }
+        first += n;
+        em.progress("mft", first.saturating_mul(rs as u64).min(total), total);
+    }
+    if damaged > WARN_SAMPLES {
+        em.warn(format!("{damaged} damaged MFT records skipped in total"));
+    }
+    if misnumbered > 0 {
+        em.warn(format!(
+            "{misnumbered} MFT records carry another slot's record number"
+        ));
+    }
+    let mut files = BTreeMap::new();
+    let mut merged = 0usize;
+    while let Some((idx, r)) = bases.pop_first() {
+        merged += 1;
+        if merged.is_multiple_of(4096) {
+            opts.check_cancelled()?;
+        }
+        let known = ext_by_base.get(&idx).map(Vec::as_slice).unwrap_or_default();
+        let mut fetch = |n: u64| exts.get(&n).cloned().map(|r| (RecordLoc::Index(n), r));
+        let mut read_list = |nr: &crate::record::NonResident| fs.read_small_non_resident(nr);
+        files.insert(
+            idx,
+            merge_file(
+                &r,
+                idx,
+                RecordLoc::Index(idx),
+                &mut fetch,
+                known,
+                &mut read_list,
+            ),
+        );
+    }
+    Ok(Catalog { files })
+}
+
+/// Record number used for sweep records whose header does not carry one.
+const NO_RECORD: u64 = u64::MAX;
+
+/// Sweeps the whole device for valid `FILE` records outside the mounted MFT.
+fn sweep_records(
+    fs: &NtfsMounted,
+    cat: &Catalog,
+    opts: &ScanOptions,
+    em: &mut Emitter<'_>,
+) -> Result<Vec<FileInfo>> {
+    let dev = fs.dev.as_ref();
+    let rs = fs.boot.mft_record_size as usize;
+    let cs = u64::from(fs.boot.cluster_size);
+    let mut excluded: Vec<(u64, u64)> = fs
+        .mft
+        .physical_ranges()
+        .into_iter()
+        .map(|(o, l)| (o, o.saturating_add(l)))
+        .collect();
+    if let Some(mirr) = fs.boot.cluster_offset(fs.boot.mftmirr_lcn) {
+        excluded.push((mirr, mirr.saturating_add(cs.max(4 * rs as u64))));
+    }
+    excluded.sort_unstable();
+    // Merge overlaps so a binary search finds the one range covering an offset.
+    let mut merged_ranges: Vec<(u64, u64)> = Vec::with_capacity(excluded.len());
+    for (s0, e0) in excluded {
+        match merged_ranges.last_mut() {
+            Some(last) if s0 <= last.1 => last.1 = last.1.max(e0),
+            _ => merged_ranges.push((s0, e0)),
+        }
+    }
+    let excluded = merged_ranges;
+    let is_excluded = |o: u64| {
+        let i = excluded.partition_point(|&(s, _)| s <= o);
+        i > 0 && excluded.get(i - 1).is_some_and(|&(_, e)| o < e)
+    };
+    let end = dev.len();
+    let mut found: Vec<(u64, MftRecord)> = Vec::new();
+    let mut buf = vec![0u8; SWEEP_CHUNK_BYTES];
+    let mut read_errors = 0usize;
+    let mut off = 0u64;
+    while off < end {
+        opts.check_cancelled()?;
+        let n = usize::try_from((end - off).min(SWEEP_CHUNK_BYTES as u64)).unwrap_or(0);
+        let Some(chunk) = buf.get_mut(..n) else {
+            break;
+        };
+        if let Err(e) = dev.read_exact_at(off, chunk) {
+            read_errors += 1;
+            if read_errors <= WARN_SAMPLES {
+                em.warn(format!("sweep: {n} bytes at {off} unreadable: {e}"));
+            }
+            off += n as u64;
+            continue;
+        }
+        let chunk: &[u8] = chunk;
+        let mut i = 0usize;
+        while i + 4 <= n {
+            if chunk.get(i..i + 4) == Some(&FILE_MAGIC[..]) && !is_excluded(off + i as u64) {
+                let phys = off + i as u64;
+                let mut rbuf = match chunk.get(i..i + rs) {
+                    Some(r) => r.to_vec(),
+                    None => {
+                        let mut r = vec![0u8; rs];
+                        if dev.read_exact_at(phys, &mut r).is_err() {
+                            i += SWEEP_STEP;
+                            continue;
+                        }
+                        r
+                    }
+                };
+                if let Ok(r) = MftRecord::parse(&mut rbuf, ParseOptions::STRICT_LEAN) {
+                    if found.len() < MAX_SWEEP_RECORDS {
+                        found.push((phys, r));
+                    }
+                }
+            }
+            i += SWEEP_STEP;
+        }
+        off += n as u64;
+        em.progress("orphan sweep", off, end);
+    }
+    if read_errors > WARN_SAMPLES {
+        em.warn(format!("sweep: {read_errors} unreadable regions in total"));
+    }
+    if found.len() >= MAX_SWEEP_RECORDS {
+        em.warn(format!(
+            "sweep: stopped keeping records after {MAX_SWEEP_RECORDS}"
+        ));
+    }
+
+    // Drop copies of records the mounted MFT already describes, and keep only the
+    // newest copy (highest LSN) of each (record number, sequence).
+    let mut best: HashMap<(u64, u16), usize> = HashMap::new();
+    let mut keep = vec![true; found.len()];
+    for (i, (_, r)) in found.iter().enumerate() {
+        let Some(num) = r.header.record_number.map(u64::from) else {
+            continue;
+        };
+        let seq = r.header.sequence;
+        if !r.header.is_extension()
+            && cat
+                .files
+                .get(&num)
+                .is_some_and(|f| f.sequence == seq && f.in_use() == r.header.in_use())
+        {
+            if let Some(k) = keep.get_mut(i) {
+                *k = false;
+            }
+            continue;
+        }
+        match best.get(&(num, seq)).copied() {
+            Some(j) => {
+                let newer = found
+                    .get(j)
+                    .is_none_or(|(_, o)| r.header.lsn > o.header.lsn);
+                let drop = if newer { j } else { i };
+                if newer {
+                    best.insert((num, seq), i);
+                }
+                if let Some(k) = keep.get_mut(drop) {
+                    *k = false;
+                }
+            }
+            None => {
+                best.insert((num, seq), i);
+            }
+        }
+    }
+    let found: Vec<(u64, MftRecord)> = found
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(f, k)| k.then_some(f))
+        .collect();
+
+    let mut exts: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut ext_by_base: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (i, (_, r)) in found.iter().enumerate() {
+        if let (true, Some(num)) = (r.header.is_extension(), r.header.record_number) {
+            exts.entry(u64::from(num)).or_default().push(i);
+            ext_by_base
+                .entry(ref_record(r.header.base_ref))
+                .or_default()
+                .push(u64::from(num));
+        }
+    }
+    let mut out = Vec::new();
+    for (phys, r) in &found {
+        if r.header.is_extension() {
+            continue;
+        }
+        let number = r.header.record_number.map_or(NO_RECORD, u64::from);
+        let known = if number == NO_RECORD {
+            &[][..]
+        } else {
+            ext_by_base
+                .get(&number)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        let mut fetch = |n: u64| {
+            exts.get(&n)?.iter().find_map(|&i| {
+                let (p, e) = found.get(i)?;
+                (ref_record(e.header.base_ref) == number)
+                    .then(|| (RecordLoc::Offset(*p), e.clone()))
+            })
+        };
+        let mut read_list = |nr: &crate::record::NonResident| fs.read_small_non_resident(nr);
+        out.push(merge_file(
+            r,
+            number,
+            RecordLoc::Offset(*phys),
+            &mut fetch,
+            known,
+            &mut read_list,
+        ));
+    }
+    if !out.is_empty() {
+        em.warn(format!(
+            "sweep: {} orphaned FILE records found outside the MFT",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Everything the tree builder needs besides the records.
+struct TreeContext<'a> {
+    fs: &'a NtfsMounted,
+    bitmap: Option<&'a BlockBitmap>,
+    journal: Option<&'a Journal>,
+    include_live: bool,
+    journal_view: bool,
+}
+
+/// One candidate entry.
+struct Node<'a> {
+    info: &'a FileInfo,
+    id: u64,
+    source: EntrySource,
+    /// Physical offset of a swept record.
+    swept_at: Option<u64>,
+}
+
+impl Node<'_> {
+    fn deleted(&self) -> bool {
+        self.source != EntrySource::Live
+    }
+}
+
+/// Where a node ended up in the tree.
+#[derive(Clone)]
+struct Placed {
+    name: String,
+    path: String,
+    parent: Option<usize>,
+    depth: u32,
+}
+
+fn join(parent: &str, name: &str) -> String {
+    if parent == "/" {
+        format!("/{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn has_content(f: &FileInfo) -> bool {
+    !f.names.is_empty() || !f.streams.is_empty()
+}
+
+fn build_tree(ctx: &TreeContext<'_>, cat: &Catalog, sweep: &[FileInfo]) -> Vec<FsEntry> {
+    // Node 0 is always the root directory.
+    let synthetic_root = FileInfo {
+        record: rec::ROOT,
+        loc: RecordLoc::Index(rec::ROOT),
+        sequence: 0,
+        flags: flags::IN_USE | flags::DIRECTORY,
+        link_count: 0,
+        lsn: 0,
+        names: Vec::new(),
+        si: None,
+        streams: Vec::new(),
+        reparse: None,
+        extensions: Vec::new(),
+        problems: vec!["root directory record unreadable".into()],
+    };
+    let root_info = cat
+        .files
+        .get(&rec::ROOT)
+        .filter(|f| f.is_dir())
+        .unwrap_or(&synthetic_root);
+    let mut nodes: Vec<Node<'_>> = vec![Node {
+        info: root_info,
+        id: rec::ROOT,
+        source: EntrySource::Live,
+        swept_at: None,
+    }];
+    let mut mft_index: HashMap<u64, usize> = HashMap::new();
+    mft_index.insert(rec::ROOT, 0);
+    for (&n, f) in &cat.files {
+        if n == rec::ROOT || !has_content(f) {
+            continue;
+        }
+        mft_index.insert(n, nodes.len());
+        nodes.push(Node {
+            info: f,
+            id: n & KEY_MASK,
+            source: if f.in_use() {
+                EntrySource::Live
+            } else {
+                EntrySource::DeletedFast
+            },
+            swept_at: None,
+        });
+    }
+    let mut sweep_index: HashMap<u64, Vec<usize>> = HashMap::new();
+    for f in sweep {
+        let RecordLoc::Offset(phys) = f.loc else {
+            continue;
+        };
+        if f.record == rec::ROOT || !has_content(f) {
+            continue; // the old root is today's root
+        }
+        if f.record != NO_RECORD {
+            sweep_index.entry(f.record).or_default().push(nodes.len());
+        }
+        nodes.push(Node {
+            info: f,
+            id: SWEEP_FLAG | ((phys / 512) & KEY_MASK),
+            source: EntrySource::DeletedOrphan,
+            swept_at: Some(phys),
+        });
+    }
+
+    // Parents.
+    let parents: Vec<Option<usize>> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            if i == 0 {
+                return None;
+            }
+            let fname = n.info.best_name()?;
+            let pr = ref_record(fname.parent_ref);
+            if pr == n.info.record && n.swept_at.is_none() {
+                return None;
+            }
+            if pr == rec::ROOT {
+                return Some(0);
+            }
+            let dir_ok = |j: usize| {
+                nodes.get(j).is_some_and(|p| {
+                    p.info.is_dir()
+                        && sequence_matches(fname.parent_ref, p.info.sequence, p.info.in_use())
+                })
+            };
+            if n.swept_at.is_some() {
+                if let Some(&j) = sweep_index
+                    .get(&pr)
+                    .and_then(|v| v.iter().find(|&&j| j != i && dir_ok(j)))
+                {
+                    return Some(j);
+                }
+            }
+            mft_index.get(&pr).copied().filter(|&j| j != i && dir_ok(j))
+        })
+        .collect();
+
+    // Metadata files and everything below them stay hidden.
+    let mut hidden: Vec<Option<bool>> = vec![None; nodes.len()];
+    for start in 0..nodes.len() {
+        let mut chain = Vec::new();
+        let mut cur = Some(start);
+        let mut result = false;
+        while let Some(c) = cur {
+            if let Some(Some(h)) = hidden.get(c) {
+                result = *h;
+                break;
+            }
+            let rec_no = nodes.get(c).map_or(0, |n| n.info.record);
+            if c != 0 && rec_no < rec::FIRST_USER {
+                result = true;
+                chain.push(c);
+                break;
+            }
+            if chain.len() > MAX_DEPTH || chain.contains(&c) {
+                break;
+            }
+            chain.push(c);
+            cur = parents.get(c).copied().flatten();
+        }
+        for c in chain {
+            if let Some(h) = hidden.get_mut(c) {
+                *h = Some(result);
+            }
+        }
+    }
+    let hidden: Vec<bool> = hidden.into_iter().map(|h| h.unwrap_or(false)).collect();
+
+    // Selection: what the options ask for, plus the directories needed to place it.
+    let in_journal = |n: &Node<'_>| {
+        ctx.journal.is_some_and(|j| {
+            n.info.record != NO_RECORD
+                && j.lookup(n.info.record, n.info.sequence, n.info.in_use())
+                    .is_some()
+        })
+    };
+    let mut selected = vec![false; nodes.len()];
+    let mut included = vec![false; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        let wanted = (ctx.include_live || n.deleted()) && (!ctx.journal_view || in_journal(n));
+        if i == 0 || hidden.get(i).copied().unwrap_or(true) || !wanted {
+            continue;
+        }
+        if let Some(s) = selected.get_mut(i) {
+            *s = true;
+        }
+        let mut cur = Some(i);
+        let mut steps = 0;
+        while let Some(c) = cur {
+            match included.get_mut(c) {
+                Some(inc) if !*inc => *inc = true,
+                _ => break,
+            }
+            steps += 1;
+            if steps > MAX_DEPTH {
+                break;
+            }
+            cur = parents.get(c).copied().flatten();
+        }
+    }
+    if ctx.include_live && !ctx.journal_view {
+        if let Some(r) = included.get_mut(0) {
+            *r = true;
+        }
+    }
+
+    // Paths.
+    let mut placed: Vec<Option<Placed>> = vec![None; nodes.len()];
+    let mut live_paths: HashSet<String> = HashSet::new();
+    for i in 0..nodes.len() {
+        if included.get(i).copied().unwrap_or(false) {
+            place(i, &nodes, &parents, &mut placed, &mut live_paths);
+        }
+    }
+
+    // Entries, parents first.
+    let mut out: Vec<(u32, FsEntry)> = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if !included.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(Some(p)) = placed.get(i) else {
+            continue;
+        };
+        let parent_id = p.parent.and_then(|j| nodes.get(j)).map(|pn| pn.id);
+        let streams = i != 0 && selected.get(i).copied().unwrap_or(false);
+        for e in make_entries(ctx, n, p, parent_id, i == 0, streams) {
+            out.push((p.depth, e));
+        }
+    }
+    out.sort_by_key(|(d, e)| (*d, e.id));
+    out.into_iter().map(|(_, e)| e).collect()
+}
+
+/// Computes the path of node `start` (and of every unplaced ancestor).
+fn place(
+    start: usize,
+    nodes: &[Node<'_>],
+    parents: &[Option<usize>],
+    placed: &mut [Option<Placed>],
+    live_paths: &mut HashSet<String>,
+) {
+    let mut chain: Vec<usize> = Vec::new();
+    let mut on_chain: HashSet<usize> = HashSet::new();
+    let mut cur = start;
+    let top = loop {
+        if placed.get(cur).is_some_and(Option::is_some) {
+            break Some(cur);
+        }
+        if cur == 0 {
+            if let Some(slot) = placed.get_mut(0) {
+                *slot = Some(Placed {
+                    name: String::new(),
+                    path: "/".into(),
+                    parent: None,
+                    depth: 0,
+                });
+            }
+            live_paths.insert("/".into());
+            break Some(0);
+        }
+        if chain.len() >= MAX_DEPTH || !on_chain.insert(cur) {
+            break None; // cycle or runaway chain: the topmost node becomes an orphan
+        }
+        chain.push(cur);
+        match parents.get(cur).copied().flatten() {
+            Some(p) => cur = p,
+            None => break None,
+        }
+    };
+    let mut parent = top;
+    for &n in chain.iter().rev() {
+        let Some(node) = nodes.get(n) else {
+            continue;
+        };
+        let (ppath, pdepth) = match parent.and_then(|p| placed.get(p)).and_then(Option::as_ref) {
+            Some(pp) => (pp.path.clone(), pp.depth),
+            None => (ORPHAN_DIR.to_string(), 0),
+        };
+        let base = node_name(node);
+        let mut name = base.clone();
+        let mut path = join(&ppath, &name);
+        if !node.deleted() && !live_paths.insert(path.clone()) {
+            name = format!("{base}~{}", node.id);
+            path = join(&ppath, &name);
+            live_paths.insert(path.clone());
+        }
+        if let Some(slot) = placed.get_mut(n) {
+            *slot = Some(Placed {
+                name,
+                path,
+                parent,
+                depth: pdepth + 1,
+            });
+        }
+        parent = Some(n);
+    }
+}
+
+fn node_name(n: &Node<'_>) -> String {
+    let fallback = match (n.info.record, n.swept_at) {
+        (NO_RECORD, Some(o)) => format!("#@{o:x}"),
+        (r, _) => format!("#{r}"),
+    };
+    n.info
+        .best_name()
+        .map_or(fallback.clone(), |f| sanitize_name(&f.name, &fallback))
+}
+
+fn times_json(created: u64, modified: u64, mft_modified: u64, accessed: u64) -> Value {
+    json!({
+        "created": created,
+        "modified": modified,
+        "mft_modified": mft_modified,
+        "accessed": accessed,
+    })
+}
+
+fn fn_json(f: &FileName) -> Value {
+    json!({
+        "name": f.name,
+        "namespace": f.namespace,
+        "parent_record": ref_record(f.parent_ref),
+        "parent_sequence": ref_sequence(f.parent_ref),
+    })
+}
+
+/// Content description of a stream: extents for direct reads plus `fs_meta` fields.
+fn stream_fields(
+    fs: &NtfsMounted,
+    s: &Stream,
+    meta: &mut Map<String, Value>,
+) -> (Vec<bib_fs::ExtentRun>, Vec<bib_fs::ExtentRun>) {
+    meta.insert("resident".into(), json!(s.resident));
+    meta.insert("allocated_size".into(), json!(s.allocated));
+    meta.insert("initialized_size".into(), json!(s.initialized));
+    meta.insert("attr_id".into(), json!(s.attr_id));
+    match s.data_record {
+        RecordLoc::Index(n) => meta.insert("data_record".into(), json!(n)),
+        RecordLoc::Offset(o) => meta.insert("data_record_offset".into(), json!(o)),
+    };
+    if s.sparse() {
+        meta.insert("sparse".into(), json!(true));
+    }
+    if s.encrypted() {
+        meta.insert("encrypted".into(), json!(true));
+    }
+    if let Some(e) = &s.runs_error {
+        meta.insert("runs_error".into(), json!(e));
+    }
+    if s.resident {
+        return (Vec::new(), Vec::new());
+    }
+    let map = fs.stream_map(s);
+    if map.invalid_runs > 0 {
+        meta.insert("invalid_runs".into(), json!(map.invalid_runs));
+    }
+    if s.compressed() {
+        meta.insert("compressed".into(), json!(true));
+        meta.insert("compression_unit".into(), json!(s.compression_unit));
+        meta.insert(
+            "runs".into(),
+            Value::Array(
+                s.runs
+                    .iter()
+                    .map(|r| json!([r.vcn, r.clusters, r.lcn]))
+                    .collect(),
+            ),
+        );
+        return (Vec::new(), map.extents);
+    }
+    if s.encrypted() {
+        return (Vec::new(), map.extents);
+    }
+    (map.extents.clone(), map.extents)
+}
+
+/// Recovery health of content at `scored`. `stale_in_use` marks swept records that were
+/// still in use: their clusters being allocated may mean they still own them (a broken
+/// MFT) rather than reuse (a reformat), so anything short of intact is unknown.
+fn health(
+    ctx: &TreeContext<'_>,
+    deleted: bool,
+    stale_in_use: bool,
+    scored: &[bib_fs::ExtentRun],
+) -> RecoveryHealth {
+    if !deleted || scored.iter().all(|e| e.phys_offset.is_none()) {
+        return RecoveryHealth::Intact;
+    }
+    match ctx.bitmap.map(|b| score_extents(b, scored)) {
+        Some(RecoveryHealth::Intact) => RecoveryHealth::Intact,
+        Some(_) if stale_in_use => RecoveryHealth::Unknown,
+        Some(h) => h,
+        None => RecoveryHealth::Unknown,
+    }
+}
+
+fn make_entries(
+    ctx: &TreeContext<'_>,
+    n: &Node<'_>,
+    p: &Placed,
+    parent_id: Option<u64>,
+    is_root: bool,
+    with_streams: bool,
+) -> Vec<FsEntry> {
+    let f = n.info;
+    let deleted = n.deleted();
+    let stale_in_use = n.swept_at.is_some() && f.in_use();
+    let fname = f.best_name();
+    let si = f.si;
+    let (created, modified, accessed) = match (si, fname) {
+        (Some(s), _) => (s.created, s.modified, s.accessed),
+        (None, Some(x)) => (x.created, x.modified, x.accessed),
+        (None, None) => (0, 0, 0),
+    };
+    let link = f.reparse.as_ref().and_then(|r| {
+        matches!(r.tag, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+            .then(|| r.target.clone())
+            .flatten()
+    });
+    let kind = if f.is_dir() {
+        EntryKind::Directory
+    } else if link.is_some() {
+        EntryKind::Symlink
+    } else {
+        EntryKind::File
+    };
+    let mut meta = Map::new();
+    meta.insert(
+        "mft_record".into(),
+        if f.record == NO_RECORD {
+            Value::Null
+        } else {
+            json!(f.record)
+        },
+    );
+    meta.insert("sequence".into(), json!(f.sequence));
+    meta.insert("record_flags".into(), json!(f.flags));
+    meta.insert("hard_links".into(), json!(f.link_count));
+    meta.insert("lsn".into(), json!(f.lsn));
+    meta.insert(
+        "recovered_from".into(),
+        json!(if n.swept_at.is_some() {
+            "mft_sweep"
+        } else {
+            "mft"
+        }),
+    );
+    if let Some(o) = n.swept_at {
+        meta.insert("record_offset".into(), json!(o));
+    }
+    if let Some(s) = si {
+        meta.insert("file_attributes".into(), json!(s.file_attributes));
+        meta.insert(
+            "si_filetimes".into(),
+            times_json(s.created, s.modified, s.mft_modified, s.accessed),
+        );
+    }
+    if let Some(x) = fname {
+        meta.insert("namespace".into(), json!(x.namespace));
+        meta.insert("parent_record".into(), json!(ref_record(x.parent_ref)));
+        meta.insert("parent_sequence".into(), json!(ref_sequence(x.parent_ref)));
+        meta.insert(
+            "fn_filetimes".into(),
+            times_json(x.created, x.modified, x.mft_modified, x.accessed),
+        );
+    }
+    let others: Vec<Value> = f
+        .names
+        .iter()
+        .filter(|x| Some(*x) != fname)
+        .map(fn_json)
+        .collect();
+    if !others.is_empty() {
+        meta.insert("other_names".into(), Value::Array(others));
+    }
+    if let Some(r) = &f.reparse {
+        meta.insert("reparse_tag".into(), json!(r.tag));
+    }
+    if let Some(t) = &link {
+        meta.insert("link_target".into(), json!(t));
+    }
+    if !f.extensions.is_empty() {
+        meta.insert("extension_records".into(), json!(f.extensions));
+    }
+    if !f.problems.is_empty() {
+        meta.insert("problems".into(), json!(f.problems));
+    }
+    if let Some(h) = ctx.journal.and_then(|j| {
+        (f.record != NO_RECORD)
+            .then(|| j.lookup(f.record, f.sequence, f.in_use()))
+            .flatten()
+    }) {
+        meta.insert("usn".into(), h.to_json());
+    }
+    let base_meta = meta.clone();
+
+    let (size, extents, scored) = match (kind, f.default_stream()) {
+        (EntryKind::File, Some(s)) => {
+            meta.insert("stream".into(), Value::Null);
+            let (ext, scored) = stream_fields(ctx.fs, s, &mut meta);
+            (s.size, ext, scored)
+        }
+        (EntryKind::Symlink, _) => (
+            link.as_ref().map_or(0, |t| t.len() as u64),
+            Vec::new(),
+            Vec::new(),
+        ),
+        _ => (0, Vec::new(), Vec::new()),
+    };
+    let ms = filetime_ms;
+    let main = FsEntry {
+        id: n.id,
+        parent_id,
+        name: p.name.clone(),
+        path: p.path.clone(),
+        kind,
+        size,
+        created: ms(created),
+        modified: ms(modified),
+        accessed: ms(accessed),
+        deleted,
+        source: n.source,
+        health: health(ctx, deleted, stale_in_use, &scored),
+        extents,
+        fs_meta: Value::Object(meta),
+    };
+    let mut out = vec![main];
+    if !with_streams || is_root {
+        return out;
+    }
+    // Alternate data streams sit next to their file as `name:stream`.
+    let dir_path = match p.path.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => p.path.get(..i).unwrap_or("/").to_string(),
+        None => "/".to_string(),
+    };
+    for (k, s) in f
+        .streams
+        .iter()
+        .filter(|s| !s.name.is_empty())
+        .take(MAX_STREAM_ENTRIES as usize)
+        .enumerate()
+    {
+        let mut m = base_meta.clone();
+        m.insert("stream".into(), json!(s.name));
+        let (ext, scored) = stream_fields(ctx.fs, s, &mut m);
+        let name = format!("{}:{}", p.name, sanitize_name(&s.name, "_"));
+        out.push(FsEntry {
+            id: n.id | ((k as u64 + 1) << STREAM_SHIFT),
+            parent_id,
+            path: join(&dir_path, &name),
+            name,
+            kind: EntryKind::File,
+            size: s.size,
+            created: ms(created),
+            modified: ms(modified),
+            accessed: ms(accessed),
+            deleted,
+            source: n.source,
+            health: health(ctx, deleted, stale_in_use, &scored),
+            extents: ext,
+            fs_meta: Value::Object(m),
+        });
+    }
+    out
+}

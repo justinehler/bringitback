@@ -5,8 +5,8 @@
 //! inline after the header; larger files store them in the `com.apple.ResourceFork`
 //! attribute as independently compressed 64 KiB chunks.
 //!
-//! Supported: uncompressed (1, 9, 10), zlib (3, 4) and LZVN (7, 8). LZFSE (11, 12) and
-//! LZBITMAP (13, 14) are reported as unsupported.
+//! Supported: uncompressed (1, 9, 10), zlib (3, 4), LZVN (7, 8) and LZFSE (11, 12, via
+//! the safe decoder in [`crate::lzfse`]). LZBITMAP (13, 14) is reported as unsupported.
 
 use crate::error::{Error, Result};
 use crate::util::{slice, u32_at, u64_at};
@@ -33,9 +33,9 @@ pub enum Compression {
     LzvnInline,
     /// LZVN, resource fork (type 8).
     LzvnResource,
-    /// LZFSE, inline (type 11) - not supported.
+    /// LZFSE, inline (type 11).
     LzfseInline,
-    /// LZFSE, resource fork (type 12) - not supported.
+    /// LZFSE, resource fork (type 12).
     LzfseResource,
     /// Any other type.
     Other(u32),
@@ -125,11 +125,15 @@ pub fn decode_unit(kind: Compression, src: &[u8], expected_len: usize) -> Result
             Some(_) => lzvn_decode(src, expected_len)?,
             None => Vec::new(),
         },
-        Compression::LzfseInline | Compression::LzfseResource => {
-            return Err(Error::Unsupported(
-                "LZFSE-compressed file (decmpfs type 11/12)".into(),
-            ))
-        }
+        Compression::LzfseInline | Compression::LzfseResource => match src.first() {
+            // A unit stored uncompressed: one marker byte, then the raw data (LZFSE
+            // streams always begin with a `bvx` block magic).
+            Some(&b) if b != b'b' && src.len() == expected_len + 1 => {
+                src.get(1..).unwrap_or_default().to_vec()
+            }
+            Some(_) => crate::lzfse::decode(src, expected_len)?,
+            None => Vec::new(),
+        },
         Compression::Other(t) => {
             return Err(Error::Unsupported(format!("decmpfs compression type {t}")))
         }

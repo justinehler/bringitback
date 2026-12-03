@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::checksum::verify_block_checksum;
+use crate::crypto::{XtsKey, XTS_UNIT};
 use crate::error::{Error, Result};
 use crate::io::BlockDevice;
 use crate::omap::Omap;
@@ -52,7 +53,12 @@ pub enum NodeSource {
         omap: Arc<Omap>,
         /// Newest transaction to consider.
         xid: u64,
+        /// Volume encryption key for nodes whose mapping has `OMAP_VAL_ENCRYPTED`
+        /// (`None` while the volume is locked).
+        crypto: Option<Arc<XtsKey>>,
     },
+    /// Child oids are ephemeral and resolved through a checkpoint map `(oid, paddr)`.
+    Ephemeral(Arc<Vec<(u64, u64)>>),
 }
 
 /// A parsed B-tree node holding its block bytes.
@@ -206,8 +212,17 @@ impl BTreeNode {
         }
     }
 
-    /// Key and value bytes of entry `i`. The value is `None` for ghost entries.
-    pub fn entry(&self, i: usize) -> Result<(&[u8], Option<&[u8]>)> {
+    /// Start of the key area and end of the value area (byte offsets in the node).
+    pub fn areas(&self) -> (usize, usize) {
+        (self.key_start, self.val_end)
+    }
+
+    /// Byte ranges of the key and value (`None` for ghost entries) of entry `i` within
+    /// the node.
+    pub fn entry_ranges(
+        &self,
+        i: usize,
+    ) -> Result<(std::ops::Range<usize>, Option<std::ops::Range<usize>>)> {
         const C: &str = "btree node entry";
         if i >= self.len() {
             return Err(Error::InvalidArgument(format!("entry {i} out of range")));
@@ -249,9 +264,9 @@ impl BTreeNode {
                 self.paddr
             )));
         }
-        let key = slice(&self.data, key_pos, k_len, C)?;
+        let kr = key_pos..key_pos + k_len;
         if v_off == BTOFF_INVALID {
-            return Ok((key, None));
+            return Ok((kr, None));
         }
         let v_start = self.val_end.checked_sub(v_off as usize).ok_or_else(|| {
             Error::corrupt(format!(
@@ -265,14 +280,25 @@ impl BTreeNode {
                 self.paddr
             )));
         }
-        let val = slice(&self.data, v_start, v_len, C)?;
         if v_start + v_len > self.val_end {
             return Err(Error::corrupt(format!(
                 "B-tree node {}: value {i} overruns value area",
                 self.paddr
             )));
         }
-        Ok((key, Some(val)))
+        Ok((kr, Some(v_start..v_start + v_len)))
+    }
+
+    /// Key and value bytes of entry `i`. The value is `None` for ghost entries.
+    pub fn entry(&self, i: usize) -> Result<(&[u8], Option<&[u8]>)> {
+        const C: &str = "btree node entry";
+        let (kr, vr) = self.entry_ranges(i)?;
+        let key = slice(&self.data, kr.start, kr.len(), C)?;
+        let val = match vr {
+            Some(r) => Some(slice(&self.data, r.start, r.len(), C)?),
+            None => None,
+        };
+        Ok((key, val))
     }
 
     /// Key bytes of entry `i`.
@@ -392,11 +418,17 @@ impl BTree {
         &self.source
     }
 
-    fn resolve(&self, oid: u64) -> Result<u64> {
+    /// Physical address of node `oid` and whether it is stored encrypted.
+    fn resolve(&self, oid: u64) -> Result<(u64, bool)> {
         match &self.source {
-            NodeSource::Physical => Ok(oid),
-            NodeSource::Virtual { omap, xid } => match omap.lookup(oid, *xid)? {
-                Some(m) if !m.is_deleted() => Ok(m.paddr),
+            NodeSource::Physical => Ok((oid, false)),
+            NodeSource::Ephemeral(map) => map
+                .iter()
+                .find(|(o, _)| *o == oid)
+                .map(|&(_, p)| (p, false))
+                .ok_or_else(|| Error::NotFound(format!("ephemeral B-tree node {oid}"))),
+            NodeSource::Virtual { omap, xid, .. } => match omap.lookup(oid, *xid)? {
+                Some(m) if !m.is_deleted() => Ok((m.paddr, m.is_encrypted())),
                 _ => Err(Error::NotFound(format!(
                     "virtual B-tree node {oid} not in object map at xid {xid}"
                 ))),
@@ -406,14 +438,43 @@ impl BTree {
 
     /// Reads and parses the node with object id `oid`.
     pub fn read_node(&self, oid: u64, expected_level: Option<u16>) -> Result<BTreeNode> {
-        let paddr = self.resolve(oid)?;
-        let data = read_object_block(
-            self.dev.as_ref(),
-            self.block_size,
-            paddr,
-            self.verify_checksums,
-            "B-tree node",
-        )?;
+        let (paddr, encrypted) = self.resolve(oid)?;
+        let data = if encrypted {
+            let key = match &self.source {
+                NodeSource::Virtual {
+                    crypto: Some(k), ..
+                } => k,
+                _ => {
+                    return Err(Error::Locked(format!(
+                        "B-tree node {oid} is encrypted and the volume is locked"
+                    )))
+                }
+            };
+            let mut data = read_object_block(
+                self.dev.as_ref(),
+                self.block_size,
+                paddr,
+                false,
+                "B-tree node",
+            )?;
+            let units = u64::from(self.block_size) / XTS_UNIT as u64;
+            key.decrypt(&mut data, paddr.saturating_mul(units))?;
+            if self.verify_checksums && !verify_block_checksum(&data) {
+                return Err(Error::BadChecksum {
+                    context: "B-tree node (decrypted)",
+                    paddr,
+                });
+            }
+            data
+        } else {
+            read_object_block(
+                self.dev.as_ref(),
+                self.block_size,
+                paddr,
+                self.verify_checksums,
+                "B-tree node",
+            )?
+        };
         let fixed = if self.info.key_size != 0 {
             Some((self.info.key_size, self.info.val_size))
         } else {
@@ -491,6 +552,34 @@ impl BTree {
         V: FnMut(&[u8], &[u8]) -> Result<Walk>,
     {
         self.scan(|_| Ordering::Equal, visit)
+    }
+
+    /// Visits every leaf entry including ghosts (entries without a value, as used by
+    /// space-manager free queues), skipping damaged subtrees.
+    pub fn for_each_with_ghosts<V>(&self, mut visit: V) -> Result<NodeErrors>
+    where
+        V: FnMut(&[u8], Option<&[u8]>) -> Result<Walk>,
+    {
+        let mut errors = Vec::new();
+        self.for_each_node(|node| {
+            if node.is_leaf() {
+                for i in 0..node.len() {
+                    match node.entry(i) {
+                        Ok((k, v)) => {
+                            if visit(k, v)? == Walk::Stop {
+                                return Ok(Walk::Stop);
+                            }
+                        }
+                        Err(e) => errors.push((node.paddr, e)),
+                    }
+                }
+            }
+            Ok(Walk::Continue)
+        })
+        .map(|mut e| {
+            e.extend(errors);
+            e
+        })
     }
 
     /// Visits every leaf entry, skipping (and reporting) damaged subtrees.

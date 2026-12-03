@@ -1,0 +1,1347 @@
+//! The scan session store: one SQLite file (`.bibscan`) per scan.
+//!
+//! A session records which source and partition were scanned, the volume's probe result,
+//! every entry found (filesystem metadata and carved hits), history points, warnings and
+//! the carving checkpoint. Sessions can be closed, reopened, queried page by page while
+//! a scan is still writing (WAL mode), and resumed.
+//!
+//! SQLite is compiled into the binary (`rusqlite` `bundled`), so no system library is
+//! needed on any platform.
+//!
+//! Entry ids are session ids (SQLite row ids), stable for the life of the session. The
+//! driver's own id is kept internally to read content back.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use bib_carver::{CarvedFile, Confidence};
+use bib_fs::{
+    EntryKind, EntrySource, ExtentRun, FsEntry, HistoryKind, HistoryPoint, ProbeResult,
+    RecoveryHealth,
+};
+use rusqlite::types::ToSql;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::category::{extension_of, EntryCategory};
+use crate::devices::TargetSpec;
+use crate::error::{EngineError, Result};
+use crate::scanner::{ScanMode, ScanStatus};
+use crate::util::{db_to_size, db_to_u64, now_ms, size_to_db, u64_to_db};
+
+/// `PRAGMA application_id` of `.bibscan` files ("BIBS").
+const APPLICATION_ID: i32 = 0x4249_4253;
+/// Current schema version.
+const SCHEMA_VERSION: i64 = 1;
+/// Top-level folder holding carved hits.
+pub const CARVED_DIR: &str = "/$Carved";
+/// Largest page [`ScanSession::query_entries`] returns.
+pub const MAX_PAGE: u64 = 10_000;
+/// Page size when [`SessionFilter::limit`] is `0`.
+pub const DEFAULT_PAGE: u64 = 500;
+/// Warnings kept per session.
+const MAX_WARNINGS: i64 = 10_000;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS scan (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    source_path TEXT NOT NULL,
+    source_size INTEGER NOT NULL,
+    partition INTEGER,
+    target_offset INTEGER NOT NULL,
+    target_len INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    history_id TEXT,
+    status TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    metadata_mode TEXT,
+    carve_done INTEGER NOT NULL DEFAULT 0,
+    carve_checkpoint INTEGER NOT NULL DEFAULT 0,
+    carve_total INTEGER NOT NULL DEFAULT 0,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS volume (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    kind TEXT NOT NULL,
+    info TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entries (
+    id INTEGER PRIMARY KEY,
+    fs_id INTEGER UNIQUE,
+    parent_fs_id INTEGER,
+    parent_id INTEGER,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    category TEXT NOT NULL,
+    extension TEXT,
+    size INTEGER NOT NULL,
+    created INTEGER,
+    modified INTEGER,
+    accessed INTEGER,
+    deleted INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    health TEXT NOT NULL,
+    health_ratio REAL,
+    carved_offset INTEGER UNIQUE,
+    carved_kind TEXT,
+    mime TEXT,
+    confidence TEXT,
+    size_validated INTEGER,
+    overlap_bytes INTEGER NOT NULL DEFAULT 0,
+    extents TEXT NOT NULL DEFAULT '[]',
+    fs_meta TEXT NOT NULL DEFAULT 'null'
+);
+CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(parent_id, kind, name);
+CREATE INDEX IF NOT EXISTS idx_entries_path ON entries(path);
+CREATE INDEX IF NOT EXISTS idx_entries_name ON entries(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_entries_deleted ON entries(deleted, kind);
+CREATE INDEX IF NOT EXISTS idx_entries_health ON entries(health);
+CREATE INDEX IF NOT EXISTS idx_entries_source ON entries(source);
+CREATE INDEX IF NOT EXISTS idx_entries_category ON entries(category);
+CREATE INDEX IF NOT EXISTS idx_entries_unresolved ON entries(parent_fs_id) WHERE parent_id IS NULL;
+CREATE TABLE IF NOT EXISTS history_points (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    label TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    timestamp INTEGER,
+    entry_count INTEGER
+);
+CREATE TABLE IF NOT EXISTS warnings (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
+";
+
+const ENTRY_COLS: &str = "id, parent_id, name, path, kind, category, extension, size, created, \
+    modified, accessed, deleted, source, health, health_ratio, carved_offset, carved_kind, mime, \
+    confidence, size_validated, overlap_bytes";
+
+/// Coarse recovery-health state, for filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    /// Every byte believed intact.
+    Intact,
+    /// Partly overwritten.
+    Partial,
+    /// Fully overwritten.
+    Overwritten,
+    /// Not known.
+    #[default]
+    Unknown,
+}
+
+impl HealthState {
+    /// The state of a health value.
+    pub fn of(h: &RecoveryHealth) -> Self {
+        match h {
+            RecoveryHealth::Intact => HealthState::Intact,
+            RecoveryHealth::Partial { .. } => HealthState::Partial,
+            RecoveryHealth::Overwritten => HealthState::Overwritten,
+            RecoveryHealth::Unknown => HealthState::Unknown,
+        }
+    }
+}
+
+/// How a scan's state is recorded in its session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanMeta {
+    /// Path (or name) of the scanned source.
+    pub source_path: String,
+    /// Size of the source in bytes (checked when the session is reopened).
+    pub source_size: u64,
+    /// Partition (or whole device) scanned.
+    pub target: TargetSpec,
+    /// Requested scan mode.
+    pub mode: ScanMode,
+    /// History point scanned instead of the current state.
+    pub history_id: Option<String>,
+    /// Current status.
+    pub status: ScanStatus,
+    /// Start time (ms since the Unix epoch).
+    pub started_at: i64,
+    /// Last update (ms since the Unix epoch).
+    pub updated_at: i64,
+    /// End time, once finished.
+    pub finished_at: Option<i64>,
+    /// Deepest mode whose metadata pass has completed, if any.
+    pub metadata_mode: Option<ScanMode>,
+    /// `true` once carving covered the whole target.
+    pub carve_done: bool,
+    /// Carving resumes from this target offset.
+    pub carve_checkpoint: u64,
+    /// Bytes to carve in total.
+    pub carve_total: u64,
+    /// Error that stopped the scan, if it failed.
+    pub error: Option<String>,
+}
+
+/// Details of a carved hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarvedInfo {
+    /// Byte offset of the file on the scanned target.
+    pub offset: u64,
+    /// Detector family (`jpeg`, `zip`, ...).
+    pub signature: String,
+    /// MIME type.
+    pub mime_type: String,
+    /// `low`, `medium` or `high`.
+    pub confidence: String,
+    /// `true` when the end of the file was confirmed structurally.
+    pub size_validated: bool,
+    /// Bytes of the hit covered by extents of files recovered from metadata.
+    pub overlap_bytes: u64,
+    /// `true` when the hit overlaps a file already recovered from metadata (likely a
+    /// duplicate).
+    pub overlaps_known_extent: bool,
+}
+
+/// One entry of a session, as shown to users.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEntry {
+    /// Session id.
+    pub id: i64,
+    /// Session id of the containing folder.
+    pub parent_id: Option<i64>,
+    /// File name.
+    pub name: String,
+    /// Absolute path.
+    pub path: String,
+    /// Entry type.
+    pub kind: EntryKind,
+    /// Content category.
+    pub category: EntryCategory,
+    /// Lowercase extension.
+    pub extension: Option<String>,
+    /// Size in bytes.
+    pub size: u64,
+    /// Creation time (ms since the Unix epoch).
+    pub created: Option<i64>,
+    /// Modification time (ms since the Unix epoch).
+    pub modified: Option<i64>,
+    /// Access time (ms since the Unix epoch).
+    pub accessed: Option<i64>,
+    /// No longer present in the live filesystem.
+    pub deleted: bool,
+    /// How it was found.
+    pub source: EntrySource,
+    /// How much content is believed intact.
+    pub health: RecoveryHealth,
+    /// Carving details for raw carved hits.
+    pub carved: Option<CarvedInfo>,
+}
+
+impl SessionEntry {
+    /// `true` for raw carved hits.
+    pub fn is_carved(&self) -> bool {
+        self.carved.is_some()
+    }
+}
+
+/// Sort order of [`ScanSession::query_entries`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortKey {
+    /// By path.
+    #[default]
+    Path,
+    /// By name (case-insensitive).
+    Name,
+    /// By size.
+    Size,
+    /// By modification time.
+    Modified,
+    /// By creation time.
+    Created,
+}
+
+/// Filters for [`ScanSession::query_entries`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionFilter {
+    /// Only direct children of this folder.
+    pub parent_id: Option<i64>,
+    /// Only top-level entries (no parent).
+    pub roots_only: bool,
+    /// Case-insensitive substring of the name (of the path when it contains `/`).
+    pub search: Option<String>,
+    /// Only deleted entries (including carved hits).
+    pub deleted_only: bool,
+    /// Only this health state.
+    pub health: Option<HealthState>,
+    /// Only this category.
+    pub category: Option<EntryCategory>,
+    /// Only this source (`raw_carved` for carved hits).
+    pub source: Option<EntrySource>,
+    /// Only this entry type.
+    pub kind: Option<EntryKind>,
+    /// Hide carved hits that overlap files recovered from metadata (deduplicated view).
+    pub hide_duplicates: bool,
+    /// Sort key.
+    pub sort: SortKey,
+    /// Sort descending.
+    pub descending: bool,
+    /// Rows to skip.
+    pub offset: u64,
+    /// Rows to return (`0` = [`DEFAULT_PAGE`], capped at [`MAX_PAGE`]).
+    pub limit: u64,
+}
+
+/// One page of [`ScanSession::query_entries`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionPage {
+    /// Matching entries in total.
+    pub total: u64,
+    /// Offset of this page.
+    pub offset: u64,
+    /// Requested page size.
+    pub limit: u64,
+    /// The entries.
+    pub entries: Vec<SessionEntry>,
+}
+
+/// A folder in [`ScanSession::get_folder_tree`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FolderNode {
+    /// Session id.
+    pub id: i64,
+    /// Folder name.
+    pub name: String,
+    /// Absolute path.
+    pub path: String,
+    /// Deleted folder.
+    pub deleted: bool,
+    /// How it was found.
+    pub source: EntrySource,
+    /// Direct non-folder children.
+    pub file_count: u64,
+    /// Direct non-folder children that are deleted.
+    pub deleted_file_count: u64,
+    /// Sub-folders, sorted by name.
+    pub children: Vec<FolderNode>,
+}
+
+/// Aggregate numbers of a session.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionStats {
+    /// Every entry.
+    pub total_entries: u64,
+    /// Folders.
+    pub folders: u64,
+    /// Files (and links) from filesystem metadata.
+    pub files: u64,
+    /// Deleted files from filesystem metadata.
+    pub deleted_files: u64,
+    /// Bytes in all files.
+    pub total_bytes: u64,
+    /// Bytes in deleted files.
+    pub deleted_bytes: u64,
+    /// Carved hits.
+    pub carved_files: u64,
+    /// Carved hits overlapping files recovered from metadata.
+    pub carved_duplicates: u64,
+    /// Non-folder entries per category.
+    pub by_category: HashMap<String, u64>,
+    /// Entries per source.
+    pub by_source: HashMap<String, u64>,
+    /// Non-folder entries per health state.
+    pub by_health: HashMap<String, u64>,
+    /// History points.
+    pub history_points: u64,
+    /// Warnings.
+    pub warnings: u64,
+}
+
+/// What a session entry's content is read from.
+#[derive(Debug, Clone)]
+pub(crate) enum ContentLocation {
+    /// Through the filesystem driver.
+    Fs(Box<FsEntry>),
+    /// Raw bytes of the target at `offset`.
+    Carved { offset: u64, size: u64 },
+}
+
+/// An open `.bibscan` session (or an in-memory one).
+pub struct ScanSession {
+    conn: Connection,
+    path: Option<PathBuf>,
+    fs_ids: HashMap<u64, i64>,
+    dirs: HashMap<String, i64>,
+}
+
+impl std::fmt::Debug for ScanSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanSession")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+fn enum_str<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
+fn parse_enum<T: DeserializeOwned>(s: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+}
+
+fn confidence_str(c: Confidence) -> &'static str {
+    match c {
+        Confidence::Low => "low",
+        Confidence::Medium => "medium",
+        Confidence::High => "high",
+    }
+}
+
+fn health_from_db(state: &str, ratio: Option<f64>) -> RecoveryHealth {
+    match state {
+        "intact" => RecoveryHealth::Intact,
+        "overwritten" => RecoveryHealth::Overwritten,
+        "partial" => RecoveryHealth::Partial {
+            intact_ratio: ratio.unwrap_or(0.5) as f32,
+        },
+        _ => RecoveryHealth::Unknown,
+    }
+}
+
+fn row_to_entry(r: &Row<'_>) -> rusqlite::Result<SessionEntry> {
+    let kind: String = r.get(4)?;
+    let category: String = r.get(5)?;
+    let source: String = r.get(12)?;
+    let health: String = r.get(13)?;
+    let carved_offset: Option<i64> = r.get(15)?;
+    let carved = match carved_offset {
+        Some(off) => Some(CarvedInfo {
+            offset: db_to_size(off),
+            signature: r.get::<_, Option<String>>(16)?.unwrap_or_default(),
+            mime_type: r.get::<_, Option<String>>(17)?.unwrap_or_default(),
+            confidence: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
+            size_validated: r.get::<_, Option<i64>>(19)?.unwrap_or(0) != 0,
+            overlap_bytes: db_to_size(r.get(20)?),
+            overlaps_known_extent: r.get::<_, i64>(20)? > 0,
+        }),
+        None => None,
+    };
+    Ok(SessionEntry {
+        id: r.get(0)?,
+        parent_id: r.get(1)?,
+        name: r.get(2)?,
+        path: r.get(3)?,
+        kind: parse_enum(&kind).unwrap_or(EntryKind::Other),
+        category: EntryCategory::parse(&category).unwrap_or_default(),
+        extension: r.get(6)?,
+        size: db_to_size(r.get(7)?),
+        created: r.get(8)?,
+        modified: r.get(9)?,
+        accessed: r.get(10)?,
+        deleted: r.get::<_, i64>(11)? != 0,
+        source: parse_enum(&source).unwrap_or_default(),
+        health: health_from_db(&health, r.get(14)?),
+        carved,
+    })
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('%');
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+fn category_dir(c: EntryCategory) -> &'static str {
+    match c {
+        EntryCategory::Photo => "Photos",
+        EntryCategory::Video => "Videos",
+        EntryCategory::Audio => "Audio",
+        EntryCategory::Document => "Documents",
+        EntryCategory::Archive => "Archives",
+        EntryCategory::Database => "Databases",
+        EntryCategory::Text => "Text",
+        EntryCategory::Folder | EntryCategory::Other => "Other",
+    }
+}
+
+impl ScanSession {
+    /// Creates a new session file. Fails if `path` already exists.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if path.exists() {
+            return Err(EngineError::InvalidArgument(format!(
+                "{} already exists",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::init(conn, Some(path.to_path_buf()), true)
+    }
+
+    /// Opens an existing session file.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !path.is_file() {
+            return Err(EngineError::NotFound(format!(
+                "scan session {}",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::init(conn, Some(path.to_path_buf()), false)
+    }
+
+    /// Opens `path` if it exists, otherwise creates it.
+    pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
+        if path.as_ref().exists() {
+            Self::open(path)
+        } else {
+            Self::create(path)
+        }
+    }
+
+    /// A session that lives only in memory (one-shot scans and tests).
+    pub fn in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?, None, true)
+    }
+
+    /// `true` when `path` looks like a session file (SQLite with the BringItBack
+    /// application id).
+    pub fn is_session_file(path: impl AsRef<Path>) -> bool {
+        use std::io::Read;
+        let mut head = [0u8; 72];
+        let ok = std::fs::File::open(path.as_ref())
+            .and_then(|mut f| f.read_exact(&mut head))
+            .is_ok();
+        ok && head.get(..16) == Some(b"SQLite format 3\0".as_slice())
+            && head.get(68..72) == Some(APPLICATION_ID.to_be_bytes().as_slice())
+    }
+
+    fn init(conn: Connection, path: Option<PathBuf>, new: bool) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        let app_id: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        if !new && app_id != APPLICATION_ID {
+            return Err(EngineError::InvalidArgument(
+                "not a BringItBack scan session".into(),
+            ));
+        }
+        if new {
+            // Written before WAL mode so the id lands in the main file at once and
+            // `is_session_file` recognizes a session that is still being scanned.
+            conn.pragma_update(None, "application_id", APPLICATION_ID)?;
+        }
+        if path.is_some() {
+            // WAL lets the UI read pages while a scan writes. SQLite folds the WAL back
+            // into the main file when the last connection closes.
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+        if new {
+            conn.execute_batch(SCHEMA)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+                [SCHEMA_VERSION.to_string()],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('created_at', ?1)",
+                [now_ms().to_string()],
+            )?;
+        } else {
+            let v: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if v.as_deref() != Some(SCHEMA_VERSION.to_string().as_str()) {
+                return Err(EngineError::Unsupported(format!(
+                    "scan session schema version {} (expected {SCHEMA_VERSION})",
+                    v.unwrap_or_else(|| "unknown".into())
+                )));
+            }
+        }
+        Ok(Self {
+            conn,
+            path,
+            fs_ids: HashMap::new(),
+            dirs: HashMap::new(),
+        })
+    }
+
+    /// The session file, or `None` for an in-memory session.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    // ------------------------------------------------------------------ scan state
+
+    /// The recorded scan state, if a scan was started in this session.
+    pub fn scan_meta(&self) -> Result<Option<ScanMeta>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT source_path, source_size, partition, target_offset, target_len, mode, \
+                 history_id, status, started_at, updated_at, finished_at, metadata_mode, \
+                 carve_done, carve_checkpoint, carve_total, error FROM scan WHERE id = 1",
+                [],
+                |r| {
+                    let mode: String = r.get(5)?;
+                    let status: String = r.get(7)?;
+                    let md: Option<String> = r.get(11)?;
+                    Ok(ScanMeta {
+                        source_path: r.get(0)?,
+                        source_size: db_to_size(r.get(1)?),
+                        target: TargetSpec {
+                            partition: r
+                                .get::<_, Option<i64>>(2)?
+                                .and_then(|p| u32::try_from(p).ok()),
+                            offset_bytes: db_to_size(r.get(3)?),
+                            len_bytes: db_to_size(r.get(4)?),
+                        },
+                        mode: parse_enum(&mode).unwrap_or_default(),
+                        history_id: r.get(6)?,
+                        status: parse_enum(&status).unwrap_or(ScanStatus::Failed),
+                        started_at: r.get(8)?,
+                        updated_at: r.get(9)?,
+                        finished_at: r.get(10)?,
+                        metadata_mode: md.as_deref().and_then(parse_enum),
+                        carve_done: r.get::<_, i64>(12)? != 0,
+                        carve_checkpoint: db_to_size(r.get(13)?),
+                        carve_total: db_to_size(r.get(14)?),
+                        error: r.get(15)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Records (or replaces) the scan state.
+    pub(crate) fn put_scan_meta(&mut self, m: &ScanMeta) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO scan (id, source_path, source_size, partition, target_offset, \
+             target_len, mode, history_id, status, started_at, updated_at, finished_at, \
+             metadata_mode, carve_done, carve_checkpoint, carve_total, error) \
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                m.source_path,
+                size_to_db(m.source_size),
+                m.target.partition.map(i64::from),
+                size_to_db(m.target.offset_bytes),
+                size_to_db(m.target.len_bytes),
+                enum_str(&m.mode),
+                m.history_id,
+                enum_str(&m.status),
+                m.started_at,
+                m.updated_at,
+                m.finished_at,
+                m.metadata_mode.as_ref().map(enum_str),
+                i64::from(m.carve_done),
+                size_to_db(m.carve_checkpoint),
+                size_to_db(m.carve_total),
+                m.error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Saves the carving checkpoint (all hits before `offset` are stored).
+    pub(crate) fn set_carve_checkpoint(&mut self, offset: u64, total: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE scan SET carve_checkpoint = ?1, carve_total = ?2, updated_at = ?3 WHERE id = 1",
+            params![size_to_db(offset), size_to_db(total), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// The volume's probe result, if one was recorded.
+    pub fn volume(&self) -> Result<Option<ProbeResult>> {
+        let info: Option<String> = self
+            .conn
+            .query_row("SELECT info FROM volume WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        Ok(match info {
+            Some(s) => Some(serde_json::from_str(&s)?),
+            None => None,
+        })
+    }
+
+    pub(crate) fn set_volume(&mut self, info: &ProbeResult) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO volume (id, kind, info) VALUES (1, ?1, ?2)",
+            params![info.kind.as_str(), serde_json::to_string(info)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn add_history_points(&mut self, points: &[HistoryPoint]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT OR REPLACE INTO history_points (id, kind, label, sequence, timestamp, entry_count) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for p in points {
+                st.execute(params![
+                    p.id,
+                    enum_str(&p.kind),
+                    p.label,
+                    u64_to_db(p.sequence),
+                    p.timestamp,
+                    p.entry_count.map(size_to_db),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// History points found by the scan, oldest first.
+    pub fn history_points(&self) -> Result<Vec<HistoryPoint>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, kind, label, sequence, timestamp, entry_count FROM history_points ORDER BY sequence",
+        )?;
+        let rows = st.query_map([], |r| {
+            let kind: String = r.get(1)?;
+            Ok(HistoryPoint {
+                id: r.get(0)?,
+                kind: parse_enum(&kind).unwrap_or(HistoryKind::Checkpoint),
+                label: r.get(2)?,
+                sequence: db_to_u64(r.get(3)?),
+                timestamp: r.get(4)?,
+                entry_count: r.get::<_, Option<i64>>(5)?.map(db_to_size),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn add_warning(&mut self, message: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO warnings (message) SELECT ?1 WHERE (SELECT COUNT(*) FROM warnings) < ?2",
+            params![message, MAX_WARNINGS],
+        )?;
+        Ok(())
+    }
+
+    /// Warnings recorded during the scan.
+    pub fn warnings(&self) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT message FROM warnings ORDER BY id")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ------------------------------------------------------------------ writing entries
+
+    /// Stores a batch of filesystem entries. Entries already in the session (same driver
+    /// id, e.g. when a scan is resumed) are skipped. Returns the newly stored entries.
+    pub(crate) fn insert_fs_entries(&mut self, entries: &[FsEntry]) -> Result<Vec<SessionEntry>> {
+        let mut out = Vec::with_capacity(entries.len());
+        let Self { conn, fs_ids, .. } = self;
+        let tx = conn.transaction()?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO entries (fs_id, parent_fs_id, parent_id, name, path, kind, category, \
+                 extension, size, created, modified, accessed, deleted, source, health, \
+                 health_ratio, extents, fs_meta) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) \
+                 ON CONFLICT(fs_id) DO NOTHING",
+            )?;
+            let mut sel = tx.prepare_cached("SELECT id FROM entries WHERE fs_id = ?1")?;
+            for e in entries {
+                let parent_id = match e.parent_id {
+                    Some(p) => match fs_ids.get(&p) {
+                        Some(id) => Some(*id),
+                        None => sel
+                            .query_row([u64_to_db(p)], |r| r.get::<_, i64>(0))
+                            .optional()?,
+                    },
+                    None => None,
+                };
+                let category = EntryCategory::for_entry(e.kind, &e.name);
+                let extension = match e.kind {
+                    EntryKind::File => extension_of(&e.name),
+                    _ => None,
+                };
+                let n = ins.execute(params![
+                    u64_to_db(e.id),
+                    e.parent_id.map(u64_to_db),
+                    parent_id,
+                    e.name,
+                    e.path,
+                    enum_str(&e.kind),
+                    category.as_str(),
+                    extension,
+                    size_to_db(e.size),
+                    e.created,
+                    e.modified,
+                    e.accessed,
+                    i64::from(e.deleted),
+                    enum_str(&e.source),
+                    enum_str(&HealthState::of(&e.health)),
+                    e.health.ratio().map(f64::from),
+                    serde_json::to_string(&e.extents)?,
+                    serde_json::to_string(&e.fs_meta)?,
+                ])?;
+                if n == 1 {
+                    let id = tx.last_insert_rowid();
+                    fs_ids.insert(e.id, id);
+                    out.push(SessionEntry {
+                        id,
+                        parent_id,
+                        name: e.name.clone(),
+                        path: e.path.clone(),
+                        kind: e.kind,
+                        category,
+                        extension,
+                        size: e.size,
+                        created: e.created,
+                        modified: e.modified,
+                        accessed: e.accessed,
+                        deleted: e.deleted,
+                        source: e.source,
+                        health: e.health,
+                        carved: None,
+                    });
+                } else if let Some(id) = sel
+                    .query_row([u64_to_db(e.id)], |r| r.get::<_, i64>(0))
+                    .optional()?
+                {
+                    fs_ids.insert(e.id, id);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Links entries whose parent arrived after them. Run after a metadata pass.
+    pub(crate) fn resolve_parents(&mut self) -> Result<u64> {
+        let n = self.conn.execute(
+            "UPDATE entries SET parent_id = (SELECT p.id FROM entries p WHERE p.fs_id = entries.parent_fs_id) \
+             WHERE parent_id IS NULL AND parent_fs_id IS NOT NULL",
+            [],
+        )?;
+        Ok(n as u64)
+    }
+
+    fn synthetic_dir(
+        tx: &Transaction<'_>,
+        cache: &mut HashMap<String, i64>,
+        path: &str,
+        name: &str,
+        parent: Option<i64>,
+        created: &mut Vec<SessionEntry>,
+    ) -> Result<i64> {
+        if let Some(id) = cache.get(path) {
+            return Ok(*id);
+        }
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM entries WHERE path = ?1 AND fs_id IS NULL AND carved_offset IS NULL \
+                 AND kind = 'directory'",
+                [path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                tx.execute(
+                    "INSERT INTO entries (parent_id, name, path, kind, category, size, deleted, source, health) \
+                     VALUES (?1, ?2, ?3, 'directory', 'folder', 0, 1, 'raw_carved', 'unknown')",
+                    params![parent, name, path],
+                )?;
+                let id = tx.last_insert_rowid();
+                created.push(SessionEntry {
+                    id,
+                    parent_id: parent,
+                    name: name.to_string(),
+                    path: path.to_string(),
+                    kind: EntryKind::Directory,
+                    category: EntryCategory::Folder,
+                    extension: None,
+                    size: 0,
+                    created: None,
+                    modified: None,
+                    accessed: None,
+                    deleted: true,
+                    source: EntrySource::RawCarved,
+                    health: RecoveryHealth::Unknown,
+                    carved: None,
+                });
+                id
+            }
+        };
+        cache.insert(path.to_string(), id);
+        Ok(id)
+    }
+
+    /// Stores carved hits (`(hit, bytes overlapping known extents)`) under
+    /// `/$Carved/<Category>/`. Hits already stored at the same offset are skipped.
+    /// Returns the new entries, including newly created folders.
+    pub(crate) fn insert_carved(
+        &mut self,
+        hits: &[(CarvedFile, u64)],
+    ) -> Result<Vec<SessionEntry>> {
+        let mut out = Vec::with_capacity(hits.len());
+        let Self { conn, dirs, .. } = self;
+        let tx = conn.transaction()?;
+        {
+            let root_name = CARVED_DIR.trim_start_matches('/');
+            let root = Self::synthetic_dir(&tx, dirs, CARVED_DIR, root_name, None, &mut out)?;
+            for (hit, overlap) in hits {
+                let category = EntryCategory::from_carved(hit.category);
+                let dir_name = category_dir(category);
+                let dir_path = format!("{CARVED_DIR}/{dir_name}");
+                let dir =
+                    Self::synthetic_dir(&tx, dirs, &dir_path, dir_name, Some(root), &mut out)?;
+                let path = format!("{dir_path}/{}", hit.suggested_name);
+                let n = tx.execute(
+                    "INSERT INTO entries (parent_id, name, path, kind, category, extension, size, \
+                     deleted, source, health, carved_offset, carved_kind, mime, confidence, \
+                     size_validated, overlap_bytes) \
+                     VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6, 1, 'raw_carved', 'unknown', ?7, ?8, ?9, ?10, ?11, ?12) \
+                     ON CONFLICT(carved_offset) DO NOTHING",
+                    params![
+                        dir,
+                        hit.suggested_name,
+                        path,
+                        category.as_str(),
+                        hit.extension,
+                        size_to_db(hit.size),
+                        size_to_db(hit.offset),
+                        hit.kind.name(),
+                        hit.mime_type,
+                        confidence_str(hit.confidence),
+                        i64::from(hit.size_validated),
+                        size_to_db(*overlap),
+                    ],
+                )?;
+                if n == 1 {
+                    out.push(SessionEntry {
+                        id: tx.last_insert_rowid(),
+                        parent_id: Some(dir),
+                        name: hit.suggested_name.clone(),
+                        path,
+                        kind: EntryKind::File,
+                        category,
+                        extension: Some(hit.extension.to_string()),
+                        size: hit.size,
+                        created: None,
+                        modified: None,
+                        accessed: None,
+                        deleted: true,
+                        source: EntrySource::RawCarved,
+                        health: RecoveryHealth::Unknown,
+                        carved: Some(CarvedInfo {
+                            offset: hit.offset,
+                            signature: hit.kind.name().to_string(),
+                            mime_type: hit.mime_type.to_string(),
+                            confidence: confidence_str(hit.confidence).to_string(),
+                            size_validated: hit.size_validated,
+                            overlap_bytes: *overlap,
+                            overlaps_known_extent: *overlap > 0,
+                        }),
+                    });
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// `(id, offset, size, overlap_bytes)` of every carved hit.
+    pub(crate) fn carved_ranges(&self) -> Result<Vec<(i64, u64, u64, u64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, carved_offset, size, overlap_bytes FROM entries WHERE carved_offset IS NOT NULL",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                db_to_size(r.get(1)?),
+                db_to_size(r.get(2)?),
+                db_to_size(r.get(3)?),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Updates the overlap of carved hits: `(id, overlap_bytes)`.
+    pub(crate) fn update_overlaps(&mut self, updates: &[(i64, u64)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut st =
+                tx.prepare_cached("UPDATE entries SET overlap_bytes = ?2 WHERE id = ?1")?;
+            for (id, overlap) in updates {
+                st.execute(params![id, size_to_db(*overlap)])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Calls `f(phys_offset, len)` for every non-sparse extent of every entry recovered
+    /// from metadata.
+    pub(crate) fn for_each_extent(&self, f: &mut dyn FnMut(u64, u64)) -> Result<()> {
+        let mut st = self
+            .conn
+            .prepare("SELECT extents FROM entries WHERE fs_id IS NOT NULL AND extents != '[]'")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let s: String = r.get(0)?;
+            if let Ok(ext) = serde_json::from_str::<Vec<ExtentRun>>(&s) {
+                for e in ext {
+                    if let Some(p) = e.phys_offset {
+                        f(p, e.len);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ queries
+
+    /// One page of entries matching `filter`.
+    pub fn query_entries(&self, filter: &SessionFilter) -> Result<SessionPage> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
+        if let Some(p) = filter.parent_id {
+            args.push(Box::new(p));
+            clauses.push(format!("parent_id = ?{}", args.len()));
+        }
+        if filter.roots_only {
+            clauses.push("parent_id IS NULL".into());
+        }
+        if let Some(q) = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            let col = if q.contains('/') { "path" } else { "name" };
+            args.push(Box::new(escape_like(q)));
+            clauses.push(format!("{col} LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+        if filter.deleted_only {
+            clauses.push("deleted = 1".into());
+        }
+        if let Some(h) = filter.health {
+            args.push(Box::new(enum_str(&h)));
+            clauses.push(format!("health = ?{}", args.len()));
+        }
+        if let Some(c) = filter.category {
+            args.push(Box::new(c.as_str()));
+            clauses.push(format!("category = ?{}", args.len()));
+        }
+        if let Some(s) = filter.source {
+            args.push(Box::new(enum_str(&s)));
+            clauses.push(format!("source = ?{}", args.len()));
+        }
+        if let Some(k) = filter.kind {
+            args.push(Box::new(enum_str(&k)));
+            clauses.push(format!("kind = ?{}", args.len()));
+        }
+        if filter.hide_duplicates {
+            clauses.push("NOT (carved_offset IS NOT NULL AND overlap_bytes > 0)".into());
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let total: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM entries{where_sql}"),
+            rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
+            |r| r.get(0),
+        )?;
+        let dir = if filter.descending { "DESC" } else { "ASC" };
+        let key = match filter.sort {
+            SortKey::Path => format!("path {dir}"),
+            SortKey::Name => format!("name COLLATE NOCASE {dir}"),
+            SortKey::Size => format!("size {dir}"),
+            SortKey::Modified => format!("modified {dir}"),
+            SortKey::Created => format!("created {dir}"),
+        };
+        let folders_first = if filter.parent_id.is_some() || filter.roots_only {
+            "(kind = 'directory') DESC, "
+        } else {
+            ""
+        };
+        let limit = match filter.limit {
+            0 => DEFAULT_PAGE,
+            n => n.min(MAX_PAGE),
+        };
+        args.push(Box::new(size_to_db(limit)));
+        let li = args.len();
+        args.push(Box::new(size_to_db(filter.offset)));
+        let oi = args.len();
+        let sql = format!(
+            "SELECT {ENTRY_COLS} FROM entries{where_sql} ORDER BY {folders_first}{key}, id ASC LIMIT ?{li} OFFSET ?{oi}"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(
+            rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
+            row_to_entry,
+        )?;
+        Ok(SessionPage {
+            total: db_to_size(total),
+            offset: filter.offset,
+            limit,
+            entries: rows.collect::<rusqlite::Result<_>>()?,
+        })
+    }
+
+    /// One entry by session id.
+    pub fn get_entry(&self, id: i64) -> Result<Option<SessionEntry>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"),
+                [id],
+                row_to_entry,
+            )
+            .optional()?)
+    }
+
+    /// Entries whose path is exactly `path` (a live file and its deleted versions can
+    /// share a path).
+    pub fn find_by_path(&self, path: &str) -> Result<Vec<SessionEntry>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries WHERE path = ?1 ORDER BY deleted, id"
+        ))?;
+        let rows = st.query_map([path], row_to_entry)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Direct children of folder `id`, folders first.
+    pub fn children(&self, id: i64) -> Result<Vec<SessionEntry>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries WHERE parent_id = ?1 ORDER BY (kind = 'directory') DESC, name, id"
+        ))?;
+        let rows = st.query_map([id], row_to_entry)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Where the content of entry `id` is read from.
+    pub(crate) fn content_location(&self, id: i64) -> Result<ContentLocation> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT fs_id, parent_fs_id, name, path, kind, size, created, modified, accessed, \
+                 deleted, source, health, health_ratio, extents, fs_meta, carved_offset \
+                 FROM entries WHERE id = ?1",
+                [id],
+                |r| {
+                    let fs_id: Option<i64> = r.get(0)?;
+                    let carved: Option<i64> = r.get(15)?;
+                    let size = db_to_size(r.get(5)?);
+                    if let Some(off) = carved {
+                        return Ok(Some(ContentLocation::Carved {
+                            offset: db_to_size(off),
+                            size,
+                        }));
+                    }
+                    let Some(fs_id) = fs_id else {
+                        return Ok(None);
+                    };
+                    let kind: String = r.get(4)?;
+                    let source: String = r.get(10)?;
+                    let health: String = r.get(11)?;
+                    let extents: String = r.get(13)?;
+                    let meta: String = r.get(14)?;
+                    Ok(Some(ContentLocation::Fs(Box::new(FsEntry {
+                        id: db_to_u64(fs_id),
+                        parent_id: r.get::<_, Option<i64>>(1)?.map(db_to_u64),
+                        name: r.get(2)?,
+                        path: r.get(3)?,
+                        kind: parse_enum(&kind).unwrap_or(EntryKind::Other),
+                        size,
+                        created: r.get(6)?,
+                        modified: r.get(7)?,
+                        accessed: r.get(8)?,
+                        deleted: r.get::<_, i64>(9)? != 0,
+                        source: parse_enum(&source).unwrap_or_default(),
+                        health: health_from_db(&health, r.get(12)?),
+                        extents: serde_json::from_str(&extents).unwrap_or_default(),
+                        fs_meta: serde_json::from_str(&meta).unwrap_or(serde_json::Value::Null),
+                    }))))
+                },
+            )
+            .optional()?;
+        match row {
+            Some(Some(loc)) => Ok(loc),
+            Some(None) => Err(EngineError::InvalidArgument(format!(
+                "entry {id} has no content"
+            ))),
+            None => Err(EngineError::NotFound(format!("entry {id}"))),
+        }
+    }
+
+    /// Every folder as a tree (roots first, children sorted by name). Folders whose
+    /// parent chain is broken or cyclic become roots.
+    pub fn get_folder_tree(&self) -> Result<Vec<FolderNode>> {
+        struct Flat {
+            parent: Option<i64>,
+            node: FolderNode,
+        }
+        let mut counts: HashMap<i64, (u64, u64)> = HashMap::new();
+        {
+            let mut st = self.conn.prepare(
+                "SELECT parent_id, COUNT(*), SUM(deleted) FROM entries \
+                 WHERE kind != 'directory' AND parent_id IS NOT NULL GROUP BY parent_id",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let p: i64 = r.get(0)?;
+                counts.insert(p, (db_to_size(r.get(1)?), db_to_size(r.get(2)?)));
+            }
+        }
+        let mut flat: HashMap<i64, Flat> = HashMap::new();
+        let mut order: Vec<i64> = Vec::new();
+        {
+            let mut st = self.conn.prepare(
+                "SELECT id, parent_id, name, path, deleted, source FROM entries \
+                 WHERE kind = 'directory' ORDER BY name COLLATE NOCASE, id",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let source: String = r.get(5)?;
+                let (file_count, deleted_file_count) = counts.get(&id).copied().unwrap_or((0, 0));
+                order.push(id);
+                flat.insert(
+                    id,
+                    Flat {
+                        parent: r.get(1)?,
+                        node: FolderNode {
+                            id,
+                            name: r.get(2)?,
+                            path: r.get(3)?,
+                            deleted: r.get::<_, i64>(4)? != 0,
+                            source: parse_enum(&source).unwrap_or_default(),
+                            file_count,
+                            deleted_file_count,
+                            children: Vec::new(),
+                        },
+                    },
+                );
+            }
+        }
+        let mut kids: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut roots: Vec<i64> = Vec::new();
+        for id in &order {
+            match flat.get(id).and_then(|f| f.parent) {
+                Some(p) if p != *id && flat.contains_key(&p) => {
+                    kids.entry(p).or_default().push(*id)
+                }
+                _ => roots.push(*id),
+            }
+        }
+        // Iterative DFS for a pre-order of reachable folders; cycles leave nodes
+        // unvisited, which then become extra roots.
+        let mut visited: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut pre: Vec<i64> = Vec::new();
+        let mut tops: Vec<i64> = Vec::new();
+        let mut candidates = roots.clone();
+        candidates.extend(order.iter().copied());
+        for start in candidates {
+            if visited.contains(&start) {
+                continue;
+            }
+            tops.push(start);
+            let mut stack = vec![start];
+            while let Some(n) = stack.pop() {
+                if !visited.insert(n) {
+                    continue;
+                }
+                pre.push(n);
+                if let Some(ch) = kids.get(&n) {
+                    stack.extend(ch.iter().rev().filter(|c| !visited.contains(c)));
+                }
+            }
+        }
+        // Build bottom-up: children are finished before their parents in reverse pre-order.
+        let mut built: HashMap<i64, FolderNode> = HashMap::new();
+        for id in pre.iter().rev() {
+            let Some(mut f) = flat.remove(id) else {
+                continue;
+            };
+            if let Some(ch) = kids.get(id) {
+                f.node.children = ch.iter().filter_map(|c| built.remove(c)).collect();
+            }
+            built.insert(*id, f.node);
+        }
+        Ok(tops.into_iter().filter_map(|t| built.remove(&t)).collect())
+    }
+
+    /// Aggregate numbers for the UI and CLI summaries.
+    pub fn get_stats(&self) -> Result<SessionStats> {
+        let mut s = SessionStats::default();
+        self.conn.query_row(
+            "SELECT COUNT(*), \
+             COALESCE(SUM(kind = 'directory'), 0), \
+             COALESCE(SUM(kind != 'directory' AND carved_offset IS NULL), 0), \
+             COALESCE(SUM(kind != 'directory' AND carved_offset IS NULL AND deleted = 1), 0), \
+             COALESCE(SUM(CASE WHEN kind != 'directory' THEN size ELSE 0 END), 0), \
+             COALESCE(SUM(CASE WHEN kind != 'directory' AND deleted = 1 THEN size ELSE 0 END), 0), \
+             COALESCE(SUM(carved_offset IS NOT NULL), 0), \
+             COALESCE(SUM(carved_offset IS NOT NULL AND overlap_bytes > 0), 0) \
+             FROM entries",
+            [],
+            |r| {
+                s.total_entries = db_to_size(r.get(0)?);
+                s.folders = db_to_size(r.get(1)?);
+                s.files = db_to_size(r.get(2)?);
+                s.deleted_files = db_to_size(r.get(3)?);
+                s.total_bytes = db_to_size(r.get(4)?);
+                s.deleted_bytes = db_to_size(r.get(5)?);
+                s.carved_files = db_to_size(r.get(6)?);
+                s.carved_duplicates = db_to_size(r.get(7)?);
+                Ok(())
+            },
+        )?;
+        let group = |sql: &str| -> Result<HashMap<String, u64>> {
+            let mut st = self.conn.prepare(sql)?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, db_to_size(r.get(1)?))))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        s.by_category = group(
+            "SELECT category, COUNT(*) FROM entries WHERE kind != 'directory' GROUP BY category",
+        )?;
+        s.by_source = group("SELECT source, COUNT(*) FROM entries GROUP BY source")?;
+        s.by_health = group(
+            "SELECT health, COUNT(*) FROM entries WHERE kind != 'directory' GROUP BY health",
+        )?;
+        s.history_points = db_to_size(self.conn.query_row(
+            "SELECT COUNT(*) FROM history_points",
+            [],
+            |r| r.get(0),
+        )?);
+        s.warnings = db_to_size(
+            self.conn
+                .query_row("SELECT COUNT(*) FROM warnings", [], |r| r.get(0))?,
+        );
+        Ok(s)
+    }
+}

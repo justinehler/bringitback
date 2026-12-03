@@ -1,7 +1,7 @@
 //! Container-level image builder: block allocation, B-tree writing, object maps,
 //! space manager and the checkpoint descriptor / data rings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fs_apfs::types::{
     obj_type, BTREE_PHYSICAL, BTREE_SEQUENTIAL_INSERT, CHECKPOINT_MAP_LAST, NX_INCOMPAT_VERSION2,
@@ -10,9 +10,9 @@ use fs_apfs::types::{
 
 use crate::encode::{
     encode_node, finish_object, node_bytes_needed, node_capacity, put_bytes, put_obj_header,
-    put_u32, put_u64, NodeMeta, TreeParams, TreeStats,
+    put_u16, put_u32, put_u64, NodeMeta, TreeParams, TreeStats,
 };
-use crate::fs::VolumeBuilder;
+use crate::fs::{EncryptionModel, VolumeBuilder};
 
 /// Key/value pairs of one B-tree node.
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;
@@ -91,6 +91,8 @@ pub struct CommitInfo {
     pub container_omap_phys: u64,
     /// Descriptor slot of the checkpoint superblock.
     pub desc_slot: u32,
+    /// Space-manager bitmap blocks written by this commit (one per chunk).
+    pub bitmap_blocks: Vec<u64>,
 }
 
 /// Builds an APFS container image in memory.
@@ -107,6 +109,15 @@ pub struct ContainerBuilder {
     prev_metadata: Vec<u64>,
     container_omap_history: Vec<(u64, u64, u64)>,
     commits: Vec<CommitInfo>,
+    pinned: BTreeSet<u64>,
+    keybags: Option<KeybagBlocks>,
+}
+
+/// Where the keybags of an encrypted container live.
+#[derive(Debug, Clone)]
+struct KeybagBlocks {
+    container: u64,
+    volumes: BTreeMap<[u8; 16], u64>,
 }
 
 impl ContainerBuilder {
@@ -130,7 +141,52 @@ impl ContainerBuilder {
             prev_metadata: Vec::new(),
             container_omap_history: Vec::new(),
             commits: Vec::new(),
+            pinned: BTreeSet::new(),
+            keybags: None,
             opts,
+        }
+    }
+
+    /// Creates a new, empty container written over the bytes of an existing image, as
+    /// a quick format (`newfs_apfs` / Disk Utility "Erase") does: the new container
+    /// allocates from the start of the disk and leaves everything else untouched.
+    pub fn new_over(opts: BuilderOptions, mut old: Vec<u8>) -> Self {
+        let mut cb = Self::new(opts);
+        old.resize(cb.bytes.len(), 0);
+        // newfs zeroes the superblock and checkpoint areas only.
+        let fixed = (1 + cb.opts.desc_blocks as usize + cb.opts.data_blocks as usize)
+            * cb.opts.block_size as usize;
+        if let Some(head) = old.get_mut(..fixed) {
+            head.fill(0);
+        }
+        cb.bytes = old;
+        cb
+    }
+
+    /// The next block the allocator will hand out.
+    pub fn high_water(&self) -> u64 {
+        self.next_block
+    }
+
+    /// Frees blocks and rewrites the last commit's allocation bitmaps to match, as if the
+    /// space manager had already processed the deletion.
+    pub fn free_blocks_now(&mut self, start: u64, n: u64) {
+        self.free_blocks(start, n);
+        let Some(last) = self.commits.last().cloned() else {
+            return;
+        };
+        let bs = self.opts.block_size as usize;
+        let per_chunk = (bs * 8) as u64;
+        for (i, &bm) in last.bitmap_blocks.iter().enumerate() {
+            let first = i as u64 * per_chunk;
+            let count = per_chunk.min(self.opts.block_count - first);
+            let mut bitmap = vec![0u8; bs];
+            for b in 0..count {
+                if self.is_allocated(first + b) {
+                    bitmap[(b / 8) as usize] |= 1 << (b % 8);
+                }
+            }
+            self.write_at_block(bm, &bitmap);
         }
     }
 
@@ -356,8 +412,20 @@ impl ContainerBuilder {
     pub(crate) fn write_omap(
         &mut self,
         xid: u64,
+        entries: Vec<(u64, u64, u64)>,
+        max_leaf_entries: usize,
+        meta: &mut Vec<u64>,
+    ) -> (u64, TreeLayout) {
+        self.write_omap_flags(xid, entries, max_leaf_entries, 0, meta)
+    }
+
+    /// Like [`write_omap`](Self::write_omap), with `ov_flags` on every mapping.
+    pub(crate) fn write_omap_flags(
+        &mut self,
+        xid: u64,
         mut entries: Vec<(u64, u64, u64)>,
         max_leaf_entries: usize,
+        val_flags: u32,
         meta: &mut Vec<u64>,
     ) -> (u64, TreeLayout) {
         entries.sort();
@@ -369,6 +437,7 @@ impl ContainerBuilder {
                 put_u64(&mut k, 0, oid);
                 put_u64(&mut k, 8, x);
                 let mut v = vec![0u8; 16];
+                put_u32(&mut v, 0, val_flags);
                 put_u32(&mut v, 4, self.opts.block_size);
                 put_u64(&mut v, 8, paddr);
                 (k, v)
@@ -400,8 +469,15 @@ impl ContainerBuilder {
         (phys, layout)
     }
 
-    /// Writes an empty physical B-tree (used for extent-reference and snapshot trees).
-    pub(crate) fn write_empty_tree(&mut self, xid: u64, subtype: u32, meta: &mut Vec<u64>) -> u64 {
+    /// Writes a physical, variable-size B-tree (extent-reference and snapshot trees)
+    /// holding `entries` sorted by key.
+    pub(crate) fn write_physical_tree(
+        &mut self,
+        xid: u64,
+        subtype: u32,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        meta: &mut Vec<u64>,
+    ) -> u64 {
         let params = TreeParams {
             storage: obj_type::OBJ_PHYSICAL,
             subtype,
@@ -409,8 +485,24 @@ impl ContainerBuilder {
             fixed: None,
             block_size: self.opts.block_size as usize,
         };
-        self.write_tree(&params, xid, None, Vec::new(), 1, 1, meta)
+        self.write_tree(&params, xid, None, entries, usize::MAX, 64, meta)
             .root_oid
+    }
+
+    /// Keeps the metadata blocks of the last commit allocated forever (a snapshot
+    /// references them).
+    pub fn pin_last_commit(&mut self) {
+        let blocks = self
+            .commits
+            .last()
+            .map(|c| c.metadata_blocks.clone())
+            .unwrap_or_default();
+        for b in blocks {
+            if let Some(a) = self.allocated.get_mut(b as usize) {
+                *a = true;
+            }
+            self.pinned.insert(b);
+        }
     }
 
     /// Writes a new checkpoint containing `volumes` and returns its transaction id.
@@ -421,7 +513,9 @@ impl ContainerBuilder {
         // Metadata of the previous checkpoint is released once this one is written.
         let prev = std::mem::take(&mut self.prev_metadata);
         for b in prev {
-            self.free_blocks(b, 1);
+            if !self.pinned.contains(&b) {
+                self.free_blocks(b, 1);
+            }
         }
         let mut meta = Vec::new();
         let mut info = CommitInfo {
@@ -440,6 +534,11 @@ impl ContainerBuilder {
             info.volume_superblocks
                 .insert(vol.vol_oid, w.superblock_paddr);
         }
+        let encrypted: Vec<([u8; 16], EncryptionModel)> = volumes
+            .iter()
+            .filter_map(|v| v.encryption().map(|e| (v.uuid, e.clone())))
+            .collect();
+        let keylocker = self.write_keybags(xid, &encrypted);
         if self.opts.keep_omap_history {
             self.container_omap_history
                 .extend(nx_omap_entries.iter().copied());
@@ -609,14 +708,172 @@ impl ContainerBuilder {
         for (i, oid) in fs_oids.iter().enumerate() {
             put_u64(&mut nx, 184 + i * 8, *oid);
         }
+        if let Some(kb) = keylocker {
+            put_u64(&mut nx, 1264, fs_apfs::types::NX_CRYPTO_SW);
+            put_u64(&mut nx, 1296, kb);
+            put_u64(&mut nx, 1304, 1);
+        }
         finish_object(&mut nx);
         self.write_at_block(sb_paddr, &nx);
         self.write_at_block(0, &nx);
 
         info.metadata_blocks = meta.clone();
         info.desc_slot = sb_slot;
+        info.bitmap_blocks = bitmaps.clone();
         self.prev_metadata = meta;
         self.commits.push(info.clone());
         xid
+    }
+
+    /// Writes the container keybag (wrapped VEKs, volume keybag locations) and one
+    /// volume keybag (password / recovery-key KEK records) per encrypted volume, each
+    /// encrypted with AES-XTS keyed by the container or volume UUID. Returns the
+    /// container keybag's block.
+    fn write_keybags(&mut self, xid: u64, vols: &[([u8; 16], EncryptionModel)]) -> Option<u64> {
+        use fs_apfs::crypto::{aes_wrap, pbkdf2_sha256};
+        use fs_apfs::keybag::{
+            encode_key_blob, KeyBlob, KB_TAG_VOLUME_KEY, KB_TAG_VOLUME_PASSPHRASE_HINT,
+            KB_TAG_VOLUME_UNLOCK_RECORDS, PERSONAL_RECOVERY_KEY_UUID,
+        };
+        if vols.is_empty() {
+            return None;
+        }
+        let container_kb = match &self.keybags {
+            Some(k) => k.container,
+            None => {
+                let c = self.alloc_blocks(1);
+                self.keybags = Some(KeybagBlocks {
+                    container: c,
+                    volumes: BTreeMap::new(),
+                });
+                c
+            }
+        };
+        let kek_blob = |user: [u8; 16], secret: &str, e: &EncryptionModel, seed: u64| {
+            let salt = crate::random_bytes(seed, 16);
+            let mut dk = [0u8; 32];
+            pbkdf2_sha256(secret.as_bytes(), &salt, e.iterations, &mut dk).expect("pbkdf2");
+            let blob = KeyBlob {
+                uuid: user,
+                flags: [0; 8],
+                wrapped: aes_wrap(&dk, &e.kek).expect("wrap KEK"),
+                iterations: e.iterations,
+                kdf_salt: salt,
+                hmac_valid: true,
+            };
+            encode_key_blob(&blob, &[0x5A; 8], true)
+        };
+        let mut container_entries = Vec::new();
+        for (n, (uuid, e)) in vols.iter().enumerate() {
+            let existing = self
+                .keybags
+                .as_ref()
+                .and_then(|k| k.volumes.get(uuid))
+                .copied();
+            let vol_kb = match existing {
+                Some(p) => p,
+                None => {
+                    let p = self.alloc_blocks(1);
+                    if let Some(k) = self.keybags.as_mut() {
+                        k.volumes.insert(*uuid, p);
+                    }
+                    p
+                }
+            };
+            let mut entries: Vec<([u8; 16], u16, Vec<u8>)> = Vec::new();
+            if e.hardware_bound {
+                // Wrapped by a Secure Enclave key: no PBKDF2 parameters at all.
+                let blob = KeyBlob {
+                    uuid: e.user_uuid,
+                    flags: [0x10, 0, 0, 0, 0, 0, 0, 0],
+                    wrapped: crate::random_bytes(0xAAAA + n as u64, 40),
+                    iterations: 0,
+                    kdf_salt: Vec::new(),
+                    hmac_valid: true,
+                };
+                entries.push((
+                    e.user_uuid,
+                    KB_TAG_VOLUME_UNLOCK_RECORDS,
+                    encode_key_blob(&blob, &[0x5A; 8], false),
+                ));
+            } else {
+                entries.push((
+                    e.user_uuid,
+                    KB_TAG_VOLUME_UNLOCK_RECORDS,
+                    kek_blob(e.user_uuid, &e.password, e, 0x5A17 + n as u64),
+                ));
+                if let Some(prk) = &e.recovery_key {
+                    entries.push((
+                        PERSONAL_RECOVERY_KEY_UUID,
+                        KB_TAG_VOLUME_UNLOCK_RECORDS,
+                        kek_blob(PERSONAL_RECOVERY_KEY_UUID, prk, e, 0x9E3 + n as u64),
+                    ));
+                }
+            }
+            if let Some(h) = &e.hint {
+                entries.push((
+                    e.user_uuid,
+                    KB_TAG_VOLUME_PASSPHRASE_HINT,
+                    h.as_bytes().to_vec(),
+                ));
+            }
+            self.write_keybag(vol_kb, xid, obj_type::VOLUME_KEYBAG, uuid, &entries);
+            let vek = KeyBlob {
+                uuid: *uuid,
+                flags: [0; 8],
+                wrapped: aes_wrap(&e.kek, &e.vek).expect("wrap VEK"),
+                iterations: 0,
+                kdf_salt: Vec::new(),
+                hmac_valid: true,
+            };
+            container_entries.push((
+                *uuid,
+                KB_TAG_VOLUME_KEY,
+                encode_key_blob(&vek, &[0x3C; 8], false),
+            ));
+            let mut range = vec![0u8; 16];
+            put_u64(&mut range, 0, vol_kb);
+            put_u64(&mut range, 8, 1);
+            container_entries.push((*uuid, KB_TAG_VOLUME_UNLOCK_RECORDS, range));
+        }
+        let cuuid = self.opts.uuid;
+        self.write_keybag(
+            container_kb,
+            xid,
+            obj_type::CONTAINER_KEYBAG,
+            &cuuid,
+            &container_entries,
+        );
+        Some(container_kb)
+    }
+
+    fn write_keybag(
+        &mut self,
+        paddr: u64,
+        xid: u64,
+        otype: u32,
+        uuid: &[u8; 16],
+        entries: &[([u8; 16], u16, Vec<u8>)],
+    ) {
+        let bs = self.opts.block_size as usize;
+        let mut b = vec![0u8; bs];
+        put_obj_header(&mut b, paddr, xid, otype, 0);
+        put_u16(&mut b, 32, fs_apfs::keybag::APFS_KEYBAG_VERSION);
+        put_u16(&mut b, 34, entries.len() as u16);
+        let mut off = 48;
+        for (u, tag, data) in entries {
+            put_bytes(&mut b, off, u);
+            put_u16(&mut b, off + 16, *tag);
+            put_u16(&mut b, off + 18, data.len() as u16);
+            put_bytes(&mut b, off + 24, data);
+            off = (off + 24 + data.len()).div_ceil(16) * 16;
+        }
+        put_u32(&mut b, 36, (off - 48) as u32);
+        finish_object(&mut b);
+        fs_apfs::crypto::XtsKey::from_uuid(uuid)
+            .expect("UUID key")
+            .encrypt(&mut b, paddr * (bs as u64 / 512))
+            .expect("block-sized keybag");
+        self.write_at_block(paddr, &b);
     }
 }

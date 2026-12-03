@@ -106,11 +106,11 @@ pub mod obj_type {
     /// Test object.
     pub const TEST: u32 = 0xff;
     /// Container keybag (`'keys'`).
-    pub const CONTAINER_KEYBAG: u32 = 0x7379_656b;
+    pub const CONTAINER_KEYBAG: u32 = 0x6b65_7973;
     /// Volume keybag (`'recs'`).
-    pub const VOLUME_KEYBAG: u32 = 0x7363_6572;
+    pub const VOLUME_KEYBAG: u32 = 0x7265_6373;
     /// Media keybag (`'mkey'`).
-    pub const MEDIA_KEYBAG: u32 = 0x7965_6b6d;
+    pub const MEDIA_KEYBAG: u32 = 0x6d6b_6579;
 }
 
 /// Parsed `obj_phys_t` header present at the start of every APFS object.

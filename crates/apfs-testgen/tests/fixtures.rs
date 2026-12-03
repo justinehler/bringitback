@@ -177,7 +177,7 @@ fn multi_checkpoint_history() {
     );
     assert_eq!(v.omap().unwrap().lookup(root, 2).unwrap().unwrap().xid, 2);
     assert!(v.omap().unwrap().lookup(root, 0).unwrap().is_none());
-    let vol_versions = c.omap().versions(v.fs_oid()).unwrap();
+    let vol_versions = c.omap().unwrap().versions(v.fs_oid()).unwrap();
     assert_eq!(vol_versions.len(), 3);
 
     // Deleted data blocks are free at xid 3 but still hold the old bytes.
@@ -433,4 +433,141 @@ fn checksum_verification_catches_silent_corruption() {
         .for_each_record_tolerant(|_| Ok(Walk::Continue))
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn lzfse_files_use_decmpfs_types_11_and_12() {
+    let f = fixtures::standard();
+    let c = open(f.device());
+    let v = volume(&c, &f);
+    for (p, kind) in [
+        ("Compressed/lzfse-inline.txt", 11u32),
+        ("Compressed/lzfse-large.txt", 12),
+    ] {
+        let i = v.resolve_path(p).unwrap().unwrap();
+        assert!(i.is_compressed());
+        let hdr = v
+            .read_xattr(i.id, fs_apfs::types::DECMPFS_EA_NAME, 4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs_apfs::decmpfs::DecmpfsHeader::parse(&hdr)
+                .unwrap()
+                .compression_type,
+            kind,
+            "{p}"
+        );
+        let data = v.read_file(i.id, 1 << 24).unwrap();
+        assert_eq!(data, f.files[p], "{p}");
+    }
+}
+
+#[test]
+fn snapshot_view_reads_files_deleted_after_it() {
+    let f = fixtures::snapshots();
+    let c = open(f.device());
+    let v = volume(&c, &f);
+    let snaps = v.snapshot_list().unwrap();
+    assert_eq!(snaps.len(), 1);
+    let (name, xid) = &f.snapshots[0];
+    assert_eq!(&snaps[0].name, name);
+    assert_eq!(snaps[0].xid, *xid);
+    assert_eq!(v.snapshots().unwrap(), vec![(*xid, name.clone())]);
+    let sv = v.open_snapshot(*xid).unwrap();
+    assert_eq!(sv.snapshot_info().unwrap().name, *name);
+    assert_eq!(sv.tree_xid(), *xid);
+    for (p, data) in &f.deleted {
+        assert!(v.resolve_path(p).unwrap().is_none(), "{p} deleted live");
+        let i = sv.resolve_path(p).unwrap().unwrap();
+        assert_eq!(&sv.read_file(i.id, 1 << 24).unwrap(), data, "{p}");
+    }
+    assert!(sv.resolve_path("Base/after.txt").unwrap().is_none());
+    assert!(v.open_snapshot(xid + 99).is_err());
+}
+
+#[test]
+fn encrypted_container_keybags_and_unlock() {
+    use fs_apfs::keybag::PERSONAL_RECOVERY_KEY_UUID;
+    let f = fixtures::encrypted();
+    let c = open(f.device());
+    let locked = c.volume(0).unwrap();
+    assert!(locked.is_encrypted() && !locked.is_unlocked());
+    assert!(matches!(locked.fs_tree().unwrap_err(), Error::Locked(_)));
+    let enc = c.volume_encryption(&locked.uuid());
+    assert!(enc.problem.is_none(), "{:?}", enc.problem);
+    assert!(enc.vek.as_ref().unwrap().hmac_valid);
+    assert_eq!(enc.records.len(), 2);
+    assert!(enc.records.iter().all(|r| r.kek.hmac_valid));
+    assert!(enc
+        .records
+        .iter()
+        .any(|r| r.is_recovery_key && r.user_uuid == PERSONAL_RECOVERY_KEY_UUID));
+    assert_eq!(enc.hint.as_deref(), Some("the usual"));
+    assert!(enc.unlockable_with_password() && enc.unlockable_with_recovery_key());
+    assert!(matches!(
+        c.unlock_volume(&locked.uuid(), "nope", false),
+        Err(Error::BadCredentials)
+    ));
+    c.unlock_volume(&locked.uuid(), f.recovery_key.as_deref().unwrap(), true)
+        .unwrap();
+    // Existing handles re-open with the key; new ones get it automatically.
+    assert!(locked.reopen().fs_tree().is_ok());
+    let v = volume(&c, &f);
+    assert!(v.is_unlocked());
+    verify_live_contents(&v, &f);
+    // Clones of the container (and so older checkpoints) share the key.
+    let older = c.at_checkpoint(c.checkpoints()[0].xid).unwrap();
+    assert!(older.volume(0).unwrap().is_unlocked());
+}
+
+#[test]
+fn hardware_bound_keys_cannot_be_unlocked() {
+    let f = fixtures::hardware_locked();
+    let c = open(f.device());
+    let v = c.volume(0).unwrap();
+    let enc = c.volume_encryption(&v.uuid());
+    assert!(!enc.unlockable_with_password());
+    assert!(enc.hardware_locked_reason().is_some());
+    assert!(matches!(
+        c.unlock_volume(&v.uuid(), "anything", false),
+        Err(Error::Locked(_))
+    ));
+}
+
+#[test]
+fn carving_finds_orphaned_leaves_superblocks_and_extent_refs() {
+    use fs_apfs::carve::{carve, CarveOptions};
+    let f = fixtures::orphaned_leaves();
+    let c = open(f.device());
+    let r = carve(
+        c.device().as_ref(),
+        c.block_size(),
+        &CarveOptions {
+            first_block: 0,
+            block_count: c.block_count(),
+            keys: Vec::new(),
+            live_nodes: Default::default(),
+            should_stop: &|| false,
+        },
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(r.blocks_scanned, c.block_count());
+    for b in &f.orphan_leaf_blocks {
+        assert!(
+            r.leaves.iter().any(|l| l.paddr == *b),
+            "orphan leaf {b} carved"
+        );
+    }
+    assert!(r.superblocks.len() >= f.commits.len());
+    assert!(!r.extent_refs.is_empty());
+    for exts in f.deleted_extents.values() {
+        for x in exts {
+            assert!(
+                r.extent_refs.iter().any(|e| e.start == x.phys),
+                "extent at {} referenced",
+                x.phys
+            );
+        }
+    }
 }

@@ -15,9 +15,12 @@ bib-fs.workspace = true
 miniz_oxide.workspace = true
 serde_json.workspace = true
 unicode-normalization.workspace = true
-
-[dev-dependencies]
 sha2.workspace = true
+# APFS native encryption: AES block cipher (XTS and RFC 3394 are built on it in
+# `crypto`), HMAC for PBKDF2 / keybag blob verification, and key-material wiping.
+aes = { version = "0.8", features = ["zeroize"] }
+hmac = "0.12"
+zeroize = "1"
 
 [lints]
 workspace = true

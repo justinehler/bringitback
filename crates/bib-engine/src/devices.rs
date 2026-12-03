@@ -1,0 +1,710 @@
+//! Drives, disk images and the volumes on them.
+//!
+//! - [`list_devices`] enumerates physical drives on macOS (`diskutil`), Linux (sysfs +
+//!   `lsblk`) and Windows (PowerShell storage cmdlets). It never fails because a tool is
+//!   missing or the process is sandboxed: it returns what it could find (possibly
+//!   nothing), and image files can always be opened directly.
+//! - [`Source::open`] opens a disk image (`.img`, `.dd`, `.raw`, uncompressed `.dmg`) or
+//!   a raw device **strictly read-only**, wraps it so unreadable sectors are zero-filled
+//!   and recorded, and discovers its partition table.
+//! - [`Source::inspect`] / [`open_source`] probe every partition (and the whole device,
+//!   for superfloppies and bare volume images) with every registered driver.
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod linux;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) mod macos;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod windows;
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bib_fs::{DriverRegistry, HistoryPoint, MountedFs, ProbeMatch, ProbeResult};
+use bib_io::{
+    BlockDevice, BusType, DeviceDescriptor, FileBlockDevice, SliceBlockDevice, TolerantBlockDevice,
+};
+use bib_partitions::{discover_partitions, PartitionInfo, PartitionScheme, PartitionTable};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{EngineError, Result};
+
+/// Lists the physical drives attached to this machine.
+///
+/// Missing tools, permission problems and sandboxes yield an empty (or partial) list
+/// rather than an error; disk images can still be opened with [`Source::open`].
+pub fn list_devices() -> Result<Vec<DeviceDescriptor>> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(linux::list())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(macos::list())
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows::list())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Where a [`Source`]'s bytes come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "path", rename_all = "snake_case")]
+pub enum SourceOrigin {
+    /// A disk image file.
+    ImageFile(PathBuf),
+    /// A raw block or character device (`/dev/sdb`, `/dev/rdisk2`,
+    /// `\\.\PhysicalDrive1`).
+    RawDevice(PathBuf),
+    /// A device supplied by the caller (in-memory image, helper process, ...).
+    Provided(String),
+}
+
+impl SourceOrigin {
+    /// The path (or name) as given.
+    pub fn display(&self) -> String {
+        match self {
+            SourceOrigin::ImageFile(p) | SourceOrigin::RawDevice(p) => {
+                p.to_string_lossy().into_owned()
+            }
+            SourceOrigin::Provided(n) => n.clone(),
+        }
+    }
+}
+
+/// Which part of a source a scan works on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TargetSpec {
+    /// 1-based partition number, or `None` for the whole device.
+    pub partition: Option<u32>,
+    /// Byte offset of the target on the source.
+    pub offset_bytes: u64,
+    /// Length of the target in bytes.
+    pub len_bytes: u64,
+}
+
+/// A read-only view of one partition (or the whole device) of a [`Source`].
+#[derive(Clone)]
+pub struct Target {
+    /// What the view covers.
+    pub spec: TargetSpec,
+    /// The bytes; offsets are relative to the start of the target.
+    pub device: Arc<dyn BlockDevice>,
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target").field("spec", &self.spec).finish()
+    }
+}
+
+/// One volume found on a source: a partition, or the whole device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VolumeInfo {
+    /// 1-based partition number, `None` for the whole device.
+    pub partition: Option<u32>,
+    /// Byte offset on the source.
+    pub offset_bytes: u64,
+    /// Length in bytes.
+    pub len_bytes: u64,
+    /// The partition table record, if this is a partition.
+    pub partition_info: Option<PartitionInfo>,
+    /// The most confident filesystem match (refreshed from the opened volume).
+    pub filesystem: Option<ProbeResult>,
+    /// Less confident matches from other drivers.
+    pub other_matches: Vec<ProbeResult>,
+    /// Checkpoints, snapshots and journal transactions that can be scanned.
+    pub history_points: Vec<HistoryPoint>,
+    /// Why the filesystem could not be opened, if it was recognized but failed to open.
+    pub open_error: Option<String>,
+}
+
+/// Everything known about a source before scanning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceInfo {
+    /// Path as given.
+    pub path: String,
+    /// Image file, raw device or caller-provided device.
+    pub origin: SourceOrigin,
+    /// Drive (or image) metadata.
+    pub descriptor: DeviceDescriptor,
+    /// Readable size in bytes.
+    pub size_bytes: u64,
+    /// Partitioning scheme.
+    pub scheme: PartitionScheme,
+    /// Disk GUID / signature.
+    pub disk_id: Option<String>,
+    /// Partitions and whole-device volumes, with what was found on them.
+    pub volumes: Vec<VolumeInfo>,
+    /// Non-fatal problems (damaged tables, compressed images, unreadable sectors).
+    pub warnings: Vec<String>,
+}
+
+/// An opened, strictly read-only source (disk image or raw device).
+pub struct Source {
+    origin: SourceOrigin,
+    raw: Arc<dyn BlockDevice>,
+    tolerant: Arc<TolerantBlockDevice<Arc<dyn BlockDevice>>>,
+    descriptor: DeviceDescriptor,
+    table: PartitionTable,
+    warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Source")
+            .field("origin", &self.origin)
+            .field("len", &self.raw.len())
+            .field("scheme", &self.table.scheme)
+            .finish()
+    }
+}
+
+/// `true` when `path` names a disk or partition device node — and nothing else.
+///
+/// Stricter than [`is_raw_device_path`]: this is what an elevated helper may open, so
+/// character devices such as `/dev/mem` or `/dev/port` are excluded. Linux and other
+/// Unix systems: block devices only. macOS: `/dev/diskN…` and `/dev/rdiskN…` nodes.
+/// Windows: `\\.\PhysicalDriveN` and `\\.\X:` volumes.
+pub fn is_disk_device_path(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let name = canonical
+            .strip_prefix("/dev")
+            .ok()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let disk = name
+            .strip_prefix("rdisk")
+            .or_else(|| name.strip_prefix("disk"))
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        disk && std::fs::metadata(&canonical)
+            .map(|m| m.file_type().is_block_device() || m.file_type().is_char_device())
+            .unwrap_or(false)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path)
+            .map(|m| m.file_type().is_block_device())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy().to_ascii_uppercase();
+        let Some(rest) = s.strip_prefix(r"\\.\") else {
+            return false;
+        };
+        let drive = rest
+            .strip_prefix("PHYSICALDRIVE")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        let volume = rest.len() == 2
+            && rest.ends_with(':')
+            && rest.starts_with(|c: char| c.is_ascii_alphabetic());
+        drive || volume
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// `true` when `path` names a block or character device rather than a regular file.
+pub fn is_raw_device_path(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path)
+            .map(|m| m.file_type().is_block_device() || m.file_type().is_char_device())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        (s.starts_with(r"\\.\") || s.starts_with(r"\\?\"))
+            && !std::fs::metadata(path)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// `true` when `path` is a character device (macOS `/dev/rdiskN`) or a Windows raw
+/// device, both of which only accept sector-aligned reads.
+fn needs_aligned_reads(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path)
+            .map(|m| m.file_type().is_char_device())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        is_raw_device_path(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Opens a file or device node strictly read-only. Raw devices that need aligned reads
+/// get 4 KiB alignment (a multiple of every common sector size).
+pub(crate) fn open_read_only(path: &Path) -> std::io::Result<FileBlockDevice> {
+    let align = if needs_aligned_reads(path) { 4096 } else { 1 };
+    FileBlockDevice::open_with_alignment(path, align)
+}
+
+/// On macOS, `/dev/diskN` is buffered and slow; use `/dev/rdiskN` when it exists.
+fn preferred_device_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("/dev/disk") {
+            let raw = PathBuf::from(format!("/dev/rdisk{rest}"));
+            if raw.exists() {
+                return raw;
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_dev(p: &str) -> String {
+    p.replacen("/dev/rdisk", "/dev/disk", 1)
+        .to_ascii_lowercase()
+}
+
+/// Finds the descriptor of a raw device path among the attached drives (whole disk or
+/// one of its partitions).
+fn find_descriptor(path: &Path, len: u64) -> DeviceDescriptor {
+    let want = normalize_dev(&path.to_string_lossy());
+    let devices = list_devices().unwrap_or_default();
+    for d in &devices {
+        if normalize_dev(&d.path) == want {
+            return d.clone();
+        }
+        if let Some(p) = d
+            .partitions
+            .iter()
+            .find(|p| p.path.as_deref().map(normalize_dev).as_deref() == Some(want.as_str()))
+        {
+            return DeviceDescriptor {
+                id: p.id.clone(),
+                path: path.to_string_lossy().into_owned(),
+                name: format!("{} — partition {}", d.name, p.index),
+                size_bytes: if p.size_bytes > 0 { p.size_bytes } else { len },
+                partitions: Vec::new(),
+                ..d.clone()
+            };
+        }
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    DeviceDescriptor {
+        id: path.to_string_lossy().into_owned(),
+        path: path.to_string_lossy().into_owned(),
+        name,
+        size_bytes: len,
+        sector_size: 512,
+        bus_type: BusType::Unknown,
+        ..DeviceDescriptor::default()
+    }
+}
+
+/// Size of the UDIF trailer at the end of a `.dmg`.
+const KOLY_LEN: u64 = 512;
+
+/// Locates the raw data fork of an uncompressed UDIF disk image (`.dmg`).
+///
+/// Returns `None` when there is no `koly` trailer, `Some(Ok((offset, len)))` for a raw
+/// (UDRW/UDTO-style) data fork, and `Some(Err(..))` for compressed or sparse images whose
+/// data fork cannot be read sector by sector.
+fn dmg_data_fork(dev: &dyn BlockDevice) -> Option<std::result::Result<(u64, u64), String>> {
+    let len = dev.len();
+    if len < KOLY_LEN * 2 {
+        return None;
+    }
+    let mut t = [0u8; KOLY_LEN as usize];
+    dev.read_exact_at(len - KOLY_LEN, &mut t).ok()?;
+    if t.get(..4) != Some(b"koly") {
+        return None;
+    }
+    let be = |at: usize| -> u64 {
+        t.get(at..at + 8)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0)
+    };
+    let (off, fork_len, sectors) = (be(0x18), be(0x20), be(0x1EC));
+    let fits = off
+        .checked_add(fork_len)
+        .is_some_and(|end| end <= len - KOLY_LEN);
+    if fits && sectors.checked_mul(512) == Some(fork_len) && fork_len > 0 {
+        Some(Ok((off, fork_len)))
+    } else {
+        Some(Err(
+            "compressed or sparse .dmg: convert it to a raw image first \
+             (hdiutil convert in.dmg -format UDTO -o out) for full recovery"
+                .into(),
+        ))
+    }
+}
+
+impl Source {
+    /// Opens a disk image or raw device read-only and discovers its partition table.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let given = path.as_ref();
+        let path = preferred_device_path(given);
+        let raw_device = is_raw_device_path(&path);
+        let mut warnings = Vec::new();
+        let file = open_read_only(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied && raw_device {
+                EngineError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "permission denied opening {}: raw devices need administrator rights",
+                        path.display()
+                    ),
+                ))
+            } else {
+                EngineError::Io(e)
+            }
+        })?;
+        let (origin, descriptor, raw): (SourceOrigin, DeviceDescriptor, Arc<dyn BlockDevice>) =
+            if raw_device {
+                let mut descriptor = find_descriptor(&path, file.len());
+                let file = if file.len() == 0 && descriptor.size_bytes > 0 {
+                    file.with_len(descriptor.size_bytes)
+                } else {
+                    file
+                };
+                if descriptor.size_bytes == 0 {
+                    descriptor.size_bytes = file.len();
+                }
+                (
+                    SourceOrigin::RawDevice(path.clone()),
+                    descriptor,
+                    Arc::new(file),
+                )
+            } else {
+                let descriptor = DeviceDescriptor::for_image_file(&path)?;
+                let file: Arc<dyn BlockDevice> = Arc::new(file);
+                let raw: Arc<dyn BlockDevice> = match dmg_data_fork(file.as_ref()) {
+                    Some(Ok((off, len))) => {
+                        warnings.push("UDIF .dmg: reading its raw data fork".into());
+                        Arc::new(SliceBlockDevice::new(file, off, len))
+                    }
+                    Some(Err(w)) => {
+                        warnings.push(w);
+                        file
+                    }
+                    None => file,
+                };
+                (SourceOrigin::ImageFile(path.clone()), descriptor, raw)
+            };
+        if raw.is_empty() {
+            return Err(EngineError::InvalidArgument(format!(
+                "{} is empty or its size cannot be determined",
+                path.display()
+            )));
+        }
+        Self::build(origin, descriptor, raw, warnings)
+    }
+
+    /// Wraps a caller-supplied device (in-memory image, helper-process device, ...).
+    pub fn from_device(name: impl Into<String>, device: Arc<dyn BlockDevice>) -> Result<Self> {
+        let name = name.into();
+        let descriptor = DeviceDescriptor {
+            id: name.clone(),
+            path: name.clone(),
+            name: name.clone(),
+            size_bytes: device.len(),
+            sector_size: device.block_size(),
+            bus_type: BusType::Image,
+            ..DeviceDescriptor::default()
+        };
+        Self::build(SourceOrigin::Provided(name), descriptor, device, Vec::new())
+    }
+
+    fn build(
+        origin: SourceOrigin,
+        descriptor: DeviceDescriptor,
+        raw: Arc<dyn BlockDevice>,
+        mut warnings: Vec<String>,
+    ) -> Result<Self> {
+        let tolerant = Arc::new(TolerantBlockDevice::with_sector_size(Arc::clone(&raw), 512));
+        let table = match discover_partitions(tolerant.as_ref()) {
+            Ok(t) => t,
+            Err(e) => {
+                warnings.push(format!("partition table unreadable: {e}"));
+                PartitionTable {
+                    sector_size: 512,
+                    ..PartitionTable::default()
+                }
+            }
+        };
+        warnings.extend(table.warnings.iter().cloned());
+        Ok(Self {
+            origin,
+            raw,
+            tolerant,
+            descriptor,
+            table,
+            warnings,
+        })
+    }
+
+    /// Where the bytes come from.
+    pub fn origin(&self) -> &SourceOrigin {
+        &self.origin
+    }
+
+    /// Drive or image metadata.
+    pub fn descriptor(&self) -> &DeviceDescriptor {
+        &self.descriptor
+    }
+
+    /// The discovered partition table.
+    pub fn partition_table(&self) -> &PartitionTable {
+        &self.table
+    }
+
+    /// The whole source; unreadable sectors read as zeros (see
+    /// [`unreadable_sectors`](Self::unreadable_sectors)).
+    pub fn device(&self) -> Arc<dyn BlockDevice> {
+        Arc::clone(&self.tolerant) as Arc<dyn BlockDevice>
+    }
+
+    /// The whole source without bad-sector tolerance (for imaging, which handles bad
+    /// sectors itself).
+    pub fn raw_device(&self) -> Arc<dyn BlockDevice> {
+        Arc::clone(&self.raw)
+    }
+
+    /// Size in bytes.
+    pub fn len(&self) -> u64 {
+        self.raw.len()
+    }
+
+    /// `true` when the source has no bytes (never, for an opened source).
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    /// Byte offsets of sectors that could not be read so far.
+    pub fn unreadable_sectors(&self) -> Vec<u64> {
+        self.tolerant.bad_sectors()
+    }
+
+    /// Non-fatal problems found while opening.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// A view of partition `partition` (1-based, as listed in the partition table), or
+    /// of the whole device for `None`.
+    pub fn target(&self, partition: Option<u32>) -> Result<Target> {
+        let dev = self.device();
+        match partition {
+            None => Ok(Target {
+                spec: TargetSpec {
+                    partition: None,
+                    offset_bytes: 0,
+                    len_bytes: dev.len(),
+                },
+                device: dev,
+            }),
+            Some(n) => {
+                let p = self
+                    .table
+                    .partitions
+                    .iter()
+                    .find(|p| p.index == n)
+                    .ok_or_else(|| EngineError::NotFound(format!("partition {n}")))?;
+                let slice = SliceBlockDevice::new(dev, p.offset_bytes, p.len_bytes);
+                Ok(Target {
+                    spec: TargetSpec {
+                        partition: Some(n),
+                        offset_bytes: slice.offset(),
+                        len_bytes: slice.len(),
+                    },
+                    device: Arc::new(slice),
+                })
+            }
+        }
+    }
+
+    /// Picks what to scan when no partition is given: the first partition holding a
+    /// recognized filesystem, else the whole device (superfloppy, bare volume image, or
+    /// raw carving).
+    pub fn auto_target(&self, registry: &DriverRegistry) -> Result<(Target, Option<ProbeMatch>)> {
+        for p in &self.table.partitions {
+            let t = self.target(Some(p.index))?;
+            if let Some(m) = registry.best_match(t.device.as_ref()) {
+                return Ok((t, Some(m)));
+            }
+        }
+        let t = self.target(None)?;
+        let m = registry.best_match(t.device.as_ref());
+        Ok((t, m))
+    }
+
+    /// Probes every partition and the whole device and describes what was found.
+    pub fn inspect(&self, registry: &DriverRegistry) -> SourceInfo {
+        let mut volumes = Vec::new();
+        let mut warnings = self.warnings.clone();
+        for p in &self.table.partitions {
+            match self.target(Some(p.index)) {
+                Ok(t) => volumes.push(probe_volume(registry, &t, Some(p.clone()))),
+                Err(e) => warnings.push(format!("partition {}: {e}", p.index)),
+            }
+        }
+        if let Ok(t) = self.target(None) {
+            let whole = probe_volume(registry, &t, None);
+            if whole.filesystem.is_some() || volumes.is_empty() {
+                volumes.push(whole);
+            }
+        }
+        let bad = self.tolerant.bad_sector_count();
+        if bad > 0 {
+            warnings.push(format!("{bad} unreadable sector(s) were read as zeros"));
+        }
+        SourceInfo {
+            path: self.origin.display(),
+            origin: self.origin.clone(),
+            descriptor: self.descriptor.clone(),
+            size_bytes: self.len(),
+            scheme: self.table.scheme,
+            disk_id: self.table.disk_id.clone(),
+            volumes,
+            warnings,
+        }
+    }
+}
+
+/// Opens `fs` with the driver of `m`, treating a driver panic as an open error.
+pub(crate) fn open_volume(
+    m: &ProbeMatch,
+    dev: Arc<dyn BlockDevice>,
+) -> std::result::Result<Box<dyn MountedFs>, String> {
+    match catch_unwind(AssertUnwindSafe(|| m.driver.open(dev))) {
+        Ok(Ok(fs)) => Ok(fs),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "the {} driver crashed while opening",
+            m.result.kind
+        )),
+    }
+}
+
+fn probe_volume(
+    registry: &DriverRegistry,
+    t: &Target,
+    partition_info: Option<PartitionInfo>,
+) -> VolumeInfo {
+    let mut matches = registry.probe_all(t.device.as_ref()).into_iter();
+    let best = matches.next();
+    let other_matches = matches.map(|m| m.result).collect();
+    let mut info = VolumeInfo {
+        partition: t.spec.partition,
+        offset_bytes: t.spec.offset_bytes,
+        len_bytes: t.spec.len_bytes,
+        partition_info,
+        filesystem: best.as_ref().map(|m| m.result.clone()),
+        other_matches,
+        history_points: Vec::new(),
+        open_error: None,
+    };
+    if let Some(m) = best {
+        match open_volume(&m, Arc::clone(&t.device)) {
+            Ok(fs) => {
+                info.filesystem = Some(fs.info());
+                match catch_unwind(AssertUnwindSafe(|| fs.history_points())) {
+                    Ok(Ok(h)) => info.history_points = h,
+                    Ok(Err(e)) => info.open_error = Some(format!("history: {e}")),
+                    Err(_) => info.open_error = Some("history: driver crashed".into()),
+                }
+            }
+            Err(e) => info.open_error = Some(e),
+        }
+    }
+    info
+}
+
+/// Opens `path` read-only and inspects it with every built-in driver.
+pub fn open_source(path: impl AsRef<Path>) -> Result<SourceInfo> {
+    open_source_with(path, &crate::default_registry())
+}
+
+/// Opens `path` read-only and inspects it with `registry`.
+pub fn open_source_with(path: impl AsRef<Path>, registry: &DriverRegistry) -> Result<SourceInfo> {
+    Ok(Source::open(path)?.inspect(registry))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use bib_io::MemoryBlockDevice;
+
+    #[test]
+    fn dmg_trailer_detection() {
+        let mut img = vec![0xAAu8; 8192];
+        let mut koly = vec![0u8; 512];
+        koly[..4].copy_from_slice(b"koly");
+        koly[0x18..0x20].copy_from_slice(&0u64.to_be_bytes());
+        koly[0x20..0x28].copy_from_slice(&8192u64.to_be_bytes());
+        koly[0x1EC..0x1F4].copy_from_slice(&16u64.to_be_bytes());
+        img.extend_from_slice(&koly);
+        let dev = MemoryBlockDevice::new(img.clone());
+        assert_eq!(dmg_data_fork(&dev), Some(Ok((0, 8192))));
+        // Compressed: data fork shorter than the sector count says.
+        let n = img.len();
+        img[n - 512 + 0x20..n - 512 + 0x28].copy_from_slice(&4096u64.to_be_bytes());
+        assert!(matches!(
+            dmg_data_fork(&MemoryBlockDevice::new(img)),
+            Some(Err(_))
+        ));
+        assert_eq!(
+            dmg_data_fork(&MemoryBlockDevice::new(vec![0u8; 4096])),
+            None
+        );
+    }
+
+    #[test]
+    fn image_file_is_opened_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("blank.img");
+        std::fs::write(&p, vec![0u8; 1 << 20]).unwrap();
+        let s = Source::open(&p).unwrap();
+        assert_eq!(s.len(), 1 << 20);
+        assert!(matches!(s.origin(), SourceOrigin::ImageFile(_)));
+        assert_eq!(s.partition_table().scheme, PartitionScheme::None);
+        let info = s.inspect(&crate::default_registry());
+        assert_eq!(info.volumes.len(), 1);
+        assert_eq!(info.volumes[0].partition, None);
+        assert!(info.volumes[0].filesystem.is_none());
+        assert!(s.target(Some(3)).is_err());
+        assert!(Source::open(dir.path().join("missing.img")).is_err());
+    }
+}

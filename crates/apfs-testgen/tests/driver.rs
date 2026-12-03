@@ -269,3 +269,315 @@ fn scan_events_serialize_for_the_ui() {
     assert_eq!(json["kind"], "apfs");
     assert_eq!(json["confidence"], "definite");
 }
+
+fn deep(fs: &dyn MountedFs) -> Scan {
+    scan(fs, &ScanOptions::new(ScanMode::DeepMetadata))
+}
+
+fn find_deleted<'a>(entries: &'a [FsEntry], path: &str) -> &'a FsEntry {
+    entries
+        .iter()
+        .find(|e| e.deleted && e.path == path)
+        .unwrap_or_else(|| {
+            let deleted: Vec<_> = entries
+                .iter()
+                .filter(|e| e.deleted)
+                .map(|e| &e.path)
+                .collect();
+            panic!("deleted {path} not recovered; deleted entries: {deleted:#?}")
+        })
+}
+
+#[test]
+fn orphaned_leaves_rebuild_deleted_folders() {
+    let f = fixtures::orphaned_leaves();
+    let fs = mount(&f);
+    // The deleted tree is in no checkpoint any more.
+    let fast = scan(fs.as_ref(), &ScanOptions::new(ScanMode::FastOnly));
+    assert!(fast.entries.iter().all(|e| !e.deleted));
+    let s = deep(fs.as_ref());
+    for dir in ["Doomed", "Doomed/Sub"] {
+        let e = find_deleted(&s.entries, &format!("/{}/{dir}", f.volume_name));
+        assert_eq!(e.kind, EntryKind::Directory);
+        assert_eq!(e.source, EntrySource::DeletedOrphan);
+    }
+    for (p, data) in &f.deleted {
+        let e = find_deleted(&s.entries, &format!("/{}/{p}", f.volume_name));
+        assert_eq!(e.source, EntrySource::DeletedOrphan, "{p}");
+        assert_eq!(e.health, RecoveryHealth::Intact, "{p}");
+        assert_eq!(e.fs_meta["orphan"], true);
+        assert_eq!(&read_all(fs.as_ref(), e), data, "content of carved {p}");
+    }
+    // Live entries are not duplicated by the carved (older) copies of their records.
+    let live: Vec<_> = s.entries.iter().filter(|e| !e.deleted).collect();
+    assert_eq!(live.len(), fast.entries.len());
+    // Cancellation reaches the carving phase too.
+    let opts = ScanOptions::new(ScanMode::DeepMetadata);
+    let flag = Arc::clone(&opts.stop_flag);
+    let mut batches = 0;
+    let r = fs.scan(&opts, &mut |ev| {
+        if let ScanEvent::Progress { phase, .. } = ev {
+            if phase.contains("orphaned") {
+                batches += 1;
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    assert!(matches!(r, Err(bib_fs::BibFsError::Cancelled)));
+    assert!(batches > 0);
+}
+
+#[test]
+fn parentless_orphans_are_grouped_under_the_orphan_directory() {
+    let f = fixtures::orphaned_lost_parent();
+    let fs = mount(&f);
+    let s = deep(fs.as_ref());
+    let orphan_root = format!("{}/{}/", bib_fs::ORPHAN_DIR, f.volume_name);
+    let mut recovered = 0;
+    for (p, data) in &f.deleted {
+        let name = p.rsplit('/').next().unwrap();
+        let Some(e) = s
+            .entries
+            .iter()
+            .find(|e| e.deleted && e.name == name && e.kind == EntryKind::File)
+        else {
+            continue; // its own record was in the wiped leaf
+        };
+        assert!(
+            e.path.starts_with(&orphan_root),
+            "{p} should be under {orphan_root}, got {}",
+            e.path
+        );
+        if p.ends_with("Sub/inner.txt") {
+            assert!(e.path.ends_with("/Sub/inner.txt"), "{}", e.path);
+        }
+        assert_eq!(&read_all(fs.as_ref(), e), data, "{p}");
+        recovered += 1;
+    }
+    assert!(
+        recovered >= 2,
+        "recovered {recovered} of {}",
+        f.deleted.len()
+    );
+    // The lost directory is represented by a synthetic folder named after its inode.
+    assert!(s.entries.iter().any(|e| e.kind == EntryKind::Directory
+        && e.path.starts_with(&orphan_root)
+        && e.name.starts_with('#')
+        && e.fs_meta["synthetic"] == true));
+}
+
+#[test]
+fn stale_records_in_node_free_space_are_recovered() {
+    let f = fixtures::stale_records();
+    let fs = mount(&f);
+    let fast = scan(fs.as_ref(), &ScanOptions::new(ScanMode::FastOnly));
+    assert!(!fast.entries.iter().any(|e| e.name == "gone.txt"));
+    let s = deep(fs.as_ref());
+    let (p, data) = f.deleted.iter().next().unwrap();
+    let e = find_deleted(&s.entries, &format!("/{}/{p}", f.volume_name));
+    assert_eq!(e.source, EntrySource::DeletedOrphan);
+    assert_eq!(e.fs_meta["stale_record"], true);
+    assert_eq!(e.fs_meta["extents_from"], "extentref");
+    assert_eq!(e.size, data.len() as u64);
+    assert_eq!(e.health, RecoveryHealth::Intact);
+    assert_eq!(&read_all(fs.as_ref(), e), data);
+}
+
+#[test]
+fn snapshots_are_history_points_and_scannable() {
+    let f = fixtures::snapshots();
+    let fs = mount(&f);
+    let points = fs.history_points().unwrap();
+    let (snap_name, snap_xid) = f.snapshots[0].clone();
+    let snap = points
+        .iter()
+        .find(|p| p.kind == HistoryKind::Snapshot)
+        .expect("snapshot history point");
+    assert_eq!(snap.sequence, snap_xid);
+    assert!(snap.label.contains(&snap_name), "{}", snap.label);
+    assert!(snap.timestamp.is_some() && snap.entry_count.is_some());
+    assert!(points.windows(2).all(|w| w[0].sequence <= w[1].sequence));
+    // The snapshot's xid fell out of the checkpoint ring.
+    assert!(!points
+        .iter()
+        .any(|p| p.kind == HistoryKind::Checkpoint && p.sequence == snap_xid));
+
+    let s = deep(fs.as_ref());
+    for (p, data) in &f.deleted {
+        let e = find_deleted(&s.entries, &format!("/{}/{p}", f.volume_name));
+        assert_eq!(e.source, EntrySource::DeletedSnapshot, "{p}");
+        assert_eq!(e.health, RecoveryHealth::Intact, "{p}");
+        assert_eq!(e.fs_meta["snapshot_xid"], snap_xid);
+        assert_eq!(&read_all(fs.as_ref(), e), data, "{p} from the snapshot");
+    }
+    let map = by_path(&s.entries);
+    assert!(!map[&format!("/{}/Base/after.txt", f.volume_name)].deleted);
+
+    // Scanning the snapshot itself.
+    let opts = ScanOptions {
+        history_id: Some(snap.id.clone()),
+        ..ScanOptions::new(ScanMode::FastOnly)
+    };
+    let one = scan(fs.as_ref(), &opts);
+    let map = by_path(&one.entries);
+    for p in f.deleted.keys() {
+        let e = map[&format!("/{}/{p}", f.volume_name)];
+        assert_eq!(e.source, EntrySource::DeletedSnapshot);
+    }
+    let keep = map[&format!("/{}/Base/keep.txt", f.volume_name)];
+    assert_eq!(keep.source, EntrySource::Live);
+    assert!(!map.contains_key(&format!("/{}/Base/after.txt", f.volume_name)));
+    let bad = ScanOptions {
+        history_id: Some(format!("snapshot:0:{}", snap_xid + 1000)),
+        ..ScanOptions::default()
+    };
+    assert!(fs.scan(&bad, &mut |_| {}).is_err());
+}
+
+#[test]
+fn encrypted_volume_unlocks_with_password_or_recovery_key() {
+    let f = fixtures::encrypted();
+    // Recovery key on one mount, password on another.
+    for creds in [
+        UnlockCredentials {
+            password: None,
+            recovery_key: f.recovery_key.clone(),
+        },
+        UnlockCredentials {
+            password: f.password.clone(),
+            recovery_key: None,
+        },
+    ] {
+        let mut fs = mount(&f);
+        let info = fs.info();
+        assert!(info.encrypted);
+        let ei = info.encryption_info.unwrap();
+        assert!(ei.unlockable_with_password && ei.unlockable_with_recovery_key);
+        assert!(ei.hardware_locked_reason.is_none());
+        assert_eq!(
+            info.details["volumes"][0]["encryption"]["hint"],
+            "the usual"
+        );
+        let locked = scan(fs.as_ref(), &ScanOptions::new(ScanMode::FastOnly));
+        assert!(locked.entries.is_empty());
+        assert!(locked.warnings.iter().any(|w| w.contains("unlocked")));
+        assert!(matches!(
+            fs.unlock(&UnlockCredentials {
+                password: Some("Tr0ub4dor&3".into()),
+                recovery_key: Some("AAAA-BBBB-CCCC-DDDD-EEEE-FFFF".into()),
+            }),
+            Err(bib_fs::BibFsError::BadCredentials)
+        ));
+        fs.unlock(&creds).unwrap();
+        fs.unlock(&creds).unwrap(); // idempotent
+        assert_eq!(fs.info().details["volumes"][0]["unlocked"], true);
+        let s = scan(fs.as_ref(), &ScanOptions::new(ScanMode::FastOnly));
+        let map = by_path(&s.entries);
+        for (p, data) in &f.files {
+            if f.hardlinks.iter().any(|(_, b)| b == p) {
+                continue;
+            }
+            let e = map
+                .get(&format!("/{}/{p}", f.volume_name))
+                .unwrap_or_else(|| panic!("{p}"));
+            assert_eq!(e.fs_meta["encrypted"], true);
+            assert_eq!(&read_all(fs.as_ref(), e), data, "decrypted {p}");
+        }
+    }
+    // Raw blocks really are ciphertext: plaintext of a file is nowhere on the disk.
+    let marker = &f.files["Documents/readme.txt"];
+    assert!(!f.image.windows(marker.len()).any(|w| w == &marker[..]));
+
+    // Deep scan: the deleted file comes back from encrypted orphaned leaves.
+    let mut fs = mount(&f);
+    fs.unlock(&UnlockCredentials {
+        password: f.password.clone(),
+        recovery_key: None,
+    })
+    .unwrap();
+    let s = deep(fs.as_ref());
+    for (p, data) in &f.deleted {
+        let e = find_deleted(&s.entries, &format!("/{}/{p}", f.volume_name));
+        assert_eq!(e.source, EntrySource::DeletedOrphan);
+        assert_eq!(e.health, RecoveryHealth::Intact);
+        assert_eq!(&read_all(fs.as_ref(), e), data, "carved encrypted {p}");
+    }
+}
+
+#[test]
+fn hardware_locked_volume_is_reported_honestly() {
+    let f = fixtures::hardware_locked();
+    let mut fs = mount(&f);
+    let ei = fs.info().encryption_info.unwrap();
+    assert!(!ei.unlockable_with_password && !ei.unlockable_with_recovery_key);
+    let reason = ei.hardware_locked_reason.expect("hardware lock explained");
+    assert!(reason.contains("Secure Enclave"), "{reason}");
+    assert!(matches!(
+        fs.unlock(&UnlockCredentials {
+            password: Some("anything".into()),
+            recovery_key: None,
+        }),
+        Err(bib_fs::BibFsError::Locked(_))
+    ));
+}
+
+#[test]
+fn reformatted_container_recovers_the_previous_volume() {
+    let f = fixtures::reformatted();
+    let fs = mount(&f);
+    assert_eq!(fs.info().label.as_deref(), Some("Fresh"));
+    let fast = scan(fs.as_ref(), &ScanOptions::new(ScanMode::FastOnly));
+    assert!(fast.entries.iter().all(|e| e.path.starts_with("/Fresh")));
+    let s = deep(fs.as_ref());
+    let old = f.recovered_volume.clone().unwrap();
+    assert!(s.warnings.iter().any(|w| w.contains("orphaned superblock")));
+    assert!(
+        f.recovered.len() >= 10,
+        "{} files expected",
+        f.recovered.len()
+    );
+    for (p, data) in &f.recovered {
+        let e = find_deleted(&s.entries, &format!("/{old}/{p}"));
+        assert_eq!(e.source, EntrySource::DeletedOrphan, "{p}");
+        assert_eq!(e.health, RecoveryHealth::Intact, "{p}");
+        assert_eq!(&read_all(fs.as_ref(), e), data, "{p} from the old volume");
+    }
+    // The new volume's file is live.
+    let map = by_path(&s.entries);
+    assert!(!map["/Fresh/welcome.txt"].deleted);
+}
+
+#[test]
+fn lost_container_object_map_is_recovered_from_carved_superblocks() {
+    let f = fixtures::lost_container_omap();
+    let fs = mount(&f);
+    let info = fs.info();
+    assert!(info.details["degraded"].is_string(), "{}", info.details);
+    let fast = scan(fs.as_ref(), &ScanOptions::new(ScanMode::FastOnly));
+    assert!(fast.entries.is_empty());
+    assert!(fast.warnings.iter().any(|w| w.contains("deep scan")));
+    let s = deep(fs.as_ref());
+    let vol = f.recovered_volume.clone().unwrap();
+    for (p, data) in &f.recovered {
+        let e = find_deleted(&s.entries, &format!("/{vol}/{p}"));
+        assert_eq!(&read_all(fs.as_ref(), e), data, "{p}");
+    }
+}
+
+#[test]
+fn quick_formatted_gpt_and_block_zero_still_open_through_the_driver() {
+    use bib_fs::FilesystemDriver;
+    let f = fixtures::quick_formatted();
+    // No partition table: the engine hands the whole disk to the driver.
+    let dev: Arc<dyn BlockDevice> = Arc::new(f.device());
+    assert!(ApfsDriver::new().probe(dev.as_ref()).is_none());
+    let fs = ApfsDriver::new().open(dev).unwrap();
+    let s = scan(fs.as_ref(), &ScanOptions::new(ScanMode::DeepMetadata));
+    let map = by_path(&s.entries);
+    for (p, data) in f.files.iter().take(12) {
+        if let Some(e) = map.get(&format!("/{}/{p}", f.volume_name)) {
+            assert_eq!(&read_all(fs.as_ref(), e), data, "{p}");
+        }
+    }
+    assert!(map.contains_key(&format!("/{}/Documents/readme.txt", f.volume_name)));
+}

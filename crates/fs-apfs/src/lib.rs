@@ -12,8 +12,13 @@
 //! - [`checksum`], [`gpt`], [`types`]: on-disk formats from the Apple File System Reference
 //!   (GPT parsing itself lives in `bib-partitions`).
 //! - [`btree`], [`omap`]: generic B-tree reader and object map resolver.
-//! - [`container`], [`volume`]: high-level container, checkpoint, volume and file APIs.
-//! - [`spaceman`], [`decmpfs`]: allocation bitmaps and transparent-compression support.
+//! - [`container`], [`volume`]: high-level container, checkpoint, snapshot, volume and
+//!   file APIs.
+//! - [`spaceman`], [`decmpfs`], [`lzfse`]: allocation bitmaps (with free queues) and
+//!   transparent compression (zlib, LZVN, LZFSE).
+//! - [`crypto`], [`keybag`]: AES-XTS / RFC 3394 / PBKDF2 and the container and volume
+//!   keybags of APFS native encryption.
+//! - [`carve`], [`recover`]: orphaned-metadata carving and deleted-file reconstruction.
 //! - [`driver`]: the [`bib_fs`] driver implementation ([`ApfsDriver`]).
 
 #![forbid(unsafe_code)]
@@ -28,14 +33,19 @@
 #![warn(missing_debug_implementations)]
 
 pub mod btree;
+pub mod carve;
 pub mod checksum;
 pub mod container;
+pub mod crypto;
 pub mod decmpfs;
 pub mod driver;
 pub mod error;
 pub mod gpt;
+pub mod keybag;
+pub mod lzfse;
 pub use bib_io::device as io;
 pub mod omap;
+pub mod recover;
 pub mod spaceman;
 pub mod types;
 pub(crate) mod util;

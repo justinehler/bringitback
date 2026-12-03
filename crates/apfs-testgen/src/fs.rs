@@ -3,12 +3,14 @@
 
 use std::collections::BTreeMap;
 
+use fs_apfs::crypto::XtsKey;
 use fs_apfs::types::{
-    drec_name_hash, ino, ino_ext, inode_flags, j_type, obj_type, JKey, APFS_FS_UNENCRYPTED,
-    APFS_INCOMPAT_CASE_INSENSITIVE, APFS_INCOMPAT_NORMALIZATION_INSENSITIVE, APFS_MAGIC,
-    BTREE_KV_NONALIGNED, BTREE_SEQUENTIAL_INSERT, DECMPFS_EA_NAME, DREC_EXT_TYPE_SIBLING_ID,
-    DT_DIR, DT_LNK, DT_REG, RESOURCE_FORK_EA_NAME, SYMLINK_EA_NAME, UF_COMPRESSED,
-    XATTR_DATA_EMBEDDED, XATTR_DATA_STREAM, XATTR_FILE_SYSTEM_OWNED, XATTR_MAX_EMBEDDED_SIZE,
+    drec_name_hash, ino, ino_ext, inode_flags, j_type, obj_type, JKey, APFS_FS_ONEKEY,
+    APFS_FS_UNENCRYPTED, APFS_INCOMPAT_CASE_INSENSITIVE, APFS_INCOMPAT_NORMALIZATION_INSENSITIVE,
+    APFS_MAGIC, BTREE_KV_NONALIGNED, BTREE_SEQUENTIAL_INSERT, DECMPFS_EA_NAME,
+    DREC_EXT_TYPE_SIBLING_ID, DT_DIR, DT_LNK, DT_REG, FEXT_CRYPTO_ID_IS_TWEAK, OBJ_ID_MASK,
+    RESOURCE_FORK_EA_NAME, SYMLINK_EA_NAME, UF_COMPRESSED, XATTR_DATA_EMBEDDED, XATTR_DATA_STREAM,
+    XATTR_FILE_SYSTEM_OWNED, XATTR_MAX_EMBEDDED_SIZE,
 };
 
 use crate::builder::{ContainerBuilder, TreeLayout};
@@ -28,6 +30,47 @@ pub enum Layout {
     Contiguous,
     /// `n` extents separated by unallocated gaps.
     Fragmented(usize),
+}
+
+/// Transparent-compression algorithm for [`VolumeBuilder::add_compressed_file_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionAlgo {
+    /// zlib (decmpfs types 3 and 4).
+    Zlib,
+    /// LZFSE (decmpfs types 11 and 12).
+    Lzfse,
+}
+
+/// Native-encryption settings of a volume (see [`VolumeBuilder::encrypt`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncryptionModel {
+    /// Password of the volume's crypto user.
+    pub password: String,
+    /// Personal recovery key, if one is set up.
+    pub recovery_key: Option<String>,
+    /// Passphrase hint.
+    pub hint: Option<String>,
+    /// KEK records are wrapped by hardware (Secure Enclave) rather than a password.
+    pub hardware_bound: bool,
+    /// Volume encryption key (XTS-AES-128 key pair).
+    pub vek: [u8; 32],
+    /// Key encryption key.
+    pub kek: [u8; 32],
+    /// PBKDF2 iterations.
+    pub iterations: u64,
+    /// UUID of the password crypto user.
+    pub user_uuid: [u8; 16],
+}
+
+/// A snapshot of a volume (see [`VolumeBuilder::snapshot`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotModel {
+    /// Transaction the snapshot captures.
+    pub xid: u64,
+    /// Physical block of the captured volume superblock.
+    pub sb_paddr: u64,
+    /// Name.
+    pub name: String,
 }
 
 /// One allocated data extent.
@@ -119,6 +162,10 @@ pub struct VolumeBuilder {
     next_id: u64,
     inodes: BTreeMap<u64, InodeModel>,
     omap_history: Vec<(u64, u64, u64)>,
+    encryption: Option<EncryptionModel>,
+    snapshots: Vec<SnapshotModel>,
+    last_commit: Option<(u64, u64)>,
+    last_omap_entries: Vec<(u64, u64, u64)>,
 }
 
 impl VolumeBuilder {
@@ -142,6 +189,10 @@ impl VolumeBuilder {
             next_id: ino::MIN_USER_INO_NUM,
             inodes: BTreeMap::new(),
             omap_history: Vec::new(),
+            encryption: None,
+            snapshots: Vec::new(),
+            last_commit: None,
+            last_omap_entries: Vec::new(),
         };
         for (id, n) in [
             (ino::ROOT_DIR_INO_NUM, "root"),
@@ -163,6 +214,89 @@ impl VolumeBuilder {
             );
         }
         v
+    }
+
+    /// Turns on native (FileVault-style, one-key) encryption with a password crypto
+    /// user and, optionally, a personal recovery key. Must be called before any content
+    /// is added: data, file-system tree nodes and keybags are then written encrypted.
+    pub fn encrypt(&mut self, password: &str, recovery_key: Option<&str>) {
+        assert!(
+            self.inodes.len() <= 2,
+            "enable encryption before adding content"
+        );
+        let mut vek = [0u8; 32];
+        let mut kek = [0u8; 32];
+        vek.copy_from_slice(&crate::random_bytes(0x5EC0 + self.vol_oid, 32));
+        kek.copy_from_slice(&crate::random_bytes(0x0CEC + self.vol_oid, 32));
+        let mut user_uuid = *b"BIB-crypto-user0";
+        user_uuid[15] = (self.vol_oid & 0xff) as u8;
+        self.encryption = Some(EncryptionModel {
+            password: password.to_owned(),
+            recovery_key: recovery_key.map(str::to_owned),
+            hint: Some("the usual".into()),
+            hardware_bound: false,
+            vek,
+            kek,
+            iterations: 1000,
+            user_uuid,
+        });
+    }
+
+    /// Like [`encrypt`](Self::encrypt), but every KEK record is wrapped by a hardware
+    /// key, as on the internal disk of an Apple silicon Mac: no password can unlock it.
+    pub fn encrypt_hardware_bound(&mut self) {
+        self.encrypt("unused", None);
+        if let Some(e) = self.encryption.as_mut() {
+            e.hardware_bound = true;
+        }
+    }
+
+    /// The volume's encryption settings, if encrypted.
+    pub fn encryption(&self) -> Option<&EncryptionModel> {
+        self.encryption.as_ref()
+    }
+
+    fn xts(&self) -> Option<XtsKey> {
+        self.encryption
+            .as_ref()
+            .map(|e| XtsKey::new(&e.vek).expect("32-byte VEK"))
+    }
+
+    /// Writes file data at `phys`, encrypting it when the volume is encrypted.
+    fn write_data(&self, cb: &mut ContainerBuilder, phys: u64, data: &[u8]) {
+        match self.xts() {
+            None => cb.write_at_block(phys, data),
+            Some(k) => {
+                let bs = cb.block_size() as usize;
+                let mut buf = data.to_vec();
+                buf.resize(data.len().div_ceil(bs) * bs, 0);
+                k.encrypt(&mut buf, phys * (bs as u64 / 512))
+                    .expect("block-aligned buffer");
+                cb.write_at_block(phys, &buf);
+            }
+        }
+    }
+
+    /// Captures the state of the last commit as a snapshot named `name`, as
+    /// `tmutil localsnapshot` would: the snapshot keeps that commit's tree, object-map
+    /// entries and data alive. Returns the snapshot's transaction id.
+    pub fn snapshot(&mut self, cb: &mut ContainerBuilder, name: &str) -> u64 {
+        let (xid, sb_paddr) = self.last_commit.expect("commit before taking a snapshot");
+        self.snapshots.push(SnapshotModel {
+            xid,
+            sb_paddr,
+            name: name.to_owned(),
+        });
+        self.keep_omap_history = true;
+        let last = self.last_omap_entries.clone();
+        self.omap_history.extend(last);
+        cb.pin_last_commit();
+        xid
+    }
+
+    /// Snapshots taken so far.
+    pub fn snapshots(&self) -> &[SnapshotModel] {
+        &self.snapshots
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -259,7 +393,7 @@ impl VolumeBuilder {
             let phys = cb.alloc_blocks(n);
             let start = (logical_block * bs) as usize;
             let end = ((logical_block + n) * bs).min(data.len() as u64) as usize;
-            cb.write_at_block(phys, &data[start..end]);
+            self.write_data(cb, phys, &data[start..end]);
             extents.push(ExtentModel {
                 logical: logical_block * bs,
                 len: n * bs,
@@ -317,7 +451,7 @@ impl VolumeBuilder {
             }
             let n = (data.len() as u64).div_ceil(bs);
             let phys = cb.alloc_blocks(n);
-            cb.write_at_block(phys, data);
+            self.write_data(cb, phys, data);
             extents.push(ExtentModel {
                 logical: *off,
                 len: n * bs,
@@ -341,6 +475,22 @@ impl VolumeBuilder {
         path: &str,
         data: &[u8],
     ) -> u64 {
+        self.add_compressed_file_with(cb, path, data, CompressionAlgo::Zlib)
+    }
+
+    /// Adds a transparently compressed file using `algo`. Data up to 3 KiB compressed
+    /// is stored inline in `com.apple.decmpfs`; larger data goes to a resource fork in
+    /// independently compressed 64 KiB chunks.
+    pub fn add_compressed_file_with(
+        &mut self,
+        cb: &mut ContainerBuilder,
+        path: &str,
+        data: &[u8],
+        algo: CompressionAlgo,
+    ) -> u64 {
+        if algo == CompressionAlgo::Lzfse {
+            return self.add_lzfse_file(cb, path, data);
+        }
         let (parent, name) = self.parent_and_name(path);
         let id = self.new_inode(parent, &name, Kind::File);
         let whole = miniz_oxide::deflate::compress_to_vec_zlib(data, 9);
@@ -374,6 +524,47 @@ impl VolumeBuilder {
             let data_len = (fork.len() - 0x104) as u32;
             fork[0x100..0x104].copy_from_slice(&data_len.to_be_bytes());
             fork[8..12].copy_from_slice(&data_len.to_be_bytes());
+            self.set_xattr_raw(cb, id, DECMPFS_EA_NAME, &hdr, XATTR_FILE_SYSTEM_OWNED);
+            self.set_xattr_raw(cb, id, RESOURCE_FORK_EA_NAME, &fork, 0);
+        }
+        if let Some(i) = self.inodes.get_mut(&id) {
+            i.bsd_flags |= UF_COMPRESSED;
+            i.internal_flags |= inode_flags::HAS_UNCOMPRESSED_SIZE;
+            i.uncompressed_size = data.len() as u64;
+        }
+        id
+    }
+
+    fn add_lzfse_file(&mut self, cb: &mut ContainerBuilder, path: &str, data: &[u8]) -> u64 {
+        let lzfse = |d: &[u8]| {
+            let mut out = Vec::new();
+            lzfse_rust::encode_bytes(d, &mut out).expect("LZFSE encoding");
+            out
+        };
+        let (parent, name) = self.parent_and_name(path);
+        let id = self.new_inode(parent, &name, Kind::File);
+        let whole = lzfse(data);
+        let mut hdr = vec![0u8; 16];
+        put_bytes(&mut hdr, 0, b"fpmc");
+        put_u64(&mut hdr, 8, data.len() as u64);
+        if whole.len() + 16 <= 3000 {
+            put_u32(&mut hdr, 4, 11);
+            hdr.extend_from_slice(&whole);
+            self.set_xattr_raw(cb, id, DECMPFS_EA_NAME, &hdr, XATTR_FILE_SYSTEM_OWNED);
+        } else {
+            put_u32(&mut hdr, 4, 12);
+            // Resource fork: chunk_count + 1 little-endian offsets, then the chunks.
+            let chunks: Vec<Vec<u8>> = data.chunks(0x10000).map(lzfse).collect();
+            let mut fork = vec![0u8; (chunks.len() + 1) * 4];
+            let mut off = fork.len();
+            for (i, c) in chunks.iter().enumerate() {
+                put_u32(&mut fork, i * 4, off as u32);
+                off += c.len();
+            }
+            put_u32(&mut fork, chunks.len() * 4, off as u32);
+            for c in &chunks {
+                fork.extend_from_slice(c);
+            }
             self.set_xattr_raw(cb, id, DECMPFS_EA_NAME, &hdr, XATTR_FILE_SYSTEM_OWNED);
             self.set_xattr_raw(cb, id, RESOURCE_FORK_EA_NAME, &fork, 0);
         }
@@ -456,6 +647,10 @@ impl VolumeBuilder {
             self.remove(cb, &child_path);
         }
         if let Some(inode) = self.inodes.remove(&id) {
+            if !self.snapshots.is_empty() {
+                // A snapshot still references the data: its blocks stay allocated.
+                return;
+            }
             let free = |s: &StreamModel, cb: &mut ContainerBuilder| {
                 let bs = u64::from(cb.block_size());
                 for e in &s.extents {
@@ -631,8 +826,9 @@ impl VolumeBuilder {
             }
 
             // --- data stream
+            let encrypted = self.encryption.is_some();
             if let Some(s) = &inode.stream {
-                stream_records(s, &mut push, &jkey);
+                stream_records(s, encrypted, &mut push, &jkey);
             }
             // --- extended attributes
             for (name, x) in &inode.xattrs {
@@ -655,7 +851,7 @@ impl VolumeBuilder {
                         put_u64(&mut out, 4, s.id);
                         put_u64(&mut out, 12, s.size);
                         put_u64(&mut out, 20, s.extents.iter().map(|e| e.len).sum());
-                        stream_records(s, &mut push, &jkey);
+                        stream_records(s, encrypted, &mut push, &jkey);
                         out
                     }
                 };
@@ -700,18 +896,36 @@ impl VolumeBuilder {
             self.max_index_records,
             meta,
         );
+        if let Some(k) = self.xts() {
+            // Encrypted volumes store their file-system tree nodes encrypted (tweak =
+            // physical block); the object map flags each mapping `OMAP_VAL_ENCRYPTED`.
+            for &(_, paddr, _) in &fs_tree.nodes {
+                let off = (paddr as usize) * bs;
+                let mut block = cb.bytes()[off..off + bs].to_vec();
+                k.encrypt(&mut block, paddr * (bs as u64 / 512))
+                    .expect("block-sized buffer");
+                cb.write_at_block(paddr, &block);
+            }
+        }
         let mut entries: Vec<(u64, u64, u64)> = fs_tree
             .nodes
             .iter()
             .map(|&(oid, paddr, _)| (oid, xid, paddr))
             .collect();
+        self.last_omap_entries = entries.clone();
         if self.keep_omap_history {
             self.omap_history.extend(entries.iter().copied());
             entries = self.omap_history.clone();
         }
-        let (omap_phys, omap_tree) = cb.write_omap(xid, entries, self.omap_max_leaf_entries, meta);
-        let extentref = cb.write_empty_tree(xid, obj_type::BLOCKREFTREE, meta);
-        let snapmeta = cb.write_empty_tree(xid, obj_type::SNAPMETATREE, meta);
+        let omap_flags = if self.encryption.is_some() {
+            fs_apfs::types::OMAP_VAL_ENCRYPTED
+        } else {
+            0
+        };
+        let (omap_phys, omap_tree) =
+            cb.write_omap_flags(xid, entries, self.omap_max_leaf_entries, omap_flags, meta);
+        let extentref = self.write_extentref_tree(cb, xid, meta);
+        let snapmeta = self.write_snapmeta_tree(cb, xid, meta);
 
         let sb_paddr = cb.alloc_blocks(1);
         meta.push(sb_paddr);
@@ -745,7 +959,16 @@ impl VolumeBuilder {
         put_u64(&mut b, 200, count(&Kind::Symlink));
         put_bytes(&mut b, 240, &self.uuid);
         put_u64(&mut b, 256, BASE_TIME + xid);
-        put_u64(&mut b, 264, APFS_FS_UNENCRYPTED);
+        put_u64(&mut b, 216, self.snapshots.len() as u64);
+        put_u64(
+            &mut b,
+            264,
+            if self.encryption.is_some() {
+                APFS_FS_ONEKEY
+            } else {
+                APFS_FS_UNENCRYPTED
+            },
+        );
         put_bytes(&mut b, 272, b"apfs-testgen (APFS Rescue)");
         put_u64(&mut b, 272 + 32, BASE_TIME);
         put_u64(&mut b, 272 + 40, 1);
@@ -753,6 +976,7 @@ impl VolumeBuilder {
         put_bytes(&mut b, 704, &name[..name.len().min(255)]);
         finish_object(&mut b);
         cb.write_at_block(sb_paddr, &b);
+        self.last_commit = Some((xid, sb_paddr));
         VolumeWrite {
             superblock_paddr: sb_paddr,
             fs_tree,
@@ -762,7 +986,96 @@ impl VolumeBuilder {
     }
 }
 
-fn stream_records<F, J>(s: &StreamModel, push: &mut F, jkey: &J)
+impl VolumeBuilder {
+    /// Writes the extent-reference tree: one `j_phys_ext` record per allocated extent,
+    /// mapping physical blocks to the data stream that owns them.
+    fn write_extentref_tree(
+        &self,
+        cb: &mut ContainerBuilder,
+        xid: u64,
+        meta: &mut Vec<u64>,
+    ) -> u64 {
+        let bs = u64::from(cb.block_size());
+        let mut recs: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        let mut add = |s: &StreamModel| {
+            for e in s.extents.iter().filter(|e| e.phys != 0) {
+                recs.insert(e.phys, (e.len.div_ceil(bs), s.id));
+            }
+        };
+        for i in self.inodes.values() {
+            if let Some(s) = &i.stream {
+                add(s);
+            }
+            for x in i.xattrs.values() {
+                if let XattrModel::Stream(s) = x {
+                    add(s);
+                }
+            }
+        }
+        let kv: Vec<(Vec<u8>, Vec<u8>)> = recs
+            .into_iter()
+            .map(|(phys, (blocks, owner))| {
+                let k = JKey {
+                    obj_id: phys,
+                    kind: j_type::EXTENT,
+                }
+                .to_raw()
+                .to_le_bytes()
+                .to_vec();
+                let mut v = vec![0u8; 20];
+                put_u64(&mut v, 0, blocks | (1 << 60)); // kind APFS_KIND_NEW
+                put_u64(&mut v, 8, owner);
+                put_u32(&mut v, 16, 1);
+                (k, v)
+            })
+            .collect();
+        cb.write_physical_tree(xid, obj_type::BLOCKREFTREE, kv, meta)
+    }
+
+    /// Writes the snapshot metadata tree (`j_snap_metadata` and `j_snap_name` records).
+    fn write_snapmeta_tree(&self, cb: &mut ContainerBuilder, xid: u64, meta: &mut Vec<u64>) -> u64 {
+        let mut kv: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for s in &self.snapshots {
+            let k = JKey {
+                obj_id: s.xid,
+                kind: j_type::SNAP_METADATA,
+            }
+            .to_raw()
+            .to_le_bytes()
+            .to_vec();
+            let mut v = vec![0u8; 50];
+            put_u64(&mut v, 8, s.sb_paddr);
+            put_u64(&mut v, 16, BASE_TIME + s.xid * 1_000_000_000);
+            put_u64(&mut v, 24, BASE_TIME + s.xid * 1_000_000_000);
+            put_u16(&mut v, 48, (s.name.len() + 1) as u16);
+            v.extend_from_slice(s.name.as_bytes());
+            v.push(0);
+            kv.push((k, v));
+        }
+        let mut names: Vec<(Vec<u8>, Vec<u8>)> = self
+            .snapshots
+            .iter()
+            .map(|s| {
+                let mut k = JKey {
+                    obj_id: OBJ_ID_MASK,
+                    kind: j_type::SNAP_NAME,
+                }
+                .to_raw()
+                .to_le_bytes()
+                .to_vec();
+                k.extend_from_slice(&((s.name.len() + 1) as u16).to_le_bytes());
+                k.extend_from_slice(s.name.as_bytes());
+                k.push(0);
+                (k, s.xid.to_le_bytes().to_vec())
+            })
+            .collect();
+        names.sort();
+        kv.extend(names);
+        cb.write_physical_tree(xid, obj_type::SNAPMETATREE, kv, meta)
+    }
+}
+
+fn stream_records<F, J>(s: &StreamModel, encrypted: bool, push: &mut F, jkey: &J)
 where
     F: FnMut(JKey, Vec<u8>, Vec<u8>, Vec<u8>),
     J: Fn(u64, u8) -> Vec<u8>,
@@ -773,6 +1086,15 @@ where
         let mut v = vec![0u8; 24];
         put_u64(&mut v, 0, e.len);
         put_u64(&mut v, 8, e.phys);
+        if encrypted && e.phys != 0 {
+            // One-key volumes: the tweak is the extent's first block at write time.
+            put_u64(
+                &mut v,
+                0,
+                e.len | (u64::from(FEXT_CRYPTO_ID_IS_TWEAK) << 56),
+            );
+            put_u64(&mut v, 16, e.phys);
+        }
         push(
             JKey {
                 obj_id: s.id,
