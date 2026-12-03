@@ -39,6 +39,8 @@ pub enum FilesystemKind {
     HfsPlus,
     /// XFS.
     Xfs,
+    /// OpenZFS / ZFS (single-vdev pools).
+    Zfs,
     /// No recognized filesystem: raw bytes (signature carving only).
     #[default]
     Raw,
@@ -59,6 +61,7 @@ impl FilesystemKind {
         FilesystemKind::Btrfs,
         FilesystemKind::HfsPlus,
         FilesystemKind::Xfs,
+        FilesystemKind::Zfs,
         FilesystemKind::Raw,
     ];
 
@@ -77,6 +80,7 @@ impl FilesystemKind {
             FilesystemKind::Btrfs => "btrfs",
             FilesystemKind::HfsPlus => "hfsplus",
             FilesystemKind::Xfs => "xfs",
+            FilesystemKind::Zfs => "zfs",
             FilesystemKind::Raw => "raw",
         }
     }
@@ -96,6 +100,7 @@ impl FilesystemKind {
             FilesystemKind::Btrfs => "Btrfs",
             FilesystemKind::HfsPlus => "HFS+",
             FilesystemKind::Xfs => "XFS",
+            FilesystemKind::Zfs => "ZFS",
             FilesystemKind::Raw => "Raw",
         }
     }

@@ -1,0 +1,706 @@
+//! End-to-end tests of the ZFS driver on deterministic synthetic pools.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+mod common;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+
+use bib_fs::{
+    conformance, BibFsError, BlockDevice, EntryKind, EntrySource, FilesystemDriver, FilesystemKind,
+    FsEntry, HistoryKind, MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode,
+    ScanOptions, UnlockCredentials, ORPHAN_DIR,
+};
+use bib_io::MemoryBlockDevice;
+use common::{build, phys, Fixture, Options, BASE_TIME, FINAL_TXG};
+use fs_zfs::bytes::Endian;
+use fs_zfs::label::LABEL_SIZE;
+use fs_zfs::ZfsDriver;
+
+fn fixture() -> &'static Fixture {
+    static F: OnceLock<Fixture> = OnceLock::new();
+    F.get_or_init(|| build(Options::default()))
+}
+
+fn device(img: Vec<u8>) -> Arc<dyn BlockDevice> {
+    Arc::new(MemoryBlockDevice::new(img))
+}
+
+fn open(img: Vec<u8>) -> Box<dyn MountedFs> {
+    ZfsDriver.open(device(img)).expect("open")
+}
+
+struct Scan {
+    entries: Vec<FsEntry>,
+    warnings: Vec<String>,
+    history_events: usize,
+    phases: Vec<String>,
+}
+
+fn scan(fs: &dyn MountedFs, opts: &ScanOptions) -> Result<Scan, BibFsError> {
+    let mut s = Scan {
+        entries: Vec::new(),
+        warnings: Vec::new(),
+        history_events: 0,
+        phases: Vec::new(),
+    };
+    fs.scan(opts, &mut |ev| match ev {
+        ScanEvent::EntriesBatch(b) => s.entries.extend(b),
+        ScanEvent::Warning(w) => s.warnings.push(w),
+        ScanEvent::HistoryPoints(_) => s.history_events += 1,
+        ScanEvent::PhaseChanged { phase } => s.phases.push(phase),
+        _ => {}
+    })?;
+    let mut seen = HashSet::new();
+    for e in &s.entries {
+        if let Some(p) = e.parent_id {
+            assert!(seen.contains(&p), "{} emitted before its parent", e.path);
+        }
+        seen.insert(e.id);
+    }
+    let problems = conformance::check_entries(&s.entries);
+    assert!(problems.is_empty(), "{problems:#?}");
+    Ok(s)
+}
+
+fn mode(m: ScanMode) -> ScanOptions {
+    ScanOptions::new(m)
+}
+
+fn history(h: &str, include_live: bool) -> ScanOptions {
+    ScanOptions {
+        history_id: Some(h.into()),
+        include_live,
+        ..ScanOptions::default()
+    }
+}
+
+fn by_path(entries: &[FsEntry]) -> HashMap<&str, &FsEntry> {
+    entries.iter().map(|e| (e.path.as_str(), e)).collect()
+}
+
+/// Reads an entry in odd-sized chunks to exercise offsets.
+fn read_all(fs: &dyn MountedFs, e: &FsEntry) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 7777];
+    loop {
+        let n = fs
+            .read_entry_at(e, out.len() as u64, &mut buf)
+            .expect("read");
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    out
+}
+
+fn expected_mtime(gen: u64, obj: u64) -> i64 {
+    ((BASE_TIME + gen * 3600 + obj) * 1000 + obj) as i64
+}
+
+#[test]
+fn probe_and_info() {
+    let f = fixture();
+    let dev = device(f.image.clone());
+    let p = ZfsDriver.probe(dev.as_ref()).expect("probe");
+    assert_eq!(p.kind, FilesystemKind::Zfs);
+    assert_eq!(p.confidence, ProbeConfidence::Definite);
+    assert_eq!(p.label.as_deref(), Some("tank"));
+    assert_eq!(p.uuid.as_deref(), Some("123456789abcdef0"));
+    assert_eq!(p.block_size, 512);
+    assert!(!p.encrypted);
+    assert_eq!(p.details["txg"], FINAL_TXG);
+    let fs = open(f.image.clone());
+    let info = fs.info();
+    assert_eq!(info.label.as_deref(), Some("tank"));
+    assert_eq!(info.details["txg"], FINAL_TXG);
+    assert_eq!(info.details["config_label"], 0);
+    assert_eq!(info.details["datasets"].as_array().unwrap().len(), 2);
+    assert_eq!(info.details["vdev_type"], "disk");
+    // Unencrypted pools unlock trivially.
+    let mut fs = fs;
+    fs.unlock(&UnlockCredentials::default()).unwrap();
+    // Registry wiring.
+    let reg = bib_fs::DriverRegistry::new().with(Arc::new(ZfsDriver));
+    let m = reg.best_match(dev.as_ref()).unwrap();
+    assert_eq!(m.result.kind, FilesystemKind::Zfs);
+    assert_eq!(ZfsDriver.supported_kinds(), &[FilesystemKind::Zfs]);
+    assert_eq!(FilesystemKind::Zfs.as_str(), "zfs");
+}
+
+#[test]
+fn probe_rejects_garbage() {
+    let hits = conformance::probe_garbage(&ZfsDriver);
+    assert!(hits.iter().all(|h| !h), "garbage recognized as ZFS");
+    assert!(ZfsDriver.open(device(vec![0; 8 << 20])).is_err());
+}
+
+#[test]
+fn live_fast_scan() {
+    let f = fixture();
+    let fs = open(f.image.clone());
+    let s = scan(fs.as_ref(), &mode(ScanMode::FastOnly)).unwrap();
+    assert_eq!(s.history_events, 0);
+    let m = by_path(&s.entries);
+    for (path, content) in &f.live {
+        let e = m
+            .get(path.as_str())
+            .unwrap_or_else(|| panic!("{path} missing"));
+        assert!(!e.deleted, "{path}");
+        assert_eq!(e.kind, EntryKind::File, "{path}");
+        assert_eq!(e.size, content.len() as u64, "{path}");
+        assert_eq!(&read_all(fs.as_ref(), e), content, "{path}");
+        assert_eq!(e.health, RecoveryHealth::Intact);
+    }
+    // Directories and dataset roots.
+    for d in [
+        "/tank",
+        "/tank/docs",
+        "/tank/photos",
+        "/tank/big",
+        "/tank/home",
+        "/tank/home/user",
+    ] {
+        assert_eq!(m[d].kind, EntryKind::Directory, "{d}");
+    }
+    assert_eq!(m["/tank"].parent_id, None);
+    assert_eq!(m["/tank/home"].parent_id, Some(m["/tank"].id));
+    assert_eq!(m["/tank/home"].fs_meta["dataset"], "tank/home");
+    assert_eq!(m["/tank/home/user"].fs_meta["attributes"], "znode");
+    assert_eq!(m["/tank/docs"].fs_meta["attributes"], "sa");
+    // FatZAP directory.
+    assert_eq!(
+        s.entries
+            .iter()
+            .filter(|e| e.path.starts_with("/tank/big/"))
+            .count(),
+        120
+    );
+    // Symlink.
+    let link = m["/tank/link"];
+    assert_eq!(link.kind, EntryKind::Symlink);
+    assert_eq!(read_all(fs.as_ref(), link), b"docs/readme.txt");
+    // Deleted things that only history knows about are not reported.
+    for p in f.deleted.keys() {
+        assert!(!m.contains_key(p.as_str()), "{p} reported in a fast scan");
+    }
+    // The unlinked set is reported fast, without its (lost) name.
+    let unl: Vec<&FsEntry> = s.entries.iter().filter(|e| e.deleted).collect();
+    assert_eq!(unl.len(), 1);
+    assert_eq!(unl[0].source, EntrySource::DeletedFast);
+    assert!(unl[0].path.starts_with("/tank/#"), "{}", unl[0].path);
+    assert_eq!(&read_all(fs.as_ref(), unl[0]), &f.deleted["unlinked.tmp"]);
+    // Uncompressed files have physical extents; compressed ones decode through the dnode.
+    let readme = m["/tank/docs/readme.txt"];
+    assert_eq!(readme.extents.len(), 1);
+    assert!(readme.extents[0].phys_offset.unwrap() > 4 << 20);
+    let sparse = m["/tank/sparse.bin"];
+    assert_eq!(sparse.extents.len(), 2, "{:?}", sparse.extents);
+    assert_eq!(sparse.extents[1].logical_offset, 300 * 4096);
+    for p in [
+        "/tank/notes.md",
+        "/tank/zstd.log",
+        "/tank/zle.bin",
+        "/tank/gang.bin",
+        "/tank/tiny.txt",
+    ] {
+        assert!(m[p].extents.is_empty(), "{p}");
+        assert!(m[p].fs_meta["dnode"].is_string(), "{p}");
+    }
+    assert_eq!(m["/tank/notes.md"].fs_meta["compression"][0], "lzjb");
+    assert_eq!(m["/tank/zstd.log"].fs_meta["compression"][0], "zstd");
+    assert_eq!(m["/tank/tiny.txt"].fs_meta["first_block"]["embedded"], true);
+    assert_eq!(m["/tank/gang.bin"].fs_meta["first_block"]["gang"], true);
+    // Timestamps are UTC milliseconds with sub-second precision.
+    let obj = readme.fs_meta["object"].as_u64().unwrap();
+    assert_eq!(readme.modified, Some(expected_mtime(3, obj)));
+    assert_eq!(readme.created, Some(expected_mtime(3, obj)));
+    // Reads past the end.
+    let mut buf = [0u8; 16];
+    assert_eq!(fs.read_entry_at(readme, readme.size, &mut buf).unwrap(), 0);
+    assert!(fs.read_entry_at(m["/tank/docs"], 0, &mut buf).is_err());
+}
+
+#[test]
+fn history_points_cover_txgs_and_snapshots() {
+    let fs = open(fixture().image.clone());
+    let h = fs.history_points().unwrap();
+    let ids: Vec<&str> = h.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["snap:tank@snap1", "txg:4", "txg:5", "txg:6", "txg:7"]);
+    assert!(h
+        .iter()
+        .filter(|p| p.id.starts_with("txg:"))
+        .all(|p| p.kind == HistoryKind::Generation));
+    assert_eq!(h[0].kind, HistoryKind::Snapshot);
+    assert_eq!(h[0].sequence, 4);
+    assert_eq!(h[0].timestamp, Some(((BASE_TIME + 4 * 3600) * 1000) as i64));
+    assert!(h.last().unwrap().label.contains("current"));
+    // Sequences never decrease (oldest first).
+    assert!(h.windows(2).all(|w| w[0].sequence <= w[1].sequence));
+}
+
+#[test]
+fn deep_scan_recovers_deleted_files_with_names() {
+    let f = fixture();
+    let fs = open(f.image.clone());
+    let s = scan(fs.as_ref(), &mode(ScanMode::DeepMetadata)).unwrap();
+    assert_eq!(s.history_events, 1);
+    assert!(s.phases.iter().any(|p| p == "txg 5"), "{:?}", s.phases);
+    assert!(s.phases.iter().any(|p| p == "snapshot tank@snap1"));
+    let m = by_path(&s.entries);
+    for (path, content) in &f.deleted {
+        if path == "unlinked.tmp" {
+            continue;
+        }
+        let e = m
+            .get(path.as_str())
+            .unwrap_or_else(|| panic!("{path} not recovered"));
+        assert!(e.deleted, "{path}");
+        assert_eq!(e.source, EntrySource::DeletedCheckpoint, "{path}");
+        assert_eq!(e.health, RecoveryHealth::Intact, "{path}");
+        assert_eq!(&read_all(fs.as_ref(), e), content, "{path}");
+        assert!(
+            e.fs_meta["found_in"].as_str().unwrap().starts_with("txg:"),
+            "{path}"
+        );
+    }
+    // Nested deleted folder with its original name.
+    let old = m["/tank/docs/old"];
+    assert!(old.deleted);
+    assert_eq!(old.kind, EntryKind::Directory);
+    assert_eq!(m["/tank/docs/old/nested.bin"].parent_id, Some(old.id));
+    assert_eq!(old.parent_id, Some(m["/tank/docs"].id));
+    // The deleted report shares its object number with the live new.txt: distinct ids.
+    let report = m["/tank/docs/report.txt"];
+    let newtxt = m["/tank/docs/new.txt"];
+    assert_eq!(report.fs_meta["object"], newtxt.fs_meta["object"]);
+    assert_ne!(report.id, newtxt.id);
+    assert!(
+        report.id >> 63 == 1,
+        "reused object numbers get synthetic ids"
+    );
+    assert_eq!(
+        report.fs_meta["levels"], 3,
+        "300 blocks need a 3-level tree"
+    );
+    let robj = report.fs_meta["object"].as_u64().unwrap();
+    assert_eq!(report.modified, Some(expected_mtime(4, robj)));
+    // A destroyed dataset is recovered whole.
+    assert!(m["/tank/scratch"].deleted);
+    assert_eq!(m["/tank/scratch"].kind, EntryKind::Directory);
+    assert_eq!(
+        m["/tank/scratch/tmp.dat"].parent_id,
+        Some(m["/tank/scratch"].id)
+    );
+    // Legacy-znode dataset.
+    assert_eq!(
+        m["/tank/home/user/profile.txt"].fs_meta["attributes"],
+        "znode"
+    );
+    assert_eq!(
+        m["/tank/home/user/profile.txt"].parent_id,
+        Some(m["/tank/home/user"].id)
+    );
+    // The unlinked object keeps its fast source, reported once.
+    let unl: Vec<&FsEntry> = s
+        .entries
+        .iter()
+        .filter(|e| e.path.starts_with("/tank/#"))
+        .collect();
+    assert_eq!(unl.len(), 1);
+    assert_eq!(unl[0].source, EntrySource::DeletedFast);
+    // ancient.txt needs the raw dnode sweep.
+    assert!(!s.entries.iter().any(|e| e.path.contains("dnode sweep")));
+    // Deleted entries are reported once even though several txgs hold them.
+    let mut ids = HashSet::new();
+    assert!(s.entries.iter().all(|e| ids.insert(e.id)));
+}
+
+#[test]
+fn full_scan_sweeps_stale_dnode_blocks() {
+    let f = fixture();
+    let fs = open(f.image.clone());
+    let s = scan(fs.as_ref(), &mode(ScanMode::FullWithCarve)).unwrap();
+    let swept: Vec<&FsEntry> = s
+        .entries
+        .iter()
+        .filter(|e| {
+            e.path
+                .starts_with(&format!("{ORPHAN_DIR}/tank/dnode sweep/"))
+        })
+        .collect();
+    assert_eq!(
+        swept.len(),
+        1,
+        "{:#?}",
+        swept.iter().map(|e| &e.path).collect::<Vec<_>>()
+    );
+    let a = swept[0];
+    assert_eq!(a.source, EntrySource::DeletedOrphan);
+    assert_eq!(a.size, f.ancient.len() as u64);
+    assert_eq!(read_all(fs.as_ref(), a), f.ancient);
+    assert_eq!(a.health, RecoveryHealth::Intact);
+    assert!(s.phases.iter().any(|p| p == "dnode sweep"));
+}
+
+#[test]
+fn scan_a_specific_txg() {
+    let f = fixture();
+    let fs = open(f.image.clone());
+    let s = scan(fs.as_ref(), &history("txg:5", true)).unwrap();
+    let m = by_path(&s.entries);
+    let nested = m["/tank/docs/old/nested.bin"];
+    assert!(nested.deleted);
+    assert_eq!(nested.source, EntrySource::DeletedCheckpoint);
+    assert_eq!(nested.fs_meta["found_in"], "txg:5");
+    assert_eq!(
+        &read_all(fs.as_ref(), nested),
+        &f.deleted["/tank/docs/old/nested.bin"]
+    );
+    assert!(!m["/tank/docs/temp.txt"].deleted);
+    assert!(!m.contains_key("/tank/final.txt"), "created after txg 5");
+    assert!(m["/tank/scratch/tmp.dat"].deleted);
+    // Ids of live files are stable across history scans.
+    let live = scan(fs.as_ref(), &mode(ScanMode::FastOnly)).unwrap();
+    let lm = by_path(&live.entries);
+    assert_eq!(
+        m["/tank/docs/readme.txt"].id,
+        lm["/tank/docs/readme.txt"].id
+    );
+    // Deleted only (plus ancestors needed to place them).
+    let s = scan(fs.as_ref(), &history("txg:5", false)).unwrap();
+    assert!(s
+        .entries
+        .iter()
+        .all(|e| e.deleted || e.kind == EntryKind::Directory));
+    assert!(s.entries.iter().any(|e| e.path == "/tank/docs/report.txt"));
+    // The current txg is the live tree.
+    let s = scan(fs.as_ref(), &history(&format!("txg:{FINAL_TXG}"), true)).unwrap();
+    assert!(s.entries.iter().any(|e| e.path == "/tank/final.txt"));
+    for bad in ["txg:3", "txg:99", "txg:x", "snap:nope", "bogus"] {
+        assert!(
+            matches!(
+                fs.scan(&history(bad, true), &mut |_| {}),
+                Err(BibFsError::NotFound(_))
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_recovery() {
+    let f = fixture();
+    let fs = open(f.image.clone());
+    for id in ["snap:tank@snap1", "snap:snap1"] {
+        let s = scan(fs.as_ref(), &history(id, true)).unwrap();
+        let m = by_path(&s.entries);
+        for p in ["/tank/docs/report.txt", "/tank/photos/beach.jpg"] {
+            let e = m[p];
+            assert!(e.deleted, "{p}");
+            assert_eq!(e.source, EntrySource::DeletedSnapshot);
+            assert_eq!(e.fs_meta["found_in"], "snap:tank@snap1");
+            assert_eq!(&read_all(fs.as_ref(), e), &f.deleted[p]);
+        }
+        assert!(!m["/tank/docs/readme.txt"].deleted);
+        assert!(
+            !m.contains_key("/tank/docs/old/nested.bin"),
+            "created after the snapshot"
+        );
+        assert!(
+            !s.entries.iter().any(|e| e.name == "ancient.txt"),
+            "deleted before the snapshot"
+        );
+    }
+}
+
+#[test]
+fn damaged_front_labels_fall_back_to_l2() {
+    let f = fixture();
+    let mut img = f.image.clone();
+    img[..2 * LABEL_SIZE as usize].fill(0);
+    let dev = device(img.clone());
+    let p = ZfsDriver.probe(dev.as_ref()).expect("probe via L2");
+    assert_eq!(p.confidence, ProbeConfidence::High);
+    assert_eq!(p.details["label"], 2);
+    assert_eq!(p.details["primary_label_damaged"], true);
+    let fs = open(img);
+    assert_eq!(fs.info().details["config_label"], 2);
+    let s = scan(fs.as_ref(), &mode(ScanMode::DeepMetadata)).unwrap();
+    assert!(
+        s.warnings.iter().any(|w| w.contains("label L2")),
+        "{:?}",
+        s.warnings
+    );
+    let m = by_path(&s.entries);
+    for (path, content) in &f.live {
+        assert_eq!(&read_all(fs.as_ref(), m[path.as_str()]), content);
+    }
+    assert!(m["/tank/docs/old/nested.bin"].deleted);
+    // With every label's configuration damaged the uberblocks still identify the pool.
+    let mut img = f.image.clone();
+    for off in fs_zfs::label::label_offsets(img.len() as u64)
+        .into_iter()
+        .flatten()
+    {
+        let at = (off + fs_zfs::label::NVLIST_OFFSET) as usize;
+        img[at + 100] ^= 0xFF;
+    }
+    let p = ZfsDriver.probe(device(img.clone()).as_ref()).unwrap();
+    assert_eq!(p.confidence, ProbeConfidence::Medium);
+    let fs = open(img);
+    assert!(
+        scan(fs.as_ref(), &mode(ScanMode::FastOnly))
+            .unwrap()
+            .entries
+            .len()
+            > 100
+    );
+}
+
+#[test]
+fn ditto_copy_rescues_a_damaged_root() {
+    let f = fixture();
+    let mut img = f.image.clone();
+    let root = f.roots[&FINAL_TXG];
+    let at = phys(&root, 0);
+    img[at..at + 64].fill(0xAB);
+    let fs = open(img);
+    assert_eq!(fs.info().details["txg"], FINAL_TXG);
+    let s = scan(fs.as_ref(), &mode(ScanMode::FastOnly)).unwrap();
+    assert!(s.entries.iter().any(|e| e.path == "/tank/final.txt"));
+}
+
+#[test]
+fn torn_newest_txg_rolls_back() {
+    let f = fixture();
+    let mut img = f.image.clone();
+    let root = f.roots[&FINAL_TXG];
+    for i in 0..3 {
+        if !root.dva(i).is_empty() {
+            let at = phys(&root, i);
+            img[at..at + 64].fill(0xCD);
+        }
+    }
+    let fs = open(img);
+    assert_eq!(fs.info().details["txg"], 6);
+    let s = scan(fs.as_ref(), &mode(ScanMode::FastOnly)).unwrap();
+    assert!(
+        s.warnings
+            .iter()
+            .any(|w| w.contains("rolled back to txg 6")),
+        "{:?}",
+        s.warnings
+    );
+    assert!(!s.entries.iter().any(|e| e.path == "/tank/final.txt"));
+    assert!(s.entries.iter().any(|e| e.path == "/tank/docs/new.txt"));
+}
+
+#[test]
+fn health_is_measured_by_checksums() {
+    let f = fixture();
+    let mut img = f.image.clone();
+    let bps = &f.file_bps["/tank/docs/old/nested.bin"];
+    assert_eq!(bps.len(), 3);
+    let at = phys(&bps[1], 0);
+    img[at..at + 32].fill(0x55);
+    let fs = open(img);
+    let s = scan(fs.as_ref(), &mode(ScanMode::DeepMetadata)).unwrap();
+    let e = by_path(&s.entries)["/tank/docs/old/nested.bin"];
+    match e.health {
+        RecoveryHealth::Partial { intact_ratio } => {
+            assert!((intact_ratio - 2.0 / 3.0).abs() < 0.01)
+        }
+        h => panic!("expected partial health, got {h:?}"),
+    }
+    // The damaged block reads as zeros; the others are intact.
+    let data = read_all(fs.as_ref(), e);
+    let want = &f.deleted["/tank/docs/old/nested.bin"];
+    assert_eq!(&data[..4096], &want[..4096]);
+    assert!(data[4096..8192].iter().all(|&b| b == 0));
+    assert_eq!(&data[8192..], &want[8192..]);
+}
+
+#[test]
+fn big_endian_pool_reads_identically() {
+    let le = fixture();
+    let be = build(Options {
+        endian: Endian::Big,
+        ..Options::default()
+    });
+    let fs = open(be.image.clone());
+    assert_eq!(fs.info().details["uberblock_endianness"], "big");
+    let s = scan(fs.as_ref(), &mode(ScanMode::DeepMetadata)).unwrap();
+    let m = by_path(&s.entries);
+    for (path, content) in le.live.iter() {
+        assert_eq!(&read_all(fs.as_ref(), m[path.as_str()]), content, "{path}");
+    }
+    for (path, content) in le.deleted.iter().filter(|(p, _)| p.starts_with('/')) {
+        assert!(m[path.as_str()].deleted);
+        assert_eq!(&read_all(fs.as_ref(), m[path.as_str()]), content, "{path}");
+    }
+}
+
+#[test]
+fn native_encryption_is_reported_honestly() {
+    let f = build(Options {
+        encrypted_dataset: true,
+        ..Options::default()
+    });
+    let dev = device(f.image.clone());
+    let p = ZfsDriver.probe(dev.as_ref()).unwrap();
+    assert!(p.encrypted);
+    let mut fs = ZfsDriver.open(dev).unwrap();
+    let info = fs.info();
+    assert!(info.encrypted);
+    let ei = info.encryption_info.clone().unwrap();
+    assert!(ei.scheme.contains("aes-256-gcm"), "{}", ei.scheme);
+    assert!(ei.unlockable_with_password);
+    assert_eq!(info.details["encryption_unlock_supported"], false);
+    let creds = UnlockCredentials {
+        password: Some("hunter2".into()),
+        recovery_key: None,
+    };
+    assert!(matches!(fs.unlock(&creds), Err(BibFsError::Unsupported(_))));
+    let s = scan(fs.as_ref(), &mode(ScanMode::DeepMetadata)).unwrap();
+    let m = by_path(&s.entries);
+    let secret = m["/tank/secret"];
+    assert_eq!(secret.kind, EntryKind::Directory);
+    assert_eq!(secret.fs_meta["encrypted"], true);
+    assert!(!s
+        .entries
+        .iter()
+        .any(|e| e.path.starts_with("/tank/secret/")));
+    assert!(s.warnings.iter().any(|w| w.contains("native encryption")));
+    // Unencrypted datasets are unaffected.
+    assert_eq!(
+        &read_all(fs.as_ref(), m["/tank/docs/readme.txt"]),
+        &f.live["/tank/docs/readme.txt"]
+    );
+}
+
+#[test]
+fn cancellation_stops_the_scan() {
+    let fs = open(fixture().image.clone());
+    let opts = mode(ScanMode::FullWithCarve);
+    opts.stop_flag.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        fs.scan(&opts, &mut |_| {}),
+        Err(BibFsError::Cancelled)
+    ));
+    // Cancel after the first batch.
+    let opts = mode(ScanMode::DeepMetadata);
+    let flag = opts.stop_flag.clone();
+    let r = fs.scan(&opts, &mut |ev| {
+        if matches!(ev, ScanEvent::EntriesBatch(_)) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    });
+    assert!(matches!(r, Err(BibFsError::Cancelled)));
+}
+
+#[test]
+fn allocation_bitmap_and_raw_reads() {
+    let f = fixture();
+    let fs = open(f.image.clone());
+    let bm = fs.allocation_bitmap().unwrap().expect("space maps");
+    assert_eq!(bm.block_size(), 512);
+    let s = scan(fs.as_ref(), &mode(ScanMode::FastOnly)).unwrap();
+    let m = by_path(&s.entries);
+    let readme = m["/tank/docs/readme.txt"];
+    assert_eq!(
+        bib_fs::score_extents(bm.as_ref(), &readme.extents),
+        RecoveryHealth::Overwritten,
+        "live data is allocated"
+    );
+    // ancient.txt's block was freed in txg 4 and never reused.
+    let a = f.file_bps["/ancient.txt"][0];
+    let off = (
+        fs_zfs::blkptr::VDEV_LABEL_START + a.dva(0).offset,
+        a.dva(0).asize,
+    );
+    assert_eq!(bm.is_range_allocated(off.0, off.1), RecoveryHealth::Intact);
+    // Snapshot-held data stays allocated.
+    let b = f.file_bps["/tank/photos/beach.jpg"][0];
+    assert_eq!(
+        bm.is_range_allocated(
+            fs_zfs::blkptr::VDEV_LABEL_START + b.dva(0).offset,
+            b.dva(0).asize
+        ),
+        RecoveryHealth::Overwritten
+    );
+    let mut buf = [0u8; 8];
+    assert_eq!(fs.read_raw_bytes(0, &mut buf).unwrap(), 8);
+    assert_eq!(
+        fs.read_raw_bytes(f.image.len() as u64, &mut buf).unwrap(),
+        0
+    );
+}
+
+/// Writes the standard fixture to `$BIB_ZFS_FIXTURE_OUT` (for inspection with `zdb`).
+#[test]
+fn export_fixture_when_requested() {
+    if let Ok(p) = std::env::var("BIB_ZFS_FIXTURE_OUT") {
+        std::fs::write(p, &fixture().image).unwrap();
+    }
+}
+
+/// Opens the pool image at `$BIB_ZFS_IMAGE` (e.g. a real pool built by `ztest` or
+/// `zpool create`), scans it deeply and checks the contract; a no-op otherwise.
+#[test]
+fn scan_external_image_when_requested() {
+    let Ok(path) = std::env::var("BIB_ZFS_IMAGE") else {
+        return;
+    };
+    let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::FileBlockDevice::open(&path).unwrap());
+    let p = ZfsDriver.probe(dev.as_ref()).expect("probe");
+    eprintln!("probe: {:?} {:?} {:?}", p.confidence, p.label, p.details);
+    let fs = ZfsDriver.open(dev).expect("open");
+    eprintln!(
+        "{}",
+        serde_json::to_string_pretty(&fs.info().details).unwrap()
+    );
+    let points = fs.history_points().unwrap();
+    eprintln!(
+        "{} history points: {:?}",
+        points.len(),
+        points.iter().map(|p| &p.id).collect::<Vec<_>>()
+    );
+    let s = scan(fs.as_ref(), &mode(ScanMode::FullWithCarve)).unwrap();
+    let mut by_source: HashMap<String, usize> = HashMap::new();
+    for e in &s.entries {
+        *by_source.entry(format!("{:?}", e.source)).or_default() += 1;
+    }
+    eprintln!("entries by source: {by_source:?}");
+    for e in s.entries.iter().take(60) {
+        eprintln!(
+            "entry: {} {:?} {:?} size={} {:?} {}",
+            e.path, e.kind, e.source, e.size, e.health, e.fs_meta["compression"]
+        );
+    }
+    for w in s.warnings.iter().take(40) {
+        eprintln!("warning: {w}");
+    }
+    let dump = std::env::var("BIB_ZFS_DUMP_DIR").ok();
+    for e in s
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::File)
+        .take(200)
+    {
+        let data = read_all(fs.as_ref(), e);
+        assert_eq!(data.len() as u64, e.size, "{}", e.path);
+        if let Some(d) = &dump {
+            let name = e.path.trim_start_matches('/').replace('/', "__");
+            std::fs::write(format!("{d}/{name}"), &data).unwrap();
+        }
+    }
+}

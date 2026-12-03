@@ -416,6 +416,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-zfs"
+version = "0.1.0"
+dependencies = [
+ "bib-fs",
+ "bib-io",
+ "miniz_oxide",
+ "ruzstd",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

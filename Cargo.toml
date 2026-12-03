@@ -14,6 +14,7 @@ members = [
     "crates/fs-btrfs",
     "crates/fs-hfsplus",
     "crates/fs-xfs",
+    "crates/fs-zfs",
     "crates/apfs-testgen",
 ]
 # The Tauri desktop shell needs webkit2gtk and is built by its own workflow.
@@ -41,6 +42,7 @@ fs-ext = { path = "crates/fs-ext" }
 fs-btrfs = { path = "crates/fs-btrfs" }
 fs-hfsplus = { path = "crates/fs-hfsplus" }
 fs-xfs = { path = "crates/fs-xfs" }
+fs-zfs = { path = "crates/fs-zfs" }
 apfs-testgen = { path = "crates/apfs-testgen" }
 memchr = "2.7"
 miniz_oxide = "0.8"

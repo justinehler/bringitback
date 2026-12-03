@@ -2,7 +2,7 @@
 //!
 //! **The locked contract between BringItBack's filesystem drivers and its engine.**
 //!
-//! Every filesystem (APFS, FAT, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS) is implemented
+//! Every filesystem (APFS, FAT, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, ZFS) is implemented
 //! as a [`FilesystemDriver`] in its own crate and registered in a [`DriverRegistry`].
 //! The engine:
 //!
