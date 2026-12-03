@@ -46,12 +46,38 @@ export function displayPath(entries: Entries, e: FsEntry): string {
 const HEALTH_RANK = { intact: 0, partial: 1, unknown: 2, overwritten: 3 } as const;
 const SOURCE_RANK = { live: 0, deletedRecord: 1, checkpoint: 2, snapshot: 3, orphan: 4, carved: 5 } as const;
 
-function matches(e: FsEntry, f: Filters, text: string): boolean {
+const MB = 1_000_000;
+const GB = 1_000_000_000;
+const DAY_MS = 86_400_000;
+
+export function entryExt(name: string): string {
+  const idx = name.lastIndexOf(".");
+  return idx > 0 && idx < name.length - 1 ? name.slice(idx + 1).toLowerCase() : "";
+}
+
+function matches(e: FsEntry, f: Filters, text: string, nowMs: number): boolean {
   if (f.deletedOnly && !e.deleted) return false;
-  if (f.health.length && !f.health.includes(e.health)) return false;
-  if (f.category !== "all") {
-    if (f.category === "document" ? !(e.category === "document" || e.category === "text") : e.category !== f.category) return false;
+  if (f.hideOverwritten && e.health === "overwritten") return false;
+  if (f.sizeRange !== "all") {
+    if (f.sizeRange === "lt1m" && e.size >= MB) return false;
+    if (f.sizeRange === "gt1m" && e.size < MB) return false;
+    if (f.sizeRange === "gt10m" && e.size < 10 * MB) return false;
+    if (f.sizeRange === "gt100m" && e.size < 100 * MB) return false;
+    if (f.sizeRange === "gt1g" && e.size < GB) return false;
   }
+  if (f.dateRange !== "all") {
+    const ts = e.modified ? Date.parse(e.modified) : 0;
+    const cutoff =
+      f.dateRange === "24h"
+        ? nowMs - DAY_MS
+        : f.dateRange === "7d"
+          ? nowMs - 7 * DAY_MS
+          : f.dateRange === "30d"
+            ? nowMs - 30 * DAY_MS
+            : nowMs - 365 * DAY_MS;
+    if (!ts || ts < cutoff) return false;
+  }
+  if (f.ext !== "all" && entryExt(e.name) !== f.ext) return false;
   if (text && !e.name.toLowerCase().includes(text)) return false;
   return true;
 }
@@ -75,7 +101,26 @@ function inView(e: FsEntry, v: SmartView): boolean {
   }
 }
 
-export const filtersActive = (f: Filters) => f.deletedOnly || f.health.length > 0 || f.category !== "all" || f.text.trim() !== "";
+export const filtersActive = (f: Filters) =>
+  f.deletedOnly || f.hideOverwritten || f.dateRange !== "all" || f.sizeRange !== "all" || f.ext !== "all" || f.text.trim() !== "";
+
+export function useAvailableExtensions(): Array<{ ext: string; count: number }> {
+  const rev = useApp((s) => s.rev);
+  const entries = useApp((s) => s.entries);
+  return useMemo(() => {
+    void rev;
+    const map = new Map<string, number>();
+    for (const e of entries.values()) {
+      if (e.kind !== "file") continue;
+      const ext = entryExt(e.name);
+      if (ext) map.set(ext, (map.get(ext) ?? 0) + 1);
+    }
+    return [...map.entries()]
+      .map(([ext, count]) => ({ ext, count }))
+      .sort((a, b) => b.count - a.count || a.ext.localeCompare(b.ext))
+      .slice(0, 24);
+  }, [rev, entries]);
+}
 
 function compare(key: SortKey, dir: 1 | -1) {
   return (a: FsEntry, b: FsEntry) => {
@@ -121,13 +166,14 @@ export function useListing(): ListingResult {
 
   return useMemo(() => {
     const text = filters.text.trim().toLowerCase();
+    const nowMs = Date.now();
     const cmp = compare(sort.key, sort.dir);
     const { lost } = roots(entries, children);
     const listFolder = (fid: string): ListingResult => {
       const kids = (children.get(fid) ?? []).map((id) => entries.get(id)!).filter(Boolean);
       const active = filtersActive(filters);
-      const folders = kids.filter((k) => k.kind === "folder" && (!active || descendantFiles(children, entries, k.id).some((d) => matches(entries.get(d)!, filters, text))));
-      const files = kids.filter((k) => k.kind === "file" && matches(k, filters, text));
+      const folders = kids.filter((k) => k.kind === "folder" && (!active || descendantFiles(children, entries, k.id).some((d) => matches(entries.get(d)!, filters, text, nowMs))));
+      const files = kids.filter((k) => k.kind === "file" && matches(k, filters, text, nowMs));
       folders.sort(compare("name", sort.key === "name" ? sort.dir : 1));
       files.sort(cmp);
       return { items: [...folders, ...files], mode: "folder", fileCount: files.length };
@@ -137,7 +183,7 @@ export function useListing(): ListingResult {
     const v = view ?? { kind: "all" as const };
     if (v.kind === "lost") return lost ? listFolder(lost.id) : { items: [], mode: "folder", fileCount: 0 };
     const items: FsEntry[] = [];
-    for (const e of entries.values()) if (e.kind === "file" && inView(e, v) && matches(e, filters, text)) items.push(e);
+    for (const e of entries.values()) if (e.kind === "file" && inView(e, v) && matches(e, filters, text, nowMs)) items.push(e);
     items.sort(cmp);
     return { items, mode: "view", fileCount: items.length };
   }, [rev, entries, children, view, folderId, filters, sort]);

@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { bridge, BridgeError, type DeviceInfo, type FileCategory, type FsEntry, type RecoveryHealth, type ScanEvent, type ScanMode, type ScanSession, type Unsubscribe } from "@/api/bridge";
+import { bridge, BridgeError, type DeviceInfo, type FsEntry, type ScanEvent, type ScanMode, type ScanSession, type Unsubscribe } from "@/api/bridge";
 
 export type ThemePref = "system" | "light" | "dark";
 
@@ -13,10 +13,15 @@ export type SmartView =
 
 export type SortKey = "name" | "health" | "size" | "modified" | "source";
 
+export type DateRangeFilter = "all" | "24h" | "7d" | "30d" | "1y";
+export type SizeFilter = "all" | "lt1m" | "gt1m" | "gt10m" | "gt100m" | "gt1g";
+
 export interface Filters {
   deletedOnly: boolean;
-  health: RecoveryHealth[];
-  category: FileCategory | "all";
+  hideOverwritten: boolean;
+  dateRange: DateRangeFilter;
+  sizeRange: SizeFilter;
+  ext: string;
   text: string;
 }
 
@@ -51,6 +56,7 @@ interface State {
   layout: "list" | "grid";
   focusedId: string | null;
   selection: Set<string>;
+  detailOpen: boolean;
   detailTab: DetailTab;
   inspectorEnabled: boolean;
   advancedOpen: boolean;
@@ -82,6 +88,7 @@ interface Actions {
   focus(id: string | null): void;
   toggleSelect(ids: string[], on: boolean): void;
   clearSelection(): void;
+  setDetailOpen(v: boolean): void;
   setDetailTab(t: DetailTab): void;
   toggleInspector(): void;
   setAdvancedOpen(v: boolean): void;
@@ -93,7 +100,14 @@ interface Actions {
   dismissToast(id: number): void;
 }
 
-const DEFAULT_FILTERS: Filters = { deletedOnly: false, health: [], category: "all", text: "" };
+const DEFAULT_FILTERS: Filters = {
+  deletedOnly: false,
+  hideOverwritten: false,
+  dateRange: "all",
+  sizeRange: "all",
+  ext: "all",
+  text: "",
+};
 
 const readTheme = (): ThemePref => {
   try {
@@ -164,6 +178,7 @@ export const useApp = create<State & Actions>((set, get) => {
     layout: "list",
     focusedId: null,
     selection: new Set(),
+    detailOpen: false,
     detailTab: "preview",
     inspectorEnabled: false,
     advancedOpen: false,
@@ -227,6 +242,7 @@ export const useApp = create<State & Actions>((set, get) => {
         filters: DEFAULT_FILTERS,
         focusedId: null,
         selection: new Set(),
+        detailOpen: false,
         detailTab: "preview",
       });
       try {
@@ -286,7 +302,7 @@ export const useApp = create<State & Actions>((set, get) => {
       set({ layout });
     },
     focus(id) {
-      set({ focusedId: id });
+      set((s) => ({ focusedId: id, detailOpen: id !== null ? true : s.detailOpen }));
     },
     toggleSelect(ids, on) {
       set((s) => {
@@ -301,12 +317,15 @@ export const useApp = create<State & Actions>((set, get) => {
     clearSelection() {
       set({ selection: new Set() });
     },
+    setDetailOpen(detailOpen) {
+      set({ detailOpen });
+    },
     setDetailTab(detailTab) {
-      set({ detailTab, inspectorEnabled: detailTab === "inspector" ? true : get().inspectorEnabled });
+      set({ detailTab, detailOpen: true, inspectorEnabled: detailTab === "inspector" ? true : get().inspectorEnabled });
     },
     toggleInspector() {
       const on = !get().inspectorEnabled;
-      set({ inspectorEnabled: on, detailTab: on ? "inspector" : "preview" });
+      set({ inspectorEnabled: on, detailOpen: on ? true : get().detailOpen, detailTab: on ? "inspector" : "preview" });
     },
     setAdvancedOpen(advancedOpen) {
       set({ advancedOpen });

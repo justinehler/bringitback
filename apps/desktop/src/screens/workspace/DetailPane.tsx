@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
-import { AlertTriangle, FileX2, MousePointerClick, ShieldAlert } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, FileX2, MousePointerClick, ShieldAlert, X } from "lucide-react";
 import { bridge, type FsEntry, type PreviewPayload } from "@/api/bridge";
-import { Button, Callout, HealthBadge, Segmented, Spinner, cx } from "@/components/ui";
+import { Button, Callout, HealthBadge, IconButton, Segmented, Spinner } from "@/components/ui";
 import { EntryIcon } from "@/components/common";
 import { formatBytes, formatCount, formatDateTime } from "@/lib/format";
 import { descendantFiles, displayPath, useFolderSelection } from "@/state/derived";
@@ -18,25 +18,62 @@ export function DetailPane() {
   const entry = useApp((s) => (s.focusedId ? s.entries.get(s.focusedId) : undefined));
   const tab = useApp((s) => s.detailTab);
   const setTab = useApp((s) => s.setDetailTab);
+  const setDetailOpen = useApp((s) => s.setDetailOpen);
   const inspectorEnabled = useApp((s) => s.inspectorEnabled);
   const entries = useApp((s) => s.entries);
 
+  const [width, setWidth] = useState(340);
+  const dragging = useRef(false);
+  const targetWidth = inspectorEnabled && tab === "inspector" && entry ? Math.max(width, 460) : width;
+
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    dragging.current = true;
+    const startX = e.clientX;
+    const startW = targetWidth;
+    const onMove = (ev: MouseEvent) => {
+      if (!dragging.current) return;
+      const next = Math.max(290, Math.min(680, startW + (startX - ev.clientX)));
+      setWidth(next);
+    };
+    const onUp = () => {
+      dragging.current = false;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
   return (
     <aside
-      className={cx(
-        "flex shrink-0 flex-col border-l border-line bg-canvas transition-[width] duration-150",
-        inspectorEnabled && tab === "inspector" && entry ? "w-[540px] max-[1440px]:w-[480px] max-[1200px]:w-[420px]" : "w-[380px] max-[1200px]:w-[330px]",
-      )}
+      style={{ width: targetWidth }}
+      className="relative flex shrink-0 flex-col border-l border-line bg-canvas"
       aria-label="File details"
     >
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize preview pane"
+        onMouseDown={startResize}
+        className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-accent/25"
+      />
       {!entry ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-2 px-8 text-center">
-          <MousePointerClick size={20} className="text-subtle" />
-          <div className="text-[13px] font-medium text-muted">{focusedId ? "File not in current view" : "No file selected"}</div>
-        </div>
+        <>
+          <div className="flex h-[42px] shrink-0 items-center justify-between border-b border-line px-3.5">
+            <span className="text-[12.5px] font-medium text-muted">Preview</span>
+            <IconButton size="sm" label="Close preview pane" onClick={() => setDetailOpen(false)}>
+              <X size={14} />
+            </IconButton>
+          </div>
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 px-8 text-center">
+            <MousePointerClick size={20} className="text-subtle" />
+            <div className="text-[13px] font-medium text-muted">{focusedId ? "File not in current view" : "No file selected"}</div>
+          </div>
+        </>
       ) : (
         <>
-          <div className="shrink-0 border-b border-line px-4 pt-3.5 pb-3">
+          <div className="shrink-0 border-b border-line px-4 pt-3 pb-2.5">
             <div className="flex items-start gap-2.5">
               <div className="mt-0.5">
                 <EntryIcon entry={entry} size={18} />
@@ -49,9 +86,12 @@ export function DetailPane() {
                   {displayPath(entries, entry)}
                 </div>
               </div>
+              <IconButton size="sm" label="Close preview pane" onClick={() => setDetailOpen(false)}>
+                <X size={14} />
+              </IconButton>
             </div>
             {inspectorEnabled && (
-              <div className="mt-3">
+              <div className="mt-2.5">
                 <Segmented
                   label="Detail view"
                   size="sm"
@@ -65,7 +105,7 @@ export function DetailPane() {
               </div>
             )}
           </div>
-          <div className="scroll-quiet min-h-0 flex-1 overflow-y-auto px-4 py-4">
+          <div className="scroll-quiet min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
             {inspectorEnabled && tab === "inspector" ? <Inspector entry={entry} /> : entry.kind === "folder" ? <FolderSummary entry={entry} /> : <FilePreview entry={entry} />}
           </div>
         </>

@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
-import { ArrowDown, ArrowUp, ChevronRight, FilterX, LayoutGrid, List, Play, Search, Trash2 } from "lucide-react";
-import type { EntrySource, FileCategory, FsEntry, RecoveryHealth } from "@/api/bridge";
-import { Button, Checkbox, HealthBadge, Segmented, cx } from "@/components/ui";
+import { ArrowDown, ArrowUp, ChevronRight, EyeOff, FilterX, Play, Search, Trash2 } from "lucide-react";
+import type { EntrySource, FsEntry } from "@/api/bridge";
+import { Button, Checkbox, HealthBadge, cx } from "@/components/ui";
 import { EntryIcon, Thumb } from "@/components/common";
 import { formatBytes, formatClock, formatCount, formatDate } from "@/lib/format";
 import { modKey } from "@/lib/platform";
-import { descendantFiles, displayPath, filtersActive, pathOf, roots, useFolderSelection, useListing, useSelectionSummary, type ListingResult } from "@/state/derived";
-import { useApp, type SortKey } from "@/state/store";
+import { descendantFiles, displayPath, filtersActive, pathOf, roots, useAvailableExtensions, useFolderSelection, useListing, useSelectionSummary, type ListingResult } from "@/state/derived";
+import { useApp, type DateRangeFilter, type SizeFilter, type SortKey } from "@/state/store";
 import { CheckpointBar } from "./CheckpointBar";
 
 export function sourceLabel(s: EntrySource): string {
@@ -22,7 +22,7 @@ export function sourceLabel(s: EntrySource): string {
     case "orphan":
       return "Lost folder";
     case "carved":
-      return `Carved, ${s.confidence} confidence`;
+      return `Carved (${s.confidence})`;
   }
 }
 
@@ -47,36 +47,162 @@ const CARVED_TITLE: Record<string, string> = {
   audio: "Raw carved · Audio",
 };
 
+const DATE_OPTIONS: Array<{ value: DateRangeFilter; label: string }> = [
+  { value: "all", label: "Any date" },
+  { value: "24h", label: "Last 24 hours" },
+  { value: "7d", label: "Last 7 days" },
+  { value: "30d", label: "Last 30 days" },
+  { value: "1y", label: "Last year" },
+];
+
+const SIZE_OPTIONS: Array<{ value: SizeFilter; label: string }> = [
+  { value: "all", label: "Any size" },
+  { value: "lt1m", label: "< 1 MB" },
+  { value: "gt1m", label: "> 1 MB" },
+  { value: "gt10m", label: "> 10 MB" },
+  { value: "gt100m", label: "> 100 MB" },
+  { value: "gt1g", label: "> 1 GB" },
+];
+
 export function FileBrowser() {
   const listing = useListing();
   const layout = useApp((s) => s.layout);
-  const setLayout = useApp((s) => s.setLayout);
   const view = useApp((s) => s.view);
   const session = useApp((s) => s.session)!;
   const showCheckpointBar = session.checkpoints.length > 0 && (view?.kind === "checkpoints" || session.activeCheckpoint !== null);
 
   return (
-    <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label="Found files">
-      <div className="flex h-11 shrink-0 items-center gap-3 border-b border-line px-3">
-        <Breadcrumb />
-        <div className="ml-auto flex items-center gap-2">
-          <Segmented
-            label="Layout"
-            size="sm"
-            value={layout}
-            onChange={setLayout}
-            options={[
-              { value: "list", label: <List size={14} />, title: "List" },
-              { value: "grid", label: <LayoutGrid size={14} />, title: "Thumbnails" },
-            ]}
-          />
-        </div>
-      </div>
-      <FilterBar />
+    <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label="Files">
+      <UnifiedBrowserBar />
       {showCheckpointBar && <CheckpointBar />}
       {listing.items.length === 0 ? <EmptyState listing={listing} /> : layout === "list" ? <ListView listing={listing} /> : <GridView listing={listing} />}
       <StatusBar listing={listing} />
     </section>
+  );
+}
+
+function UnifiedBrowserBar() {
+  const filters = useApp((s) => s.filters);
+  const setFilters = useApp((s) => s.setFilters);
+  const view = useApp((s) => s.view);
+  const exts = useAvailableExtensions();
+  const active = filtersActive(filters);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const inDeletedView = view?.kind === "deleted";
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modKey(e) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const clearAll = () =>
+    setFilters({ deletedOnly: false, hideOverwritten: false, dateRange: "all", sizeRange: "all", ext: "all", text: "" });
+
+  return (
+    <div className="flex min-h-[42px] shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line px-3 py-1.5">
+      <div className="mr-auto min-w-[110px]">
+        <Breadcrumb />
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <label className="flex h-7 w-[156px] shrink-0 items-center gap-1.5 rounded-[7px] border border-line bg-sunken px-2 focus-within:border-accent">
+          <Search size={13} className="text-subtle" />
+          <input
+            ref={inputRef}
+            value={filters.text}
+            onChange={(e) => setFilters({ text: e.target.value })}
+            onKeyDown={(e) => e.key === "Escape" && (setFilters({ text: "" }), e.currentTarget.blur())}
+            placeholder="Search files…"
+            aria-label="Search files"
+            className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:text-subtle"
+          />
+        </label>
+
+        <FilterSelect
+          ariaLabel="Modified date"
+          value={filters.dateRange}
+          active={filters.dateRange !== "all"}
+          onChange={(v) => setFilters({ dateRange: v as DateRangeFilter })}
+          options={DATE_OPTIONS}
+        />
+
+        <FilterSelect
+          ariaLabel="File size"
+          value={filters.sizeRange}
+          active={filters.sizeRange !== "all"}
+          onChange={(v) => setFilters({ sizeRange: v as SizeFilter })}
+          options={SIZE_OPTIONS}
+        />
+
+        <FilterSelect
+          ariaLabel="File extension"
+          value={filters.ext}
+          active={filters.ext !== "all"}
+          onChange={(v) => setFilters({ ext: v })}
+          options={[
+            { value: "all", label: "All formats" },
+            ...exts.map((x) => ({ value: x.ext, label: `.${x.ext.toUpperCase()} (${x.count})` })),
+          ]}
+        />
+
+        {!inDeletedView && (
+          <Chip active={filters.deletedOnly} onClick={() => setFilters({ deletedOnly: !filters.deletedOnly })}>
+            <Trash2 size={12} />
+            Deleted
+          </Chip>
+        )}
+
+        <Chip active={filters.hideOverwritten} onClick={() => setFilters({ hideOverwritten: !filters.hideOverwritten })} title="Hide overwritten files">
+          <EyeOff size={12} />
+          Hide dead
+        </Chip>
+
+        {active && (
+          <Button size="sm" variant="ghost" icon={<FilterX size={13} />} onClick={clearAll}>
+            Clear
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function FilterSelect({
+  ariaLabel,
+  value,
+  active,
+  onChange,
+  options,
+}: {
+  ariaLabel: string;
+  value: string;
+  active: boolean;
+  onChange: (v: string) => void;
+  options: Array<{ value: string; label: string }>;
+}) {
+  return (
+    <select
+      aria-label={ariaLabel}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className={cx(
+        "h-7 rounded-[7px] border bg-sunken px-2 text-[12px] outline-none transition-colors focus:border-accent",
+        active ? "border-accent/50 bg-accent-soft text-fg" : "border-line text-muted hover:border-line-strong hover:text-fg",
+      )}
+    >
+      {options.map((o) => (
+        <option key={o.value} value={o.value}>
+          {o.label}
+        </option>
+      ))}
+    </select>
   );
 }
 
@@ -97,7 +223,7 @@ function Breadcrumb() {
           : "Raw carved"
         : view?.kind === "category"
           ? CATEGORY_TITLE[view.category]
-          : VIEW_TITLE[view?.kind ?? "deleted"];
+          : VIEW_TITLE[view?.kind ?? "all"];
     return <h2 className="truncate text-[13.5px] font-semibold">{title}</h2>;
   }
   const { lost } = roots(entries, children);
@@ -106,7 +232,7 @@ function Breadcrumb() {
     <nav aria-label="Folder path" className="flex min-w-0 items-center gap-0.5 text-[13px]">
       {crumbs.map((c, i) => {
         const last = i === crumbs.length - 1;
-        const name = c.parentId === null ? (c.id === lost?.id ? "Lost folders" : "Volume root") : c.name;
+        const name = c.parentId === null ? (c.id === lost?.id ? "Lost folders" : "Root") : c.name;
         return (
           <span key={c.id} className="flex min-w-0 items-center gap-0.5">
             {i > 0 && <ChevronRight size={13} className="shrink-0 text-subtle" />}
@@ -125,100 +251,15 @@ function Breadcrumb() {
   );
 }
 
-const HEALTH_FILTERS: RecoveryHealth[] = ["intact", "partial", "overwritten"];
-const CATEGORY_OPTIONS: Array<{ value: FileCategory | "all"; label: string }> = [
-  { value: "all", label: "All types" },
-  { value: "photo", label: "Photos" },
-  { value: "video", label: "Videos" },
-  { value: "document", label: "Documents" },
-  { value: "audio", label: "Audio" },
-  { value: "archive", label: "Archives" },
-  { value: "code", label: "Code" },
-  { value: "database", label: "Databases" },
-  { value: "other", label: "Other" },
-];
-
-function FilterBar() {
-  const filters = useApp((s) => s.filters);
-  const setFilters = useApp((s) => s.setFilters);
-  const view = useApp((s) => s.view);
-  const active = filtersActive(filters);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const inDeletedView = view?.kind === "deleted";
-  const inTypedView = view?.kind === "category" || (view?.kind === "carved" && view.category !== null);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (modKey(e) && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        inputRef.current?.focus();
-        inputRef.current?.select();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-
-  return (
-    <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-3 py-1.5">
-      <label className="flex h-7 w-[168px] shrink-0 items-center gap-1.5 rounded-[7px] border border-line bg-sunken px-2 focus-within:border-accent">
-        <Search size={13} className="text-subtle" />
-        <input
-          ref={inputRef}
-          value={filters.text}
-          onChange={(e) => setFilters({ text: e.target.value })}
-          onKeyDown={(e) => e.key === "Escape" && (setFilters({ text: "" }), e.currentTarget.blur())}
-          placeholder="Filter"
-          aria-label="Filter by name"
-          className="min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-subtle"
-        />
-      </label>
-      {!inDeletedView && (
-        <Chip active={filters.deletedOnly} onClick={() => setFilters({ deletedOnly: !filters.deletedOnly })}>
-          <Trash2 size={12} />
-          Deleted
-        </Chip>
-      )}
-      {HEALTH_FILTERS.map((h) => {
-        const on = filters.health.includes(h);
-        return (
-          <Chip key={h} active={on} onClick={() => setFilters({ health: on ? filters.health.filter((x) => x !== h) : [...filters.health, h] })}>
-            <HealthBadge health={h} compact />
-            {h === "intact" ? "Intact" : h === "partial" ? "Partial" : "Overwritten"}
-          </Chip>
-        );
-      })}
-      {!inTypedView && (
-        <select
-          value={filters.category}
-          onChange={(e) => setFilters({ category: e.target.value as FileCategory | "all" })}
-          aria-label="File type"
-          className={cx("h-7 rounded-[7px] border bg-sunken px-2 text-[12.5px] outline-none focus:border-accent", filters.category !== "all" ? "border-accent/50 text-fg" : "border-line text-muted")}
-        >
-          {CATEGORY_OPTIONS.map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </select>
-      )}
-      {active && (
-        <Button size="sm" variant="ghost" icon={<FilterX size={13} />} onClick={() => setFilters({ deletedOnly: false, health: [], category: "all", text: "" })}>
-          Clear
-        </Button>
-      )}
-    </div>
-  );
-}
-
-function Chip({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+function Chip({ active, onClick, title, children }: { active: boolean; onClick: () => void; title?: string; children: React.ReactNode }) {
   return (
     <button
       type="button"
+      title={title}
       aria-pressed={active}
       onClick={onClick}
       className={cx(
-        "inline-flex h-7 items-center gap-1.5 rounded-[7px] border px-2.5 text-[12.5px] transition-colors",
+        "inline-flex h-7 items-center gap-1.5 rounded-[7px] border px-2 text-[12px] transition-colors",
         active ? "border-accent/50 bg-accent-soft text-fg" : "border-line text-muted hover:border-line-strong hover:text-fg",
       )}
     >
@@ -297,15 +338,15 @@ function useRowInteractions(items: FsEntry[]) {
 
 /* -------------------------------- list view ------------------------------ */
 
-const ROW_H = 30;
-// Narrow panes drop the Modified and Found via columns (container query on the browser section).
-const COLS = "grid-cols-[28px_minmax(0,1fr)_112px_80px] @[760px]:grid-cols-[28px_minmax(180px,1fr)_118px_86px_112px_150px]";
+const ROW_H = 31;
+// Show Modified early (@[580px]) and Found via on wider panes (@[840px])
+const COLS =
+  "grid-cols-[28px_minmax(0,1fr)_96px_78px] @[580px]:grid-cols-[28px_minmax(180px,1fr)_96px_80px_106px] @[840px]:grid-cols-[28px_minmax(200px,1fr)_102px_84px_112px_138px]";
 
 function ListView({ listing }: { listing: ListingResult }) {
   const { items } = listing;
   const sort = useApp((s) => s.sort);
   const setSort = useApp((s) => s.setSort);
-  const session = useApp((s) => s.session)!;
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items);
   const { totals, selected } = useFolderSelection();
   const entries = useApp((s) => s.entries);
@@ -329,7 +370,6 @@ function ListView({ listing }: { listing: ListingResult }) {
     return () => ro.disconnect();
   }, [measure]);
 
-  // Keep the focused row in view during keyboard navigation.
   useEffect(() => {
     const el = scrollRef.current;
     const idx = items.findIndex((x) => x.id === focusedId);
@@ -365,8 +405,8 @@ function ListView({ listing }: { listing: ListingResult }) {
         {header("name", "Name")}
         {header("health", "Status")}
         {header("size", "Size", "right")}
-        <div className="hidden h-full @[760px]:block">{header("modified", "Modified")}</div>
-        <div className="hidden h-full @[760px]:block">{header("source", "Found via")}</div>
+        <div className="hidden h-full @[580px]:block">{header("modified", "Modified")}</div>
+        <div className="hidden h-full @[840px]:block">{header("source", "Source")}</div>
       </div>
       <div
         ref={scrollRef}
@@ -395,7 +435,7 @@ function ListView({ listing }: { listing: ListingResult }) {
                 className={cx(
                   "absolute inset-x-0 grid items-center pr-3 pl-2 text-[13px]",
                   COLS,
-                  focused ? "bg-accent-soft" : sel > 0 && sel === total ? "bg-selection" : idx % 2 === 1 ? "bg-hover/40" : "",
+                  focused ? "bg-accent-soft" : sel > 0 && sel === total ? "bg-selection" : idx % 2 === 1 ? "bg-hover/35" : "",
                   !focused && "hover:bg-hover",
                 )}
                 style={{ top: idx * ROW_H, height: ROW_H }}
@@ -405,22 +445,21 @@ function ListView({ listing }: { listing: ListingResult }) {
                 </div>
                 <div className="flex min-w-0 items-center gap-2 px-2">
                   <EntryIcon entry={e} size={15} />
-                  <span className={cx("max-w-full flex-none truncate", isFolder && "font-medium", showPath && "max-w-[70%]")} title={e.name}>
+                  <span className={cx("max-w-full flex-none truncate", isFolder && "font-medium", showPath && "max-w-[65%]")} title={e.name}>
                     {e.name}
                   </span>
                   {e.deleted && <Trash2 size={11} className="shrink-0 text-subtle" aria-label="Deleted" />}
-                  {showPath && <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-subtle @[560px]:inline">{displayPath(entries, e)}</span>}
+                  {showPath && <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-subtle @[520px]:inline">{displayPath(entries, e)}</span>}
                 </div>
                 <div className="px-2">{isFolder ? <span className="font-mono text-[11.5px] text-subtle">{formatCount(total)} files</span> : <HealthBadge health={e.health} />}</div>
                 <div className="tnum px-2 text-right font-mono text-[12px] text-muted">{isFolder ? "" : formatBytes(e.size)}</div>
-                <div className="tnum hidden truncate px-2 text-[12.5px] text-muted @[760px]:block">{formatDate(e.modified)}</div>
-                <div className="hidden truncate px-2 text-[12.5px] text-muted @[760px]:block">{sourceLabel(e.source)}</div>
+                <div className="tnum hidden truncate px-2 text-[12px] text-muted @[580px]:block">{formatDate(e.modified)}</div>
+                <div className="hidden truncate px-2 text-[12px] text-subtle @[840px]:block">{sourceLabel(e.source)}</div>
               </div>
             );
           })}
         </div>
       </div>
-      {session.state === "running" && <div className="h-px shrink-0 bg-active/40" />}
     </div>
   );
 }
@@ -439,7 +478,7 @@ function GridView({ listing }: { listing: ListingResult }) {
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setCols(Math.max(1, Math.floor((el.clientWidth - 24 + 12) / (148 + 12)))));
+    const ro = new ResizeObserver(() => setCols(Math.max(1, Math.floor((el.clientWidth - 24 + 12) / (152 + 12)))));
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -459,7 +498,7 @@ function GridView({ listing }: { listing: ListingResult }) {
       role="grid"
       aria-label="Files"
     >
-      <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(148px, 1fr))` }}>
+      <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(152px, 1fr))` }}>
         {items.slice(0, limit).map((e) => {
           const isFolder = e.kind === "folder";
           const total = isFolder ? (totals.get(e.id) ?? 0) : 1;
@@ -528,7 +567,7 @@ function EmptyState({ listing }: { listing: ListingResult }) {
   if (filtersActive(filters)) {
     title = "No matching files";
     body = (
-      <Button size="sm" onClick={() => setFilters({ deletedOnly: false, health: [], category: "all", text: "" })}>
+      <Button size="sm" onClick={() => setFilters({ deletedOnly: false, hideOverwritten: false, dateRange: "all", sizeRange: "all", ext: "all", text: "" })}>
         Clear filters
       </Button>
     );
@@ -559,7 +598,7 @@ function StatusBar({ listing }: { listing: ListingResult }) {
   const clear = useApp((s) => s.clearSelection);
   const folders = listing.items.length - listing.fileCount;
   return (
-    <div className="flex h-9 shrink-0 items-center gap-3 border-t border-line bg-canvas/60 px-3 text-[12px] text-muted">
+    <div className="flex h-8 shrink-0 items-center gap-3 border-t border-line bg-canvas/60 px-3 text-[12px] text-muted">
       <span className="tnum">
         {formatCount(listing.fileCount)} {listing.fileCount === 1 ? "file" : "files"}
         {folders > 0 && ` · ${formatCount(folders)} ${folders === 1 ? "folder" : "folders"}`}
