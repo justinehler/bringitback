@@ -1,0 +1,697 @@
+//! Opening a single-vdev pool: label selection with `L0` → `L1` → `L2` → `L3` fallback,
+//! uberblock verification, and the verified block reader (DVA translation, ditto-copy
+//! fallback, gang blocks, checksums, decompression, caching) with the DMU object layer
+//! on top (dnode lookup, indirect block trees).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use bib_fs::{BibFsError, BlockDevice};
+
+use crate::blkptr::{BlkPtr, BLKPTR_SIZE, GANG_HEADER_SIZE};
+use crate::bytes::{corrupt, Endian};
+use crate::checksum::{self, verify_embedded, Verify};
+use crate::compress;
+use crate::dnode::{ost, Dnode, ObjsetPhys, DNODE_SIZE};
+use crate::label::{label_offsets, read_label_config, read_uberblocks, LabelConfig, Uberblock};
+use crate::nvlist::NvList;
+
+/// Largest logical block accepted (16 MiB `recordsize` + slack).
+pub const MAX_BLOCK: u64 = 32 << 20;
+/// Largest number of level-0 blocks walked for one object.
+pub const MAX_WALK_BLOCKS: u64 = 1 << 24;
+const CACHE_BYTES: usize = 64 << 20;
+const MAX_GANG_DEPTH: u32 = 4;
+
+/// A verified, decompressed block.
+#[derive(Debug, Clone)]
+pub struct Block {
+    /// Logical contents (`lsize` bytes).
+    pub data: Arc<Vec<u8>>,
+    /// Byte order of the contents.
+    pub endian: Endian,
+}
+
+/// Status of one vdev label, for the UI's details pane.
+#[derive(Debug, Clone)]
+pub struct LabelStatus {
+    /// Label index.
+    pub index: usize,
+    /// Byte offset (`None` when the device is too small).
+    pub offset: Option<u64>,
+    /// The configuration verified and decoded.
+    pub config_ok: bool,
+    /// Valid uberblocks found in its ring.
+    pub uberblocks: usize,
+    /// Why the configuration is unusable.
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct Cache {
+    map: HashMap<(u64, u64, u64), Block>,
+    order: VecDeque<(u64, u64, u64)>,
+    bytes: usize,
+}
+
+/// An opened pool (one vdev).
+pub struct Pool {
+    dev: Arc<dyn BlockDevice>,
+    /// Status of the four labels.
+    pub labels: Vec<LabelStatus>,
+    /// The configuration that was used.
+    pub config: Option<LabelConfig>,
+    /// Every verified uberblock (distinct txgs), newest first.
+    pub uberblocks: Vec<Uberblock>,
+    /// The live uberblock.
+    pub active: Uberblock,
+    /// Non-fatal problems found while opening.
+    pub warnings: Vec<String>,
+    cache: Mutex<Cache>,
+}
+
+impl std::fmt::Debug for Pool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pool")
+            .field("name", &self.name())
+            .field("txg", &self.active.txg)
+            .finish()
+    }
+}
+
+/// Raw evidence gathered by [`scan_labels`].
+#[derive(Debug, Clone, Default)]
+pub struct LabelScan {
+    /// Status of each label.
+    pub labels: Vec<LabelStatus>,
+    /// The first label (in `L0`…`L3` order) whose configuration verified.
+    pub config: Option<LabelConfig>,
+    /// Every valid uberblock (distinct txgs), newest first.
+    pub uberblocks: Vec<Uberblock>,
+}
+
+/// Reads every label. With `quick`, stops at the first label that yields both a
+/// configuration and uberblocks (used by `probe`).
+pub fn scan_labels(dev: &dyn BlockDevice, quick: bool) -> LabelScan {
+    let mut out = LabelScan::default();
+    let mut ubs: Vec<Uberblock> = Vec::new();
+    for (i, off) in label_offsets(dev.len()).into_iter().enumerate() {
+        let mut st = LabelStatus {
+            index: i,
+            offset: off,
+            config_ok: false,
+            uberblocks: 0,
+            error: None,
+        };
+        let Some(off) = off else {
+            st.error = Some("device too small".into());
+            out.labels.push(st);
+            continue;
+        };
+        let mut ashift = None;
+        match read_label_config(dev, i, off) {
+            Ok(c) => {
+                st.config_ok = true;
+                ashift = vdev_ashift(&c.config);
+                if out.config.is_none() {
+                    out.config = Some(c);
+                }
+            }
+            Err(e) => st.error = Some(e),
+        }
+        let found = read_uberblocks(dev, i, off, ashift);
+        st.uberblocks = found.len();
+        for ub in found {
+            if !ubs.iter().any(|u| u.txg == ub.txg && u.rootbp == ub.rootbp) {
+                ubs.push(ub);
+            }
+        }
+        out.labels.push(st);
+        if quick && out.config.is_some() && !ubs.is_empty() {
+            break;
+        }
+    }
+    // Newest first; among copies of one txg keep the lowest label.
+    ubs.sort_by(|a, b| b.txg.cmp(&a.txg).then(a.label.cmp(&b.label)));
+    ubs.dedup_by(|b, a| a.txg == b.txg);
+    out.uberblocks = ubs;
+    out
+}
+
+/// `ashift` of the top-level vdev in a label configuration.
+pub fn vdev_ashift(config: &NvList) -> Option<u64> {
+    config
+        .list("vdev_tree")
+        .and_then(|v| v.u64("ashift"))
+        .filter(|a| (9..=16).contains(a))
+}
+
+impl Pool {
+    /// Opens the pool on `dev`.
+    pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self, BibFsError> {
+        let scan = scan_labels(dev.as_ref(), false);
+        let mut warnings = Vec::new();
+        for l in &scan.labels {
+            if let Some(e) = &l.error {
+                warnings.push(format!("vdev label L{}: {e}", l.index));
+            }
+        }
+        if let Some(c) = &scan.config {
+            if c.index != 0 {
+                warnings.push(format!(
+                    "primary vdev label is damaged; using the configuration from label L{}",
+                    c.index
+                ));
+            }
+        }
+        if scan.uberblocks.is_empty() {
+            return Err(corrupt("no valid uberblock in any vdev label"));
+        }
+        let newest = scan.uberblocks.first().map(|u| u.txg).unwrap_or(0);
+        let mut pool = Self {
+            dev,
+            labels: scan.labels,
+            config: scan.config,
+            uberblocks: Vec::new(),
+            active: scan
+                .uberblocks
+                .first()
+                .cloned()
+                .ok_or_else(|| corrupt("no uberblock"))?,
+            warnings,
+            cache: Mutex::new(Cache::default()),
+        };
+        // Keep only uberblocks whose MOS root verifies; the newest is live. Older
+        // uberblocks routinely point at blocks ZFS has since freed and reused.
+        let mut good = Vec::new();
+        let mut stale: Vec<(u64, String)> = Vec::new();
+        for ub in scan.uberblocks {
+            match pool.read_objset(&ub.rootbp) {
+                Ok(os) if os.os_type == ost::META => good.push(ub),
+                Ok(_) => stale.push((ub.txg, "root block is not a MOS".into())),
+                Err(e) => stale.push((ub.txg, e.to_string())),
+            }
+        }
+        let first = good
+            .first()
+            .cloned()
+            .ok_or_else(|| corrupt("no uberblock with a readable MOS"))?;
+        if newest > first.txg {
+            let why = stale
+                .first()
+                .map(|(_, e)| e.as_str())
+                .unwrap_or("unreadable");
+            pool.warnings.push(format!(
+                "newest uberblock (txg {newest}) is damaged ({why}); rolled back to txg {}",
+                first.txg
+            ));
+        }
+        let older: Vec<u64> = stale
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|&t| t < first.txg)
+            .collect();
+        if let (Some(lo), Some(hi)) = (older.iter().min(), older.iter().max()) {
+            pool.warnings.push(format!(
+                "{} older uberblocks (txgs {lo}–{hi}) point at metadata that has since been \
+                 overwritten; they are not offered as history points",
+                older.len()
+            ));
+        }
+        pool.active = first;
+        pool.uberblocks = good;
+        Ok(pool)
+    }
+
+    /// The underlying device.
+    pub fn dev(&self) -> &Arc<dyn BlockDevice> {
+        &self.dev
+    }
+
+    /// Pool name from the label configuration.
+    pub fn name(&self) -> Option<String> {
+        self.config
+            .as_ref()
+            .and_then(|c| c.config.str("name"))
+            .map(str::to_string)
+    }
+
+    /// Pool GUID from the label configuration.
+    pub fn guid(&self) -> Option<u64> {
+        self.config.as_ref().and_then(|c| c.config.u64("pool_guid"))
+    }
+
+    /// `ashift` of the vdev (defaults to 9).
+    pub fn ashift(&self) -> u64 {
+        self.config
+            .as_ref()
+            .and_then(|c| vdev_ashift(&c.config))
+            .unwrap_or(9)
+    }
+
+    /// The `vdev_tree` of the label configuration.
+    pub fn vdev_tree(&self) -> Option<&NvList> {
+        self.config
+            .as_ref()
+            .and_then(|c| c.config.list("vdev_tree"))
+    }
+
+    fn cache_get(&self, key: (u64, u64, u64)) -> Option<Block> {
+        self.cache.lock().ok()?.map.get(&key).cloned()
+    }
+
+    fn cache_put(&self, key: (u64, u64, u64), b: &Block) {
+        let Ok(mut c) = self.cache.lock() else {
+            return;
+        };
+        if c.map.contains_key(&key) {
+            return;
+        }
+        c.bytes += b.data.len();
+        c.map.insert(key, b.clone());
+        c.order.push_back(key);
+        while c.bytes > CACHE_BYTES {
+            let Some(old) = c.order.pop_front() else {
+                break;
+            };
+            if let Some(v) = c.map.remove(&old) {
+                c.bytes = c.bytes.saturating_sub(v.data.len());
+            }
+        }
+    }
+
+    /// Reads, verifies and decompresses the block `bp` points to.
+    pub fn read_bp(&self, bp: &BlkPtr) -> Result<Block, BibFsError> {
+        let lsize = bp.lsize();
+        if lsize > MAX_BLOCK {
+            return Err(BibFsError::LimitExceeded(format!("block of {lsize} bytes")));
+        }
+        let lsize_us = usize::try_from(lsize).map_err(|_| corrupt("block size"))?;
+        if bp.is_embedded() {
+            if bp.embedded_type() != 0 {
+                return Err(BibFsError::Unsupported(format!(
+                    "embedded block type {}",
+                    bp.embedded_type()
+                )));
+            }
+            let data = compress::decompress(bp.compress(), &bp.embedded_payload(), lsize_us)
+                .map_err(corrupt)?;
+            return Ok(Block {
+                data: Arc::new(data),
+                endian: bp.byteorder(),
+            });
+        }
+        if bp.is_hole() {
+            return Ok(Block {
+                data: Arc::new(vec![0; lsize_us]),
+                endian: bp.byteorder(),
+            });
+        }
+        let d0 = bp.dva(0);
+        let key = (d0.offset, bp.phys_birth(), bp.cksum()[0]);
+        if let Some(b) = self.cache_get(key) {
+            return Ok(b);
+        }
+        if bp.uses_crypt() && bp.level() == 0 && bp.typ() != crate::dnode::ot::OBJSET {
+            return Err(BibFsError::Locked(
+                "block is protected by ZFS native encryption".into(),
+            ));
+        }
+        let raw = self.read_physical(bp, 0)?;
+        let data = compress::decompress(bp.compress(), &raw, lsize_us).map_err(corrupt)?;
+        let b = Block {
+            data: Arc::new(data),
+            endian: bp.byteorder(),
+        };
+        self.cache_put(key, &b);
+        Ok(b)
+    }
+
+    /// Reads the physical (still compressed) bytes of `bp`, trying every DVA until one
+    /// passes its checksum.
+    pub fn read_physical(&self, bp: &BlkPtr, depth: u32) -> Result<Vec<u8>, BibFsError> {
+        let psize = bp.psize();
+        if psize > MAX_BLOCK {
+            return Err(BibFsError::LimitExceeded(format!("block of {psize} bytes")));
+        }
+        let mut last_err = corrupt("block pointer has no DVA");
+        for i in 0..3 {
+            let dva = bp.dva(i);
+            if dva.is_empty() {
+                continue;
+            }
+            let raw = if dva.gang {
+                self.read_gang(bp, i, depth)
+            } else {
+                self.read_dva_raw(&dva, psize)
+            };
+            let raw = match raw {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+            let skip_check =
+                bp.uses_crypt() && (bp.level() > 0 || bp.typ() == crate::dnode::ot::OBJSET);
+            let v = if skip_check {
+                Verify::Unchecked
+            } else {
+                checksum::verify(bp.checksum(), &raw, bp.byteorder(), &bp.cksum(), false)
+            };
+            match v {
+                Verify::Ok | Verify::Unchecked => return Ok(raw),
+                Verify::Mismatch => {
+                    last_err = corrupt(format!(
+                        "{} checksum mismatch at DVA {i} (offset {:#x}, txg {})",
+                        checksum::name(bp.checksum()),
+                        dva.offset,
+                        bp.phys_birth()
+                    ));
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn read_dva_raw(&self, dva: &crate::blkptr::Dva, len: u64) -> Result<Vec<u8>, BibFsError> {
+        if dva.vdev != 0 {
+            return Err(BibFsError::Unsupported(format!(
+                "block on top-level vdev {} (only single-vdev pools are readable)",
+                dva.vdev
+            )));
+        }
+        let phys = dva.phys().ok_or_else(|| corrupt("DVA offset overflows"))?;
+        if phys.saturating_add(len) > self.dev.len() {
+            return Err(corrupt(format!(
+                "DVA {:#x} is beyond the device",
+                dva.offset
+            )));
+        }
+        let mut buf = vec![0u8; usize::try_from(len).map_err(|_| corrupt("block size"))?];
+        self.dev.read_exact_at(phys, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn read_gang(&self, bp: &BlkPtr, i: usize, depth: u32) -> Result<Vec<u8>, BibFsError> {
+        if depth >= MAX_GANG_DEPTH {
+            return Err(BibFsError::LimitExceeded(
+                "gang blocks nested too deeply".into(),
+            ));
+        }
+        let dva = bp.dva(i);
+        let hdr = self.read_dva_raw(&dva, GANG_HEADER_SIZE as u64)?;
+        let id = bp.dva(0);
+        let verifier = [id.vdev, id.offset, bp.phys_birth(), 0];
+        let e = verify_embedded(&hdr, &verifier).ok_or_else(|| {
+            corrupt(format!(
+                "gang header at {:#x} fails its checksum",
+                dva.offset
+            ))
+        })?;
+        let psize = usize::try_from(bp.psize()).map_err(|_| corrupt("block size"))?;
+        let mut out = Vec::with_capacity(psize);
+        for k in 0..3 {
+            let child = BlkPtr::parse(
+                hdr.get(k * BLKPTR_SIZE..(k + 1) * BLKPTR_SIZE)
+                    .unwrap_or_default(),
+                e,
+            );
+            if child.is_hole() || out.len() >= psize {
+                continue;
+            }
+            let part = self.read_physical(&child, depth + 1)?;
+            let part = compress::decompress(
+                child.compress(),
+                &part,
+                usize::try_from(child.lsize()).unwrap_or(0),
+            )
+            .map_err(corrupt)?;
+            out.extend_from_slice(&part);
+        }
+        if out.len() < psize {
+            return Err(corrupt("gang block is shorter than its physical size"));
+        }
+        out.truncate(psize);
+        Ok(out)
+    }
+
+    /// Reads and parses an object set.
+    pub fn read_objset(&self, bp: &BlkPtr) -> Result<ObjsetPhys, BibFsError> {
+        let b = self.read_bp(bp)?;
+        ObjsetPhys::parse(&b.data, b.endian).ok_or_else(|| corrupt("malformed object set"))
+    }
+
+    /// Reads level-0 block `blkid` of `dn` (`None` for holes and blocks past the end).
+    pub fn read_object_block(&self, dn: &Dnode, blkid: u64) -> Result<Option<Block>, BibFsError> {
+        match self.object_l0_bp(dn, blkid)? {
+            Some(bp) if !bp.is_hole() => Ok(Some(self.read_bp(&bp)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The level-0 block pointer of block `blkid` of `dn`.
+    pub fn object_l0_bp(&self, dn: &Dnode, blkid: u64) -> Result<Option<BlkPtr>, BibFsError> {
+        if blkid > dn.maxblkid {
+            return Ok(None);
+        }
+        let nlevels = u32::from(dn.nlevels);
+        let epbs = epbs(dn)?;
+        let top_shift = epbs.saturating_mul(nlevels - 1);
+        let top = if top_shift >= 64 {
+            0
+        } else {
+            blkid >> top_shift
+        };
+        let Some(mut bp) = usize::try_from(top)
+            .ok()
+            .and_then(|t| dn.blkptr.get(t))
+            .copied()
+        else {
+            return Ok(None);
+        };
+        for level in (0..nlevels - 1).rev() {
+            if bp.is_hole() {
+                return Ok(None);
+            }
+            let b = self.read_bp(&bp)?;
+            let shift = epbs * level;
+            let idx = if shift >= 64 {
+                0
+            } else {
+                (blkid >> shift) & ((1u64 << epbs) - 1)
+            };
+            let off = usize::try_from(idx).map_err(|_| corrupt("index"))? * BLKPTR_SIZE;
+            let Some(raw) = b.data.get(off..off + BLKPTR_SIZE) else {
+                return Ok(None);
+            };
+            bp = BlkPtr::parse(raw, b.endian);
+        }
+        Ok(Some(bp))
+    }
+
+    /// Reads `len` bytes of object `dn` at byte `offset` (holes read as zeros).
+    pub fn read_object(&self, dn: &Dnode, offset: u64, len: usize) -> Result<Vec<u8>, BibFsError> {
+        let bs = dn.data_block_size();
+        if bs == 0 {
+            return Err(corrupt("object with zero block size"));
+        }
+        let mut out = vec![0u8; len];
+        let end = offset.saturating_add(len as u64);
+        let mut pos = offset;
+        while pos < end {
+            let blkid = pos / bs;
+            let in_blk = pos % bs;
+            let take = (bs - in_blk).min(end - pos);
+            if let Some(b) = self.read_object_block(dn, blkid)? {
+                let s = usize::try_from(in_blk).unwrap_or(usize::MAX);
+                let n = usize::try_from(take).unwrap_or(0);
+                let d = usize::try_from(pos - offset).unwrap_or(usize::MAX);
+                if let (Some(src), Some(dst)) = (
+                    b.data.get(s..s.saturating_add(n)),
+                    out.get_mut(d..d.saturating_add(n)),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+            pos += take;
+        }
+        Ok(out)
+    }
+
+    /// Visits every level-0 block pointer of `dn` in block order (holes included only
+    /// as missing ids). Unreadable indirect blocks are reported through `damaged` and
+    /// skipped. Returns `false` when `stop` asked to stop.
+    pub fn walk_l0(
+        &self,
+        dn: &Dnode,
+        stop: &dyn Fn() -> bool,
+        visit: &mut dyn FnMut(u64, &BlkPtr),
+        damaged: &mut dyn FnMut(u64, u64, String),
+    ) -> Result<bool, BibFsError> {
+        let epbs = epbs(dn)?;
+        let nlevels = u32::from(dn.nlevels);
+        let span_shift = epbs.saturating_mul(nlevels - 1);
+        let mut budget = MAX_WALK_BLOCKS;
+        for (i, bp) in dn.blkptr.iter().enumerate() {
+            let base = if span_shift >= 64 {
+                0
+            } else {
+                (i as u64) << span_shift
+            };
+            if base > dn.maxblkid && i > 0 {
+                break;
+            }
+            if !self.walk_rec(
+                dn,
+                bp,
+                nlevels - 1,
+                base,
+                epbs,
+                stop,
+                visit,
+                damaged,
+                &mut budget,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_rec(
+        &self,
+        dn: &Dnode,
+        bp: &BlkPtr,
+        level: u32,
+        base: u64,
+        epbs: u32,
+        stop: &dyn Fn() -> bool,
+        visit: &mut dyn FnMut(u64, &BlkPtr),
+        damaged: &mut dyn FnMut(u64, u64, String),
+        budget: &mut u64,
+    ) -> Result<bool, BibFsError> {
+        if bp.is_hole() || base > dn.maxblkid {
+            return Ok(true);
+        }
+        if level == 0 {
+            if *budget == 0 {
+                return Err(BibFsError::LimitExceeded(
+                    "object has too many blocks".into(),
+                ));
+            }
+            *budget -= 1;
+            visit(base, bp);
+            return Ok(true);
+        }
+        if stop() {
+            return Ok(false);
+        }
+        let shift = epbs * (level - 1);
+        let span = if shift >= 64 { u64::MAX } else { 1u64 << shift };
+        let b = match self.read_bp(bp) {
+            Ok(b) => b,
+            Err(e) => {
+                let total = if epbs + shift >= 64 {
+                    u64::MAX
+                } else {
+                    1u64 << (epbs + shift)
+                };
+                damaged(base, total, e.to_string());
+                return Ok(true);
+            }
+        };
+        for (k, raw) in b.data.as_chunks::<BLKPTR_SIZE>().0.iter().enumerate() {
+            let child_base = base.saturating_add((k as u64).saturating_mul(span));
+            if child_base > dn.maxblkid {
+                break;
+            }
+            let child = BlkPtr::parse(raw, b.endian);
+            if !self.walk_rec(
+                dn,
+                &child,
+                level - 1,
+                child_base,
+                epbs,
+                stop,
+                visit,
+                damaged,
+                budget,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Dnodes per block of a meta dnode.
+    fn dnodes_per_block(meta: &Dnode) -> Result<u64, BibFsError> {
+        let per = meta.data_block_size() / DNODE_SIZE as u64;
+        if per == 0 {
+            return Err(corrupt("meta dnode block size is smaller than a dnode"));
+        }
+        Ok(per)
+    }
+
+    /// Looks up object `obj` in the object set whose meta dnode is `meta`.
+    pub fn dnode(&self, meta: &Dnode, obj: u64) -> Result<Option<Dnode>, BibFsError> {
+        let per = Self::dnodes_per_block(meta)?;
+        let Some(b) = self.read_object_block(meta, obj / per)? else {
+            return Ok(None);
+        };
+        let off = usize::try_from((obj % per) * DNODE_SIZE as u64).map_err(|_| corrupt("dnode"))?;
+        Ok(b.data.get(off..).and_then(|s| Dnode::parse(s, b.endian)))
+    }
+
+    /// Visits every allocated dnode of an object set (`(object number, dnode)`), block
+    /// by block. Returns `false` when `stop` asked to stop.
+    pub fn for_each_dnode(
+        &self,
+        meta: &Dnode,
+        stop: &dyn Fn() -> bool,
+        visit: &mut dyn FnMut(u64, Dnode),
+        damaged: &mut dyn FnMut(u64, u64, String),
+    ) -> Result<bool, BibFsError> {
+        let per = Self::dnodes_per_block(meta)?;
+        let mut blocks: Vec<(u64, BlkPtr)> = Vec::new();
+        let finished = self.walk_l0(meta, stop, &mut |id, bp| blocks.push((id, *bp)), damaged)?;
+        for (blkid, bp) in blocks {
+            if stop() {
+                return Ok(false);
+            }
+            let b = match self.read_bp(&bp) {
+                Ok(b) => b,
+                Err(e) => {
+                    damaged(blkid, 1, e.to_string());
+                    continue;
+                }
+            };
+            let mut slot = 0usize;
+            let n = usize::try_from(per).unwrap_or(0);
+            while slot < n {
+                let off = slot * DNODE_SIZE;
+                let Some(raw) = b.data.get(off..) else {
+                    break;
+                };
+                match Dnode::parse(raw, b.endian) {
+                    Some(d) => {
+                        let slots = d.slots();
+                        visit(blkid * per + slot as u64, d);
+                        slot += slots;
+                    }
+                    None => slot += 1,
+                }
+            }
+        }
+        Ok(finished)
+    }
+}
+
+/// log2 of block pointers per indirect block.
+fn epbs(dn: &Dnode) -> Result<u32, BibFsError> {
+    if dn.nlevels > 1 && dn.indblkshift < 10 {
+        return Err(corrupt(format!("indirect block shift {}", dn.indblkshift)));
+    }
+    Ok(u32::from(dn.indblkshift.max(7)) - 7)
+}
