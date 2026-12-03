@@ -1,0 +1,586 @@
+//! Generic big-endian HFS+ B-tree reader (TN1150, "B-Trees"), shared by the catalog,
+//! extents overflow and attributes files.
+//!
+//! Every node is bounds-checked: record offsets must be increasing and inside the node,
+//! traversal is limited in depth and node count, and cycles (a node reached twice) are
+//! detected and skipped.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use bib_fs::{read_from_extents, BibFsError, ExtentRun};
+use bib_io::BlockDevice;
+
+use crate::bytes::{be16, be32};
+
+/// Node descriptor size.
+pub const NODE_DESC_SIZE: usize = 14;
+/// Leaf node kind.
+pub const KIND_LEAF: i8 = -1;
+/// Index node kind.
+pub const KIND_INDEX: i8 = 0;
+/// Header node kind.
+pub const KIND_HEADER: i8 = 1;
+/// Map node kind.
+pub const KIND_MAP: i8 = 2;
+/// Deepest tree we follow.
+pub const MAX_DEPTH: usize = 16;
+/// Header attribute: keys use a 16-bit length.
+pub const ATTR_BIG_KEYS: u32 = 2;
+/// Header attribute: index keys are variable length.
+pub const ATTR_VARIABLE_INDEX_KEYS: u32 = 4;
+/// Largest node size we accept.
+pub const MAX_NODE_SIZE: u32 = 32_768;
+
+/// The 14-byte node descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NodeDesc {
+    /// Next node of the same kind and height.
+    pub flink: u32,
+    /// Previous node.
+    pub blink: u32,
+    /// Node kind ([`KIND_LEAF`], ...).
+    pub kind: i8,
+    /// Height (1 for leaves).
+    pub height: u8,
+    /// Number of records.
+    pub num_records: u16,
+}
+
+impl NodeDesc {
+    /// Parses the descriptor at the start of `b`.
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        Some(Self {
+            flink: be32(b, 0)?,
+            blink: be32(b, 4)?,
+            kind: i8::from_be_bytes([*b.get(8)?]),
+            height: *b.get(9)?,
+            num_records: be16(b, 10)?,
+        })
+    }
+}
+
+/// A parsed node: descriptor plus validated record boundaries.
+#[derive(Debug, Clone)]
+pub struct Node<'a> {
+    /// The raw node.
+    pub bytes: &'a [u8],
+    /// Descriptor.
+    pub desc: NodeDesc,
+    /// Record start offsets, plus the free-space offset as the last element.
+    pub offsets: Vec<usize>,
+}
+
+impl<'a> Node<'a> {
+    /// Parses and validates a node of `bytes.len()` bytes.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, String> {
+        let size = bytes.len();
+        let desc = NodeDesc::parse(bytes).ok_or("node too small")?;
+        if !(KIND_LEAF..=KIND_MAP).contains(&desc.kind) {
+            return Err(format!("bad node kind {}", desc.kind));
+        }
+        let n = usize::from(desc.num_records);
+        let table = 2 * (n + 1);
+        if NODE_DESC_SIZE + table > size {
+            return Err(format!("{n} records do not fit in a {size}-byte node"));
+        }
+        let table_start = size - table;
+        let mut offsets = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let o = usize::from(be16(bytes, size - 2 * (i + 1)).ok_or("offset table")?);
+            offsets.push(o);
+        }
+        let mut prev = NODE_DESC_SIZE;
+        for (i, &o) in offsets.iter().enumerate() {
+            if (i == 0 && o != NODE_DESC_SIZE) || o < prev || o > table_start {
+                return Err(format!("record offset {o} out of order"));
+            }
+            prev = o;
+        }
+        Ok(Self {
+            bytes,
+            desc,
+            offsets,
+        })
+    }
+
+    /// Number of records.
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    /// `true` with no records.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Raw bytes of record `i`.
+    pub fn record(&self, i: usize) -> Option<&'a [u8]> {
+        let a = *self.offsets.get(i)?;
+        let b = *self.offsets.get(i + 1)?;
+        self.bytes.get(a..b)
+    }
+
+    /// The unused bytes between the last record and the offset table (where deleted
+    /// records may survive).
+    pub fn slack(&self) -> (usize, &'a [u8]) {
+        let free = self.offsets.last().copied().unwrap_or(NODE_DESC_SIZE);
+        let end = self.bytes.len().saturating_sub(2 * self.offsets.len());
+        (free, self.bytes.get(free..end).unwrap_or_default())
+    }
+}
+
+/// Splits a keyed record into `(key, data)`. `key` includes its 16-bit length field;
+/// `fixed_key_len` forces the index-key size of trees without variable index keys.
+pub fn split_record(rec: &[u8], fixed_key_len: Option<usize>) -> Option<(&[u8], &[u8])> {
+    let kl = match fixed_key_len {
+        Some(k) => k,
+        None => usize::from(be16(rec, 0)?),
+    };
+    let key_end = 2 + kl;
+    let data_start = key_end + (key_end & 1);
+    Some((rec.get(..key_end)?, rec.get(data_start..)?))
+}
+
+/// `BTHeaderRec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeaderRec {
+    /// Tree depth.
+    pub depth: u16,
+    /// Root node number (0 for an empty tree).
+    pub root: u32,
+    /// Leaf records.
+    pub leaf_records: u32,
+    /// First leaf node.
+    pub first_leaf: u32,
+    /// Last leaf node.
+    pub last_leaf: u32,
+    /// Node size in bytes.
+    pub node_size: u16,
+    /// Maximum key length.
+    pub max_key_len: u16,
+    /// Nodes in the tree file.
+    pub total_nodes: u32,
+    /// Free nodes.
+    pub free_nodes: u32,
+    /// Tree type (0 for HFS+ trees).
+    pub btree_type: u8,
+    /// Key compare type (catalog of HFSX: `0xCF` case folding, `0xBC` binary).
+    pub key_compare_type: u8,
+    /// Attribute bits.
+    pub attributes: u32,
+}
+
+impl HeaderRec {
+    /// Parses the header record (record 0 of node 0).
+    pub fn parse(r: &[u8]) -> Option<Self> {
+        Some(Self {
+            depth: be16(r, 0)?,
+            root: be32(r, 2)?,
+            leaf_records: be32(r, 6)?,
+            first_leaf: be32(r, 10)?,
+            last_leaf: be32(r, 14)?,
+            node_size: be16(r, 18)?,
+            max_key_len: be16(r, 20)?,
+            total_nodes: be32(r, 22)?,
+            free_nodes: be32(r, 26)?,
+            btree_type: *r.get(36)?,
+            key_compare_type: *r.get(37)?,
+            attributes: be32(r, 38)?,
+        })
+    }
+
+    /// Basic sanity checks.
+    pub fn validate(&self) -> Result<(), String> {
+        let ns = u32::from(self.node_size);
+        if !(512..=MAX_NODE_SIZE).contains(&ns) || !ns.is_power_of_two() {
+            return Err(format!("bad node size {ns}"));
+        }
+        if self.total_nodes == 0 || self.free_nodes > self.total_nodes {
+            return Err("bad node counts".into());
+        }
+        if self.root >= self.total_nodes || usize::from(self.depth) > MAX_DEPTH {
+            return Err("bad root or depth".into());
+        }
+        Ok(())
+    }
+}
+
+/// Replacement node contents keyed by node number (a journal transaction's view).
+pub type Overlay = Arc<HashMap<u32, Arc<[u8]>>>;
+
+/// A B-tree file: its content extents and its header.
+#[derive(Clone)]
+pub struct BTree {
+    dev: Arc<dyn BlockDevice>,
+    extents: Arc<Vec<ExtentRun>>,
+    size: u64,
+    /// The tree header.
+    pub header: HeaderRec,
+    overlay: Option<Overlay>,
+}
+
+impl std::fmt::Debug for BTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BTree")
+            .field("size", &self.size)
+            .field("header", &self.header)
+            .finish()
+    }
+}
+
+fn corrupt(s: impl Into<String>) -> BibFsError {
+    BibFsError::Corrupt(s.into())
+}
+
+impl BTree {
+    /// Opens the tree stored in `extents` (`size` bytes), optionally viewed through an
+    /// overlay of replacement nodes.
+    pub fn open(
+        dev: Arc<dyn BlockDevice>,
+        extents: Arc<Vec<ExtentRun>>,
+        size: u64,
+        overlay: Option<Overlay>,
+    ) -> Result<Self, BibFsError> {
+        let head = match overlay.as_ref().and_then(|o| o.get(&0)) {
+            Some(n) => n.to_vec(),
+            None => {
+                let mut b = vec![0u8; 512];
+                let n = read_from_extents(dev.as_ref(), &extents, size, 0, &mut b)?;
+                b.truncate(n);
+                b
+            }
+        };
+        let rec = head
+            .get(NODE_DESC_SIZE..)
+            .ok_or_else(|| corrupt("B-tree header node truncated"))?;
+        let desc = NodeDesc::parse(&head).ok_or_else(|| corrupt("B-tree header node"))?;
+        if desc.kind != KIND_HEADER {
+            return Err(corrupt(format!("node 0 has kind {}", desc.kind)));
+        }
+        let header = HeaderRec::parse(rec).ok_or_else(|| corrupt("B-tree header record"))?;
+        header.validate().map_err(corrupt)?;
+        Ok(Self {
+            dev,
+            extents,
+            size,
+            header,
+            overlay,
+        })
+    }
+
+    /// Node size in bytes.
+    pub fn node_size(&self) -> usize {
+        usize::from(self.header.node_size)
+    }
+
+    /// The tree file's extents.
+    pub fn extents(&self) -> &[ExtentRun] {
+        &self.extents
+    }
+
+    /// Number of node slots in the file.
+    pub fn node_slots(&self) -> u32 {
+        let by_size = self.size / u64::from(self.header.node_size);
+        u32::try_from(by_size)
+            .unwrap_or(u32::MAX)
+            .min(self.header.total_nodes)
+    }
+
+    /// The device holding the tree.
+    pub fn device(&self) -> &Arc<dyn BlockDevice> {
+        &self.dev
+    }
+
+    /// The same tree viewed through `overlay`.
+    pub fn with_overlay(&self, overlay: Option<Overlay>) -> Result<Self, BibFsError> {
+        Self::open(
+            Arc::clone(&self.dev),
+            Arc::clone(&self.extents),
+            self.size,
+            overlay,
+        )
+    }
+
+    /// Reads node `n` (unparsed).
+    pub fn read_node(&self, n: u32) -> Result<Arc<[u8]>, BibFsError> {
+        if let Some(b) = self.overlay.as_ref().and_then(|o| o.get(&n)) {
+            return Ok(Arc::clone(b));
+        }
+        if n >= self.node_slots() {
+            return Err(corrupt(format!("node {n} beyond the tree file")));
+        }
+        let ns = self.node_size();
+        let mut b = vec![0u8; ns];
+        let got = read_from_extents(
+            self.dev.as_ref(),
+            &self.extents,
+            self.size,
+            u64::from(n) * ns as u64,
+            &mut b,
+        )?;
+        if got != ns {
+            return Err(corrupt(format!("node {n} truncated")));
+        }
+        Ok(b.into())
+    }
+
+    /// Device byte offset of node `n`, if it lies in one extent.
+    pub fn node_phys(&self, n: u32) -> Option<u64> {
+        let off = u64::from(n) * self.node_size() as u64;
+        let e = self
+            .extents
+            .iter()
+            .find(|e| off >= e.logical_offset && off < e.logical_end())?;
+        e.phys_offset?.checked_add(off - e.logical_offset)
+    }
+
+    /// Node number stored at device byte `phys`, if `phys` starts a node of this file.
+    pub fn node_at_phys(&self, phys: u64) -> Option<u32> {
+        let ns = self.node_size() as u64;
+        for e in self.extents.iter() {
+            let p = e.phys_offset?;
+            if phys >= p && phys < p.saturating_add(e.len) {
+                let logical = e.logical_offset + (phys - p);
+                if logical.is_multiple_of(ns) {
+                    return u32::try_from(logical / ns).ok();
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Fixed index-key length for trees without variable index keys.
+    pub fn fixed_index_key(&self) -> Option<usize> {
+        (self.header.attributes & ATTR_VARIABLE_INDEX_KEYS == 0)
+            .then_some(usize::from(self.header.max_key_len))
+    }
+
+    /// Leaf node numbers reachable from the root (index traversal) or along the leaf
+    /// chain, in key order where possible. Damaged nodes are reported in `warnings`.
+    pub fn leaf_nodes(&self, warnings: &mut Vec<String>) -> Vec<u32> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let limit = self.node_slots() as usize;
+        if self.header.root != 0 || self.header.depth > 0 {
+            self.collect_leaves(self.header.root, 0, &mut seen, &mut out, warnings, limit);
+        }
+        // Follow the leaf chain too: it reaches leaves behind a damaged index node.
+        let mut n = self.header.first_leaf;
+        let mut steps = 0usize;
+        let mut chain_seen = HashSet::new();
+        while n != 0 && steps < limit && chain_seen.insert(n) {
+            steps += 1;
+            let Ok(bytes) = self.read_node(n) else { break };
+            let Ok(node) = Node::parse(&bytes) else { break };
+            if node.desc.kind != KIND_LEAF {
+                break;
+            }
+            if seen.insert(n) {
+                out.push(n);
+            }
+            n = node.desc.flink;
+        }
+        out
+    }
+
+    fn collect_leaves(
+        &self,
+        n: u32,
+        depth: usize,
+        seen: &mut HashSet<u32>,
+        out: &mut Vec<u32>,
+        warnings: &mut Vec<String>,
+        limit: usize,
+    ) {
+        if depth > MAX_DEPTH || seen.len() > limit || !seen.insert(n) {
+            if depth <= MAX_DEPTH && seen.len() <= limit {
+                warnings.push(format!("B-tree node {n} reached twice"));
+            }
+            return;
+        }
+        let bytes = match self.read_node(n) {
+            Ok(b) => b,
+            Err(e) => {
+                warnings.push(format!("B-tree node {n}: {e}"));
+                return;
+            }
+        };
+        let node = match Node::parse(&bytes) {
+            Ok(x) => x,
+            Err(e) => {
+                warnings.push(format!("B-tree node {n}: {e}"));
+                return;
+            }
+        };
+        match node.desc.kind {
+            KIND_LEAF => out.push(n),
+            KIND_INDEX => {
+                let fixed = self.fixed_index_key();
+                for i in 0..node.len() {
+                    let Some((_, data)) = node.record(i).and_then(|r| split_record(r, fixed))
+                    else {
+                        warnings.push(format!("B-tree node {n}: bad index record {i}"));
+                        continue;
+                    };
+                    if let Some(child) = be32(data, 0) {
+                        self.collect_leaves(child, depth + 1, seen, out, warnings, limit);
+                    }
+                }
+            }
+            k => warnings.push(format!("B-tree node {n}: unexpected kind {k} in tree")),
+        }
+    }
+
+    /// Calls `f(key, data)` for every leaf record with `cmp(key) != Less`, in key order
+    /// starting at the first such record, until `f` returns `false` or
+    /// `cmp(key) == Greater`. `cmp` compares a record key with the search target.
+    pub fn search(
+        &self,
+        cmp: &dyn Fn(&[u8]) -> Ordering,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), BibFsError> {
+        if self.header.root == 0 && self.header.depth == 0 {
+            return Ok(());
+        }
+        let fixed = self.fixed_index_key();
+        let mut n = self.header.root;
+        let mut depth = 0usize;
+        let leaf = loop {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                return Err(corrupt("B-tree too deep"));
+            }
+            let bytes = self.read_node(n)?;
+            let node = Node::parse(&bytes).map_err(corrupt)?;
+            match node.desc.kind {
+                KIND_LEAF => break n,
+                KIND_INDEX => {
+                    let mut child = None;
+                    for i in 0..node.len() {
+                        let Some((k, d)) = node.record(i).and_then(|r| split_record(r, fixed))
+                        else {
+                            continue;
+                        };
+                        if child.is_some() && cmp(k) != Ordering::Less {
+                            break;
+                        }
+                        child = be32(d, 0).or(child);
+                    }
+                    n = child.ok_or_else(|| corrupt(format!("index node {n} is empty")))?;
+                }
+                k => return Err(corrupt(format!("node {n} of kind {k} inside the tree"))),
+            }
+        };
+        let mut n = leaf;
+        let mut seen = HashSet::new();
+        while n != 0 && seen.insert(n) && seen.len() <= self.node_slots() as usize {
+            let bytes = self.read_node(n)?;
+            let node = Node::parse(&bytes).map_err(corrupt)?;
+            if node.desc.kind != KIND_LEAF {
+                break;
+            }
+            for i in 0..node.len() {
+                let Some((k, d)) = node.record(i).and_then(|r| split_record(r, None)) else {
+                    continue;
+                };
+                match cmp(k) {
+                    Ordering::Less => continue,
+                    Ordering::Greater => return Ok(()),
+                    Ordering::Equal => {
+                        if !f(k, d) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            n = node.desc.flink;
+        }
+        Ok(())
+    }
+
+    /// The node allocation map (MSB-first, bit set = node in use), from the header
+    /// node's map record and any map nodes chained after it.
+    pub fn node_map(&self) -> Result<Vec<u8>, BibFsError> {
+        let mut out = Vec::new();
+        let head = self.read_node(0)?;
+        let node = Node::parse(&head).map_err(corrupt)?;
+        if let Some(m) = node.record(2) {
+            out.extend_from_slice(m);
+        }
+        let need = (self.node_slots() as usize).div_ceil(8);
+        let mut n = node.desc.flink;
+        let mut seen = HashSet::new();
+        while n != 0 && out.len() < need && seen.insert(n) && seen.len() < 4096 {
+            let bytes = self.read_node(n)?;
+            let mnode = Node::parse(&bytes).map_err(corrupt)?;
+            if mnode.desc.kind != KIND_MAP {
+                break;
+            }
+            if let Some(m) = mnode.record(0) {
+                out.extend_from_slice(m);
+            }
+            n = mnode.desc.flink;
+        }
+        Ok(out)
+    }
+}
+
+/// `true` if bit `n` of an MSB-first bitmap is set (`true` past the end).
+pub fn msb_bit(map: &[u8], n: u64) -> bool {
+    usize::try_from(n / 8)
+        .ok()
+        .and_then(|i| map.get(i))
+        .is_none_or(|b| b & (0x80 >> (n % 8)) != 0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn node(kind: i8, records: &[&[u8]], size: usize) -> Vec<u8> {
+        let mut b = vec![0u8; size];
+        b[8] = kind as u8;
+        b[9] = 1;
+        b[10..12].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        let mut off = NODE_DESC_SIZE;
+        for (i, r) in records.iter().enumerate() {
+            b[off..off + r.len()].copy_from_slice(r);
+            b[size - 2 * (i + 1)..size - 2 * i].copy_from_slice(&(off as u16).to_be_bytes());
+            off += r.len();
+        }
+        let n = records.len();
+        b[size - 2 * (n + 1)..size - 2 * n].copy_from_slice(&(off as u16).to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn node_parse_and_slack() {
+        let b = node(KIND_LEAF, &[b"\x00\x02ab", b"\x00\x02cdEF"], 512);
+        let n = Node::parse(&b).unwrap();
+        assert_eq!(n.len(), 2);
+        assert_eq!(n.record(1).unwrap(), b"\x00\x02cdEF");
+        let (k, d) = split_record(n.record(1).unwrap(), None).unwrap();
+        assert_eq!((k, d), (&b"\x00\x02cd"[..], &b"EF"[..]));
+        let (free, slack) = n.slack();
+        assert_eq!(free, NODE_DESC_SIZE + 10);
+        assert_eq!(slack.len(), 512 - free - 6);
+        let mut bad = b.clone();
+        bad[510] = 0xFF;
+        assert!(Node::parse(&bad).is_err());
+        let mut bad = b;
+        bad[10] = 0xFF;
+        assert!(Node::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn bits() {
+        assert!(msb_bit(&[0x80], 0));
+        assert!(!msb_bit(&[0x80], 1));
+        assert!(msb_bit(&[0x01], 7));
+        assert!(msb_bit(&[], 3));
+    }
+}

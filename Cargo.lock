@@ -384,6 +384,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-hfsplus"
+version = "0.1.0"
+dependencies = [
+ "bib-fs",
+ "bib-io",
+ "fs-apfs",
+ "miniz_oxide",
+ "serde_json",
+ "sha2",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "fs-ntfs"
 version = "0.1.0"
 dependencies = [

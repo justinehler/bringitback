@@ -12,6 +12,7 @@ members = [
     "crates/fs-ntfs",
     "crates/fs-ext",
     "crates/fs-btrfs",
+    "crates/fs-hfsplus",
     "crates/fs-xfs",
     "crates/apfs-testgen",
 ]
@@ -25,6 +26,7 @@ rust-version = "1.88"
 license = "MIT"
 authors = ["Justin Ehler"]
 repository = "https://github.com/justinehler/bringitback"
+homepage = "https://ehler.ca/BringItBack"
 
 [workspace.dependencies]
 bib-io = { path = "crates/bib-io" }
@@ -37,6 +39,7 @@ fs-fat = { path = "crates/fs-fat" }
 fs-ntfs = { path = "crates/fs-ntfs" }
 fs-ext = { path = "crates/fs-ext" }
 fs-btrfs = { path = "crates/fs-btrfs" }
+fs-hfsplus = { path = "crates/fs-hfsplus" }
 fs-xfs = { path = "crates/fs-xfs" }
 apfs-testgen = { path = "crates/apfs-testgen" }
 memchr = "2.7"
