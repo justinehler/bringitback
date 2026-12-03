@@ -1,42 +1,39 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/logo-horizontal-light.svg">
+    <img alt="BringItBack" src="assets/brand/logo-horizontal-light.svg" width="420">
+  </picture>
+</p>
 
-# BringItBack
+<p align="center">
+  <strong>Free, open-source file and partition recovery for macOS, Windows, and Linux.</strong><br>
+  MIT licensed · Strictly read-only · Safe Rust core · Desktop app &amp; CLI
+</p>
 
-Free, open-source file and partition recovery for **macOS, Windows and Linux**. BringItBack
-finds deleted, lost and damaged files on APFS, FAT, exFAT, NTFS, ext2/3/4, Btrfs, HFS+ and
-XFS volumes, rebuilds lost partition tables and carves files by signature when filesystem
-metadata is gone. MIT licensed.
+---
 
-BringItBack only ever **reads** the source device. Every on-disk structure is treated as
-untrusted: parsers are bounds-checked, loop- and allocation-limited, panic-free and written in
-safe Rust (`#![forbid(unsafe_code)]`).
+**BringItBack** recovers deleted files, formatted partitions, and data from damaged or encrypted volumes across **APFS, NTFS, exFAT/FAT, ext2/3/4, Btrfs, HFS+, and XFS**—plus format-aware raw signature carving when filesystem metadata is gone.
 
-## Workspace
+Built as a modern, trustworthy alternative to predatory paywalled recovery apps and terminal-only tools:
+
+* **Strictly read-only:** Source disks are never modified. Recovery export refuses to write onto the source drive.
+* **Memory-safe core:** Written in pure safe Rust (`#![forbid(unsafe_code)]`) with bounds-checked, panic-free parsers built for untrusted and corrupted disk images.
+* **Consumer-simple, power-user-deep:** Clean desktop UI with live progressive scanning, nested folder recovery, and in-app photo/document/video previews—plus checkpoints, raw carved views, extent maps, hex inspection, disk imaging, and a scriptable CLI.
+* **Honest about hardware limits:** Clearly flags TRIM-enabled internal SSDs and hardware-locked encryption instead of wasting hours on an unrecoverable scan.
+
+## Architecture
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/bib-io` | Read-only `BlockDevice` abstraction (files, raw devices, memory, partition slices, bad-sector tolerant reads), cross-platform `DeviceDescriptor` metadata and `DiskImager` (raw imaging with bad-sector skipping, progress, cancellation and a JSON bad-sector map). |
-| `crates/bib-partitions` | Partition discovery: GPT (primary + backup, CRC-checked, well-known type GUIDs), MBR with the EBR logical-partition chain (protective/hybrid MBR and superfloppy detection, cycle limits) and the Apple Partition Map, unified by `discover_partitions`. |
-| `crates/bib-fs` | **The universal filesystem driver contract**: `FilesystemDriver`, `MountedFs`, `DriverRegistry`, serializable `FsEntry` / `ScanEvent` / `ProbeResult` types, allocation bitmaps and recovery-health scoring, shared extent reading, timestamp conversions and conformance checks. |
-| `crates/bib-carver` | Single-pass, format-aware signature carving engine (39 formats with structural size validation), streaming hits, cancellation and dedup against known extents. Carves any `bib-io` device. |
-| `crates/fs-apfs` | Read-only, corruption-tolerant APFS implementation (checkpoints, object maps, B-trees, volumes, inodes, xattrs, sparse/compressed files, Space Manager) and the `ApfsDriver` for `bib-fs`. |
-| `crates/apfs-testgen` | Deterministic generator of synthetic APFS images and damage scenarios used by the test suite. |
+| `crates/bib-io` | Read-only `BlockDevice` layer (files, raw devices, partition slices, bad-sector tolerance) and resilient `DiskImager` with JSON bad-sector maps. |
+| `crates/bib-partitions` | Partition table discovery for GPT (primary + backup), MBR/EBR chains, and Apple Partition Map (APM). |
+| `crates/bib-fs` | Unified `FilesystemDriver` and `MountedFs` contract, serializable `FsEntry` / `ScanEvent` types, allocation bitmaps, recovery health scoring, and driver conformance tests. |
+| `crates/bib-carver` | High-throughput, single-pass format-aware signature carver (39+ formats with structural boundary validation), streaming hits, and extent deduplication. |
+| `crates/fs-apfs` | Read-only APFS parser & recovery driver (checkpoints, snapshots, object maps, B-trees, Space Manager, `decmpfs`, and encryption). |
+| `crates/apfs-testgen` | Deterministic APFS fixture & damage generator for automated testing. |
 
-Further filesystem drivers (`fs-fat`, `fs-ntfs`, `fs-ext`, `fs-btrfs`, `fs-hfsplus`, `fs-xfs`)
-implement the same `bib-fs` traits; the desktop app (`apps/desktop`, Tauri) drives them through
-the engine.
-
-### How a scan works
-
-1. `bib-partitions::discover_partitions` reads the partition table; each partition is sliced
-   into its own device with `SliceBlockDevice`.
-2. `DriverRegistry::probe_all` asks every driver to recognize the slice, ranked by
-   `ProbeConfidence`.
-3. The best driver `open`s it; encrypted volumes are `unlock`ed; `history_points` lists
-   checkpoints/snapshots/journal states.
-4. `scan` streams `ScanEvent`s (batches of `FsEntry`) for live and deleted entries;
-   `allocation_bitmap` + `score_extents` grade how intact deleted files are.
-5. `read_entry_at` restores content; `bib-carver` carves the remaining free space.
+Additional drivers (`fs-fat`, `fs-ntfs`, `fs-ext`, `fs-btrfs`, `fs-hfsplus`, `fs-xfs`), the orchestrating engine (`bib-engine`), CLI (`bib-cli`), and Tauri v2 desktop app (`apps/desktop`) plug into the same `bib-fs` kernel.
 
 ## Development
 
@@ -48,36 +45,26 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Inspect an APFS image (read-only):
+Inspect an APFS disk image (read-only):
 
 ```sh
 cargo run -p fs-apfs --example apfs-inspect -- /path/to/disk.img [path/inside/volume]
 ```
 
-### Real Apple APFS fixtures
+### Real Apple APFS Fixtures
 
-`scripts/generate-macos-fixtures.sh` builds a small APFS disk image with Apple's own
-implementation (`hdiutil`, `ditto`) on macOS, together with a manifest of expected contents.
-`crates/fs-apfs/tests/real_apple_image.rs` verifies both the APFS parser and the `ApfsDriver`
-against it:
+Generate a real macOS APFS disk image with `hdiutil` and `ditto` and run the verification suite against it:
 
 ```sh
-scripts/generate-macos-fixtures.sh /tmp/bib-apfs-fixtures          # on a Mac
+scripts/generate-macos-fixtures.sh /tmp/bib-apfs-fixtures
 BIB_APFS_REAL_IMAGE=/tmp/bib-apfs-fixtures/apfs-real-basic.img cargo test -p fs-apfs
 ```
 
-Without an image the test is skipped; set `BIB_REQUIRE_REAL_IMAGE=1` to make a missing image
-a failure (macOS CI does this after generating the image). Disk images are never committed.
+Set `BIB_REQUIRE_REAL_IMAGE=1` to fail if the fixture is absent (enabled automatically in macOS CI).
 
-The synthetic fixtures can be written out for inspection with
-`cargo run -p apfs-testgen --example write-fixtures -- test-fixtures/`.
+## Downloads & Releases
 
-## Releases
-
-Tagging `v*` runs `.github/workflows/release.yml`, which builds the CLI and (once
-`apps/desktop` lands) the desktop installers for macOS (universal `.dmg`), Windows (NSIS
-`.exe` / `.msi`) and Linux (`.deb`, `.rpm`, `.tar.gz`), and publishes them with a SHA-256
-`checksums.txt`.
+Tagging `v*` triggers `.github/workflows/release.yml`, building installers and standalone CLI archives for **macOS** (universal `.dmg`), **Windows** (`.exe` / `.msi`), and **Linux** (`.deb`, `.rpm`, `.tar.gz`), along with SHA-256 `checksums.txt`.
 
 ## License
 
