@@ -1,0 +1,53 @@
+import { useEffect } from "react";
+import { TopBar } from "@/components/TopBar";
+import { Toasts } from "@/components/Toasts";
+import { CommandPalette } from "@/modals/CommandPalette";
+import { ImagerModal } from "@/modals/ImagerModal";
+import { RecoveryModal } from "@/modals/RecoveryModal";
+import { UnlockModal } from "@/modals/UnlockModal";
+import { Home } from "@/screens/home/Home";
+import { Workspace } from "@/screens/workspace/Workspace";
+import { applyTheme, useApp } from "@/state/store";
+import { modKey } from "@/lib/platform";
+
+export function App() {
+  const screen = useApp((s) => s.screen);
+  const theme = useApp((s) => s.theme);
+
+  // Follow the OS appearance while the preference is "system".
+  useEffect(() => {
+    applyTheme(theme);
+    if (theme !== "system") return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const on = () => applyTheme("system");
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, [theme]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const s = useApp.getState();
+      if (modKey(e) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        s.setPaletteOpen(!s.paletteOpen);
+      } else if (modKey(e) && e.key.toLowerCase() === "i" && s.screen === "workspace") {
+        e.preventDefault();
+        s.toggleInspector();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  return (
+    <div className="flex h-full flex-col bg-canvas">
+      <TopBar />
+      <main className="flex min-h-0 flex-1 flex-col">{screen === "home" ? <Home /> : <Workspace />}</main>
+      <UnlockModal />
+      <RecoveryModal />
+      <ImagerModal />
+      <CommandPalette />
+      <Toasts />
+    </div>
+  );
+}

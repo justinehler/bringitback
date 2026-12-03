@@ -1,0 +1,230 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Design tokens. Every surface, line and text color is a CSS variable so the
+ * light and dark themes swap in one place; components only use the semantic
+ * Tailwind names below (bg-surface, text-muted, border-line …).
+ */
+:root {
+  --canvas: #e9eaee;
+  --surface: #ffffff;
+  --raised: #ffffff;
+  --sunken: #f3f4f6;
+  --hover: rgba(20, 24, 33, 0.045);
+  --line: rgba(20, 24, 33, 0.09);
+  --line-strong: rgba(20, 24, 33, 0.16);
+  --fg: #15171c;
+  --muted: #565b67;
+  --subtle: #868b97;
+  --accent: #2463eb;
+  --accent-hover: #1b55d6;
+  --accent-soft: rgba(36, 99, 235, 0.1);
+  --accent-fg: #ffffff;
+  --intact: #0a8a5f;
+  --intact-soft: rgba(16, 163, 112, 0.12);
+  --partial: #b45d09;
+  --partial-soft: rgba(217, 140, 18, 0.14);
+  --overwritten: #d42a4a;
+  --overwritten-soft: rgba(225, 45, 80, 0.1);
+  --active: #0a84c2;
+  --active-soft: rgba(14, 150, 215, 0.12);
+  --shadow-pop: 0 12px 32px -8px rgba(15, 20, 30, 0.18), 0 2px 6px rgba(15, 20, 30, 0.06);
+  --selection: rgba(36, 99, 235, 0.09);
+  color-scheme: light;
+}
+
+.dark {
+  --canvas: #141518;
+  --surface: #1a1b1f;
+  --raised: #222328;
+  --sunken: #17181b;
+  --hover: rgba(255, 255, 255, 0.045);
+  --line: rgba(255, 255, 255, 0.075);
+  --line-strong: rgba(255, 255, 255, 0.14);
+  --fg: #ecedf0;
+  --muted: #a3a6ae;
+  --subtle: #6f727b;
+  --accent: #4b8bff;
+  --accent-hover: #6a9fff;
+  --accent-soft: rgba(75, 139, 255, 0.15);
+  --accent-fg: #ffffff;
+  --intact: #3ccf98;
+  --intact-soft: rgba(60, 207, 152, 0.13);
+  --partial: #f2b33d;
+  --partial-soft: rgba(242, 179, 61, 0.14);
+  --overwritten: #ff6b85;
+  --overwritten-soft: rgba(255, 107, 133, 0.13);
+  --active: #4cc3f5;
+  --active-soft: rgba(76, 195, 245, 0.13);
+  --shadow-pop: 0 16px 40px -10px rgba(0, 0, 0, 0.6), 0 2px 8px rgba(0, 0, 0, 0.35);
+  --selection: rgba(75, 139, 255, 0.13);
+  color-scheme: dark;
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-sunken: var(--sunken);
+  --color-hover: var(--hover);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-subtle: var(--subtle);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-fg: var(--accent-fg);
+  --color-intact: var(--intact);
+  --color-intact-soft: var(--intact-soft);
+  --color-partial: var(--partial);
+  --color-partial-soft: var(--partial-soft);
+  --color-overwritten: var(--overwritten);
+  --color-overwritten-soft: var(--overwritten-soft);
+  --color-active: var(--active);
+  --color-active-soft: var(--active-soft);
+  --color-selection: var(--selection);
+
+  --text-2xs: 0.6875rem;
+  --text-2xs--line-height: 1rem;
+  --shadow-pop: var(--shadow-pop);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background: var(--canvas);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    font-feature-settings: "cv11", "ss01", "tnum" 0;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  input,
+  textarea,
+  [data-selectable] {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-radius: 6px;
+  }
+  button {
+    cursor: default;
+  }
+  ::selection {
+    background: var(--accent-soft);
+  }
+}
+
+@layer components {
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+  /* Quiet native-style scrollbars */
+  .scroll-quiet {
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+  .scroll-quiet::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  .scroll-quiet::-webkit-scrollbar-thumb {
+    background: var(--line-strong);
+    border-radius: 10px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+  .hatch-overwritten {
+    background-image: repeating-linear-gradient(
+      -45deg,
+      var(--overwritten) 0 2px,
+      transparent 2px 5px
+    );
+  }
+  .checker {
+    background-color: var(--sunken);
+    background-image:
+      linear-gradient(45deg, var(--line) 25%, transparent 25%),
+      linear-gradient(-45deg, var(--line) 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, var(--line) 75%),
+      linear-gradient(-45deg, transparent 75%, var(--line) 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  }
+}
+
+@keyframes bib-pop {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes bib-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes bib-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes bib-kenburns {
+  from {
+    transform: scale(1.02) translate(0, 0);
+  }
+  to {
+    transform: scale(1.12) translate(-2%, -1.5%);
+  }
+}
+.anim-pop {
+  animation: bib-pop 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.anim-fade {
+  animation: bib-fade 140ms ease-out;
+}
+.anim-pulse {
+  animation: bib-pulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

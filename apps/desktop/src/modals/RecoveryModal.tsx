@@ -1,0 +1,322 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { CheckCircle2, FolderOpen, HardDrive, OctagonAlert, ShieldAlert, AlertTriangle } from "lucide-react";
+import { bridge, type ConflictStrategy, type DestinationCheck, type DestinationInfo, type RecoveryProgress, type Unsubscribe } from "@/api/bridge";
+import { Button, Callout, Modal, ProgressBar, Segmented, Spinner, Switch, cx } from "@/components/ui";
+import { formatBytes, formatCount } from "@/lib/format";
+import { revealLabel } from "@/lib/platform";
+import { useApp } from "@/state/store";
+
+const CONFLICT_HELP: Record<ConflictStrategy, string> = {
+  keepBoth: "If a file with the same name exists, the recovered copy gets a number added to its name.",
+  skip: "If a file with the same name exists, it's left alone and the recovered copy is skipped.",
+  overwrite: "If a file with the same name exists, it's replaced by the recovered copy.",
+};
+
+export function RecoveryModal() {
+  const open = useApp((s) => s.recoveryOpen);
+  const setOpen = useApp((s) => s.setRecoveryOpen);
+  const ids = useApp((s) => s.recoveryIds);
+  const selection = useApp((s) => s.selection);
+  const entries = useApp((s) => s.entries);
+  const session = useApp((s) => s.session);
+  const devices = useApp((s) => s.devices);
+  const mode = useApp((s) => s.mode);
+  const toast = useApp((s) => s.toast);
+
+  const [suggested, setSuggested] = useState<DestinationInfo[]>([]);
+  const [dest, setDest] = useState<DestinationCheck | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [conflict, setConflict] = useState<ConflictStrategy>("keepBoth");
+  const [hierarchy, setHierarchy] = useState(true);
+  const [timestamps, setTimestamps] = useState(true);
+  const [includePartial, setIncludePartial] = useState(true);
+  const [progress, setProgress] = useState<RecoveryProgress | null>(null);
+  const [starting, setStarting] = useState(false);
+  const unsub = useRef<Unsubscribe | null>(null);
+
+  const files = useMemo(() => {
+    const list = ids ?? [...selection];
+    return list.map((id) => entries.get(id)).filter((e): e is NonNullable<typeof e> => !!e && e.kind === "file");
+  }, [ids, selection, entries]);
+
+  const stats = useMemo(() => {
+    let bytes = 0;
+    let intact = 0;
+    let partial = 0;
+    let overwritten = 0;
+    for (const f of files) {
+      if (f.health === "overwritten") {
+        overwritten++;
+        continue;
+      }
+      if (f.health === "partial") {
+        partial++;
+        if (!includePartial) continue;
+      } else intact++;
+      bytes += f.size;
+    }
+    return { bytes, intact, partial, overwritten, recoverable: intact + (includePartial ? partial : 0) };
+  }, [files, includePartial]);
+
+  useEffect(() => {
+    if (!open) return;
+    setProgress(null);
+    setDest(null);
+    void bridge().suggestedDestinations().then(setSuggested);
+    return () => {
+      unsub.current?.();
+      unsub.current = null;
+    };
+  }, [open]);
+
+  const sourceDevice = devices.find((d) => d.id === session?.deviceId);
+
+  const choose = async (d: DestinationInfo | null) => {
+    if (!d || !session) return;
+    setChecking(true);
+    try {
+      setDest(await bridge().checkDestination(d.path, session.id));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const pick = async () => {
+    try {
+      await choose(await bridge().pickDestination());
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const noSpace = dest?.freeBytes != null && dest.freeBytes < stats.bytes;
+  const blocked = !dest || dest.sameDevice || !dest.writable || noSpace || stats.recoverable === 0;
+
+  const start = async () => {
+    if (!session || !dest || blocked) return;
+    setStarting(true);
+    try {
+      const recoverIds = files.filter((f) => f.health !== "overwritten" && (includePartial || f.health !== "partial")).map((f) => f.id);
+      const jobId = await bridge().startRecovery({
+        sessionId: session.id,
+        entryIds: recoverIds,
+        destination: dest.path,
+        conflict,
+        preserveHierarchy: hierarchy,
+        preserveTimestamps: timestamps,
+        includePartial,
+      });
+      unsub.current = await bridge().onRecoveryProgress(jobId, setProgress);
+      setProgress({ jobId, state: "running", filesDone: 0, filesTotal: recoverIds.length, bytesDone: 0, bytesTotal: stats.bytes, currentFile: null, recovered: 0, partial: 0, skipped: 0, failed: [], destination: dest.path });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const running = progress?.state === "running";
+  const done = progress && progress.state !== "running";
+  const close = () => {
+    if (running) return;
+    setOpen(false);
+  };
+
+  const cancel = async () => {
+    if (progress) await bridge().cancelRecovery(progress.jobId);
+    setProgress((p) => (p ? { ...p, state: "cancelled" } : p));
+  };
+
+  const title = done ? (progress.state === "done" ? "Recovery complete" : "Recovery stopped") : running ? "Recovering files…" : `Recover ${formatCount(files.length)} ${files.length === 1 ? "file" : "files"}`;
+
+  return (
+    <Modal
+      open={open}
+      onClose={close}
+      dismissable={!running}
+      width={560}
+      title={title}
+      icon={done && progress.state === "done" ? <CheckCircle2 size={16} className="text-intact" /> : undefined}
+      footer={
+        done ? (
+          <>
+            <Button onClick={() => void bridge().revealPath(progress.destination)} icon={<FolderOpen size={14} />}>
+              {revealLabel}
+            </Button>
+            <Button variant="primary" onClick={() => setOpen(false)}>
+              Done
+            </Button>
+          </>
+        ) : running ? (
+          <Button onClick={() => void cancel()}>Stop recovery</Button>
+        ) : (
+          <>
+            <Button variant="ghost" onClick={close}>
+              Cancel
+            </Button>
+            <Button variant="primary" disabled={blocked || starting} onClick={() => void start()} icon={starting ? <Spinner size={13} /> : undefined}>
+              Recover {formatCount(stats.recoverable)} {stats.recoverable === 1 ? "file" : "files"}
+            </Button>
+          </>
+        )
+      }
+    >
+      {progress ? (
+        <ProgressView p={progress} />
+      ) : (
+        <div className="flex flex-col gap-5">
+          <div className="grid grid-cols-3 gap-2">
+            <Stat label="Intact" value={stats.intact} tone="intact" />
+            <Stat label="Partial" value={stats.partial} tone="partial" />
+            <Stat label="Overwritten" value={stats.overwritten} tone="overwritten" />
+          </div>
+          {stats.overwritten > 0 && <p className="-mt-3 text-[12px] text-muted">Overwritten files have no intact data left and will be skipped.</p>}
+
+          <section className="flex flex-col gap-2">
+            <h3 className="text-[12.5px] font-semibold">Save recovered files to</h3>
+            {mode === "mock" && suggested.length > 0 && (
+              <div className="flex flex-col overflow-hidden rounded-[9px] border border-line" role="radiogroup" aria-label="Destination">
+                {suggested.map((d) => {
+                  const same = d.deviceId === session?.deviceId;
+                  const sel = dest?.path === d.path;
+                  return (
+                    <button
+                      key={d.path}
+                      type="button"
+                      role="radio"
+                      aria-checked={sel}
+                      onClick={() => void choose(d)}
+                      className={cx("flex items-center gap-3 border-b border-line px-3 py-2 text-left last:border-b-0", sel ? "bg-accent-soft" : "hover:bg-hover")}
+                    >
+                      <span className={cx("flex size-4 items-center justify-center rounded-full border", sel ? "border-accent" : "border-line-strong")}>{sel && <span className="size-2 rounded-full bg-accent" />}</span>
+                      <HardDrive size={15} className="text-subtle" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[12.5px]">{d.label}</span>
+                        <span className="block truncate text-[11px] text-subtle">
+                          {d.deviceName}
+                          {same && <span className="ml-1.5 text-overwritten">same drive as the scan</span>}
+                        </span>
+                      </span>
+                      <span className="font-mono text-[11px] text-subtle">{d.freeBytes != null ? `${formatBytes(d.freeBytes)} free` : ""}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <div className="flex items-center gap-2">
+              <Button icon={<FolderOpen size={14} />} onClick={() => void pick()}>
+                Choose folder…
+              </Button>
+              {checking && <Spinner size={13} />}
+              {dest && !suggested.some((s) => s.path === dest.path) && (
+                <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={dest.path}>
+                  {dest.path}
+                </span>
+              )}
+            </div>
+
+            {dest?.sameDevice && (
+              <Callout tone="danger" icon={<OctagonAlert size={16} />} title={`This folder is on ${dest.deviceName ?? sourceDevice?.name ?? "the drive you're scanning"}`}>
+                Saving here could overwrite the very files you're trying to get back. Choose a folder on a different drive.
+              </Callout>
+            )}
+            {dest && !dest.sameDevice && noSpace && (
+              <Callout tone="caution" icon={<AlertTriangle size={16} />} title="Not enough free space">
+                These files need {formatBytes(stats.bytes)}, but only {formatBytes(dest.freeBytes ?? 0)} is free there.
+              </Callout>
+            )}
+            {dest && !dest.writable && (
+              <Callout tone="danger" icon={<ShieldAlert size={16} />} title="BringItBack can't write to this folder">
+                Choose another folder, or check its permissions.
+              </Callout>
+            )}
+          </section>
+
+          <section className="flex flex-col gap-2">
+            <h3 className="text-[12.5px] font-semibold">If a file already exists</h3>
+            <Segmented
+              label="If a file already exists"
+              value={conflict}
+              onChange={setConflict}
+              options={[
+                { value: "keepBoth", label: "Keep both" },
+                { value: "skip", label: "Skip" },
+                { value: "overwrite", label: "Replace" },
+              ]}
+            />
+            <p className="text-[12px] text-muted">{CONFLICT_HELP[conflict]}</p>
+          </section>
+
+          <section className="flex flex-col gap-3 border-t border-line pt-4">
+            <Switch checked={hierarchy} onChange={setHierarchy} label="Keep folder structure" description="Recreates the original folders inside the destination." />
+            <Switch checked={timestamps} onChange={setTimestamps} label="Keep original dates" description="Restores created and modified dates where they were found." />
+            <Switch checked={includePartial} onChange={setIncludePartial} label="Include partly overwritten files" description="Damaged parts are left blank. Photos and videos often still open." />
+          </section>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function Stat({ label, value, tone }: { label: string; value: number; tone: "intact" | "partial" | "overwritten" }) {
+  return (
+    <div className="rounded-[9px] border border-line px-3 py-2">
+      <div className="flex items-center gap-1.5 text-[11.5px] text-muted">
+        <span className={cx("size-1.5 rounded-full", tone === "intact" && "bg-intact", tone === "partial" && "bg-partial", tone === "overwritten" && "bg-overwritten")} />
+        {label}
+      </div>
+      <div className="tnum mt-0.5 font-mono text-[17px] font-medium">{formatCount(value)}</div>
+    </div>
+  );
+}
+
+function ProgressView({ p }: { p: RecoveryProgress }) {
+  const frac = p.bytesTotal ? p.bytesDone / p.bytesTotal : p.filesTotal ? p.filesDone / p.filesTotal : 1;
+  if (p.state !== "running") {
+    return (
+      <div className="flex flex-col gap-4">
+        <p className="text-[13px]">
+          {p.state === "done" ? "Saved to " : "Stopped. Files recovered so far are in "}
+          <span className="font-mono text-[12px]" data-selectable>
+            {p.destination}
+          </span>
+        </p>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <Stat label="Recovered" value={p.recovered} tone="intact" />
+          <Stat label="Partial" value={p.partial} tone="partial" />
+          <div className="rounded-[9px] border border-line px-3 py-2">
+            <div className="text-[11.5px] text-muted">Skipped</div>
+            <div className="tnum mt-0.5 font-mono text-[17px] font-medium">{formatCount(p.skipped)}</div>
+          </div>
+          <Stat label="Failed" value={p.failed.length} tone="overwritten" />
+        </div>
+        {p.failed.length > 0 && (
+          <div className="scroll-quiet max-h-32 overflow-y-auto rounded-[8px] border border-line">
+            {p.failed.map((f, i) => (
+              <div key={i} className="flex justify-between gap-3 border-b border-line px-3 py-1.5 text-[12px] last:border-b-0">
+                <span className="truncate">{f.name}</span>
+                <span className="shrink-0 text-muted">{f.reason}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-3 py-2">
+      <ProgressBar value={frac} />
+      <div className="flex justify-between font-mono text-[11.5px] text-muted">
+        <span>
+          {formatCount(p.filesDone)} of {formatCount(p.filesTotal)} files
+        </span>
+        <span>
+          {formatBytes(p.bytesDone)} of {formatBytes(p.bytesTotal)}
+        </span>
+      </div>
+      <div className="truncate text-[12px] text-subtle">{p.currentFile ?? "Preparing…"}</div>
+    </div>
+  );
+}

@@ -1,0 +1,206 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowLeft, Copy, Disc3, FolderOpen, LayoutGrid, Monitor, Moon, PanelRightOpen, RotateCcw, Save, ScanSearch, Search, Sun, Trash2 } from "lucide-react";
+import { DeviceIcon, EntryIcon } from "@/components/common";
+import { HealthBadge, Kbd, cx } from "@/components/ui";
+import { FS_LABEL, formatBytes } from "@/lib/format";
+import { displayPath } from "@/state/derived";
+import { loadSavedScan, openDiskImage, saveCurrentSession } from "@/state/actions";
+import { useApp } from "@/state/store";
+
+interface Item {
+  id: string;
+  group: string;
+  label: string;
+  hint?: ReactNode;
+  icon: ReactNode;
+  run: () => void;
+}
+
+export function CommandPalette() {
+  const open = useApp((s) => s.paletteOpen);
+  return open ? <Palette /> : null;
+}
+
+function Palette() {
+  const setOpen = useApp((s) => s.setPaletteOpen);
+  const [q, setQ] = useState("");
+  const [idx, setIdx] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const prevFocus = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    prevFocus.current = document.activeElement as HTMLElement | null;
+    return () => {
+      prevFocus.current?.focus?.();
+    };
+  }, []);
+
+  const items = usePaletteItems(q, () => setOpen(false));
+
+  useEffect(() => setIdx(0), [q]);
+  useEffect(() => {
+    listRef.current?.querySelector(`[data-idx="${idx}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [idx]);
+
+  let lastGroup = "";
+
+  return (
+    <div className="anim-fade fixed inset-0 z-50 flex justify-center bg-black/30 px-4 pt-[12vh]" onMouseDown={(e) => e.target === e.currentTarget && setOpen(false)}>
+      <div role="dialog" aria-modal="true" aria-label="Search" className="anim-pop flex h-fit max-h-[min(520px,70vh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-raised shadow-pop">
+        <div className="flex items-center gap-2.5 border-b border-line px-4">
+          <Search size={16} className="text-subtle" />
+          <input
+            ref={inputRef}
+            autoFocus
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setIdx((i) => Math.min(items.length - 1, i + 1));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setIdx((i) => Math.max(0, i - 1));
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                items[idx]?.run();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setOpen(false);
+              }
+            }}
+            placeholder="Search files, drives and actions"
+            aria-label="Search"
+            role="combobox"
+            aria-expanded
+            aria-controls="palette-list"
+            aria-activedescendant={items[idx] ? `pal-${items[idx].id}` : undefined}
+            className="h-12 min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-subtle"
+          />
+          <Kbd>esc</Kbd>
+        </div>
+        <div ref={listRef} id="palette-list" role="listbox" className="scroll-quiet min-h-0 flex-1 overflow-y-auto p-1.5">
+          {items.length === 0 && <div className="px-3 py-6 text-center text-[13px] text-muted">No matches for “{q}”</div>}
+          {items.map((it, i) => {
+            const header = it.group !== lastGroup ? it.group : null;
+            lastGroup = it.group;
+            return (
+              <div key={it.id}>
+                {header && <div className="px-2.5 pt-2 pb-1 text-[11.5px] font-semibold text-subtle">{header}</div>}
+                <div
+                  id={`pal-${it.id}`}
+                  data-idx={i}
+                  role="option"
+                  aria-selected={i === idx}
+                  onMouseMove={() => setIdx(i)}
+                  onClick={() => it.run()}
+                  className={cx("flex h-9 items-center gap-2.5 rounded-[8px] px-2.5 text-[13px]", i === idx ? "bg-accent-soft text-fg" : "text-muted")}
+                >
+                  <span className="flex w-4 shrink-0 justify-center text-subtle">{it.icon}</span>
+                  <span className="min-w-0 flex-1 truncate text-fg">{it.label}</span>
+                  {it.hint && <span className="flex min-w-0 shrink items-center gap-2 truncate text-[11.5px] text-subtle">{it.hint}</span>}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function usePaletteItems(q: string, close: () => void): Item[] {
+  const s = useApp();
+  return useMemo(() => {
+    const query = q.trim().toLowerCase();
+    const has = (t: string) => !query || t.toLowerCase().includes(query);
+    const run = (fn: () => void) => () => {
+      close();
+      fn();
+    };
+    const actions: Item[] = [];
+    const ws = s.screen === "workspace" && s.session;
+
+    if (ws) {
+      actions.push({ id: "back", group: "Actions", label: "Back to drives", icon: <ArrowLeft size={15} />, run: run(() => void s.closeSession()) });
+      actions.push({ id: "deleted", group: "Actions", label: "Show deleted files only", icon: <Trash2 size={15} />, run: run(() => s.setView({ kind: "deleted" })) });
+      actions.push({ id: "layout", group: "Actions", label: s.layout === "list" ? "Switch to thumbnails" : "Switch to list", icon: <LayoutGrid size={15} />, run: run(() => s.setLayout(s.layout === "list" ? "grid" : "list")) });
+      actions.push({ id: "inspector", group: "Actions", label: s.inspectorEnabled ? "Hide inspector" : "Show inspector", icon: <PanelRightOpen size={15} />, run: run(s.toggleInspector) });
+      actions.push({ id: "save", group: "Actions", label: "Save scan session", icon: <Save size={15} />, run: run(() => void saveCurrentSession()) });
+      if (s.selection.size > 0) actions.push({ id: "recover", group: "Actions", label: `Recover ${s.selection.size} selected files`, icon: <RotateCcw size={15} />, run: run(() => s.setRecoveryOpen(true)) });
+    }
+    actions.push({ id: "image", group: "Actions", label: "Open disk image", icon: <Disc3 size={15} />, run: run(() => void openDiskImage()) });
+    actions.push({ id: "load", group: "Actions", label: "Load saved scan", icon: <FolderOpen size={15} />, run: run(() => void loadSavedScan()) });
+    actions.push({ id: "imager", group: "Actions", label: "Create disk image", icon: <Copy size={15} />, run: run(() => s.setImagerOpen(true)) });
+    for (const t of ["system", "light", "dark"] as const) {
+      if (t !== s.theme)
+        actions.push({
+          id: `theme-${t}`,
+          group: "Actions",
+          label: t === "system" ? "Theme: match system" : t === "light" ? "Theme: light" : "Theme: dark",
+          icon: t === "system" ? <Monitor size={15} /> : t === "light" ? <Sun size={15} /> : <Moon size={15} />,
+          run: run(() => s.setTheme(t)),
+        });
+    }
+
+    const out = actions.filter((a) => has(a.label));
+
+    if (!ws) {
+      for (const d of s.devices)
+        for (const p of d.partitions) {
+          if (!has(`${d.name} ${p.name} ${FS_LABEL[p.fs]}`) || !query) continue;
+          out.push({
+            id: `p-${p.id}`,
+            group: "Scan a drive",
+            label: `${p.name}`,
+            hint: (
+              <>
+                <span>{d.name}</span>
+                <span className="font-mono">{FS_LABEL[p.fs]}</span>
+              </>
+            ),
+            icon: <DeviceIcon device={d} size={15} />,
+            run: run(() => (p.encryption?.locked ? s.openUnlock(p.id) : void s.startScan(d.id, p.id, "quick"))),
+          });
+        }
+    } else if (query) {
+      let n = 0;
+      for (const e of s.entries.values()) {
+        if ((e.parentId === null && e.kind === "folder") || !e.name.toLowerCase().includes(query)) continue;
+        out.push({
+          id: `f-${e.id}`,
+          group: "Found files",
+          label: e.name,
+          hint: e.kind === "file" ? (
+            <>
+              <span className="truncate font-mono">{displayPath(s.entries, e)}</span>
+              <span className="font-mono">{formatBytes(e.size)}</span>
+              <HealthBadge health={e.health} compact />
+            </>
+          ) : (
+            <span className="truncate font-mono">{displayPath(s.entries, e)}</span>
+          ),
+          icon: <EntryIcon entry={e} size={15} />,
+          run: run(() => {
+            if (e.kind === "folder") s.openFolder(e.id);
+            else {
+              if (e.parentId) s.openFolder(e.parentId);
+              else s.setView({ kind: "carved", category: null });
+              s.focus(e.id);
+            }
+          }),
+        });
+        if (++n >= 40) break;
+      }
+    }
+    if (!ws && !query) {
+      out.push({ id: "hint", group: "Scan a drive", label: "Type a drive or volume name", icon: <ScanSearch size={15} />, run: () => inputFocus() });
+    }
+    return out;
+  }, [q, s, close]);
+}
+
+function inputFocus() {
+  document.querySelector<HTMLInputElement>('[aria-label="Search"]')?.focus();
+}

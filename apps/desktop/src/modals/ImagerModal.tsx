@@ -1,0 +1,235 @@
+import { useEffect, useRef, useState } from "react";
+import { CheckCircle2, FolderOpen, OctagonAlert, AlertTriangle } from "lucide-react";
+import { bridge, type DestinationCheck, type ImagingProgress, type Unsubscribe } from "@/api/bridge";
+import { DeviceIcon } from "@/components/common";
+import { Button, Callout, Modal, ProgressBar, Segmented, Spinner, Switch, cx } from "@/components/ui";
+import { formatBytes, formatDuration, formatRate } from "@/lib/format";
+import { isMac } from "@/lib/platform";
+import { useApp } from "@/state/store";
+
+/**
+ * Copies a whole drive (or one partition) to an image file, sector by sector.
+ * Recommended for failing drives: scan the copy, not the original.
+ */
+export function ImagerModal() {
+  const open = useApp((s) => s.imagerOpen);
+  const preset = useApp((s) => s.imagerDeviceId);
+  const setOpen = useApp((s) => s.setImagerOpen);
+  const devices = useApp((s) => s.devices).filter((d) => d.media !== "image");
+  const toast = useApp((s) => s.toast);
+  const startScan = useApp((s) => s.startScan);
+  const refreshDevices = useApp((s) => s.refreshDevices);
+
+  const [deviceId, setDeviceId] = useState<string | null>(null);
+  const [format, setFormat] = useState<"raw" | "dmg">("raw");
+  const [skipBad, setSkipBad] = useState(true);
+  const [retries, setRetries] = useState<"0" | "1" | "3">("1");
+  const [dest, setDest] = useState<DestinationCheck | null>(null);
+  const [progress, setProgress] = useState<ImagingProgress | null>(null);
+  const [busy, setBusy] = useState(false);
+  const unsub = useRef<Unsubscribe | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setDeviceId(preset ?? null);
+    setDest(null);
+    setProgress(null);
+    return () => {
+      unsub.current?.();
+      unsub.current = null;
+    };
+  }, [open, preset]);
+
+  const device = devices.find((d) => d.id === deviceId);
+  const ext = format === "dmg" ? "dmg" : "img";
+  const noSpace = !!device && dest?.freeBytes != null && dest.freeBytes < device.size;
+  const blocked = !device || !dest || dest.sameDevice || noSpace;
+
+  const chooseDest = async () => {
+    if (!device) return;
+    try {
+      const d = await bridge().pickImageDestination(`${device.name}.${ext}`);
+      if (d) setDest(await bridge().checkImageDestination(d.path, device.id));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const start = async () => {
+    if (blocked || !device || !dest) return;
+    setBusy(true);
+    try {
+      const jobId = await bridge().createDiskImage({ deviceId: device.id, partitionId: null, destination: dest.path, format, skipBadSectors: skipBad, readRetries: Number(retries) });
+      unsub.current = await bridge().onImagingProgress(jobId, setProgress);
+      setProgress({ jobId, state: "running", bytesDone: 0, bytesTotal: device.size, throughput: 0, badSectors: 0, outputPath: dest.path });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const scanImage = async () => {
+    if (!progress) return;
+    try {
+      const img = await bridge().openDiskImage(progress.outputPath);
+      setOpen(false);
+      await refreshDevices();
+      if (img) await startScan(img.id, img.partitions[0]?.id ?? null, "quick");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const running = progress?.state === "running";
+  const done = progress?.state === "done";
+
+  return (
+    <Modal
+      open={open}
+      onClose={() => !running && setOpen(false)}
+      dismissable={!running}
+      width={540}
+      title={done ? "Disk image saved" : running ? "Creating disk image…" : "Create a safe disk image"}
+      icon={done ? <CheckCircle2 size={16} className="text-intact" /> : undefined}
+      footer={
+        done ? (
+          <>
+            <Button onClick={() => setOpen(false)}>Close</Button>
+            <Button variant="primary" onClick={() => void scanImage()}>
+              Scan this image
+            </Button>
+          </>
+        ) : running ? (
+          <Button
+            onClick={() => {
+              void bridge().cancelImaging(progress.jobId);
+              setProgress({ ...progress, state: "cancelled" });
+            }}
+          >
+            Stop
+          </Button>
+        ) : (
+          <>
+            <Button variant="ghost" onClick={() => setOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="primary" disabled={blocked || busy} onClick={() => void start()} icon={busy ? <Spinner size={13} /> : undefined}>
+              Create image
+            </Button>
+          </>
+        )
+      }
+    >
+      {progress ? (
+        <div className="flex flex-col gap-3 py-1">
+          <ProgressBar value={progress.bytesTotal ? progress.bytesDone / progress.bytesTotal : 0} tone={done ? "intact" : "accent"} />
+          <div className="flex flex-wrap justify-between gap-2 font-mono text-[11.5px] text-muted">
+            <span>
+              {formatBytes(progress.bytesDone)} of {formatBytes(progress.bytesTotal)}
+            </span>
+            {running && <span>{formatRate(progress.throughput)}</span>}
+            {running && <span>{formatDuration(progress.throughput ? (progress.bytesTotal - progress.bytesDone) / progress.throughput : null)} left</span>}
+          </div>
+          <div className="text-[12.5px]">
+            <span className={cx(progress.badSectors > 0 ? "text-partial" : "text-muted")}>
+              {progress.badSectors > 0 ? `${progress.badSectors} unreadable sectors ${skipBad ? "skipped and filled with zeros" : "so far"}` : "No unreadable sectors so far"}
+            </span>
+          </div>
+          <div className="truncate font-mono text-[11.5px] text-subtle" data-selectable>
+            {progress.outputPath}
+          </div>
+          {progress.state === "cancelled" && <p className="text-[12.5px] text-muted">Stopped. The partial image is incomplete; delete it or start again.</p>}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-5">
+          <p className="text-[12.5px] text-muted">Copies every sector of a drive to a file. If a drive is failing or clicking, image it first and scan the copy, so the original is read only once.</p>
+          <section className="flex flex-col gap-2">
+            <h3 className="text-[12.5px] font-semibold">Drive to copy</h3>
+            <div className="flex flex-col overflow-hidden rounded-[9px] border border-line" role="radiogroup" aria-label="Drive to copy">
+              {devices.map((d) => {
+                const sel = d.id === deviceId;
+                return (
+                  <button
+                    key={d.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={sel}
+                    onClick={() => {
+                      setDeviceId(d.id);
+                      setDest(null);
+                    }}
+                    className={cx("flex items-center gap-3 border-b border-line px-3 py-2 text-left last:border-b-0", sel ? "bg-accent-soft" : "hover:bg-hover")}
+                  >
+                    <span className={cx("flex size-4 items-center justify-center rounded-full border", sel ? "border-accent" : "border-line-strong")}>{sel && <span className="size-2 rounded-full bg-accent" />}</span>
+                    <span className="text-subtle">
+                      <DeviceIcon device={d} size={16} />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-[12.5px]">{d.name}</span>
+                    <span className="font-mono text-[11px] text-subtle">{formatBytes(d.size)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="flex flex-col gap-2">
+            <h3 className="text-[12.5px] font-semibold">Image format</h3>
+            {isMac ? (
+              <Segmented
+                label="Image format"
+                value={format}
+                onChange={(f) => {
+                  setFormat(f);
+                  setDest(null);
+                }}
+                options={[
+                  { value: "raw", label: "Raw image (.img)" },
+                  { value: "dmg", label: "Apple disk image (.dmg)" },
+                ]}
+              />
+            ) : (
+              <p className="text-[12.5px] text-muted">Raw image (.img), readable by BringItBack and other recovery tools.</p>
+            )}
+          </section>
+
+          <section className="flex flex-col gap-2">
+            <h3 className="text-[12.5px] font-semibold">Save image to</h3>
+            <div className="flex items-center gap-2">
+              <Button icon={<FolderOpen size={14} />} disabled={!device} onClick={() => void chooseDest()}>
+                Choose location…
+              </Button>
+              {dest && (
+                <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={dest.path}>
+                  {dest.path}
+                </span>
+              )}
+            </div>
+            {dest && dest.freeBytes != null && !dest.sameDevice && !noSpace && <span className="text-[11.5px] text-subtle">{formatBytes(dest.freeBytes)} free on {dest.deviceName}</span>}
+            {dest?.sameDevice && (
+              <Callout tone="danger" icon={<OctagonAlert size={16} />} title="Choose a different drive">
+                An image can't be saved onto the drive it's copying.
+              </Callout>
+            )}
+            {noSpace && device && (
+              <Callout tone="caution" icon={<AlertTriangle size={16} />} title="Not enough free space">
+                The image needs {formatBytes(device.size)}; {formatBytes(dest?.freeBytes ?? 0)} is free there.
+              </Callout>
+            )}
+          </section>
+
+          <section className="flex flex-col gap-3 border-t border-line pt-4">
+            <Switch checked={skipBad} onChange={setSkipBad} label="Skip unreadable sectors" description="Fills them with zeros and keeps going, instead of stopping at the first error." />
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[13px]">Read retries</div>
+                <div className="mt-0.5 text-[12px] text-muted">More retries can rescue weak sectors but stress a failing drive.</div>
+              </div>
+              <Segmented label="Read retries" size="sm" value={retries} onChange={setRetries} options={[{ value: "0", label: "0" }, { value: "1", label: "1" }, { value: "3", label: "3" }]} />
+            </div>
+          </section>
+        </div>
+      )}
+    </Modal>
+  );
+}
