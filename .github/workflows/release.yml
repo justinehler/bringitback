@@ -1,0 +1,220 @@
+name: Release
+
+# Builds the CLI and the desktop app for macOS, Windows and Linux and publishes them,
+# with a SHA-256 checksums.txt, to a GitHub Release.
+#
+# Components are detected at build time, so this workflow is valid before they exist:
+#   - CLI:     crates/bib-cli (binary "bringitback")       -> lands in a later beat
+#   - Desktop: apps/desktop/src-tauri (Tauri 2 bundles)     -> lands in Beat 3
+# Code-signing secrets are optional; unsigned artifacts are produced without them.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Create the release as a draft
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CLI_PACKAGE: bib-cli
+  CLI_BIN: bringitback
+  DESKTOP_DIR: apps/desktop
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-universal
+            os: macos-latest
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            tauri_target: universal-apple-darwin
+            tauri_bundles: app,dmg
+          - name: windows-x64
+            os: windows-latest
+            rust_targets: x86_64-pc-windows-msvc
+            tauri_target: x86_64-pc-windows-msvc
+            tauri_bundles: nsis,msi
+          - name: linux-x64
+            os: ubuntu-22.04
+            rust_targets: x86_64-unknown-linux-gnu
+            tauri_target: x86_64-unknown-linux-gnu
+            tauri_bundles: deb,rpm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect components
+        id: detect
+        shell: bash
+        run: |
+          has_cli=false; has_desktop=false
+          [[ -f "crates/$CLI_PACKAGE/Cargo.toml" ]] && has_cli=true
+          [[ -f "$DESKTOP_DIR/src-tauri/tauri.conf.json" ]] && has_desktop=true
+          echo "cli=$has_cli" >> "$GITHUB_OUTPUT"
+          echo "desktop=$has_desktop" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          echo "CLI: $has_cli, desktop: $has_desktop"
+          mkdir -p dist
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}
+
+      # ---- CLI -------------------------------------------------------------------
+      - name: Build CLI (macOS universal)
+        if: steps.detect.outputs.cli == 'true' && runner.os == 'macOS'
+        shell: bash
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p "$CLI_PACKAGE" --target "$t"
+          done
+          mkdir -p "staging/$CLI_BIN"
+          lipo -create -output "staging/$CLI_BIN/$CLI_BIN" \
+            "target/aarch64-apple-darwin/release/$CLI_BIN" \
+            "target/x86_64-apple-darwin/release/$CLI_BIN"
+          cp LICENSE README.md "staging/$CLI_BIN/"
+          tar -C staging -czf "dist/$CLI_BIN-cli-${{ steps.detect.outputs.version }}-macos-universal.tar.gz" "$CLI_BIN"
+
+      - name: Build CLI (Windows)
+        if: steps.detect.outputs.cli == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p $env:CLI_PACKAGE --target ${{ matrix.tauri_target }}
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item "target/${{ matrix.tauri_target }}/release/$env:CLI_BIN.exe", LICENSE, README.md staging/
+          Compress-Archive -Path staging/* -DestinationPath "dist/$env:CLI_BIN-cli-${{ steps.detect.outputs.version }}-windows-x64.zip"
+
+      - name: Build CLI (Linux)
+        if: steps.detect.outputs.cli == 'true' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo build --release --locked -p "$CLI_PACKAGE" --target "${{ matrix.tauri_target }}"
+          mkdir -p "staging/$CLI_BIN"
+          cp "target/${{ matrix.tauri_target }}/release/$CLI_BIN" LICENSE README.md "staging/$CLI_BIN/"
+          tar -C staging -czf "dist/$CLI_BIN-cli-${{ steps.detect.outputs.version }}-linux-x64.tar.gz" "$CLI_BIN"
+
+      # ---- Desktop (Tauri) ------------------------------------------------------
+      - name: Install Linux desktop build dependencies
+        if: steps.detect.outputs.desktop == 'true' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf rpm
+
+      - uses: actions/setup-node@v4
+        if: steps.detect.outputs.desktop == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ env.DESKTOP_DIR }}/package-lock.json
+
+      - name: Build desktop bundles
+        if: steps.detect.outputs.desktop == 'true'
+        shell: bash
+        working-directory: ${{ env.DESKTOP_DIR }}
+        env:
+          # Optional signing / notarization (set as repository secrets when available).
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npm ci
+          npx tauri build --target "${{ matrix.tauri_target }}" --bundles "${{ matrix.tauri_bundles }}"
+
+      - name: Collect desktop bundles
+        if: steps.detect.outputs.desktop == 'true'
+        shell: bash
+        run: |
+          version="${{ steps.detect.outputs.version }}"
+          bundle="$DESKTOP_DIR/src-tauri/target/${{ matrix.tauri_target }}/release/bundle"
+          [[ -d "$bundle" ]] || bundle="target/${{ matrix.tauri_target }}/release/bundle"
+          shopt -s nullglob
+          case "${{ runner.os }}" in
+            macOS)
+              for f in "$bundle"/dmg/*.dmg; do cp "$f" "dist/BringItBack-$version-macos-universal.dmg"; done
+              ;;
+            Windows)
+              for f in "$bundle"/nsis/*.exe; do cp "$f" "dist/BringItBack-$version-windows-x64-setup.exe"; done
+              for f in "$bundle"/msi/*.msi; do cp "$f" "dist/BringItBack-$version-windows-x64.msi"; done
+              ;;
+            Linux)
+              for f in "$bundle"/deb/*.deb; do cp "$f" "dist/"; done
+              for f in "$bundle"/rpm/*.rpm; do cp "$f" "dist/"; done
+              # Portable tarball of the desktop binary.
+              app_bin="$(find "$DESKTOP_DIR/src-tauri/target/${{ matrix.tauri_target }}/release" target/${{ matrix.tauri_target }}/release \
+                -maxdepth 1 -type f -perm -u+x -iname 'bringitback*' 2>/dev/null | head -n 1)"
+              if [[ -n "$app_bin" ]]; then
+                mkdir -p staging-desktop/BringItBack
+                cp "$app_bin" LICENSE README.md staging-desktop/BringItBack/
+                tar -C staging-desktop -czf "dist/BringItBack-$version-linux-x64.tar.gz" BringItBack
+              fi
+              ;;
+          esac
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Compute checksums
+        id: sums
+        shell: bash
+        run: |
+          mkdir -p dist
+          cd dist
+          shopt -s nullglob
+          files=(*)
+          if (( ${#files[@]} == 0 )); then
+            echo "No release artifacts were built yet (CLI and desktop not present)."
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sha256sum -- "${files[@]}" > checksums.txt
+          cat checksums.txt
+          echo "any=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        if: steps.sums.outputs.any == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v0.0.0-dev.{0}', github.run_number) }}
+          name: BringItBack ${{ github.ref_type == 'tag' && github.ref_name || format('dev build {0}', github.run_number) }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+          prerelease: ${{ github.ref_type != 'tag' || contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: false
+          files: dist/*

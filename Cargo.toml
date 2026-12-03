@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bib-io",
+    "crates/bib-partitions",
+    "crates/bib-fs",
+    "crates/bib-carver",
+    "crates/fs-apfs",
+    "crates/apfs-testgen",
+]
+# The Tauri desktop shell needs webkit2gtk and is built by its own workflow.
+exclude = ["apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+authors = ["Justin Ehler"]
+repository = "https://github.com/justinehler/bringitback"
+
+[workspace.dependencies]
+bib-io = { path = "crates/bib-io" }
+bib-partitions = { path = "crates/bib-partitions" }
+bib-fs = { path = "crates/bib-fs" }
+bib-carver = { path = "crates/bib-carver" }
+fs-apfs = { path = "crates/fs-apfs" }
+apfs-testgen = { path = "crates/apfs-testgen" }
+memchr = "2.7"
+miniz_oxide = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.test]
+opt-level = 1

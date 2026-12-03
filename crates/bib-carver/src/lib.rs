@@ -1,0 +1,76 @@
+//! # bib-carver
+//!
+//! A single-pass, memory-safe raw file signature carving engine.
+//!
+//! The carver walks a byte source (a disk image, a raw block device or an
+//! in-memory buffer) block by block, dispatches each candidate position on its
+//! first byte to a small set of format detectors, and validates every hit
+//! structurally (segment, chunk, box, page or frame walking) so that the
+//! reported size is the real end of the file rather than a guess. Hits are
+//! delivered through a streaming callback as soon as they are validated, which
+//! lets a UI show recoverable files while the scan is still running.
+//!
+//! It is designed for two roles inside BringItBack:
+//!
+//! * early, DMDE-style discovery of raw files while a drive is being scanned;
+//! * fallback recovery when filesystem metadata (B-trees, inodes, MFT records,
+//!   extents) has been destroyed and only file content survives.
+//!
+//! Hits that overlap extents already recovered from filesystem metadata can be
+//! flagged or filtered with an [`ExtentIndex`].
+//!
+//! Any [`bib_io::BlockDevice`] is a carving source: `dyn BlockDevice` implements
+//! [`ReadAt`] (so `&dyn BlockDevice` and `Arc<dyn BlockDevice>` can be passed
+//! directly) and [`DeviceSource`] wraps a concrete device.
+//!
+//! ```
+//! use bib_carver::{CarveConfig, Carver};
+//!
+//! let mut disk = vec![0u8; 64 * 1024];
+//! // A minimal SQLite header: one 4 KiB page.
+//! let mut page = vec![0u8; 4096];
+//! page[..16].copy_from_slice(b"SQLite format 3\0");
+//! page[16..18].copy_from_slice(&4096u16.to_be_bytes());
+//! page[18] = 1;
+//! page[19] = 1;
+//! page[21] = 64;
+//! page[22] = 32;
+//! page[23] = 32;
+//! page[24..28].copy_from_slice(&7u32.to_be_bytes());
+//! page[28..32].copy_from_slice(&1u32.to_be_bytes());
+//! page[56..60].copy_from_slice(&1u32.to_be_bytes());
+//! page[92..96].copy_from_slice(&7u32.to_be_bytes());
+//! page[100] = 0x0D;
+//! disk[8192..12288].copy_from_slice(&page);
+//!
+//! let carver = Carver::new();
+//! let config = CarveConfig::default();
+//! let mut found = Vec::new();
+//! carver
+//!     .carve_stream(disk.as_slice(), &config, |hit| found.push(hit), |_| {})
+//!     .unwrap();
+//! assert_eq!(found.len(), 1);
+//! assert_eq!(found[0].offset, 8192);
+//! assert_eq!(found[0].size, 4096);
+//! assert_eq!(found[0].extension, "sqlite");
+//! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod config;
+mod crc;
+mod dedup;
+mod engine;
+mod reader;
+mod signatures;
+mod source;
+mod types;
+
+pub use config::{CarveConfig, OverlapPolicy};
+pub use dedup::{ExtentIndex, ExtentRange};
+pub use engine::{Carver, carve, carve_stream};
+pub use reader::{DeviceSource, ReadAt, read_full_at};
+pub use types::{
+    CarveProgress, CarveSummary, CarvedFile, CategorySet, Confidence, FileCategory, SignatureKind,
+};

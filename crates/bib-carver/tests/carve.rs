@@ -1,0 +1,668 @@
+//! End-to-end carving tests over synthetic disks.
+
+mod common;
+
+use std::sync::Arc;
+
+use bib_carver::{
+    CarveConfig, CarvedFile, Carver, CategorySet, Confidence, ExtentIndex, ExtentRange,
+    FileCategory, OverlapPolicy, SignatureKind,
+};
+use common::*;
+
+const DISK: usize = 6 << 20;
+
+fn payloads(rng: &mut Rng) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    vec![
+        ("jpeg with exif thumbnail", "jpg", jpeg(rng)),
+        ("png", "png", png(rng)),
+        ("gif", "gif", gif(rng)),
+        ("webp", "webp", webp(rng)),
+        ("bmp", "bmp", bmp(rng)),
+        ("tiff", "tif", tiff(rng, None)),
+        ("nikon raw", "nef", tiff(rng, Some("NIKON CORPORATION"))),
+        ("heic", "heic", heic(rng, b"heic", &[b"mif1", b"heic"])),
+        (
+            "heif mif1 major",
+            "heic",
+            heic(rng, b"mif1", &[b"mif1", b"heic"]),
+        ),
+        ("avif", "avif", heic(rng, b"avif", &[b"avif", b"mif1"])),
+        ("mp4", "mp4", mp4(rng, b"isom", &[b"vide", b"soun"])),
+        ("mp4 largesize mdat", "mp4", mp4_largesize(rng)),
+        ("m4v", "m4v", mp4(rng, b"M4V ", &[b"vide"])),
+        ("m4a brand", "m4a", mp4(rng, b"M4A ", &[b"soun"])),
+        ("audio-only isom", "m4a", mp4(rng, b"isom", &[b"soun"])),
+        ("mov with ftyp", "mov", mov(rng, true)),
+        ("mov without ftyp", "mov", mov(rng, false)),
+        ("mkv", "mkv", matroska(rng, "matroska")),
+        ("webm", "webm", matroska(rng, "webm")),
+        ("avi", "avi", avi(rng)),
+        ("pdf with incremental update", "pdf", pdf(rng)),
+        (
+            "zip",
+            "zip",
+            zip_of(rng, &["readme.txt", "data/blob.bin"], false),
+        ),
+        (
+            "zip with data descriptors",
+            "zip",
+            zip_of(rng, &["a.bin", "b.bin", "c.bin"], true),
+        ),
+        (
+            "docx",
+            "docx",
+            zip_of(
+                rng,
+                &[
+                    "[Content_Types].xml",
+                    "_rels/.rels",
+                    "word/document.xml",
+                    "docProps/core.xml",
+                ],
+                false,
+            ),
+        ),
+        (
+            "xlsx",
+            "xlsx",
+            zip_of(rng, &["[Content_Types].xml", "xl/workbook.xml"], false),
+        ),
+        (
+            "pptx",
+            "pptx",
+            zip_of(rng, &["[Content_Types].xml", "ppt/presentation.xml"], false),
+        ),
+        (
+            "pages",
+            "pages",
+            zip_of(
+                rng,
+                &["Index/Document.iwa", "Metadata/Properties.plist"],
+                false,
+            ),
+        ),
+        (
+            "numbers",
+            "numbers",
+            zip_of(
+                rng,
+                &["Index/Document.iwa", "Index/CalculationEngine.iwa"],
+                false,
+            ),
+        ),
+        (
+            "keynote",
+            "key",
+            zip_of(rng, &["Index/Document.iwa", "Index/Slide-1234.iwa"], false),
+        ),
+        (
+            "epub",
+            "epub",
+            zip_of(
+                rng,
+                &["mimetype", "META-INF/container.xml", "OEBPS/content.opf"],
+                true,
+            ),
+        ),
+        ("rtf", "rtf", rtf(rng)),
+        ("sqlite", "sqlite", sqlite(rng, 4096, 5)),
+        ("sqlite 64k pages", "sqlite", sqlite(rng, 65536, 2)),
+        ("flac", "flac", flac(rng)),
+        ("id3 + flac", "flac", id3_flac(rng)),
+        ("wav", "wav", wav(rng)),
+        ("ogg vorbis", "ogg", ogg(rng, false)),
+        ("ogg opus", "opus", ogg(rng, true)),
+        ("mp3", "mp3", mp3(rng)),
+    ]
+}
+
+fn build(seed: u64) -> (Vec<u8>, Vec<Expected>) {
+    let mut rng = Rng::new(seed);
+    let p = payloads(&mut rng);
+    layout(&mut rng, DISK, p)
+}
+
+fn assert_matches(found: &[CarvedFile], expected: &[Expected]) {
+    for e in expected {
+        let hit = found.iter().find(|h| h.offset == e.offset);
+        let Some(hit) = hit else {
+            panic!("{} at {} not found; got {:#?}", e.name, e.offset, found);
+        };
+        assert_eq!(hit.size, e.len, "size of {}", e.name);
+        assert_eq!(hit.extension, e.ext, "extension of {}", e.name);
+        assert!(hit.size_validated, "{} not validated: {hit:?}", e.name);
+        assert!(
+            hit.confidence >= Confidence::Medium,
+            "{} low confidence: {hit:?}",
+            e.name
+        );
+    }
+    let extra: Vec<_> = found
+        .iter()
+        .filter(|h| !expected.iter().any(|e| e.offset == h.offset))
+        .collect();
+    assert!(extra.is_empty(), "false positives: {extra:#?}");
+}
+
+#[test]
+fn carves_every_format_with_exact_offsets_and_sizes() {
+    let (disk, expected) = build(0xC0FFEE);
+    let found = Carver::new()
+        .carve(disk.as_slice(), &CarveConfig::default())
+        .unwrap();
+    assert_matches(&found, &expected);
+    assert_eq!(found.len(), expected.len());
+
+    let category = |ext: &str| found.iter().find(|h| h.extension == ext).unwrap().category;
+    assert_eq!(category("jpg"), FileCategory::Photo);
+    assert_eq!(category("nef"), FileCategory::Photo);
+    assert_eq!(category("mov"), FileCategory::Video);
+    assert_eq!(category("m4a"), FileCategory::Audio);
+    assert_eq!(category("docx"), FileCategory::Document);
+    assert_eq!(category("pages"), FileCategory::Document);
+    assert_eq!(category("zip"), FileCategory::Archive);
+    assert_eq!(category("sqlite"), FileCategory::Database);
+    assert_eq!(category("ogg"), FileCategory::Audio);
+    let jpg = found.iter().find(|h| h.extension == "jpg").unwrap();
+    assert_eq!(jpg.mime_type, "image/jpeg");
+    assert_eq!(jpg.kind, SignatureKind::Jpeg);
+    assert_eq!(jpg.confidence, Confidence::High);
+    assert_eq!(
+        jpg.suggested_name,
+        format!("carved_{:012x}.jpg", jpg.offset)
+    );
+    let pdf = found.iter().find(|h| h.extension == "pdf").unwrap();
+    assert_eq!(pdf.confidence, Confidence::High);
+    for (i, h) in found.iter().enumerate() {
+        assert_eq!(h.id, i as u64);
+        assert!(!h.overlaps_known_extent);
+    }
+}
+
+#[test]
+fn results_are_identical_through_a_file_reader() {
+    let (disk, expected) = build(7);
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("file-reader-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("disk.img");
+    std::fs::write(&path, &disk).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let config = CarveConfig {
+        read_chunk_size: 300_000, // not a multiple of the block size
+        ..CarveConfig::default()
+    };
+    let from_file = Carver::new().carve(&file, &config).unwrap();
+    let from_slice = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    drop(file);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(from_file, from_slice);
+    assert_matches(&from_file, &expected);
+}
+
+#[test]
+fn results_are_identical_through_bib_io_block_devices() {
+    use bib_carver::DeviceSource;
+    use bib_io::{BlockDevice, MemoryBlockDevice, SliceBlockDevice};
+    use std::sync::Arc;
+
+    let (disk, expected) = build(11);
+    let config = CarveConfig::default();
+    let from_slice = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    // Through `dyn BlockDevice` (as the engine holds devices).
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(disk.clone()));
+    let from_dyn = Carver::new().carve(&dev, &config).unwrap();
+    assert_eq!(from_dyn, from_slice);
+    // Through a concrete device adapter, offset by a partition slice.
+    let mut padded = vec![0u8; 1 << 20];
+    padded.extend_from_slice(&disk);
+    let part = SliceBlockDevice::new(MemoryBlockDevice::new(padded), 1 << 20, disk.len() as u64);
+    let from_adapter = Carver::new().carve(&DeviceSource(part), &config).unwrap();
+    assert_eq!(from_adapter, from_slice);
+    assert_matches(&from_dyn, &expected);
+}
+
+#[test]
+fn streaming_delivers_hits_in_order_before_the_scan_finishes() {
+    #[derive(Debug)]
+    enum Event {
+        Hit(u64, u64),
+        Progress(u64),
+    }
+    let (disk, expected) = build(11);
+    let config = CarveConfig {
+        read_chunk_size: 128 * 1024,
+        ..CarveConfig::default()
+    };
+    let events = std::cell::RefCell::new(Vec::new());
+    let mut hits = 0;
+    let summary = Carver::new()
+        .carve_stream(
+            disk.as_slice(),
+            &config,
+            |h| {
+                hits += 1;
+                events.borrow_mut().push(Event::Hit(h.id, h.offset));
+            },
+            |p| {
+                assert_eq!(p.total_bytes, disk.len() as u64);
+                events.borrow_mut().push(Event::Progress(p.bytes_scanned));
+            },
+        )
+        .unwrap();
+    let events = events.into_inner();
+    assert_eq!(hits, expected.len());
+    assert_eq!(summary.files_found, expected.len() as u64);
+    assert_eq!(summary.bytes_scanned, disk.len() as u64);
+    assert!(!summary.cancelled);
+
+    let mut last_progress = 0;
+    let mut last_offset = None;
+    let mut next_id = 0;
+    let mut pending: Vec<u64> = Vec::new();
+    for e in &events {
+        match *e {
+            Event::Hit(id, offset) => {
+                assert_eq!(id, next_id);
+                next_id += 1;
+                assert!(last_offset.is_none_or(|o| offset > o), "out of order");
+                last_offset = Some(offset);
+                // Delivered while its chunk is being scanned, not afterwards.
+                assert!(offset >= last_progress);
+                pending.push(offset);
+            }
+            Event::Progress(p) => {
+                assert!(p >= last_progress);
+                for o in pending.drain(..) {
+                    assert!(o < p, "hit at {o} reported after progress {p}");
+                }
+                last_progress = p;
+            }
+        }
+    }
+    let progress_events = events
+        .iter()
+        .filter(|e| matches!(e, Event::Progress(_)))
+        .count();
+    assert!(progress_events > 10);
+    // The first hit arrives long before the scan completes.
+    let first_hit = events
+        .iter()
+        .position(|e| matches!(e, Event::Hit(..)))
+        .unwrap();
+    assert!(first_hit < events.len() / 2);
+}
+
+#[test]
+fn stop_flag_cancels_from_a_callback() {
+    let (disk, _) = build(3);
+    let config = CarveConfig {
+        read_chunk_size: 64 * 1024,
+        ..CarveConfig::default()
+    };
+    let flag = Arc::clone(&config.stop_flag);
+    let mut found = Vec::new();
+    let summary = Carver::new()
+        .carve_stream(
+            disk.as_slice(),
+            &config,
+            |h| {
+                found.push(h);
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            },
+            |_| {},
+        )
+        .unwrap();
+    assert!(summary.cancelled);
+    assert_eq!(found.len(), 1);
+    assert_eq!(summary.files_found, 1);
+    assert!(summary.bytes_scanned < summary.total_bytes);
+}
+
+#[test]
+fn stop_flag_cancels_before_and_during_progress() {
+    let (disk, _) = build(3);
+    let config = CarveConfig::default();
+    config.request_stop();
+    let mut found = 0;
+    let summary = Carver::new()
+        .carve_stream(disk.as_slice(), &config, |_| found += 1, |_| {})
+        .unwrap();
+    assert!(summary.cancelled);
+    assert_eq!(found, 0);
+    assert_eq!(summary.bytes_scanned, 0);
+
+    let config = CarveConfig {
+        read_chunk_size: 256 * 1024,
+        ..CarveConfig::default()
+    };
+    let mut progress_calls = 0;
+    let summary = Carver::new()
+        .carve_stream(
+            disk.as_slice(),
+            &config,
+            |_| {},
+            |_| {
+                progress_calls += 1;
+                config.request_stop();
+            },
+        )
+        .unwrap();
+    assert!(summary.cancelled);
+    // The first chunk may end past its nominal end when a carved file crosses
+    // the boundary and is skipped.
+    assert!(summary.bytes_scanned >= 256 * 1024);
+    assert!(summary.bytes_scanned < summary.total_bytes);
+    assert_eq!(progress_calls, 2); // first chunk + final report
+}
+
+#[test]
+fn known_extents_flag_and_filter_overlapping_hits() {
+    let (disk, expected) = build(21);
+    let jpg = expected.iter().find(|e| e.ext == "jpg").unwrap();
+    let png = expected.iter().find(|e| e.ext == "png").unwrap();
+    let index = Arc::new(ExtentIndex::new([
+        // Whole JPEG, split over two adjacent extents.
+        ExtentRange::new(jpg.offset, jpg.len / 2),
+        ExtentRange::new(jpg.offset + jpg.len / 2, jpg.len - jpg.len / 2),
+        // First half of the PNG.
+        ExtentRange::new(png.offset, png.len / 2),
+    ]));
+    assert_eq!(index.len(), 2);
+
+    let mut config = CarveConfig {
+        known_extents: Some(Arc::clone(&index)),
+        ..CarveConfig::default()
+    };
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    assert_eq!(found.len(), expected.len());
+    for h in &found {
+        if h.offset == jpg.offset {
+            assert!(h.overlaps_known_extent);
+            assert_eq!(h.known_extent_overlap_bytes, jpg.len);
+            assert_eq!(h.known_extent_overlap_fraction(), 1.0);
+        } else if h.offset == png.offset {
+            assert!(h.overlaps_known_extent);
+            assert_eq!(h.known_extent_overlap_bytes, png.len / 2);
+        } else {
+            assert!(!h.overlaps_known_extent, "{h:?}");
+            assert_eq!(h.known_extent_overlap_bytes, 0);
+        }
+    }
+
+    config.overlap_policy = OverlapPolicy::ExcludeAny;
+    let mut found = Vec::new();
+    let summary = Carver::new()
+        .carve_stream(disk.as_slice(), &config, |h| found.push(h), |_| {})
+        .unwrap();
+    assert_eq!(found.len(), expected.len() - 2);
+    assert_eq!(summary.files_filtered, 2);
+    assert!(found.iter().all(|h| !h.overlaps_known_extent));
+
+    config.overlap_policy = OverlapPolicy::ExcludeAtLeast(0.9);
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    assert_eq!(found.len(), expected.len() - 1);
+    assert!(found.iter().any(|h| h.offset == png.offset));
+    assert!(!found.iter().any(|h| h.offset == jpg.offset));
+}
+
+#[test]
+fn category_filter_limits_results() {
+    let (disk, expected) = build(5);
+    let config = CarveConfig {
+        enabled_categories: CategorySet::empty().with(FileCategory::Photo),
+        ..CarveConfig::default()
+    };
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    assert!(!found.is_empty());
+    assert!(found.iter().all(|h| h.category == FileCategory::Photo));
+    let photos = expected
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.ext,
+                "jpg" | "png" | "gif" | "webp" | "bmp" | "tif" | "nef" | "heic" | "avif"
+            )
+        })
+        .count();
+    assert_eq!(found.len(), photos);
+}
+
+#[test]
+fn unaligned_scan_finds_embedded_files() {
+    let mut rng = Rng::new(99);
+    let mut disk = rng.bytes(2 << 20);
+    let png_data = png(&mut rng);
+    let zip_data = zip_of(&mut rng, &["word/document.xml"], false);
+    let png_at = 4096 * 10 + 123;
+    let zip_at = 4096 * 40 + 7;
+    disk[png_at..png_at + png_data.len()].copy_from_slice(&png_data);
+    disk[zip_at..zip_at + zip_data.len()].copy_from_slice(&zip_data);
+
+    let aligned = Carver::new()
+        .carve(disk.as_slice(), &CarveConfig::default())
+        .unwrap();
+    assert!(aligned.is_empty(), "{aligned:?}");
+
+    let config = CarveConfig {
+        scan_unaligned: true,
+        ..CarveConfig::default()
+    };
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert_eq!(
+        (found[0].offset, found[0].size),
+        (png_at as u64, png_data.len() as u64)
+    );
+    assert_eq!(found[0].extension, "png");
+    assert_eq!(
+        (found[1].offset, found[1].size),
+        (zip_at as u64, zip_data.len() as u64)
+    );
+    assert_eq!(found[1].extension, "docx");
+}
+
+#[test]
+fn unaligned_scan_skips_embedded_thumbnails() {
+    let mut rng = Rng::new(4);
+    let mut disk = vec![0u8; 1 << 20];
+    let data = jpeg(&mut rng);
+    disk[8192..8192 + data.len()].copy_from_slice(&data);
+    let config = CarveConfig {
+        scan_unaligned: true,
+        ..CarveConfig::default()
+    };
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].size, data.len() as u64);
+
+    // Without region skipping, the EXIF thumbnail is reported on its own.
+    let config = CarveConfig {
+        skip_carved_regions: false,
+        ..config
+    };
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(found[1].offset > found[0].offset && found[1].end() < found[0].end());
+}
+
+#[test]
+fn max_size_clamps_and_marks_unvalidated() {
+    let mut rng = Rng::new(8);
+    let mut disk = vec![0u8; 256 * 1024];
+    let data = pdf(&mut rng);
+    disk[4096..4096 + data.len()].copy_from_slice(&data);
+    let mut config = CarveConfig::default();
+    config.set_max_file_size(SignatureKind::Pdf, 2000);
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].size, 2000);
+    assert!(!found[0].size_validated);
+    assert_eq!(found[0].confidence, Confidence::Low);
+}
+
+#[test]
+fn scan_range_limits_candidates() {
+    let (disk, expected) = build(13);
+    let start = expected[5].offset;
+    let end = expected[10].offset + 1;
+    let config = CarveConfig {
+        start_offset: start - 100,
+        end_offset: Some(end),
+        ..CarveConfig::default()
+    };
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    let offsets: Vec<u64> = found.iter().map(|h| h.offset).collect();
+    let want: Vec<u64> = expected[5..=10].iter().map(|e| e.offset).collect();
+    assert_eq!(offsets, want);
+    // Files may extend beyond the scan range.
+    assert_eq!(found.last().unwrap().size, expected[10].len);
+}
+
+#[test]
+fn text_heuristic_is_opt_in() {
+    let mut disk = Rng::new(1).bytes(64 * 1024);
+    let json =
+        r#"{"name": "APFS Rescue", "files": [1, 2, 3], "nested": {"ok": true}, "note": "café ☃"}"#
+            .as_bytes();
+    let md =
+        "# Recovery notes\n\nSome *markdown* text with UTF-8: café, ☃.\n\n## Steps\n- one\n- two\n";
+    disk[4096..8192].fill(0);
+    disk[4096..4096 + json.len()].copy_from_slice(json);
+    disk[16384..20480].fill(0);
+    disk[16384..16384 + md.len()].copy_from_slice(md.as_bytes());
+
+    let found = Carver::new()
+        .carve(disk.as_slice(), &CarveConfig::default())
+        .unwrap();
+    assert!(found.is_empty());
+
+    let config = CarveConfig {
+        enabled_categories: CategorySet::all(),
+        ..CarveConfig::default()
+    };
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert_eq!(
+        (found[0].offset, found[0].size, found[0].extension),
+        (4096, json.len() as u64, "json")
+    );
+    assert_eq!(
+        (found[1].offset, found[1].size, found[1].extension),
+        (16384, md.len() as u64, "md")
+    );
+    assert!(found.iter().all(|h| h.category == FileCategory::Text
+        && h.confidence == Confidence::Low
+        && h.size_validated));
+}
+
+#[test]
+fn random_noise_produces_no_hits() {
+    let disk = Rng::new(0xDEAD_BEEF).bytes(4 << 20);
+    let config = CarveConfig {
+        enabled_categories: CategorySet::all(),
+        ..CarveConfig::default()
+    };
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    assert!(found.is_empty(), "{found:#?}");
+    let zeros = vec![0u8; 1 << 20];
+    assert!(
+        Carver::new()
+            .carve(zeros.as_slice(), &config)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn truncated_and_corrupted_payloads_never_panic() {
+    let mut rng = Rng::new(31337);
+    let all = payloads(&mut rng);
+    let config = CarveConfig {
+        enabled_categories: CategorySet::all(),
+        ..CarveConfig::default()
+    };
+    let carver = Carver::new();
+    for (name, _, data) in &all {
+        let len = data.len();
+        let mut cuts = vec![1, 2, 3, 4, 7, 8, 12, 16, 17, 31, 33, 64, 100, 200];
+        cuts.extend([len / 4, len / 2, len - len / 3, len - 2, len - 1]);
+        for cut in cuts.into_iter().filter(|&c| c > 0 && c < len) {
+            let mut disk = vec![0u8; 4096];
+            disk.extend_from_slice(&data[..cut]);
+            for h in carver.carve(disk.as_slice(), &config).unwrap() {
+                assert!(h.end() <= disk.len() as u64, "{name} cut {cut}: {h:?}");
+                assert!(h.size > 0);
+                if h.offset == 4096 && h.size_validated {
+                    assert!(h.size <= cut as u64, "{name} cut {cut}: {h:?}");
+                }
+            }
+        }
+        for round in 0..20 {
+            let mut corrupt = data.clone();
+            for _ in 0..(1 + round) {
+                let i = rng.below(len as u64) as usize;
+                corrupt[i] = rng.next_u64() as u8;
+            }
+            // Corrupt length-like fields near the start more aggressively.
+            if round % 2 == 0 {
+                let i = rng.below(len.min(64) as u64) as usize;
+                corrupt[i] ^= 0xFF;
+            }
+            let mut disk = vec![0u8; 4096];
+            disk.extend_from_slice(&corrupt);
+            disk.extend(rng.bytes(8192));
+            for h in carver.carve(disk.as_slice(), &config).unwrap() {
+                assert!(h.end() <= disk.len() as u64, "{name}: {h:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rejects_zero_block_size_and_handles_empty_sources() {
+    let config = CarveConfig {
+        block_size: 0,
+        ..CarveConfig::default()
+    };
+    assert!(Carver::new().carve(&[0u8; 10][..], &config).is_err());
+
+    let mut progress = Vec::new();
+    let summary = Carver::new()
+        .carve_stream(
+            &[][..],
+            &CarveConfig::default(),
+            |_| {},
+            |p| progress.push(p),
+        )
+        .unwrap();
+    assert_eq!(summary.total_bytes, 0);
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0].fraction(), 1.0);
+}
+
+#[test]
+fn unreadable_regions_are_skipped_not_fatal() {
+    use bib_carver::ReadAt;
+    struct Flaky(Vec<u8>);
+    impl ReadAt for Flaky {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            // Bytes [1 MiB, 1 MiB + 8 KiB) are a bad region.
+            let bad = (1 << 20)..(1 << 20) + 8192;
+            let end = offset + buf.len() as u64;
+            if offset < bad.end && end > bad.start {
+                return Err(std::io::Error::other("bad sector"));
+            }
+            self.0.as_slice().read_at(offset, buf)
+        }
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+    }
+    let (disk, expected) = build(17);
+    let summary = Carver::new()
+        .carve_stream(&Flaky(disk), &CarveConfig::default(), |_| {}, |_| {})
+        .unwrap();
+    assert_eq!(summary.unreadable_bytes, 8192);
+    assert!(summary.files_found as usize >= expected.len() - 2);
+}

@@ -1,0 +1,226 @@
+//! Format detectors and structural size validators.
+//!
+//! Every detector performs a cheap header check against the first bytes of a
+//! candidate (`head`) and only then walks the file structure through a
+//! bounded [`Src`] to find the exact end of the file.
+
+use crate::source::Src;
+use crate::types::{Confidence, FileCategory, SignatureKind};
+
+mod bmp;
+mod flac;
+mod gif;
+mod isobmff;
+mod jpeg;
+mod matroska;
+mod mp3;
+mod ogg;
+mod pdf;
+mod png;
+mod riff;
+mod rtf;
+mod sqlite;
+mod text;
+mod tiff;
+mod zip;
+
+/// Number of bytes at the candidate position handed to detectors as `head`.
+/// Shorter only at the very end of the device.
+pub(crate) const HEAD_LEN: usize = 64;
+
+/// A validated hit, relative to the candidate position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Detection {
+    pub category: FileCategory,
+    pub extension: &'static str,
+    pub mime: &'static str,
+    pub size: u64,
+    pub confidence: Confidence,
+    pub size_validated: bool,
+}
+
+/// Static description of an output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Format {
+    pub category: FileCategory,
+    pub extension: &'static str,
+    pub mime: &'static str,
+}
+
+impl Format {
+    pub(crate) const fn new(
+        category: FileCategory,
+        extension: &'static str,
+        mime: &'static str,
+    ) -> Self {
+        Format {
+            category,
+            extension,
+            mime,
+        }
+    }
+
+    /// A hit whose end was confirmed structurally.
+    pub(crate) fn validated(self, size: u64, confidence: Confidence) -> Option<Detection> {
+        (size > 0).then_some(Detection {
+            category: self.category,
+            extension: self.extension,
+            mime: self.mime,
+            size,
+            confidence,
+            size_validated: true,
+        })
+    }
+
+    /// A truncated, corrupt or clamped hit.
+    pub(crate) fn partial(self, size: u64) -> Option<Detection> {
+        (size > 0).then_some(Detection {
+            category: self.category,
+            extension: self.extension,
+            mime: self.mime,
+            size,
+            confidence: Confidence::Low,
+            size_validated: false,
+        })
+    }
+}
+
+/// Which bytes may start a signature.
+pub(crate) enum Lead {
+    /// Only candidates starting with one of these bytes.
+    Bytes(&'static [u8]),
+    /// Any first byte, but the byte at `offset` must be one of `bytes`
+    /// (for magics that are not at offset zero, such as ISOBMFF box types).
+    At { offset: usize, bytes: &'static [u8] },
+    /// Any first byte.
+    Any,
+}
+
+pub(crate) trait Detector: Send + Sync {
+    fn kind(&self) -> SignatureKind;
+    fn lead(&self) -> Lead;
+    /// Categories this detector can report.
+    fn categories(&self) -> &'static [FileCategory];
+    /// Only probe block-aligned positions, even when scanning unaligned.
+    fn aligned_only(&self) -> bool {
+        false
+    }
+    /// Cheap pre-check on `head` run before a [`Src`] is built. Detectors
+    /// with [`Lead::Any`] override it so unaligned scans stay fast.
+    fn probe(&self, _head: &[u8]) -> bool {
+        true
+    }
+    fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection>;
+}
+
+/// All detectors in priority order (first match wins at a position).
+pub(crate) fn registry() -> Vec<Box<dyn Detector>> {
+    vec![
+        Box::new(jpeg::Jpeg),
+        Box::new(png::Png),
+        Box::new(gif::Gif),
+        Box::new(riff::WebP),
+        Box::new(riff::Avi),
+        Box::new(riff::Wav),
+        Box::new(bmp::Bmp),
+        Box::new(tiff::Tiff),
+        Box::new(isobmff::Isobmff),
+        Box::new(matroska::Matroska),
+        Box::new(pdf::Pdf),
+        Box::new(zip::Zip),
+        Box::new(rtf::Rtf),
+        Box::new(sqlite::Sqlite),
+        Box::new(flac::Flac),
+        Box::new(ogg::Ogg),
+        Box::new(mp3::Mp3),
+        Box::new(text::Text),
+    ]
+}
+
+#[inline]
+pub(crate) fn be16(b: &[u8]) -> u16 {
+    u16::from_be_bytes([b[0], b[1]])
+}
+
+#[inline]
+pub(crate) fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+pub(crate) fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+#[inline]
+pub(crate) fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::testing::with_src;
+
+    /// Every detector must survive arbitrary bytes behind its magic without
+    /// panicking, and never report more than is readable.
+    #[test]
+    fn detectors_survive_garbage() {
+        let magics: &[&[u8]] = &[
+            b"\xFF\xD8\xFF\xE0",
+            b"\xFF\xD8\xFF\xDB",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR",
+            b"GIF89a",
+            b"RIFF\x10\x00\x00\x00WEBPVP8 ",
+            b"RIFF\x10\x00\x00\x00AVI LIST",
+            b"RIFF\x10\x00\x00\x00WAVEfmt ",
+            b"RF64\xff\xff\xff\xffWAVEds64",
+            b"BM",
+            b"II*\x00\x08\x00\x00\x00",
+            b"MM\x00*\x00\x00\x00\x08",
+            b"\x00\x00\x00\x18ftypisom",
+            b"\x00\x00\x00\x08widemdat",
+            b"\x1aE\xdf\xa3",
+            b"%PDF-1.7",
+            b"PK\x03\x04\x14\x00",
+            b"{\\rtf1",
+            b"SQLite format 3\x00",
+            b"fLaC\x00\x00\x00\x22",
+            b"OggS\x00\x02",
+            b"ID3\x03\x00\x00",
+            b"\xFF\xFB\x90\x00",
+            b"Hello",
+        ];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for magic in magics {
+            for round in 0..200 {
+                let len = 8 + (next() % 3000) as usize;
+                let mut data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                if round % 3 == 0 {
+                    // Sprinkle structure-like bytes to reach deeper code paths.
+                    for i in (0..len).step_by(7) {
+                        data[i] = [0x00, 0xFF, b'P', 0x01][(next() % 4) as usize];
+                    }
+                }
+                let m = magic.len().min(len);
+                data[..m].copy_from_slice(&magic[..m]);
+                for det in registry() {
+                    let head_len = HEAD_LEN.min(data.len());
+                    let head = data[..head_len].to_vec();
+                    let r = with_src(&data, 0, u64::MAX, round * 13 % len, |src| {
+                        det.detect(&head, src)
+                    });
+                    if let Some(d) = r {
+                        assert!(d.size > 0 && d.size <= len as u64, "{:?}", det.kind());
+                    }
+                }
+            }
+        }
+    }
+}

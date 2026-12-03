@@ -1,0 +1,24 @@
+[package]
+name = "apfs-testgen"
+description = "Deterministic generator of synthetic APFS container images for testing BringItBack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+fs-apfs.workspace = true
+miniz_oxide.workspace = true
+
+[dev-dependencies]
+bib-fs.workspace = true
+bib-io.workspace = true
+bib-partitions.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true
