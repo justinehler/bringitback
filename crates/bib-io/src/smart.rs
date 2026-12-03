@@ -1,0 +1,854 @@
+//! Cross-platform, read-only SMART health.
+//!
+//! [`read_smart_health`] asks `smartctl` (smartmontools, available on macOS, Linux and
+//! Windows) for the drive's health verdict and error counters, and falls back to what
+//! the operating system exposes without it:
+//!
+//! - Linux: drive temperature from `hwmon` in sysfs (`/sys/block/<dev>/device/...`);
+//! - macOS: `diskutil info -plist` (`SMARTStatus`);
+//! - Windows: PowerShell `Get-PhysicalDisk` / `Get-StorageReliabilityCounter`.
+//!
+//! Nothing here writes to the drive or starts a self-test. Missing tools, missing
+//! privileges and unsupported bridges all yield [`SmartStatus::Unknown`]. Commands are
+//! run without a shell, with a timeout, and device names are validated first.
+//!
+//! Any sign of media damage (reallocated, pending or uncorrectable sectors, NVMe media
+//! errors, a failed health check) sets [`SmartHealth::recommend_image_first`]: every
+//! extra pass over a failing drive risks losing more data, so it should be imaged once
+//! and the image scanned instead.
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Overall drive health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmartStatus {
+    /// The drive passes its health check and reports no media errors.
+    Healthy,
+    /// The drive works but reports media damage or heavy wear.
+    Warning,
+    /// The drive reports that it is failing.
+    Failing,
+    /// No SMART data could be read.
+    #[default]
+    Unknown,
+}
+
+/// SMART health of one drive, as shown before a scan.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SmartHealth {
+    /// Overall verdict.
+    pub status: SmartStatus,
+    /// `true` when the drive should be imaged before it is scanned (status
+    /// [`SmartStatus::Warning`] or [`SmartStatus::Failing`]).
+    pub recommend_image_first: bool,
+    /// Current temperature in °C.
+    pub temperature_c: Option<i32>,
+    /// Power-on hours.
+    pub power_on_hours: Option<u64>,
+    /// Reallocated sectors (ATA attribute 5, SCSI grown defects).
+    pub reallocated_sectors: Option<u64>,
+    /// Sectors waiting to be remapped after a failed read (ATA attribute 197).
+    pub pending_sectors: Option<u64>,
+    /// Uncorrectable sectors or errors (ATA attributes 198/187, SCSI and Windows
+    /// uncorrected error counters).
+    pub uncorrectable_sectors: Option<u64>,
+    /// NVMe media and data integrity errors.
+    pub nvme_media_errors: Option<u64>,
+    /// NVMe "percentage used" endurance estimate (or the SSD wear the OS reports).
+    pub nvme_wear_pct: Option<u8>,
+    /// One-sentence explanation for the user.
+    pub summary: String,
+}
+
+/// Raw facts gathered from one source, before a verdict is reached.
+#[derive(Debug, Default, Clone)]
+struct Readings {
+    /// The drive's own overall verdict, if it gave one.
+    passed: Option<bool>,
+    /// Something the drive reports as failing right now (attribute at threshold, NVMe
+    /// reliability degraded, OS says unhealthy).
+    failing_reason: Option<String>,
+    /// Something worth a warning that is not captured by a counter.
+    warning_reason: Option<String>,
+    temperature_c: Option<i32>,
+    power_on_hours: Option<u64>,
+    reallocated: Option<u64>,
+    pending: Option<u64>,
+    uncorrectable: Option<u64>,
+    media_errors: Option<u64>,
+    wear_pct: Option<u8>,
+    /// Why no data was available.
+    unavailable: Option<String>,
+}
+
+impl Readings {
+    fn has_counters(&self) -> bool {
+        self.reallocated.is_some()
+            || self.pending.is_some()
+            || self.uncorrectable.is_some()
+            || self.media_errors.is_some()
+    }
+
+    fn has_verdict(&self) -> bool {
+        self.passed.is_some() || self.failing_reason.is_some() || self.has_counters()
+    }
+
+    /// Fills fields this source lacks from `other`.
+    fn merge(mut self, other: Readings) -> Readings {
+        self.passed = self.passed.or(other.passed);
+        self.failing_reason = self.failing_reason.or(other.failing_reason);
+        self.warning_reason = self.warning_reason.or(other.warning_reason);
+        self.temperature_c = self.temperature_c.or(other.temperature_c);
+        self.power_on_hours = self.power_on_hours.or(other.power_on_hours);
+        self.reallocated = self.reallocated.or(other.reallocated);
+        self.pending = self.pending.or(other.pending);
+        self.uncorrectable = self.uncorrectable.or(other.uncorrectable);
+        self.media_errors = self.media_errors.or(other.media_errors);
+        self.wear_pct = self.wear_pct.or(other.wear_pct);
+        if self.has_verdict() {
+            self.unavailable = None;
+        } else {
+            self.unavailable = self.unavailable.or(other.unavailable);
+        }
+        self
+    }
+
+    fn finish(self) -> SmartHealth {
+        let nz = |v: Option<u64>| v.unwrap_or(0) > 0;
+        let mut problems: Vec<String> = Vec::new();
+        let mut add = |v: Option<u64>, what: &str| {
+            if let Some(n) = v.filter(|&n| n > 0) {
+                problems.push(format!("{n} {what}"));
+            }
+        };
+        add(self.reallocated, "reallocated sectors");
+        add(self.pending, "pending sectors");
+        add(self.uncorrectable, "uncorrectable sectors");
+        add(self.media_errors, "NVMe media errors");
+        let worn = self.wear_pct.is_some_and(|w| w >= 90);
+        let damaged = nz(self.reallocated)
+            || nz(self.pending)
+            || nz(self.uncorrectable)
+            || nz(self.media_errors);
+
+        let status = if self.passed == Some(false) || self.failing_reason.is_some() {
+            SmartStatus::Failing
+        } else if damaged || worn || self.warning_reason.is_some() {
+            SmartStatus::Warning
+        } else if self.passed == Some(true) || self.has_counters() {
+            SmartStatus::Healthy
+        } else {
+            SmartStatus::Unknown
+        };
+
+        let summary = match status {
+            SmartStatus::Failing => {
+                let why = self
+                    .failing_reason
+                    .clone()
+                    .unwrap_or_else(|| "the drive's SMART health check failed".into());
+                let extra = if problems.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", problems.join(", "))
+                };
+                format!("Failing: {why}{extra}. Image this drive before scanning it.")
+            }
+            SmartStatus::Warning => {
+                let mut why = problems.clone();
+                if worn {
+                    why.push(format!(
+                        "{}% of rated endurance used",
+                        self.wear_pct.unwrap_or(0)
+                    ));
+                }
+                if let Some(w) = &self.warning_reason {
+                    why.push(w.clone());
+                }
+                format!(
+                    "Warning: {}. Image this drive before scanning it.",
+                    why.join(", ")
+                )
+            }
+            SmartStatus::Healthy => "Healthy: SMART reports no media errors.".to_string(),
+            SmartStatus::Unknown => match &self.unavailable {
+                Some(why) => format!("SMART data unavailable: {why}."),
+                None => "SMART data unavailable for this device.".to_string(),
+            },
+        };
+
+        SmartHealth {
+            status,
+            recommend_image_first: matches!(status, SmartStatus::Warning | SmartStatus::Failing),
+            temperature_c: self.temperature_c,
+            power_on_hours: self.power_on_hours,
+            reallocated_sectors: self.reallocated,
+            pending_sectors: self.pending,
+            uncorrectable_sectors: self.uncorrectable,
+            nvme_media_errors: self.media_errors,
+            nvme_wear_pct: self.wear_pct,
+            summary,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------- smartctl
+
+fn as_u64(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+        .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+}
+
+fn readings_from_smartctl(v: &Value) -> Readings {
+    let mut r = Readings::default();
+    let exit = as_u64(v.pointer("/smartctl/exit_status")).unwrap_or(0);
+    r.passed = v.pointer("/smart_status/passed").and_then(Value::as_bool);
+    if exit & 8 != 0 {
+        r.passed = Some(false);
+    }
+    if exit & 16 != 0 {
+        r.failing_reason = Some("a pre-failure attribute is at or below its threshold".into());
+    }
+    r.temperature_c = as_u64(v.pointer("/temperature/current")).and_then(|t| i32::try_from(t).ok());
+    r.power_on_hours = as_u64(v.pointer("/power_on_time/hours"));
+
+    // ATA attributes. Raw values can pack vendor data in the upper bytes; the counters
+    // live in the low 32 bits (temperature in the low byte).
+    if let Some(table) = v
+        .pointer("/ata_smart_attributes/table")
+        .and_then(Value::as_array)
+    {
+        let mut uncorrectable: Option<u64> = None;
+        for attr in table {
+            let id = as_u64(attr.get("id")).unwrap_or(0);
+            let raw = as_u64(attr.pointer("/raw/value")).map(|x| x & 0xFFFF_FFFF);
+            let name = attr
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("attribute");
+            match attr
+                .get("when_failed")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+            {
+                "now" => {
+                    r.failing_reason
+                        .get_or_insert_with(|| format!("SMART attribute {name} has failed"));
+                }
+                "past" => {
+                    r.warning_reason.get_or_insert_with(|| {
+                        format!("SMART attribute {name} failed in the past")
+                    });
+                }
+                _ => {}
+            }
+            match id {
+                5 => r.reallocated = raw,
+                197 => r.pending = raw,
+                187 | 198 => {
+                    if let Some(n) = raw {
+                        uncorrectable = Some(uncorrectable.unwrap_or(0).max(n));
+                    }
+                }
+                9 if r.power_on_hours.is_none() => r.power_on_hours = raw,
+                194 | 190 if r.temperature_c.is_none() => {
+                    r.temperature_c = raw.map(|t| (t & 0xFF) as i32);
+                }
+                _ => {}
+            }
+        }
+        r.uncorrectable = uncorrectable;
+    }
+
+    // NVMe health log.
+    if let Some(log) = v.get("nvme_smart_health_information_log") {
+        let crit = as_u64(log.get("critical_warning")).unwrap_or(0);
+        if crit & 0b1100 != 0 {
+            r.failing_reason = Some(if crit & 0b1000 != 0 {
+                "the NVMe drive has switched to read-only mode".into()
+            } else {
+                "the NVMe drive reports degraded reliability".into()
+            });
+        } else if crit & 0b1_0011 != 0 {
+            r.warning_reason = Some(if crit & 1 != 0 {
+                "NVMe spare capacity is below its threshold".into()
+            } else if crit & 2 != 0 {
+                "the NVMe drive is overheating".into()
+            } else {
+                "the NVMe drive reports a critical warning".into()
+            });
+        }
+        r.media_errors = as_u64(log.get("media_errors"));
+        r.wear_pct = as_u64(log.get("percentage_used")).map(|p| p.min(255) as u8);
+        if r.temperature_c.is_none() {
+            r.temperature_c = as_u64(log.get("temperature")).and_then(|t| i32::try_from(t).ok());
+        }
+        if r.power_on_hours.is_none() {
+            r.power_on_hours = as_u64(log.get("power_on_hours"));
+        }
+    }
+
+    // SCSI / SAS.
+    if let Some(n) = as_u64(v.get("scsi_grown_defect_list")) {
+        r.reallocated = Some(n);
+    }
+    if let Some(log) = v.get("scsi_error_counter_log") {
+        let read = as_u64(log.pointer("/read/total_uncorrected_errors"));
+        let write = as_u64(log.pointer("/write/total_uncorrected_errors"));
+        if read.is_some() || write.is_some() {
+            r.uncorrectable = Some(read.unwrap_or(0) + write.unwrap_or(0));
+        }
+    }
+
+    if !r.has_verdict() {
+        let msg = v
+            .pointer("/smartctl/messages")
+            .and_then(Value::as_array)
+            .and_then(|m| {
+                m.iter()
+                    .filter_map(|e| e.get("string").and_then(Value::as_str))
+                    .next()
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| "smartctl returned no health data".into());
+        r.unavailable = Some(msg);
+    }
+    r
+}
+
+/// Interprets the JSON printed by `smartctl -j -H -A <device>`. Returns `None` if the
+/// text is not smartctl JSON.
+pub fn parse_smartctl_json(json: &str) -> Option<SmartHealth> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    v.get("smartctl")?;
+    Some(readings_from_smartctl(&v).finish())
+}
+
+// ------------------------------------------------------------------------- macOS
+
+fn readings_from_diskutil(plist_bytes: &[u8]) -> Option<Readings> {
+    let v = plist::Value::from_reader_xml(std::io::Cursor::new(plist_bytes)).ok()?;
+    let status = v
+        .as_dictionary()?
+        .get("SMARTStatus")?
+        .as_string()?
+        .to_string();
+    let mut r = Readings::default();
+    let lower = status.to_ascii_lowercase();
+    if lower == "verified" {
+        r.passed = Some(true);
+    } else if lower.contains("fail") {
+        r.passed = Some(false);
+        r.failing_reason = Some(format!("macOS reports SMART status \"{status}\""));
+    } else {
+        r.unavailable = Some(format!("macOS reports SMART status \"{status}\""));
+    }
+    Some(r)
+}
+
+/// Interprets `diskutil info -plist <disk>` output (its `SMARTStatus` key).
+pub fn parse_diskutil_plist(plist_bytes: &[u8]) -> Option<SmartHealth> {
+    readings_from_diskutil(plist_bytes).map(Readings::finish)
+}
+
+// ------------------------------------------------------------------------- Windows
+
+/// The PowerShell query whose JSON [`parse_windows_reliability_json`] reads, for
+/// physical disk number `disk` (only digits are ever interpolated).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_query(disk: u32) -> String {
+    format!(
+        "$ErrorActionPreference='Stop'; \
+         $d = Get-PhysicalDisk | Where-Object {{ $_.DeviceId -eq '{disk}' }} | Select-Object -First 1; \
+         if ($null -eq $d) {{ exit 3 }}; \
+         $r = $d | Get-StorageReliabilityCounter; \
+         [pscustomobject]@{{ HealthStatus = [string]$d.HealthStatus; \
+           OperationalStatus = [string]($d.OperationalStatus -join ','); \
+           MediaType = [string]$d.MediaType; BusType = [string]$d.BusType; \
+           Temperature = $r.Temperature; PowerOnHours = $r.PowerOnHours; \
+           ReadErrorsUncorrected = $r.ReadErrorsUncorrected; \
+           WriteErrorsUncorrected = $r.WriteErrorsUncorrected; Wear = $r.Wear }} \
+         | ConvertTo-Json -Compress"
+    )
+}
+
+fn readings_from_windows(v: &Value) -> Readings {
+    let mut r = Readings::default();
+    let health = match v.get("HealthStatus") {
+        Some(Value::String(s)) => s.to_ascii_lowercase(),
+        Some(n) => match as_u64(Some(n)) {
+            Some(0) => "healthy".into(),
+            Some(1) => "warning".into(),
+            Some(2) => "unhealthy".into(),
+            _ => "unknown".into(),
+        },
+        None => "unknown".into(),
+    };
+    match health.as_str() {
+        "healthy" => r.passed = Some(true),
+        "warning" => r.warning_reason = Some("Windows reports the disk health as Warning".into()),
+        "unhealthy" => {
+            r.passed = Some(false);
+            r.failing_reason = Some("Windows reports the disk as Unhealthy".into());
+        }
+        _ => {}
+    }
+    r.temperature_c = as_u64(v.get("Temperature"))
+        .filter(|&t| t > 0)
+        .and_then(|t| i32::try_from(t).ok());
+    r.power_on_hours = as_u64(v.get("PowerOnHours"));
+    let read = as_u64(v.get("ReadErrorsUncorrected"));
+    let write = as_u64(v.get("WriteErrorsUncorrected"));
+    if read.is_some() || write.is_some() {
+        r.uncorrectable = Some(read.unwrap_or(0) + write.unwrap_or(0));
+    }
+    r.wear_pct = as_u64(v.get("Wear")).map(|w| w.min(255) as u8);
+    if !r.has_verdict() && r.warning_reason.is_none() {
+        r.unavailable = Some("Windows did not report reliability counters for this disk".into());
+    }
+    r
+}
+
+/// Interprets the JSON object produced by the `Get-PhysicalDisk` /
+/// `Get-StorageReliabilityCounter` query (`HealthStatus`, `Temperature`,
+/// `PowerOnHours`, `ReadErrorsUncorrected`, `WriteErrorsUncorrected`, `Wear`).
+pub fn parse_windows_reliability_json(json: &str) -> Option<SmartHealth> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let v = match v {
+        Value::Array(mut a) if !a.is_empty() => a.swap_remove(0),
+        other => other,
+    };
+    v.as_object()?;
+    Some(readings_from_windows(&v).finish())
+}
+
+// ------------------------------------------------------------------------- device names
+
+/// Rejects names that could be mistaken for options or carry control characters.
+fn valid_node(node: &str) -> bool {
+    !node.is_empty()
+        && !node.starts_with('-')
+        && node.len() < 512
+        && !node.chars().any(|c| c.is_control())
+}
+
+/// Maps a partition or raw node to its whole-disk node:
+/// `/dev/sda3` → `/dev/sda`, `/dev/nvme0n1p2` → `/dev/nvme0n1`,
+/// `/dev/mmcblk0p1` → `/dev/mmcblk0`, `/dev/rdisk4s2` → `/dev/disk4`.
+pub fn whole_disk_node(node: &str) -> String {
+    let (dir, name) = match node.rfind('/') {
+        Some(i) => (
+            node.get(..=i).unwrap_or(""),
+            node.get(i + 1..).unwrap_or(""),
+        ),
+        None => ("", node),
+    };
+    let strip_p = |n: &str| -> Option<String> {
+        // `<base>p<digits>` where base ends in a digit.
+        let p = n.rfind('p')?;
+        let (base, digits) = (n.get(..p)?, n.get(p + 1..)?);
+        (!digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && base.bytes().last().is_some_and(|b| b.is_ascii_digit()))
+        .then(|| base.to_string())
+    };
+    let name = if let Some(rest) = name.strip_prefix("rdisk") {
+        format!("disk{rest}")
+    } else {
+        name.to_string()
+    };
+    let whole = if let Some(rest) = name.strip_prefix("disk") {
+        // macOS: disk4s2 → disk4.
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            name.clone()
+        } else {
+            format!("disk{digits}")
+        }
+    } else if name.starts_with("nvme") || name.starts_with("mmcblk") || name.starts_with("loop") {
+        strip_p(&name).unwrap_or(name.clone())
+    } else if name.starts_with("sd")
+        || name.starts_with("hd")
+        || name.starts_with("vd")
+        || name.starts_with("xvd")
+    {
+        name.trim_end_matches(|c: char| c.is_ascii_digit())
+            .to_string()
+    } else {
+        name.clone()
+    };
+    format!("{dir}{whole}")
+}
+
+/// Extracts `N` from `\\.\PhysicalDriveN` (or a bare number).
+fn windows_disk_number(node: &str) -> Option<u32> {
+    let lower = node.to_ascii_lowercase();
+    let digits: String = lower
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if digits.is_empty()
+        || !(lower.contains("physicaldrive")
+            || lower.chars().all(|c| c.is_ascii_digit())
+            || lower.starts_with("/dev/pd"))
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+// ------------------------------------------------------------------------- running tools
+
+const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Runs `program args...` without a shell; returns stdout if the program started and
+/// finished within the timeout (whatever its exit code).
+fn run_tool(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.by_ref().take(16 << 20).read_to_end(&mut out);
+        out
+    });
+    let deadline = Instant::now() + TOOL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    reader.join().ok()
+}
+
+fn smartctl_candidates() -> Vec<String> {
+    let mut v = vec!["smartctl".to_string()];
+    if cfg!(target_os = "macos") {
+        v.push("/opt/homebrew/sbin/smartctl".into());
+        v.push("/usr/local/sbin/smartctl".into());
+        v.push("/opt/local/sbin/smartctl".into());
+    } else if cfg!(windows) {
+        v.push(r"C:\Program Files\smartmontools\bin\smartctl.exe".into());
+    } else {
+        v.push("/usr/sbin/smartctl".into());
+        v.push("/usr/local/sbin/smartctl".into());
+    }
+    v
+}
+
+fn smartctl_device_arg(node: &str) -> String {
+    if cfg!(windows) {
+        if let Some(n) = windows_disk_number(node) {
+            return format!("/dev/pd{n}");
+        }
+        return node.to_string();
+    }
+    whole_disk_node(node)
+}
+
+fn read_smartctl(node: &str) -> Option<Readings> {
+    let dev = smartctl_device_arg(node);
+    for program in smartctl_candidates() {
+        if let Some(out) = run_tool(&program, &["-j", "-H", "-A", &dev]) {
+            let text = String::from_utf8_lossy(&out);
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if v.get("smartctl").is_some() {
+                    return Some(readings_from_smartctl(&v));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Linux: temperature from hwmon (`drivetemp` for SATA, the NVMe driver's own sensor).
+#[cfg(target_os = "linux")]
+fn read_native(node: &str) -> Option<Readings> {
+    let whole = whole_disk_node(node);
+    let name = whole.rsplit('/').next()?.to_string();
+    if name.is_empty() || name.contains("..") {
+        return None;
+    }
+    let device = std::path::Path::new("/sys/block")
+        .join(&name)
+        .join("device");
+    let mut dirs = Vec::new();
+    for base in [device.clone(), device.join("hwmon")] {
+        if let Ok(rd) = std::fs::read_dir(&base) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with("hwmon") {
+                    dirs.push(e.path());
+                }
+            }
+        }
+    }
+    let temp = dirs.iter().find_map(|d| {
+        let s = std::fs::read_to_string(d.join("temp1_input")).ok()?;
+        let milli: i64 = s.trim().parse().ok()?;
+        i32::try_from(milli / 1000).ok()
+    });
+    Some(Readings {
+        temperature_c: temp,
+        unavailable: Some(
+            "install smartmontools and grant read access to the device to read SMART \
+             counters"
+                .into(),
+        ),
+        ..Readings::default()
+    })
+}
+
+/// macOS: `diskutil info -plist` reports the drive's own SMART verdict.
+#[cfg(target_os = "macos")]
+fn read_native(node: &str) -> Option<Readings> {
+    let whole = whole_disk_node(node);
+    let out = run_tool("/usr/sbin/diskutil", &["info", "-plist", &whole])?;
+    readings_from_diskutil(&out)
+}
+
+/// Windows: Storage Management API reliability counters through PowerShell.
+#[cfg(windows)]
+fn read_native(node: &str) -> Option<Readings> {
+    let disk = windows_disk_number(node)?;
+    let script = windows_query(disk);
+    let out = run_tool(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    )?;
+    let text = String::from_utf8_lossy(&out);
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    Some(readings_from_windows(&v))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn read_native(_node: &str) -> Option<Readings> {
+    None
+}
+
+/// Reads the SMART health of the drive behind `device_node` (`/dev/sda`, `/dev/nvme0n1`,
+/// `/dev/disk2`, `\\.\PhysicalDrive1`, or one of their partitions). Never panics and never
+/// writes; returns [`SmartStatus::Unknown`] when no source has data.
+pub fn read_smart_health(device_node: &str) -> SmartHealth {
+    if !valid_node(device_node) {
+        return Readings {
+            unavailable: Some("invalid device name".into()),
+            ..Readings::default()
+        }
+        .finish();
+    }
+    let primary = read_smartctl(device_node);
+    let needs_native = primary
+        .as_ref()
+        .is_none_or(|r| !r.has_verdict() || r.temperature_c.is_none());
+    let native = if needs_native {
+        read_native(device_node)
+    } else {
+        None
+    };
+    let readings = match (primary, native) {
+        (Some(p), Some(n)) => p.merge(n),
+        (Some(p), None) => p,
+        (None, Some(n)) => n,
+        (None, None) => Readings {
+            unavailable: Some("smartctl (smartmontools) is not installed".into()),
+            ..Readings::default()
+        },
+    };
+    readings.finish()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    const NVME_HEALTHY: &str = include_str!("../tests/fixtures/smart/smartctl_nvme_healthy.json");
+    const SATA_SSD_HEALTHY: &str =
+        include_str!("../tests/fixtures/smart/smartctl_sata_ssd_healthy.json");
+    const HDD_FAILING: &str = include_str!("../tests/fixtures/smart/smartctl_hdd_failing.json");
+    const HDD_PENDING: &str = include_str!("../tests/fixtures/smart/smartctl_hdd_pending.json");
+    const NVME_WORN: &str = include_str!("../tests/fixtures/smart/smartctl_nvme_media_errors.json");
+    const DENIED: &str = include_str!("../tests/fixtures/smart/smartctl_permission_denied.json");
+    const SAS: &str = include_str!("../tests/fixtures/smart/smartctl_scsi.json");
+    const DISKUTIL_VERIFIED: &[u8] =
+        include_bytes!("../tests/fixtures/smart/diskutil_verified.plist");
+    const DISKUTIL_FAILING: &[u8] =
+        include_bytes!("../tests/fixtures/smart/diskutil_failing.plist");
+    const DISKUTIL_USB: &[u8] =
+        include_bytes!("../tests/fixtures/smart/diskutil_not_supported.plist");
+    const WIN_HEALTHY: &str = include_str!("../tests/fixtures/smart/windows_healthy.json");
+    const WIN_ERRORS: &str = include_str!("../tests/fixtures/smart/windows_unhealthy.json");
+
+    #[test]
+    fn healthy_nvme() {
+        let h = parse_smartctl_json(NVME_HEALTHY).unwrap();
+        assert_eq!(h.status, SmartStatus::Healthy);
+        assert!(!h.recommend_image_first);
+        assert_eq!(h.temperature_c, Some(36));
+        assert_eq!(h.power_on_hours, Some(4321));
+        assert_eq!(h.nvme_media_errors, Some(0));
+        assert_eq!(h.nvme_wear_pct, Some(2));
+        assert_eq!(h.reallocated_sectors, None);
+    }
+
+    #[test]
+    fn healthy_sata_ssd() {
+        let h = parse_smartctl_json(SATA_SSD_HEALTHY).unwrap();
+        assert_eq!(h.status, SmartStatus::Healthy);
+        assert!(!h.recommend_image_first);
+        assert_eq!(h.reallocated_sectors, Some(0));
+        assert_eq!(h.pending_sectors, None); // this SSD has no attribute 197
+        assert_eq!(h.uncorrectable_sectors, Some(0));
+        assert_eq!(h.temperature_c, Some(31));
+        assert_eq!(h.power_on_hours, Some(15_210));
+    }
+
+    #[test]
+    fn failing_hdd() {
+        let h = parse_smartctl_json(HDD_FAILING).unwrap();
+        assert_eq!(h.status, SmartStatus::Failing);
+        assert!(h.recommend_image_first);
+        assert_eq!(h.reallocated_sectors, Some(1872));
+        assert_eq!(h.pending_sectors, Some(56));
+        assert_eq!(h.uncorrectable_sectors, Some(56));
+        assert_eq!(h.temperature_c, Some(44));
+        assert!(h.summary.starts_with("Failing"), "{}", h.summary);
+        assert!(h.summary.contains("1872 reallocated sectors"));
+    }
+
+    #[test]
+    fn passing_hdd_with_pending_sectors_warns() {
+        let h = parse_smartctl_json(HDD_PENDING).unwrap();
+        assert_eq!(h.status, SmartStatus::Warning);
+        assert!(h.recommend_image_first);
+        assert_eq!(h.reallocated_sectors, Some(8));
+        assert_eq!(h.pending_sectors, Some(3));
+        // Attribute 187 reports more uncorrectable errors than 198.
+        assert_eq!(h.uncorrectable_sectors, Some(2));
+        // Vendor bytes above the low 32 bits of attribute 9 are ignored.
+        assert_eq!(h.power_on_hours, Some(30_112));
+        assert!(h.summary.contains("3 pending sectors"), "{}", h.summary);
+    }
+
+    #[test]
+    fn nvme_media_errors_and_wear() {
+        let h = parse_smartctl_json(NVME_WORN).unwrap();
+        assert_eq!(h.status, SmartStatus::Warning);
+        assert!(h.recommend_image_first);
+        assert_eq!(h.nvme_media_errors, Some(12));
+        assert_eq!(h.nvme_wear_pct, Some(97));
+        assert!(h.summary.contains("12 NVMe media errors"));
+    }
+
+    #[test]
+    fn unprivileged_is_unknown() {
+        let h = parse_smartctl_json(DENIED).unwrap();
+        assert_eq!(h.status, SmartStatus::Unknown);
+        assert!(!h.recommend_image_first);
+        assert!(h.summary.contains("Permission denied"), "{}", h.summary);
+        assert!(parse_smartctl_json("not json").is_none());
+        assert!(parse_smartctl_json("{\"foo\": 1}").is_none());
+    }
+
+    #[test]
+    fn scsi_counters() {
+        let h = parse_smartctl_json(SAS).unwrap();
+        assert_eq!(h.status, SmartStatus::Warning);
+        assert_eq!(h.reallocated_sectors, Some(14));
+        assert_eq!(h.uncorrectable_sectors, Some(0));
+    }
+
+    #[test]
+    fn macos_diskutil() {
+        let h = parse_diskutil_plist(DISKUTIL_VERIFIED).unwrap();
+        assert_eq!(h.status, SmartStatus::Healthy);
+        let h = parse_diskutil_plist(DISKUTIL_FAILING).unwrap();
+        assert_eq!(h.status, SmartStatus::Failing);
+        assert!(h.recommend_image_first);
+        let h = parse_diskutil_plist(DISKUTIL_USB).unwrap();
+        assert_eq!(h.status, SmartStatus::Unknown);
+        assert!(h.summary.contains("Not Supported"));
+        assert!(parse_diskutil_plist(b"<plist>").is_none());
+    }
+
+    #[test]
+    fn windows_reliability_counters() {
+        let h = parse_windows_reliability_json(WIN_HEALTHY).unwrap();
+        assert_eq!(h.status, SmartStatus::Healthy);
+        assert_eq!(h.temperature_c, Some(38));
+        assert_eq!(h.power_on_hours, Some(2_045));
+        assert_eq!(h.nvme_wear_pct, Some(1));
+        assert_eq!(h.uncorrectable_sectors, Some(0));
+        let h = parse_windows_reliability_json(WIN_ERRORS).unwrap();
+        assert_eq!(h.status, SmartStatus::Failing);
+        assert!(h.recommend_image_first);
+        assert_eq!(h.uncorrectable_sectors, Some(19));
+        // Numeric HealthStatus (no [string] cast) and an array wrapper also parse.
+        let h = parse_windows_reliability_json(r#"[{"HealthStatus":1,"Temperature":0}]"#).unwrap();
+        assert_eq!(h.status, SmartStatus::Warning);
+        assert_eq!(h.temperature_c, None);
+        assert!(parse_windows_reliability_json("[]").is_none());
+        assert!(windows_query(3).contains("DeviceId -eq '3'"));
+    }
+
+    #[test]
+    fn serializes_snake_case() {
+        let h = parse_smartctl_json(HDD_PENDING).unwrap();
+        let j = serde_json::to_value(&h).unwrap();
+        assert_eq!(j["status"], "warning");
+        assert_eq!(j["recommend_image_first"], true);
+        let back: SmartHealth = serde_json::from_value(j).unwrap();
+        assert_eq!(back, h);
+    }
+
+    #[test]
+    fn device_names() {
+        assert_eq!(whole_disk_node("/dev/sda3"), "/dev/sda");
+        assert_eq!(whole_disk_node("/dev/sdab"), "/dev/sdab");
+        assert_eq!(whole_disk_node("/dev/nvme0n1p2"), "/dev/nvme0n1");
+        assert_eq!(whole_disk_node("/dev/nvme0n1"), "/dev/nvme0n1");
+        assert_eq!(whole_disk_node("/dev/mmcblk0p1"), "/dev/mmcblk0");
+        assert_eq!(whole_disk_node("/dev/rdisk4s2"), "/dev/disk4");
+        assert_eq!(whole_disk_node("/dev/disk10"), "/dev/disk10");
+        assert_eq!(
+            whole_disk_node(r"\\.\PhysicalDrive1"),
+            r"\\.\PhysicalDrive1"
+        );
+        assert_eq!(windows_disk_number(r"\\.\PhysicalDrive12"), Some(12));
+        assert_eq!(windows_disk_number("3"), Some(3));
+        assert_eq!(windows_disk_number("/dev/sda"), None);
+        assert!(!valid_node("-a"));
+        assert!(!valid_node(""));
+        assert!(!valid_node("/dev/sda\n--all"));
+        assert!(valid_node("/dev/sda"));
+    }
+
+    #[test]
+    fn reading_a_bad_node_is_unknown_not_a_panic() {
+        let h = read_smart_health("--scan");
+        assert_eq!(h.status, SmartStatus::Unknown);
+        let h = read_smart_health("/dev/bib-io-no-such-device");
+        assert_eq!(h.status, SmartStatus::Unknown);
+        assert!(!h.recommend_image_first);
+    }
+}

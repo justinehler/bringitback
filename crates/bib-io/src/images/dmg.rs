@@ -1,0 +1,426 @@
+//! Apple Universal Disk Image Format (UDIF) `.dmg` images: `UDZO`, `UDBZ`, `ULFO`,
+//! `UDCO`, `UDRO`, `UDRW` and friends.
+//!
+//! A UDIF image ends with a 512-byte big-endian `koly` trailer that locates an XML
+//! property list. Its `resource-fork` → `blkx` array holds one `mish` block table per
+//! partition; each table lists chunks mapping a run of 512-byte sectors to a compressed
+//! byte range of the data fork:
+//!
+//! | type         | meaning                                   |
+//! |--------------|-------------------------------------------|
+//! | `0x00000000` | zero fill                                 |
+//! | `0x00000001` | raw (uncompressed) bytes                  |
+//! | `0x00000002` | ignored / free space (reads as zeros)     |
+//! | `0x80000004` | ADC                                       |
+//! | `0x80000005` | zlib                                      |
+//! | `0x80000006` | bzip2                                     |
+//! | `0x80000007` | LZFSE                                     |
+//! | `0x80000008` | LZMA (not supported: clean error on read) |
+//! | `0x7FFFFFFE` | comment (no data)                         |
+//! | `0xFFFFFFFF` | terminator                                |
+//!
+//! Compressed chunks are decoded on demand and kept in a small LRU cache. Sectors no
+//! chunk covers read as zeros. Encrypted (`encrcdsa`) and segmented images are rejected.
+
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::Arc;
+
+use super::codec;
+use super::util::{
+    add, be_u32, be_u64, corrupt, mul, read_head, read_vec, sub, unsupported, Lru, MAX_TABLE_BYTES,
+    MAX_UNIT_BYTES,
+};
+use crate::{BlockDevice, FileBlockDevice, Result};
+
+const SECTOR: u64 = 512;
+
+/// How the bytes of one chunk are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmgChunkKind {
+    /// All zeros (`0x00000000`).
+    Zero,
+    /// Stored uncompressed (`0x00000001`).
+    Raw,
+    /// Free space, reads as zeros (`0x00000002`).
+    Ignored,
+    /// Apple Data Compression (`0x80000004`).
+    Adc,
+    /// zlib (`0x80000005`).
+    Zlib,
+    /// bzip2 (`0x80000006`).
+    Bzip2,
+    /// LZFSE (`0x80000007`).
+    Lzfse,
+    /// LZMA (`0x80000008`): recognized, not decodable.
+    Lzma,
+}
+
+impl DmgChunkKind {
+    fn from_raw(t: u32) -> Result<Option<Self>> {
+        Ok(Some(match t {
+            0x0000_0000 => Self::Zero,
+            0x0000_0001 => Self::Raw,
+            0x0000_0002 => Self::Ignored,
+            0x8000_0004 => Self::Adc,
+            0x8000_0005 => Self::Zlib,
+            0x8000_0006 => Self::Bzip2,
+            0x8000_0007 => Self::Lzfse,
+            0x8000_0008 => Self::Lzma,
+            0x7FFF_FFFE | 0xFFFF_FFFF => return Ok(None),
+            other => return Err(unsupported(format!("DMG chunk type {other:#010x}"))),
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Chunk {
+    kind: DmgChunkKind,
+    /// Virtual byte range.
+    start: u64,
+    len: u64,
+    /// Source byte range in the image file.
+    src: u64,
+    src_len: u64,
+}
+
+/// The fields of the `koly` trailer the reader uses.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Koly {
+    data_fork_offset: u64,
+    segment_count: u32,
+    xml_offset: u64,
+    xml_length: u64,
+    sector_count: u64,
+}
+
+pub(crate) fn parse_koly(b: &[u8]) -> Result<Koly> {
+    if !b.starts_with(b"koly") {
+        return Err(corrupt("DMG trailer signature `koly` not found"));
+    }
+    Ok(Koly {
+        data_fork_offset: be_u64(b, 24)?,
+        segment_count: be_u32(b, 60)?,
+        xml_offset: be_u64(b, 216)?,
+        xml_length: be_u64(b, 224)?,
+        sector_count: be_u64(b, 492)?,
+    })
+}
+
+/// Parses one `mish` block table, appending its chunks.
+fn parse_mish(m: &[u8], data_fork: u64, out: &mut Vec<Chunk>) -> Result<()> {
+    if !m.starts_with(b"mish") {
+        return Err(corrupt("DMG block table signature `mish` not found"));
+    }
+    let first_sector = be_u64(m, 8)?;
+    let data_offset = be_u64(m, 24)?;
+    let count = be_u32(m, 200)? as usize;
+    let base = add(data_fork, data_offset)?;
+    for i in 0..count {
+        let c = sub(m, 204 + i * 40, 40)?;
+        let Some(kind) = DmgChunkKind::from_raw(be_u32(c, 0)?)? else {
+            continue;
+        };
+        let sector = add(first_sector, be_u64(c, 8)?)?;
+        let sectors = be_u64(c, 16)?;
+        if sectors == 0 {
+            continue;
+        }
+        let len = mul(sectors, SECTOR)?;
+        let compressed = !matches!(
+            kind,
+            DmgChunkKind::Zero | DmgChunkKind::Raw | DmgChunkKind::Ignored
+        );
+        if compressed && len > MAX_UNIT_BYTES {
+            return Err(corrupt(format!(
+                "DMG chunk of {len} bytes exceeds the limit"
+            )));
+        }
+        out.push(Chunk {
+            kind,
+            start: mul(sector, SECTOR)?,
+            len,
+            src: add(base, be_u64(c, 24)?)?,
+            src_len: be_u64(c, 32)?,
+        });
+    }
+    Ok(())
+}
+
+/// Extracts every `blkx` table from the XML property list.
+fn blkx_tables(xml: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let plist = plist::Value::from_reader_xml(Cursor::new(xml))
+        .map_err(|e| corrupt(format!("DMG property list: {e}")))?;
+    let blkx = plist
+        .as_dictionary()
+        .and_then(|d| d.get("resource-fork"))
+        .and_then(plist::Value::as_dictionary)
+        .and_then(|d| d.get("blkx"))
+        .and_then(plist::Value::as_array)
+        .ok_or_else(|| corrupt("DMG property list has no resource-fork/blkx array"))?;
+    Ok(blkx
+        .iter()
+        .filter_map(|v| {
+            v.as_dictionary()?
+                .get("Data")?
+                .as_data()
+                .map(<[u8]>::to_vec)
+        })
+        .collect())
+}
+
+/// A read-only view of the disk inside a UDIF `.dmg`.
+pub struct DmgBlockDevice {
+    inner: Arc<dyn BlockDevice>,
+    size: u64,
+    chunks: Vec<Chunk>,
+    cache: Lru<Vec<u8>>,
+}
+
+impl std::fmt::Debug for DmgBlockDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmgBlockDevice")
+            .field("size", &self.size)
+            .field("chunks", &self.chunks.len())
+            .finish()
+    }
+}
+
+impl DmgBlockDevice {
+    /// Opens a `.dmg` file read-only.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::new(Arc::new(FileBlockDevice::open(path)?))
+    }
+
+    /// Parses a UDIF image held by `inner`.
+    pub fn new(inner: Arc<dyn BlockDevice>) -> Result<Self> {
+        let len = inner.len();
+        let head: [u8; 8] = read_head(inner.as_ref(), 0)?;
+        if &head == b"encrcdsa" {
+            return Err(unsupported("encrypted DMG images are not supported"));
+        }
+        if len < 512 {
+            return Err(corrupt("image too small for a DMG trailer"));
+        }
+        let trailer: [u8; 512] = read_head(inner.as_ref(), len - 512)?;
+        let koly = parse_koly(&trailer)?;
+        if koly.segment_count > 1 {
+            return Err(unsupported(
+                "segmented DMG images (.dmgpart) are not supported",
+            ));
+        }
+        if koly.xml_offset == 0 || koly.xml_length == 0 {
+            return Err(unsupported(
+                "DMG without an XML property list (legacy resource fork) is not supported",
+            ));
+        }
+        let xml = read_vec(
+            inner.as_ref(),
+            koly.xml_offset,
+            koly.xml_length,
+            MAX_TABLE_BYTES,
+            "DMG property list",
+        )?;
+        let mut chunks = Vec::new();
+        for table in blkx_tables(&xml)? {
+            parse_mish(&table, koly.data_fork_offset, &mut chunks)?;
+        }
+        chunks.sort_by_key(|c| c.start);
+        let end = chunks
+            .iter()
+            .map(|c| c.start.saturating_add(c.len))
+            .max()
+            .unwrap_or(0);
+        let size = mul(koly.sector_count, SECTOR)?.max(end);
+        Ok(Self {
+            inner,
+            size,
+            chunks,
+            cache: Lru::new(8),
+        })
+    }
+
+    /// Number of data chunks (comments and terminators excluded).
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// The distinct chunk encodings used by this image.
+    pub fn chunk_kinds(&self) -> Vec<DmgChunkKind> {
+        let mut kinds: Vec<DmgChunkKind> = Vec::new();
+        for c in &self.chunks {
+            if !kinds.contains(&c.kind) {
+                kinds.push(c.kind);
+            }
+        }
+        kinds
+    }
+
+    fn decode(&self, index: usize, chunk: &Chunk) -> Result<Arc<Vec<u8>>> {
+        self.cache.get_or_load(index as u64, || {
+            let src = read_vec(
+                self.inner.as_ref(),
+                chunk.src,
+                chunk.src_len,
+                MAX_UNIT_BYTES * 2,
+                "DMG compressed chunk",
+            )?;
+            let want = usize::try_from(chunk.len).map_err(|_| corrupt("DMG chunk too large"))?;
+            let out = match chunk.kind {
+                DmgChunkKind::Adc => codec::adc::decode(&src, want)?,
+                DmgChunkKind::Zlib => {
+                    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&src, want)
+                        .map_err(|e| corrupt(format!("DMG zlib chunk: {e}")))?
+                }
+                DmgChunkKind::Bzip2 => codec::bzip2::decode(&src, want)?,
+                DmgChunkKind::Lzfse => codec::lzfse::decode(&src, want)?,
+                DmgChunkKind::Lzma => {
+                    return Err(unsupported(
+                        "LZMA-compressed DMG chunks (ULMO) are not supported",
+                    ))
+                }
+                DmgChunkKind::Zero | DmgChunkKind::Raw | DmgChunkKind::Ignored => {
+                    return Err(corrupt("DMG chunk is not compressed"))
+                }
+            };
+            if out.len() != want {
+                return Err(corrupt(format!(
+                    "DMG {:?} chunk expanded to {} bytes, expected {want}",
+                    chunk.kind,
+                    out.len()
+                )));
+            }
+            Ok(out)
+        })
+    }
+}
+
+impl BlockDevice for DmgBlockDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if offset >= self.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = usize::try_from((buf.len() as u64).min(self.size - offset)).unwrap_or(buf.len());
+        let mut done = 0usize;
+        while done < n {
+            let pos = offset + done as u64;
+            let idx = self.chunks.partition_point(|c| c.start <= pos);
+            let covering = idx
+                .checked_sub(1)
+                .and_then(|i| Some((i, self.chunks.get(i)?)))
+                .filter(|(_, c)| pos < c.start.saturating_add(c.len));
+            let remaining = (n - done) as u64;
+            let (take, chunk) = match covering {
+                Some((i, c)) => ((c.start + c.len - pos).min(remaining), Some((i, c))),
+                None => {
+                    // A gap: zeros up to the next chunk.
+                    let next = self.chunks.get(idx).map_or(u64::MAX, |c| c.start);
+                    ((next - pos).min(remaining), None)
+                }
+            };
+            let take = usize::try_from(take).unwrap_or(n - done);
+            let dst = buf
+                .get_mut(done..done + take)
+                .ok_or_else(|| corrupt("DMG read split"))?;
+            match chunk {
+                None => dst.fill(0),
+                Some((i, c)) => {
+                    let within = pos - c.start;
+                    match c.kind {
+                        DmgChunkKind::Zero | DmgChunkKind::Ignored => dst.fill(0),
+                        DmgChunkKind::Raw => {
+                            self.inner.read_exact_at(add(c.src, within)?, dst)?;
+                        }
+                        _ => {
+                            let data = self.decode(i, c)?;
+                            super::util::copy_padded(&data, within, dst);
+                        }
+                    }
+                }
+            }
+            done += take;
+        }
+        Ok(n)
+    }
+
+    fn len(&self) -> u64 {
+        self.size
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::images::testgen::{self, assert_reads_match, mem, pattern, DmgPart};
+
+    fn sample() -> (Vec<u8>, Vec<DmgPart>) {
+        // 6 chunks of 8 sectors each plus a 4-sector gap at the end.
+        let mut data = pattern(512 * 52);
+        let parts = vec![
+            DmgPart::Raw,
+            DmgPart::Zero,
+            DmgPart::Zlib,
+            DmgPart::Adc,
+            DmgPart::Ignored,
+            DmgPart::Lzfse,
+        ];
+        data[512 * 8..512 * 16].fill(0);
+        data[512 * 32..512 * 40].fill(0);
+        data[512 * 48..].fill(0);
+        (data, parts)
+    }
+
+    #[test]
+    fn every_chunk_kind_round_trips() {
+        let (data, parts) = sample();
+        let img = testgen::dmg(&data, 8, &parts, 48);
+        let dev = DmgBlockDevice::new(mem(img)).unwrap();
+        assert_eq!(dev.len(), data.len() as u64);
+        assert_eq!(dev.chunk_count(), 6);
+        assert!(dev.chunk_kinds().contains(&DmgChunkKind::Adc));
+        assert_reads_match(&dev, &data);
+    }
+
+    #[test]
+    fn bzip2_chunks() {
+        let data = crate::images::codec::bzip2::tests::sample_input();
+        let sectors = (data.len() / 512) as u64;
+        let img = testgen::dmg(&data, sectors, &[DmgPart::Bzip2], sectors);
+        let dev = DmgBlockDevice::new(mem(img)).unwrap();
+        assert_eq!(dev.chunk_kinds(), vec![DmgChunkKind::Bzip2]);
+        assert_reads_match(&dev, &data);
+    }
+
+    #[test]
+    fn damaged_images_fail_cleanly() {
+        let (data, parts) = sample();
+        let img = testgen::dmg(&data, 8, &parts, 48);
+        // No trailer.
+        assert!(DmgBlockDevice::new(mem(img[..img.len() - 1].to_vec())).is_err());
+        // Encrypted.
+        let mut enc = img.clone();
+        enc[..8].copy_from_slice(b"encrcdsa");
+        assert_eq!(
+            DmgBlockDevice::new(mem(enc)).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        // Corrupted compressed payloads: reads fail, nothing panics.
+        let mut bad = img.clone();
+        for b in bad[512 * 8 + 10..512 * 8 + 200].iter_mut() {
+            *b = b.wrapping_mul(31).wrapping_add(7);
+        }
+        if let Ok(dev) = DmgBlockDevice::new(mem(bad)) {
+            let _ = dev.read_at(0, &mut vec![0u8; data.len()]);
+        }
+        // Damaged XML.
+        let koly_at = img.len() - 512;
+        let xml_off = u64::from_be_bytes(img[koly_at + 216..koly_at + 224].try_into().unwrap());
+        let mut xml_bad = img.clone();
+        xml_bad[xml_off as usize..xml_off as usize + 16].fill(b'!');
+        assert!(DmgBlockDevice::new(mem(xml_bad)).is_err());
+        for cut in [0usize, 511, 512, 4096, img.len() / 2] {
+            assert!(DmgBlockDevice::new(mem(img[..cut].to_vec())).is_err());
+        }
+    }
+}

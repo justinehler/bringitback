@@ -149,6 +149,10 @@ dependencies = [
 name = "bib-io"
 version = "0.1.0"
 dependencies = [
+ "lzfse_rust",
+ "miniz_oxide",
+ "plist",
+ "ruzstd",
  "serde",
  "serde_json",
 ]

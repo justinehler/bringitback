@@ -1,0 +1,70 @@
+{
+  "json_format_version": [
+    1,
+    0
+  ],
+  "smartctl": {
+    "version": [
+      7,
+      4
+    ],
+    "pre_release": false,
+    "svn_revision": "5530",
+    "platform_info": "x86_64-linux-6.8.0-45-generic",
+    "build_info": "(local build)",
+    "argv": [
+      "smartctl",
+      "-j",
+      "-H",
+      "-A",
+      "/dev/nvme1"
+    ],
+    "drive_database_version": {
+      "string": "7.3/5528"
+    },
+    "exit_status": 0
+  },
+  "local_time": {
+    "time_t": 1764770000,
+    "asctime": "Wed Dec  3 12:33:20 2025 UTC"
+  },
+  "device": {
+    "name": "/dev/nvme1",
+    "info_name": "/dev/nvme1",
+    "type": "nvme",
+    "protocol": "NVMe"
+  },
+  "model_name": "INTEL SSDPEKNW010T8",
+  "serial_number": "BTNH000000001P0B",
+  "firmware_version": "004C",
+  "smart_support": {
+    "available": true,
+    "enabled": true
+  },
+  "smart_status": {
+    "passed": true,
+    "nvme": {
+      "value": 0
+    }
+  },
+  "nvme_smart_health_information_log": {
+    "critical_warning": 0,
+    "temperature": 41,
+    "available_spare": 100,
+    "available_spare_threshold": 10,
+    "percentage_used": 97,
+    "data_units_read": 123,
+    "data_units_written": 456,
+    "power_cycles": 300,
+    "power_on_hours": 19876,
+    "unsafe_shutdowns": 12,
+    "media_errors": 12,
+    "num_err_log_entries": 40
+  },
+  "temperature": {
+    "current": 41
+  },
+  "power_on_time": {
+    "hours": 19876
+  }
+}
