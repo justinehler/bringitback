@@ -64,6 +64,7 @@ pub fn fs_kind(k: EngineFs) -> FilesystemKind {
         EngineFs::Ext2 | EngineFs::Ext3 | EngineFs::Ext4 => FilesystemKind::Ext4,
         EngineFs::Btrfs => FilesystemKind::Btrfs,
         EngineFs::Xfs => FilesystemKind::Xfs,
+        EngineFs::Zfs => FilesystemKind::Zfs,
         _ => FilesystemKind::Unknown,
     }
 }
@@ -87,6 +88,8 @@ pub fn fs_from_os_name(name: &str) -> FilesystemKind {
         FilesystemKind::Btrfs
     } else if n.contains("xfs") {
         FilesystemKind::Xfs
+    } else if n.contains("zfs") {
+        FilesystemKind::Zfs
     } else {
         FilesystemKind::Unknown
     }
@@ -491,9 +494,21 @@ pub fn file_category(e: &SessionEntry) -> FileCategory {
 }
 
 /// What the preview pane can show for an extension (the webview decodes the media).
+/// `true` when `ext` is a camera RAW format whose embedded JPEG preview can be
+/// extracted via `bib_carver::raw_thumb`.
+pub fn is_camera_raw(ext: Option<&str>) -> bool {
+    matches!(
+        ext.unwrap_or_default(),
+        "cr2" | "cr3" | "nef" | "nrw" | "arw" | "dng" | "orf" | "pef" | "rw2" | "raf"
+    )
+}
+
 pub fn preview_kind(kind: EntryKind, ext: Option<&str>) -> PreviewKind {
     if kind != EntryKind::File {
         return PreviewKind::None;
+    }
+    if is_camera_raw(ext) {
+        return PreviewKind::Image;
     }
     match ext.unwrap_or_default() {
         "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "gif" | "webp" | "bmp" | "svg" | "ico"
@@ -757,6 +772,15 @@ pub fn fs_meta(e: &SessionEntry, d: &EntryDetails, vol: VolumeCtx, parent_inode:
             parent_inode,
             ag_number: u64_of(m, "ag").and_then(|v| u32::try_from(v).ok()),
         },
+        EngineFs::Zfs => FsMeta::Zfs {
+            object: u64_of(m, "object").unwrap_or(inode),
+            dataset: m
+                .get("dataset")
+                .and_then(Value::as_str)
+                .unwrap_or("root")
+                .to_string(),
+            txg: u64_of(m, "txg").unwrap_or(0),
+        },
         _ => FsMeta::Raw {
             signature: "metadata".into(),
             offset: 0,
@@ -875,6 +899,7 @@ mod tests {
         assert_eq!(fs_from_os_name("NTFS"), FilesystemKind::Ntfs);
         assert_eq!(fs_from_os_name("btrfs"), FilesystemKind::Btrfs);
         assert_eq!(fs_from_os_name("xfs"), FilesystemKind::Xfs);
+        assert_eq!(fs_from_os_name("zfs_member"), FilesystemKind::Zfs);
         assert_eq!(fs_from_os_name("swap"), FilesystemKind::Unknown);
     }
 }

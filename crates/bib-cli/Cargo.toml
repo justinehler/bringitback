@@ -13,6 +13,7 @@ name = "bib"
 path = "src/main.rs"
 
 [dependencies]
+bib-carver.workspace = true
 bib-engine.workspace = true
 bib-fs.workspace = true
 bib-io.workspace = true

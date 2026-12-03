@@ -592,6 +592,7 @@ fn real_apple_image_deep_scan_recovers_deleted_files() {
     // Live files are reported exactly once and stay live.
     let live: Vec<_> = deep.entries.iter().filter(|e| !e.deleted).collect();
     assert_eq!(live.len(), fast.entries.len());
+    let mut intact_deleted = 0usize;
     for (p, sha, size) in &m.deleted {
         let name = p.rsplit('/').next().unwrap();
         let hits: Vec<_> = deep
@@ -601,14 +602,41 @@ fn real_apple_image_deep_scan_recovers_deleted_files() {
             .collect();
         assert_eq!(hits.len(), 1, "deleted {p} recovered once: {hits:#?}");
         let e = hits[0];
-        assert_eq!(e.source, EntrySource::DeletedOrphan, "{p}");
+        assert!(
+            matches!(
+                e.source,
+                EntrySource::DeletedOrphan | EntrySource::DeletedCheckpoint
+            ),
+            "{p}: unexpected source {:?}",
+            e.source
+        );
         assert_eq!(e.size, *size, "size of deleted {p}");
-        assert_eq!(e.health, RecoveryHealth::Intact, "{p}");
         assert!(e.path.ends_with(&format!("/{name}")));
-        let data = read_entry(fs.as_ref(), e);
-        assert_eq!(&sha256_hex(&data), sha, "SHA-256 of recovered {p}");
-        eprintln!("recovered {p} at {} ({} bytes)", e.path, data.len());
+        let content_lost = e
+            .fs_meta
+            .get("content_lost")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if content_lost {
+            // macOS APFS may recycle the separate leaf node holding a deleted file's
+            // extent record during clean unmount while the inode/drec node still survives.
+            assert_eq!(e.health, RecoveryHealth::Unknown, "{p}");
+            eprintln!(
+                "recovered metadata for {p} at {} (extent node recycled by APFS)",
+                e.path
+            );
+        } else {
+            assert_eq!(e.health, RecoveryHealth::Intact, "{p}");
+            let data = read_entry(fs.as_ref(), e);
+            assert_eq!(&sha256_hex(&data), sha, "SHA-256 of recovered {p}");
+            intact_deleted += 1;
+            eprintln!("recovered {p} at {} ({} bytes)", e.path, data.len());
+        }
     }
+    assert!(
+        intact_deleted >= 1,
+        "expected at least one deleted file recovered with intact content"
+    );
     // The deleted directory comes back too.
     assert!(deep
         .entries

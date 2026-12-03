@@ -6,7 +6,7 @@
  * exact up to 2^53 bytes (8 PiB), which covers every device we can address.
  */
 
-export type FilesystemKind = "apfs" | "hfsplus" | "ntfs" | "exfat" | "fat32" | "ext4" | "btrfs" | "xfs" | "unknown";
+export type FilesystemKind = "apfs" | "hfsplus" | "ntfs" | "exfat" | "fat32" | "ext4" | "btrfs" | "xfs" | "zfs" | "unknown";
 
 export type MediaKind = "ssd" | "hdd" | "flash" | "image";
 export type BusKind = "usb" | "thunderbolt" | "nvme" | "sata" | "sd" | "image";
@@ -158,6 +158,7 @@ export type FsMeta =
   | { fs: "ext4"; inode: number; parentInode: number; generation: number; extentsFlag: boolean }
   | { fs: "btrfs"; inode: number; subvolume: string; generation: number }
   | { fs: "xfs"; inode: number; parentInode: number; agNumber?: number }
+  | { fs: "zfs"; object: number; dataset: string; txg: number }
   | { fs: "raw"; signature: string; offset: number };
 
 export type ContentStatus = "verified" | "headerMismatch" | "zeroedTrim" | "unreadable";

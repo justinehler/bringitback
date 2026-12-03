@@ -503,6 +503,142 @@ pub struct StreamInfo {
     pub size: u64,
     pub mime: &'static str,
     pub preview: PreviewKind,
+    pub is_raw_image: bool,
+}
+
+/// Adapts a single recovered entry to `bib_carver::ReadAt` so RAW thumbnail
+/// extraction, Archive Peek and SQLite deleted-record carving stream straight
+/// from the source without copying the file to disk.
+struct EntryReadAt<'a> {
+    ctx: &'a RecoveryContext,
+    id: i64,
+    size: u64,
+}
+
+impl bib_carver::ReadAt for EntryReadAt<'_> {
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if offset >= self.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = usize::try_from(self.size - offset)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let data = self
+            .ctx
+            .read_entry_range(self.id, offset, want)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let n = data.len().min(buf.len());
+        if let (Some(dst), Some(src)) = (buf.get_mut(..n), data.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        Ok(n)
+    }
+}
+
+fn format_sqlite_value(v: &bib_carver::sqlite_carve::SqliteValue) -> String {
+    use bib_carver::sqlite_carve::SqliteValue;
+    match v {
+        SqliteValue::Null => "NULL".into(),
+        SqliteValue::Integer(n) => n.to_string(),
+        SqliteValue::Real(x) => format!("{x}"),
+        SqliteValue::Text(s) => {
+            let clean: String = s.chars().take(120).collect();
+            if s.chars().count() > 120 {
+                format!("{clean:?}…")
+            } else {
+                format!("{clean:?}")
+            }
+        }
+        SqliteValue::Blob(b) => format!("<blob {} B>", b.len()),
+    }
+}
+
+fn format_archive_preview(summary: &bib_carver::archive_peek::ArchiveSummary) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} archive · {} entries ({} uncompressed){}\n",
+        summary.kind.extension().to_ascii_uppercase(),
+        summary.total_entries,
+        bib_engine::format_bytes(summary.total_uncompressed_size()),
+        if summary.recovered_from_local_headers {
+            " · rebuilt from local headers"
+        } else {
+            ""
+        }
+    );
+    for e in &summary.entries {
+        if e.is_dir {
+            let _ = writeln!(out, "{:>10}  {}/", "dir", e.name.trim_end_matches('/'));
+        } else {
+            let _ = writeln!(
+                out,
+                "{:>10}  {}",
+                bib_engine::format_bytes(e.uncompressed_size),
+                e.name
+            );
+        }
+    }
+    if summary.truncated {
+        let _ = writeln!(
+            out,
+            "\n… showing first {} of {} entries",
+            summary.entries.len(),
+            summary.total_entries
+        );
+    }
+    out
+}
+
+fn format_sqlite_preview(res: &bib_carver::sqlite_carve::SqliteCarveResult) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "SQLite 3 database · {} byte pages · {} tables · {} deleted rows recovered\n",
+        res.page_size,
+        res.tables.len(),
+        res.records.len()
+    );
+    if !res.tables.is_empty() {
+        let _ = writeln!(out, "Tables:");
+        for t in res.tables.iter().take(30) {
+            let _ = writeln!(out, "  {} ({})", t.name, t.columns.join(", "));
+        }
+        let _ = writeln!(out);
+    }
+    if res.records.is_empty() {
+        let _ = writeln!(
+            out,
+            "No deleted rows found in freeblocks or freelist pages."
+        );
+    } else {
+        let _ = writeln!(out, "Recovered deleted rows:");
+        for r in &res.records {
+            let vals: Vec<String> = r.values.iter().map(format_sqlite_value).collect();
+            let rowid = r.rowid.map(|id| format!(" rowid={id}")).unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  [{} · page {}{rowid}] {}",
+                r.table_name,
+                r.page_num,
+                vals.join(" | ")
+            );
+        }
+        if res.truncated {
+            let _ = writeln!(
+                out,
+                "\n… showing first {} recovered rows",
+                res.records.len()
+            );
+        }
+    }
+    out
 }
 
 impl Backend {
@@ -898,6 +1034,7 @@ impl Backend {
             history_id: None,
             stop_flag: Arc::clone(stop),
             carve_text: false,
+            ..ScanConfig::default()
         };
         let scanner = Scanner::new(self.inner.registry.clone());
         let summary = scanner.run(&source, &config, &mut session, &mut |ev| {
@@ -1491,6 +1628,7 @@ impl Backend {
             history_id: Some(point.id.clone()),
             stop_flag: Arc::new(AtomicBool::new(false)),
             carve_text: false,
+            ..ScanConfig::default()
         };
         Scanner::new(self.inner.registry.clone()).run(
             &source,
@@ -1559,10 +1697,41 @@ impl Backend {
                 "Only files can be streamed.".into(),
             ));
         }
+        let is_raw_image = convert::is_camera_raw(e.extension.as_deref());
         Ok(StreamInfo {
             size: e.size,
-            mime: convert::mime_type(e.extension.as_deref()),
+            mime: if is_raw_image {
+                "image/jpeg"
+            } else {
+                convert::mime_type(e.extension.as_deref())
+            },
             preview: preview_kind(e.kind, e.extension.as_deref()),
+            is_raw_image,
+        })
+    }
+
+    /// Extracts the largest embedded JPEG preview from a camera RAW entry.
+    pub fn read_raw_preview_jpeg(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+    ) -> BridgeResult<Option<Vec<u8>>> {
+        let (h, view, id) = self.entry_view(session_id, entry_id)?;
+        let creds = h.creds();
+        view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
+            let e = ctx
+                .session()
+                .get_entry(id)?
+                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))?;
+            if !convert::is_camera_raw(e.extension.as_deref()) {
+                return Ok(None);
+            }
+            let reader = EntryReadAt {
+                ctx,
+                id,
+                size: e.size,
+            };
+            Ok(bib_carver::raw_thumb::extract_raw_preview(&reader, 16 << 20).map(|p| p.jpeg_bytes))
         })
     }
 
@@ -1638,6 +1807,30 @@ impl Backend {
             |len: u64| read(0, usize::try_from(e.size.min(len)).unwrap_or(0)).unwrap_or_default();
         match kind {
             PreviewKind::Image => {
+                if convert::is_camera_raw(Some(&ext)) {
+                    let reader = EntryReadAt {
+                        ctx,
+                        id: e.id,
+                        size: e.size,
+                    };
+                    if let Some(raw) = bib_carver::raw_thumb::extract_raw_preview(&reader, 16 << 20)
+                    {
+                        return PreviewPayload::Image {
+                            url: url("file"),
+                            width: raw.width.unwrap_or(0),
+                            height: raw.height.unwrap_or(0),
+                            format: format!("{} RAW", raw.source_format),
+                            exif: None,
+                            damaged_from_row: None,
+                        };
+                    }
+                    return PreviewPayload::None {
+                        reason: format!(
+                            "No embedded JPEG preview was found in this .{} RAW file. Recover it to open it.",
+                            ext.to_ascii_uppercase()
+                        ),
+                    };
+                }
                 let h = head(256 * 1024);
                 let (width, height, format) = media::image_info(&h)
                     .map(|(w, h, f)| (w, h, f.to_string()))
@@ -1719,16 +1912,55 @@ impl Backend {
                     damaged: Vec::new(),
                 }
             }
-            PreviewKind::None => PreviewPayload::None {
-                reason: if ext.is_empty() {
-                    "There's no built-in preview for this file. Recover it to open it.".into()
-                } else {
-                    format!(
-                        "There's no built-in preview for .{ext} files. Recover it to open it \
-                         with its app."
-                    )
-                },
-            },
+            PreviewKind::None => {
+                let reader = EntryReadAt {
+                    ctx,
+                    id: e.id,
+                    size: e.size,
+                };
+                if matches!(
+                    ext.as_str(),
+                    "zip"
+                        | "docx"
+                        | "xlsx"
+                        | "pptx"
+                        | "pages"
+                        | "numbers"
+                        | "key"
+                        | "epub"
+                        | "tar"
+                        | "tgz"
+                        | "gz"
+                ) {
+                    if let Ok(summary) = bib_carver::archive_peek::peek_archive(&reader, 500) {
+                        return PreviewPayload::Text {
+                            language: TextLanguage::Plain,
+                            text: format_archive_preview(&summary),
+                            truncated: summary.truncated,
+                        };
+                    }
+                }
+                if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db") {
+                    let res = bib_carver::sqlite_carve::carve_sqlite_deleted(&reader, None, 200);
+                    if res.page_size > 0 {
+                        return PreviewPayload::Text {
+                            language: TextLanguage::Plain,
+                            text: format_sqlite_preview(&res),
+                            truncated: res.truncated,
+                        };
+                    }
+                }
+                PreviewPayload::None {
+                    reason: if ext.is_empty() {
+                        "There's no built-in preview for this file. Recover it to open it.".into()
+                    } else {
+                        format!(
+                            "There's no built-in preview for .{ext} files. Recover it to open it \
+                             with its app."
+                        )
+                    },
+                }
+            }
         }
     }
 

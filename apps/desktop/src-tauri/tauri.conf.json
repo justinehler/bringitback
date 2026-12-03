@@ -51,7 +51,7 @@
     ],
     "category": "Utility",
     "shortDescription": "Free, open-source file and partition recovery",
-    "longDescription": "BringItBack finds deleted files, lost partitions and formatted photos on APFS, HFS+, NTFS, exFAT, ext4 and Btrfs drives, previews them, and recovers them safely to another drive.",
+    "longDescription": "BringItBack finds deleted files, lost partitions and formatted photos on APFS, HFS+, NTFS, exFAT, FAT, ext2/3/4, Btrfs, XFS and ZFS drives, previews them, and recovers them safely to another drive.",
     "copyright": "Copyright © 2026 Justin Ehler. MIT License.",
     "publisher": "Justin Ehler",
     "macOS": {

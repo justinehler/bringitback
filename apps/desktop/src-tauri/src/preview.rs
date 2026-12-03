@@ -228,6 +228,22 @@ pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
         Ok(i) => i,
         Err(e) => return text(404, &e.to_string()),
     };
+    if info.is_raw_image {
+        return match backend.read_raw_preview_jpeg(session, entry) {
+            Ok(Some(jpeg)) => {
+                let mut headers = base_headers();
+                headers.push(("Content-Type", "image/jpeg".into()));
+                headers.push(("Content-Length", jpeg.len().to_string()));
+                PreviewResponse {
+                    status: 200,
+                    headers,
+                    body: if head_only { Vec::new() } else { jpeg },
+                }
+            }
+            Ok(None) => text(404, "No embedded preview in this RAW file"),
+            Err(e) => text(404, &e.to_string()),
+        };
+    }
     if thumb {
         match info.preview {
             // The webview scales the original; small enough for a grid cell.

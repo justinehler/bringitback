@@ -163,8 +163,8 @@ pub fn carve_sqlite_deleted(
         }
     }
     let latest: HashSet<u64> = c.file.wal_latest.values().copied().collect();
-    for i in 0..c.file.wal_frames.len() {
-        let (pg, off) = c.file.wal_frames[i];
+    let wal_frames = c.file.wal_frames.clone();
+    for (pg, off) in wal_frames {
         if latest.contains(&off) {
             continue;
         }

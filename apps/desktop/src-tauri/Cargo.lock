@@ -252,6 +252,7 @@ version = "0.1.0"
 dependencies = [
  "bib-io",
  "memchr",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -269,6 +270,7 @@ dependencies = [
  "fs-hfsplus",
  "fs-ntfs",
  "fs-xfs",
+ "fs-zfs",
  "plist",
  "rusqlite",
  "serde",
@@ -1237,6 +1239,18 @@ dependencies = [
  "bib-fs",
  "bib-io",
  "serde_json",
+]
+
+[[package]]
+name = "fs-zfs"
+version = "0.1.0"
+dependencies = [
+ "bib-fs",
+ "bib-io",
+ "miniz_oxide 0.8.9",
+ "ruzstd",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

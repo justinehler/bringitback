@@ -132,15 +132,30 @@ jobs:
         working-directory: ${{ env.DESKTOP_DIR }}
         env:
           # Optional signing / notarization (set as repository secrets when available).
+          # Supports App Store Connect API key (APPLE_API_KEY + APPLE_API_ISSUER + APPLE_API_KEY_P8)
+          # or Apple ID app-specific password (APPLE_ID + APPLE_PASSWORD + APPLE_TEAM_ID).
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          if [[ -n "${APPLE_API_KEY_P8:-}" ]]; then
+            key_path="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY:-notary}.p8"
+            if printf '%s' "$APPLE_API_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+              printf '%s\n' "$APPLE_API_KEY_P8" > "$key_path"
+            else
+              (printf '%s' "$APPLE_API_KEY_P8" | base64 --decode 2>/dev/null || printf '%s' "$APPLE_API_KEY_P8" | base64 -D) > "$key_path"
+            fi
+            chmod 600 "$key_path"
+            export APPLE_API_KEY_PATH="$key_path"
+          fi
           pnpm install --frozen-lockfile
           pnpm exec tauri build --target "${{ matrix.tauri_target }}" --bundles "${{ matrix.tauri_bundles }}"
 

@@ -141,6 +141,8 @@ pub struct ScanConfig {
     pub stop_flag: Arc<AtomicBool>,
     /// Also carve plain text (noisy; off by default).
     pub carve_text: bool,
+    /// Optional user-defined carving rules (TOML) applied during carving passes.
+    pub custom_rules: Vec<bib_carver::custom_rules::CompiledRule>,
 }
 
 impl Default for ScanConfig {
@@ -152,6 +154,7 @@ impl Default for ScanConfig {
             history_id: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
             carve_text: false,
+            custom_rules: Vec::new(),
         }
     }
 }
@@ -667,6 +670,7 @@ impl Scanner {
                     block_size,
                     start_offset: carve_start,
                     stop_flag: Arc::clone(&stop),
+                    custom_rules: config.custom_rules.clone(),
                     ..CarveConfig::default()
                 };
                 if config.carve_text {

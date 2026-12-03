@@ -18,6 +18,7 @@ pub enum FilesystemKind {
     Ext4,
     Btrfs,
     Xfs,
+    Zfs,
     Unknown,
 }
 
@@ -383,6 +384,11 @@ pub enum FsMeta {
         parent_inode: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         ag_number: Option<u32>,
+    },
+    Zfs {
+        object: u64,
+        dataset: String,
+        txg: u64,
     },
     Raw {
         signature: String,

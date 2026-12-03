@@ -102,7 +102,7 @@ diagnostics() { # diagnostics <device> <mountpoint>
 # Unencrypted fixture
 # ---------------------------------------------------------------------------------------
 make_basic() {
-  local NAME="apfs-real-basic" VOLNAME="BringItBackTest" SIZE="32m"
+  local NAME="apfs-real-basic" VOLNAME="BringItBackTest" SIZE="64m"
   local MNT="$WORK/mnt-basic"
   mkdir -p "$MNT"
 

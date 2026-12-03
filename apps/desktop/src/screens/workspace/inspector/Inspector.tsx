@@ -183,6 +183,12 @@ function metaRows(m: FsMeta): Array<[string, string]> {
         ["Parent inode", m.parentInode.toLocaleString("en-US")],
         ...(m.agNumber !== undefined ? ([["Allocation group", String(m.agNumber)]] as Array<[string, string]>) : []),
       ];
+    case "zfs":
+      return [
+        ["Object ID", m.object.toLocaleString("en-US")],
+        ["Dataset", m.dataset],
+        ["Transaction group", m.txg.toLocaleString("en-US")],
+      ];
     case "raw":
       return [
         ["Signature", m.signature],

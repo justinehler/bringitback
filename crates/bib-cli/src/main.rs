@@ -19,6 +19,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bib_carver::custom_rules::compile_custom_rules;
+use bib_carver::search::{search_raw, SearchOptions, SearchQuery};
 use bib_engine::helper::{serve, HelperPolicy};
 use bib_engine::scanner::describe_target;
 use bib_engine::verify::verify_deleted;
@@ -75,6 +77,8 @@ enum Cmd {
     Recover(RecoverArgs),
     /// Copy a drive to an image file, skipping unreadable sectors
     Image(ImageArgs),
+    /// Search raw disk bytes for UTF-8, UTF-16 or hex patterns
+    Search(SearchArgs),
     /// Serve read-only device access over stdin/stdout (used by the desktop app)
     Helper {
         /// Required: the helper only ever runs read-only
@@ -145,11 +149,22 @@ struct TargetArgs {
     /// Also carve plain-text files
     #[arg(long)]
     text: bool,
+    /// Load extra carving rules from a TOML file
+    #[arg(long)]
+    rules: Option<PathBuf>,
 }
 
 impl TargetArgs {
-    fn config(&self, creds: Option<UnlockCredentials>) -> ScanConfig {
-        ScanConfig {
+    fn config(&self, creds: Option<UnlockCredentials>) -> CliResult<ScanConfig> {
+        let custom_rules = match &self.rules {
+            Some(path) => {
+                let text = std::fs::read_to_string(path)?;
+                compile_custom_rules(&text)
+                    .map_err(|e| EngineError::InvalidArgument(format!("bad rules file: {e}")))?
+            }
+            None => Vec::new(),
+        };
+        Ok(ScanConfig {
             target: match (self.partition, self.whole) {
                 (Some(n), _) => TargetChoice::Partition(n),
                 (None, true) => TargetChoice::WholeDevice,
@@ -159,8 +174,9 @@ impl TargetArgs {
             credentials: creds,
             history_id: self.history.clone(),
             carve_text: self.text,
+            custom_rules,
             ..ScanConfig::default()
-        }
+        })
     }
 }
 
@@ -332,6 +348,37 @@ struct ImageArgs {
     json: bool,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum SearchEncoding {
+    Utf8,
+    Utf16le,
+    Utf16be,
+    Hex,
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// Disk image or device to search
+    source: PathBuf,
+    /// Text or hex pattern to find
+    pattern: String,
+    /// Pattern encoding
+    #[arg(long, value_enum, default_value = "utf8")]
+    encoding: SearchEncoding,
+    /// Case-insensitive text search
+    #[arg(long, short = 'i')]
+    ignore_case: bool,
+    /// Stop after this many matches
+    #[arg(long, short = 'n', default_value_t = 100)]
+    limit: u64,
+    /// Bytes of context on each side of a match
+    #[arg(long, default_value_t = 24)]
+    context: usize,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
+}
+
 type CliResult<T = ExitCode> = Result<T, EngineError>;
 
 fn main() -> ExitCode {
@@ -343,6 +390,7 @@ fn main() -> ExitCode {
         Cmd::List(a) => list(a),
         Cmd::Recover(a) => recover(a),
         Cmd::Image(a) => image(a),
+        Cmd::Search(a) => search_cmd(a),
         Cmd::Helper {
             read_only,
             allow_files,
@@ -688,7 +736,7 @@ fn scan(a: ScanArgs) -> CliResult {
     }
     let mut session = ScanSession::open_or_create(&path)?;
     let creds = a.unlock.credentials();
-    let config = a.target.config(creds.clone());
+    let config = a.target.config(creds.clone())?;
     let summary = run_scan(&source, &config, &mut session, a.json)?;
     let verified = if a.verify && summary.status == ScanStatus::Completed {
         let reg = default_registry();
@@ -894,7 +942,7 @@ fn recover(a: RecoverArgs) -> CliResult {
         let mut session = ScanSession::in_memory()?;
         let summary = run_scan(
             &source,
-            &a.target.config(creds.clone()),
+            &a.target.config(creds.clone())?,
             &mut session,
             a.json,
         )?;
@@ -1022,6 +1070,105 @@ fn image(a: ImageArgs) -> CliResult {
     } else {
         ExitCode::from(3)
     })
+}
+
+// ---------------------------------------------------------------- search
+
+#[derive(Serialize)]
+struct SearchHitJson {
+    offset: u64,
+    length: usize,
+    context_offset: u64,
+    preview: String,
+}
+
+#[derive(Serialize)]
+struct SearchReportJson {
+    hits: Vec<SearchHitJson>,
+    total_hits: u64,
+    bytes_scanned: u64,
+    hit_limit_reached: bool,
+    unreadable_bytes: u64,
+}
+
+fn ascii_preview(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if (0x20..0x7F).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+fn search_cmd(a: SearchArgs) -> CliResult {
+    let source = Source::open(&a.source)?;
+    let query = match a.encoding {
+        SearchEncoding::Utf8 => SearchQuery::Utf8 {
+            text: a.pattern,
+            case_insensitive: a.ignore_case,
+        },
+        SearchEncoding::Utf16le => SearchQuery::Utf16Le {
+            text: a.pattern,
+            case_insensitive: a.ignore_case,
+        },
+        SearchEncoding::Utf16be => SearchQuery::Utf16Be {
+            text: a.pattern,
+            case_insensitive: a.ignore_case,
+        },
+        SearchEncoding::Hex => SearchQuery::parse_hex(&a.pattern)
+            .map_err(|e| EngineError::InvalidArgument(e.to_string()))?,
+    };
+    let opts = SearchOptions {
+        max_hits: a.limit.max(1),
+        context_bytes: a.context,
+        ..SearchOptions::default()
+    };
+    let dev = source.raw_device();
+    let mut hits = Vec::new();
+    let summary = search_raw(&dev, &query, &opts, |h| {
+        hits.push(SearchHitJson {
+            offset: h.offset,
+            length: h.length,
+            context_offset: h.context_offset,
+            preview: ascii_preview(&h.context),
+        });
+    })?;
+    if a.json {
+        print_json(&SearchReportJson {
+            hits,
+            total_hits: summary.hits,
+            bytes_scanned: summary.bytes_scanned,
+            hit_limit_reached: summary.hit_limit_reached,
+            unreadable_bytes: summary.unreadable_bytes,
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if hits.is_empty() {
+        println!(
+            "No matches in {} ({}).",
+            a.source.display(),
+            fmt::bytes(summary.bytes_scanned)
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    for h in &hits {
+        println!("{:#014x}  {:>4} B  {}", h.offset, h.length, h.preview);
+    }
+    println!(
+        "{} match(es) across {}{}",
+        fmt::count(summary.hits),
+        fmt::bytes(summary.bytes_scanned),
+        if summary.hit_limit_reached {
+            " (limit reached; pass --limit to see more)"
+        } else {
+            ""
+        }
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 // ---------------------------------------------------------------- helper
