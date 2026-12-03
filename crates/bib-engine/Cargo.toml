@@ -22,10 +22,10 @@ plist = { version = "1.7", default-features = false }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 apfs-testgen.workspace = true
-sha2.workspace = true
 tempfile = "3"
 
 [lints]

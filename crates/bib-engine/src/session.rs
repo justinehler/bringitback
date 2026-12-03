@@ -29,6 +29,7 @@ use crate::devices::TargetSpec;
 use crate::error::{EngineError, Result};
 use crate::scanner::{ScanMode, ScanStatus};
 use crate::util::{db_to_size, db_to_u64, now_ms, size_to_db, u64_to_db};
+use crate::verify::ContentStatus;
 
 /// `PRAGMA application_id` of `.bibscan` files ("BIBS").
 const APPLICATION_ID: i32 = 0x4249_4253;
@@ -113,6 +114,22 @@ CREATE TABLE IF NOT EXISTS history_points (
     entry_count INTEGER
 );
 CREATE TABLE IF NOT EXISTS warnings (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
+";
+
+/// Tables added after schema version 1. They are additive (older readers ignore them),
+/// so they are created on open instead of bumping [`SCHEMA_VERSION`].
+const EXT_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS content_checks (
+    entry_id INTEGER PRIMARY KEY,
+    status TEXT NOT NULL,
+    checked_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS duplicates (
+    entry_id INTEGER PRIMARY KEY,
+    canonical_id INTEGER NOT NULL,
+    group_key TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_duplicates_canonical ON duplicates(canonical_id);
 ";
 
 const ENTRY_COLS: &str = "id, parent_id, name, path, kind, category, extension, size, created, \
@@ -355,6 +372,43 @@ pub struct SessionStats {
     pub warnings: u64,
 }
 
+/// Where an entry's content lives and what the engine learned about it after the scan.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct EntryDetails {
+    /// Content location on the scanned target, sorted by logical offset (empty for
+    /// carved hits, inline/resident data and compressed files).
+    pub extents: Vec<ExtentRun>,
+    /// Driver-specific metadata (inode numbers, transaction ids, flags...).
+    pub fs_meta: serde_json::Value,
+    /// Result of [`verify_entry_content`](crate::verify::verify_entry_content), if run.
+    pub content_status: Option<ContentStatus>,
+    /// Session id of the entry this one duplicates (see [`crate::dedup`]).
+    pub duplicate_of: Option<i64>,
+}
+
+/// One candidate of the cross-tier duplicate search.
+#[derive(Debug, Clone)]
+pub(crate) struct DedupCandidate {
+    pub id: i64,
+    pub source: EntrySource,
+    pub size: u64,
+    pub path: String,
+    /// Target offset of the file's first byte, when known.
+    pub primary_phys: Option<u64>,
+    pub carved: bool,
+}
+
+/// Carved hits of one category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarvedCategoryCount {
+    /// Category.
+    pub category: EntryCategory,
+    /// Hits.
+    pub count: u64,
+    /// Bytes in those hits.
+    pub bytes: u64,
+}
+
 /// What a session entry's content is read from.
 #[derive(Debug, Clone)]
 pub(crate) enum ContentLocation {
@@ -579,6 +633,7 @@ impl ScanSession {
                 )));
             }
         }
+        conn.execute_batch(EXT_SCHEMA)?;
         Ok(Self {
             conn,
             path,
@@ -1064,6 +1119,7 @@ impl ScanSession {
         }
         if filter.hide_duplicates {
             clauses.push("NOT (carved_offset IS NOT NULL AND overlap_bytes > 0)".into());
+            clauses.push("id NOT IN (SELECT entry_id FROM duplicates)".into());
         }
         let where_sql = if clauses.is_empty() {
             String::new()
@@ -1196,6 +1252,242 @@ impl ScanSession {
             ))),
             None => Err(EngineError::NotFound(format!("entry {id}"))),
         }
+    }
+
+    fn details_from_row(r: &Row<'_>, base: usize) -> rusqlite::Result<EntryDetails> {
+        let extents: String = r.get(base)?;
+        let meta: String = r.get(base + 1)?;
+        let status: Option<String> = r.get(base + 2)?;
+        Ok(EntryDetails {
+            extents: serde_json::from_str(&extents).unwrap_or_default(),
+            fs_meta: serde_json::from_str(&meta).unwrap_or(serde_json::Value::Null),
+            content_status: status.as_deref().and_then(ContentStatus::parse),
+            duplicate_of: r.get(base + 3)?,
+        })
+    }
+
+    fn details_sql(where_sql: &str) -> String {
+        let cols = ENTRY_COLS
+            .split(", ")
+            .map(|c| format!("e.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "SELECT {cols}, e.extents, e.fs_meta, c.status, d.canonical_id FROM entries e \
+             LEFT JOIN content_checks c ON c.entry_id = e.id \
+             LEFT JOIN duplicates d ON d.entry_id = e.id {where_sql}"
+        )
+    }
+
+    /// Extents, driver metadata, content check and duplicate link of entry `id`.
+    pub fn entry_details(&self, id: i64) -> Result<Option<EntryDetails>> {
+        let width = ENTRY_COLS.split(", ").count();
+        Ok(self
+            .conn
+            .query_row(&Self::details_sql("WHERE e.id = ?1"), [id], |r| {
+                Self::details_from_row(r, width)
+            })
+            .optional()?)
+    }
+
+    /// Up to `limit` entries with an id greater than `after_id`, in id order, with their
+    /// details (keyset pagination over the whole session: parents come before children
+    /// for everything a scan stored in one pass).
+    pub fn entries_after(
+        &self,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<(SessionEntry, EntryDetails)>> {
+        let width = ENTRY_COLS.split(", ").count();
+        let mut st = self
+            .conn
+            .prepare_cached(&Self::details_sql("WHERE e.id > ?1 ORDER BY e.id LIMIT ?2"))?;
+        let rows = st.query_map(params![after_id, size_to_db(limit.min(MAX_PAGE))], |r| {
+            Ok((row_to_entry(r)?, Self::details_from_row(r, width)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The entries with these session ids (unknown ids are left out), with details.
+    pub fn entries_by_ids(&self, ids: &[i64]) -> Result<Vec<(SessionEntry, EntryDetails)>> {
+        let width = ENTRY_COLS.split(", ").count();
+        let mut st = self
+            .conn
+            .prepare_cached(&Self::details_sql("WHERE e.id = ?1"))?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(row) = st
+                .query_row([id], |r| {
+                    Ok((row_to_entry(r)?, Self::details_from_row(r, width)?))
+                })
+                .optional()?
+            {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records content-check results (see [`crate::verify`]).
+    pub fn set_content_statuses(&self, statuses: &[(i64, ContentStatus)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT OR REPLACE INTO content_checks (entry_id, status, checked_at) VALUES (?1, ?2, ?3)",
+            )?;
+            let now = now_ms();
+            for (id, status) in statuses {
+                st.execute(params![id, status.as_str(), now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The recorded content check of entry `id`, if any.
+    pub fn content_status(&self, id: i64) -> Result<Option<ContentStatus>> {
+        let s: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM content_checks WHERE entry_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(s.as_deref().and_then(ContentStatus::parse))
+    }
+
+    /// Number of entries per recorded content status.
+    pub fn content_status_counts(&self) -> Result<HashMap<String, u64>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT status, COUNT(*) FROM content_checks GROUP BY status")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, db_to_size(r.get(1)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Files that are candidates for cross-tier deduplication.
+    pub(crate) fn dedup_candidates(&self) -> Result<Vec<DedupCandidate>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, source, size, path, carved_offset, extents FROM entries \
+             WHERE kind = 'file' AND size > 0",
+        )?;
+        let rows = st.query_map([], |r| {
+            let source: String = r.get(1)?;
+            let carved: Option<i64> = r.get(4)?;
+            let extents: String = r.get(5)?;
+            let primary_phys = match carved {
+                Some(off) => Some(db_to_size(off)),
+                None => serde_json::from_str::<Vec<ExtentRun>>(&extents)
+                    .ok()
+                    .and_then(|ext| {
+                        ext.into_iter()
+                            .find(|x| x.logical_offset == 0)
+                            .and_then(|x| x.phys_offset)
+                    }),
+            };
+            Ok(DedupCandidate {
+                id: r.get(0)?,
+                source: parse_enum(&source).unwrap_or_default(),
+                size: db_to_size(r.get(2)?),
+                path: r.get(3)?,
+                primary_phys,
+                carved: carved.is_some(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Replaces the duplicate links: `(duplicate id, canonical id, group key)`.
+    pub(crate) fn replace_duplicates(&self, links: &[(i64, i64, String)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM duplicates", [])?;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT OR REPLACE INTO duplicates (entry_id, canonical_id, group_key) VALUES (?1, ?2, ?3)",
+            )?;
+            for (dup, canonical, key) in links {
+                st.execute(params![dup, canonical, key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The entry that `id` duplicates, if it was flagged as a duplicate.
+    pub fn duplicate_of(&self, id: i64) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT canonical_id FROM duplicates WHERE entry_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Every duplicate link: duplicate id -> canonical id.
+    pub fn duplicate_links(&self) -> Result<HashMap<i64, i64>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT entry_id, canonical_id FROM duplicates")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Carved hits per category (duplicates of recovered files left out).
+    pub fn carved_summary(&self) -> Result<Vec<CarvedCategoryCount>> {
+        let mut st = self.conn.prepare(
+            "SELECT category, COUNT(*), COALESCE(SUM(size), 0) FROM entries \
+             WHERE carved_offset IS NOT NULL AND overlap_bytes = 0 \
+             AND id NOT IN (SELECT entry_id FROM duplicates) GROUP BY category ORDER BY category",
+        )?;
+        let rows = st.query_map([], |r| {
+            let c: String = r.get(0)?;
+            Ok(CarvedCategoryCount {
+                category: EntryCategory::parse(&c).unwrap_or_default(),
+                count: db_to_size(r.get(1)?),
+                bytes: db_to_size(r.get(2)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Target offsets of every carved hit and of the first extent of every file
+    /// recovered from metadata, for a coverage map.
+    pub fn content_offsets(&self) -> Result<Vec<u64>> {
+        let mut out: Vec<u64> = self.carved_ranges()?.into_iter().map(|c| c.1).collect();
+        let mut st = self.conn.prepare(
+            "SELECT extents FROM entries WHERE fs_id IS NOT NULL AND kind = 'file' AND extents != '[]'",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let s: String = r.get(0)?;
+            if let Some(p) = serde_json::from_str::<Vec<ExtentRun>>(&s)
+                .ok()
+                .and_then(|e| e.into_iter().find_map(|x| x.phys_offset))
+            {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes a consistent, standalone copy of the session to `dest` (which must not
+    /// exist). Safe while a scan is still writing through another connection.
+    pub fn save_copy(&self, dest: impl AsRef<Path>) -> Result<()> {
+        let dest = dest.as_ref();
+        if dest.exists() {
+            return Err(EngineError::InvalidArgument(format!(
+                "{} already exists",
+                dest.display()
+            )));
+        }
+        let target = dest.to_str().ok_or_else(|| {
+            EngineError::InvalidArgument(format!("{} is not valid UTF-8", dest.display()))
+        })?;
+        self.conn.execute("VACUUM INTO ?1", [target])?;
+        Ok(())
     }
 
     /// Every folder as a tree (roots first, children sorted by name). Folders whose
