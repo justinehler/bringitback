@@ -170,9 +170,9 @@ run_fs_case() { # run_fs_case <fs_name> <size_mb> <mkfs_cmd> <mount_opts>
   "$BIB" inspect "$img"
 
   local scan_mode="deep"
-  if [[ "$fs" == "ext2" ]]; then
-    # Modern Linux kernels zero ext2 i_block/i_size on unlink and ext2 has no journal,
-    # so content recovery of deleted ext2 files relies on raw signature carving (-m full).
+  if [[ "$fs" == "ext2" || "$fs" == "xfs" ]]; then
+    # ext2 zeroes i_block/i_size on unlink (no journal); XFS zeroes deleted file size
+    # (block-rounded metadata recovery), while -m full also validates exact PNG carving.
     scan_mode="full"
   fi
 
@@ -191,6 +191,9 @@ run_fs_case() { # run_fs_case <fs_name> <size_mb> <mkfs_cmd> <mount_opts>
   assert_recovered_sha "$out_del" "$sha_del_png" "$fs deleted PNG"
   if [[ "$fs" != "ext2" ]]; then
     assert_recovered_sha "$out_del" "$sha_del_large" "$fs deleted 160 KiB binary"
+  fi
+  if [[ "$fs" != "ext2" && "$fs" != "xfs" ]]; then
+    # XFS zeroes deleted file sizes so non-block-aligned deleted text is padded to 4 KiB
     assert_recovered_sha "$out_del" "$sha_del_small" "$fs deleted small text"
   fi
 }
@@ -234,6 +237,7 @@ run_fs_case "ext4"  "32"  "mkfs.ext4 -q -F -L BIB_EXT4"    ""
 run_fs_case "ext3"  "32"  "mkfs.ext3 -q -F -L BIB_EXT3"    ""
 run_fs_case "ext2"  "32"  "mkfs.ext2 -q -F -L BIB_EXT2"    ""
 run_fs_case "btrfs" "160" "mkfs.btrfs -q -f -L BIB_BTRFS"  ""
+run_fs_case "xfs"   "320" "mkfs.xfs -q -f -L BIB_XFS"      ""
 run_fs_case "fat32" "64"  "mkfs.fat -F 32 -n BIBFAT32"     ""
 run_fs_case "exfat" "32"  "mkfs.exfat -q -L BIBEXFAT"      ""
 run_fs_case "ntfs"  "32"  "mkfs.ntfs -q -F -f -L BIB_NTFS" "rw"

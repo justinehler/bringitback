@@ -48,6 +48,9 @@ jobs:
         run: echo "BIB_EXT_REQUIRE_FIXTURES=1" >> "$GITHUB_ENV"
       - name: cargo test
         run: cargo test --workspace
+      - name: Desktop backend tests (headless)
+        if: runner.os == 'Linux'
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --no-default-features
 
   desktop-frontend:
     name: Desktop Frontend (TypeScript + Vite)

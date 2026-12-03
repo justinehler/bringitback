@@ -18,6 +18,7 @@ fs-fat.workspace = true
 fs-ntfs.workspace = true
 fs-ext.workspace = true
 fs-btrfs.workspace = true
+fs-xfs.workspace = true
 plist = { version = "1.7", default-features = false }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true

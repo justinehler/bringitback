@@ -18,7 +18,7 @@ env:
 
 jobs:
   linux-kernel-fs:
-    name: Real Linux Kernel FS (ext4/ext3/ext2/Btrfs/FAT32/exFAT/NTFS)
+    name: Real Linux Kernel FS (ext4/ext3/ext2/Btrfs/XFS/FAT32/exFAT/NTFS)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +27,7 @@ jobs:
       - name: Install filesystem tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq e2fsprogs btrfs-progs dosfstools exfatprogs ntfs-3g
+          sudo apt-get install -y -qq e2fsprogs btrfs-progs xfsprogs dosfstools exfatprogs ntfs-3g
       - name: Build bib CLI (release)
         run: cargo build --release -p bib-cli
       - name: Run real Linux kernel recovery suite

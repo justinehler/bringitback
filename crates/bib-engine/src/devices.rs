@@ -407,18 +407,30 @@ impl Source {
                     Arc::new(file),
                 )
             } else {
-                let descriptor = DeviceDescriptor::for_image_file(&path)?;
-                let file: Arc<dyn BlockDevice> = Arc::new(file);
-                let raw: Arc<dyn BlockDevice> = match dmg_data_fork(file.as_ref()) {
-                    Some(Ok((off, len))) => {
-                        warnings.push("UDIF .dmg: reading its raw data fork".into());
-                        Arc::new(SliceBlockDevice::new(file, off, len))
+                let mut descriptor = DeviceDescriptor::for_image_file(&path)?;
+                let raw: Arc<dyn BlockDevice> = match bib_io::open_image(&path) {
+                    Ok((dev, _fmt)) => {
+                        descriptor.size_bytes = dev.len();
+                        dev
                     }
-                    Some(Err(w)) => {
-                        warnings.push(w);
-                        file
+                    Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                        return Err(EngineError::Unsupported(e.to_string()));
                     }
-                    None => file,
+                    Err(e) => {
+                        let file: Arc<dyn BlockDevice> = Arc::new(file);
+                        match dmg_data_fork(file.as_ref()) {
+                            Some(Ok((off, len))) => {
+                                warnings.push("UDIF .dmg: reading its raw data fork".into());
+                                Arc::new(SliceBlockDevice::new(file, off, len))
+                            }
+                            _ => {
+                                warnings.push(format!(
+                                    "container header unreadable ({e}); opening as raw image"
+                                ));
+                                file
+                            }
+                        }
+                    }
                 };
                 (SourceOrigin::ImageFile(path.clone()), descriptor, raw)
             };
