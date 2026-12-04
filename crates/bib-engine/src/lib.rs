@@ -76,8 +76,8 @@ pub use scanner::{
     TargetChoice, FUSED_SWEEP_PHASE,
 };
 pub use session::{
-    CarvedCategoryCount, EntryDetails, FolderNode, HealthState, ScanMeta, ScanSession,
-    SessionEntry, SessionFilter, SessionPage, SessionStats, SortKey,
+    scan_lock_path, CarvedCategoryCount, EntryDetails, FolderNode, HealthState, ScanLock, ScanMeta,
+    ScanSession, SessionEntry, SessionFilter, SessionPage, SessionStats, SortKey,
 };
 pub use verify::{verify_entry_content, ContentStatus, VerifyReport};
 

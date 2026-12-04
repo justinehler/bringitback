@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use crate::config::CarveConfig;
 use crate::dedup::ExtentIndex;
 use crate::reader::{ReadAt, read_full_at};
 use crate::signatures::{Detector, HEAD_LEN, Lead, registry};
-use crate::source::{Src, SrcEnv, Window};
+use crate::source::{Src, SrcEnv, Window, search_budget_for};
 use crate::types::{CarveProgress, CarveSummary, CarvedFile, SignatureKind};
 
 /// The carving engine. Holds the detector registry; cheap to share and
@@ -338,7 +339,13 @@ impl Carver {
                     break;
                 }
                 let size = d.size.min(dev_len - c);
-                if d.size_validated && config.skip_carved_regions {
+                // A custom rule's footer is a weak end marker (a short byte string a
+                // user picked), so its hits never hide the region they span from the
+                // built-in, structurally validated detectors.
+                if d.size_validated
+                    && config.skip_carved_regions
+                    && det.kind() != SignatureKind::Custom
+                {
                     let skip_to = c + size;
                     let skip_to = if unaligned {
                         skip_to
@@ -435,11 +442,13 @@ impl Carver {
         let tail_extra = align_up(PROBE_HEAD_LEN as u64, block) as usize;
         let mut buf = vec![0u8; chunk_len as usize + tail_extra];
         let mut window = Window::new();
+        let search_budget = AtomicU64::new(search_budget_for(total));
         let env = SrcEnv {
             reader: rd,
             dev_len,
             stop: &config.stop_flag,
             block_size: block,
+            search_budget: &search_budget,
         };
         let mut summary = CarveSummary {
             total_bytes: total,
@@ -564,11 +573,13 @@ impl Carver {
         let adapter = DynReader(reader);
         let rd: &dyn ReadAt = &adapter;
         let mut window = Window::new();
+        let search_budget = AtomicU64::new(search_budget_for(total));
         let env = SrcEnv {
             reader: rd,
             dev_len,
             stop: &config.stop_flag,
             block_size: block,
+            search_budget: &search_budget,
         };
         let mut summary = CarveSummary {
             total_bytes: total,

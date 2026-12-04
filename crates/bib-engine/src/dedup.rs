@@ -10,11 +10,19 @@
 //! - entries without a physical location (inline, resident or compressed data) that
 //!   share a path and size across tiers.
 //!
-//! Candidates are confirmed with a fast fingerprint: SHA-256 over the size and the first
-//! and last 4 KiB of content, read from the source. The copy from the most trustworthy
-//! tier is kept (live, then deleted-in-place, snapshot, checkpoint, journal, orphan,
-//! carved); the rest link to it. Copies from the same metadata tier as the kept entry
-//! (hard links, for instance) are distinct names and are not flagged.
+//! Candidates are first split by a fast fingerprint: SHA-256 over the size and the first
+//! and last 4 KiB of content, read from the source. That is enough to fold a raw carved
+//! hit into a metadata entry, but two *metadata* entries from different tiers (a live
+//! file and its snapshot copy, say) are folded only when they provably hold the same
+//! bytes: identical complete extent lists, or equal full-content SHA-256. A
+//! copy-on-write edit in the middle of a file keeps its size, first block and last
+//! 4 KiB, and must not hide the older version.
+//!
+//! The healthiest copy is kept (intact, partial, unknown, overwritten; an unscored live
+//! file counts as intact), then the most trustworthy tier (live, then deleted-in-place,
+//! snapshot, checkpoint, journal, orphan); the rest link to it, and carved hits link to
+//! the best metadata copy. Copies from the same metadata tier as the kept entry (hard
+//! links, for instance) are distinct names and are not flagged.
 //!
 //! Links are stored in the session; [`SessionFilter::hide_duplicates`] hides them, so the
 //! default view shows one clean file while the full list stays available.
@@ -31,9 +39,9 @@
 //!    read whole and get their full hash here);
 //! 3. only files whose partial hashes collide are streamed through a full SHA-256.
 //!
-//! Each [`DuplicateGroup`] names the best copy as `canonical_id`: the most trustworthy
-//! tier ([`tier_rank`]), then the best health (intact, partial, unknown, overwritten),
-//! then a clean path (no `$`-prefixed synthetic folder such as `/$Carved`), then the
+//! Each [`DuplicateGroup`] names the best copy as `canonical_id`: the best health
+//! (intact, partial, unknown, overwritten; an unscored live file counts as intact), then
+//! the most trustworthy tier ([`tier_rank`]), then a clean path (no `$`-prefixed synthetic folder such as `/$Carved`), then the
 //! shortest path.
 //!
 //! [`SessionFilter::hide_duplicates`]: crate::session::SessionFilter::hide_duplicates
@@ -102,9 +110,23 @@ pub fn fingerprint(ctx: &RecoveryContext, id: i64, size: u64) -> Option<Fingerpr
 /// Finds duplicates with fingerprint confirmation and records them in the session.
 pub fn deduplicate(ctx: &RecoveryContext) -> Result<DedupReport> {
     let mut computed = 0u64;
-    let mut fp = |c: &DedupCandidate| -> Option<Fingerprint> {
+    let never = AtomicBool::new(false);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut fp = |c: &DedupCandidate, depth: HashDepth| -> Option<Fingerprint> {
         computed += 1;
-        fingerprint(ctx, c.id, c.size)
+        match depth {
+            HashDepth::Edges => fingerprint(ctx, c.id, c.size),
+            HashDepth::Full => {
+                if buf.is_empty() {
+                    buf = vec![0u8; FULL_HASH_BUF];
+                }
+                let reader = ctx.open_entry_reader(c.id).ok()?;
+                let mut read = |_: i64, offset: u64, dst: &mut [u8]| -> Result<usize> {
+                    reader.read_at(offset, dst)
+                };
+                full_hash(c.id, c.size, &mut read, &mut buf, &never).ok()?
+            }
+        }
     };
     let mut report = run(ctx.session(), Some(&mut fp))?;
     report.fingerprinted = computed;
@@ -113,12 +135,72 @@ pub fn deduplicate(ctx: &RecoveryContext) -> Result<DedupReport> {
 
 /// Finds duplicates from metadata alone (same first-byte offset and size; no content is
 /// read) and records them in the session. Entries without a physical location are not
-/// grouped, since only a fingerprint can confirm them.
+/// grouped, since only a fingerprint can confirm them, and copies from different
+/// metadata tiers are folded only when their complete extent lists are identical.
 pub fn deduplicate_session(session: &ScanSession) -> Result<DedupReport> {
     run(session, None)
 }
 
-type FingerprintFn<'a> = &'a mut dyn FnMut(&DedupCandidate) -> Option<Fingerprint>;
+/// How much content a fingerprint covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HashDepth {
+    /// Size plus the first and last 4 KiB ([`fingerprint`]).
+    Edges,
+    /// The whole content.
+    Full,
+}
+
+type FingerprintFn<'a> = &'a mut dyn FnMut(&DedupCandidate, HashDepth) -> Option<Fingerprint>;
+
+/// Coarse health of a candidate for choosing the copy to keep (lower is better). A live
+/// file is allocated in the current tree, so an unscored live copy counts as intact.
+fn dedup_health_rank(c: &DedupCandidate) -> u8 {
+    if c.source == EntrySource::Live && c.health == HealthState::Unknown {
+        return health_rank(HealthState::Intact);
+    }
+    health_rank(c.health)
+}
+
+/// Sort key of a cross-tier copy: lower is kept. Health comes first, so an intact
+/// snapshot or checkpoint copy is never hidden behind a damaged live or deleted one.
+fn dedup_rank(c: &DedupCandidate) -> (u8, u8, i64) {
+    let tier = if c.carved {
+        tier_rank(EntrySource::RawCarved)
+    } else {
+        tier_rank(c.source)
+    };
+    (dedup_health_rank(c), tier, c.id)
+}
+
+/// `true` when two metadata entries from different tiers are proven to hold the same
+/// bytes: identical complete extent lists, or equal full-content hashes. Matching edges
+/// are not enough: a copy-on-write edit in the middle of a file keeps its size, its
+/// first block and its last 4 KiB.
+fn same_content(
+    a: &DedupCandidate,
+    b: &DedupCandidate,
+    fp: &mut Option<FingerprintFn<'_>>,
+    full: &mut HashMap<i64, Option<Fingerprint>>,
+) -> bool {
+    if a.size != b.size {
+        return false;
+    }
+    if let (Some(x), Some(y)) = (&a.extents, &b.extents) {
+        if x == y {
+            return true;
+        }
+    }
+    let Some(f) = fp.as_mut() else {
+        return false;
+    };
+    let mut hash = |c: &DedupCandidate| -> Option<Fingerprint> {
+        *full.entry(c.id).or_insert_with(|| f(c, HashDepth::Full))
+    };
+    match (hash(a), hash(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
 
 fn run(session: &ScanSession, mut fp: Option<FingerprintFn<'_>>) -> Result<DedupReport> {
     let mut by_phys: HashMap<(u64, u64), Vec<DedupCandidate>> = HashMap::new();
@@ -142,14 +224,15 @@ fn run(session: &ScanSession, mut fp: Option<FingerprintFn<'_>>) -> Result<Dedup
             groups.push((format!("path:{size}:{path}"), g, true));
         }
     }
+    let mut full: HashMap<i64, Option<Fingerprint>> = HashMap::new();
     for (key, group, needs_fp) in groups {
         // Split the group by fingerprint. Without a fingerprint function, physical
-        // groups are taken as they are (same bytes on disk) and path groups skipped.
+        // groups are taken as they are (same first byte on disk) and path groups skipped.
         let subgroups: Vec<Vec<DedupCandidate>> = match fp.as_mut() {
             Some(f) => {
                 let mut split: HashMap<Fingerprint, Vec<DedupCandidate>> = HashMap::new();
                 for c in group {
-                    if let Some(h) = f(&c) {
+                    if let Some(h) = f(&c, HashDepth::Edges) {
                         split.entry(h).or_default().push(c);
                     }
                 }
@@ -162,20 +245,45 @@ fn run(session: &ScanSession, mut fp: Option<FingerprintFn<'_>>) -> Result<Dedup
             if sub.len() < 2 || !spans_tiers(&sub) {
                 continue;
             }
-            sub.sort_by_key(|c| (tier_rank(c.source), c.id));
-            let Some((keep, rest)) = sub.split_first() else {
-                continue;
-            };
+            sub.sort_by_key(dedup_rank);
+            // Metadata copies first: each joins the best kept copy from another tier
+            // that provably holds the same bytes, or is kept itself. Copies from the
+            // same tier (hard links, for instance) are distinct names, never folded.
+            let mut keepers: Vec<&DedupCandidate> = Vec::new();
+            let mut canonicals: HashSet<i64> = HashSet::new();
             let mut flagged = 0u64;
-            for c in rest {
-                let same_tier = c.source == keep.source && !c.carved && !keep.carved;
-                if !same_tier {
-                    links.push((c.id, keep.id, key.clone()));
-                    flagged += 1;
+            for c in sub.iter().filter(|c| !c.carved) {
+                let mut target = None;
+                for k in &keepers {
+                    if k.source != c.source && same_content(k, c, &mut fp, &mut full) {
+                        target = Some(k.id);
+                        break;
+                    }
+                }
+                match target {
+                    Some(k) => {
+                        links.push((c.id, k, key.clone()));
+                        canonicals.insert(k);
+                        flagged += 1;
+                    }
+                    None => keepers.push(c),
+                }
+            }
+            // Carved hits (same first byte and size, matching edges) fold into the best
+            // metadata copy; metadata copies are never hidden behind a raw carved hit.
+            let mut carved_keep: Option<i64> = keepers.first().map(|k| k.id);
+            for c in sub.iter().filter(|c| c.carved) {
+                match carved_keep {
+                    Some(k) => {
+                        links.push((c.id, k, key.clone()));
+                        canonicals.insert(k);
+                        flagged += 1;
+                    }
+                    None => carved_keep = Some(c.id),
                 }
             }
             if flagged > 0 {
-                report.groups += 1;
+                report.groups += canonicals.len() as u64;
                 report.duplicates += flagged;
             }
         }
@@ -260,9 +368,14 @@ fn keep_rank(c: &ContentCandidate) -> (u8, u8, bool, usize, i64) {
     } else {
         tier_rank(c.source)
     };
+    let health = if c.source == EntrySource::Live && c.health == HealthState::Unknown {
+        HealthState::Intact
+    } else {
+        c.health
+    };
     (
+        health_rank(health),
         tier,
-        health_rank(c.health),
         !path_is_clean(&c.path),
         c.path.len(),
         c.id,
@@ -378,7 +491,7 @@ pub fn group_content_duplicates(
     let mut buf = vec![0u8; FULL_HASH_BUF];
     for group in partial {
         for c in group {
-            if let Some(h) = full_hash(c, read, &mut buf, stop)? {
+            if let Some(h) = full_hash(c.id, c.size, read, &mut buf, stop)? {
                 full.entry((c.size, h)).or_default().push(c);
             }
             done += 1;
@@ -461,24 +574,25 @@ fn partial_hash(
 
 /// Streams the whole content through SHA-256.
 fn full_hash(
-    c: &ContentCandidate,
+    id: i64,
+    size: u64,
     read: ContentReadFn<'_>,
     buf: &mut [u8],
     stop: &AtomicBool,
 ) -> Result<Option<[u8; 32]>> {
     let mut h = Sha256::new();
     let mut pos = 0u64;
-    while pos < c.size {
+    while pos < size {
         if stop.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
         }
-        let n = usize::try_from(c.size - pos)
+        let n = usize::try_from(size - pos)
             .unwrap_or(usize::MAX)
             .min(buf.len());
         let Some(dst) = buf.get_mut(..n) else {
             return Ok(None);
         };
-        if !read_full(read, c.id, pos, dst)? {
+        if !read_full(read, id, pos, dst)? {
             return Ok(None);
         }
         h.update(&*dst);
@@ -527,6 +641,8 @@ mod tests {
             path: format!("/f{id}"),
             primary_phys: Some(4096),
             carved,
+            health: HealthState::Unknown,
+            extents: None,
         };
         assert!(!spans_tiers(&[
             c(1, EntrySource::Live, false),
@@ -540,6 +656,179 @@ mod tests {
             c(1, EntrySource::RawCarved, true),
             c(2, EntrySource::RawCarved, true)
         ]));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod cross_tier_tests {
+    use super::*;
+    use bib_fs::{ExtentRun, FsEntry, RecoveryHealth};
+
+    const BLOCK: u64 = 4096;
+
+    fn file(id: u64, source: EntrySource, health: RecoveryHealth, blocks: &[u64]) -> FsEntry {
+        FsEntry {
+            id,
+            parent_id: None,
+            name: "doc.bin".into(),
+            path: "/doc.bin".into(),
+            kind: EntryKind::File,
+            size: BLOCK * blocks.len() as u64,
+            created: None,
+            modified: None,
+            accessed: None,
+            deleted: source != EntrySource::Live,
+            source,
+            health,
+            extents: blocks
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| ExtentRun {
+                    logical_offset: i as u64 * BLOCK,
+                    phys_offset: Some(b * BLOCK),
+                    len: BLOCK,
+                })
+                .collect(),
+            fs_meta: serde_json::Value::Null,
+        }
+    }
+
+    /// Inserts `entries` and returns the session ids of the files, in order.
+    fn insert(session: &mut ScanSession, entries: &[FsEntry]) -> Vec<i64> {
+        session
+            .insert_fs_entries(entries)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EntryKind::File)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Simulated reads: each id's content, hashed by edges or whole.
+    fn hasher(
+        content: HashMap<i64, Vec<u8>>,
+    ) -> impl FnMut(&DedupCandidate, HashDepth) -> Option<Fingerprint> {
+        move |c, depth| {
+            let d = content.get(&c.id)?;
+            let mut h = Sha256::new();
+            h.update(c.size.to_le_bytes());
+            match depth {
+                HashDepth::Edges => {
+                    let n = d.len().min(PROBE_LEN);
+                    h.update(&d[..n]);
+                    h.update(&d[d.len() - n..]);
+                }
+                HashDepth::Full => h.update(d),
+            }
+            Some(h.finalize().into())
+        }
+    }
+
+    /// C-H2: a copy-on-write edit in the middle of a file keeps its size, its first
+    /// block (so the same first-byte offset) and its first and last 4 KiB. The snapshot
+    /// version must stay visible next to the live one.
+    #[test]
+    fn cow_edit_in_the_middle_is_not_folded_into_the_snapshot_copy() {
+        let mut session = ScanSession::in_memory().unwrap();
+        let ids = insert(
+            &mut session,
+            &[
+                file(1, EntrySource::Live, RecoveryHealth::Intact, &[10, 11, 12]),
+                file(
+                    2,
+                    EntrySource::DeletedSnapshot,
+                    RecoveryHealth::Intact,
+                    &[10, 40, 12],
+                ),
+            ],
+        );
+        assert_eq!(ids.len(), 2);
+        let old: Vec<u8> = (0..3 * BLOCK as usize).map(|i| (i % 251) as u8).collect();
+        let mut new = old.clone();
+        new[BLOCK as usize + 100] ^= 0xFF;
+        let content = HashMap::from([(ids[0], new), (ids[1], old)]);
+
+        // Same edges: the fast fingerprint alone would have folded them.
+        let mut fp = hasher(content);
+        assert_eq!(
+            fp(&cand_of(&session, ids[0]), HashDepth::Edges),
+            fp(&cand_of(&session, ids[1]), HashDepth::Edges)
+        );
+        let report = run(&session, Some(&mut fp)).unwrap();
+        assert_eq!(report.duplicates, 0);
+        assert!(session.duplicate_links().unwrap().is_empty());
+
+        // Metadata only: different extent lists are never folded either.
+        let report = run(&session, None).unwrap();
+        assert_eq!(report.duplicates, 0);
+        assert!(session.duplicate_links().unwrap().is_empty());
+    }
+
+    #[test]
+    fn identical_full_content_across_tiers_is_folded() {
+        let mut session = ScanSession::in_memory().unwrap();
+        let ids = insert(
+            &mut session,
+            &[
+                file(1, EntrySource::Live, RecoveryHealth::Unknown, &[10, 11, 12]),
+                file(
+                    2,
+                    EntrySource::DeletedSnapshot,
+                    RecoveryHealth::Intact,
+                    &[10, 40, 12],
+                ),
+            ],
+        );
+        let data: Vec<u8> = (0..3 * BLOCK as usize).map(|i| (i % 253) as u8).collect();
+        let content = HashMap::from([(ids[0], data.clone()), (ids[1], data)]);
+        let report = run(&session, Some(&mut hasher(content))).unwrap();
+        assert_eq!(report.duplicates, 1);
+        // An unscored live copy counts as intact and wins on tier.
+        assert_eq!(
+            session.duplicate_links().unwrap(),
+            HashMap::from([(ids[1], ids[0])])
+        );
+    }
+
+    /// C-H2: health ranks before tier, so an intact snapshot copy is kept and the
+    /// damaged deleted-in-place copy of the same blocks links to it.
+    #[test]
+    fn intact_snapshot_copy_is_kept_over_a_damaged_deleted_copy() {
+        let mut session = ScanSession::in_memory().unwrap();
+        let ids = insert(
+            &mut session,
+            &[
+                file(
+                    1,
+                    EntrySource::DeletedFast,
+                    RecoveryHealth::Partial { intact_ratio: 0.5 },
+                    &[10, 11, 12],
+                ),
+                file(
+                    2,
+                    EntrySource::DeletedSnapshot,
+                    RecoveryHealth::Intact,
+                    &[10, 11, 12],
+                ),
+            ],
+        );
+        // Identical extent lists prove identical bytes without reading anything.
+        let report = run(&session, None).unwrap();
+        assert_eq!(report.duplicates, 1);
+        assert_eq!(
+            session.duplicate_links().unwrap(),
+            HashMap::from([(ids[0], ids[1])])
+        );
+    }
+
+    fn cand_of(session: &ScanSession, id: i64) -> DedupCandidate {
+        session
+            .dedup_candidates()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap()
     }
 }
 
@@ -749,9 +1038,10 @@ mod content_tests {
         let g = &groups[0];
         assert_eq!(g.sha256, sha(&photo));
         assert_eq!(g.size, 50_000);
-        // Live + intact + shortest clean path wins.
+        // Intact + live + shortest clean path wins; health ranks before tier, so the
+        // intact checkpoint and orphan copies come before the partial live one.
         assert_eq!(g.canonical_id, 15);
-        assert_eq!(g.duplicate_ids, vec![14, 13, 12, 11, 10]);
+        assert_eq!(g.duplicate_ids, vec![14, 12, 11, 13, 10]);
     }
 
     #[test]

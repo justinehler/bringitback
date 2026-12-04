@@ -518,6 +518,10 @@ impl RunState<'_> {
                 self.carve_scanned = p.bytes_scanned;
                 let pos = self.carve_start.saturating_add(p.bytes_scanned);
                 if self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY {
+                    // Every hit found below `pos` must be durable before the checkpoint
+                    // moves past it: a resume starts at the checkpoint and would never
+                    // find a hit that was still buffered when the process died.
+                    self.flush_hits()?;
                     self.session.set_carve_checkpoint(pos, self.carve_total)?;
                     self.last_checkpoint = Instant::now();
                 }
@@ -643,6 +647,9 @@ impl Scanner {
         emit: &mut dyn FnMut(EngineEvent),
     ) -> Result<ScanSummary> {
         let started = Instant::now();
+        // Refuse to scan a session file another live scan is writing; the lock also
+        // tells other processes this scan is running, not interrupted.
+        let _lock = session.lock_for_scan()?;
         let existing = session.scan_meta()?;
         let target = self.resolve_target(source, config, existing.as_ref())?;
         let resumed = existing.is_some();
@@ -981,6 +988,9 @@ impl Scanner {
             });
         }
         if let Some(e) = first_error {
+            // Keep whatever was already carved (best effort: the error may itself have
+            // come from the database); the checkpoint never runs ahead of stored hits.
+            let _ = state.flush_hits();
             meta.status = ScanStatus::Failed;
             meta.error = Some(e.to_string());
             meta.updated_at = now_ms();
@@ -1110,5 +1120,81 @@ pub fn describe_target(t: &TargetSpec) -> String {
     match t.partition {
         Some(n) => format!("partition {n}"),
         None => "the whole device".into(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use bib_carver::{Confidence, SignatureKind};
+
+    fn hit(id: u64, offset: u64) -> CarvedFile {
+        CarvedFile {
+            id,
+            kind: SignatureKind::Jpeg,
+            category: FileCategory::Photo,
+            extension: "jpg",
+            mime_type: "image/jpeg",
+            offset,
+            size: 4096,
+            confidence: Confidence::High,
+            size_validated: true,
+            suggested_name: format!("f{id:04}.jpg"),
+            overlaps_known_extent: false,
+            known_extent_overlap_bytes: 0,
+        }
+    }
+
+    /// C-H1: the carve checkpoint must never move past a hit that is still buffered in
+    /// memory, or a crash right after the checkpoint write loses that hit for good (a
+    /// resume starts carving at the checkpoint).
+    #[test]
+    fn checkpoint_never_runs_ahead_of_buffered_hits() {
+        let mut session = ScanSession::in_memory().unwrap();
+        let mut emit = |_e: EngineEvent| {};
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
+        let mut state = RunState {
+            session: &mut session,
+            emit: &mut emit,
+            bitmap: None,
+            track_extents: false,
+            track_live_extents: false,
+            index: ExtentIndex::new(Vec::new()),
+            pending: Vec::new(),
+            live_pending: Vec::new(),
+            pending_fs: Vec::new(),
+            hits: Vec::new(),
+            entries: 0,
+            deleted: 0,
+            // A hit was already flushed and the last flush was just now, so the
+            // time-based hit flush alone would keep the new hit buffered.
+            carved: 1,
+            warnings: 0,
+            carve_start: 0,
+            carve_total: 1 << 20,
+            carve_scanned: 0,
+            last_checkpoint: long_ago,
+            last_hit_flush: Instant::now(),
+        };
+        let mut out = Outcome::default();
+        state.handle(Msg::Hit(hit(1, 8192)), &mut out).unwrap();
+        state
+            .handle(
+                Msg::Carve(CarveProgress {
+                    bytes_scanned: 512 << 10,
+                    total_bytes: 1 << 20,
+                    files_found: 1,
+                }),
+                &mut out,
+            )
+            .unwrap();
+        // The checkpoint was written (it was due), so the hit below it must be stored.
+        assert!(state.last_checkpoint > long_ago);
+        assert!(state.hits.is_empty());
+        let stored = state.session.carved_ranges().unwrap();
+        assert_eq!(stored.len(), 1);
     }
 }

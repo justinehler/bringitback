@@ -467,6 +467,42 @@ fn custom_rules_carve_end_to_end() {
     assert_eq!((hits[0].offset, hits[0].size), (1234, cad.len() as u64));
 }
 
+/// C-M4: a custom rule's footer is a weak end marker; its hit must not make the carver
+/// skip the built-in files inside the region it spans.
+#[test]
+fn custom_rule_hits_never_hide_builtin_files_inside_them() {
+    let rules = compile_custom_rules(
+        r#"
+[[rule]]
+name = "Container"
+extension = "box"
+header_hex = "42 4F 58 21 42 4F 58 21"
+footer_hex = "45 4E 44 21 45 4E 44 21"
+max_size = "1 MiB"
+"#,
+    )
+    .unwrap();
+    let mut rng = Rng::new(7);
+    let mut disk = vec![0u8; 512 * 1024];
+    disk[4096..4104].copy_from_slice(b"BOX!BOX!");
+    let png = common::png(&mut rng);
+    disk[65_536..65_536 + png.len()].copy_from_slice(&png);
+    disk[400_000..400_008].copy_from_slice(b"END!END!");
+    let config = CarveConfig {
+        custom_rules: rules,
+        ..CarveConfig::default()
+    };
+    let hits = Carver::new().carve(&disk, &config).unwrap();
+    let b = hits.iter().find(|h| h.extension == "box").unwrap();
+    assert_eq!((b.offset, b.size), (4096, 400_008 - 4096));
+    assert!(b.size_validated);
+    assert!(
+        hits.iter()
+            .any(|h| h.extension == "png" && h.offset == 65_536),
+        "{hits:?}"
+    );
+}
+
 // --------------------------------------------------------- camera_video --
 
 /// A synthetic HEVC camera MP4: `frames` video samples (length-prefixed NAL

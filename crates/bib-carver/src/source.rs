@@ -6,7 +6,7 @@
 //! otherwise from a reusable read-ahead window, so structural walks issue few
 //! system calls.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use memchr::memmem;
 
@@ -49,6 +49,7 @@ pub(crate) struct Src<'a> {
     win: &'a mut Window,
     stop: &'a AtomicBool,
     block_size: u64,
+    search_budget: &'a AtomicU64,
 }
 
 /// Parameters for [`Src::new`] that do not change per candidate.
@@ -57,6 +58,16 @@ pub(crate) struct SrcEnv<'a> {
     pub dev_len: u64,
     pub stop: &'a AtomicBool,
     pub block_size: u64,
+    /// Bytes [`Src::find_budgeted`] may still scan in this carving run, shared by every
+    /// candidate, so open-ended searches (custom-rule footers) stay linear in the scan
+    /// size however many headers match.
+    pub search_budget: &'a AtomicU64,
+}
+
+/// The [`SrcEnv::search_budget`] of a run over `scan_len` bytes: twice the scan plus
+/// 1 GiB.
+pub(crate) fn search_budget_for(scan_len: u64) -> u64 {
+    scan_len.saturating_mul(2).saturating_add(1 << 30)
 }
 
 impl<'a> Src<'a> {
@@ -78,6 +89,7 @@ impl<'a> Src<'a> {
             win,
             stop: env.stop,
             block_size: env.block_size.max(1),
+            search_budget: env.search_budget,
         }
     }
 
@@ -245,6 +257,37 @@ impl<'a> Src<'a> {
         None
     }
 
+    /// [`Src::find`] charged to the run's shared search budget: only as many bytes as
+    /// the budget still allows are searched (`None` once it is spent), and the unused
+    /// part is returned to it.
+    pub(crate) fn find_budgeted(&mut self, from: u64, to: u64, needle: &[u8]) -> Option<u64> {
+        let to = to.min(self.limit);
+        let want = to.checked_sub(from).filter(|w| *w > 0)?;
+        let mut left = self.search_budget.load(Ordering::Relaxed);
+        let granted = loop {
+            if left == 0 {
+                return None;
+            }
+            let take = left.min(want);
+            match self.search_budget.compare_exchange_weak(
+                left,
+                left - take,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break take,
+                Err(now) => left = now,
+            }
+        };
+        let found = self.find(from, from + granted, needle);
+        let used = found.map_or(granted, |at| {
+            (at - from).saturating_add(needle.len() as u64).min(granted)
+        });
+        self.search_budget
+            .fetch_add(granted - used, Ordering::Relaxed);
+        found
+    }
+
     /// First occurrence of `byte` in `[from, to)`.
     pub(crate) fn find_byte(&mut self, from: u64, to: u64, byte: u8) -> Option<u64> {
         let to = to.min(self.limit);
@@ -281,11 +324,13 @@ pub(crate) mod testing {
         f: impl FnOnce(&mut Src<'_>) -> T,
     ) -> T {
         let stop = AtomicBool::new(false);
+        let budget = AtomicU64::new(u64::MAX);
         let env = SrcEnv {
             reader: &data,
             dev_len: data.len() as u64,
             stop: &stop,
             block_size: 4096,
+            search_budget: &budget,
         };
         let mut win = Window::new();
         let cache = &data[..cache_len.min(data.len())];
@@ -310,6 +355,33 @@ pub(crate) mod testing {
             assert_eq!(data[(at + 10) as usize], 10);
             assert_eq!(src.find_byte(0, u64::MAX, 250), Some(240));
         });
+    }
+
+    #[test]
+    fn budgeted_searches_share_one_budget() {
+        let mut data = vec![0u8; 100_000];
+        data[50_000..50_004].copy_from_slice(b"END!");
+        let stop = AtomicBool::new(false);
+        let run = |budget: &AtomicU64| {
+            let env = SrcEnv {
+                reader: &data,
+                dev_len: data.len() as u64,
+                stop: &stop,
+                block_size: 4096,
+                search_budget: budget,
+            };
+            let mut win = Window::new();
+            let mut src = Src::new(&env, 0, u64::MAX, &[], 0, &mut win);
+            src.find_budgeted(0, 100_000, b"END!")
+        };
+        // Enough budget: found, and only the bytes up to the match are charged.
+        let budget = AtomicU64::new(60_000);
+        assert_eq!(run(&budget), Some(50_000));
+        assert_eq!(budget.load(Ordering::Relaxed), 60_000 - 50_004);
+        // Too little: the search stops early and the budget is spent.
+        assert_eq!(run(&budget), None);
+        assert_eq!(budget.load(Ordering::Relaxed), 0);
+        assert_eq!(run(&budget), None);
     }
 
     #[test]

@@ -149,6 +149,10 @@ pub struct SourceInfo {
 /// An opened, strictly read-only source (disk image or raw device).
 pub struct Source {
     origin: SourceOrigin,
+    /// Physical origins behind a [`SourceOrigin::Provided`] device (RAID members, the
+    /// container of a decrypted volume, ...), checked by
+    /// [`check_destination`](crate::export::check_destination).
+    backing: Vec<SourceOrigin>,
     raw: Arc<dyn BlockDevice>,
     tolerant: Arc<TolerantBlockDevice<Arc<dyn BlockDevice>>>,
     descriptor: DeviceDescriptor,
@@ -553,6 +557,30 @@ impl Source {
         Self::build(SourceOrigin::Provided(name), descriptor, device, Vec::new())
     }
 
+    /// Like [`Source::from_device`], for a device assembled or decoded from other
+    /// sources (a RAID array, a decrypted volume, a helper-process device): `backing`
+    /// names the image files and raw devices its bytes come from, so that
+    /// [`check_destination`](crate::export::check_destination) refuses to recover onto
+    /// them. Nested [`SourceOrigin::Provided`] entries are ignored.
+    pub fn from_device_with_backing(
+        name: impl Into<String>,
+        device: Arc<dyn BlockDevice>,
+        backing: impl IntoIterator<Item = SourceOrigin>,
+    ) -> Result<Self> {
+        let mut source = Self::from_device(name, device)?;
+        source.backing = backing
+            .into_iter()
+            .filter(|o| !matches!(o, SourceOrigin::Provided(_)))
+            .collect();
+        Ok(source)
+    }
+
+    /// The physical origins behind a [`SourceOrigin::Provided`] device (empty when not
+    /// known; see [`Source::from_device_with_backing`]).
+    pub fn backing(&self) -> &[SourceOrigin] {
+        &self.backing
+    }
+
     fn build(
         origin: SourceOrigin,
         descriptor: DeviceDescriptor,
@@ -579,6 +607,7 @@ impl Source {
         warnings.extend(table.warnings.iter().cloned());
         Ok(Self {
             origin,
+            backing: Vec::new(),
             raw,
             tolerant,
             descriptor,

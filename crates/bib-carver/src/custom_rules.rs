@@ -22,7 +22,15 @@
 //! [`crate::CarveConfig::custom_rules`]. A hit whose footer is found is
 //! reported with [`Confidence::Medium`] and a validated size; without a
 //! footer (or when it is not found within `max_size`) the hit is clamped to
-//! `max_size` (or the end of the source) with [`Confidence::Low`].
+//! `max_size` (or the end of the source) with [`Confidence::Low`]. `max_size`
+//! defaults to [`DEFAULT_CUSTOM_MAX_SIZE`] (64 MiB).
+//!
+//! Footer searches share one I/O budget per carving run (linear in the scan
+//! size), so a common header whose footer is missing cannot make the carver
+//! re-read `max_size` bytes at every match; once the budget is spent, hits
+//! are clamped as if no footer was found. Custom hits never make the carver
+//! skip the region they span, so built-in detectors still carve the real
+//! files inside it.
 //!
 //! ```
 //! use bib_carver::{CarveConfig, Carver};
@@ -57,6 +65,9 @@ use crate::source::Src;
 use crate::types::{Confidence, FileCategory, SignatureKind};
 use crate::util::intern;
 
+/// `max_size` of a rule that does not set one: 64 MiB.
+pub const DEFAULT_CUSTOM_MAX_SIZE: u64 = 64 << 20;
+
 /// A user-defined signature rule, as written in TOML.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomRule {
@@ -76,6 +87,7 @@ pub struct CustomRule {
     /// found after the header.
     pub footer_hex: Option<String>,
     /// Maximum file size in bytes (and the clamp when no footer is found).
+    /// [`DEFAULT_CUSTOM_MAX_SIZE`] when the TOML omits it.
     pub max_size: u64,
     /// Minimum file size; footers that would end the file earlier are
     /// skipped. Defaults to 0.
@@ -356,7 +368,9 @@ impl Detector for CompiledRule {
         };
         if let Some(footer) = &r.footer {
             let from = header_end.max(r.min_size.saturating_sub(footer.len() as u64));
-            if let Some(at) = src.find(from, limit, footer) {
+            // Charged to the run's search budget: a common header with a missing footer
+            // must not turn into `headers × max_size` bytes of reads.
+            if let Some(at) = src.find_budgeted(from, limit, footer) {
                 return detection(at + footer.len() as u64, Confidence::Medium, true);
             }
         }
@@ -611,7 +625,7 @@ fn rule_from_table(line: usize, kv: Vec<Pair>) -> Result<CustomRule, RuleError> 
         header_hex: header_hex.ok_or_else(|| missing("header_hex"))?,
         header_offset,
         footer_hex,
-        max_size: max_size.ok_or_else(|| missing("max_size"))?,
+        max_size: max_size.unwrap_or(DEFAULT_CUSTOM_MAX_SIZE),
         min_size,
         prefer_over_builtin: prefer,
     })
@@ -669,10 +683,7 @@ prefer_over_builtin = true
         let cases = [
             ("name = \"x\"", Some(1)),
             ("[[rule]]\nname = \"x\"\nbogus = 1", Some(3)),
-            (
-                "[[rule]]\nname = \"x\"\nextension=\"y\"\nheader_hex=\"00\"",
-                Some(1),
-            ),
+            ("[[rule]]\nname = \"x\"\nheader_hex=\"00\"", Some(1)),
             ("[[rule]]\nname = \"x\nextension=\"y\"", Some(2)),
             ("[[rule]]\ncategory = \"spreadsheet\"", Some(2)),
             ("[[rule]]\nmax_size = \"12 parsecs\"", Some(2)),
@@ -744,6 +755,14 @@ prefer_over_builtin = true
             .compile()
             .is_err()
         );
+    }
+
+    #[test]
+    fn max_size_defaults_to_64_mib() {
+        let rules =
+            parse_custom_rules("[[rule]]\nname = \"x\"\nextension = \"y\"\nheader_hex = \"00 01\"")
+                .unwrap();
+        assert_eq!(rules[0].max_size, DEFAULT_CUSTOM_MAX_SIZE);
     }
 
     #[test]

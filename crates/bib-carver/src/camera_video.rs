@@ -177,7 +177,7 @@ pub fn scan_camera_videos(
         .filter_map(|off| MoovCand::parse(reader, off, opts.max_moov_size))
         .filter(|m| !m.movie.tracks.is_empty())
         .collect();
-    let mut pairs = pair_up(reader, &ftyps, &moovs);
+    let mut pairs = pair_up(reader, &ftyps, &moovs, opts);
     pairs.truncate(opts.max_videos);
     // Reassemble every pair; then, where two videos claim the same device
     // cluster, the one whose samples were verified inside it keeps it and
@@ -767,11 +767,32 @@ fn layout(f: &FileStart, m: &MoovCand) -> Option<(u64, u64)> {
 }
 
 /// Pairs moov candidates with file starts. Returns `(ftyp idx, moov idx)`.
-fn pair_up(reader: &dyn ReadAt, ftyps: &[FileStart], moovs: &[MoovCand]) -> Vec<(usize, usize)> {
+///
+/// Only file starts before a `moov` and within [`VideoScanOptions::search_window`] of
+/// it are tried (each try reads up to 64 KiB), so a device full of camera clips does
+/// not cost `ftyps × moovs` walks; the stop flag is honoured between tries.
+fn pair_up(
+    reader: &dyn ReadAt,
+    ftyps: &[FileStart],
+    moovs: &[MoovCand],
+    opts: &VideoScanOptions,
+) -> Vec<(usize, usize)> {
+    let mut by_offset: Vec<usize> = (0..ftyps.len()).collect();
+    by_offset.sort_by_key(|&fi| ftyps[fi].offset);
     let mut scored: Vec<(i64, usize, usize)> = Vec::new();
-    for (mi, m) in moovs.iter().enumerate() {
+    'moovs: for (mi, m) in moovs.iter().enumerate() {
+        if opts.stopped() {
+            break;
+        }
         let plan = Plan::new(&m.movie);
-        for (fi, f) in ftyps.iter().enumerate() {
+        let lo = m.offset.saturating_sub(opts.search_window);
+        let first = by_offset.partition_point(|&fi| ftyps[fi].offset < lo);
+        let last = by_offset.partition_point(|&fi| ftyps[fi].offset <= m.offset);
+        for &fi in by_offset.get(first..last).unwrap_or_default() {
+            if opts.stopped() {
+                break 'moovs;
+            }
+            let f = &ftyps[fi];
             if let Some(p) = f.inline_moov {
                 if f.offset + p == m.offset {
                     scored.push((i64::MAX, fi, mi));
@@ -803,13 +824,8 @@ fn pair_up(reader: &dyn ReadAt, ftyps: &[FileStart], moovs: &[MoovCand]) -> Vec<
                 continue;
             }
             // Prefer verified matches, then the nearest preceding file start.
-            let distance = m.offset.abs_diff(f.offset).min(i64::MAX as u64 / 4) as i64;
-            let before = if f.offset <= m.offset {
-                0
-            } else {
-                i64::MAX / 8
-            };
-            scored.push((score * (1 << 40) - distance - before, fi, mi));
+            let distance = (m.offset - f.offset).min(i64::MAX as u64 / 4) as i64;
+            scored.push((score * (1 << 40) - distance, fi, mi));
         }
     }
     scored.sort_by_key(|s| std::cmp::Reverse(s.0));
@@ -1335,6 +1351,47 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         export_reassembled(&disk, v, &mut out).unwrap();
         assert_eq!(out, mp4);
+    }
+
+    /// C-M5: pairing only tries file starts before a `moov` and within the search
+    /// window, and stops when asked to.
+    #[test]
+    fn pairing_honours_the_search_window_and_the_stop_flag() {
+        let mp4 = camera_mp4(5, 20, 640, 480);
+        let mut disk = vec![0u8; 4096];
+        disk.extend_from_slice(&mp4);
+        let moov_at = 4096 + memmem::find(&mp4, b"moov").unwrap() as u64 - 4;
+        let ftyps: Vec<FileStart> = [4096u64]
+            .into_iter()
+            .filter_map(|o| FileStart::parse(&disk, o))
+            .collect();
+        let moovs: Vec<MoovCand> = MoovCand::parse(&disk, moov_at, 1 << 20)
+            .into_iter()
+            .collect();
+        assert_eq!((ftyps.len(), moovs.len()), (1, 1));
+        let opts = VideoScanOptions::default();
+        assert_eq!(pair_up(&disk, &ftyps, &moovs, &opts), vec![(0, 0)]);
+        // The file start is farther from the moov than the window allows.
+        let narrow = VideoScanOptions {
+            search_window: moov_at - 4096 - 1,
+            ..VideoScanOptions::default()
+        };
+        assert!(pair_up(&disk, &ftyps, &moovs, &narrow).is_empty());
+        // A moov never pairs with a file start after it.
+        let later: Vec<FileStart> = [4096u64]
+            .into_iter()
+            .filter_map(|o| FileStart::parse(&disk, o))
+            .map(|mut f| {
+                f.offset = moov_at + 512;
+                f
+            })
+            .collect();
+        assert!(pair_up(&disk, &later, &moovs, &opts).is_empty());
+        let stopped = VideoScanOptions {
+            stop_flag: Some(Arc::new(AtomicBool::new(true))),
+            ..VideoScanOptions::default()
+        };
+        assert!(pair_up(&disk, &ftyps, &moovs, &stopped).is_empty());
     }
 
     #[test]

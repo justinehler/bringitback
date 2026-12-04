@@ -10,6 +10,11 @@
 //!
 //! Entry ids are session ids (SQLite row ids), stable for the life of the session. The
 //! driver's own id is kept internally to read content back.
+//!
+//! While a scan writes a session file it holds an advisory lock file next to it
+//! (`<name>.bibscan.lock`, see [`ScanSession::lock_for_scan`]) naming the process, so a
+//! second scan of the same file is refused and other processes can tell a scan that is
+//! running ([`ScanSession::scan_lock_holder`]) from one that was interrupted.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +35,158 @@ use crate::error::{EngineError, Result};
 use crate::scanner::{ScanMode, ScanStatus};
 use crate::util::{db_to_size, db_to_u64, now_ms, size_to_db, u64_to_db};
 use crate::verify::ContentStatus;
+
+/// Advisory lock held while a scan writes a session file (see
+/// [`ScanSession::lock_for_scan`]). Dropping it removes the lock file.
+#[derive(Debug)]
+pub struct ScanLock {
+    path: PathBuf,
+}
+
+/// The lock file of session `session`: `<session>.lock`.
+pub fn scan_lock_path(session: &Path) -> PathBuf {
+    let mut name = session.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    session.with_file_name(name)
+}
+
+impl ScanLock {
+    fn acquire(session: &Path) -> Result<Option<Self>> {
+        use std::io::Write as _;
+        let path = scan_lock_path(session);
+        let me = format!(
+            "{} {}\n",
+            std::process::id(),
+            process_start_marker(std::process::id())
+        );
+        for _ in 0..4 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    let lock = ScanLock { path };
+                    if f.write_all(me.as_bytes()).and_then(|()| f.flush()).is_err() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(lock));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    if let Some(pid) = lock_holder(&path, &text) {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "{} is being scanned by another process (PID {pid}); wait for it \
+                             to finish or stop it first",
+                            session.display()
+                        )));
+                    }
+                    // Stale: move it aside, then make sure what was moved is the stale
+                    // lock read above and not one a racing process just created.
+                    let aside = path.with_extension(format!("stale-{}", std::process::id()));
+                    if std::fs::rename(&path, &aside).is_ok() {
+                        let moved = std::fs::read_to_string(&aside).unwrap_or_default();
+                        if moved != text {
+                            let _ = std::fs::rename(&aside, &path);
+                        } else {
+                            let _ = std::fs::remove_file(&aside);
+                        }
+                    }
+                }
+                // Read-only folders and the like: scanning proceeds without the lock.
+                Err(_) => return Ok(None),
+            }
+        }
+        Err(EngineError::InvalidArgument(format!(
+            "could not take the scan lock of {}",
+            session.display()
+        )))
+    }
+}
+
+impl Drop for ScanLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The live process holding lock file `lock` whose content is `text` (`"<pid>
+/// <start marker>"`).
+fn lock_holder(lock: &Path, text: &str) -> Option<u32> {
+    let mut it = text.split_whitespace();
+    let Some(pid) = it.next().and_then(|p| p.parse::<u32>().ok()) else {
+        // Being written right now, or garbage: trust it only while it is fresh.
+        let fresh = std::fs::metadata(lock)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < std::time::Duration::from_secs(10));
+        return fresh.then_some(0);
+    };
+    let marker = it.next().unwrap_or("0");
+    if !process_alive(pid) {
+        return None;
+    }
+    // A recorded start time that no longer matches means the PID was reused.
+    let now = process_start_marker(pid);
+    if marker != "0" && now != "0" && marker != now {
+        return None;
+    }
+    Some(pid)
+}
+
+/// When process `pid` started (Linux: clock ticks since boot, from `/proc`), or `"0"`
+/// when unknown. Distinguishes a reused PID from the original process.
+fn process_start_marker(pid: u32) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // Field 22 (starttime); fields after the parenthesized command name start at 3.
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+            .unwrap_or("0")
+            .to_string()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        "0".to_string()
+    }
+}
+
+/// Whether process `pid` exists.
+fn process_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        crate::util::run_command(
+            "ps",
+            &["-p", &pid.to_string(), "-o", "pid="],
+            std::time::Duration::from_secs(2),
+        )
+        .is_some()
+    }
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        crate::util::run_command(
+            "tasklist",
+            &["/FI", &filter, "/NH", "/FO", "CSV"],
+            std::time::Duration::from_secs(5),
+        )
+        .is_some_and(|out| String::from_utf8_lossy(&out).contains(&format!("\"{pid}\"")))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
 
 /// `PRAGMA application_id` of `.bibscan` files ("BIBS").
 const APPLICATION_ID: i32 = 0x4249_4253;
@@ -407,6 +564,11 @@ pub(crate) struct DedupCandidate {
     /// Target offset of the file's first byte, when known.
     pub primary_phys: Option<u64>,
     pub carved: bool,
+    /// Coarse recovery health.
+    pub health: HealthState,
+    /// The complete extent list (serialized) of a metadata entry with physical extents;
+    /// two entries with equal lists read exactly the same bytes.
+    pub extents: Option<String>,
 }
 
 /// Carved hits of one category.
@@ -654,8 +816,38 @@ impl ScanSession {
             && head.get(68..72) == Some(APPLICATION_ID.to_be_bytes().as_slice())
     }
 
+    /// Opens an existing session file, waiting at most `busy` for a lock held by another
+    /// connection (instead of the usual 10 s): for quick, non-essential lookups such as
+    /// discovering sessions in a folder.
+    pub(crate) fn open_with_busy_timeout(
+        path: impl AsRef<Path>,
+        busy: std::time::Duration,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        if !path.is_file() {
+            return Err(EngineError::NotFound(format!(
+                "scan session {}",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::init_with(conn, Some(path.to_path_buf()), false, busy)
+    }
+
     fn init(conn: Connection, path: Option<PathBuf>, new: bool) -> Result<Self> {
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Self::init_with(conn, path, new, std::time::Duration::from_secs(10))
+    }
+
+    fn init_with(
+        conn: Connection,
+        path: Option<PathBuf>,
+        new: bool,
+        busy: std::time::Duration,
+    ) -> Result<Self> {
+        conn.busy_timeout(busy)?;
         let app_id: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         if !new && app_id != APPLICATION_ID {
             return Err(EngineError::InvalidArgument(
@@ -720,6 +912,29 @@ impl ScanSession {
     /// The session file, or `None` for an in-memory session.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Takes the scan lock of this session file (see the [module docs](self)); `None`
+    /// for an in-memory session, or when the lock file cannot be created at all (the
+    /// lock is advisory). Released when the returned guard is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::InvalidArgument`] when a live process (this one included) is
+    /// already scanning the session.
+    pub fn lock_for_scan(&self) -> Result<Option<ScanLock>> {
+        match &self.path {
+            Some(p) => ScanLock::acquire(p),
+            None => Ok(None),
+        }
+    }
+
+    /// The process id of the live process scanning the session file `path`, if any.
+    /// A lock left behind by a process that is gone (crash, forced quit) is ignored.
+    pub fn scan_lock_holder(path: impl AsRef<Path>) -> Option<u32> {
+        let lock = scan_lock_path(path.as_ref());
+        let text = std::fs::read_to_string(&lock).ok()?;
+        lock_holder(&lock, &text)
     }
 
     // ------------------------------------------------------------------ scan state
@@ -1632,13 +1847,14 @@ impl ScanSession {
     /// Files that are candidates for cross-tier deduplication.
     pub(crate) fn dedup_candidates(&self) -> Result<Vec<DedupCandidate>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT id, source, size, path, carved_offset, extents FROM entries \
+            "SELECT id, source, size, path, carved_offset, extents, health FROM entries \
              WHERE kind = 'file' AND size > 0",
         )?;
         let rows = st.query_map([], |r| {
             let source = parse_source(r.get_ref(1)?.as_str()?);
             let carved: Option<i64> = r.get(4)?;
             let extents = r.get_ref(5)?.as_str()?;
+            let health = HealthState::of(&health_from_db(r.get_ref(6)?.as_str()?, None));
             let primary_phys = match carved {
                 Some(off) => Some(db_to_size(off)),
                 None if extents == "[]" => None,
@@ -1655,8 +1871,10 @@ impl ScanSession {
                 source,
                 size: db_to_size(r.get(2)?),
                 path: r.get(3)?,
-                primary_phys,
                 carved: carved.is_some(),
+                health,
+                extents: (carved.is_none() && primary_phys.is_some()).then(|| extents.to_string()),
+                primary_phys,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1929,6 +2147,38 @@ mod tests {
         assert!(s.recovered_info(4).unwrap().is_none());
         s.clear_recovered(&[3]).unwrap();
         assert_eq!(s.recovered_entry_ids().unwrap(), HashSet::from([7, 9]));
+    }
+
+    #[test]
+    fn scan_lock_refuses_a_second_scan_and_ignores_stale_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.bibscan");
+        let s = ScanSession::create(&path).unwrap();
+        assert!(ScanSession::scan_lock_holder(&path).is_none());
+        let lock = s.lock_for_scan().unwrap().unwrap();
+        assert_eq!(
+            ScanSession::scan_lock_holder(&path),
+            Some(std::process::id())
+        );
+        // A second scan of the same file (here: this very process) is refused.
+        let other = ScanSession::open(&path).unwrap();
+        assert!(matches!(
+            other.lock_for_scan(),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        drop(lock);
+        assert!(ScanSession::scan_lock_holder(&path).is_none());
+        assert!(!scan_lock_path(&path).exists());
+        // A lock left by a process that is gone is stale and taken over.
+        std::fs::write(scan_lock_path(&path), format!("{} 0\n", u32::MAX - 7)).unwrap();
+        assert!(ScanSession::scan_lock_holder(&path).is_none());
+        let lock = other.lock_for_scan().unwrap();
+        assert!(lock.is_some());
+        assert!(ScanSession::in_memory()
+            .unwrap()
+            .lock_for_scan()
+            .unwrap()
+            .is_none());
     }
 
     #[test]
