@@ -34,15 +34,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use bib_fs::{
-    read_from_extents, score_extents, AllocationBitmap, BibFsError, BlockBitmap, EncryptionInfo,
-    EntryKind, EntrySource, ExtentRun, FilesystemDriver, FilesystemKind, FsEntry, HistoryKind,
-    HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, RecoveryHealth, ScanEvent, ScanMode,
-    ScanOptions, UnlockCredentials, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
+    read_from_extents, score_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockSweep,
+    EncryptionInfo, EntryKind, EntrySource, ExtentRun, FilesystemDriver, FilesystemKind, FsEntry,
+    HistoryKind, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, RecoveryHealth, ScanEvent,
+    ScanMode, ScanOptions, SweepObserver, UnlockCredentials, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
 };
 use serde_json::{json, Value};
 
 use crate::btree::Walk;
-use crate::carve::{carve_with_skip, CarveOptions, CarveResult};
+use crate::carve::{carve_with_skip, BlockSweepCollector, CarveOptions, CarveResult};
 use crate::checksum::verify_block_checksum;
 use crate::container::{ApfsContainer, OpenOptions};
 use crate::decmpfs::DecmpfsHeader;
@@ -622,11 +622,20 @@ impl ApfsMounted {
     /// Live volume trees and checkpoint/snapshot history are walked and flushed FIRST so
     /// the folder hierarchy and intact/historical files appear in the UI within seconds,
     /// before any multi-terabyte orphaned-metadata block sweep begins.
+    ///
+    /// With `sweep` (a deep scan that also carves), the orphaned-metadata hunt rides on
+    /// the engine's signature-carving sweep instead of reading the container itself:
+    ///
+    /// 1. live trees, history and the live tree nodes' free space (seconds);
+    /// 2. one combined block sweep, raw carving and metadata classification sharing
+    ///    every chunk read ([`Self::fused_sweep`]);
+    /// 3. orphan pools, lost volumes and placement, also after an early stop.
     fn scan_checkpoint_state(
         &self,
         xid: u64,
         opts: &ScanOptions,
         emitter: &mut Emitter<'_>,
+        sweep: Option<&mut dyn BlockSweep>,
     ) -> Result<(), BibFsError> {
         let live_xid = self.container.xid();
         let at = self.container_at(xid)?;
@@ -787,9 +796,28 @@ impl ApfsMounted {
             st.live.extents.shrink_to_fit();
         }
 
-        // Phase 3: Orphaned metadata sweep over non-live-file blocks, followed by orphan
-        // placement and recovered lost volumes.
-        let carved = self.carve_container(opts, &live_data_blocks, emitter)?;
+        // Phase 3: Orphaned metadata sweep over non-live-file blocks (alone, or fused with
+        // the engine's carving sweep), followed by orphan placement and recovered lost
+        // volumes.
+        let (carved, deferred) = match sweep {
+            Some(sweep) => self.fused_sweep(opts, &live_data_blocks, sweep, emitter)?,
+            None => (
+                self.carve_container(opts, &live_data_blocks, emitter)?,
+                None,
+            ),
+        };
+        // A stopped fused sweep still places what it found (the bytes already read are
+        // not read again when the scan resumes), so finishing ignores the stop flag.
+        let finish_opts;
+        let opts = if deferred.is_some() {
+            finish_opts = ScanOptions {
+                stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                ..opts.clone()
+            };
+            &finish_opts
+        } else {
+            opts
+        };
         let recovered = self.open_recovered_volumes(&carved, emitter);
         let mut pools = self.build_pools(&carved, &recovered, emitter);
 
@@ -822,7 +850,10 @@ impl ApfsMounted {
                 emitter.flush_volume(vo.out)?;
             }
         }
-        Ok(())
+        match deferred {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Deleted entries from older checkpoints and from snapshots of one volume.
@@ -1022,30 +1053,8 @@ impl ApfsMounted {
     ) -> Result<CarveResult, BibFsError> {
         let phase = "orphaned metadata: scanning container blocks";
         emitter.phase(phase);
-        let mut keys = Vec::new();
-        for v in &self.volumes {
-            if let Some(k) = self.container.volume_key(&v.uuid) {
-                keys.push(Arc::new(k.xts().clone()));
-            }
-        }
-        // Current fs-tree nodes: the newest object-map version of every node.
-        let mut live_nodes = HashSet::new();
-        for v in self.volumes.iter().filter(|v| v.open_error.is_none()) {
-            let Ok(vol) = self.container.volume(v.index) else {
-                continue;
-            };
-            let Ok((entries, _)) = vol.omap().and_then(|o| o.entries_tolerant()) else {
-                continue;
-            };
-            let mut newest: HashMap<u64, (u64, u64)> = HashMap::new();
-            for m in entries.into_iter().filter(|m| m.xid <= vol.tree_xid()) {
-                let slot = newest.entry(m.oid).or_insert((m.xid, m.paddr));
-                if m.xid >= slot.0 {
-                    *slot = (m.xid, m.paddr);
-                }
-            }
-            live_nodes.extend(newest.into_values().map(|(_, p)| p));
-        }
+        let keys = self.sweep_keys();
+        let live_nodes = self.live_tree_nodes();
         let skip_blocks = build_skip_blocks(live_data_blocks, &live_nodes);
         let bs = u64::from(self.container.block_size());
         let stop = || opts.is_cancelled();
@@ -1080,6 +1089,86 @@ impl ApfsMounted {
             ));
         }
         Ok(res)
+    }
+
+    /// Unlocked volume keys, in [`Self::key_owner`] order.
+    fn sweep_keys(&self) -> Vec<Arc<crate::crypto::XtsKey>> {
+        self.volumes
+            .iter()
+            .filter_map(|v| self.container.volume_key(&v.uuid))
+            .map(|k| Arc::new(k.xts().clone()))
+            .collect()
+    }
+
+    /// Current fs-tree nodes: the newest object-map version of every node of every
+    /// readable volume.
+    fn live_tree_nodes(&self) -> HashSet<u64> {
+        let mut live_nodes = HashSet::new();
+        for v in self.volumes.iter().filter(|v| v.open_error.is_none()) {
+            let Ok(vol) = self.container.volume(v.index) else {
+                continue;
+            };
+            let Ok((entries, _)) = vol.omap().and_then(|o| o.entries_tolerant()) else {
+                continue;
+            };
+            let mut newest: HashMap<u64, (u64, u64)> = HashMap::new();
+            for m in entries.into_iter().filter(|m| m.xid <= vol.tree_xid()) {
+                let slot = newest.entry(m.oid).or_insert((m.xid, m.paddr));
+                if m.xid >= slot.0 {
+                    *slot = (m.xid, m.paddr);
+                }
+            }
+            live_nodes.extend(newest.into_values().map(|(_, p)| p));
+        }
+        live_nodes
+    }
+
+    /// Stages 1b and 2 of a fused deep scan: inspects the live tree nodes right away, then
+    /// lets the engine's single carving sweep feed every chunk it reads to a
+    /// [`BlockSweepCollector`] (no second pass over the device).
+    ///
+    /// Returns what was found plus the error to report once it has been placed: an
+    /// incomplete sweep ([`BibFsError::Cancelled`]) or a failed one. An outer `Err` means
+    /// the scan stopped before the sweep started.
+    fn fused_sweep(
+        &self,
+        opts: &ScanOptions,
+        live_data_blocks: &[(u64, u64)],
+        sweep: &mut dyn BlockSweep,
+        emitter: &mut Emitter<'_>,
+    ) -> Result<(CarveResult, Option<BibFsError>), BibFsError> {
+        let phase = "orphaned metadata: inspecting live tree nodes";
+        emitter.phase(phase);
+        let mut collector = BlockSweepCollector::new(
+            self.container.block_size(),
+            self.container.block_count(),
+            self.container.offset(),
+            self.sweep_keys(),
+            self.live_tree_nodes(),
+        );
+        collector.ignore_blocks(live_data_blocks.to_vec());
+        let stop = || opts.is_cancelled();
+        let complete =
+            collector.inspect_live_nodes(self.container.device().as_ref(), &stop, &mut |_, _| {});
+        if !complete {
+            return Err(BibFsError::Cancelled);
+        }
+        emitter.progress(phase, opts)?;
+
+        let report = sweep.run(&mut collector);
+        let deferred = match report {
+            Ok(r) if r.complete => None,
+            Ok(_) => Some(BibFsError::Cancelled),
+            Err(e) => Some(e),
+        };
+        let res = collector.finish(deferred.is_some());
+        if res.unreadable_blocks > 0 {
+            emitter.warn(format!(
+                "{} unreadable live tree nodes skipped",
+                res.unreadable_blocks
+            ));
+        }
+        Ok((res, deferred))
     }
 
     /// Volume uuid -> key index used by the carver.
@@ -1326,6 +1415,38 @@ impl ApfsMounted {
         };
         for id in ids {
             placer.place(id, vo, 0);
+        }
+    }
+
+    /// [`MountedFs::scan`] and [`MountedFs::scan_with_sweep`]: only a deep scan of the
+    /// current state uses `sweep` (for orphaned metadata); otherwise it stays unused and
+    /// the engine carves on its own.
+    fn scan_target(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: Option<&mut dyn BlockSweep>,
+    ) -> Result<(), BibFsError> {
+        let target = match &opts.history_id {
+            None => Target::Checkpoint(self.container.xid()),
+            Some(h) => self.parse_history_id(h)?,
+        };
+        let mut emitter = Emitter { emit, found: 0 };
+        opts.check_cancelled()?;
+        if self.container.is_degraded() {
+            emitter.warn(
+                "the container object map is unreadable in every checkpoint; volumes can only \
+                 be recovered by a deep scan (orphaned superblocks and tree nodes)"
+                    .into(),
+            );
+        }
+        if opts.history_id.is_none() && opts.mode != ScanMode::FastOnly {
+            let points = self.history_points()?;
+            (emitter.emit)(ScanEvent::HistoryPoints(points));
+        }
+        match target {
+            Target::Checkpoint(xid) => self.scan_checkpoint_state(xid, opts, &mut emitter, sweep),
+            Target::Snapshot(index, xid) => self.scan_snapshot(index, xid, opts, &mut emitter),
         }
     }
 
@@ -1881,6 +2002,12 @@ impl Placer<'_> {
     }
 }
 
+impl SweepObserver for BlockSweepCollector {
+    fn on_chunk(&mut self, offset: u64, data: &[u8]) {
+        self.observe(offset, data);
+    }
+}
+
 /// Batches entries and tracks counts for [`ScanEvent`]s.
 struct Emitter<'a> {
     emit: &'a mut dyn FnMut(ScanEvent),
@@ -2036,27 +2163,16 @@ impl MountedFs for ApfsMounted {
     }
 
     fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
-        let target = match &opts.history_id {
-            None => Target::Checkpoint(self.container.xid()),
-            Some(h) => self.parse_history_id(h)?,
-        };
-        let mut emitter = Emitter { emit, found: 0 };
-        opts.check_cancelled()?;
-        if self.container.is_degraded() {
-            emitter.warn(
-                "the container object map is unreadable in every checkpoint; volumes can only \
-                 be recovered by a deep scan (orphaned superblocks and tree nodes)"
-                    .into(),
-            );
-        }
-        if opts.history_id.is_none() && opts.mode != ScanMode::FastOnly {
-            let points = self.history_points()?;
-            (emitter.emit)(ScanEvent::HistoryPoints(points));
-        }
-        match target {
-            Target::Checkpoint(xid) => self.scan_checkpoint_state(xid, opts, &mut emitter),
-            Target::Snapshot(index, xid) => self.scan_snapshot(index, xid, opts, &mut emitter),
-        }
+        self.scan_target(opts, emit, None)
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        self.scan_target(opts, emit, Some(sweep))
     }
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {

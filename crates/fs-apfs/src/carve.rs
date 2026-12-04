@@ -21,6 +21,8 @@
 //! [`carve`] scans container blocks with a cheap object-header pre-filter, verifies the
 //! Fletcher-64 checksum of every candidate and collects what it finds. Nodes of
 //! encrypted volumes are recognised by trial decryption with the unlocked volume keys.
+//! [`BlockSweepCollector`] does the same for blocks read by someone else (the engine's
+//! signature-carving sweep), so a full scan reads the free space only once.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -203,44 +205,14 @@ pub fn carve_with_skip(
 
     let process_chunk = |res: &mut CarveResult, first: u64, chunk: &[u8]| {
         for (i, block) in chunk.chunks_exact(bs).enumerate() {
-            let paddr = first + i as u64;
-            if let Some(kind) = classify(block) {
-                if verify_block_checksum(block) {
-                    let live = opts.live_nodes.contains(&paddr);
-                    take(res, kind, block.to_vec(), paddr, None, live);
-                    continue;
-                }
-            }
-            if opts.keys.is_empty() || block.iter().all(|&b| b == 0) {
-                continue;
-            }
-            // Encrypted volume nodes: decrypt the first unit on the stack to look at the header.
-            let Some(head_src) = block.get(..XTS_UNIT) else {
-                continue;
-            };
-            let mut head = [0u8; XTS_UNIT];
-            for (ki, key) in opts.keys.iter().enumerate() {
-                head.copy_from_slice(head_src);
-                if key
-                    .decrypt(&mut head, paddr.saturating_mul(units_per_block))
-                    .is_err()
-                {
-                    continue;
-                }
-                if classify(&head) != Some(Candidate::FsNode) {
-                    continue;
-                }
-                let mut plain = block.to_vec();
-                if key
-                    .decrypt(&mut plain, paddr.saturating_mul(units_per_block))
-                    .is_ok()
-                    && verify_block_checksum(&plain)
-                {
-                    let live = opts.live_nodes.contains(&paddr);
-                    take(res, Candidate::FsNode, plain, paddr, Some(ki), live);
-                    break;
-                }
-            }
+            inspect_block(
+                res,
+                &opts.keys,
+                &opts.live_nodes,
+                units_per_block,
+                first + i as u64,
+                block,
+            );
         }
     };
 
@@ -384,6 +356,303 @@ pub fn carve_with_skip(
         progress(total_blocks, total_blocks);
     }
     Ok(res)
+}
+
+/// Classifies one container block and keeps it when it is checksum-valid APFS metadata
+/// (trial-decrypting it with each of `keys` when it does not parse in the clear).
+fn inspect_block(
+    res: &mut CarveResult,
+    keys: &[Arc<XtsKey>],
+    live_nodes: &HashSet<u64>,
+    units_per_block: u64,
+    paddr: u64,
+    block: &[u8],
+) {
+    if let Some(kind) = classify(block) {
+        if verify_block_checksum(block) {
+            let live = live_nodes.contains(&paddr);
+            take(res, kind, block.to_vec(), paddr, None, live);
+            return;
+        }
+    }
+    if keys.is_empty() || block.iter().all(|&b| b == 0) {
+        return;
+    }
+    // Encrypted volume nodes: decrypt the first unit on the stack to look at the header.
+    let Some(head_src) = block.get(..XTS_UNIT) else {
+        return;
+    };
+    let mut head = [0u8; XTS_UNIT];
+    for (ki, key) in keys.iter().enumerate() {
+        head.copy_from_slice(head_src);
+        if key
+            .decrypt(&mut head, paddr.saturating_mul(units_per_block))
+            .is_err()
+        {
+            continue;
+        }
+        if classify(&head) != Some(Candidate::FsNode) {
+            continue;
+        }
+        let mut plain = block.to_vec();
+        if key
+            .decrypt(&mut plain, paddr.saturating_mul(units_per_block))
+            .is_ok()
+            && verify_block_checksum(&plain)
+        {
+            let live = live_nodes.contains(&paddr);
+            take(res, Candidate::FsNode, plain, paddr, Some(ki), live);
+            break;
+        }
+    }
+}
+
+/// Largest gap (in blocks) read through rather than seeked over when inspecting live
+/// tree nodes: reading 256 KiB costs less than a disk seek.
+const LIVE_NODE_GAP: u64 = 64;
+
+/// Collects orphaned metadata from container blocks that someone else reads: the APFS
+/// half of the engine's single combined block sweep (signature carving and
+/// orphaned-metadata carving share every byte read).
+///
+/// Blocks are fed through [`BlockSweepCollector::observe`] as device chunks of any
+/// alignment; a block split across two consecutive chunks is reassembled. Live tree nodes
+/// are inspected up front with [`BlockSweepCollector::inspect_live_nodes`] (they are few,
+/// and must be seen even when the sweep resumes past them or stops early) and then
+/// ignored by the sweep, as are the [`ignore_blocks`](Self::ignore_blocks) ranges (live
+/// file data, which can hold APFS-looking blocks of disk images).
+pub struct BlockSweepCollector {
+    block_size: usize,
+    units_per_block: u64,
+    block_count: u64,
+    /// Device byte offset of container block 0.
+    base: u64,
+    keys: Vec<Arc<XtsKey>>,
+    live_nodes: HashSet<u64>,
+    live_nodes_done: bool,
+    ignore: Vec<(u64, u64)>,
+    carry: Vec<u8>,
+    carry_end: u64,
+    res: CarveResult,
+}
+
+impl std::fmt::Debug for BlockSweepCollector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockSweepCollector")
+            .field("block_size", &self.block_size)
+            .field("block_count", &self.block_count)
+            .field("base", &self.base)
+            .field("keys", &self.keys.len())
+            .field("live_nodes", &self.live_nodes.len())
+            .field("ignore", &self.ignore.len())
+            .field("blocks_scanned", &self.res.blocks_scanned)
+            .finish()
+    }
+}
+
+impl BlockSweepCollector {
+    /// A collector for a container of `block_count` blocks of `block_size` bytes whose
+    /// block 0 sits at device byte `base`. `keys` and `live_nodes` are as in
+    /// [`CarveOptions`].
+    pub fn new(
+        block_size: u32,
+        block_count: u64,
+        base: u64,
+        keys: Vec<Arc<XtsKey>>,
+        live_nodes: HashSet<u64>,
+    ) -> Self {
+        let bs = (block_size as usize).max(XTS_UNIT);
+        Self {
+            block_size: bs,
+            units_per_block: bs as u64 / XTS_UNIT as u64,
+            block_count,
+            base,
+            keys,
+            live_nodes,
+            live_nodes_done: false,
+            ignore: Vec::new(),
+            carry: Vec::new(),
+            carry_end: 0,
+            res: CarveResult::default(),
+        }
+    }
+
+    /// Container block ranges (half-open, any order) that observed chunks never inspect.
+    pub fn ignore_blocks(&mut self, mut ranges: Vec<(u64, u64)>) {
+        ranges.retain(|&(s, e)| s < e);
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        self.ignore = merged;
+    }
+
+    /// Reads and inspects every live tree node (sorted, nearby nodes coalesced into one
+    /// read) for stale inode records in its free space. Afterwards the sweep skips them.
+    /// Returns `false` when `should_stop` ended the pass early.
+    pub fn inspect_live_nodes(
+        &mut self,
+        dev: &dyn BlockDevice,
+        should_stop: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> bool {
+        let bs = self.block_size;
+        let bs64 = bs as u64;
+        let dev_blocks = dev.len() / bs64;
+        let mut nodes: Vec<u64> = self
+            .live_nodes
+            .iter()
+            .copied()
+            .filter(|&b| b < self.block_count && b < dev_blocks)
+            .collect();
+        nodes.sort_unstable();
+        let total = nodes.len() as u64;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        let mut done = 0u64;
+        let mut last_report = 0u64;
+        while let Some(&first) = nodes.get(i) {
+            if should_stop() {
+                return false;
+            }
+            // Extend the run while the next node is close and the read stays bounded.
+            let mut j = i + 1;
+            let mut last = first;
+            while let Some(&n) = nodes.get(j) {
+                if n - last > LIVE_NODE_GAP || n - first >= CHUNK_BLOCKS {
+                    break;
+                }
+                last = n;
+                j += 1;
+            }
+            let count = last - first + 1;
+            buf.resize(count as usize * bs, 0);
+            let ok = first
+                .checked_mul(bs64)
+                .is_some_and(|off| dev.read_exact_at(off, &mut buf).is_ok());
+            for &n in nodes.get(i..j).unwrap_or_default() {
+                let rel = ((n - first) as usize) * bs;
+                let Some(block) = buf.get_mut(rel..rel + bs) else {
+                    continue;
+                };
+                if !ok && dev.read_exact_at(n.saturating_mul(bs64), block).is_err() {
+                    self.res.unreadable_blocks += 1;
+                    continue;
+                }
+                inspect_block(
+                    &mut self.res,
+                    &self.keys,
+                    &self.live_nodes,
+                    self.units_per_block,
+                    n,
+                    block,
+                );
+            }
+            done += (j - i) as u64;
+            i = j;
+            if done - last_report >= 4096 || done == total {
+                progress(done, total);
+                last_report = done;
+            }
+        }
+        self.live_nodes_done = true;
+        true
+    }
+
+    /// Inspects a chunk of device bytes starting at device byte `offset`.
+    pub fn observe(&mut self, offset: u64, data: &[u8]) {
+        let bs = self.block_size;
+        let bs64 = bs as u64;
+        let mut offset = offset;
+        let mut data = data;
+        if !self.carry.is_empty() {
+            if offset == self.carry_end {
+                let take = (bs - self.carry.len()).min(data.len());
+                self.carry
+                    .extend_from_slice(data.get(..take).unwrap_or_default());
+                data = data.get(take..).unwrap_or_default();
+                offset += take as u64;
+                self.carry_end = offset;
+                if self.carry.len() < bs {
+                    return;
+                }
+                let block = std::mem::take(&mut self.carry);
+                if let Some(rel) = offset
+                    .checked_sub(bs64)
+                    .and_then(|start| start.checked_sub(self.base))
+                {
+                    self.observe_run(rel / bs64, &block);
+                }
+                self.carry = block;
+            }
+            self.carry.clear();
+        }
+        if offset < self.base {
+            let skip = (self.base - offset).min(data.len() as u64);
+            data = data.get(skip as usize..).unwrap_or_default();
+            offset += skip;
+        }
+        if data.is_empty() {
+            return;
+        }
+        let rel = offset - self.base;
+        let lead = ((bs64 - rel % bs64) % bs64) as usize;
+        let Some(aligned) = data.get(lead..) else {
+            return;
+        };
+        let offset = offset + lead as u64;
+        let full = aligned.len() / bs * bs;
+        self.observe_run(
+            (offset - self.base) / bs64,
+            aligned.get(..full).unwrap_or_default(),
+        );
+        if let Some(rest) = aligned.get(full..).filter(|r| !r.is_empty()) {
+            self.carry.extend_from_slice(rest);
+            self.carry_end = offset + aligned.len() as u64;
+        }
+    }
+
+    fn observe_run(&mut self, first: u64, chunk: &[u8]) {
+        let mut ig = self.ignore.partition_point(|&(_, e)| e <= first);
+        for (i, block) in chunk.chunks_exact(self.block_size).enumerate() {
+            let paddr = first + i as u64;
+            if paddr >= self.block_count {
+                break;
+            }
+            self.res.blocks_scanned += 1;
+            while self.ignore.get(ig).is_some_and(|&(_, e)| e <= paddr) {
+                ig += 1;
+            }
+            if self.ignore.get(ig).is_some_and(|&(s, _)| s <= paddr)
+                || (self.live_nodes_done && self.live_nodes.contains(&paddr))
+            {
+                continue;
+            }
+            inspect_block(
+                &mut self.res,
+                &self.keys,
+                &self.live_nodes,
+                self.units_per_block,
+                paddr,
+                block,
+            );
+        }
+    }
+
+    /// What was found so far.
+    pub fn result(&self) -> &CarveResult {
+        &self.res
+    }
+
+    /// Everything found; `cancelled` is set as given.
+    pub fn finish(mut self, cancelled: bool) -> CarveResult {
+        self.res.cancelled = cancelled;
+        self.res
+    }
 }
 
 /// Returns the next contiguous `[start, start + count)` run of blocks in `[cursor, end)`

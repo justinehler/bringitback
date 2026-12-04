@@ -813,3 +813,309 @@ fn deep_scan_emits_live_entries_before_carving_and_skips_live_extents() {
     assert!(offsets.contains(&png_at), "lost PNG should still be carved");
     assert!(offsets.contains(&pdf_at), "lost PDF should still be carved");
 }
+
+/// Counts every byte read from the wrapped device, and raises `stop` when a sweep-sized
+/// read (1 MiB or more) starts at or past `stop_at`: deterministic mid-sweep cancellation
+/// that small probe reads (GPT backup header, superblock probes) never trigger.
+struct CountingDevice {
+    inner: MemoryBlockDevice,
+    read: Arc<std::sync::atomic::AtomicU64>,
+    stop_at: u64,
+    stop: Arc<AtomicBool>,
+}
+
+impl bib_io::BlockDevice for CountingDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
+        if offset >= self.stop_at && buf.len() >= 1 << 20 {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+        let n = self.inner.read_at(offset, buf)?;
+        self.read.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+/// A 32 MiB APFS disk whose deleted `Doomed/` tree survives only as orphaned fs-tree
+/// leaves, plus a PNG and a PDF left in free space early on and a second PNG near the end.
+struct FusedFixture {
+    image: Vec<u8>,
+    container_offset: u64,
+    container_len: u64,
+    volume: String,
+    doomed: Vec<&'static str>,
+    raw: Vec<(u64, Vec<u8>)>,
+}
+
+fn fused_fixture() -> FusedFixture {
+    let mut cb = ContainerBuilder::new(BuilderOptions {
+        block_count: 8192,
+        ..Default::default()
+    });
+    let mut v = VolumeBuilder::new(&mut cb, "Fused", true);
+    v.max_leaf_records = 6;
+    v.max_index_records = 4;
+    v.add_file(&mut cb, "Keep/a.txt", b"kept file\n", Layout::Contiguous);
+    v.add_file(
+        &mut cb,
+        "Keep/live.png",
+        &png(1, 20_000),
+        Layout::Contiguous,
+    );
+    let doomed = vec![
+        "Doomed/report.txt",
+        "Doomed/notes.txt",
+        "Doomed/Sub/inner.txt",
+    ];
+    for (i, p) in doomed.iter().enumerate() {
+        let body = format!("doomed file {i}\n").repeat(300 + 50 * i);
+        v.add_file(&mut cb, p, body.as_bytes(), Layout::Contiguous);
+    }
+    cb.commit(&mut [&mut v]);
+    let mut raw = Vec::new();
+    for data in [png(2, 30_000), pdf(3)] {
+        let blocks = (data.len() as u64).div_ceil(4096) + 1;
+        let start = cb.alloc_blocks(blocks);
+        cb.write_at_block(start, &data);
+        cb.free_blocks(start, blocks);
+        raw.push((start * 4096, data));
+    }
+    // Never-allocated free space near the end of the container.
+    let late = png(4, 25_000);
+    assert!(cb.bytes()[7000 * 4096..7010 * 4096].iter().all(|&b| b == 0));
+    cb.write_at_block(7000, &late);
+    raw.push((7000 * 4096, late));
+    // Delete the tree and push its checkpoint out of the descriptor ring.
+    v.remove(&mut cb, "Doomed");
+    for _ in 0..6 {
+        cb.commit(&mut [&mut v]);
+    }
+    let container_len = cb.bytes().len() as u64;
+    let image =
+        apfs_testgen::gpt::wrap_in_gpt(cb.bytes(), *b"FusedSweep-Disk!", *b"FusedSweep-Part!");
+    let container_offset = image
+        .windows(container_len as usize)
+        .position(|w| w == cb.bytes())
+        .unwrap() as u64;
+    FusedFixture {
+        image,
+        container_offset,
+        container_len,
+        volume: "Fused".into(),
+        doomed,
+        raw,
+    }
+}
+
+fn counting_source(
+    image: &[u8],
+    stop_at: u64,
+    stop: &Arc<AtomicBool>,
+) -> (Source, Arc<std::sync::atomic::AtomicU64>) {
+    let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let dev = CountingDevice {
+        inner: MemoryBlockDevice::new(image.to_vec()),
+        read: Arc::clone(&read),
+        stop_at,
+        stop: Arc::clone(stop),
+    };
+    (
+        Source::from_device("fused.img", Arc::new(dev)).unwrap(),
+        read,
+    )
+}
+
+/// Regression test for the v0.0.3 APFS deep-scan "0 raw carved" stall: a full scan must
+/// read the free space ONCE, carving raw signatures and classifying orphaned APFS
+/// metadata from the same chunks, instead of an orphaned-metadata sweep followed by a
+/// second carving sweep.
+#[test]
+fn apfs_full_scan_carves_and_finds_orphans_in_a_single_sweep() {
+    let f = fused_fixture();
+    let never = u64::MAX;
+
+    let run = |mode: ScanMode| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (source, read) = counting_source(&f.image, never, &stop);
+        let mut session = ScanSession::in_memory().unwrap();
+        let (summary, events) = scan(&source, &cfg(mode), &mut session);
+        assert_eq!(summary.status, ScanStatus::Completed, "{:?}", summary.error);
+        (session, events, read.load(Ordering::Relaxed))
+    };
+    let (session, events, full_read) = run(ScanMode::FullWithCarve);
+    let (_, _, deep_read) = run(ScanMode::DeepMetadata);
+    let (_, _, carve_read) = run(ScanMode::CarveOnly);
+
+    // One pass: about one container's worth of reads, not the deep sweep plus the carve
+    // sweep (each of which alone reads about one container).
+    let len = f.container_len;
+    assert!(
+        deep_read >= len * 9 / 10,
+        "deep scan alone read {deep_read} of {len}"
+    );
+    assert!(
+        carve_read >= len * 9 / 10,
+        "carving alone read {carve_read} of {len}"
+    );
+    assert!(
+        full_read >= len * 9 / 10 && full_read < len * 13 / 10,
+        "full scan read {full_read} bytes of a {len}-byte container (expected ~1x)"
+    );
+    assert!(
+        full_read + len / 2 < deep_read + carve_read,
+        "full scan read {full_read}, deep {deep_read} + carve {carve_read}: not fused"
+    );
+
+    // Both kinds of results came out of that one pass.
+    let orphans = session
+        .query_entries(&SessionFilter {
+            deleted_only: true,
+            ..SessionFilter::default()
+        })
+        .unwrap();
+    for p in &f.doomed {
+        let path = format!("/{}/{p}", f.volume);
+        let e = orphans
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .unwrap_or_else(|| panic!("{path} not recovered from orphaned metadata"));
+        assert_eq!(e.source, EntrySource::DeletedOrphan, "{path}");
+    }
+    let carved = session
+        .query_entries(&SessionFilter {
+            source: Some(EntrySource::RawCarved),
+            kind: Some(EntryKind::File),
+            ..SessionFilter::default()
+        })
+        .unwrap();
+    let carved_at: BTreeMap<u64, u64> = carved
+        .entries
+        .iter()
+        .map(|e| (e.carved.as_ref().unwrap().offset, e.size))
+        .collect();
+    for (off, data) in &f.raw {
+        assert_eq!(
+            carved_at.get(off),
+            Some(&(data.len() as u64)),
+            "raw hit at {off}"
+        );
+    }
+
+    // Order: live folders first, then the fused sweep streaming raw hits, then orphans.
+    let pos = |pred: &dyn Fn(&EngineEvent) -> bool| events.iter().position(pred);
+    let first_live =
+        pos(&|e| matches!(e, EngineEvent::EntriesBatch(b) if b.iter().any(|x| !x.deleted)))
+            .expect("live entries");
+    let sweep = pos(&|e| {
+        matches!(e, EngineEvent::PhaseChanged { phase } if phase == bib_engine::FUSED_SWEEP_PHASE)
+    })
+    .expect("fused sweep phase");
+    let first_carving = pos(&|e| matches!(e, EngineEvent::Progress(p) if p.phase == "carving"))
+        .expect("carving progress");
+    let first_hit =
+        pos(&|e| matches!(e, EngineEvent::CarvedBatch(b) if !b.is_empty())).expect("carved hits");
+    let first_orphan = pos(&|e| {
+        matches!(e, EngineEvent::EntriesBatch(b)
+            if b.iter().any(|x| x.source == EntrySource::DeletedOrphan))
+    })
+    .expect("orphan entries");
+    assert!(first_live < sweep, "live entries must precede the sweep");
+    assert!(sweep < first_carving && first_carving < first_hit);
+    assert!(
+        first_hit < first_orphan,
+        "raw hits must stream during the sweep, before orphans are placed after it"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e,
+            EngineEvent::PhaseChanged { phase } if phase.contains("scanning container blocks"))),
+        "no separate full-container APFS carve pass"
+    );
+}
+
+/// A full scan stopped mid-sweep keeps the orphans found so far, and resuming it sweeps
+/// only the rest of the disk (once) to finish both carving and orphan recovery.
+#[test]
+fn apfs_fused_sweep_stops_and_resumes_cleanly() {
+    let f = fused_fixture();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fused.bibscan");
+    // Stop once the sweep reaches 16 MiB into the container (past every metadata block).
+    let stop_at = f.container_offset + (16 << 20);
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (source, _) = counting_source(&f.image, stop_at, &stop);
+        let mut session = ScanSession::create(&path).unwrap();
+        let config = ScanConfig {
+            stop_flag: Arc::clone(&stop),
+            ..cfg(ScanMode::FullWithCarve)
+        };
+        let s = Scanner::with_default_drivers()
+            .run(&source, &config, &mut session, &mut |_| {})
+            .unwrap();
+        assert_eq!(s.status, ScanStatus::Cancelled, "{:?}", s.error);
+        let meta = session.scan_meta().unwrap().unwrap();
+        assert!(!meta.carve_done);
+        assert_eq!(
+            meta.metadata_mode, None,
+            "an incomplete sweep is not a complete deep scan"
+        );
+        assert!(meta.carve_checkpoint > 0 && meta.carve_checkpoint < f.container_len);
+        // Orphans before the stop point were placed anyway.
+        let deleted = session
+            .query_entries(&SessionFilter {
+                source: Some(EntrySource::DeletedOrphan),
+                kind: Some(EntryKind::File),
+                ..SessionFilter::default()
+            })
+            .unwrap();
+        assert_eq!(deleted.total as usize, f.doomed.len());
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (source, read) = counting_source(&f.image, u64::MAX, &stop);
+    let mut session = ScanSession::open(&path).unwrap();
+    let checkpoint = session.scan_meta().unwrap().unwrap().carve_checkpoint;
+    let (resumed, events) = scan(&source, &cfg(ScanMode::FullWithCarve), &mut session);
+    assert!(resumed.resumed);
+    assert_eq!(resumed.status, ScanStatus::Completed, "{:?}", resumed.error);
+    let meta = session.scan_meta().unwrap().unwrap();
+    assert!(meta.carve_done);
+    assert_eq!(meta.metadata_mode, Some(ScanMode::FullWithCarve));
+    assert!(events.iter().any(|e| matches!(e,
+        EngineEvent::PhaseChanged { phase } if phase == bib_engine::FUSED_SWEEP_PHASE)));
+    // Only the remainder was swept (plus metadata), not the whole disk again.
+    let remainder = f.container_len - checkpoint;
+    let got = read.load(Ordering::Relaxed);
+    assert!(
+        got < remainder + f.container_len / 4,
+        "resume read {got} bytes for a {remainder}-byte remainder"
+    );
+
+    // Everything is there exactly once.
+    let all = session.query_entries(&SessionFilter::default()).unwrap();
+    let mut paths = BTreeSet::new();
+    for e in &all.entries {
+        assert!(paths.insert(e.path.clone()), "duplicate entry {}", e.path);
+    }
+    for p in &f.doomed {
+        assert!(paths.contains(&format!("/{}/{p}", f.volume)), "{p}");
+    }
+    let carved = session
+        .query_entries(&SessionFilter {
+            source: Some(EntrySource::RawCarved),
+            kind: Some(EntryKind::File),
+            ..SessionFilter::default()
+        })
+        .unwrap();
+    let carved_at: BTreeSet<u64> = carved
+        .entries
+        .iter()
+        .map(|e| e.carved.as_ref().unwrap().offset)
+        .collect();
+    for (off, _) in &f.raw {
+        assert!(carved_at.contains(off), "raw hit at {off}");
+    }
+}
