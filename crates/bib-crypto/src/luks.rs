@@ -746,11 +746,18 @@ impl LuksDevice {
 impl BlockDevice for LuksDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
         let ss = self.sector_size;
+        let iv_step = (ss / 512).max(1);
         read_sectors(self.len, ss, offset, buf, |first, out| {
             self.inner.read_exact_at(self.offset + first * ss, out)?;
-            // LUKS2 large sectors use IVs counted in sector_size units (iv_large_sectors).
-            self.cipher
-                .decrypt_sectors(out, ss as usize, first.wrapping_add(self.iv_tweak));
+            // dm-crypt counts LUKS1/LUKS2 plain/plain64/essiv IVs in 512-byte sector
+            // units even when the data encryption unit (`sector_size`) is 4096 bytes.
+            for (i, chunk) in out.chunks_mut(ss as usize).enumerate() {
+                let iv_sector = first
+                    .wrapping_add(i as u64)
+                    .wrapping_mul(iv_step)
+                    .wrapping_add(self.iv_tweak);
+                self.cipher.decrypt(chunk, iv_sector);
+            }
             Ok(())
         })
     }

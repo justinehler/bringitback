@@ -232,8 +232,9 @@ fn build_luks2(pass: &str, kdf: Kdf2, sector_size: usize, plain: &[u8], label: &
     d[area_off..area_off + af.len()].copy_from_slice(&af);
     let c = SectorCipher::from_spec("aes-xts-plain64", &mk).unwrap();
     d[seg_off..].copy_from_slice(plain);
+    let iv_step = (sector_size / 512).max(1) as u64;
     for (i, s) in d[seg_off..].chunks_mut(sector_size).enumerate() {
-        c.encrypt(s, i as u64);
+        c.encrypt(s, (i as u64) * iv_step);
     }
     d
 }
