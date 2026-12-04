@@ -7,6 +7,8 @@
 //! - [`mbr`]: Master Boot Record with the Extended Boot Record chain (logical
 //!   partitions), protective/hybrid MBR detection and cycle limits.
 //! - [`apm`]: Apple Partition Map (`ER` driver descriptor + `PM` entries).
+//! - [`recover`]: signature-driven lost-partition scanner ([`scan_lost_partitions`]) for
+//!   wiped, overwritten or quick-formatted partition tables.
 //!
 //! [`discover_partitions`] tries them in that order and returns one normalized
 //! [`PartitionTable`]. A device with no table at all (a "superfloppy" or a bare
@@ -28,6 +30,7 @@ pub mod apm;
 pub mod error;
 pub mod gpt;
 pub mod mbr;
+pub mod recover;
 mod util;
 
 use bib_io::{BlockDevice, SliceBlockDevice};
@@ -35,6 +38,10 @@ use serde::{Deserialize, Serialize};
 
 pub use error::{PartitionError, Result};
 pub use gpt::{read_gpt, Gpt, GptHeader, GptPartition, Guid};
+pub use recover::{
+    scan_lost_partitions, LostPartitionScan, PartitionScanOptions, PartitionScanProgress,
+    RecoveredFsKind, RecoveredPartition, ScanMode,
+};
 
 /// The partitioning scheme of a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

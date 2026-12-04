@@ -1,0 +1,1331 @@
+//! Byte-exact assembly tests on synthetic members built by independent encoders.
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
+
+use std::sync::Arc;
+
+use bib_io::{BlockDevice, MemoryBlockDevice};
+
+use crate::apple::{self, AppleRaidLevel, AppleRaidMember, CoreStorageExtent, CoreStorageMap};
+use crate::engine::{
+    LinearDevice, ParityLayout, Raid10Layout, RaidArrayDevice, RaidGeometry, RaidLevel, RaidMember,
+};
+use crate::error::RaidError;
+use crate::ldm::{self, testgen as lg, LdmVolumeKind};
+use crate::lvm::{self, lvm_crc};
+use crate::md;
+use crate::spaces::{self, Resiliency, SlabGroup, SlabLocation, StorageSpaceLayout};
+
+const KIB: usize = 1024;
+const MIB: usize = 1024 * 1024;
+
+fn pattern(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    let mut v: Vec<u8> = (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        })
+        .collect();
+    for (i, c) in v.chunks_mut(4096).enumerate() {
+        let m = format!("L{i:07}");
+        c[..m.len()].copy_from_slice(m.as_bytes());
+    }
+    v
+}
+
+fn mem(v: Vec<u8>) -> Arc<dyn BlockDevice> {
+    Arc::new(MemoryBlockDevice::new(v))
+}
+
+fn read_all(d: &dyn BlockDevice) -> Vec<u8> {
+    let mut v = vec![0u8; d.len() as usize];
+    d.read_exact_at(0, &mut v).unwrap();
+    v
+}
+
+/// Reads in odd-sized pieces that straddle chunk boundaries.
+fn read_ragged(d: &dyn BlockDevice) -> Vec<u8> {
+    let mut v = vec![0u8; d.len() as usize];
+    let mut pos = 0usize;
+    let mut step = 1usize;
+    while pos < v.len() {
+        let n = step.min(v.len() - pos);
+        d.read_exact_at(pos as u64, &mut v[pos..pos + n]).unwrap();
+        pos += n;
+        step = (step * 7 + 3) % 70_001 + 1;
+    }
+    v
+}
+
+/// A member whose reads fail inside `bad`.
+struct Flaky {
+    inner: MemoryBlockDevice,
+    bad: std::ops::Range<u64>,
+}
+
+impl BlockDevice for Flaky {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
+        let end = offset + buf.len() as u64;
+        if offset < self.bad.end && self.bad.start < end {
+            return Err(std::io::Error::other("medium error"));
+        }
+        self.inner.read_at(offset, buf)
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+// ---------------------------------------------------------------- independent encoders
+
+/// GF(2^8) multiply by shift-and-add (independent of the engine's tables).
+fn gmul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    while b != 0 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1D;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+fn gpow(i: usize) -> u8 {
+    (0..i).fold(1u8, |acc, _| gmul(acc, 2))
+}
+
+/// md `raid5_compute_sector` (pd, qd, data disks) for one stripe.
+fn md_row(level: u32, layout: u32, n: usize, stripe: usize) -> (usize, Option<usize>, Vec<usize>) {
+    let s = stripe % n;
+    if level == 5 {
+        let nd = n - 1;
+        let pd = match layout {
+            0 | 2 => nd - s,
+            1 | 3 => s,
+            4 => 0,
+            _ => nd,
+        };
+        let data = (0..nd)
+            .map(|dd| match layout {
+                0 | 1 => {
+                    if dd >= pd {
+                        dd + 1
+                    } else {
+                        dd
+                    }
+                }
+                2 | 3 => (pd + 1 + dd) % n,
+                4 => dd + 1,
+                _ => dd,
+            })
+            .collect();
+        (pd, None, data)
+    } else {
+        let nd = n - 2;
+        let (pd, qd) = match layout {
+            0 | 2 => {
+                let pd = n - 1 - s;
+                (
+                    pd,
+                    if layout == 0 && pd == n - 1 {
+                        0
+                    } else {
+                        (pd + 1) % n
+                    },
+                )
+            }
+            1 | 3 => (s, (s + 1) % n),
+            4 => (0, 1),
+            _ => (nd, nd + 1),
+        };
+        let data = (0..nd)
+            .map(|dd| match layout {
+                0 | 1 => {
+                    if pd == n - 1 {
+                        dd + 1
+                    } else if dd >= pd {
+                        dd + 2
+                    } else {
+                        dd
+                    }
+                }
+                2 | 3 => (pd + 2 + dd) % n,
+                4 => dd + 2,
+                _ => dd,
+            })
+            .collect();
+        (pd, Some(qd), data)
+    }
+}
+
+/// Encodes `logical` into `n` RAID 5/6 members.
+fn encode_parity(level: u32, layout: u32, n: usize, chunk: usize, logical: &[u8]) -> Vec<Vec<u8>> {
+    let nd = n - if level == 6 { 2 } else { 1 };
+    let stripes = logical.len() / (chunk * nd);
+    let mut m = vec![vec![0u8; stripes * chunk]; n];
+    for s in 0..stripes {
+        let (pd, qd, data) = md_row(level, layout, n, s);
+        let row = s * chunk..(s + 1) * chunk;
+        for (dd, &disk) in data.iter().enumerate() {
+            let src = &logical[(s * nd + dd) * chunk..(s * nd + dd + 1) * chunk];
+            m[disk][row.clone()].copy_from_slice(src);
+        }
+        for i in row.clone() {
+            m[pd][i] = data.iter().fold(0, |a, &d| a ^ m[d][i]);
+        }
+        if let Some(qd) = qd {
+            // md syndrome order: start after Q, skip P and Q.
+            let d0 = if qd == n - 1 { 0 } else { qd + 1 };
+            let order: Vec<usize> = (0..n)
+                .map(|k| (d0 + k) % n)
+                .filter(|&d| d != pd && d != qd)
+                .collect();
+            for i in row.clone() {
+                m[qd][i] = order
+                    .iter()
+                    .enumerate()
+                    .fold(0, |a, (slot, &d)| a ^ gmul(gpow(slot), m[d][i]));
+            }
+        }
+    }
+    m
+}
+
+fn members(m: &[Vec<u8>], missing: &[usize]) -> Vec<Option<RaidMember>> {
+    m.iter()
+        .enumerate()
+        .map(|(i, v)| (!missing.contains(&i)).then(|| RaidMember::new(mem(v.clone()), 0)))
+        .collect()
+}
+
+// ------------------------------------------------------------------------ engine
+
+#[test]
+fn raid0_and_raid1_basics() {
+    let chunk = 16 * KIB;
+    let logical = pattern(3 * 8 * chunk, 1);
+    let mut m = vec![Vec::new(); 3];
+    for (c, data) in logical.chunks(chunk).enumerate() {
+        m[c % 3].extend_from_slice(data);
+    }
+    let dev = RaidArrayDevice::new(
+        RaidGeometry::new(RaidLevel::Raid0, 3, chunk as u64),
+        members(&m, &[]),
+    )
+    .unwrap();
+    assert_eq!(read_ragged(&dev), logical);
+    assert!(matches!(
+        RaidArrayDevice::new(
+            RaidGeometry::new(RaidLevel::Raid0, 3, chunk as u64),
+            members(&m, &[1])
+        ),
+        Err(RaidError::TooManyMissing {
+            missing: 1,
+            tolerated: 0
+        })
+    ));
+
+    // RAID 1: the first member has a bad range; reads fall back to the mirror.
+    let data = pattern(256 * KIB, 2);
+    let flaky: Arc<dyn BlockDevice> = Arc::new(Flaky {
+        inner: MemoryBlockDevice::new(data.clone()),
+        bad: 4096..8192,
+    });
+    let dev = RaidArrayDevice::new(
+        RaidGeometry::new(RaidLevel::Raid1, 2, 0),
+        vec![
+            Some(RaidMember::new(flaky, 0)),
+            Some(RaidMember::new(mem(data.clone()), 0)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(read_all(&dev), data);
+}
+
+#[test]
+fn raid5_left_symmetric_hand_checked_layout() {
+    let chunk = 4 * KIB;
+    let logical = pattern(6 * chunk, 3);
+    let m = encode_parity(5, 2, 3, chunk, &logical);
+    let c = |i: usize| &logical[i * chunk..(i + 1) * chunk];
+    // stripe 0: D0 D1 P ; stripe 1: D3 P D2 ; stripe 2: P D4 D5
+    assert_eq!(&m[0][..chunk], c(0));
+    assert_eq!(&m[1][..chunk], c(1));
+    assert_eq!(&m[2][chunk..2 * chunk], c(2));
+    assert_eq!(&m[0][chunk..2 * chunk], c(3));
+    assert_eq!(&m[1][2 * chunk..], c(4));
+    assert_eq!(&m[2][2 * chunk..], c(5));
+}
+
+#[test]
+fn raid5_every_layout_full_and_degraded() {
+    let chunk = 8 * KIB;
+    for n in [3usize, 4, 5] {
+        for layout in 0..=5u32 {
+            let logical = pattern(n * (n - 1) * 3 * chunk, u64::from(layout) + 10 * n as u64);
+            let m = encode_parity(5, layout, n, chunk, &logical);
+            let geom = RaidGeometry::new(RaidLevel::Raid5, n as u32, chunk as u64)
+                .with_parity(ParityLayout::from_md(layout).unwrap());
+            let full = RaidArrayDevice::new(geom, members(&m, &[])).unwrap();
+            assert_eq!(full.len(), logical.len() as u64);
+            assert_eq!(read_all(&full), logical, "n={n} layout={layout}");
+            for gone in 0..n {
+                let deg = RaidArrayDevice::new(geom, members(&m, &[gone])).unwrap();
+                assert_eq!(
+                    read_ragged(&deg),
+                    logical,
+                    "n={n} layout={layout} missing={gone}"
+                );
+            }
+            assert!(RaidArrayDevice::new(geom, members(&m, &[0, 1])).is_err());
+        }
+    }
+}
+
+#[test]
+fn raid5_reconstructs_around_a_bad_sector() {
+    let chunk = 8 * KIB;
+    let logical = pattern(4 * 3 * 4 * chunk, 77);
+    let m = encode_parity(5, 2, 4, chunk, &logical);
+    let mut mm = members(&m, &[]);
+    mm[2] = Some(RaidMember::new(
+        Arc::new(Flaky {
+            inner: MemoryBlockDevice::new(m[2].clone()),
+            bad: (chunk as u64)..(chunk as u64 + 1024),
+        }),
+        0,
+    ));
+    let dev =
+        RaidArrayDevice::new(RaidGeometry::new(RaidLevel::Raid5, 4, chunk as u64), mm).unwrap();
+    assert_eq!(read_ragged(&dev), logical);
+}
+
+#[test]
+fn raid6_every_layout_with_zero_one_and_two_missing() {
+    let chunk = 4 * KIB;
+    for n in [4usize, 5, 6] {
+        for layout in 0..=5u32 {
+            let logical = pattern(n * (n - 2) * 2 * chunk, 100 + u64::from(layout) + n as u64);
+            let m = encode_parity(6, layout, n, chunk, &logical);
+            let geom = RaidGeometry::new(RaidLevel::Raid6, n as u32, chunk as u64)
+                .with_parity(ParityLayout::from_md(layout).unwrap());
+            let full = RaidArrayDevice::new(geom, members(&m, &[])).unwrap();
+            assert_eq!(read_all(&full), logical, "n={n} layout={layout}");
+            for a in 0..n {
+                let one = RaidArrayDevice::new(geom, members(&m, &[a])).unwrap();
+                assert_eq!(read_all(&one), logical, "n={n} layout={layout} missing={a}");
+                for b in a + 1..n {
+                    let two = RaidArrayDevice::new(geom, members(&m, &[a, b])).unwrap();
+                    assert_eq!(
+                        read_all(&two),
+                        logical,
+                        "n={n} layout={layout} missing={a},{b}"
+                    );
+                }
+            }
+            assert!(RaidArrayDevice::new(geom, members(&m, &[0, 1, 2])).is_err());
+        }
+    }
+}
+
+#[test]
+fn raid4_parity_disk_last() {
+    let chunk = 4 * KIB;
+    let logical = pattern(3 * 5 * chunk, 9);
+    let m = encode_parity(5, 5, 4, chunk, &logical);
+    let geom = RaidGeometry::new(RaidLevel::Raid4, 4, chunk as u64);
+    for gone in 0..4 {
+        let d = RaidArrayDevice::new(geom, members(&m, &[gone])).unwrap();
+        assert_eq!(read_all(&d), logical);
+    }
+}
+
+/// md `raid10_find_phys`, written out independently for the encoder.
+fn raid10_encode(
+    n: usize,
+    near: usize,
+    far: usize,
+    offset: bool,
+    chunk: usize,
+    dev_size: usize,
+    logical: &[u8],
+) -> Vec<Vec<u8>> {
+    let mut m = vec![vec![0u8; dev_size]; n];
+    let dev_chunks = dev_size / chunk;
+    let array_chunks = dev_chunks / far * n / near;
+    let stride = if offset {
+        1
+    } else {
+        (array_chunks * near * far).div_ceil(n) / far
+    };
+    for (c, data) in logical.chunks(chunk).enumerate() {
+        let mut chunkno = c * near;
+        let mut dev = chunkno % n;
+        chunkno /= n;
+        if offset {
+            chunkno *= far;
+        }
+        let mut row = chunkno;
+        for _ in 0..near {
+            let (mut d, mut s) = (dev, row);
+            m[d][s * chunk..(s + 1) * chunk].copy_from_slice(data);
+            for _ in 1..far {
+                d = (d + near) % n;
+                s += stride;
+                m[d][s * chunk..(s + 1) * chunk].copy_from_slice(data);
+            }
+            dev += 1;
+            if dev >= n {
+                dev = 0;
+                row += 1;
+            }
+        }
+    }
+    m
+}
+
+#[test]
+fn raid10_near_far_offset_layouts() {
+    let chunk = 4 * KIB;
+    // Hand-checked: near-2 on 2 disks is a plain mirror.
+    let logical = pattern(16 * chunk, 5);
+    let m = raid10_encode(2, 2, 1, false, chunk, 16 * chunk, &logical);
+    assert_eq!(m[0], logical);
+    assert_eq!(m[1], logical);
+    // Hand-checked: far-2 on 2 disks: copy 1 of chunk c sits on the other disk in the
+    // second half.
+    let logical = pattern(8 * chunk, 6);
+    let m = raid10_encode(2, 1, 2, false, chunk, 8 * chunk, &logical);
+    assert_eq!(&m[0][..chunk], &logical[..chunk]);
+    assert_eq!(&m[1][4 * chunk..5 * chunk], &logical[..chunk]);
+    assert_eq!(&m[1][..chunk], &logical[chunk..2 * chunk]);
+    assert_eq!(&m[0][4 * chunk..5 * chunk], &logical[chunk..2 * chunk]);
+
+    for (n, near, far, offset) in [
+        (2usize, 2usize, 1usize, false),
+        (3, 2, 1, false),
+        (4, 2, 1, false),
+        (2, 1, 2, false),
+        (3, 1, 2, false),
+        (4, 1, 2, true),
+        (3, 1, 2, true),
+        (4, 2, 2, false),
+        (5, 3, 1, false),
+    ] {
+        let dev_size = 24 * chunk;
+        let array = dev_size / chunk / far * n / near * chunk;
+        let logical = pattern(array, (n * 10 + near * 3 + far) as u64);
+        let m = raid10_encode(n, near, far, offset, chunk, dev_size, &logical);
+        let geom = RaidGeometry::new(RaidLevel::Raid10, n as u32, chunk as u64).with_raid10(
+            Raid10Layout {
+                near: near as u32,
+                far: far as u32,
+                offset,
+            },
+        );
+        let full = RaidArrayDevice::new(geom, members(&m, &[])).unwrap();
+        assert_eq!(full.len(), array as u64);
+        assert_eq!(
+            read_ragged(&full),
+            logical,
+            "n={n} near={near} far={far} offset={offset}"
+        );
+        for gone in 0..n {
+            let deg = RaidArrayDevice::new(geom, members(&m, &[gone])).unwrap();
+            assert_eq!(
+                read_all(&deg),
+                logical,
+                "missing {gone}: n={n} near={near} far={far}"
+            );
+        }
+    }
+}
+
+#[test]
+fn geometry_validation() {
+    let m = vec![Some(RaidMember::new(mem(vec![0u8; 4096]), 0))];
+    assert!(matches!(
+        RaidArrayDevice::new(RaidGeometry::new(RaidLevel::Raid5, 1, 4096), m.clone()),
+        Err(RaidError::InvalidGeometry(_))
+    ));
+    assert!(matches!(
+        RaidArrayDevice::new(RaidGeometry::new(RaidLevel::Raid0, 1, 1000), m),
+        Err(RaidError::InvalidGeometry(_))
+    ));
+}
+
+// ------------------------------------------------------------------------ md
+
+fn md_member_v12(
+    uuid: [u8; 16],
+    level: i32,
+    layout: u32,
+    chunk: u64,
+    n: u32,
+    role: u16,
+    data: &[u8],
+    events: u64,
+) -> Vec<u8> {
+    let data_offset = MIB;
+    let mut d = vec![0u8; data_offset + data.len()];
+    let sb = md::build_v1(
+        uuid,
+        level,
+        layout,
+        chunk,
+        n,
+        role,
+        data_offset as u64,
+        data.len() as u64,
+        4096,
+        events,
+    );
+    d[4096..8192].copy_from_slice(&sb);
+    d[data_offset..].copy_from_slice(data);
+    d
+}
+
+#[test]
+fn md_v12_raid5_auto_assembly_degraded() {
+    let chunk = 64 * KIB;
+    let logical = pattern(3 * 4 * chunk, 31);
+    let m = encode_parity(5, 2, 4, chunk, &logical);
+    let uuid = [0x5A; 16];
+    let devs: Vec<Arc<dyn BlockDevice>> = m
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 1)
+        .map(|(i, data)| {
+            mem(md_member_v12(
+                uuid,
+                5,
+                2,
+                chunk as u64,
+                4,
+                i as u16,
+                data,
+                42,
+            ))
+        })
+        .collect();
+    let sb = md::read_md_superblock(&*devs[0]).unwrap();
+    assert_eq!(sb.version, md::MdVersion::V1_2);
+    assert!(sb.checksum_ok);
+    assert_eq!(sb.role, Some(0));
+    assert_eq!(sb.data_offset, MIB as u64);
+    let arrays = md::assemble_md(&devs);
+    assert_eq!(arrays.len(), 1);
+    let a = &arrays[0];
+    assert_eq!(a.missing, vec![1]);
+    assert_eq!(a.name, "host:md0");
+    let dev = a.device.as_ref().unwrap();
+    assert_eq!(read_all(&**dev), logical);
+}
+
+#[test]
+fn md_v12_raid6_two_missing_and_stale_member() {
+    let chunk = 16 * KIB;
+    let logical = pattern(4 * 3 * chunk, 32);
+    let m = encode_parity(6, 2, 6, chunk, &logical);
+    let uuid = [0x66; 16];
+    let mut devs: Vec<Arc<dyn BlockDevice>> = m
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 0 && *i != 4)
+        .map(|(i, data)| {
+            mem(md_member_v12(
+                uuid,
+                6,
+                2,
+                chunk as u64,
+                6,
+                i as u16,
+                data,
+                100,
+            ))
+        })
+        .collect();
+    // A stale copy of member 0 (old events, garbage data) must be ignored.
+    devs.push(mem(md_member_v12(
+        uuid,
+        6,
+        2,
+        chunk as u64,
+        6,
+        0,
+        &vec![0xEE; m[0].len()],
+        50,
+    )));
+    let arrays = md::assemble_md(&devs);
+    let a = &arrays[0];
+    assert_eq!(a.missing, vec![0, 4]);
+    assert!(
+        a.warnings.iter().any(|w| w.contains("stale")),
+        "{:?}",
+        a.warnings
+    );
+    assert_eq!(read_all(&**a.device.as_ref().unwrap()), logical);
+}
+
+#[test]
+fn md_v10_raid10_and_v090_raid1() {
+    // 1.0: superblock at the end, data from offset 0.
+    let chunk = 8 * KIB;
+    let dev_size = 16 * chunk;
+    let logical = pattern(dev_size / chunk * 3 / 2 * chunk, 33);
+    let m = raid10_encode(3, 2, 1, false, chunk, dev_size, &logical);
+    let uuid = [0x10; 16];
+    let devs: Vec<Arc<dyn BlockDevice>> = m
+        .iter()
+        .enumerate()
+        .map(|(i, data)| {
+            let len = data.len() + 64 * KIB;
+            let mut d = vec![0u8; len];
+            d[..data.len()].copy_from_slice(data);
+            let off = md::v10_offset(len as u64).unwrap();
+            let sb = md::build_v1(
+                uuid,
+                10,
+                0x102,
+                chunk as u64,
+                3,
+                i as u16,
+                0,
+                dev_size as u64,
+                off,
+                7,
+            );
+            d[off as usize..off as usize + 4096].copy_from_slice(&sb);
+            mem(d)
+        })
+        .collect();
+    assert_eq!(
+        md::read_md_superblock(&*devs[2]).unwrap().version,
+        md::MdVersion::V1_0
+    );
+    let a = &md::assemble_md(&devs[1..])[0];
+    assert_eq!(
+        a.geometry.raid10,
+        Raid10Layout {
+            near: 2,
+            far: 1,
+            offset: false
+        }
+    );
+    assert_eq!(read_all(&**a.device.as_ref().unwrap()), logical);
+
+    // 0.90 RAID 1, one member missing.
+    let data = pattern(512 * KIB, 34);
+    let uuid = [0x09; 16];
+    let len = data.len() + 128 * KIB;
+    let mut d = vec![0u8; len];
+    d[..data.len()].copy_from_slice(&data);
+    let off = md::v090_offset(len as u64).unwrap() as usize;
+    d[off..off + 4096].copy_from_slice(&md::build_v090(
+        uuid,
+        1,
+        0,
+        0,
+        2,
+        1,
+        (data.len() / 1024) as u32,
+    ));
+    let dev = mem(d);
+    let sb = md::read_md_superblock(&*dev).unwrap();
+    assert_eq!(sb.version, md::MdVersion::V0_90);
+    assert!(sb.checksum_ok);
+    assert_eq!(sb.events, 7);
+    let a = &md::assemble_md(&[dev])[0];
+    assert_eq!(a.missing, vec![0]);
+    assert_eq!(read_all(&**a.device.as_ref().unwrap()), data);
+}
+
+// ------------------------------------------------------------------------ LVM
+
+fn dashed(u: &str) -> String {
+    format!(
+        "{}-{}-{}-{}-{}-{}-{}",
+        &u[..6],
+        &u[6..10],
+        &u[10..14],
+        &u[14..18],
+        &u[18..22],
+        &u[22..26],
+        &u[26..]
+    )
+}
+
+/// A PV: label in sector 1, MDA at 4 KiB, PEs from 1 MiB.
+fn build_pv(uuid: &str, text: &str, pe_data: &[u8], wrap: bool) -> Vec<u8> {
+    let pe_start = MIB;
+    let mut d = vec![0u8; pe_start + pe_data.len()];
+    let l = 512;
+    d[l..l + 8].copy_from_slice(lvm::LABEL_ID);
+    d[l + 8..l + 16].copy_from_slice(&1u64.to_le_bytes());
+    d[l + 20..l + 24].copy_from_slice(&32u32.to_le_bytes());
+    d[l + 24..l + 32].copy_from_slice(lvm::LABEL_TYPE);
+    let ph = l + 32;
+    d[ph..ph + 32].copy_from_slice(uuid.as_bytes());
+    let total = d.len() as u64;
+    d[ph + 32..ph + 40].copy_from_slice(&total.to_le_bytes());
+    d[ph + 40..ph + 48].copy_from_slice(&(pe_start as u64).to_le_bytes());
+    // data area list ends at ph+56..72 (zeros); metadata area list:
+    let mda_start = 4096usize;
+    let mda_size = pe_start - mda_start;
+    d[ph + 72..ph + 80].copy_from_slice(&(mda_start as u64).to_le_bytes());
+    d[ph + 80..ph + 88].copy_from_slice(&(mda_size as u64).to_le_bytes());
+    let crc = lvm_crc(&d[l + 20..l + 512]);
+    d[l + 16..l + 20].copy_from_slice(&crc.to_le_bytes());
+    let m = mda_start;
+    d[m + 4..m + 20].copy_from_slice(lvm::MDA_MAGIC);
+    d[m + 20..m + 24].copy_from_slice(&1u32.to_le_bytes());
+    d[m + 24..m + 32].copy_from_slice(&(mda_start as u64).to_le_bytes());
+    d[m + 32..m + 40].copy_from_slice(&(mda_size as u64).to_le_bytes());
+    let t = text.as_bytes();
+    // Optionally place the text so it wraps around the end of the circular buffer.
+    let off = if wrap { mda_size - t.len() / 2 } else { 512 };
+    d[m + 40..m + 48].copy_from_slice(&(off as u64).to_le_bytes());
+    d[m + 48..m + 56].copy_from_slice(&(t.len() as u64).to_le_bytes());
+    d[m + 56..m + 60].copy_from_slice(&lvm_crc(t).to_le_bytes());
+    let first = t.len().min(mda_size - off);
+    d[m + off..m + off + first].copy_from_slice(&t[..first]);
+    d[m + 512..m + 512 + t.len() - first].copy_from_slice(&t[first..]);
+    let crc = lvm_crc(&d[m + 4..m + 512]);
+    d[m..m + 4].copy_from_slice(&crc.to_le_bytes());
+    d[pe_start..].copy_from_slice(pe_data);
+    d
+}
+
+const PV0: &str = "AAAAAAaaaaBBBBbbbbCCCCccccDDDDdd";
+const PV1: &str = "EEEEEEeeeeFFFFffffGGGGggggHHHHhh";
+
+fn vg_text(seqno: u32) -> String {
+    format!(
+        r#"# Generated by LVM2 version 2.03
+vg0 {{
+id = "Zq3cL1-vBzz-1Szk-0Tcd-dq2Q-gC0E-ZKYbgT"
+seqno = {seqno}
+format = "lvm2" # informational
+status = ["RESIZEABLE", "READ", "WRITE"]
+flags = []
+extent_size = 128
+max_lv = 0
+max_pv = 0
+metadata_copies = 0
+
+physical_volumes {{
+
+pv0 {{
+id = "{p0}"
+device = "/dev/sdb"
+status = ["ALLOCATABLE"]
+flags = []
+dev_size = 8192
+pe_start = 2048
+pe_count = 48
+}}
+
+pv1 {{
+id = "{p1}"
+device = "/dev/sdc"
+status = ["ALLOCATABLE"]
+flags = []
+dev_size = 8192
+pe_start = 2048
+pe_count = 48
+}}
+}}
+
+logical_volumes {{
+
+lin {{
+id = "q1w2e3-r4t5-y6u7-i8o9-p0a1-s2d3-f4g5h6"
+status = ["READ", "WRITE", "VISIBLE"]
+flags = []
+creation_time = 1700000000
+segment_count = 2
+
+segment1 {{
+start_extent = 0
+extent_count = 10
+type = "striped"
+stripe_count = 1
+
+stripes = [
+"pv0", 0
+]
+}}
+segment2 {{
+start_extent = 10
+extent_count = 6
+type = "striped"
+stripe_count = 1
+
+stripes = [
+"pv1", 4
+]
+}}
+}}
+
+str {{
+id = "z1x2c3-v4b5-n6m7-q8w9-e0r1-t2y3-u4i5o6"
+status = ["READ", "WRITE", "VISIBLE"]
+segment_count = 1
+
+segment1 {{
+start_extent = 0
+extent_count = 8
+type = "striped"
+stripe_count = 2
+stripe_size = 32
+
+stripes = [
+"pv0", 10,
+"pv1", 20
+]
+}}
+}}
+}}
+}}
+contents = "Text Format Volume Group"
+version = 1
+description = "Created *after* executing 'lvcreate'"
+creation_host = "test"
+creation_time = 1700000000
+"#,
+        p0 = dashed(PV0),
+        p1 = dashed(PV1)
+    )
+}
+
+#[test]
+fn lvm_multi_pv_linear_and_striped() {
+    let ext = 64 * KIB;
+    let lin = pattern(16 * ext, 41);
+    let stripe = pattern(8 * ext, 42);
+    let mut pe0 = vec![0u8; 48 * ext];
+    let mut pe1 = vec![0u8; 48 * ext];
+    pe0[..10 * ext].copy_from_slice(&lin[..10 * ext]);
+    pe1[4 * ext..10 * ext].copy_from_slice(&lin[10 * ext..]);
+    let ss = 16 * KIB;
+    for (c, data) in stripe.chunks(ss).enumerate() {
+        let (pe, base) = if c % 2 == 0 {
+            (&mut pe0, 10 * ext)
+        } else {
+            (&mut pe1, 20 * ext)
+        };
+        let o = base + (c / 2) * ss;
+        pe[o..o + ss].copy_from_slice(data);
+    }
+    // pv1 carries an older metadata copy that must lose to seqno 7 (and wraps around the
+    // end of its circular metadata area).
+    let d0 = mem(build_pv(PV0, &vg_text(7), &pe0, false));
+    let d1 = mem(build_pv(
+        PV1,
+        &vg_text(6).replace("extent_count = 6", "extent_count = 1"),
+        &pe1,
+        true,
+    ));
+    let pv = lvm::read_pv_label(&*d1).unwrap();
+    assert!(pv.label_crc_ok);
+    assert_eq!(pv.metadata_areas, vec![(4096, (MIB - 4096) as u64)]);
+    assert!(lvm::read_metadata_text(&*d1, &pv)
+        .unwrap()
+        .contains("seqno = 6"));
+
+    let vgs = lvm::assemble_lvm(&[d0.clone(), d1]);
+    assert_eq!(vgs.len(), 1);
+    let vg = &vgs[0];
+    assert_eq!(vg.seqno, 7);
+    assert_eq!(vg.extent_size, ext as u64);
+    assert!(vg.warnings.is_empty(), "{:?}", vg.warnings);
+    let lv = |n: &str| vg.lvs.iter().find(|l| l.name == n).unwrap();
+    assert_eq!(lv("lin").size, (16 * ext) as u64);
+    assert_eq!(read_ragged(&**lv("lin").device.as_ref().unwrap()), lin);
+    assert_eq!(read_all(&**lv("str").device.as_ref().unwrap()), stripe);
+
+    // Missing PV: extents on pv0 stay readable, those on pv1 fail.
+    let vg = &lvm::assemble_lvm(&[d0])[0];
+    assert!(vg.warnings.iter().any(|w| w.contains("missing")));
+    let l = vg
+        .lvs
+        .iter()
+        .find(|l| l.name == "lin")
+        .unwrap()
+        .device
+        .as_ref()
+        .unwrap();
+    let mut b = vec![0u8; 10 * ext];
+    l.read_exact_at(0, &mut b).unwrap();
+    assert_eq!(b, lin[..10 * ext]);
+    assert!(l.read_exact_at(10 * ext as u64, &mut b[..512]).is_err());
+}
+
+#[test]
+fn lvm_config_parser_handles_comments_escapes_and_nesting() {
+    let c = lvm::parse_config("a { b = \"x\\\"y\" # c\n l = [1, -2, \"z\"] s { n = 5 } }\nv = 1")
+        .unwrap();
+    let a = c.get("a").unwrap();
+    assert_eq!(a.get("b").unwrap().str(), Some("x\"y"));
+    assert_eq!(a.get("s").unwrap().get("n").unwrap().int(), Some(5));
+    assert!(matches!(a.get("l"), Some(lvm::ConfigValue::List(v)) if v.len() == 3));
+    assert!(lvm::parse_config("a { b = ").is_err());
+    let deep = "a { ".repeat(100);
+    assert!(lvm::parse_config(&deep).is_err());
+}
+
+// ------------------------------------------------------------------ Apple
+
+fn apple_member(
+    level: AppleRaidLevel,
+    idx: usize,
+    uuids: &[String],
+    chunk: u64,
+    data: &[u8],
+) -> Vec<u8> {
+    let info = AppleRaidMember {
+        set_uuid: "8E6C2A4B-1111-2222-3333-444455556666".into(),
+        member_uuid: uuids[idx].clone(),
+        set_name: "Archive".into(),
+        level,
+        chunk_size: chunk,
+        chunk_count: data.len() as u64 / chunk,
+        members: uuids.to_vec(),
+        sequence: 3,
+        header_offset: 0,
+    };
+    let mut d = data.to_vec();
+    d.resize(data.len() + 8 * KIB, 0);
+    let off = apple::apple_raid_header_offset(d.len() as u64).unwrap() as usize;
+    d[off..off + 4096].copy_from_slice(&apple::build_apple_raid_header(&info));
+    d
+}
+
+#[test]
+fn apple_raid_stripe_mirror_concat() {
+    let uuids: Vec<String> = (0..3)
+        .map(|i| format!("0000000{i}-AAAA-BBBB-CCCC-DDDDEEEEFFFF"))
+        .collect();
+    let chunk = 32 * KIB as u64;
+    let logical = pattern(3 * 16 * chunk as usize, 51);
+    let mut m = vec![Vec::new(); 3];
+    for (c, data) in logical.chunks(chunk as usize).enumerate() {
+        m[c % 3].extend_from_slice(data);
+    }
+    // Shuffle device order: assembly must follow AppleRAID-Members.
+    let devs: Vec<Arc<dyn BlockDevice>> = [2usize, 0, 1]
+        .iter()
+        .map(|&i| {
+            mem(apple_member(
+                AppleRaidLevel::Stripe,
+                i,
+                &uuids,
+                chunk,
+                &m[i],
+            ))
+        })
+        .collect();
+    let info = apple::read_apple_raid_member(&*devs[0]).unwrap();
+    assert_eq!(info.level, AppleRaidLevel::Stripe);
+    assert_eq!(info.member_uuid, uuids[2]);
+    let sets = apple::assemble_apple_raid(&devs);
+    assert_eq!(read_ragged(&**sets[0].device.as_ref().unwrap()), logical);
+
+    let data = pattern(256 * KIB, 52);
+    let mirror = mem(apple_member(
+        AppleRaidLevel::Mirror,
+        1,
+        &uuids[..2],
+        chunk,
+        &data,
+    ));
+    let s = &apple::assemble_apple_raid(&[mirror])[0];
+    assert_eq!(s.missing, vec![uuids[0].clone()]);
+    assert_eq!(read_all(&**s.device.as_ref().unwrap()), data);
+
+    let a = pattern(128 * KIB, 53);
+    let b = pattern(64 * KIB, 54);
+    let devs = vec![
+        mem(apple_member(
+            AppleRaidLevel::Concat,
+            1,
+            &uuids[..2],
+            chunk,
+            &b,
+        )),
+        mem(apple_member(
+            AppleRaidLevel::Concat,
+            0,
+            &uuids[..2],
+            chunk,
+            &a,
+        )),
+    ];
+    let s = &apple::assemble_apple_raid(&devs)[0];
+    let mut ab = a.clone();
+    ab.extend(&b);
+    assert_eq!(read_all(&**s.device.as_ref().unwrap()), ab);
+}
+
+fn corestorage_header(pv_uuid: [u8; 16], size: u64) -> Vec<u8> {
+    let mut h = vec![0u8; 512];
+    h[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    h[8..10].copy_from_slice(&1u16.to_le_bytes());
+    h[10..12].copy_from_slice(&0x0010u16.to_le_bytes());
+    h[64..72].copy_from_slice(&size.to_le_bytes());
+    h[88..90].copy_from_slice(b"CS");
+    h[90..94].copy_from_slice(&1u32.to_le_bytes());
+    h[96..100].copy_from_slice(&4096u32.to_le_bytes());
+    h[100..104].copy_from_slice(&8192u32.to_le_bytes());
+    for i in 0..4 {
+        h[104 + i * 8..112 + i * 8].copy_from_slice(&(1 + i as u64 * 100).to_le_bytes());
+    }
+    h[172..176].copy_from_slice(&2u32.to_le_bytes());
+    h[304..320].copy_from_slice(&pv_uuid);
+    h[320..336].copy_from_slice(&[0x77; 16]);
+    let crc = crate::util::crc32c_raw(0xFFFF_FFFF, &h[8..]);
+    h[..4].copy_from_slice(&crc.to_le_bytes());
+    h
+}
+
+#[test]
+fn corestorage_headers_and_fusion_map() {
+    let bs = 4096usize;
+    let mut ssd = vec![0u8; MIB];
+    let mut hdd = vec![0u8; 4 * MIB];
+    ssd[..512].copy_from_slice(&corestorage_header([0x01; 16], MIB as u64));
+    hdd[..512].copy_from_slice(&corestorage_header([0x02; 16], 4 * MIB as u64));
+    let lv = pattern(2 * MIB, 61);
+    // Fusion: hot blocks on the SSD, the rest on the HDD, interleaved.
+    let extents = vec![
+        CoreStorageExtent {
+            logical_block: 0,
+            block_count: 64,
+            pv_index: 0,
+            physical_block: 16,
+        },
+        CoreStorageExtent {
+            logical_block: 64,
+            block_count: 192,
+            pv_index: 1,
+            physical_block: 100,
+        },
+        CoreStorageExtent {
+            logical_block: 256,
+            block_count: 32,
+            pv_index: 0,
+            physical_block: 200,
+        },
+        CoreStorageExtent {
+            logical_block: 288,
+            block_count: 224,
+            pv_index: 1,
+            physical_block: 600,
+        },
+    ];
+    for e in &extents {
+        let src =
+            &lv[e.logical_block as usize * bs..(e.logical_block + e.block_count) as usize * bs];
+        let dst = if e.pv_index == 0 { &mut ssd } else { &mut hdd };
+        let o = e.physical_block as usize * bs;
+        dst[o..o + src.len()].copy_from_slice(src);
+    }
+    let ssd = mem(ssd);
+    let hdd = mem(hdd);
+    let pv = apple::read_corestorage_pv(&*hdd).unwrap();
+    assert!(pv.checksum_ok);
+    assert_eq!(pv.block_size, 4096);
+    assert_eq!(pv.pv_uuid, "02020202-0202-0202-0202-020202020202");
+    assert_eq!(pv.lvg_uuid, "77777777-7777-7777-7777-777777777777");
+    assert_eq!(
+        crate::probe_member(&*ssd),
+        Some(crate::MemberKind::CoreStorage)
+    );
+    let map = CoreStorageMap {
+        block_size: bs as u64,
+        lv_size: lv.len() as u64 + 8192,
+        extents,
+    };
+    let dev = apple::open_corestorage_lv(&map, &[Some(ssd), Some(hdd.clone())]).unwrap();
+    let got = read_ragged(&dev);
+    assert_eq!(&got[..lv.len()], &lv[..]);
+    assert!(got[lv.len()..].iter().all(|&b| b == 0));
+    // Without the SSD the HDD-resident runs still read.
+    let dev = apple::open_corestorage_lv(&map, &[None, Some(hdd)]).unwrap();
+    let mut b = vec![0u8; 4096];
+    dev.read_exact_at(64 * 4096, &mut b).unwrap();
+    assert_eq!(b, lv[64 * 4096..65 * 4096]);
+    assert!(dev.read_exact_at(0, &mut b).is_err());
+}
+
+// ------------------------------------------------------------------ LDM
+
+const G1: &str = "11111111-aaaa-bbbb-cccc-000000000001";
+const G2: &str = "11111111-aaaa-bbbb-cccc-000000000002";
+const G3: &str = "11111111-aaaa-bbbb-cccc-000000000003";
+const GROUP: &str = "99999999-0000-1111-2222-333333333333";
+
+struct Ldm {
+    disks: Vec<Vec<u8>>,
+    spanned: Vec<u8>,
+    striped: Vec<u8>,
+    mirrored: Vec<u8>,
+    raid5: Vec<u8>,
+}
+
+fn build_ldm() -> Ldm {
+    let size = 8 * MIB;
+    let ls = 2048u64; // logical disk start (sectors)
+    let cs = (size / 512) as u64 - 2048; // database in the last 1 MiB
+    let mut disks = vec![vec![0u8; size]; 3];
+    let at = |s: u64| ((ls + s) * 512) as usize;
+    // Volume 1: spanned (disk1 1024 sectors + disk2 512 sectors).
+    let spanned = pattern(1536 * 512, 71);
+    disks[0][at(0)..at(1024)].copy_from_slice(&spanned[..1024 * 512]);
+    disks[1][at(0)..at(512)].copy_from_slice(&spanned[1024 * 512..]);
+    // Volume 2: striped over 3 disks, 64 KiB stripes, 2048 sectors per column.
+    let chunk = 64 * KIB;
+    let striped = pattern(3 * 2048 * 512, 72);
+    for (c, data) in striped.chunks(chunk).enumerate() {
+        let o = at(2048) + (c / 3) * chunk;
+        disks[c % 3][o..o + chunk].copy_from_slice(data);
+    }
+    // Volume 3: mirrored on disks 1 and 3.
+    let mirrored = pattern(1024 * 512, 73);
+    disks[0][at(4096)..at(5120)].copy_from_slice(&mirrored);
+    disks[2][at(4096)..at(5120)].copy_from_slice(&mirrored);
+    // Volume 4: RAID-5 (left-asymmetric) over 3 disks.
+    let raid5 = pattern(2 * 2048 * 512, 74);
+    let m = encode_parity(5, 0, 3, chunk, &raid5);
+    for (i, col) in m.iter().enumerate() {
+        disks[i][at(6144)..at(6144) + col.len()].copy_from_slice(col);
+    }
+    let recs = vec![
+        lg::disk(1, "Disk1", G1),
+        lg::disk(2, "Disk2", G2),
+        lg::disk(3, "Disk3", G3),
+        lg::volume(10, "Volume1", "gen", 1, 1536),
+        lg::component(11, 10, 2, 2, 0, 0),
+        lg::partition(12, 0, 0, 1024, 11, 1, None),
+        lg::partition(13, 0, 1024, 512, 11, 2, None),
+        lg::volume(20, "Volume2", "gen", 1, 3 * 2048),
+        lg::component(21, 20, 1, 3, 128, 3),
+        lg::partition(22, 2048, 0, 2048, 21, 1, Some(0)),
+        lg::partition(23, 2048, 0, 2048, 21, 2, Some(1)),
+        lg::partition(24, 2048, 0, 2048, 21, 3, Some(2)),
+        lg::volume(
+            30,
+            "Volume3 with a rather long name to force VBLK fragmentation",
+            "gen",
+            2,
+            1024,
+        ),
+        lg::component(31, 30, 2, 1, 0, 0),
+        lg::component(32, 30, 2, 1, 0, 0),
+        lg::partition(33, 4096, 0, 1024, 31, 1, None),
+        lg::partition(34, 4096, 0, 1024, 32, 3, None),
+        lg::volume(40, "Volume4", "raid5", 1, 2 * 2048),
+        lg::component(41, 40, 3, 3, 128, 3),
+        lg::partition(42, 6144, 0, 2048, 41, 1, Some(0)),
+        lg::partition(43, 6144, 0, 2048, 41, 2, Some(1)),
+        lg::partition(44, 6144, 0, 2048, 41, 3, Some(2)),
+    ];
+    for (d, g) in disks.iter_mut().zip([G1, G2, G3]) {
+        lg::write_ldm(d, g, GROUP, ls, cs, &recs);
+    }
+    Ldm {
+        disks,
+        spanned,
+        striped,
+        mirrored,
+        raid5,
+    }
+}
+
+#[test]
+fn ldm_spanned_striped_mirrored_raid5() {
+    let l = build_ldm();
+    let devs: Vec<Arc<dyn BlockDevice>> = l.disks.iter().cloned().map(mem).collect();
+    let ph = ldm::read_privhead(&*devs[1]).unwrap();
+    assert_eq!(ph.disk_guid, G2);
+    assert_eq!(ph.logical_disk_start, 2048);
+    let groups = ldm::assemble_ldm(&devs);
+    assert_eq!(groups.len(), 1);
+    let g = &groups[0];
+    assert_eq!(g.disks.len(), 3);
+    assert!(g.disks.iter().all(|d| d.2));
+    let vol = |n: &str| g.volumes.iter().find(|v| v.name.starts_with(n)).unwrap();
+    assert_eq!(vol("Volume1").kind, LdmVolumeKind::Spanned);
+    assert_eq!(vol("Volume1").size, 1536 * 512);
+    assert_eq!(
+        read_ragged(&**vol("Volume1").device.as_ref().unwrap()),
+        l.spanned
+    );
+    assert_eq!(vol("Volume2").kind, LdmVolumeKind::Striped);
+    assert_eq!(
+        read_ragged(&**vol("Volume2").device.as_ref().unwrap()),
+        l.striped
+    );
+    assert_eq!(vol("Volume3").kind, LdmVolumeKind::Mirrored);
+    assert!(vol("Volume3").name.ends_with("fragmentation"));
+    assert_eq!(
+        read_all(&**vol("Volume3").device.as_ref().unwrap()),
+        l.mirrored
+    );
+    assert_eq!(vol("Volume4").kind, LdmVolumeKind::Raid5);
+    assert_eq!(
+        read_all(&**vol("Volume4").device.as_ref().unwrap()),
+        l.raid5
+    );
+
+    // Disk 2 lost: RAID-5 and the mirror survive.
+    let devs = vec![devs[0].clone(), devs[2].clone()];
+    let g = &ldm::assemble_ldm(&devs)[0];
+    let vol = |n: &str| g.volumes.iter().find(|v| v.name.starts_with(n)).unwrap();
+    assert_eq!(
+        read_all(&**vol("Volume4").device.as_ref().unwrap()),
+        l.raid5
+    );
+    assert_eq!(
+        read_all(&**vol("Volume3").device.as_ref().unwrap()),
+        l.mirrored
+    );
+    assert!(vol("Volume2").device.is_err());
+    assert_eq!(crate::assemble_all(&devs).len(), 4);
+}
+
+// ------------------------------------------------------------- Storage Spaces
+
+#[test]
+fn storage_spaces_simple_mirror_parity() {
+    let slab = MIB as u64;
+    let il = 64 * KIB as u64;
+    let loc = |disk: usize, n: u64| {
+        Some(SlabLocation {
+            disk,
+            offset: n * slab,
+        })
+    };
+    let mut disks = vec![vec![0u8; 4 * MIB]; 3];
+
+    // Simple, 2 columns, 2 slab groups.
+    let simple = pattern(4 * MIB, 81);
+    let groups = [[(0usize, 0u64), (1, 0)], [(2, 0), (0, 1)]];
+    for (gi, g) in groups.iter().enumerate() {
+        let part = &simple[gi * 2 * MIB..(gi + 1) * 2 * MIB];
+        for (c, data) in part.chunks(il as usize).enumerate() {
+            let (disk, s) = g[c % 2];
+            let o = (s * slab) as usize + (c / 2) * il as usize;
+            disks[disk][o..o + data.len()].copy_from_slice(data);
+        }
+    }
+    let layout = StorageSpaceLayout {
+        resiliency: Resiliency::Simple,
+        interleave: il,
+        slab_size: slab,
+        parity: ParityLayout::LeftAsymmetric,
+        groups: groups
+            .iter()
+            .map(|g| SlabGroup {
+                columns: g.iter().map(|&(d, s)| vec![loc(d, s)]).collect(),
+            })
+            .collect(),
+    };
+    // Mirror, 1 column x 2 copies on disks 1 and 2 (slab 2), disk 1 later lost.
+    let mirror = pattern(MIB, 82);
+    disks[1][2 * MIB..3 * MIB].copy_from_slice(&mirror);
+    disks[2][2 * MIB..3 * MIB].copy_from_slice(&mirror);
+    // Parity, 3 columns on slab 3 of each disk.
+    let parity = pattern(2 * MIB, 83);
+    let cols = encode_parity(5, 0, 3, il as usize, &parity);
+    for (d, c) in cols.iter().enumerate() {
+        disks[d][3 * MIB..3 * MIB + c.len()].copy_from_slice(c);
+    }
+
+    let all: Vec<Option<Arc<dyn BlockDevice>>> =
+        disks.iter().cloned().map(|d| Some(mem(d))).collect();
+    let dev = spaces::open_storage_space(&layout, &all).unwrap();
+    assert_eq!(read_ragged(&dev), simple);
+
+    let mut degraded = all.clone();
+    degraded[1] = None;
+    let ml = StorageSpaceLayout {
+        resiliency: Resiliency::Mirror,
+        groups: vec![SlabGroup {
+            columns: vec![vec![loc(1, 2), loc(2, 2)]],
+        }],
+        ..layout.clone()
+    };
+    assert_eq!(
+        read_all(&spaces::open_storage_space(&ml, &degraded).unwrap()),
+        mirror
+    );
+    let pl = StorageSpaceLayout {
+        resiliency: Resiliency::Parity,
+        groups: vec![SlabGroup {
+            columns: (0..3).map(|d| vec![loc(d, 3)]).collect(),
+        }],
+        ..layout
+    };
+    assert_eq!(
+        read_all(&spaces::open_storage_space(&pl, &all).unwrap()),
+        parity
+    );
+    assert_eq!(
+        read_all(&spaces::open_storage_space(&pl, &degraded).unwrap()),
+        parity
+    );
+}
+
+#[test]
+fn linear_device_gaps_and_overlaps() {
+    let a = mem(vec![1u8; 100]);
+    let d = LinearDevice::new(vec![
+        crate::Extent {
+            logical: 0,
+            len: 10,
+            dev: Some(a.clone()),
+            physical: 0,
+        },
+        crate::Extent {
+            logical: 20,
+            len: 10,
+            dev: Some(a.clone()),
+            physical: 50,
+        },
+    ])
+    .unwrap()
+    .with_len(40);
+    let got = read_all(&d);
+    assert_eq!(&got[..10], &[1; 10]);
+    assert_eq!(&got[10..20], &[0; 10]);
+    assert_eq!(&got[20..30], &[1; 10]);
+    assert_eq!(&got[30..], &[0; 10]);
+    assert!(LinearDevice::new(vec![
+        crate::Extent {
+            logical: 0,
+            len: 10,
+            dev: Some(a.clone()),
+            physical: 0
+        },
+        crate::Extent {
+            logical: 5,
+            len: 10,
+            dev: Some(a),
+            physical: 0
+        },
+    ])
+    .is_err());
+}

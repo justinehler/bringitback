@@ -436,6 +436,17 @@ fn read_table_at(dev: &dyn BlockDevice, sector_size: u32, lba: u64) -> Result<Op
     }))
 }
 
+/// Reads the GPT header located at `lba` (primary: 1, backup: last LBA) with the given
+/// logical sector size, without falling back to the other copy. Used by the lost-partition
+/// scanner to look at the backup table even when the primary one is intact.
+pub fn read_gpt_at(dev: &dyn BlockDevice, sector_size: u32, lba: u64) -> Result<Option<Gpt>> {
+    let mut gpt = read_table_at(dev, sector_size, lba)?;
+    if let Some(g) = gpt.as_mut() {
+        g.from_backup = lba != 1;
+    }
+    Ok(gpt)
+}
+
 /// Reads the GPT from `dev`, trying 512- and 4096-byte sectors and falling back to the
 /// backup header at the end of the device. Returns `Ok(None)` if no valid GPT exists.
 ///

@@ -1,0 +1,18 @@
+[package]
+name = "bib-raid"
+description = "Read-only software RAID (mdadm), LVM2, AppleRAID/CoreStorage and Windows LDM/Storage Spaces assembly for BringItBack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bib-io.workspace = true
+serde.workspace = true
+# AppleRAID headers embed an XML property list (same crate bib-io uses for DMG).
+plist = { version = "1.7", default-features = false }
+
+[lints]
+workspace = true

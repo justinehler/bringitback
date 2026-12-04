@@ -11,8 +11,7 @@ repository.workspace = true
 [dependencies]
 bib-io.workspace = true
 serde.workspace = true
-
-[dev-dependencies]
+# LUKS2 JSON metadata (segment sizes) in the lost-partition scanner.
 serde_json.workspace = true
 
 [lints]

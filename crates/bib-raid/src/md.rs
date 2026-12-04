@@ -1,0 +1,529 @@
+//! Linux software RAID (`mdadm`) superblocks and array assembly.
+//!
+//! Superblock formats:
+//!
+//! | version | location on each member                         |
+//! |---------|--------------------------------------------------|
+//! | 0.90    | last 64 KiB-aligned 64 KiB block, 4 KiB          |
+//! | 1.0     | 8–12 KiB before the end (4 KiB aligned)          |
+//! | 1.1     | offset 0                                         |
+//! | 1.2     | offset 4 KiB                                     |
+//!
+//! [`assemble_md`] groups members by array UUID, orders them by role, prefers the copy
+//! with the highest event count, and builds a [`RaidArrayDevice`] (or a [`LinearDevice`]
+//! for md linear). Arrays whose metadata is gone can still be opened by passing a
+//! [`RaidGeometry`] and member list to [`RaidArrayDevice::new`] directly.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use bib_io::BlockDevice;
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{
+    LinearDevice, ParityLayout, Raid10Layout, RaidArrayDevice, RaidGeometry, RaidLevel, RaidMember,
+};
+use crate::error::{RaidError, Result};
+use crate::util::{array, be32, le16, le32, le64, read_vec, text, uuid_text};
+
+/// md superblock magic.
+pub const MD_MAGIC: u32 = 0xA92B_4EFC;
+
+/// Superblock format version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MdVersion {
+    /// 0.90 (end of device, native endian).
+    V0_90,
+    /// 1.0 (end of device).
+    V1_0,
+    /// 1.1 (start of device).
+    V1_1,
+    /// 1.2 (4 KiB from the start).
+    V1_2,
+}
+
+/// One member's superblock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MdSuperblock {
+    /// Format version.
+    pub version: MdVersion,
+    /// Byte offset of the superblock on the member.
+    pub sb_offset: u64,
+    /// Array UUID.
+    pub array_uuid: String,
+    /// Array name (1.x only).
+    pub name: String,
+    /// md level (-1 linear, 0, 1, 4, 5, 6, 10).
+    pub level: i32,
+    /// md layout word.
+    pub layout: u32,
+    /// Chunk size in bytes.
+    pub chunk_size: u64,
+    /// Number of member slots.
+    pub raid_disks: u32,
+    /// This member's role (slot), `None` for spares and faulty members.
+    pub role: Option<u32>,
+    /// Byte offset of array data on this member.
+    pub data_offset: u64,
+    /// Bytes of array data on this member.
+    pub data_size: u64,
+    /// Event counter (higher = more recent).
+    pub events: u64,
+    /// Creation time (seconds since the epoch).
+    pub ctime: u64,
+    /// Whether the superblock checksum matched.
+    pub checksum_ok: bool,
+    /// Member device UUID (1.x only).
+    pub device_uuid: Option<String>,
+}
+
+impl MdSuperblock {
+    /// The engine level for this superblock.
+    pub fn raid_level(&self) -> Result<RaidLevel> {
+        Ok(match self.level {
+            -1 => RaidLevel::Linear,
+            0 => RaidLevel::Raid0,
+            1 => RaidLevel::Raid1,
+            4 => RaidLevel::Raid4,
+            5 => RaidLevel::Raid5,
+            6 => RaidLevel::Raid6,
+            10 => RaidLevel::Raid10,
+            l => return Err(RaidError::Unsupported(format!("md level {l}"))),
+        })
+    }
+
+    /// The engine geometry described by this superblock.
+    pub fn geometry(&self) -> Result<RaidGeometry> {
+        let level = self.raid_level()?;
+        let mut g = RaidGeometry::new(level, self.raid_disks, self.chunk_size);
+        match level {
+            RaidLevel::Raid4 => g.parity = ParityLayout::ParityLast,
+            RaidLevel::Raid5 | RaidLevel::Raid6 => {
+                // RAID 6 layouts 16+ are the "*_6" variants used during conversions.
+                g.parity = ParityLayout::from_md(self.layout & 0xF).ok_or_else(|| {
+                    RaidError::Unsupported(format!("md parity layout {}", self.layout))
+                })?;
+                if self.layout >= 16 {
+                    return Err(RaidError::Unsupported(format!(
+                        "md RAID 6 layout {} (conversion in progress)",
+                        self.layout
+                    )));
+                }
+            }
+            RaidLevel::Raid10 => {
+                if self.layout & 0x2_0000 != 0 {
+                    return Err(RaidError::Unsupported("md RAID 10 far sets".into()));
+                }
+                g.raid10 = Raid10Layout::from_md(self.layout);
+            }
+            _ => {}
+        }
+        if self.data_size > 0 {
+            g.member_size = Some(self.data_size);
+        }
+        Ok(g)
+    }
+}
+
+fn fold(sum: u64) -> u32 {
+    ((sum & 0xFFFF_FFFF) + (sum >> 32)) as u32
+}
+
+fn parse_v1(b: &[u8], sb_offset: u64, version: MdVersion) -> Option<MdSuperblock> {
+    if le32(b, 0)? != MD_MAGIC || le32(b, 4)? != 1 {
+        return None;
+    }
+    let max_dev = le32(b, 220)? as usize;
+    if max_dev > 1920 {
+        return None;
+    }
+    let csum_len = 256 + max_dev * 2;
+    let mut sum = 0u64;
+    let body = b.get(..csum_len)?;
+    for (i, w) in body.as_chunks::<4>().0.iter().enumerate() {
+        if i != 216 / 4 {
+            sum += u64::from(u32::from_le_bytes(*w));
+        }
+    }
+    if csum_len % 4 == 2 {
+        sum += u64::from(le16(b, csum_len - 2)?);
+    }
+    let checksum_ok = fold(sum) == le32(b, 216)?;
+    let dev_number = le32(b, 160)? as usize;
+    let role = le16(b, 256 + dev_number * 2)
+        .filter(|&r| r < 0xFF00)
+        .map(u32::from);
+    let sectors = |o: usize| le64(b, o).map(|v| v.saturating_mul(512));
+    let size = sectors(80)?;
+    let data_size = sectors(136)?;
+    Some(MdSuperblock {
+        version,
+        sb_offset,
+        array_uuid: uuid_text(&array::<16>(b, 16)?),
+        name: text(b.get(32..64)?),
+        level: le32(b, 72)? as i32,
+        layout: le32(b, 76)?,
+        chunk_size: u64::from(le32(b, 88)?) * 512,
+        raid_disks: le32(b, 92)?,
+        role,
+        data_offset: sectors(128)?,
+        data_size: if size > 0 { size } else { data_size },
+        events: le64(b, 200)?,
+        ctime: le64(b, 64)? & 0xFF_FFFF_FFFF,
+        checksum_ok,
+        device_uuid: Some(uuid_text(&array::<16>(b, 168)?)),
+    })
+}
+
+fn parse_v090(b: &[u8], sb_offset: u64) -> Option<MdSuperblock> {
+    let big = if le32(b, 0)? == MD_MAGIC {
+        false
+    } else if be32(b, 0)? == MD_MAGIC {
+        true
+    } else {
+        return None;
+    };
+    let w = |i: usize| -> Option<u32> {
+        if big {
+            be32(b, i * 4)
+        } else {
+            le32(b, i * 4)
+        }
+    };
+    if w(1)? != 0 || w(2)? != 90 {
+        return None;
+    }
+    let mut sum = 0u64;
+    for i in 0..1024 {
+        if i != 38 {
+            sum += u64::from(w(i)?);
+        }
+    }
+    let checksum_ok = fold(sum) == w(38)?;
+    let mut uuid = [0u8; 16];
+    for (k, word) in [5usize, 13, 14, 15].iter().enumerate() {
+        let v = w(*word)?;
+        if let Some(d) = uuid.get_mut(k * 4..k * 4 + 4) {
+            d.copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    let raid_disks = w(10)?;
+    // this_disk descriptor: number, major, minor, raid_disk, state.
+    let raid_disk = w(992 + 3)?;
+    let state = w(992 + 4)?;
+    let active = state & (1 << 1) != 0 && state & 1 == 0;
+    let role = (active && raid_disk < raid_disks).then_some(raid_disk);
+    let events = if big {
+        (u64::from(w(39)?) << 32) | u64::from(w(40)?)
+    } else {
+        (u64::from(w(40)?) << 32) | u64::from(w(39)?)
+    };
+    Some(MdSuperblock {
+        version: MdVersion::V0_90,
+        sb_offset,
+        array_uuid: uuid_text(&uuid),
+        name: String::new(),
+        level: w(7)? as i32,
+        layout: w(64)?,
+        chunk_size: u64::from(w(65)?),
+        raid_disks,
+        role,
+        data_offset: 0,
+        data_size: u64::from(w(8)?) * 1024,
+        events,
+        ctime: u64::from(w(6)?),
+        checksum_ok,
+        device_uuid: None,
+    })
+}
+
+/// Location of a 0.90 superblock on a device of `len` bytes.
+pub fn v090_offset(len: u64) -> Option<u64> {
+    (len & !0xFFFF).checked_sub(65_536)
+}
+
+/// Location of a 1.0 superblock on a device of `len` bytes.
+pub fn v10_offset(len: u64) -> Option<u64> {
+    let sectors = (len / 512).checked_sub(16)?;
+    Some((sectors & !7) * 512)
+}
+
+/// Reads the md superblock of `dev` (1.2, 1.1, 1.0, then 0.90).
+pub fn read_md_superblock(dev: &dyn BlockDevice) -> Option<MdSuperblock> {
+    let len = dev.len();
+    let mut tries = vec![(4096u64, MdVersion::V1_2), (0, MdVersion::V1_1)];
+    if let Some(o) = v10_offset(len) {
+        tries.push((o, MdVersion::V1_0));
+    }
+    for (off, ver) in tries {
+        let Ok(b) = read_vec(dev, off, 4096) else {
+            continue;
+        };
+        if let Some(sb) = parse_v1(&b, off, ver) {
+            return Some(sb);
+        }
+    }
+    let off = v090_offset(len)?;
+    let b = read_vec(dev, off, 4096).ok()?;
+    parse_v090(&b, off)
+}
+
+/// An assembled md array.
+#[derive(Debug, Clone)]
+pub struct MdArray {
+    /// Array UUID.
+    pub uuid: String,
+    /// Array name.
+    pub name: String,
+    /// Geometry from the freshest superblock.
+    pub geometry: RaidGeometry,
+    /// Superblock of each role slot (`None` = missing).
+    pub members: Vec<Option<MdSuperblock>>,
+    /// Missing role slots.
+    pub missing: Vec<u32>,
+    /// Non-fatal problems (stale members, checksum mismatches, ...).
+    pub warnings: Vec<String>,
+    /// The readable array, or why it could not be assembled.
+    pub device: std::result::Result<Arc<dyn BlockDevice>, String>,
+}
+
+/// A member's superblock and device.
+type SbDev = (MdSuperblock, Arc<dyn BlockDevice>);
+
+/// Groups `devs` into md arrays and assembles each one.
+pub fn assemble_md(devs: &[Arc<dyn BlockDevice>]) -> Vec<MdArray> {
+    let mut groups: BTreeMap<String, Vec<SbDev>> = BTreeMap::new();
+    for d in devs {
+        if let Some(sb) = read_md_superblock(&**d) {
+            groups
+                .entry(sb.array_uuid.clone())
+                .or_default()
+                .push((sb, d.clone()));
+        }
+    }
+    groups.into_values().map(assemble_group).collect()
+}
+
+fn assemble_group(group: Vec<(MdSuperblock, Arc<dyn BlockDevice>)>) -> MdArray {
+    let mut warnings = Vec::new();
+    let max_events = group.iter().map(|(s, _)| s.events).max().unwrap_or(0);
+    let Some(fresh) = group
+        .iter()
+        .find(|(s, _)| s.events == max_events)
+        .map(|(s, _)| s.clone())
+    else {
+        return MdArray {
+            uuid: String::new(),
+            name: String::new(),
+            geometry: RaidGeometry::new(RaidLevel::Raid1, 1, 0),
+            members: Vec::new(),
+            missing: Vec::new(),
+            warnings,
+            device: Err("empty group".into()),
+        };
+    };
+    for (s, _) in &group {
+        if !s.checksum_ok {
+            warnings.push(format!("superblock checksum mismatch on role {:?}", s.role));
+        }
+    }
+    let n = fresh.raid_disks.min(256) as usize;
+    let mut slots: Vec<Option<(MdSuperblock, Arc<dyn BlockDevice>)>> = vec![None; n];
+    let mut stale = Vec::new();
+    for (s, d) in group {
+        let Some(role) = s.role.map(|r| r as usize).filter(|&r| r < n) else {
+            continue;
+        };
+        if s.events + 1 < max_events {
+            stale.push((role, s, d));
+            continue;
+        }
+        let better = slots
+            .get(role)
+            .and_then(Option::as_ref)
+            .is_none_or(|(cur, _)| s.events > cur.events);
+        if better {
+            if let Some(slot) = slots.get_mut(role) {
+                *slot = Some((s, d));
+            }
+        }
+    }
+    let mut geometry = match fresh.geometry() {
+        Ok(g) => g,
+        Err(e) => {
+            return MdArray {
+                uuid: fresh.array_uuid,
+                name: fresh.name,
+                geometry: RaidGeometry::new(RaidLevel::Raid1, 1, 0),
+                members: Vec::new(),
+                missing: Vec::new(),
+                warnings,
+                device: Err(e.to_string()),
+            }
+        }
+    };
+    // Stale members are used only when the array cannot start without them (like
+    // `mdadm --assemble --force`).
+    let tolerated = match geometry.level {
+        RaidLevel::Raid1 | RaidLevel::Raid10 => n.saturating_sub(1),
+        RaidLevel::Raid4 | RaidLevel::Raid5 => 1,
+        RaidLevel::Raid6 => 2,
+        _ => 0,
+    };
+    for (role, s, d) in stale {
+        let missing = slots.iter().filter(|x| x.is_none()).count();
+        let free = slots.get(role).is_some_and(Option::is_none);
+        if free && missing > tolerated {
+            warnings.push(format!(
+                "using stale member for role {role} (events {} < {max_events})",
+                s.events
+            ));
+            if let Some(slot) = slots.get_mut(role) {
+                *slot = Some((s, d));
+            }
+        } else {
+            warnings.push(format!("ignoring stale member for role {role}"));
+        }
+    }
+    let missing: Vec<u32> = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_none())
+        .map(|(i, _)| i as u32)
+        .collect();
+    if !missing.is_empty() {
+        warnings.push(format!("array is degraded: roles {missing:?} missing"));
+    }
+    let members_sb: Vec<Option<MdSuperblock>> = slots
+        .iter()
+        .map(|s| s.as_ref().map(|(sb, _)| sb.clone()))
+        .collect();
+    let device: std::result::Result<Arc<dyn BlockDevice>, String> =
+        if geometry.level == RaidLevel::Linear {
+            let parts = slots
+                .iter()
+                .map(|s| {
+                    s.as_ref().map(|(sb, d)| {
+                        let avail = d.len().saturating_sub(sb.data_offset);
+                        let len = if sb.data_size > 0 {
+                            sb.data_size.min(avail)
+                        } else {
+                            avail
+                        };
+                        (d.clone(), sb.data_offset, len)
+                    })
+                })
+                .collect();
+            LinearDevice::concat(parts)
+                .map(|d| Arc::new(d) as Arc<dyn BlockDevice>)
+                .map_err(|e| e.to_string())
+        } else {
+            if geometry.level == RaidLevel::Raid1 {
+                geometry.chunk_size = 0;
+            }
+            let members = slots
+                .into_iter()
+                .map(|s| {
+                    s.map(|(sb, d)| RaidMember {
+                        dev: d,
+                        data_offset: sb.data_offset,
+                        data_size: (sb.data_size > 0).then_some(sb.data_size),
+                    })
+                })
+                .collect();
+            RaidArrayDevice::new(geometry, members)
+                .map(|d| Arc::new(d) as Arc<dyn BlockDevice>)
+                .map_err(|e| e.to_string())
+        };
+    MdArray {
+        uuid: fresh.array_uuid,
+        name: fresh.name,
+        geometry,
+        members: members_sb,
+        missing,
+        warnings,
+        device,
+    }
+}
+
+/// Writes a 1.x superblock (test fixtures only).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, clippy::indexing_slicing)]
+pub(crate) fn build_v1(
+    uuid: [u8; 16],
+    level: i32,
+    layout: u32,
+    chunk: u64,
+    raid_disks: u32,
+    role: u16,
+    data_offset: u64,
+    data_size: u64,
+    sb_offset: u64,
+    events: u64,
+) -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    b[0..4].copy_from_slice(&MD_MAGIC.to_le_bytes());
+    b[4..8].copy_from_slice(&1u32.to_le_bytes());
+    b[16..32].copy_from_slice(&uuid);
+    b[32..40].copy_from_slice(b"host:md0");
+    b[72..76].copy_from_slice(&(level as u32).to_le_bytes());
+    b[76..80].copy_from_slice(&layout.to_le_bytes());
+    b[80..88].copy_from_slice(&(data_size / 512).to_le_bytes());
+    b[88..92].copy_from_slice(&((chunk / 512) as u32).to_le_bytes());
+    b[92..96].copy_from_slice(&raid_disks.to_le_bytes());
+    b[128..136].copy_from_slice(&(data_offset / 512).to_le_bytes());
+    b[136..144].copy_from_slice(&(data_size / 512).to_le_bytes());
+    b[144..152].copy_from_slice(&(sb_offset / 512).to_le_bytes());
+    b[160..164].copy_from_slice(&u32::from(role).to_le_bytes());
+    b[168..184].copy_from_slice(&[role as u8 + 0x10; 16]);
+    b[200..208].copy_from_slice(&events.to_le_bytes());
+    let max_dev = raid_disks.max(1);
+    b[220..224].copy_from_slice(&max_dev.to_le_bytes());
+    for i in 0..max_dev as usize {
+        b[256 + i * 2..258 + i * 2].copy_from_slice(&(i as u16).to_le_bytes());
+    }
+    let len = 256 + max_dev as usize * 2;
+    let mut sum = 0u64;
+    for w in b[..len].as_chunks::<4>().0 {
+        sum += u64::from(u32::from_le_bytes(*w));
+    }
+    if len % 4 == 2 {
+        sum += u64::from(u16::from_le_bytes([b[len - 2], b[len - 1]]));
+    }
+    b[216..220].copy_from_slice(&fold(sum).to_le_bytes());
+    b
+}
+
+/// Writes a 0.90 superblock (test fixtures only).
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+pub(crate) fn build_v090(
+    uuid: [u8; 16],
+    level: i32,
+    layout: u32,
+    chunk: u32,
+    raid_disks: u32,
+    role: u32,
+    size_kb: u32,
+) -> Vec<u8> {
+    let mut w = vec![0u32; 1024];
+    w[0] = MD_MAGIC;
+    w[2] = 90;
+    w[5] = u32::from_be_bytes(uuid[0..4].try_into().unwrap_or_default());
+    w[13] = u32::from_be_bytes(uuid[4..8].try_into().unwrap_or_default());
+    w[14] = u32::from_be_bytes(uuid[8..12].try_into().unwrap_or_default());
+    w[15] = u32::from_be_bytes(uuid[12..16].try_into().unwrap_or_default());
+    w[7] = level as u32;
+    w[8] = size_kb;
+    w[9] = raid_disks;
+    w[10] = raid_disks;
+    w[39] = 7;
+    w[64] = layout;
+    w[65] = chunk;
+    w[992] = role;
+    w[992 + 3] = role;
+    w[992 + 4] = (1 << 1) | (1 << 2);
+    let sum: u64 = w.iter().map(|&x| u64::from(x)).sum();
+    w[38] = fold(sum);
+    w.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
