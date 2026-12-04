@@ -451,6 +451,7 @@ fn btrfs_members(sys_fs_btrfs: &Path) -> HashMap<PathBuf, Vec<PathBuf>> {
 /// `major:minor` of the block device(s) holding `file`. Filesystems with an anonymous
 /// device number (btrfs, for instance) are resolved through the mount table; their
 /// other members are found by [`backing_disks_with`].
+#[cfg(unix)]
 fn host_block_devices(sys_dev_block: &Path, file: &Path) -> Option<Vec<(u64, u64)>> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let m = std::fs::metadata(file).ok()?;
@@ -470,6 +471,11 @@ fn host_block_devices(sys_dev_block: &Path, file: &Path) -> Option<Vec<(u64, u64
         return None;
     }
     Some(vec![split_dev(sm.rdev())])
+}
+
+#[cfg(not(unix))]
+fn host_block_devices(_sys_dev_block: &Path, _file: &Path) -> Option<Vec<(u64, u64)>> {
+    None
 }
 
 #[cfg(test)]

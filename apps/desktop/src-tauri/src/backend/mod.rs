@@ -1900,6 +1900,7 @@ impl Backend {
                 },
             );
         }
+        self.checkpoint_recent(&h.main.path);
         {
             let mut live = lock(&h.live);
             live.state = state;
@@ -1914,7 +1915,6 @@ impl Backend {
             live.eta = None;
             live.finished_ms = Some(now_ms());
         }
-        self.checkpoint_recent(&h.main.path);
         self.emit_progress(h, true);
         // A very short scan can finish before the UI subscribed: say it once more.
         let me = self.clone();
@@ -2176,9 +2176,13 @@ impl Backend {
         let h = self.handle(session_id)?;
         let start = Instant::now();
         loop {
-            // Finalizing happens while the state is still `running`.
-            let finished = lock(&h.live).state != ScanState::Running;
-            if finished || start.elapsed() > timeout {
+            // Finalizing happens while the state is still `running`; also wait for the worker
+            // thread to finish emitting its terminal progress event before returning.
+            let state_done = lock(&h.live).state != ScanState::Running;
+            let worker_done = lock(&h.worker)
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished);
+            if (state_done && worker_done) || start.elapsed() > timeout {
                 return Ok(h.snapshot());
             }
             std::thread::sleep(Duration::from_millis(20));
