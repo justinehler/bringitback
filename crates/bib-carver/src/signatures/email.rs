@@ -91,7 +91,7 @@ impl Detector for Email {
     fn lead(&self) -> Lead<'_> {
         // Probed only at block boundaries (see `aligned_only`), so the header
         // letters do not slow down unaligned scans.
-        Lead::Any
+        Lead::Bytes(b"ABCDFMRSTXbdfmrstx")
     }
 
     fn categories(&self) -> &'static [FileCategory] {

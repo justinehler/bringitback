@@ -22,6 +22,14 @@ impl Detector for Bmp {
         &[FileCategory::Photo]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 54
+            && &head[..2] == b"BM"
+            && le16(&head[6..8]) == 0
+            && le16(&head[8..10]) == 0
+            && matches!(le32(&head[14..18]), 12 | 40 | 52 | 56 | 64 | 108 | 124)
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 54 || &head[..2] != b"BM" {
             return None;

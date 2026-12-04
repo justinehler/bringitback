@@ -22,6 +22,10 @@ impl Detector for Gif {
         &[FileCategory::Photo]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 13 && (&head[..6] == b"GIF87a" || &head[..6] == b"GIF89a")
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 13 || (&head[..6] != b"GIF87a" && &head[..6] != b"GIF89a") {
             return None;

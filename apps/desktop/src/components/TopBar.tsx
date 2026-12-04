@@ -132,7 +132,13 @@ export function TopBar() {
       {/* Slim 2px integrated scan progress hairline along bottom edge of TopBar */}
       {live && (
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-transparent">
-          <div className={cx("h-full transition-[width] duration-300 ease-out", session.state === "paused" ? "bg-partial" : "bg-active")} style={{ width: `${frac * 100}%` }} />
+          {frac > 0 ? (
+            <div className={cx("h-full transition-[width] duration-300 ease-out", session.state === "paused" ? "bg-partial" : "bg-active")} style={{ width: `${frac * 100}%` }} />
+          ) : session.state === "paused" ? (
+            <div className="h-full w-full bg-partial/35" />
+          ) : (
+            <div className="anim-indeterminate h-full w-1/3 rounded-full bg-active/80" />
+          )}
         </div>
       )}
     </header>
@@ -191,7 +197,13 @@ function InlineScanPill({ session: s }: { session: ScanSession }) {
             </>
           ) : (
             <span className="tnum shrink-0 font-mono text-[11.5px] text-muted">
-              {running ? (s.counts.found > 0 ? `${formatCount(s.counts.found)} files found` : "Reading metadata…") : "Paused"}
+              {running
+                ? s.counts.found > 0
+                  ? s.counts.deleted > 0
+                    ? `${formatCount(s.counts.found)} files · ${formatCount(s.counts.deleted)} deleted`
+                    : `${formatCount(s.counts.found)} files found`
+                  : "Reading metadata…"
+                : "Paused"}
             </span>
           )}
         </div>
@@ -199,9 +211,17 @@ function InlineScanPill({ session: s }: { session: ScanSession }) {
         <span className="truncate text-[11.5px] font-medium text-overwritten" title={s.error ?? undefined}>
           Scan failed{s.counts.found > 0 ? ` · ${formatCount(s.counts.found)} files found` : ""}
         </span>
+      ) : s.state === "cancelled" ? (
+        <span className="truncate font-mono text-[11.5px] text-muted">
+          {s.bytesScanned > 0
+            ? `Stopped · ${formatBytes(s.bytesScanned)} scanned · ${formatCount(s.counts.found)} files`
+            : `Stopped · ${formatCount(s.counts.found)} files`}
+        </span>
       ) : (
         <span className="truncate font-mono text-[11.5px] text-muted">
-          {formatBytes(s.bytesScanned)} scanned · {formatCount(s.counts.found)} files
+          {s.bytesScanned > 0
+            ? `${formatBytes(s.bytesScanned)} scanned · ${formatCount(s.counts.found)} files`
+            : `Metadata scanned · ${formatCount(s.counts.found)} files`}
         </span>
       )}
 

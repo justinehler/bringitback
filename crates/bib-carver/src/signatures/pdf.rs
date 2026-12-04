@@ -32,6 +32,14 @@ impl Detector for Pdf {
         &[FileCategory::Document]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 9
+            && &head[..5] == b"%PDF-"
+            && matches!(head[5], b'1' | b'2')
+            && head[6] == b'.'
+            && head[7].is_ascii_digit()
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 9
             || &head[..5] != b"%PDF-"

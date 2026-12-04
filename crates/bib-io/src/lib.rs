@@ -38,7 +38,8 @@ pub mod smart;
 
 pub use descriptor::{BusType, DeviceDescriptor, DevicePartition};
 pub use device::{
-    BlockDevice, FileBlockDevice, MemoryBlockDevice, SliceBlockDevice, TolerantBlockDevice,
+    BlockDevice, CachedBlockDevice, FileBlockDevice, MemoryBlockDevice, SliceBlockDevice,
+    TolerantBlockDevice, DEFAULT_CACHE_BYTES,
 };
 pub use imager::{
     BadRange, BlockStatus, DiskImager, ImageSink, ImagingMap, ImagingOptions, ImagingPhase,

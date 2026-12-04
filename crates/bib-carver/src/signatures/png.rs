@@ -24,6 +24,10 @@ impl Detector for Png {
         &[FileCategory::Photo]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 33 && head[..8] == SIG && head[8..16] == *b"\x00\x00\x00\x0dIHDR"
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 33 || head[..8] != SIG || head[8..16] != *b"\x00\x00\x00\x0dIHDR" {
             return None;

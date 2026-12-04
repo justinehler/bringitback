@@ -34,6 +34,14 @@ impl Detector for Ogg {
         &[FileCategory::Audio, FileCategory::Video]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 28
+            && &head[..4] == b"OggS"
+            && head[4] == 0
+            && head[5] & 0x07 == 0x02
+            && le32(&head[18..22]) == 0
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 28
             || &head[..4] != b"OggS"

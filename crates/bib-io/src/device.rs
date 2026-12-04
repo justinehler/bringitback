@@ -4,6 +4,7 @@
 //! to the underlying storage. Errors are plain [`std::io::Error`]s so that every crate can
 //! convert them with `?`.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -570,10 +571,225 @@ impl<D: BlockDevice> BlockDevice for TolerantBlockDevice<D> {
     }
 }
 
+/// Default memory budget of [`CachedBlockDevice`] (32 MiB).
+pub const DEFAULT_CACHE_BYTES: usize = 32 << 20;
+/// Aligned page size cached by [`CachedBlockDevice`] (16 KiB — a multiple of both 512 B
+/// and 4 KiB sectors, prefetching nearby metadata blocks without wasting bandwidth).
+const CACHE_PAGE_SIZE: usize = 16 << 10;
+/// Reads strictly larger than this bypass the metadata cache so sequential carving,
+/// imaging and bitmap sweeps never thrash cached B-tree / OMAP / MFT pages.
+const MAX_CACHED_READ: usize = 64 << 10;
+
+struct CacheSlot {
+    page_idx: u64,
+    data: Arc<[u8]>,
+    referenced: bool,
+}
+
+struct PageCache {
+    map: HashMap<u64, usize>,
+    slots: Vec<CacheSlot>,
+    max_pages: usize,
+    hand: usize,
+}
+
+impl PageCache {
+    fn new(max_pages: usize) -> Self {
+        let cap = max_pages.max(1);
+        Self {
+            map: HashMap::with_capacity(cap.min(4096)),
+            slots: Vec::with_capacity(cap.min(4096)),
+            max_pages: cap,
+            hand: 0,
+        }
+    }
+
+    fn get(&mut self, page_idx: u64) -> Option<Arc<[u8]>> {
+        let &idx = self.map.get(&page_idx)?;
+        let slot = self.slots.get_mut(idx)?;
+        slot.referenced = true;
+        Some(Arc::clone(&slot.data))
+    }
+
+    fn insert(&mut self, page_idx: u64, data: Arc<[u8]>) -> Arc<[u8]> {
+        if let Some(&idx) = self.map.get(&page_idx) {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                slot.referenced = true;
+                return Arc::clone(&slot.data);
+            }
+        }
+        if self.slots.len() < self.max_pages {
+            let idx = self.slots.len();
+            self.slots.push(CacheSlot {
+                page_idx,
+                data: Arc::clone(&data),
+                referenced: true,
+            });
+            self.map.insert(page_idx, idx);
+            return data;
+        }
+        // CLOCK (second-chance) eviction: O(1) amortized, zero linked-list allocations.
+        let n = self.slots.len();
+        for _ in 0..(n * 2) {
+            let idx = self.hand % n;
+            self.hand = (idx + 1) % n;
+            if let Some(slot) = self.slots.get_mut(idx) {
+                if slot.referenced {
+                    slot.referenced = false;
+                } else {
+                    self.map.remove(&slot.page_idx);
+                    slot.page_idx = page_idx;
+                    slot.data = Arc::clone(&data);
+                    slot.referenced = true;
+                    self.map.insert(page_idx, idx);
+                    return data;
+                }
+            }
+        }
+        data
+    }
+}
+
+/// Thread-safe, bounded read-only metadata block cache around any [`BlockDevice`].
+///
+/// Small random metadata reads (`<= 64 KiB`, such as B-tree nodes, object maps, MFT
+/// records, superblocks and directory blocks) are served from aligned 16 KiB cached
+/// pages, eliminating redundant syscalls and helper-IPC round trips on raw devices like
+/// macOS `/dev/rdiskN` that bypass the OS buffer cache. Large sequential reads
+/// (`> 64 KiB`, such as carving chunks, bitmap runs and imaging passes) bypass the cache
+/// directly so streaming sweeps never evict hot metadata.
+///
+/// If a widened 16 KiB page read fails (e.g. due to a bad sector in a neighboring block),
+/// the read falls back to an exact uncached read on the underlying device so error
+/// boundaries remain identical.
+pub struct CachedBlockDevice<D> {
+    inner: D,
+    len: u64,
+    cache: Mutex<PageCache>,
+}
+
+impl<D: std::fmt::Debug> std::fmt::Debug for CachedBlockDevice<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedBlockDevice")
+            .field("inner", &self.inner)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D: BlockDevice> CachedBlockDevice<D> {
+    /// Wraps `inner` with the default 32 MiB metadata cache.
+    pub fn new(inner: D) -> Self {
+        Self::with_capacity(inner, DEFAULT_CACHE_BYTES)
+    }
+
+    /// Wraps `inner` with a metadata cache capped at approximately `max_bytes`.
+    pub fn with_capacity(inner: D, max_bytes: usize) -> Self {
+        let len = inner.len();
+        let max_pages = (max_bytes / CACHE_PAGE_SIZE).max(1);
+        Self {
+            inner,
+            len,
+            cache: Mutex::new(PageCache::new(max_pages)),
+        }
+    }
+
+    /// Returns a reference to the wrapped device.
+    pub fn inner(&self) -> &D {
+        &self.inner
+    }
+
+    /// Fetches aligned page `page_idx` from the cache or underlying device.
+    /// Returns `Ok(None)` if the widened read could not cover the requested bytes cleanly
+    /// (caller should fall back to a direct uncached read).
+    fn fetch_page(&self, page_idx: u64) -> Result<Arc<[u8]>> {
+        if let Ok(mut guard) = self.cache.lock() {
+            if let Some(hit) = guard.get(page_idx) {
+                return Ok(hit);
+            }
+        }
+        let page_off = page_idx
+            .checked_mul(CACHE_PAGE_SIZE as u64)
+            .ok_or_else(|| invalid_input("cache page offset overflows"))?;
+        let want = self
+            .len
+            .saturating_sub(page_off)
+            .min(CACHE_PAGE_SIZE as u64) as usize;
+        let mut buf = vec![0u8; want];
+        let mut done = 0usize;
+        while done < want {
+            let dst = buf.get_mut(done..).unwrap_or_default();
+            match self.inner.read_at(page_off + done as u64, dst) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) => return Err(e),
+            }
+        }
+        buf.truncate(done);
+        let data: Arc<[u8]> = Arc::from(buf);
+        if let Ok(mut guard) = self.cache.lock() {
+            return Ok(guard.insert(page_idx, data));
+        }
+        Ok(data)
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for CachedBlockDevice<D> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if offset >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (buf.len() as u64).min(self.len - offset);
+        let want = usize::try_from(want).unwrap_or(buf.len());
+        if want > MAX_CACHED_READ {
+            return self.inner.read_at(offset, buf);
+        }
+        let ps = CACHE_PAGE_SIZE as u64;
+        let mut done = 0usize;
+        while done < want {
+            let pos = offset.saturating_add(done as u64);
+            let page_idx = pos / ps;
+            let within = (pos % ps) as usize;
+            let page = match self.fetch_page(page_idx) {
+                Ok(p) => p,
+                Err(_) => {
+                    // Widened read hit a bad sector (possibly outside `[offset, offset+want)`):
+                    // retry the exact remaining range directly without caching.
+                    let rest = buf.get_mut(done..want).unwrap_or_default();
+                    let n = self.inner.read_at(pos, rest)?;
+                    return Ok(done + n);
+                }
+            };
+            let avail = page.len().saturating_sub(within);
+            if avail == 0 {
+                break;
+            }
+            let take = avail.min(want - done);
+            if let (Some(dst), Some(src)) = (
+                buf.get_mut(done..done + take),
+                page.get(within..within + take),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            done += take;
+        }
+        Ok(done)
+    }
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Faulty {
         data: Vec<u8>,
@@ -639,5 +855,64 @@ mod tests {
         assert_eq!(b[0], (509u32 % 256) as u8);
         assert_eq!(f.read_at(9995, &mut b).unwrap(), 5);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cached_device_hits_evicts_bypasses_and_handles_bad_neighbors() {
+        struct CountingMem {
+            data: Vec<u8>,
+            reads: AtomicUsize,
+        }
+        impl BlockDevice for CountingMem {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Ok(read_from_slice(&self.data, offset, buf))
+            }
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+        }
+
+        let data: Vec<u8> = (0..(256 << 10)).map(|i| (i % 251) as u8).collect();
+        let inner = CountingMem {
+            data: data.clone(),
+            reads: AtomicUsize::new(0),
+        };
+        // Small 2-page (32 KiB) cache to exercise hits and eviction.
+        let cached = CachedBlockDevice::with_capacity(inner, 2 * CACHE_PAGE_SIZE);
+
+        let mut b = vec![0u8; 4096];
+        // Four 4 KiB reads inside the first 16 KiB page -> only 1 underlying read!
+        for k in 0..4u64 {
+            cached.read_exact_at(k * 4096, &mut b).unwrap();
+            assert_eq!(b, data[(k * 4096) as usize..((k + 1) * 4096) as usize]);
+        }
+        assert_eq!(cached.inner().reads.load(Ordering::Relaxed), 1);
+
+        // Unaligned read crossing page 0 -> page 1 boundary.
+        let mut cross = vec![0u8; 8192];
+        cached.read_exact_at(12288, &mut cross).unwrap();
+        assert_eq!(cross, data[12288..12288 + 8192]);
+        assert_eq!(cached.inner().reads.load(Ordering::Relaxed), 2);
+
+        // Large sequential read (> 64 KiB) bypasses cache without evicting pages 0 & 1.
+        let mut big = vec![0u8; 128 << 10];
+        cached.read_exact_at(64 << 10, &mut big).unwrap();
+        assert_eq!(big, data[(64 << 10)..(192 << 10)]);
+        assert_eq!(cached.inner().reads.load(Ordering::Relaxed), 3);
+        cached.read_exact_at(0, &mut b).unwrap();
+        assert_eq!(cached.inner().reads.load(Ordering::Relaxed), 3);
+
+        // Bad sector in neighboring 4 KiB block inside a 16 KiB page must not break
+        // a valid read of the first 4 KiB block!
+        let faulty = Faulty {
+            data: vec![0xCD; 32768],
+            bad: 8192..12288,
+        };
+        let cf = CachedBlockDevice::new(faulty);
+        let mut ok_blk = vec![0u8; 4096];
+        cf.read_exact_at(0, &mut ok_blk).unwrap();
+        assert!(ok_blk.iter().all(|&x| x == 0xCD));
+        assert!(cf.read_exact_at(8192, &mut ok_blk).is_err());
     }
 }

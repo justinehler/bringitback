@@ -141,6 +141,12 @@ const ENTRY_COLS: &str = "id, parent_id, name, path, kind, category, extension, 
     modified, accessed, deleted, source, health, health_ratio, carved_offset, carved_kind, mime, \
     confidence, size_validated, overlap_bytes";
 
+const ENTRY_COLS_E: &str = "e.id, e.parent_id, e.name, e.path, e.kind, e.category, e.extension, \
+    e.size, e.created, e.modified, e.accessed, e.deleted, e.source, e.health, e.health_ratio, \
+    e.carved_offset, e.carved_kind, e.mime, e.confidence, e.size_validated, e.overlap_bytes";
+
+const ENTRY_COL_COUNT: usize = 21;
+
 /// Coarse recovery-health state, for filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -450,6 +456,58 @@ fn parse_enum<T: DeserializeOwned>(s: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
 }
 
+fn kind_str(k: EntryKind) -> &'static str {
+    match k {
+        EntryKind::File => "file",
+        EntryKind::Directory => "directory",
+        EntryKind::Symlink => "symlink",
+        EntryKind::Other => "other",
+    }
+}
+
+fn parse_kind(s: &str) -> EntryKind {
+    match s {
+        "file" => EntryKind::File,
+        "directory" => EntryKind::Directory,
+        "symlink" => EntryKind::Symlink,
+        _ => EntryKind::Other,
+    }
+}
+
+fn source_str(s: EntrySource) -> &'static str {
+    match s {
+        EntrySource::Live => "live",
+        EntrySource::DeletedFast => "deleted_fast",
+        EntrySource::DeletedCheckpoint => "deleted_checkpoint",
+        EntrySource::DeletedSnapshot => "deleted_snapshot",
+        EntrySource::DeletedJournal => "deleted_journal",
+        EntrySource::DeletedOrphan => "deleted_orphan",
+        EntrySource::RawCarved => "raw_carved",
+    }
+}
+
+fn parse_source(s: &str) -> EntrySource {
+    match s {
+        "live" => EntrySource::Live,
+        "deleted_fast" => EntrySource::DeletedFast,
+        "deleted_checkpoint" => EntrySource::DeletedCheckpoint,
+        "deleted_snapshot" => EntrySource::DeletedSnapshot,
+        "deleted_journal" => EntrySource::DeletedJournal,
+        "deleted_orphan" => EntrySource::DeletedOrphan,
+        "raw_carved" => EntrySource::RawCarved,
+        _ => EntrySource::default(),
+    }
+}
+
+fn health_state_str(h: HealthState) -> &'static str {
+    match h {
+        HealthState::Intact => "intact",
+        HealthState::Partial => "partial",
+        HealthState::Overwritten => "overwritten",
+        HealthState::Unknown => "unknown",
+    }
+}
+
 fn confidence_str(c: Confidence) -> &'static str {
     match c {
         Confidence::Low => "low",
@@ -470,21 +528,24 @@ fn health_from_db(state: &str, ratio: Option<f64>) -> RecoveryHealth {
 }
 
 fn row_to_entry(r: &Row<'_>) -> rusqlite::Result<SessionEntry> {
-    let kind: String = r.get(4)?;
-    let category: String = r.get(5)?;
-    let source: String = r.get(12)?;
-    let health: String = r.get(13)?;
+    let kind = parse_kind(r.get_ref(4)?.as_str()?);
+    let category = EntryCategory::parse(r.get_ref(5)?.as_str()?).unwrap_or_default();
+    let source = parse_source(r.get_ref(12)?.as_str()?);
+    let health = health_from_db(r.get_ref(13)?.as_str()?, r.get(14)?);
     let carved_offset: Option<i64> = r.get(15)?;
     let carved = match carved_offset {
-        Some(off) => Some(CarvedInfo {
-            offset: db_to_size(off),
-            signature: r.get::<_, Option<String>>(16)?.unwrap_or_default(),
-            mime_type: r.get::<_, Option<String>>(17)?.unwrap_or_default(),
-            confidence: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
-            size_validated: r.get::<_, Option<i64>>(19)?.unwrap_or(0) != 0,
-            overlap_bytes: db_to_size(r.get(20)?),
-            overlaps_known_extent: r.get::<_, i64>(20)? > 0,
-        }),
+        Some(off) => {
+            let overlap: i64 = r.get(20)?;
+            Some(CarvedInfo {
+                offset: db_to_size(off),
+                signature: r.get::<_, Option<String>>(16)?.unwrap_or_default(),
+                mime_type: r.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                confidence: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
+                size_validated: r.get::<_, Option<i64>>(19)?.unwrap_or(0) != 0,
+                overlap_bytes: db_to_size(overlap),
+                overlaps_known_extent: overlap > 0,
+            })
+        }
         None => None,
     };
     Ok(SessionEntry {
@@ -492,16 +553,16 @@ fn row_to_entry(r: &Row<'_>) -> rusqlite::Result<SessionEntry> {
         parent_id: r.get(1)?,
         name: r.get(2)?,
         path: r.get(3)?,
-        kind: parse_enum(&kind).unwrap_or(EntryKind::Other),
-        category: EntryCategory::parse(&category).unwrap_or_default(),
+        kind,
+        category,
         extension: r.get(6)?,
         size: db_to_size(r.get(7)?),
         created: r.get(8)?,
         modified: r.get(9)?,
         accessed: r.get(10)?,
         deleted: r.get::<_, i64>(11)? != 0,
-        source: parse_enum(&source).unwrap_or_default(),
-        health: health_from_db(&health, r.get(14)?),
+        source,
+        health,
         carved,
     })
 }
@@ -602,6 +663,8 @@ impl ScanSession {
             ));
         }
         if new {
+            // Larger pages halve B-tree depth and page splits for wide path/extent rows.
+            let _ = conn.pragma_update(None, "page_size", 8192i64);
             // Written before WAL mode so the id lands in the main file at once and
             // `is_session_file` recognizes a session that is still being scanned.
             conn.pragma_update(None, "application_id", APPLICATION_ID)?;
@@ -610,11 +673,16 @@ impl ScanSession {
             // WAL lets the UI read pages while a scan writes. SQLite folds the WAL back
             // into the main file when the last connection closes.
             conn.pragma_update(None, "journal_mode", "WAL")?;
+            let _ = conn.pragma_update(None, "wal_autocheckpoint", 4000i64);
         }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "OFF")?;
         conn.pragma_update(None, "cache_size", -64_000)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
+        if path.is_some() {
+            let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
+            let _ = conn.pragma_update(None, "journal_size_limit", 67_108_864i64);
+        }
         if new {
             conn.execute_batch(SCHEMA)?;
             conn.execute(
@@ -829,13 +897,27 @@ impl ScanSession {
                  ON CONFLICT(fs_id) DO NOTHING",
             )?;
             let mut sel = tx.prepare_cached("SELECT id FROM entries WHERE fs_id = ?1")?;
+            let mut missing_parents: HashSet<u64> = HashSet::new();
+            let mut ext_buf: Vec<u8> = Vec::with_capacity(256);
+            let mut meta_buf: Vec<u8> = Vec::with_capacity(512);
             for e in entries {
                 let parent_id = match e.parent_id {
                     Some(p) => match fs_ids.get(&p) {
                         Some(id) => Some(*id),
-                        None => sel
+                        None if missing_parents.contains(&p) => None,
+                        None => match sel
                             .query_row([u64_to_db(p)], |r| r.get::<_, i64>(0))
-                            .optional()?,
+                            .optional()?
+                        {
+                            Some(id) => {
+                                fs_ids.insert(p, id);
+                                Some(id)
+                            }
+                            None => {
+                                missing_parents.insert(p);
+                                None
+                            }
+                        },
                     },
                     None => None,
                 };
@@ -844,13 +926,27 @@ impl ScanSession {
                     EntryKind::File => extension_of(&e.name),
                     _ => None,
                 };
+                let extents_str = if e.extents.is_empty() {
+                    "[]"
+                } else {
+                    ext_buf.clear();
+                    serde_json::to_writer(&mut ext_buf, &e.extents)?;
+                    std::str::from_utf8(&ext_buf).unwrap_or("[]")
+                };
+                let meta_str = if e.fs_meta.is_null() {
+                    "null"
+                } else {
+                    meta_buf.clear();
+                    serde_json::to_writer(&mut meta_buf, &e.fs_meta)?;
+                    std::str::from_utf8(&meta_buf).unwrap_or("null")
+                };
                 let n = ins.execute(params![
                     u64_to_db(e.id),
                     e.parent_id.map(u64_to_db),
                     parent_id,
                     e.name,
                     e.path,
-                    enum_str(&e.kind),
+                    kind_str(e.kind),
                     category.as_str(),
                     extension,
                     size_to_db(e.size),
@@ -858,16 +954,17 @@ impl ScanSession {
                     e.modified,
                     e.accessed,
                     i64::from(e.deleted),
-                    enum_str(&e.source),
-                    enum_str(&HealthState::of(&e.health)),
+                    source_str(e.source),
+                    health_state_str(HealthState::of(&e.health)),
                     e.health.ratio().map(f64::from),
-                    serde_json::to_string(&e.extents)?,
-                    serde_json::to_string(&e.fs_meta)?,
+                    extents_str,
+                    meta_str,
                 ])?;
                 if n == 1 {
                     let id = tx.last_insert_rowid();
                     if e.kind == EntryKind::Directory {
                         fs_ids.insert(e.id, id);
+                        missing_parents.remove(&e.id);
                     }
                     out.push(SessionEntry {
                         id,
@@ -1069,13 +1166,13 @@ impl ScanSession {
     /// Calls `f(phys_offset, len)` for every non-sparse extent of every entry recovered
     /// from metadata.
     pub(crate) fn for_each_extent(&self, f: &mut dyn FnMut(u64, u64)) -> Result<()> {
-        let mut st = self
-            .conn
-            .prepare("SELECT extents FROM entries WHERE fs_id IS NOT NULL AND extents != '[]'")?;
+        let mut st = self.conn.prepare_cached(
+            "SELECT extents FROM entries WHERE fs_id IS NOT NULL AND extents != '[]'",
+        )?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
-            let s: String = r.get(0)?;
-            if let Ok(ext) = serde_json::from_str::<Vec<ExtentRun>>(&s) {
+            let s = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+            if let Ok(ext) = serde_json::from_str::<Vec<ExtentRun>>(s) {
                 for e in ext {
                     if let Some(p) = e.phys_offset {
                         f(p, e.len);
@@ -1087,13 +1184,13 @@ impl ScanSession {
     }
 
     pub(crate) fn for_each_live_extent(&self, f: &mut dyn FnMut(u64, u64)) -> Result<()> {
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare_cached(
             "SELECT extents FROM entries WHERE fs_id IS NOT NULL AND deleted = 0 AND extents != '[]'",
         )?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
-            let s: String = r.get(0)?;
-            if let Ok(ext) = serde_json::from_str::<Vec<ExtentRun>>(&s) {
+            let s = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+            if let Ok(ext) = serde_json::from_str::<Vec<ExtentRun>>(s) {
                 for e in ext {
                     if let Some(p) = e.phys_offset {
                         f(p, e.len);
@@ -1199,20 +1296,16 @@ impl ScanSession {
 
     /// One entry by session id.
     pub fn get_entry(&self, id: i64) -> Result<Option<SessionEntry>> {
-        Ok(self
+        let mut st = self
             .conn
-            .query_row(
-                &format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"),
-                [id],
-                row_to_entry,
-            )
-            .optional()?)
+            .prepare_cached(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"))?;
+        Ok(st.query_row([id], row_to_entry).optional()?)
     }
 
     /// Entries whose path is exactly `path` (a live file and its deleted versions can
     /// share a path).
     pub fn find_by_path(&self, path: &str) -> Result<Vec<SessionEntry>> {
-        let mut st = self.conn.prepare(&format!(
+        let mut st = self.conn.prepare_cached(&format!(
             "SELECT {ENTRY_COLS} FROM entries WHERE path = ?1 ORDER BY deleted, id"
         ))?;
         let rows = st.query_map([path], row_to_entry)?;
@@ -1221,7 +1314,7 @@ impl ScanSession {
 
     /// Direct children of folder `id`, folders first.
     pub fn children(&self, id: i64) -> Result<Vec<SessionEntry>> {
-        let mut st = self.conn.prepare(&format!(
+        let mut st = self.conn.prepare_cached(&format!(
             "SELECT {ENTRY_COLS} FROM entries WHERE parent_id = ?1 ORDER BY (kind = 'directory') DESC, name, id"
         ))?;
         let rows = st.query_map([id], row_to_entry)?;
@@ -1230,49 +1323,57 @@ impl ScanSession {
 
     /// Where the content of entry `id` is read from.
     pub(crate) fn content_location(&self, id: i64) -> Result<ContentLocation> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT fs_id, parent_fs_id, name, path, kind, size, created, modified, accessed, \
-                 deleted, source, health, health_ratio, extents, fs_meta, carved_offset \
-                 FROM entries WHERE id = ?1",
-                [id],
-                |r| {
-                    let fs_id: Option<i64> = r.get(0)?;
-                    let carved: Option<i64> = r.get(15)?;
-                    let size = db_to_size(r.get(5)?);
-                    if let Some(off) = carved {
-                        return Ok(Some(ContentLocation::Carved {
-                            offset: db_to_size(off),
-                            size,
-                        }));
-                    }
-                    let Some(fs_id) = fs_id else {
-                        return Ok(None);
-                    };
-                    let kind: String = r.get(4)?;
-                    let source: String = r.get(10)?;
-                    let health: String = r.get(11)?;
-                    let extents: String = r.get(13)?;
-                    let meta: String = r.get(14)?;
-                    Ok(Some(ContentLocation::Fs(Box::new(FsEntry {
-                        id: db_to_u64(fs_id),
-                        parent_id: r.get::<_, Option<i64>>(1)?.map(db_to_u64),
-                        name: r.get(2)?,
-                        path: r.get(3)?,
-                        kind: parse_enum(&kind).unwrap_or(EntryKind::Other),
+        let mut st = self.conn.prepare_cached(
+            "SELECT fs_id, parent_fs_id, name, path, kind, size, created, modified, accessed, \
+             deleted, source, health, health_ratio, extents, fs_meta, carved_offset \
+             FROM entries WHERE id = ?1",
+        )?;
+        let row = st
+            .query_row([id], |r| {
+                let fs_id: Option<i64> = r.get(0)?;
+                let carved: Option<i64> = r.get(15)?;
+                let size = db_to_size(r.get(5)?);
+                if let Some(off) = carved {
+                    return Ok(Some(ContentLocation::Carved {
+                        offset: db_to_size(off),
                         size,
-                        created: r.get(6)?,
-                        modified: r.get(7)?,
-                        accessed: r.get(8)?,
-                        deleted: r.get::<_, i64>(9)? != 0,
-                        source: parse_enum(&source).unwrap_or_default(),
-                        health: health_from_db(&health, r.get(12)?),
-                        extents: serde_json::from_str(&extents).unwrap_or_default(),
-                        fs_meta: serde_json::from_str(&meta).unwrap_or(serde_json::Value::Null),
-                    }))))
-                },
-            )
+                    }));
+                }
+                let Some(fs_id) = fs_id else {
+                    return Ok(None);
+                };
+                let kind = parse_kind(r.get_ref(4)?.as_str()?);
+                let source = parse_source(r.get_ref(10)?.as_str()?);
+                let health = health_from_db(r.get_ref(11)?.as_str()?, r.get(12)?);
+                let extents_s = r.get_ref(13)?.as_str()?;
+                let meta_s = r.get_ref(14)?.as_str()?;
+                let extents = if extents_s == "[]" {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(extents_s).unwrap_or_default()
+                };
+                let fs_meta = if meta_s == "null" {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::from_str(meta_s).unwrap_or(serde_json::Value::Null)
+                };
+                Ok(Some(ContentLocation::Fs(Box::new(FsEntry {
+                    id: db_to_u64(fs_id),
+                    parent_id: r.get::<_, Option<i64>>(1)?.map(db_to_u64),
+                    name: r.get(2)?,
+                    path: r.get(3)?,
+                    kind,
+                    size,
+                    created: r.get(6)?,
+                    modified: r.get(7)?,
+                    accessed: r.get(8)?,
+                    deleted: r.get::<_, i64>(9)? != 0,
+                    source,
+                    health,
+                    extents,
+                    fs_meta,
+                }))))
+            })
             .optional()?;
         match row {
             Some(Some(loc)) => Ok(loc),
@@ -1284,25 +1385,38 @@ impl ScanSession {
     }
 
     fn details_from_row(r: &Row<'_>, base: usize) -> rusqlite::Result<EntryDetails> {
-        let extents: String = r.get(base)?;
-        let meta: String = r.get(base + 1)?;
-        let status: Option<String> = r.get(base + 2)?;
+        let extents_s = r.get_ref(base)?.as_str()?;
+        let meta_s = r.get_ref(base + 1)?.as_str()?;
+        let status = r.get_ref(base + 2)?.as_str_or_null()?;
+        let extents = if extents_s == "[]" {
+            Vec::new()
+        } else {
+            serde_json::from_str(extents_s).unwrap_or_default()
+        };
+        let fs_meta = if meta_s == "null" {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(meta_s).unwrap_or(serde_json::Value::Null)
+        };
         Ok(EntryDetails {
-            extents: serde_json::from_str(&extents).unwrap_or_default(),
-            fs_meta: serde_json::from_str(&meta).unwrap_or(serde_json::Value::Null),
-            content_status: status.as_deref().and_then(ContentStatus::parse),
+            extents,
+            fs_meta,
+            content_status: status.and_then(ContentStatus::parse),
             duplicate_of: r.get(base + 3)?,
         })
     }
 
     fn details_sql(where_sql: &str) -> String {
-        let cols = ENTRY_COLS
-            .split(", ")
-            .map(|c| format!("e.{}", c.trim()))
-            .collect::<Vec<_>>()
-            .join(", ");
         format!(
-            "SELECT {cols}, e.extents, e.fs_meta, c.status, d.canonical_id FROM entries e \
+            "SELECT {ENTRY_COLS_E}, e.extents, e.fs_meta, c.status, d.canonical_id FROM entries e \
+             LEFT JOIN content_checks c ON c.entry_id = e.id \
+             LEFT JOIN duplicates d ON d.entry_id = e.id {where_sql}"
+        )
+    }
+
+    fn details_summary_sql(where_sql: &str) -> String {
+        format!(
+            "SELECT {ENTRY_COLS_E}, '[]', e.fs_meta, c.status, d.canonical_id FROM entries e \
              LEFT JOIN content_checks c ON c.entry_id = e.id \
              LEFT JOIN duplicates d ON d.entry_id = e.id {where_sql}"
         )
@@ -1310,12 +1424,11 @@ impl ScanSession {
 
     /// Extents, driver metadata, content check and duplicate link of entry `id`.
     pub fn entry_details(&self, id: i64) -> Result<Option<EntryDetails>> {
-        let width = ENTRY_COLS.split(", ").count();
-        Ok(self
+        let mut st = self
             .conn
-            .query_row(&Self::details_sql("WHERE e.id = ?1"), [id], |r| {
-                Self::details_from_row(r, width)
-            })
+            .prepare_cached(&Self::details_sql("WHERE e.id = ?1"))?;
+        Ok(st
+            .query_row([id], |r| Self::details_from_row(r, ENTRY_COL_COUNT))
             .optional()?)
     }
 
@@ -1327,12 +1440,33 @@ impl ScanSession {
         after_id: i64,
         limit: u64,
     ) -> Result<Vec<(SessionEntry, EntryDetails)>> {
-        let width = ENTRY_COLS.split(", ").count();
         let mut st = self
             .conn
             .prepare_cached(&Self::details_sql("WHERE e.id > ?1 ORDER BY e.id LIMIT ?2"))?;
         let rows = st.query_map(params![after_id, size_to_db(limit.min(MAX_PAGE))], |r| {
-            Ok((row_to_entry(r)?, Self::details_from_row(r, width)?))
+            Ok((
+                row_to_entry(r)?,
+                Self::details_from_row(r, ENTRY_COL_COUNT)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Like [`ScanSession::entries_after`], but leaves [`EntryDetails::extents`] empty to
+    /// skip reading and parsing per-file extent lists when callers only need list metadata.
+    pub fn entries_after_summary(
+        &self,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<(SessionEntry, EntryDetails)>> {
+        let mut st = self.conn.prepare_cached(&Self::details_summary_sql(
+            "WHERE e.id > ?1 ORDER BY e.id LIMIT ?2",
+        ))?;
+        let rows = st.query_map(params![after_id, size_to_db(limit.min(MAX_PAGE))], |r| {
+            Ok((
+                row_to_entry(r)?,
+                Self::details_from_row(r, ENTRY_COL_COUNT)?,
+            ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1344,13 +1478,15 @@ impl ScanSession {
         after_id: i64,
         limit: u64,
     ) -> Result<Vec<(SessionEntry, EntryDetails)>> {
-        let width = ENTRY_COLS.split(", ").count();
         let mut st = self.conn.prepare_cached(&Self::details_sql(
             "WHERE e.id > ?1 AND e.deleted = 1 AND e.kind = 'file' AND e.size > 0 \
              ORDER BY e.id LIMIT ?2",
         ))?;
         let rows = st.query_map(params![after_id, size_to_db(limit.min(MAX_PAGE))], |r| {
-            Ok((row_to_entry(r)?, Self::details_from_row(r, width)?))
+            Ok((
+                row_to_entry(r)?,
+                Self::details_from_row(r, ENTRY_COL_COUNT)?,
+            ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1364,7 +1500,6 @@ impl ScanSession {
 
     /// The entries with these session ids (unknown ids are left out), with details.
     pub fn entries_by_ids(&self, ids: &[i64]) -> Result<Vec<(SessionEntry, EntryDetails)>> {
-        let width = ENTRY_COLS.split(", ").count();
         let mut st = self
             .conn
             .prepare_cached(&Self::details_sql("WHERE e.id = ?1"))?;
@@ -1372,7 +1507,10 @@ impl ScanSession {
         for id in ids {
             if let Some(row) = st
                 .query_row([id], |r| {
-                    Ok((row_to_entry(r)?, Self::details_from_row(r, width)?))
+                    Ok((
+                        row_to_entry(r)?,
+                        Self::details_from_row(r, ENTRY_COL_COUNT)?,
+                    ))
                 })
                 .optional()?
             {
@@ -1493,17 +1631,18 @@ impl ScanSession {
 
     /// Files that are candidates for cross-tier deduplication.
     pub(crate) fn dedup_candidates(&self) -> Result<Vec<DedupCandidate>> {
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare_cached(
             "SELECT id, source, size, path, carved_offset, extents FROM entries \
              WHERE kind = 'file' AND size > 0",
         )?;
         let rows = st.query_map([], |r| {
-            let source: String = r.get(1)?;
+            let source = parse_source(r.get_ref(1)?.as_str()?);
             let carved: Option<i64> = r.get(4)?;
-            let extents: String = r.get(5)?;
+            let extents = r.get_ref(5)?.as_str()?;
             let primary_phys = match carved {
                 Some(off) => Some(db_to_size(off)),
-                None => serde_json::from_str::<Vec<ExtentRun>>(&extents)
+                None if extents == "[]" => None,
+                None => serde_json::from_str::<Vec<ExtentRun>>(extents)
                     .ok()
                     .and_then(|ext| {
                         ext.into_iter()
@@ -1513,7 +1652,7 @@ impl ScanSession {
             };
             Ok(DedupCandidate {
                 id: r.get(0)?,
-                source: parse_enum(&source).unwrap_or_default(),
+                source,
                 size: db_to_size(r.get(2)?),
                 path: r.get(3)?,
                 primary_phys,
@@ -1582,13 +1721,13 @@ impl ScanSession {
     /// recovered from metadata, for a coverage map.
     pub fn content_offsets(&self) -> Result<Vec<u64>> {
         let mut out: Vec<u64> = self.carved_ranges()?.into_iter().map(|c| c.1).collect();
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare_cached(
             "SELECT extents FROM entries WHERE fs_id IS NOT NULL AND kind = 'file' AND extents != '[]'",
         )?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
-            let s: String = r.get(0)?;
-            if let Some(p) = serde_json::from_str::<Vec<ExtentRun>>(&s)
+            let s = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+            if let Some(p) = serde_json::from_str::<Vec<ExtentRun>>(s)
                 .ok()
                 .and_then(|e| e.into_iter().find_map(|x| x.phys_offset))
             {

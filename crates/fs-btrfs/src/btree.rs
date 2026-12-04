@@ -295,8 +295,31 @@ impl<'a> TreeReader<'a> {
         stop: &dyn Fn() -> bool,
         visit: &mut dyn FnMut(&Header, &Key, &[u8]),
     ) -> Result<WalkStats, BibFsError> {
+        self.walk_filtered(root, stop, None, None, visit)
+    }
+
+    /// Like [`walk`](Self::walk), with optional Copy-on-Write subtree pruning (`skip_nodes`
+    /// keyed by `(bytenr, generation)`) and a node callback `on_node(bytenr, generation)`.
+    pub(crate) fn walk_filtered(
+        &self,
+        root: RootPtr,
+        stop: &dyn Fn() -> bool,
+        skip_nodes: Option<&HashSet<(u64, u64)>>,
+        mut on_node: Option<&mut dyn FnMut(u64, u64)>,
+        visit: &mut dyn FnMut(&Header, &Key, &[u8]),
+    ) -> Result<WalkStats, BibFsError> {
         let mut stats = WalkStats::default();
+        if let (Some(skip), Some(gen)) = (skip_nodes, root.generation) {
+            if skip.contains(&(root.bytenr, gen)) {
+                return Ok(stats);
+            }
+        }
         let root_node = self.read_node(root.bytenr, Some(root.level), root.generation)?;
+        if let Some(skip) = skip_nodes {
+            if skip.contains(&(root_node.header.bytenr, root_node.header.generation)) {
+                return Ok(stats);
+            }
+        }
         let mut visited: HashSet<u64> = HashSet::new();
         visited.insert(root.bytenr);
         let mut stack: Vec<Result<Node, (u64, u8, u64)>> = vec![Ok(root_node)];
@@ -320,6 +343,9 @@ impl<'a> TreeReader<'a> {
                 stats.fail("node limit reached".into());
                 break;
             }
+            if let Some(cb) = on_node.as_deref_mut() {
+                cb(node.header.bytenr, node.header.generation);
+            }
             if node.header.level == 0 {
                 for (key, data) in node.items() {
                     visit(&node.header, &key, data);
@@ -328,6 +354,11 @@ impl<'a> TreeReader<'a> {
             }
             let child_level = node.header.level - 1;
             for kp in node.key_ptrs().into_iter().rev() {
+                if let Some(skip) = skip_nodes {
+                    if skip.contains(&(kp.blockptr, kp.generation)) {
+                        continue;
+                    }
+                }
                 if !visited.insert(kp.blockptr) {
                     stats.fail(format!("tree block {} referenced twice", kp.blockptr));
                     continue;

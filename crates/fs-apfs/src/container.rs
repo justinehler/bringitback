@@ -500,6 +500,78 @@ impl ApfsContainer {
         ApfsVolume::open(self.clone(), oid)
     }
 
+    /// Reads only the volume superblocks of the mounted checkpoint (skipping volume
+    /// object maps and file-system trees). Used for fast checkpoint metadata summaries.
+    pub(crate) fn volume_superblocks(&self) -> Vec<crate::types::ApfsSuperblock> {
+        let mut out = Vec::new();
+        for oid in self.volume_oids() {
+            let Ok(Some(m)) = self.resolve_virtual(oid) else {
+                continue;
+            };
+            if m.is_deleted() {
+                continue;
+            }
+            let Ok(block) = read_object_block(
+                self.dev.as_ref(),
+                self.block_size,
+                m.paddr,
+                self.verify,
+                "apfs_superblock_t",
+            ) else {
+                continue;
+            };
+            if let Ok(sb) = crate::types::ApfsSuperblock::parse(&block) {
+                if sb.o.object_type() == obj_type::FS {
+                    out.push(sb);
+                }
+            }
+        }
+        out
+    }
+
+    /// Reads the volume superblock and opens only the volume's object map (skipping
+    /// opening `fs_tree` through uncached OMAP lookups). Used during pruned history walks.
+    pub(crate) fn volume_sb_and_omap(
+        &self,
+        i: usize,
+    ) -> Result<(crate::types::ApfsSuperblock, Arc<Omap>)> {
+        let oid = self
+            .superblock()
+            .fs_oid
+            .get(i)
+            .copied()
+            .filter(|&o| o != 0)
+            .ok_or_else(|| Error::NotFound(format!("volume index {i}")))?;
+        let mapping = self
+            .resolve_virtual(oid)?
+            .filter(|m| !m.is_deleted())
+            .ok_or_else(|| {
+                Error::NotFound(format!("volume superblock {oid} at xid {}", self.xid()))
+            })?;
+        let block = read_object_block(
+            self.dev.as_ref(),
+            self.block_size,
+            mapping.paddr,
+            self.verify,
+            "apfs_superblock_t",
+        )?;
+        let sb = crate::types::ApfsSuperblock::parse(&block)?;
+        if sb.o.object_type() != obj_type::FS {
+            return Err(Error::UnexpectedType {
+                context: "apfs_superblock_t",
+                expected: obj_type::FS,
+                found: sb.o.type_and_flags,
+            });
+        }
+        let omap = Omap::open(
+            Arc::clone(&self.dev),
+            self.block_size,
+            sb.omap_oid,
+            self.verify,
+        )?;
+        Ok((sb, Arc::new(omap)))
+    }
+
     /// Opens the first volume whose name matches `name`.
     pub fn volume_by_name(&self, name: &str) -> Result<ApfsVolume> {
         for v in self.volumes().into_iter().flatten() {
@@ -594,22 +666,60 @@ fn scan_checkpoints(
     if blocks == 0 || blocks > 1 << 20 {
         return Ok(Vec::new());
     }
-    // Read every descriptor slot once.
+    // Read the contiguous descriptor area in large sequential chunks (falling back to
+    // per-block reads on error so one bad sector never drops valid checkpoints).
+    const CHUNK_BLOCKS: u64 = 256; // 1 MiB at 4 KiB blocks
+    let bs_usize = bs as usize;
+    let total_blocks = u64::from(blocks);
     let mut slots: Vec<Option<(ObjPhys, Vec<u8>)>> = Vec::with_capacity(blocks as usize);
-    for i in 0..u64::from(blocks) {
-        let slot = base
-            .checked_add(i)
+    let mut chunk_buf: Vec<u8> = Vec::new();
+    let mut start = 0u64;
+    while start < total_blocks {
+        let count = (total_blocks - start).min(CHUNK_BLOCKS);
+        let byte_len = (count as usize).saturating_mul(bs_usize);
+        if chunk_buf.len() < byte_len {
+            chunk_buf.resize(byte_len, 0);
+        }
+        let chunk_ok = base
+            .checked_add(start)
             .and_then(|b| block_offset(b, bs).ok())
             .and_then(|off| {
-                let mut buf = vec![0u8; bs as usize];
-                dev.read_exact_at(off, &mut buf).ok()?;
-                if verify && !verify_block_checksum(&buf) {
-                    return None;
-                }
-                let o = ObjPhys::parse(&buf).ok()?;
-                Some((o, buf))
-            });
-        slots.push(slot);
+                chunk_buf
+                    .get_mut(..byte_len)
+                    .map(|dst| dev.read_exact_at(off, dst))
+            })
+            .is_some_and(|r| r.is_ok());
+
+        if chunk_ok {
+            for k in 0..(count as usize) {
+                let rel = k * bs_usize;
+                let slot = chunk_buf.get(rel..rel + bs_usize).and_then(|blk| {
+                    if verify && !verify_block_checksum(blk) {
+                        return None;
+                    }
+                    let o = ObjPhys::parse(blk).ok()?;
+                    Some((o, blk.to_vec()))
+                });
+                slots.push(slot);
+            }
+        } else {
+            for k in 0..count {
+                let slot = base
+                    .checked_add(start + k)
+                    .and_then(|b| block_offset(b, bs).ok())
+                    .and_then(|off| {
+                        let mut buf = vec![0u8; bs_usize];
+                        dev.read_exact_at(off, &mut buf).ok()?;
+                        if verify && !verify_block_checksum(&buf) {
+                            return None;
+                        }
+                        let o = ObjPhys::parse(&buf).ok()?;
+                        Some((o, buf))
+                    });
+                slots.push(slot);
+            }
+        }
+        start += count;
     }
     let mut by_xid: BTreeMap<u64, CheckpointInfo> = BTreeMap::new();
     for (i, slot) in slots.iter().enumerate() {

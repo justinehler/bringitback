@@ -25,6 +25,15 @@ impl Detector for Jpeg {
         &[FileCategory::Photo]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 4
+            && head[..3] == [0xFF, 0xD8, 0xFF]
+            && matches!(
+                head[3],
+                0xE0..=0xEF | 0xDB | 0xC0 | 0xC2 | 0xC4 | 0xDD | 0xFE
+            )
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 4 || head[..3] != [0xFF, 0xD8, 0xFF] {
             return None;

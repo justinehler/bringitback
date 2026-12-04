@@ -281,7 +281,7 @@ function RecentScans({ items, opening, open, remove }: ReturnType<typeof useRece
       <div className="overflow-hidden rounded-[12px] border border-line bg-surface shadow-[0_1px_2px_rgba(0,0,0,0.04)]">
         {shown.map((r) => {
           const canResume = r.resumable && (r.status === "interrupted" || r.status === "paused");
-          const pct = r.status !== "done" && r.bytesTotal > 0 ? Math.min(99, Math.floor((r.bytesScanned / r.bytesTotal) * 100)) : null;
+          const pct = r.status !== "done" && r.bytesScanned > 0 && r.bytesTotal > 0 ? Math.min(99, Math.floor((r.bytesScanned / r.bytesTotal) * 100)) : null;
           const busyHere = opening === r.path;
           const details = [
             `${formatCount(r.entriesFound)} ${r.entriesFound === 1 ? "file" : "files"}`,

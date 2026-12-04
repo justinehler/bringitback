@@ -37,8 +37,20 @@ impl Detector for Text {
     }
 
     fn probe(&self, head: &[u8]) -> bool {
-        head.first()
-            .is_some_and(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace() || b == 0xEF)
+        let Some(sample) = head.get(..MIN_TEXT_LEN as usize) else {
+            return false;
+        };
+        let first = sample[0];
+        if !(first.is_ascii_graphic() || first.is_ascii_whitespace() || first == 0xEF) {
+            return false;
+        }
+        if !sample.iter().all(|&b| is_text_byte(b)) {
+            return false;
+        }
+        match std::str::from_utf8(sample) {
+            Ok(_) => true,
+            Err(e) => e.error_len().is_none() && e.valid_up_to() + 4 >= sample.len(),
+        }
     }
 
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {

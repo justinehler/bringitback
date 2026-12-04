@@ -472,7 +472,7 @@ impl Source {
                 (
                     SourceOrigin::RawDevice(path.clone()),
                     descriptor,
-                    Arc::new(file),
+                    Arc::new(bib_io::CachedBlockDevice::new(file)),
                 )
             } else {
                 let mut descriptor = DeviceDescriptor::for_image_file(&path)?;

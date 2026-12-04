@@ -27,7 +27,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bib_fs::{EntryKind, EntrySource, RecoveryHealth};
 use serde::{Deserialize, Serialize};
@@ -634,18 +634,36 @@ fn plan(
 }
 
 /// Creates `root/comps...` one component at a time, never through symbolic links.
+/// Directories already verified or created during this export are cached in `verified`
+/// so exporting thousands of files into the same folder avoids redundant `lstat` calls.
 fn ensure_dir(
     root: &Path,
     comps: &[String],
     created: &mut Vec<(PathBuf, Option<i64>)>,
+    verified: &mut HashSet<PathBuf>,
     mtime: Option<i64>,
 ) -> std::io::Result<PathBuf> {
+    if comps.is_empty() {
+        return Ok(root.to_path_buf());
+    }
+    let mut full = root.to_path_buf();
+    for c in comps {
+        full.push(c);
+    }
+    if verified.contains(&full) {
+        return Ok(full);
+    }
     let mut path = root.to_path_buf();
     let last = comps.len();
     for (i, c) in comps.iter().enumerate() {
         path.push(c);
+        if verified.contains(&path) {
+            continue;
+        }
         match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.is_dir() => {}
+            Ok(m) if m.is_dir() => {
+                verified.insert(path.clone());
+            }
             Ok(m) if m.file_type().is_symlink() => {
                 return Err(std::io::Error::other(format!(
                     "{} is a symbolic link; not following it",
@@ -661,9 +679,19 @@ fn ensure_dir(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 match std::fs::create_dir(&path) {
                     Ok(()) => {
-                        created.push((path.clone(), if i + 1 == last { mtime } else { None }))
+                        created.push((path.clone(), if i + 1 == last { mtime } else { None }));
+                        verified.insert(path.clone());
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let m = std::fs::symlink_metadata(&path)?;
+                        if !m.is_dir() {
+                            return Err(std::io::Error::other(format!(
+                                "{} exists and is not a folder",
+                                path.display()
+                            )));
+                        }
+                        verified.insert(path.clone());
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -727,7 +755,8 @@ fn create_file(
     }
 }
 
-const CHUNK: usize = 1 << 20;
+const CHUNK: usize = 4 << 20;
+const PROGRESS_EVERY: Duration = Duration::from_millis(50);
 
 /// Destination write errors that affect every remaining file and should stop the export
 /// immediately rather than generating thousands of identical failures.
@@ -771,7 +800,10 @@ pub fn export_entries(
         ..ExportProgress::default()
     };
     progress(&prog);
+    let mut last_progress = Instant::now();
     let mut created: Vec<(PathBuf, Option<i64>)> = Vec::new();
+    let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
+    verified_dirs.insert(root.clone());
     let mut buf = vec![0u8; CHUNK];
     'items: for item in items {
         if opts.stop_flag.load(Ordering::Relaxed) {
@@ -786,7 +818,13 @@ pub fn export_entries(
         };
         match e.kind {
             EntryKind::Directory => {
-                if let Err(err) = ensure_dir(&root, &item.rel, &mut created, e.modified) {
+                if let Err(err) = ensure_dir(
+                    &root,
+                    &item.rel,
+                    &mut created,
+                    &mut verified_dirs,
+                    e.modified,
+                ) {
                     report.errors.push(issue(err.to_string()));
                 }
                 continue;
@@ -797,17 +835,20 @@ pub fn export_entries(
                     _ => "special file (device, FIFO or socket)".into(),
                 }));
                 prog.files_done += 1;
-                progress(&prog);
+                if last_progress.elapsed() >= PROGRESS_EVERY {
+                    prog.current = e.path.clone();
+                    progress(&prog);
+                    last_progress = Instant::now();
+                }
                 continue;
             }
             EntryKind::File => {}
         }
-        prog.current = e.path.clone();
         let (parent, name) = match item.rel.split_last() {
             Some((name, parent)) => (parent, name),
             None => continue,
         };
-        let dir = match ensure_dir(&root, parent, &mut created, None) {
+        let dir = match ensure_dir(&root, parent, &mut created, &mut verified_dirs, None) {
             Ok(d) => d,
             Err(err) => {
                 let fatal = is_fatal_dest_error(&err);
@@ -824,7 +865,11 @@ pub fn export_entries(
             Ok(None) => {
                 report.skipped.push(issue("already exists".into()));
                 prog.files_done += 1;
-                progress(&prog);
+                if last_progress.elapsed() >= PROGRESS_EVERY {
+                    prog.current = e.path.clone();
+                    progress(&prog);
+                    last_progress = Instant::now();
+                }
                 continue;
             }
             Err(err) => {
@@ -898,7 +943,11 @@ pub fn export_entries(
             offset += n as u64;
             prog.bytes_done += n as u64;
             report.bytes_written += n as u64;
-            progress(&prog);
+            if last_progress.elapsed() >= PROGRESS_EVERY {
+                prog.current = e.path.clone();
+                progress(&prog);
+                last_progress = Instant::now();
+            }
         }
         if opts.set_times {
             if let Some(t) = e.modified.and_then(ms_to_time) {
@@ -933,8 +982,13 @@ pub fn export_entries(
             });
         }
         prog.files_done += 1;
-        progress(&prog);
+        if last_progress.elapsed() >= PROGRESS_EVERY {
+            prog.current = e.path.clone();
+            progress(&prog);
+            last_progress = Instant::now();
+        }
     }
+    progress(&prog);
     report.dirs_created = created.len() as u64;
     if opts.write_manifest {
         if let Err(err) = write_manifest_files(ctx, &root, &mut report) {

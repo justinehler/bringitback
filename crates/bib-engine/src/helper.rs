@@ -25,13 +25,13 @@
 //! as a [`BlockDevice`], so a helper-backed disk scans like any other source.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bib_io::{BlockDevice, DeviceDescriptor};
+use bib_io::{BlockDevice, CachedBlockDevice, DeviceDescriptor};
 use serde::{Deserialize, Serialize};
 
 use crate::devices::{
@@ -131,23 +131,45 @@ pub struct Response {
     pub devices: Option<Vec<DeviceDescriptor>>,
 }
 
-/// Writes one frame.
-pub fn write_frame(w: &mut dyn Write, payload: &[u8]) -> std::io::Result<()> {
+/// Writes one frame into `scratch` (prefix + JSON) and sends it in a single `write_all`.
+fn write_frame_coalesced(
+    w: &mut dyn Write,
+    scratch: &mut Vec<u8>,
+    payload: &[u8],
+    trailing: Option<&[u8]>,
+) -> std::io::Result<()> {
     let len = u32::try_from(payload.len())
         .ok()
         .filter(|l| (*l as usize) <= MAX_HEADER)
         .ok_or_else(|| bib_io::invalid_input("frame too large"))?;
-    w.write_all(&len.to_le_bytes())?;
-    w.write_all(payload)?;
+    // Inline small read payloads (<= 64 KiB) into the same socket/pipe write as the header
+    // frame so each small metadata read takes a single write syscall instead of three.
+    const INLINE_TRAIL_MAX: usize = 64 << 10;
+    scratch.clear();
+    scratch.extend_from_slice(&len.to_le_bytes());
+    scratch.extend_from_slice(payload);
+    match trailing {
+        Some(t) if t.len() <= INLINE_TRAIL_MAX => {
+            scratch.extend_from_slice(t);
+            w.write_all(scratch)?;
+        }
+        Some(t) => {
+            w.write_all(scratch)?;
+            w.write_all(t)?;
+        }
+        None => {
+            w.write_all(scratch)?;
+        }
+    }
     Ok(())
 }
 
-/// Reads one frame; `None` at a clean end of stream.
-pub fn read_frame(r: &mut dyn Read) -> std::io::Result<Option<Vec<u8>>> {
+/// Reads one frame into a reusable `buf`; returns `Ok(false)` at a clean end of stream.
+fn read_frame_into(r: &mut dyn Read, buf: &mut Vec<u8>) -> std::io::Result<bool> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
         Err(e) => return Err(e),
     }
     let len = u32::from_le_bytes(len) as usize;
@@ -156,9 +178,25 @@ pub fn read_frame(r: &mut dyn Read) -> std::io::Result<Option<Vec<u8>>> {
             "frame of {len} bytes is too large"
         )));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    Ok(Some(buf))
+    buf.resize(len, 0);
+    r.read_exact(buf)?;
+    Ok(true)
+}
+
+/// Writes one frame.
+pub fn write_frame(w: &mut dyn Write, payload: &[u8]) -> std::io::Result<()> {
+    let mut scratch = Vec::with_capacity(4 + payload.len());
+    write_frame_coalesced(w, &mut scratch, payload, None)
+}
+
+/// Reads one frame; `None` at a clean end of stream.
+pub fn read_frame(r: &mut dyn Read) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    if read_frame_into(r, &mut buf)? {
+        Ok(Some(buf))
+    } else {
+        Ok(None)
+    }
 }
 
 /// What the helper server may open.
@@ -300,19 +338,22 @@ pub fn serve(
     output: &mut dyn Write,
     policy: &HelperPolicy,
 ) -> std::io::Result<()> {
+    let mut reader = BufReader::with_capacity(64 << 10, input);
     let mut handles: HashMap<u64, Arc<dyn BlockDevice>> = HashMap::new();
     let mut next_handle = 1u64;
     let mut data = Vec::new();
-    while let Some(frame) = read_frame(input)? {
+    let mut req_buf = Vec::with_capacity(512);
+    let mut json_buf = Vec::with_capacity(512);
+    let mut write_buf = Vec::with_capacity(68 << 10);
+    while read_frame_into(&mut reader, &mut req_buf)? {
         data.clear();
-        let req: RequestFrame = match serde_json::from_slice(&frame) {
+        let req: RequestFrame = match serde_json::from_slice(&req_buf) {
             Ok(r) => r,
             Err(e) => {
                 let resp = fail(0, "bad_request", e.to_string());
-                write_frame(
-                    output,
-                    &serde_json::to_vec(&resp).map_err(std::io::Error::other)?,
-                )?;
+                json_buf.clear();
+                serde_json::to_writer(&mut json_buf, &resp).map_err(std::io::Error::other)?;
+                write_frame_coalesced(output, &mut write_buf, &json_buf, None)?;
                 output.flush()?;
                 continue;
             }
@@ -451,13 +492,10 @@ pub fn serve(
                 }
             }
         };
-        write_frame(
-            output,
-            &serde_json::to_vec(&resp).map_err(std::io::Error::other)?,
-        )?;
-        if resp.data_len.is_some() {
-            output.write_all(&data)?;
-        }
+        json_buf.clear();
+        serde_json::to_writer(&mut json_buf, &resp).map_err(std::io::Error::other)?;
+        let trailing = resp.data_len.map(|_| data.as_slice());
+        write_frame_coalesced(output, &mut write_buf, &json_buf, trailing)?;
         output.flush()?;
         if stop {
             break;
@@ -467,9 +505,12 @@ pub fn serve(
 }
 
 struct ClientIo {
-    reader: Box<dyn Read + Send>,
+    reader: BufReader<Box<dyn Read + Send>>,
     writer: Box<dyn Write + Send>,
     child: Option<Child>,
+    json_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+    resp_buf: Vec<u8>,
 }
 
 /// A connection to a helper process (or any stream speaking the protocol).
@@ -524,9 +565,12 @@ impl HelperClient {
     ) -> Result<Self> {
         let c = Self {
             io: Mutex::new(ClientIo {
-                reader,
+                reader: BufReader::with_capacity(64 << 10, reader),
                 writer,
                 child,
+                json_buf: Vec::with_capacity(256),
+                write_buf: Vec::with_capacity(260),
+                resp_buf: Vec::with_capacity(512),
             }),
             next_id: AtomicU64::new(1),
             dead: AtomicBool::new(false),
@@ -550,18 +594,23 @@ impl HelperClient {
             )));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut io = self
+        let mut io_guard = self
             .io
             .lock()
             .map_err(|_| EngineError::Io(std::io::Error::other("helper connection poisoned")))?;
-        let frame = serde_json::to_vec(&RequestFrame { id, request })?;
-        if let Err(e) = write_frame(&mut io.writer, &frame).and_then(|()| io.writer.flush()) {
+        let io = &mut *io_guard;
+        io.json_buf.clear();
+        serde_json::to_writer(&mut io.json_buf, &RequestFrame { id, request })?;
+        if let Err(e) =
+            write_frame_coalesced(&mut *io.writer, &mut io.write_buf, &io.json_buf, None)
+                .and_then(|()| io.writer.flush())
+        {
             self.dead.store(true, Ordering::Release);
             return Err(EngineError::Io(e));
         }
-        let resp = match read_frame(&mut io.reader) {
-            Ok(Some(buf)) => buf,
-            Ok(None) => {
+        match read_frame_into(&mut io.reader, &mut io.resp_buf) {
+            Ok(true) => {}
+            Ok(false) => {
                 self.dead.store(true, Ordering::Release);
                 return Err(EngineError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -572,8 +621,8 @@ impl HelperClient {
                 self.dead.store(true, Ordering::Release);
                 return Err(EngineError::Io(e));
             }
-        };
-        let resp: Response = match serde_json::from_slice(&resp) {
+        }
+        let resp: Response = match serde_json::from_slice(&io.resp_buf) {
             Ok(r) => r,
             Err(e) => {
                 self.dead.store(true, Ordering::Release);
@@ -650,10 +699,12 @@ impl HelperClient {
             .handle
             .ok_or_else(|| EngineError::Io(std::io::Error::other("helper sent no handle")))?;
         Ok(HelperDevice {
-            client: Arc::clone(self),
-            handle,
-            len: r.len.unwrap_or(0),
-            block_size: r.block_size.unwrap_or(512),
+            cached: CachedBlockDevice::new(RawHelperDevice {
+                client: Arc::clone(self),
+                handle,
+                len: r.len.unwrap_or(0),
+                block_size: r.block_size.unwrap_or(512),
+            }),
         })
     }
 
@@ -681,24 +732,23 @@ impl Drop for HelperClient {
     }
 }
 
-/// A device opened through a helper.
-pub struct HelperDevice {
+struct RawHelperDevice {
     client: Arc<HelperClient>,
     handle: u64,
     len: u64,
     block_size: u32,
 }
 
-impl std::fmt::Debug for HelperDevice {
+impl std::fmt::Debug for RawHelperDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HelperDevice")
+        f.debug_struct("RawHelperDevice")
             .field("handle", &self.handle)
             .field("len", &self.len)
             .finish()
     }
 }
 
-impl BlockDevice for HelperDevice {
+impl BlockDevice for RawHelperDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         if offset >= self.len || buf.is_empty() {
             return Ok(0);
@@ -733,7 +783,7 @@ impl BlockDevice for HelperDevice {
     }
 }
 
-impl Drop for HelperDevice {
+impl Drop for RawHelperDevice {
     fn drop(&mut self) {
         if self.client.is_dead() {
             return;
@@ -744,6 +794,35 @@ impl Drop for HelperDevice {
             },
             None,
         );
+    }
+}
+
+/// A device opened through a helper, fronted by a bounded 32 MiB metadata block cache
+/// (large sequential reads bypass the cache directly).
+pub struct HelperDevice {
+    cached: CachedBlockDevice<RawHelperDevice>,
+}
+
+impl std::fmt::Debug for HelperDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperDevice")
+            .field("handle", &self.cached.inner().handle)
+            .field("len", &self.cached.len())
+            .finish()
+    }
+}
+
+impl BlockDevice for HelperDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.cached.read_at(offset, buf)
+    }
+
+    fn len(&self) -> u64 {
+        self.cached.len()
+    }
+
+    fn block_size(&self) -> u32 {
+        self.cached.block_size()
     }
 }
 

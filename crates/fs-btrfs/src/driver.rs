@@ -251,6 +251,9 @@ struct LiveView {
     trees: BTreeMap<u64, TreeData>,
     mounts: HashMap<u64, Mount>,
     leaves: HashSet<u64>,
+    /// Cleanly-walked `(bytenr, generation)` tree blocks per live subvolume, used to prune
+    /// unchanged CoW subtrees when diffing backup generations and snapshots.
+    live_nodes: HashMap<u64, HashSet<(u64, u64)>>,
 }
 
 /// Entries produced by a phase, and every id emitted so far with its path.
@@ -707,12 +710,12 @@ impl Emitter<'_> {
     /// Emits the entries of a phase, parents before children, in batches.
     fn flush(&mut self, sink: &mut Sink, opts: &ScanOptions) -> Result<(), BibFsError> {
         let mut list = std::mem::take(&mut sink.out);
-        list.sort_by(|a, b| {
-            (a.path.matches('/').count(), &a.path, a.id).cmp(&(
-                b.path.matches('/').count(),
-                &b.path,
-                b.id,
-            ))
+        list.sort_by_cached_key(|e| {
+            (
+                e.path.bytes().filter(|&b| b == b'/').count(),
+                e.path.clone(),
+                e.id,
+            )
         });
         let mut it = list.into_iter();
         loop {
@@ -882,13 +885,22 @@ impl BtrfsMounted {
             let mut leaves = Vec::new();
             let mut rec = |b: u64| leaves.push(b);
             let cb: Option<&mut dyn FnMut(u64)> = if record_leaves { Some(&mut rec) } else { None };
-            match self.fs.load_fs_tree(item, &stop, cb) {
+            let mut nodes = HashSet::new();
+            let mut rec_node = |b: u64, g: u64| {
+                nodes.insert((b, g));
+            };
+            match self
+                .fs
+                .load_fs_tree_pruned(item, &stop, None, Some(&mut rec_node), cb)
+            {
                 Ok(data) => {
                     if data.damaged > 0 {
                         em.warn(format!(
                             "tree {tree}: {} damaged blocks or records skipped",
                             data.damaged
                         ));
+                    } else {
+                        view.live_nodes.insert(tree, nodes);
                     }
                     view.trees.insert(tree, data);
                 }
@@ -1077,7 +1089,10 @@ impl BtrfsMounted {
             if unchanged && !include_live {
                 continue;
             }
-            let old = match self.fs.load_fs_tree(&item, &stop, None) {
+            let skip = (!include_live)
+                .then(|| view.live_nodes.get(&tree))
+                .flatten();
+            let old = match self.fs.load_fs_tree_pruned(&item, &stop, skip, None, None) {
                 Ok(d) => d,
                 Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
                 Err(e) => {
@@ -1154,7 +1169,10 @@ impl BtrfsMounted {
             }
         }
         let stop = || opts.is_cancelled();
-        let data = match self.fs.load_fs_tree(&item, &stop, None) {
+        let skip = (!include_live)
+            .then(|| source.and_then(|s| view.live_nodes.get(&s)))
+            .flatten();
+        let data = match self.fs.load_fs_tree_pruned(&item, &stop, skip, None, None) {
             Ok(d) => d,
             Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
             Err(e) => {

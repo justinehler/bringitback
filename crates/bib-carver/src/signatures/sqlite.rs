@@ -21,6 +21,10 @@ impl Detector for Sqlite {
         &[FileCategory::Database]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 32 && &head[..16] == b"SQLite format 3\0"
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 32 || &head[..16] != b"SQLite format 3\0" {
             return None;

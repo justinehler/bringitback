@@ -358,6 +358,13 @@ pub fn carve_with_skip(
     Ok(res)
 }
 
+/// Word-wide zero check for skipping empty/TRIMmed blocks quickly without unsafe code.
+#[inline]
+fn is_all_zero(buf: &[u8]) -> bool {
+    let (chunks, rem) = buf.as_chunks::<8>();
+    chunks.iter().all(|c| *c == [0u8; 8]) && rem.iter().all(|&b| b == 0)
+}
+
 /// Classifies one container block and keeps it when it is checksum-valid APFS metadata
 /// (trial-decrypting it with each of `keys` when it does not parse in the clear).
 fn inspect_block(
@@ -375,7 +382,7 @@ fn inspect_block(
             return;
         }
     }
-    if keys.is_empty() || block.iter().all(|&b| b == 0) {
+    if keys.is_empty() || is_all_zero(block) {
         return;
     }
     // Encrypted volume nodes: decrypt the first unit on the stack to look at the header.

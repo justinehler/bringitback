@@ -432,6 +432,19 @@ impl BtrfsFs {
         &self,
         root: &RootItem,
         stop: &dyn Fn() -> bool,
+        on_leaf: Option<&mut dyn FnMut(u64)>,
+    ) -> Result<TreeData, BibFsError> {
+        self.load_fs_tree_pruned(root, stop, None, None, on_leaf)
+    }
+
+    /// Reads records of a filesystem tree, skipping any Copy-on-Write subtree whose
+    /// `(bytenr, generation)` appears in `skip_nodes`.
+    pub(crate) fn load_fs_tree_pruned(
+        &self,
+        root: &RootItem,
+        stop: &dyn Fn() -> bool,
+        skip_nodes: Option<&HashSet<(u64, u64)>>,
+        on_node: Option<&mut dyn FnMut(u64, u64)>,
         mut on_leaf: Option<&mut dyn FnMut(u64)>,
     ) -> Result<TreeData, BibFsError> {
         let mut data = TreeData {
@@ -444,15 +457,17 @@ impl BtrfsFs {
             generation: Some(root.generation),
         };
         let mut last_leaf = 0u64;
-        let stats = self.reader().walk(ptr, stop, &mut |h, key, item| {
-            if let Some(cb) = on_leaf.as_mut() {
-                if h.bytenr != last_leaf {
-                    last_leaf = h.bytenr;
-                    cb(h.bytenr);
-                }
-            }
-            data.add(h.generation, key, item);
-        })?;
+        let stats =
+            self.reader()
+                .walk_filtered(ptr, stop, skip_nodes, on_node, &mut |h, key, item| {
+                    if let Some(cb) = on_leaf.as_mut() {
+                        if h.bytenr != last_leaf {
+                            last_leaf = h.bytenr;
+                            cb(h.bytenr);
+                        }
+                    }
+                    data.add(h.generation, key, item);
+                })?;
         if stats.cancelled {
             return Err(BibFsError::Cancelled);
         }

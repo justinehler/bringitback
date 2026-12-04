@@ -22,6 +22,10 @@ impl Detector for Rtf {
         &[FileCategory::Document]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 7 && &head[..5] == b"{\\rtf" && head[5].is_ascii_digit()
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 7 || &head[..5] != b"{\\rtf" || !head[5].is_ascii_digit() {
             return None;

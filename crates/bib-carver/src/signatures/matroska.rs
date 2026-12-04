@@ -72,6 +72,10 @@ impl Detector for Matroska {
         &[FileCategory::Video]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 8 && head[..4] == EBML.to_be_bytes()
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 8 || head[..4] != EBML.to_be_bytes() {
             return None;

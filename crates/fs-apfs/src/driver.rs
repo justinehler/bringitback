@@ -41,17 +41,19 @@ use bib_fs::{
 };
 use serde_json::{json, Value};
 
-use crate::btree::Walk;
+use crate::btree::{read_object_block, BTree, BTreeNode, NodeSource, Walk};
 use crate::carve::{carve_with_skip, BlockSweepCollector, CarveOptions, CarveResult};
 use crate::checksum::verify_block_checksum;
 use crate::container::{ApfsContainer, OpenOptions};
 use crate::decmpfs::DecmpfsHeader;
 use crate::error::Error;
 use crate::io::BlockDevice;
+use crate::omap::OmapIndex;
 use crate::recover::{OrphanPool, PoolInode};
 use crate::types::{
-    format_uuid, ino, FsRecord, InodeVal, NxSuperblock, XattrData, DECMPFS_EA_NAME, NX_MAGIC,
-    RESOURCE_FORK_EA_NAME, SYMLINK_EA_NAME,
+    format_uuid, ino, j_type, obj_type, ApfsSuperblock, FileExtentKey, FileExtentVal, FsRecord,
+    InodeVal, JKey, NxSuperblock, XattrData, DECMPFS_EA_NAME, NX_MAGIC, RESOURCE_FORK_EA_NAME,
+    SYMLINK_EA_NAME,
 };
 use crate::volume::{
     reader_from_decmpfs, reader_from_extents, ApfsVolume, FileExtent, ResourceFork,
@@ -157,6 +159,7 @@ impl FilesystemDriver for ApfsDriver {
             volumes,
             info,
             cached_bitmap: Mutex::new(None),
+            cached_history: Mutex::new(None),
         }))
     }
 }
@@ -342,6 +345,43 @@ struct ApfsMounted {
     /// across `allocation_bitmap()` and `scan()` so multi-terabyte drives never build
     /// or allocate it twice.
     cached_bitmap: Mutex<Option<Arc<BlockBitmap>>>,
+    /// Cached `history_points()` result (cleared on `unlock()`), so callers that query
+    /// history before starting a scan don't re-read every checkpoint superblock twice.
+    cached_history: Mutex<Option<Vec<HistoryPoint>>>,
+}
+
+/// Topology and object-map index captured while walking a volume's live catalog B-tree.
+///
+/// Enables O(1) RAM OMAP lookups and mathematically sound Copy-on-Write subtree pruning
+/// across historical checkpoints and snapshots (even when virtual internal nodes keep the
+/// same physical block address across checkpoints).
+struct LiveTreeTopo {
+    omap_index: Option<OmapIndex>,
+    root_oid: u64,
+    /// Child virtual OID -> parent virtual OID in the live catalog tree.
+    parent_of: HashMap<u64, u64>,
+    /// Virtual OIDs whose node and entire subtree read cleanly with zero errors.
+    clean_oids: HashSet<u64>,
+    /// Physical block addresses of cleanly-parsed live catalog leaf nodes.
+    clean_leaf_paddrs: HashSet<u64>,
+}
+
+impl LiveTreeTopo {
+    /// Expands `changed_oids` up through `parent_of` so every ancestor of a modified node
+    /// is marked dirty and will be traversed (while untouched sibling subtrees are pruned).
+    fn ancestor_closure(&self, changed_oids: &HashSet<u64>) -> HashSet<u64> {
+        let mut dirty = HashSet::with_capacity(changed_oids.len() * 3);
+        for &oid in changed_oids {
+            let mut cur = oid;
+            while dirty.insert(cur) {
+                match self.parent_of.get(&cur) {
+                    Some(&parent) => cur = parent,
+                    None => break,
+                }
+            }
+        }
+        dirty
+    }
 }
 
 /// Inodes and extents of one volume's file-system tree at one point in time.
@@ -456,6 +496,35 @@ impl ApfsMounted {
     }
 
     fn collect_tree(&self, vol: &ApfsVolume, opts: &ScanOptions) -> Result<TreeData, BibFsError> {
+        // Fast path: load the volume's OMAP into RAM once and walk the catalog B-tree
+        // with elevator-sorted coalesced multi-block reads.
+        if let (Ok(tree), Ok(omap)) = (vol.fs_tree(), vol.omap()) {
+            if matches!(tree.source(), NodeSource::Virtual { .. }) {
+                if let Ok((omap_index, _)) = omap.build_index(vol.tree_xid()) {
+                    let mut data = TreeData::default();
+                    let (errors, cancelled) = tree.walk_virtual_fast(
+                        |oid| omap_index.resolve_live(oid),
+                        |_| false,
+                        |_| false,
+                        || opts.is_cancelled(),
+                        |_, _| {},
+                        |_| {},
+                        |node| {
+                            ingest_catalog_leaf(node, &mut data);
+                            Ok(Walk::Continue)
+                        },
+                    )?;
+                    if cancelled {
+                        return Err(BibFsError::Cancelled);
+                    }
+                    data.damaged += errors.len();
+                    for list in data.extents.values_mut() {
+                        list.sort_by_key(|e| e.logical_addr);
+                    }
+                    return Ok(data);
+                }
+            }
+        }
         let mut data = TreeData::default();
         let mut cancelled = false;
         let errors = vol.for_each_record_tolerant(|rec| {
@@ -493,6 +562,109 @@ impl ApfsMounted {
         Ok(data)
     }
 
+    /// Walks a live volume's catalog tree using an in-memory [`OmapIndex`] and
+    /// elevator-sorted coalesced reads, capturing tree topology for CoW history pruning
+    /// and emitting throttled progress updates along the way.
+    fn collect_live_tree(
+        &self,
+        vol: &ApfsVolume,
+        phase: &str,
+        opts: &ScanOptions,
+        emitter: &mut Emitter<'_>,
+    ) -> Result<(TreeData, LiveTreeTopo), BibFsError> {
+        let root_oid = vol.superblock().root_tree_oid;
+        if let (Ok(tree), Ok(omap)) = (vol.fs_tree(), vol.omap()) {
+            if matches!(tree.source(), NodeSource::Virtual { .. }) {
+                if let Ok((omap_index, _)) = omap.build_index(vol.tree_xid()) {
+                    let mut data = TreeData::default();
+                    let mut parent_of: HashMap<u64, u64> = HashMap::new();
+                    let mut all_oids: HashSet<u64> = HashSet::new();
+                    all_oids.insert(root_oid);
+                    let mut damaged_oids: Vec<u64> = Vec::new();
+                    let mut damaged_leaf_oids: Vec<u64> = Vec::new();
+                    let mut clean_leaf_paddrs: HashSet<u64> = HashSet::new();
+                    let mut leaves_seen = 0usize;
+
+                    let (errors, cancelled) = tree.walk_virtual_fast(
+                        |oid| omap_index.resolve_live(oid),
+                        |_| false,
+                        |_| false,
+                        || opts.is_cancelled(),
+                        |parent, child| {
+                            parent_of.insert(child, parent);
+                            all_oids.insert(child);
+                        },
+                        |oid| damaged_oids.push(oid),
+                        |node| {
+                            let clean = ingest_catalog_leaf(node, &mut data);
+                            if clean {
+                                clean_leaf_paddrs.insert(node.paddr);
+                            } else {
+                                damaged_leaf_oids.push(node.phys.o.oid);
+                            }
+                            leaves_seen += 1;
+                            if leaves_seen.is_multiple_of(256) {
+                                (emitter.emit)(ScanEvent::Progress {
+                                    phase: phase.to_string(),
+                                    bytes_done: 0,
+                                    bytes_total: 0,
+                                    entries_found: emitter
+                                        .found
+                                        .saturating_add(data.inodes.len() as u64),
+                                });
+                            }
+                            Ok(Walk::Continue)
+                        },
+                    )?;
+                    if cancelled {
+                        return Err(BibFsError::Cancelled);
+                    }
+                    data.damaged += errors.len();
+                    for list in data.extents.values_mut() {
+                        list.sort_by_key(|e| e.logical_addr);
+                    }
+
+                    // Exclude any damaged node and its ancestors from `clean_oids` so an
+                    // older checkpoint with an intact copy of that subtree is never pruned.
+                    damaged_oids.extend(damaged_leaf_oids);
+                    let mut clean_oids = all_oids;
+                    for bad in damaged_oids {
+                        let mut cur = bad;
+                        loop {
+                            clean_oids.remove(&cur);
+                            match parent_of.get(&cur) {
+                                Some(&parent) => cur = parent,
+                                None => break,
+                            }
+                        }
+                    }
+
+                    return Ok((
+                        data,
+                        LiveTreeTopo {
+                            omap_index: Some(omap_index),
+                            root_oid,
+                            parent_of,
+                            clean_oids,
+                            clean_leaf_paddrs,
+                        },
+                    ));
+                }
+            }
+        }
+        let data = self.collect_tree(vol, opts)?;
+        Ok((
+            data,
+            LiveTreeTopo {
+                omap_index: None,
+                root_oid,
+                parent_of: HashMap::new(),
+                clean_oids: HashSet::new(),
+                clean_leaf_paddrs: HashSet::new(),
+            },
+        ))
+    }
+
     fn extent_runs(&self, list: &[FileExtent]) -> Vec<ExtentRun> {
         let bs = u64::from(self.container.block_size());
         let base = self.container.offset();
@@ -507,11 +679,16 @@ impl ApfsMounted {
             .collect()
     }
 
-    /// Builds the entry for inode `id` of `tree`, computing its path in that tree.
-    fn make_entry(
+    /// Builds the entry for inode `id` of `tree`, computing its path in that tree (falling
+    /// back to `fallback` and `live` trees for unchanged parent directories or cloned extents
+    /// skipped by Copy-on-Write pruning).
+    #[allow(clippy::too_many_arguments)]
+    fn make_entry_with_fallback(
         &self,
         vol: &VolumeDesc,
         tree: &TreeData,
+        hist_fallback: Option<&TreeData>,
+        live_fallback: Option<&TreeData>,
         id: u64,
         inode: &InodeVal,
         origin: Origin,
@@ -527,15 +704,40 @@ impl ApfsMounted {
         let parent_path = if is_root {
             Some(String::new())
         } else {
-            path_of(tree, parent_ino, &vol.name, paths)
+            path_of_chain(
+                tree,
+                hist_fallback,
+                live_fallback,
+                parent_ino,
+                &vol.name,
+                paths,
+            )
         };
         let (path, parent_id) = match parent_path {
             Some(p) if !is_root => (format!("{p}/{name}"), Some(entry_id(vol.index, parent_ino))),
             Some(_) => (format!("/{name}"), None),
             None => (format!("{ORPHAN_DIR}/{}/{name}", vol.name), None),
         };
-        let extents = tree.extents.get(&inode.private_id).map(Vec::as_slice);
+        let extents = tree
+            .extents
+            .get(&inode.private_id)
+            .or_else(|| hist_fallback.and_then(|h| h.extents.get(&inode.private_id)))
+            .or_else(|| live_fallback.and_then(|l| l.extents.get(&inode.private_id)))
+            .map(Vec::as_slice);
         self.build_entry(vol, id, inode, name, path, parent_id, origin, extents)
+    }
+
+    /// Builds the entry for inode `id` of `tree`, computing its path in that tree.
+    fn make_entry(
+        &self,
+        vol: &VolumeDesc,
+        tree: &TreeData,
+        id: u64,
+        inode: &InodeVal,
+        origin: Origin,
+        paths: &mut HashMap<u64, Option<String>>,
+    ) -> FsEntry {
+        self.make_entry_with_fallback(vol, tree, None, None, id, inode, origin, paths)
     }
 
     /// Assembles an [`FsEntry`] for an inode whose place in the tree is already known.
@@ -648,10 +850,14 @@ impl ApfsMounted {
             vol_idx: usize,
             live_vol: ApfsVolume,
             live: TreeData,
+            topo: LiveTreeTopo,
             vo: VolOut,
         }
         let mut live_states: Vec<VolState> = Vec::new();
         let mut live_data_blocks: Vec<(u64, u64)> = Vec::new();
+        let mut cached_live_nodes: HashSet<u64> = HashSet::new();
+        let mut cached_omap_owners: HashMap<u64, HashSet<usize>> = HashMap::new();
+        let mut has_cached_omap_owners = true;
 
         for (vol_idx, vol) in self.volumes.iter().enumerate() {
             opts.check_cancelled()?;
@@ -670,7 +876,15 @@ impl ApfsMounted {
                 continue;
             }
             let live_vol = self.container.volume(vol.index)?;
-            let live = self.collect_tree(&live_vol, opts)?;
+            let (live, topo) = self.collect_live_tree(&live_vol, &phase, opts, emitter)?;
+            if let Some(omap_idx) = &topo.omap_index {
+                cached_live_nodes.extend(omap_idx.live_node_paddrs());
+                for &oid in omap_idx.all_oids() {
+                    cached_omap_owners.entry(oid).or_default().insert(vol.index);
+                }
+            } else {
+                has_cached_omap_owners = false;
+            }
             if live.damaged > 0 {
                 emitter.warn(format!(
                     "volume {:?}: {} damaged tree nodes or records skipped",
@@ -713,6 +927,7 @@ impl ApfsMounted {
                         vol_idx,
                         live_vol,
                         live,
+                        topo,
                         vo,
                     });
                 }
@@ -721,6 +936,7 @@ impl ApfsMounted {
                     vol_idx,
                     live_vol,
                     live,
+                    topo,
                     vo,
                 });
             }
@@ -732,6 +948,7 @@ impl ApfsMounted {
 
         // Phase 2: Load the Space Manager bitmap once (coalesced & cached), then diff
         // historical checkpoints and snapshots and flush those deleted entries right away.
+        emitter.phase("loading allocation bitmap");
         let bitmap = match self.bitmap() {
             Ok(b) => Some(b),
             Err(e) => {
@@ -757,9 +974,10 @@ impl ApfsMounted {
                     snapshot: false,
                     recovered_sb: None,
                 };
-                self.diff_into(
+                self.diff_into_with_fallback(
                     vol,
                     &old,
+                    None,
                     &st.live,
                     origin,
                     opts,
@@ -777,32 +995,46 @@ impl ApfsMounted {
             let Some(vol) = self.volumes.get(st.vol_idx) else {
                 continue;
             };
-            self.scan_history(
+            let ok_omap = self.scan_history(
                 vol,
                 &st.live_vol,
                 &st.live,
+                &st.topo,
                 opts,
                 bitmap.as_deref(),
                 &mut st.vo,
+                &mut cached_omap_owners,
                 emitter,
             )?;
+            if !ok_omap {
+                has_cached_omap_owners = false;
+            }
             if !st.vo.out.is_empty() {
                 emitter.flush_volume(std::mem::take(&mut st.vo.out))?;
                 emitter.progress(&format!("history: {}", vol.name), opts)?;
             }
-            // Free live file-extent lists before the container sweep (Placer only needs
-            // `live.inodes` to resolve live parent folders).
+            // Free live file-extent lists and OMAP/topology index before the container
+            // sweep (Placer only needs `live.inodes` to resolve live parent folders).
             st.live.extents.clear();
             st.live.extents.shrink_to_fit();
+            st.topo.omap_index = None;
+            st.topo.parent_of.clear();
+            st.topo.clean_oids.clear();
+            st.topo.clean_leaf_paddrs.clear();
         }
 
         // Phase 3: Orphaned metadata sweep over non-live-file blocks (alone, or fused with
         // the engine's carving sweep), followed by orphan placement and recovered lost
         // volumes.
+        let live_nodes = if has_cached_omap_owners {
+            cached_live_nodes
+        } else {
+            self.live_tree_nodes()
+        };
         let (carved, deferred) = match sweep {
-            Some(sweep) => self.fused_sweep(opts, &live_data_blocks, sweep, emitter)?,
+            Some(sweep) => self.fused_sweep(opts, &live_data_blocks, live_nodes, sweep, emitter)?,
             None => (
-                self.carve_container(opts, &live_data_blocks, emitter)?,
+                self.carve_container(opts, &live_data_blocks, live_nodes, emitter)?,
                 None,
             ),
         };
@@ -819,7 +1051,8 @@ impl ApfsMounted {
             opts
         };
         let recovered = self.open_recovered_volumes(&carved, emitter);
-        let mut pools = self.build_pools(&carved, &recovered, emitter);
+        let precomputed_owners = has_cached_omap_owners.then_some(cached_omap_owners);
+        let mut pools = self.build_pools(&carved, &recovered, precomputed_owners, emitter);
 
         for mut st in live_states {
             let Some(vol) = self.volumes.get(st.vol_idx) else {
@@ -857,22 +1090,37 @@ impl ApfsMounted {
     }
 
     /// Deleted entries from older checkpoints and from snapshots of one volume.
+    ///
+    /// Uses Copy-on-Write OMAP diffing and dirty-OID ancestor closure to walk only the
+    /// catalog B-tree subtrees that actually changed relative to the live tree (and skips
+    /// historical leaves already walked in newer checkpoints). Returns `true` if every
+    /// checkpoint's OMAP OIDs were recorded into `omap_owners`.
     #[allow(clippy::too_many_arguments)]
     fn scan_history(
         &self,
         vol: &VolumeDesc,
         live_vol: &ApfsVolume,
         live: &TreeData,
+        topo: &LiveTreeTopo,
         opts: &ScanOptions,
         bitmap: Option<&BlockBitmap>,
         vo: &mut VolOut,
+        omap_owners: &mut HashMap<u64, HashSet<usize>>,
         emitter: &mut Emitter<'_>,
-    ) -> Result<(), BibFsError> {
+    ) -> Result<bool, BibFsError> {
         let live_xid = self.container.xid();
         let only_deleted = ScanOptions {
             include_live: false,
             ..opts.clone()
         };
+        let bs = self.container.block_size();
+        let dev = Arc::clone(self.container.device());
+        let verify = self.container.verifies_checksums();
+        let crypto = self
+            .container
+            .volume_key(&vol.uuid)
+            .map(|k| Arc::new(k.xts().clone()));
+
         // Newest older checkpoint first, so the most recent deleted version wins.
         let mut xids: Vec<u64> = self
             .container
@@ -882,35 +1130,204 @@ impl ApfsMounted {
             .filter(|&x| x < live_xid)
             .collect();
         xids.sort_unstable_by(|a, b| b.cmp(a));
-        for old_xid in xids {
+        let total_cps = xids.len();
+
+        let mut seen_hist_leaves: HashSet<u64> = HashSet::new();
+        let mut hist_fallback = TreeData::default();
+        let mut all_omaps_indexed = topo.omap_index.is_some();
+
+        for (cp_idx, old_xid) in xids.into_iter().enumerate() {
             opts.check_cancelled()?;
-            emitter.phase(&format!("checkpoint {old_xid}: {}", vol.name));
-            let old = match self
-                .container
-                .at_checkpoint(old_xid)
-                .and_then(|c| c.volume(vol.index))
-            {
-                Ok(v) => match self.collect_tree(&v, opts) {
-                    Ok(t) => t,
-                    Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
+            let phase = format!(
+                "checkpoint {} of {total_cps} (xid {old_xid}): {}",
+                cp_idx + 1,
+                vol.name
+            );
+            emitter.phase(&phase);
+
+            let (old, new_clean_leaves) = if let Some(live_omap) = &topo.omap_index {
+                let (old_sb, old_omap) = match self
+                    .container
+                    .at_checkpoint(old_xid)
+                    .and_then(|c| c.volume_sb_and_omap(vol.index))
+                {
+                    Ok(pair) => pair,
                     Err(e) => {
                         emitter.warn(format!("checkpoint {old_xid}: {e}"));
+                        emitter.progress(&phase, opts)?;
                         continue;
                     }
-                },
-                Err(e) => {
-                    emitter.warn(format!("checkpoint {old_xid}: {e}"));
-                    continue;
+                };
+                let omap_diff = match live_omap.diff_against(&old_omap, old_xid) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        emitter.warn(format!("checkpoint {old_xid}: {e}"));
+                        all_omaps_indexed = false;
+                        emitter.progress(&phase, opts)?;
+                        continue;
+                    }
+                };
+                for oid in &omap_diff.new_oids_seen {
+                    omap_owners.entry(*oid).or_default().insert(vol.index);
+                }
+
+                let is_virtual =
+                    old_sb.root_tree_type & obj_type::OBJ_STORAGETYPE_MASK == obj_type::OBJ_VIRTUAL;
+                if is_virtual {
+                    let dirty_oids = topo.ancestor_closure(&omap_diff.changed_oids);
+                    let identical_to_live = old_sb.root_tree_oid == topo.root_oid
+                        && topo.clean_oids.contains(&old_sb.root_tree_oid)
+                        && !dirty_oids.contains(&old_sb.root_tree_oid);
+                    if identical_to_live {
+                        emitter.progress(&phase, opts)?;
+                        continue;
+                    }
+                    let Some((root_paddr, root_enc)) =
+                        omap_diff.resolve(live_omap, old_sb.root_tree_oid)
+                    else {
+                        emitter.warn(format!(
+                            "checkpoint {old_xid}: root tree {} missing from object map",
+                            old_sb.root_tree_oid
+                        ));
+                        emitter.progress(&phase, opts)?;
+                        continue;
+                    };
+                    let source = NodeSource::Virtual {
+                        omap: Arc::clone(&old_omap),
+                        xid: old_xid,
+                        crypto: crypto.clone(),
+                    };
+                    let tree = match BTree::open_resolved(
+                        Arc::clone(&dev),
+                        bs,
+                        source,
+                        old_sb.root_tree_oid,
+                        root_paddr,
+                        root_enc,
+                        verify,
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            emitter.warn(format!("checkpoint {old_xid}: {e}"));
+                            emitter.progress(&phase, opts)?;
+                            continue;
+                        }
+                    };
+                    let mut data = TreeData::default();
+                    let mut clean_leaves = Vec::new();
+                    let (errors, cancelled) = match tree.walk_virtual_fast(
+                        |oid| omap_diff.resolve(live_omap, oid),
+                        |oid| topo.clean_oids.contains(&oid) && !dirty_oids.contains(&oid),
+                        |paddr| {
+                            topo.clean_leaf_paddrs.contains(&paddr)
+                                || seen_hist_leaves.contains(&paddr)
+                        },
+                        || opts.is_cancelled(),
+                        |_, _| {},
+                        |_| {},
+                        |node| {
+                            if ingest_catalog_leaf(node, &mut data) {
+                                clean_leaves.push(node.paddr);
+                            }
+                            Ok(Walk::Continue)
+                        },
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            emitter.warn(format!("checkpoint {old_xid}: {e}"));
+                            emitter.progress(&phase, opts)?;
+                            continue;
+                        }
+                    };
+                    if cancelled {
+                        return Err(BibFsError::Cancelled);
+                    }
+                    data.damaged += errors.len();
+                    for list in data.extents.values_mut() {
+                        list.sort_by_key(|e| e.logical_addr);
+                    }
+                    (data, clean_leaves)
+                } else {
+                    all_omaps_indexed = false;
+                    match self
+                        .container
+                        .at_checkpoint(old_xid)
+                        .and_then(|c| c.volume(vol.index))
+                    {
+                        Ok(v) => match self.collect_tree(&v, opts) {
+                            Ok(t) => (t, Vec::new()),
+                            Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
+                            Err(e) => {
+                                emitter.warn(format!("checkpoint {old_xid}: {e}"));
+                                emitter.progress(&phase, opts)?;
+                                continue;
+                            }
+                        },
+                        Err(e) => {
+                            emitter.warn(format!("checkpoint {old_xid}: {e}"));
+                            emitter.progress(&phase, opts)?;
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                match self
+                    .container
+                    .at_checkpoint(old_xid)
+                    .and_then(|c| c.volume(vol.index))
+                {
+                    Ok(v) => match self.collect_tree(&v, opts) {
+                        Ok(t) => (t, Vec::new()),
+                        Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
+                        Err(e) => {
+                            emitter.warn(format!("checkpoint {old_xid}: {e}"));
+                            emitter.progress(&phase, opts)?;
+                            continue;
+                        }
+                    },
+                    Err(e) => {
+                        emitter.warn(format!("checkpoint {old_xid}: {e}"));
+                        emitter.progress(&phase, opts)?;
+                        continue;
+                    }
                 }
             };
+
             let origin = Origin {
                 source: EntrySource::DeletedCheckpoint,
                 xid: old_xid,
                 snapshot: false,
                 recovered_sb: None,
             };
-            self.diff_into(vol, &old, live, origin, &only_deleted, bitmap, vo);
+            self.diff_into_with_fallback(
+                vol,
+                &old,
+                Some(&hist_fallback),
+                live,
+                origin,
+                &only_deleted,
+                bitmap,
+                vo,
+            );
+            // Record directories and extents from newly-walked historical leaves so older
+            // checkpoints that share these leaves can skip them without losing paths/extents.
+            if !new_clean_leaves.is_empty() {
+                for (&id, inode) in &old.inodes {
+                    if inode.is_dir() {
+                        hist_fallback.inodes.insert(id, inode.clone());
+                    }
+                }
+                for (stream_id, exts) in old.extents {
+                    hist_fallback.extents.insert(stream_id, exts);
+                }
+                seen_hist_leaves.extend(new_clean_leaves);
+            }
+            if !vo.out.is_empty() {
+                emitter.flush_volume(std::mem::take(&mut vo.out))?;
+            }
+            emitter.progress(&phase, opts)?;
         }
+
         let snaps = match live_vol.snapshot_list() {
             Ok(s) => s,
             Err(e) => {
@@ -918,32 +1335,185 @@ impl ApfsMounted {
                 Vec::new()
             }
         };
-        for s in snaps.iter().rev() {
+        let total_snaps = snaps.len();
+        for (snap_idx, s) in snaps.iter().rev().enumerate() {
             opts.check_cancelled()?;
-            emitter.phase(&format!("snapshot {:?}: {}", s.name, vol.name));
-            let old = match live_vol.open_snapshot(s.xid) {
-                Ok(v) => match self.collect_tree(&v, opts) {
-                    Ok(t) => t,
-                    Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
+            let phase = format!(
+                "snapshot {} of {total_snaps} ({:?}): {}",
+                snap_idx + 1,
+                s.name,
+                vol.name
+            );
+            emitter.phase(&phase);
+
+            let (old, new_clean_leaves) = if let Some(live_omap) = &topo.omap_index {
+                let sb_res = read_object_block(
+                    dev.as_ref(),
+                    bs,
+                    s.sblock_oid,
+                    verify,
+                    "snapshot apfs_superblock_t",
+                )
+                .and_then(|b| ApfsSuperblock::parse(&b));
+                let snap_sb = match sb_res {
+                    Ok(sb) => sb,
                     Err(e) => {
                         emitter.warn(format!("snapshot {:?}: {e}", s.name));
+                        emitter.progress(&phase, opts)?;
                         continue;
                     }
-                },
-                Err(e) => {
-                    emitter.warn(format!("snapshot {:?}: {e}", s.name));
-                    continue;
+                };
+                let is_virtual = snap_sb.root_tree_type & obj_type::OBJ_STORAGETYPE_MASK
+                    == obj_type::OBJ_VIRTUAL;
+                if is_virtual {
+                    let changed_oids = live_omap.changed_oids_for_snapshot(s.xid);
+                    let dirty_oids = topo.ancestor_closure(&changed_oids);
+                    let identical_to_live = snap_sb.root_tree_oid == topo.root_oid
+                        && topo.clean_oids.contains(&snap_sb.root_tree_oid)
+                        && !dirty_oids.contains(&snap_sb.root_tree_oid);
+                    if identical_to_live {
+                        emitter.progress(&phase, opts)?;
+                        continue;
+                    }
+                    let Some((root_paddr, root_enc)) =
+                        live_omap.resolve_at(snap_sb.root_tree_oid, s.xid)
+                    else {
+                        emitter.warn(format!(
+                            "snapshot {:?}: root tree {} missing from object map",
+                            s.name, snap_sb.root_tree_oid
+                        ));
+                        emitter.progress(&phase, opts)?;
+                        continue;
+                    };
+                    let Ok(live_omap_arc) = live_vol.omap().cloned() else {
+                        emitter.progress(&phase, opts)?;
+                        continue;
+                    };
+                    let source = NodeSource::Virtual {
+                        omap: live_omap_arc,
+                        xid: s.xid,
+                        crypto: crypto.clone(),
+                    };
+                    let tree = match BTree::open_resolved(
+                        Arc::clone(&dev),
+                        bs,
+                        source,
+                        snap_sb.root_tree_oid,
+                        root_paddr,
+                        root_enc,
+                        verify,
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            emitter.warn(format!("snapshot {:?}: {e}", s.name));
+                            emitter.progress(&phase, opts)?;
+                            continue;
+                        }
+                    };
+                    let mut data = TreeData::default();
+                    let mut clean_leaves = Vec::new();
+                    let (errors, cancelled) = match tree.walk_virtual_fast(
+                        |oid| live_omap.resolve_at(oid, s.xid),
+                        |oid| topo.clean_oids.contains(&oid) && !dirty_oids.contains(&oid),
+                        |paddr| {
+                            topo.clean_leaf_paddrs.contains(&paddr)
+                                || seen_hist_leaves.contains(&paddr)
+                        },
+                        || opts.is_cancelled(),
+                        |_, _| {},
+                        |_| {},
+                        |node| {
+                            if ingest_catalog_leaf(node, &mut data) {
+                                clean_leaves.push(node.paddr);
+                            }
+                            Ok(Walk::Continue)
+                        },
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            emitter.warn(format!("snapshot {:?}: {e}", s.name));
+                            emitter.progress(&phase, opts)?;
+                            continue;
+                        }
+                    };
+                    if cancelled {
+                        return Err(BibFsError::Cancelled);
+                    }
+                    data.damaged += errors.len();
+                    for list in data.extents.values_mut() {
+                        list.sort_by_key(|e| e.logical_addr);
+                    }
+                    (data, clean_leaves)
+                } else {
+                    match live_vol.open_snapshot(s.xid) {
+                        Ok(v) => match self.collect_tree(&v, opts) {
+                            Ok(t) => (t, Vec::new()),
+                            Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
+                            Err(e) => {
+                                emitter.warn(format!("snapshot {:?}: {e}", s.name));
+                                emitter.progress(&phase, opts)?;
+                                continue;
+                            }
+                        },
+                        Err(e) => {
+                            emitter.warn(format!("snapshot {:?}: {e}", s.name));
+                            emitter.progress(&phase, opts)?;
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                match live_vol.open_snapshot(s.xid) {
+                    Ok(v) => match self.collect_tree(&v, opts) {
+                        Ok(t) => (t, Vec::new()),
+                        Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
+                        Err(e) => {
+                            emitter.warn(format!("snapshot {:?}: {e}", s.name));
+                            emitter.progress(&phase, opts)?;
+                            continue;
+                        }
+                    },
+                    Err(e) => {
+                        emitter.warn(format!("snapshot {:?}: {e}", s.name));
+                        emitter.progress(&phase, opts)?;
+                        continue;
+                    }
                 }
             };
+
             let origin = Origin {
                 source: EntrySource::DeletedSnapshot,
                 xid: s.xid,
                 snapshot: true,
                 recovered_sb: None,
             };
-            self.diff_into(vol, &old, live, origin, &only_deleted, bitmap, vo);
+            self.diff_into_with_fallback(
+                vol,
+                &old,
+                Some(&hist_fallback),
+                live,
+                origin,
+                &only_deleted,
+                bitmap,
+                vo,
+            );
+            if !new_clean_leaves.is_empty() {
+                for (&id, inode) in &old.inodes {
+                    if inode.is_dir() {
+                        hist_fallback.inodes.insert(id, inode.clone());
+                    }
+                }
+                for (stream_id, exts) in old.extents {
+                    hist_fallback.extents.insert(stream_id, exts);
+                }
+                seen_hist_leaves.extend(new_clean_leaves);
+            }
+            if !vo.out.is_empty() {
+                emitter.flush_volume(std::mem::take(&mut vo.out))?;
+            }
+            emitter.progress(&phase, opts)?;
         }
-        Ok(())
+        Ok(all_omaps_indexed)
     }
 
     /// Scans one snapshot of one volume (`history_id = snapshot:...`).
@@ -971,19 +1541,29 @@ impl ApfsMounted {
             snapshot: true,
             recovered_sb: None,
         };
-        self.diff_into(vol, &old, &live, origin, opts, bitmap.as_deref(), &mut vo);
+        self.diff_into_with_fallback(
+            vol,
+            &old,
+            None,
+            &live,
+            origin,
+            opts,
+            bitmap.as_deref(),
+            &mut vo,
+        );
         emitter.flush_volume(vo.out)?;
         emitter.progress(&phase, opts)
     }
 
-    /// Emits the inodes of `old` (a historical tree) compared with `live`: inodes missing
-    /// from `live` as deleted (`origin`), the others (when `include_live`) as live.
-    /// Ancestor directories of deleted entries are always emitted.
+    /// Emits the inodes of `old` (a historical tree, possibly CoW-pruned) compared with
+    /// `live`: inodes missing from `live` as deleted (`origin`), the others (when
+    /// `include_live`) as live. Ancestor directories of deleted entries are always emitted.
     #[allow(clippy::too_many_arguments)]
-    fn diff_into(
+    fn diff_into_with_fallback(
         &self,
         vol: &VolumeDesc,
         old: &TreeData,
+        hist_fallback: Option<&TreeData>,
         live: &TreeData,
         origin: Origin,
         opts: &ScanOptions,
@@ -1000,7 +1580,16 @@ impl ApfsMounted {
                 continue;
             }
             let e = if gone {
-                let mut e = self.make_entry(vol, old, id, inode, origin, &mut paths);
+                let mut e = self.make_entry_with_fallback(
+                    vol,
+                    old,
+                    hist_fallback,
+                    Some(live),
+                    id,
+                    inode,
+                    origin,
+                    &mut paths,
+                );
                 // Blocks a snapshot references cannot be reused while it exists.
                 e.health = if origin.snapshot {
                     RecoveryHealth::Intact
@@ -1014,7 +1603,12 @@ impl ApfsMounted {
                     if cur == ino::ROOT_DIR_PARENT || !needed_ancestors.insert(cur) {
                         break;
                     }
-                    match old.inodes.get(&cur) {
+                    let next = old
+                        .inodes
+                        .get(&cur)
+                        .or_else(|| hist_fallback.and_then(|h| h.inodes.get(&cur)))
+                        .or_else(|| live.inodes.get(&cur));
+                    match next {
                         Some(p) => cur = p.parent_id,
                         None => break,
                     }
@@ -1035,7 +1629,27 @@ impl ApfsMounted {
             let e = if let Some(l) = live.inodes.get(&id) {
                 self.make_entry(vol, live, id, l, live_origin, &mut live_paths)
             } else if let Some(o) = old.inodes.get(&id) {
-                self.make_entry(vol, old, id, o, origin, &mut paths)
+                self.make_entry_with_fallback(
+                    vol,
+                    old,
+                    hist_fallback,
+                    Some(live),
+                    id,
+                    o,
+                    origin,
+                    &mut paths,
+                )
+            } else if let Some(h) = hist_fallback.and_then(|hf| hf.inodes.get(&id)) {
+                self.make_entry_with_fallback(
+                    vol,
+                    old,
+                    hist_fallback,
+                    Some(live),
+                    id,
+                    h,
+                    origin,
+                    &mut paths,
+                )
             } else {
                 continue;
             };
@@ -1049,12 +1663,12 @@ impl ApfsMounted {
         &self,
         opts: &ScanOptions,
         live_data_blocks: &[(u64, u64)],
+        live_nodes: HashSet<u64>,
         emitter: &mut Emitter<'_>,
     ) -> Result<CarveResult, BibFsError> {
         let phase = "orphaned metadata: scanning container blocks";
         emitter.phase(phase);
         let keys = self.sweep_keys();
-        let live_nodes = self.live_tree_nodes();
         let skip_blocks = build_skip_blocks(live_data_blocks, &live_nodes);
         let bs = u64::from(self.container.block_size());
         let stop = || opts.is_cancelled();
@@ -1134,6 +1748,7 @@ impl ApfsMounted {
         &self,
         opts: &ScanOptions,
         live_data_blocks: &[(u64, u64)],
+        live_nodes: HashSet<u64>,
         sweep: &mut dyn BlockSweep,
         emitter: &mut Emitter<'_>,
     ) -> Result<(CarveResult, Option<BibFsError>), BibFsError> {
@@ -1144,7 +1759,7 @@ impl ApfsMounted {
             self.container.block_count(),
             self.container.offset(),
             self.sweep_keys(),
-            self.live_tree_nodes(),
+            live_nodes,
         );
         collector.ignore_blocks(live_data_blocks.to_vec());
         let stop = || opts.is_cancelled();
@@ -1182,47 +1797,60 @@ impl ApfsMounted {
 
     /// Attributes carved leaves to volumes and merges them into one pool per volume.
     /// `extra` are volumes re-opened from carved superblocks.
+    ///
+    /// When `precomputed_owners` is `Some`, reuses the OID ownership map gathered during
+    /// live and checkpoint OMAP diffing instead of re-reading every checkpoint's OMAP.
     fn build_pools(
         &self,
         carved: &CarveResult,
         extra: &[(VolumeDesc, ApfsVolume)],
+        precomputed_owners: Option<HashMap<u64, HashSet<usize>>>,
         emitter: &mut Emitter<'_>,
     ) -> HashMap<usize, OrphanPool> {
-        // Virtual oid -> volumes whose object maps (current or historical) mention it.
-        let mut owners: HashMap<u64, HashSet<usize>> = HashMap::new();
-        let mut note = |index: usize, v: &ApfsVolume| {
-            if let Ok(omap) = v.omap() {
-                if let Ok((entries, _)) = omap.entries_tolerant() {
-                    for m in entries {
-                        owners.entry(m.oid).or_default().insert(index);
+        let mut candidates: Vec<usize> = self.volumes.iter().map(|v| v.index).collect();
+        let mut owners: HashMap<u64, HashSet<usize>> = if let Some(map) = precomputed_owners {
+            map
+        } else {
+            let mut map: HashMap<u64, HashSet<usize>> = HashMap::new();
+            let mut note = |index: usize, v: &ApfsVolume| {
+                if let Ok(omap) = v.omap() {
+                    if let Ok((entries, _)) = omap.entries_tolerant() {
+                        for m in entries {
+                            map.entry(m.oid).or_default().insert(index);
+                        }
+                    }
+                }
+            };
+            for vol in &self.volumes {
+                if let Ok(v) = self.container.volume(vol.index) {
+                    note(vol.index, &v);
+                }
+                for cp in self.container.checkpoints() {
+                    if cp.xid == self.container.xid() {
+                        continue;
+                    }
+                    if let Ok(v) = self
+                        .container
+                        .at_checkpoint(cp.xid)
+                        .and_then(|c| c.volume(vol.index))
+                    {
+                        note(vol.index, &v);
                     }
                 }
             }
+            map
         };
-        let mut candidates: Vec<usize> = Vec::new();
-        for vol in &self.volumes {
-            candidates.push(vol.index);
-            if let Ok(v) = self.container.volume(vol.index) {
-                note(vol.index, &v);
-            }
-            for cp in self.container.checkpoints() {
-                if cp.xid == self.container.xid() {
-                    continue;
-                }
-                if let Ok(v) = self
-                    .container
-                    .at_checkpoint(cp.xid)
-                    .and_then(|c| c.volume(vol.index))
-                {
-                    note(vol.index, &v);
-                }
-            }
-        }
         for (d, v) in extra {
             if !candidates.contains(&d.index) {
                 candidates.push(d.index);
             }
-            note(d.index, v);
+            if let Ok(omap) = v.omap() {
+                if let Ok((entries, _)) = omap.entries_tolerant() {
+                    for m in entries {
+                        owners.entry(m.oid).or_default().insert(d.index);
+                    }
+                }
+            }
         }
         let key_owner = self.key_owner();
         let mut pools: HashMap<usize, OrphanPool> = HashMap::new();
@@ -1454,11 +2082,10 @@ impl ApfsMounted {
         let mut timestamp = None;
         let mut count = None;
         if let Ok(c) = self.container_at(xid) {
-            for v in c.volumes().into_iter().flatten() {
-                let sb = v.superblock();
+            for sb in c.volume_superblocks() {
                 let t = bib_fs::time::from_unix_nanos(i128::from(sb.last_mod_time));
                 timestamp = timestamp.max(t);
-                count = Some(count.unwrap_or(0u64).saturating_add(object_count(sb)));
+                count = Some(count.unwrap_or(0u64).saturating_add(object_count(&sb)));
             }
         }
         let current = xid == self.container.xid();
@@ -1478,15 +2105,19 @@ impl ApfsMounted {
 
     fn snapshot_points(&self) -> Vec<HistoryPoint> {
         let mut out = Vec::new();
+        let dev = self.container.device().as_ref();
+        let bs = self.container.block_size();
+        let verify = self.container.verifies_checksums();
         for vol in self.volumes.iter().filter(|v| v.open_error.is_none()) {
             let Ok(v) = self.container.volume(vol.index) else {
                 continue;
             };
             for s in v.snapshot_list().unwrap_or_default() {
-                let count = v
-                    .open_snapshot(s.xid)
-                    .ok()
-                    .map(|sv| object_count(sv.superblock()));
+                let count =
+                    read_object_block(dev, bs, s.sblock_oid, verify, "snapshot apfs_superblock_t")
+                        .ok()
+                        .and_then(|b| ApfsSuperblock::parse(&b).ok())
+                        .map(|sb| object_count(&sb));
                 out.push(HistoryPoint {
                     id: format!("{SNAPSHOT_PREFIX}{}:{}", vol.index, s.xid),
                     kind: HistoryKind::Snapshot,
@@ -2027,7 +2658,7 @@ impl Emitter<'_> {
 
     /// Emits one volume's entries, parents before children.
     fn flush_volume(&mut self, mut list: Vec<FsEntry>) -> Result<(), BibFsError> {
-        list.sort_by_key(|e| (e.path.matches('/').count(), e.id));
+        list.sort_by_cached_key(|e| (e.path.bytes().filter(|&b| b == b'/').count(), e.id));
         self.entries(list)
     }
 
@@ -2055,14 +2686,80 @@ impl Emitter<'_> {
     }
 }
 
-/// Path of directory `dir` (without trailing slash) in `tree`, or `None` if its parent
-/// chain is broken. Memoized in `memo`.
-fn path_of(
+/// Parses only `INODE` and `FILE_EXTENT` records from a catalog B-tree leaf node,
+/// avoiding wasted allocations for `DirRec` / `Xattr` / sibling records that `TreeData`
+/// discards. Returns `true` when every entry in the leaf parsed without error.
+fn ingest_catalog_leaf(node: &BTreeNode, data: &mut TreeData) -> bool {
+    let mut clean = true;
+    for i in 0..node.len() {
+        let (k, v) = match node.entry(i) {
+            Ok((k, Some(v))) => (k, v),
+            Ok((_, None)) => continue,
+            Err(_) => {
+                data.damaged += 1;
+                clean = false;
+                continue;
+            }
+        };
+        let hdr = match JKey::parse(k) {
+            Ok(h) => h,
+            Err(_) => {
+                data.damaged += 1;
+                clean = false;
+                continue;
+            }
+        };
+        match hdr.kind {
+            j_type::INODE => match InodeVal::parse(v) {
+                Ok(val) => {
+                    data.inodes.insert(hdr.obj_id, val);
+                }
+                Err(_) => {
+                    data.damaged += 1;
+                    clean = false;
+                }
+            },
+            j_type::FILE_EXTENT => match (FileExtentKey::parse(k), FileExtentVal::parse(v)) {
+                (Ok(ek), Ok(ev)) => {
+                    data.extents
+                        .entry(ek.hdr.obj_id)
+                        .or_default()
+                        .push(FileExtent {
+                            logical_addr: ek.logical_addr,
+                            len: ev.len,
+                            phys_block_num: ev.phys_block_num,
+                            crypto_id: ev.crypto_id,
+                            flags: ev.flags,
+                        });
+                }
+                _ => {
+                    data.damaged += 1;
+                    clean = false;
+                }
+            },
+            _ => {}
+        }
+    }
+    clean
+}
+
+/// Path of directory `dir` (without trailing slash) in `tree`, falling back to
+/// `hist_fallback` and `live_fallback` for unchanged parent directories skipped by CoW
+/// pruning. Memoized in `memo`.
+fn path_of_chain(
     tree: &TreeData,
+    hist_fallback: Option<&TreeData>,
+    live_fallback: Option<&TreeData>,
     dir: u64,
     vol_name: &str,
     memo: &mut HashMap<u64, Option<String>>,
 ) -> Option<String> {
+    let lookup = |id: u64| -> Option<&InodeVal> {
+        tree.inodes
+            .get(&id)
+            .or_else(|| hist_fallback.and_then(|h| h.inodes.get(&id)))
+            .or_else(|| live_fallback.and_then(|l| l.inodes.get(&id)))
+    };
     let mut chain = Vec::new();
     let mut cur = dir;
     let base = loop {
@@ -2075,7 +2772,7 @@ fn path_of(
         if chain.len() >= MAX_PATH_DEPTH || chain.contains(&cur) {
             break None;
         }
-        let Some(inode) = tree.inodes.get(&cur) else {
+        let Some(inode) = lookup(cur) else {
             break None;
         };
         chain.push(cur);
@@ -2085,7 +2782,7 @@ fn path_of(
     let mut path = base;
     for &id in chain.iter().rev() {
         path = path.and_then(|p| {
-            let name = tree.inodes.get(&id)?.name().unwrap_or_default();
+            let name = lookup(id)?.name().unwrap_or_default();
             Some(format!("{p}/{}", sanitize_name(&name, &format!("#{id}"))))
         });
         memo.insert(id, path.clone());
@@ -2143,6 +2840,9 @@ impl MountedFs for ApfsMounted {
         if unlocked > 0 {
             self.volumes = describe_volumes(&self.container);
             self.info = build_info(&self.container, &self.volumes);
+            if let Ok(mut guard) = self.cached_history.lock() {
+                *guard = None;
+            }
             return Ok(());
         }
         Err(last_err
@@ -2151,6 +2851,11 @@ impl MountedFs for ApfsMounted {
     }
 
     fn history_points(&self) -> Result<Vec<HistoryPoint>, BibFsError> {
+        if let Ok(guard) = self.cached_history.lock() {
+            if let Some(points) = guard.as_ref() {
+                return Ok(points.clone());
+            }
+        }
         let mut points: Vec<HistoryPoint> = self
             .container
             .checkpoints()
@@ -2159,6 +2864,9 @@ impl MountedFs for ApfsMounted {
             .collect();
         points.extend(self.snapshot_points());
         points.sort_by_key(|p| (p.sequence, p.kind == HistoryKind::Snapshot));
+        if let Ok(mut guard) = self.cached_history.lock() {
+            *guard = Some(points.clone());
+        }
         Ok(points)
     }
 

@@ -322,7 +322,8 @@ export function applyTheme(t: ThemePref) {
   document.documentElement.classList.toggle("dark", dark);
 }
 
-const PULL_PAGE_SIZE = 4000;
+const PULL_PAGE_SIZE = 8000;
+const PULL_YIELD_BUDGET_MS = 12;
 const REV_THROTTLE_MS = 450;
 const REV_THROTTLE_LARGE_MS = 900;
 const FOLDER_REBUILD_MS = 1200;
@@ -332,6 +333,7 @@ let toastSeq = 0;
 let sessionEpoch = 0;
 let pullToken = 0;
 let pullCursor = 0;
+let lastExpectedPulled = -1;
 let pulling = false;
 let pullAgain = false;
 let revTimer: ReturnType<typeof setTimeout> | null = null;
@@ -510,6 +512,7 @@ export const useApp = create<State & Actions>((set, get) => {
       return;
     }
     pulling = true;
+    let sliceStart = performance.now();
     try {
       while (token === pullToken) {
         pullAgain = false;
@@ -523,8 +526,12 @@ export const useApp = create<State & Actions>((set, get) => {
           bumpRev(true);
         }
         if (page.hasMore) {
-          // Yield to the browser so scrolling, clicks, and previews stay smooth.
-          await new Promise<void>((r) => setTimeout(r, 16));
+          // Time-sliced yield: keep UI scrolling/clicks responsive at ~60fps without
+          // stalling fast IPC bursts with an unconditional 16ms sleep per page.
+          if (performance.now() - sliceStart >= PULL_YIELD_BUDGET_MS) {
+            await new Promise<void>((r) => setTimeout(r, 0));
+            sliceStart = performance.now();
+          }
           continue;
         }
         if (!pullAgain) break;
@@ -541,6 +548,7 @@ export const useApp = create<State & Actions>((set, get) => {
   const resetAndPull = (sessionId: string) => {
     const token = ++pullToken;
     pullCursor = 0;
+    lastExpectedPulled = -1;
     pulling = false;
     pullAgain = false;
     clearIndexes();
@@ -556,7 +564,9 @@ export const useApp = create<State & Actions>((set, get) => {
       set({ session: ev.session });
       if (get().mode === "tauri") {
         const expected = ev.session.counts.found + ev.session.counts.folders;
-        if (expected > get().entries.size || ev.session.state !== "running") {
+        const settled = ev.session.state !== "running" && cur.state === "running";
+        if (expected !== lastExpectedPulled || settled) {
+          lastExpectedPulled = expected;
           void pullEntries(ev.session.id, pullToken);
         }
       }
@@ -727,6 +737,7 @@ export const useApp = create<State & Actions>((set, get) => {
       unsubscribeScan = null;
       const token = ++pullToken;
       pullCursor = 0;
+      lastExpectedPulled = -1;
       pulling = false;
       pullAgain = false;
       clearIndexes();
@@ -770,6 +781,7 @@ export const useApp = create<State & Actions>((set, get) => {
       const s = get().session;
       ++sessionEpoch;
       ++pullToken;
+      lastExpectedPulled = -1;
       pulling = false;
       pullAgain = false;
       unsubscribeScan?.();

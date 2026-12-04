@@ -102,6 +102,20 @@ impl Detector for Mp3 {
         &[FileCategory::Audio]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        if head.len() < 10 {
+            return false;
+        }
+        if &head[..3] == b"ID3" {
+            let (major, minor, flags) = (head[3], head[4], head[5]);
+            return (2..=4).contains(&major)
+                && minor != 0xFF
+                && flags & 0x0F == 0
+                && head[6..10].iter().all(|&b| b & 0x80 == 0);
+        }
+        head[0] == 0xFF && frame(&[head[0], head[1], head[2], head[3]]).is_some()
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 10 {
             return None;

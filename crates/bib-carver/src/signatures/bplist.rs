@@ -97,6 +97,12 @@ impl Detector for Bplist {
         &[FileCategory::Document]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 10
+            && &head[..8] == b"bplist00"
+            && matches!(head[8] >> 4, 0x0..=0x6 | 0x8 | 0xA | 0xC | 0xD)
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 10 || &head[..8] != b"bplist00" {
             return None;

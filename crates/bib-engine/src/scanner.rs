@@ -22,7 +22,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -313,7 +313,7 @@ impl BlockSweep for EngineSweep {
         self.config.skip_extents = reply_rx.recv().ok().flatten();
         let tx = &self.tx;
         let r = catch_unwind(AssertUnwindSafe(|| {
-            Carver::new().carve_stream_observed(
+            Carver::new().carve_stream_observed_pipelined(
                 self.dev.as_ref(),
                 &self.config,
                 |h| {
@@ -365,6 +365,8 @@ fn carve_config(
 
 /// Carved hits are written in batches of this size.
 const CARVE_BATCH: usize = 128;
+/// Maximum consecutive queued metadata entries coalesced into one SQLite transaction.
+const FS_BATCH_MAX: usize = 4096;
 /// Maximum interval between flushing pending carved hits to SQLite.
 const HIT_FLUSH_EVERY: Duration = Duration::from_secs(1);
 /// Minimum interval between carving checkpoint writes.
@@ -379,6 +381,7 @@ struct RunState<'a> {
     index: ExtentIndex,
     pending: Vec<ExtentRange>,
     live_pending: Vec<ExtentRange>,
+    pending_fs: Vec<bib_fs::FsEntry>,
     hits: Vec<CarvedFile>,
     entries: u64,
     deleted: u64,
@@ -401,10 +404,48 @@ impl RunState<'_> {
 
     fn merge_pending(&mut self, force: bool) {
         if !self.pending.is_empty()
-            && (force || self.pending.len() >= 4096usize.max(self.index.len() / 4))
+            && (force || self.pending.len() >= 65_536usize.max(self.index.len() / 2))
         {
             self.index.extend(self.pending.drain(..));
         }
+    }
+
+    fn flush_fs_entries(&mut self) -> Result<()> {
+        if self.pending_fs.is_empty() {
+            return Ok(());
+        }
+        let mut batch = std::mem::take(&mut self.pending_fs);
+        for e in &mut batch {
+            if e.deleted && e.health == RecoveryHealth::Unknown {
+                if let Some(b) = &self.bitmap {
+                    e.health = score_extents(b.as_ref(), &e.extents);
+                }
+            }
+            if self.track_extents {
+                self.pending.extend(
+                    e.extents
+                        .iter()
+                        .filter_map(|x| Some(ExtentRange::new(x.phys_offset?, x.len))),
+                );
+            }
+            if self.track_live_extents && !e.deleted {
+                self.live_pending.extend(
+                    e.extents
+                        .iter()
+                        .filter_map(|x| Some(ExtentRange::new(x.phys_offset?, x.len))),
+                );
+            }
+        }
+        if self.track_extents {
+            self.merge_pending(false);
+        }
+        let stored = self.session.insert_fs_entries(&batch)?;
+        self.entries += stored.len() as u64;
+        self.deleted += stored.iter().filter(|e| e.deleted).count() as u64;
+        if !stored.is_empty() {
+            (self.emit)(EngineEvent::EntriesBatch(stored));
+        }
+        Ok(())
     }
 
     fn flush_hits(&mut self) -> Result<()> {
@@ -440,37 +481,14 @@ impl RunState<'_> {
     }
 
     fn handle(&mut self, msg: Msg, out: &mut Outcome) -> Result<()> {
+        if !matches!(msg, Msg::Fs(ScanEvent::EntriesBatch(_))) {
+            self.flush_fs_entries()?;
+        }
         match msg {
-            Msg::Fs(ScanEvent::EntriesBatch(mut batch)) => {
-                for e in &mut batch {
-                    if e.deleted && e.health == RecoveryHealth::Unknown {
-                        if let Some(b) = &self.bitmap {
-                            e.health = score_extents(b.as_ref(), &e.extents);
-                        }
-                    }
-                    if self.track_extents {
-                        self.pending.extend(
-                            e.extents
-                                .iter()
-                                .filter_map(|x| Some(ExtentRange::new(x.phys_offset?, x.len))),
-                        );
-                    }
-                    if self.track_live_extents && !e.deleted {
-                        self.live_pending.extend(
-                            e.extents
-                                .iter()
-                                .filter_map(|x| Some(ExtentRange::new(x.phys_offset?, x.len))),
-                        );
-                    }
-                }
-                if self.track_extents {
-                    self.merge_pending(false);
-                }
-                let stored = self.session.insert_fs_entries(&batch)?;
-                self.entries += stored.len() as u64;
-                self.deleted += stored.iter().filter(|e| e.deleted).count() as u64;
-                if !stored.is_empty() {
-                    (self.emit)(EngineEvent::EntriesBatch(stored));
+            Msg::Fs(ScanEvent::EntriesBatch(batch)) => {
+                self.pending_fs.extend(batch);
+                if self.pending_fs.len() >= FS_BATCH_MAX {
+                    self.flush_fs_entries()?;
                 }
             }
             Msg::Fs(ScanEvent::PhaseChanged { phase }) => {
@@ -490,17 +508,13 @@ impl RunState<'_> {
             Msg::FsDone(r) => out.metadata = Some(r),
             Msg::Hit(h) => {
                 self.hits.push(h);
-                if self.hits.len() >= CARVE_BATCH {
+                if self.hits.len() >= CARVE_BATCH
+                    || (self.carved > 0 && self.last_hit_flush.elapsed() >= HIT_FLUSH_EVERY)
+                {
                     self.flush_hits()?;
                 }
             }
             Msg::Carve(p) => {
-                if !self.hits.is_empty()
-                    && (self.hits.len() >= CARVE_BATCH
-                        || self.last_hit_flush.elapsed() >= HIT_FLUSH_EVERY)
-                {
-                    self.flush_hits()?;
-                }
                 self.carve_scanned = p.bytes_scanned;
                 let pos = self.carve_start.saturating_add(p.bytes_scanned);
                 if self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY {
@@ -508,6 +522,13 @@ impl RunState<'_> {
                     self.last_checkpoint = Instant::now();
                 }
                 self.progress("carving".into(), pos, self.carve_total);
+                if !self.hits.is_empty()
+                    && (self.carved == 0
+                        || self.hits.len() >= CARVE_BATCH
+                        || self.last_hit_flush.elapsed() >= HIT_FLUSH_EVERY)
+                {
+                    self.flush_hits()?;
+                }
             }
             Msg::SweepStart(reply) => {
                 // Every entry the driver emitted before the sweep has been stored (the
@@ -753,6 +774,7 @@ impl Scanner {
             index: ExtentIndex::default(),
             pending: Vec::new(),
             live_pending: Vec::new(),
+            pending_fs: Vec::new(),
             hits: Vec::new(),
             entries: 0,
             deleted: 0,
@@ -835,17 +857,41 @@ impl Scanner {
                     if config.stop_flag.load(Ordering::Relaxed) {
                         stop.store(true, Ordering::Relaxed);
                     }
-                    match rx.recv_timeout(Duration::from_millis(100)) {
+                    let next = if !state.pending_fs.is_empty() && first_error.is_none() {
+                        match rx.try_recv() {
+                            Ok(msg) => Ok(msg),
+                            Err(TryRecvError::Empty) => {
+                                if let Err(e) = state.flush_fs_entries() {
+                                    stop.store(true, Ordering::Relaxed);
+                                    first_error = Some(e);
+                                }
+                                continue;
+                            }
+                            Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                        }
+                    } else {
+                        rx.recv_timeout(Duration::from_millis(100))
+                    };
+                    match next {
                         Ok(msg) => {
                             if first_error.is_none() {
                                 if let Err(e) = state.handle(msg, &mut outcome) {
                                     stop.store(true, Ordering::Relaxed);
+                                    state.pending_fs.clear();
                                     first_error = Some(e);
                                 }
                             }
                         }
                         Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            if first_error.is_none() {
+                                if let Err(e) = state.flush_fs_entries() {
+                                    stop.store(true, Ordering::Relaxed);
+                                    first_error = Some(e);
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -873,7 +919,7 @@ impl Scanner {
                 s.spawn(move || {
                     let hit_tx = tx.clone();
                     let r = catch_unwind(AssertUnwindSafe(|| {
-                        Carver::new().carve_stream(
+                        Carver::new().carve_stream_pipelined(
                             dev.as_ref(),
                             &cc,
                             |h| {
@@ -895,17 +941,41 @@ impl Scanner {
                     if config.stop_flag.load(Ordering::Relaxed) {
                         stop.store(true, Ordering::Relaxed);
                     }
-                    match rx.recv_timeout(Duration::from_millis(100)) {
+                    let next = if !state.pending_fs.is_empty() && first_error.is_none() {
+                        match rx.try_recv() {
+                            Ok(msg) => Ok(msg),
+                            Err(TryRecvError::Empty) => {
+                                if let Err(e) = state.flush_fs_entries() {
+                                    stop.store(true, Ordering::Relaxed);
+                                    first_error = Some(e);
+                                }
+                                continue;
+                            }
+                            Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                        }
+                    } else {
+                        rx.recv_timeout(Duration::from_millis(100))
+                    };
+                    match next {
                         Ok(msg) => {
                             if first_error.is_none() {
                                 if let Err(e) = state.handle(msg, &mut outcome) {
                                     stop.store(true, Ordering::Relaxed);
+                                    state.pending_fs.clear();
                                     first_error = Some(e);
                                 }
                             }
                         }
                         Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            if first_error.is_none() {
+                                if let Err(e) = state.flush_fs_entries() {
+                                    stop.store(true, Ordering::Relaxed);
+                                    first_error = Some(e);
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -959,27 +1029,30 @@ impl Scanner {
         // Final deduplication pass against the complete extent index.
         let mut duplicates = 0u64;
         if want_carve || run_metadata {
-            state.merge_pending(true);
-            let mut changed = Vec::new();
-            for (id, off, size, old) in state.session.carved_ranges()? {
-                let o = state.index.overlap_bytes(off, size);
-                if o > 0 {
-                    duplicates += 1;
-                }
-                if o != old {
-                    changed.push((id, o));
-                }
-            }
-            if !changed.is_empty() {
-                state.session.update_overlaps(&changed)?;
-                let mut updated = Vec::with_capacity(changed.len());
-                for (id, _) in &changed {
-                    if let Some(e) = state.session.get_entry(*id)? {
-                        updated.push(e);
+            let carved = state.session.carved_ranges()?;
+            if !carved.is_empty() {
+                state.merge_pending(true);
+                let mut changed = Vec::new();
+                for (id, off, size, old) in carved {
+                    let o = state.index.overlap_bytes(off, size);
+                    if o > 0 {
+                        duplicates += 1;
+                    }
+                    if o != old {
+                        changed.push((id, o));
                     }
                 }
-                for chunk in updated.chunks(1024) {
-                    (state.emit)(EngineEvent::CarvedBatch(chunk.to_vec()));
+                if !changed.is_empty() {
+                    state.session.update_overlaps(&changed)?;
+                    let mut updated = Vec::with_capacity(changed.len());
+                    for (id, _) in &changed {
+                        if let Some(e) = state.session.get_entry(*id)? {
+                            updated.push(e);
+                        }
+                    }
+                    for chunk in updated.chunks(1024) {
+                        (state.emit)(EngineEvent::CarvedBatch(chunk.to_vec()));
+                    }
                 }
             }
         }

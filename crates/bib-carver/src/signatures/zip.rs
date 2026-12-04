@@ -122,6 +122,16 @@ impl Detector for Zip {
         &[FileCategory::Document, FileCategory::Archive]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        if head.len() < 30 || head[..4] != LOCAL {
+            return false;
+        }
+        let version = le16(&head[4..6]);
+        let method = le16(&head[8..10]);
+        let name_len = le16(&head[26..28]) as usize;
+        version & 0xFF <= 63 && valid_method(method) && (1..=MAX_NAME_LEN).contains(&name_len)
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 30 || head[..4] != LOCAL {
             return None;

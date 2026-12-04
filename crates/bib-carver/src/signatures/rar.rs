@@ -29,6 +29,10 @@ impl Detector for Rar {
         &[FileCategory::Archive]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 16 && &head[..6] == b"Rar!\x1A\x07"
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 16 || &head[..6] != b"Rar!\x1A\x07" {
             return None;

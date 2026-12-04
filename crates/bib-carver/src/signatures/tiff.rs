@@ -81,6 +81,14 @@ impl Detector for Tiff {
         &[FileCategory::Photo]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 16
+            && matches!(
+                &head[..4],
+                b"II\x2A\x00" | b"MM\x00\x2A" | b"IIRO" | b"IIRS" | b"MMOR" | b"IIU\x00"
+            )
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 16 {
             return None;

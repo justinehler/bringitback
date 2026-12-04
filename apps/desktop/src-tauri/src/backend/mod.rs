@@ -233,6 +233,8 @@ struct View {
     /// Dedicated SQLite connection for fast metadata/page queries so they never block
     /// behind a slow disk preview read.
     session_conn: Mutex<Option<EngineSession>>,
+    /// Cached volume metadata for this view so page pulls avoid repeated SQLite lookups.
+    vol: Mutex<Option<VolumeCtx>>,
     conn: Mutex<ViewConn>,
 }
 
@@ -250,6 +252,7 @@ impl View {
             xid,
             path,
             session_conn: Mutex::new(None),
+            vol: Mutex::new(None),
             conn: Mutex::new(ViewConn::Closed),
         }
     }
@@ -1747,7 +1750,7 @@ impl Backend {
         let _ = h.main.with_session(&self.inner, creds.as_ref(), |s| {
             let mut after = 0i64;
             loop {
-                let page = s.entries_after(after, 5000)?;
+                let page = s.entries_after(after, 8000)?;
                 let Some(last) = page.last() else {
                     break;
                 };
@@ -1773,7 +1776,7 @@ impl Backend {
             let mut out = Vec::new();
             let mut after = 0i64;
             loop {
-                let page = s.entries_after(after, 5000)?;
+                let page = s.entries_after_summary(after, 8000)?;
                 let Some(last) = page.last() else {
                     break;
                 };
@@ -1785,18 +1788,39 @@ impl Backend {
     }
 
     fn view_vol(&self, h: &ScanHandle, view: &View) -> VolumeCtx {
+        if let Some(cached) = *lock(&view.vol) {
+            return cached;
+        }
+        if view.xid.is_none() {
+            if let Some(v) = lock(&h.live).vol {
+                *lock(&view.vol) = Some(v);
+                return v;
+            }
+        }
         let creds = h.creds();
-        view.with_session(&self.inner, creds.as_ref(), |s| {
-            let meta = s.scan_meta()?;
-            Ok(VolumeCtx {
-                fs: s.volume()?.map_or(EngineFs::Raw, |v| v.kind),
-                target_offset: meta.map_or(0, |m| m.target.offset_bytes),
+        let fetched = view
+            .with_session(&self.inner, creds.as_ref(), |s| {
+                let meta = s.scan_meta()?;
+                let vol = s.volume()?;
+                if meta.is_none() && vol.is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(VolumeCtx {
+                    fs: vol.map_or(EngineFs::Raw, |v| v.kind),
+                    target_offset: meta.map_or(0, |m| m.target.offset_bytes),
+                }))
             })
-        })
-        .unwrap_or(VolumeCtx {
-            fs: EngineFs::Raw,
-            target_offset: 0,
-        })
+            .ok()
+            .flatten();
+        if let Some(v) = fetched {
+            *lock(&view.vol) = Some(v);
+            v
+        } else {
+            VolumeCtx {
+                fs: EngineFs::Raw,
+                target_offset: 0,
+            }
+        }
     }
 
     /// The deduplicated entry list of a view.
@@ -2089,7 +2113,7 @@ impl Backend {
         let lim = u64::from(limit.clamp(1, 9_999));
         let creds = h.creds();
         let mut rows = view.with_session(&self.inner, creds.as_ref(), |s| {
-            Ok(s.entries_after(after_id, lim.saturating_add(1))?)
+            Ok(s.entries_after_summary(after_id, lim.saturating_add(1))?)
         })?;
         let has_more = rows.len() as u64 > lim;
         if has_more {
@@ -2097,19 +2121,27 @@ impl Backend {
         }
         let next_cursor = rows.last().map(|(e, _)| e.id).unwrap_or(after_id);
         let vol = self.view_vol(&h, &view);
-        let mut live = lock(&h.live);
-        let mut entries = Vec::with_capacity(rows.len());
-        for (e, d) in &rows {
-            if let Some(inode) = d.fs_meta.get("inode").and_then(serde_json::Value::as_u64) {
-                live.inode_of.insert(e.id, inode);
+        // Update/read parent inodes under a short lock, then build wire entries unlocked.
+        let parent_inodes: Vec<u64> = {
+            let mut live = lock(&h.live);
+            let mut out = Vec::with_capacity(rows.len());
+            for (e, d) in &rows {
+                if let Some(inode) = d.fs_meta.get("inode").and_then(serde_json::Value::as_u64) {
+                    live.inode_of.insert(e.id, inode);
+                }
+                let parent = e
+                    .parent_id
+                    .and_then(|p| live.inode_of.get(&p).copied())
+                    .unwrap_or(0);
+                out.push(parent);
             }
+            out
+        };
+        let mut entries = Vec::with_capacity(rows.len());
+        for ((e, d), parent) in rows.iter().zip(parent_inodes) {
             if convert::is_hidden_duplicate(e, d) {
                 continue;
             }
-            let parent = e
-                .parent_id
-                .and_then(|p| live.inode_of.get(&p).copied())
-                .unwrap_or(0);
             entries.push(fs_entry(e, d, vol, view.xid, parent));
         }
         Ok(EntriesPage {
@@ -2219,7 +2251,7 @@ impl Backend {
         h.main.with_session(&self.inner, creds.as_ref(), |s| {
             let mut after = 0i64;
             loop {
-                let page = s.entries_after(after, 5000)?;
+                let page = s.entries_after_summary(after, 8000)?;
                 let Some(last) = page.last() else {
                     break;
                 };
@@ -2236,7 +2268,7 @@ impl Backend {
         view.with_session(&self.inner, creds.as_ref(), |s| {
             let mut after = 0i64;
             loop {
-                let page = s.entries_after(after, 5000)?;
+                let page = s.entries_after_summary(after, 8000)?;
                 let Some(last) = page.last() else {
                     break;
                 };

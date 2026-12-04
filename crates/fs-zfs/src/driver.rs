@@ -559,12 +559,12 @@ impl Emitter<'_> {
     /// Emits the entries of a phase, parents before children, in batches.
     fn flush(&mut self, sink: &mut Sink, opts: &ScanOptions) -> Result<(), BibFsError> {
         let mut list = std::mem::take(&mut sink.out);
-        list.sort_by(|a, b| {
-            (a.path.matches('/').count(), &a.path, a.id).cmp(&(
-                b.path.matches('/').count(),
-                &b.path,
-                b.id,
-            ))
+        list.sort_by_cached_key(|e| {
+            (
+                e.path.bytes().filter(|&b| b == b'/').count(),
+                e.path.clone(),
+                e.id,
+            )
         });
         let mut it = list.into_iter();
         loop {
@@ -673,6 +673,18 @@ impl ZfsMounted {
         sweep: bool,
         opts: &ScanOptions,
     ) -> Result<Result<ZplTree, String>, BibFsError> {
+        self.load_tree_pruned(bp, ds, sweep, None, false, opts)
+    }
+
+    fn load_tree_pruned(
+        &self,
+        bp: &BlkPtr,
+        ds: &Dataset,
+        sweep: bool,
+        skip_meta_bps: Option<&HashSet<BlkPtr>>,
+        record_meta_bps: bool,
+        opts: &ScanOptions,
+    ) -> Result<Result<ZplTree, String>, BibFsError> {
         if ds.crypto.is_some() {
             return Ok(Err(format!(
                 "dataset {} uses ZFS native encryption; its files cannot be listed without unlocking",
@@ -695,7 +707,14 @@ impl ZfsMounted {
             )));
         }
         let stop = || opts.is_cancelled();
-        match zpl::load(&self.pool, &os, sweep, &stop) {
+        match zpl::load_pruned(
+            &self.pool,
+            &os,
+            sweep,
+            skip_meta_bps,
+            record_meta_bps,
+            &stop,
+        ) {
             Ok(t) => Ok(Ok(t)),
             Err(BibFsError::Cancelled) => Err(BibFsError::Cancelled),
             Err(e) => Ok(Err(format!("dataset {}: {e}", ds.name))),
@@ -869,7 +888,7 @@ impl ZfsMounted {
         let mut view = LiveView::default();
         for ds in &self.mos.datasets {
             opts.check_cancelled()?;
-            let tree = match self.load_tree(&ds.head.bp, ds, sweep, opts)? {
+            let tree = match self.load_tree_pruned(&ds.head.bp, ds, sweep, None, sweep, opts)? {
                 Ok(t) => {
                     for w in &t.warnings {
                         em.warn(format!("{}: {w}", ds.name));
@@ -1041,16 +1060,24 @@ impl ZfsMounted {
             if unchanged && !include_live {
                 continue;
             }
-            let tree = match self.load_tree(&ds.head.bp, ds, sweep, opts)? {
-                Ok(t) => t,
-                Err(msg) => {
-                    if live.is_none() || ds.crypto.is_none() {
-                        em.warn(format!("txg {txg}: {msg}"));
-                    }
-                    continue;
-                }
-            };
             let live_tree = live.and_then(|l| l.tree.as_ref());
+            let skip_meta = (!include_live)
+                .then(|| {
+                    live_tree
+                        .filter(|lt| !lt.meta_bps.is_empty())
+                        .map(|lt| &lt.meta_bps)
+                })
+                .flatten();
+            let tree =
+                match self.load_tree_pruned(&ds.head.bp, ds, sweep, skip_meta, false, opts)? {
+                    Ok(t) => t,
+                    Err(msg) => {
+                        if live.is_none() || ds.crypto.is_none() {
+                            em.warn(format!("txg {txg}: {msg}"));
+                        }
+                        continue;
+                    }
+                };
             let fallback;
             let mount = match live {
                 Some(l) => &l.mount,
@@ -1112,6 +1139,9 @@ impl ZfsMounted {
         let Some(live) = view.sets.get(&dir) else {
             return Ok(());
         };
+        if !include_live && live.ds.head.bp == snap.ds.bp {
+            return Ok(());
+        }
         let tree = match self.load_tree(&snap.ds.bp, &live.ds, false, opts)? {
             Ok(t) => t,
             Err(msg) => {

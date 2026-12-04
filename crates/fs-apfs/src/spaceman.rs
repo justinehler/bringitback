@@ -6,7 +6,8 @@
 
 use std::sync::Arc;
 
-use crate::btree::{BTree, NodeSource, Walk};
+use crate::btree::{read_blocks_coalesced, BTree, NodeSource, Walk};
+use crate::checksum::verify_block_checksum;
 use crate::container::ApfsContainer;
 use crate::error::{Error, Result};
 use crate::types::{obj_type, ChunkInfo, ChunkInfoBlock, CibAddrBlock, SpacemanPhys, SD_MAIN};
@@ -57,10 +58,21 @@ impl Spaceman {
         for i in 0..count {
             addrs.push(u64_at(&raw, base + i * 8, "spaceman address array")?);
         }
+        let dev_ref = container.device().as_ref();
+        let bs = container.block_size();
+        let verify = container.verifies_checksums();
+
         let mut cib_addrs = Vec::new();
         if via_cab {
-            for a in addrs {
-                let (_, b) = container.read_object(a)?;
+            let cab_blocks = read_blocks_coalesced(dev_ref, bs, &addrs, "cib_addr_block_t");
+            for (a, res) in addrs.into_iter().zip(cab_blocks) {
+                let b = res?;
+                if verify && !verify_block_checksum(&b) {
+                    return Err(Error::BadChecksum {
+                        context: "cib_addr_block_t",
+                        paddr: a,
+                    });
+                }
                 let cab = CibAddrBlock::parse(&b)?;
                 if cab.o.object_type() != obj_type::SPACEMAN_CAB {
                     return Err(Error::UnexpectedType {
@@ -78,8 +90,15 @@ impl Spaceman {
             cib_addrs = addrs;
         }
         let mut chunks = Vec::new();
-        for a in cib_addrs {
-            let (_, b) = container.read_object(a)?;
+        let cib_blocks = read_blocks_coalesced(dev_ref, bs, &cib_addrs, "chunk_info_block_t");
+        for (a, res) in cib_addrs.into_iter().zip(cib_blocks) {
+            let b = res?;
+            if verify && !verify_block_checksum(&b) {
+                return Err(Error::BadChecksum {
+                    context: "chunk_info_block_t",
+                    paddr: a,
+                });
+            }
             let cib = ChunkInfoBlock::parse(&b)?;
             if cib.o.object_type() != obj_type::SPACEMAN_CIB {
                 return Err(Error::UnexpectedType {
@@ -181,7 +200,7 @@ impl Spaceman {
     /// multi-block reads and word-aligned bitmap copies (avoiding per-block IPC round-trips
     /// and huge intermediate range lists on multi-terabyte containers).
     pub fn fill_bitmap(&self, bm: &mut bib_fs::BlockBitmap) -> Result<()> {
-        const MAX_RUN_BLOCKS: u64 = 256; // 1 MiB at 4 KiB blocks
+        const MAX_RUN_BLOCKS: u64 = 1024; // 4 MiB at 4 KiB blocks
         const MAX_GAP_BLOCKS: u64 = 16;
 
         let bs = usize::try_from(self.container.block_size()).unwrap_or(4096);

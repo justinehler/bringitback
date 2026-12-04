@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use bib_fs::BibFsError;
 
+use crate::blkptr::BlkPtr;
 use crate::bytes::corrupt;
 use crate::dnode::{ot, Dnode, ObjsetPhys};
 use crate::pool::Pool;
@@ -59,6 +60,9 @@ pub struct ZplTree {
     pub warnings: Vec<String>,
     /// Count of damaged structures.
     pub damaged: usize,
+    /// `meta_dnode` indirect and L0 block pointers visited cleanly during a live sweep,
+    /// enabling CoW pruning of unchanged dnode subtrees in older txgs.
+    pub(crate) meta_bps: HashSet<BlkPtr>,
 }
 
 impl ZplTree {
@@ -87,6 +91,20 @@ pub fn load(
     pool: &Pool,
     os: &ObjsetPhys,
     sweep: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<ZplTree, BibFsError> {
+    load_pruned(pool, os, sweep, None, false, stop)
+}
+
+/// Like [`load`], optionally pruning `meta_dnode` dnode-sweep subtrees whose `BlkPtr`
+/// appears in `skip_meta_bps` (for historical txg diffs) or recording clean `meta_dnode`
+/// `BlkPtr`s into `ZplTree::meta_bps` when `record_meta_bps` is `true`.
+pub(crate) fn load_pruned(
+    pool: &Pool,
+    os: &ObjsetPhys,
+    sweep: bool,
+    skip_meta_bps: Option<&HashSet<BlkPtr>>,
+    record_meta_bps: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<ZplTree, BibFsError> {
     let meta = &os.meta_dnode;
@@ -243,9 +261,20 @@ pub fn load(
         let sa = t.sa.clone();
         let mut found: Vec<Node> = Vec::new();
         let mut dmg: Vec<String> = Vec::new();
-        let finished = pool.for_each_dnode(
+        let mut recorded_bps: HashSet<BlkPtr> = HashSet::new();
+        let mut bp_cb = |bp: &BlkPtr| {
+            recorded_bps.insert(*bp);
+        };
+        let on_bp: Option<&mut dyn FnMut(&BlkPtr)> = if record_meta_bps {
+            Some(&mut bp_cb)
+        } else {
+            None
+        };
+        let finished = pool.for_each_dnode_pruned(
             meta,
             stop,
+            skip_meta_bps,
+            on_bp,
             &mut |obj, dn| {
                 if obj <= MASTER_NODE_OBJ || !is_zpl_object(&dn) {
                     return;
@@ -259,8 +288,12 @@ pub fn load(
         if !finished {
             return Err(BibFsError::Cancelled);
         }
+        let sweep_clean = dmg.is_empty();
         for d in dmg {
             t.warn(d);
+        }
+        if record_meta_bps && sweep_clean {
+            t.meta_bps = recorded_bps;
         }
         for n in found {
             if t.nodes.contains_key(&n.obj) || t.system.contains(&n.obj) {

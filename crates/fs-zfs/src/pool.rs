@@ -3,7 +3,7 @@
 //! fallback, gang blocks, checksums, decompression, caching) with the DMU object layer
 //! on top (dnode lookup, indirect block trees).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use bib_fs::{BibFsError, BlockDevice};
@@ -529,6 +529,21 @@ impl Pool {
         visit: &mut dyn FnMut(u64, &BlkPtr),
         damaged: &mut dyn FnMut(u64, u64, String),
     ) -> Result<bool, BibFsError> {
+        self.walk_l0_filtered(dn, stop, None, None, visit, damaged)
+    }
+
+    /// Like [`walk_l0`](Self::walk_l0), with optional CoW Merkle-tree pruning: any
+    /// indirect or L0 block pointer present in `skip_bps` is skipped without reading or
+    /// descending; `on_bp` records every visited non-hole block pointer.
+    pub(crate) fn walk_l0_filtered(
+        &self,
+        dn: &Dnode,
+        stop: &dyn Fn() -> bool,
+        skip_bps: Option<&HashSet<BlkPtr>>,
+        mut on_bp: Option<&mut dyn FnMut(&BlkPtr)>,
+        visit: &mut dyn FnMut(u64, &BlkPtr),
+        damaged: &mut dyn FnMut(u64, u64, String),
+    ) -> Result<bool, BibFsError> {
         let epbs = epbs(dn)?;
         let nlevels = u32::from(dn.nlevels);
         let span_shift = epbs.saturating_mul(nlevels - 1);
@@ -549,6 +564,8 @@ impl Pool {
                 base,
                 epbs,
                 stop,
+                skip_bps,
+                &mut on_bp,
                 visit,
                 damaged,
                 &mut budget,
@@ -568,12 +585,20 @@ impl Pool {
         base: u64,
         epbs: u32,
         stop: &dyn Fn() -> bool,
+        skip_bps: Option<&HashSet<BlkPtr>>,
+        on_bp: &mut Option<&mut dyn FnMut(&BlkPtr)>,
         visit: &mut dyn FnMut(u64, &BlkPtr),
         damaged: &mut dyn FnMut(u64, u64, String),
         budget: &mut u64,
     ) -> Result<bool, BibFsError> {
         if bp.is_hole() || base > dn.maxblkid {
             return Ok(true);
+        }
+        if skip_bps.is_some_and(|s| s.contains(bp)) {
+            return Ok(true);
+        }
+        if let Some(cb) = on_bp.as_deref_mut() {
+            cb(bp);
         }
         if level == 0 {
             if *budget == 0 {
@@ -615,6 +640,8 @@ impl Pool {
                 child_base,
                 epbs,
                 stop,
+                skip_bps,
+                on_bp,
                 visit,
                 damaged,
                 budget,
@@ -653,9 +680,31 @@ impl Pool {
         visit: &mut dyn FnMut(u64, Dnode),
         damaged: &mut dyn FnMut(u64, u64, String),
     ) -> Result<bool, BibFsError> {
+        self.for_each_dnode_pruned(meta, stop, None, None, visit, damaged)
+    }
+
+    /// Like [`for_each_dnode`](Self::for_each_dnode), pruning unchanged `meta_dnode`
+    /// subtrees whose `BlkPtr` appears in `skip_bps` and optionally recording visited
+    /// `BlkPtr`s into `on_bp`.
+    pub(crate) fn for_each_dnode_pruned(
+        &self,
+        meta: &Dnode,
+        stop: &dyn Fn() -> bool,
+        skip_bps: Option<&HashSet<BlkPtr>>,
+        on_bp: Option<&mut dyn FnMut(&BlkPtr)>,
+        visit: &mut dyn FnMut(u64, Dnode),
+        damaged: &mut dyn FnMut(u64, u64, String),
+    ) -> Result<bool, BibFsError> {
         let per = Self::dnodes_per_block(meta)?;
         let mut blocks: Vec<(u64, BlkPtr)> = Vec::new();
-        let finished = self.walk_l0(meta, stop, &mut |id, bp| blocks.push((id, *bp)), damaged)?;
+        let finished = self.walk_l0_filtered(
+            meta,
+            stop,
+            skip_bps,
+            on_bp,
+            &mut |id, bp| blocks.push((id, *bp)),
+            damaged,
+        )?;
         for (blkid, bp) in blocks {
             if stop() {
                 return Ok(false);

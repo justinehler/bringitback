@@ -2,12 +2,16 @@
 
 use std::fmt;
 use std::io;
+use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
 /// Emit mid-chunk progress when validators keep a single read chunk busy longer than this.
 const MID_CHUNK_PROGRESS: Duration = Duration::from_millis(500);
+/// Lookahead slice length passed to `Detector::probe` (covers TAR's `ustar` magic at 257..262).
+const PROBE_HEAD_LEN: usize = 264;
 
 use crate::config::CarveConfig;
+use crate::dedup::ExtentIndex;
 use crate::reader::{ReadAt, read_full_at};
 use crate::signatures::{Detector, HEAD_LEN, Lead, registry};
 use crate::source::{Src, SrcEnv, Window};
@@ -125,46 +129,57 @@ impl Carver {
         self.carve_inner(reader, config, on_hit, on_progress, Some(&mut on_chunk))
     }
 
-    fn carve_inner<R, H, P>(
+    /// Like [`Carver::carve_stream`], but overlaps reading the next chunk from `reader`
+    /// on a background thread with signature scanning of the current chunk when the scan
+    /// spans multiple chunks.
+    ///
+    /// # Errors
+    ///
+    /// See [`Carver::carve_stream`].
+    pub fn carve_stream_pipelined<R, H, P>(
         &self,
         reader: &R,
         config: &CarveConfig,
-        mut on_hit: H,
-        mut on_progress: P,
-        mut on_chunk: Option<&mut ChunkObserver<'_>>,
+        on_hit: H,
+        on_progress: P,
     ) -> io::Result<CarveSummary>
     where
-        R: ReadAt + ?Sized,
+        R: ReadAt + Sync + ?Sized,
         H: FnMut(CarvedFile),
         P: FnMut(CarveProgress),
     {
-        let block = config.block_size;
-        if block == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "block_size must be greater than zero",
-            ));
-        }
-        let adapter = DynReader(reader);
-        let rd: &dyn ReadAt = &adapter;
-        let dev_len = rd.len();
-        let start = config.start_offset.min(dev_len);
-        let end = config.end_offset.unwrap_or(dev_len).clamp(start, dev_len);
-        let total = end - start;
-        let unaligned = config.scan_unaligned;
-        let step = if unaligned { 1 } else { block };
+        self.carve_inner_pipelined(reader, config, on_hit, on_progress, None)
+    }
 
-        // First-byte dispatch tables over the enabled detectors, in priority
-        // order: `table` at block boundaries, `unaligned_table` between them.
+    /// Like [`Carver::carve_stream_observed`], overlapping reading chunk N+1 on a
+    /// background thread with chunk observation and signature carving of chunk N.
+    ///
+    /// # Errors
+    ///
+    /// See [`Carver::carve_stream`].
+    pub fn carve_stream_observed_pipelined<R, H, P, O>(
+        &self,
+        reader: &R,
+        config: &CarveConfig,
+        on_hit: H,
+        on_progress: P,
+        mut on_chunk: O,
+    ) -> io::Result<CarveSummary>
+    where
+        R: ReadAt + Sync + ?Sized,
+        H: FnMut(CarvedFile),
+        P: FnMut(CarveProgress),
+        O: FnMut(u64, &[u8]),
+    {
+        self.carve_inner_pipelined(reader, config, on_hit, on_progress, Some(&mut on_chunk))
+    }
+
+    fn build_dispatch<'a>(&'a self, config: &'a CarveConfig) -> Dispatch<'a> {
         let mut table: Vec<Vec<usize>> = vec![Vec::new(); 256];
         let mut unaligned_table: Vec<Vec<usize>> = vec![Vec::new(); 256];
-        // For unaligned scans: bytes that can start a non-aligned-only signature,
-        // and bytes required at a fixed offset, used to skip uninteresting positions.
         let mut hot_first = [false; 256];
         let mut hot_at: Vec<(usize, [bool; 256])> = Vec::new();
-        let mut fast_skip = unaligned;
-        // Detectors for this run: preferred custom rules, the built-ins,
-        // then the remaining custom rules.
+        let mut fast_skip = config.scan_unaligned;
         let dets: Vec<&dyn Detector> = config
             .custom_rules
             .iter()
@@ -214,18 +229,210 @@ impl Carver {
                     if !aligned_only_det {
                         unaligned_table.iter_mut().for_each(|t| t.push(i));
                     }
-                    // Byte skipping is only sound if this detector never
-                    // fires between block boundaries.
                     fast_skip &= aligned_only_det;
                 }
             }
         }
         let max_sizes: Vec<u64> = dets.iter().map(|d| d.max_size(config)).collect();
+        // No built-in signature can match a block whose first 8 bytes are all zero
+        // (ISOBMFF requires `ftyp` at bytes 4..8, and every other built-in rejects 0x00).
+        let skip_zero_blocks = config.custom_rules.is_empty();
+        Dispatch {
+            dets,
+            table,
+            unaligned_table,
+            hot_first,
+            hot_at,
+            fast_skip,
+            max_sizes,
+            skip_zero_blocks,
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn scan_chunk_data<H, P>(
+        dispatch: &Dispatch<'_>,
+        env: &SrcEnv<'_>,
+        config: &CarveConfig,
+        window: &mut Window,
+        data: &[u8],
+        chunk_start: u64,
+        chunk_end: u64,
+        start: u64,
+        end: u64,
+        dev_len: u64,
+        block: u64,
+        step: u64,
+        unaligned: bool,
+        mut c: u64,
+        next_id: &mut u64,
+        summary: &mut CarveSummary,
+        last_progress: &mut Instant,
+        reported: &mut bool,
+        on_hit: &mut H,
+        on_progress: &mut P,
+    ) -> (u64, bool)
+    where
+        H: FnMut(CarvedFile),
+        P: FnMut(CarveProgress),
+    {
+        let skip_extents = config.skip_extents.as_deref();
+        let mut detect_calls = 0u32;
+
+        while c < chunk_end {
+            if let Some((_, se)) = skip_extents.and_then(|s| s.containing_range(c)) {
+                let jumped = if unaligned { se } else { align_up(se, block) };
+                c = jumped.max(c + step);
+                continue;
+            }
+            let rel = (c - chunk_start) as usize;
+            if rel >= data.len() {
+                c = chunk_end;
+                break;
+            }
+            if dispatch.fast_skip && !c.is_multiple_of(block) {
+                let stop_at = align_up(c, block).min(chunk_end) - chunk_start;
+                let stop_at = (stop_at as usize).min(data.len());
+                let skipped = skip_cold(data, rel, stop_at, &dispatch.hot_first, &dispatch.hot_at);
+                if skipped > rel {
+                    c = chunk_start + skipped as u64;
+                    continue;
+                }
+            }
+            let at_block = !unaligned || c.is_multiple_of(block);
+            // Fast path: skip zeroed/TRIMmed blocks in a single 8-byte comparison when
+            // no custom rule could match a zero prefix.
+            if dispatch.skip_zero_blocks
+                && at_block
+                && data.get(rel..rel + 8).is_some_and(|z| z == [0u8; 8])
+            {
+                if c % 65_536 < step && config.is_stop_requested() {
+                    summary.cancelled = true;
+                    summary.bytes_scanned = c.min(end) - start;
+                    return (c, true);
+                }
+                c += step;
+                continue;
+            }
+            let probe_head = &data[rel..(rel + PROBE_HEAD_LEN).min(data.len())];
+            let head = &data[rel..(rel + HEAD_LEN).min(data.len())];
+            let mut next = c + step;
+            let mut ran_detector = false;
+            let bucket = if at_block {
+                &dispatch.table[usize::from(head[0])]
+            } else {
+                &dispatch.unaligned_table[usize::from(head[0])]
+            };
+            for &di in bucket {
+                let det = dispatch.dets[di];
+                if !det.probe(probe_head) {
+                    continue;
+                }
+                ran_detector = true;
+                detect_calls = detect_calls.wrapping_add(1);
+                let mut src = Src::new(env, c, dispatch.max_sizes[di], data, chunk_start, window);
+                let Some(d) = det.detect(head, &mut src) else {
+                    continue;
+                };
+                if config.is_stop_requested() {
+                    break;
+                }
+                let size = d.size.min(dev_len - c);
+                if d.size_validated && config.skip_carved_regions {
+                    let skip_to = c + size;
+                    let skip_to = if unaligned {
+                        skip_to
+                    } else {
+                        align_up(skip_to, block)
+                    };
+                    next = next.max(skip_to);
+                }
+                if !config.enabled_categories.contains(d.category) {
+                    summary.files_filtered += 1;
+                    break;
+                }
+                let overlap = config
+                    .known_extents
+                    .as_ref()
+                    .map_or(0, |idx| idx.overlap_bytes(c, size));
+                if config.overlap_policy.excludes(overlap, size) {
+                    summary.files_filtered += 1;
+                    break;
+                }
+                let hit = CarvedFile {
+                    id: *next_id,
+                    kind: det.kind(),
+                    category: d.category,
+                    extension: d.extension,
+                    mime_type: d.mime,
+                    offset: c,
+                    size,
+                    confidence: d.confidence,
+                    size_validated: d.size_validated,
+                    suggested_name: format!("carved_{c:012x}.{}", d.extension),
+                    overlaps_known_extent: overlap > 0,
+                    known_extent_overlap_bytes: overlap,
+                };
+                *next_id += 1;
+                summary.files_found += 1;
+                on_hit(hit);
+                break;
+            }
+            let periodic = c % 65_536 < step;
+            if ran_detector || periodic {
+                if config.is_stop_requested() {
+                    summary.cancelled = true;
+                    summary.bytes_scanned = c.min(end) - start;
+                    return (c, true);
+                }
+                // Avoid calling `Instant::now()` on every false-positive detector probe;
+                // only poll the clock at 64 KiB intervals or every 256 detector calls.
+                if (periodic || (ran_detector && detect_calls.is_multiple_of(256)))
+                    && last_progress.elapsed() >= MID_CHUNK_PROGRESS
+                {
+                    summary.bytes_scanned = c.min(end) - start;
+                    on_progress(progress(summary));
+                    *last_progress = Instant::now();
+                    *reported = true;
+                }
+            }
+            c = next;
+        }
+        (c, false)
+    }
+
+    fn carve_inner<R, H, P>(
+        &self,
+        reader: &R,
+        config: &CarveConfig,
+        mut on_hit: H,
+        mut on_progress: P,
+        mut on_chunk: Option<&mut ChunkObserver<'_>>,
+    ) -> io::Result<CarveSummary>
+    where
+        R: ReadAt + ?Sized,
+        H: FnMut(CarvedFile),
+        P: FnMut(CarveProgress),
+    {
+        let block = config.block_size;
+        if block == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "block_size must be greater than zero",
+            ));
+        }
+        let adapter = DynReader(reader);
+        let rd: &dyn ReadAt = &adapter;
+        let dev_len = rd.len();
+        let start = config.start_offset.min(dev_len);
+        let end = config.end_offset.unwrap_or(dev_len).clamp(start, dev_len);
+        let total = end - start;
+        let unaligned = config.scan_unaligned;
+        let step = if unaligned { 1 } else { block };
+
+        let dispatch = self.build_dispatch(config);
         let chunk_len = ((config.read_chunk_size as u64 / block).max(1) * block).min(1 << 30);
-        // Reserve one extra block so both aligned scans with a non-block-aligned `end_offset`
-        // and unaligned scans always read an exact multiple of `block` without unaligned copies.
-        let tail_extra = align_up(HEAD_LEN as u64, block) as usize;
+        let tail_extra = align_up(PROBE_HEAD_LEN as u64, block) as usize;
         let mut buf = vec![0u8; chunk_len as usize + tail_extra];
         let mut window = Window::new();
         let env = SrcEnv {
@@ -247,44 +454,27 @@ impl Carver {
         let mut reported = false;
         let mut last_progress = Instant::now();
         let skip_extents = config.skip_extents.as_deref();
-        // With an observer every byte must be read once, so a validated hit that runs
-        // past the chunk only defers detection (to `detect_from`), not reading.
         let mut detect_from = cand;
 
-        'scan: while cand < end {
+        while cand < end {
             if config.is_stop_requested() {
                 summary.cancelled = true;
                 break;
             }
-            if let Some((_, se)) = skip_extents.and_then(|s| s.containing_range(cand)) {
-                let jumped = if unaligned { se } else { align_up(se, block) };
-                cand = jumped.max(cand + step).min(end);
-                summary.bytes_scanned = cand.min(end) - start;
-                if last_progress.elapsed() >= MID_CHUNK_PROGRESS || cand >= end {
-                    on_progress(progress(&summary));
-                    last_progress = Instant::now();
-                    reported = true;
-                }
-                continue 'scan;
-            }
-            let chunk_start = cand;
-            let mut chunk_end = chunk_start.saturating_add(chunk_len).min(end);
-            if let Some((ss, _)) = skip_extents
-                .and_then(|s| s.next_range_from(chunk_start))
-                .filter(|&(ss, _)| ss > chunk_start && ss < chunk_end)
-            {
-                let cut = if unaligned { ss } else { ss - (ss % block) };
-                if cut > chunk_start {
-                    chunk_end = cut;
-                }
-            }
-            let main_len = (chunk_end - chunk_start) as usize;
-            let want = if unaligned {
-                align_up(main_len as u64 + HEAD_LEN as u64, block).min(dev_len - chunk_start)
-                    as usize
-            } else {
-                align_up(main_len as u64, block).min(dev_len - chunk_start) as usize
+            let Some((chunk_start, chunk_end, main_len, want)) = next_chunk_plan(
+                cand,
+                end,
+                dev_len,
+                chunk_len,
+                block,
+                step,
+                unaligned,
+                skip_extents,
+            ) else {
+                summary.bytes_scanned = end - start;
+                break;
             };
+            cand = chunk_start;
             let (filled, unreadable) =
                 read_chunk(rd, chunk_start, &mut buf[..want], main_len, block);
             summary.unreadable_bytes += unreadable;
@@ -293,105 +483,30 @@ impl Carver {
                 observe(chunk_start, &data[..main_len.min(data.len())]);
             }
 
-            let mut c = cand.max(detect_from);
-            while c < chunk_end {
-                if let Some((_, se)) = skip_extents.and_then(|s| s.containing_range(c)) {
-                    let jumped = if unaligned { se } else { align_up(se, block) };
-                    c = jumped.max(c + step);
-                    continue;
-                }
-                let rel = (c - chunk_start) as usize;
-                if rel >= data.len() {
-                    c = chunk_end;
-                    break;
-                }
-                if fast_skip && c % block != 0 {
-                    let stop_at = align_up(c, block).min(chunk_end) - chunk_start;
-                    let stop_at = (stop_at as usize).min(data.len());
-                    let skipped = skip_cold(data, rel, stop_at, &hot_first, &hot_at);
-                    if skipped > rel {
-                        c = chunk_start + skipped as u64;
-                        continue;
-                    }
-                }
-                let head = &data[rel..(rel + HEAD_LEN).min(data.len())];
-                let mut next = c + step;
-                // Validators may run long and `on_hit` may raise the stop
-                // flag, so check it after any detector ran (and periodically).
-                let mut check_stop = c % 65_536 < step;
-                let bucket = if c % block == 0 {
-                    &table[usize::from(head[0])]
-                } else {
-                    &unaligned_table[usize::from(head[0])]
-                };
-                for &di in bucket {
-                    let det = dets[di];
-                    if !det.probe(head) {
-                        continue;
-                    }
-                    check_stop = true;
-                    let mut src = Src::new(&env, c, max_sizes[di], data, chunk_start, &mut window);
-                    let Some(d) = det.detect(head, &mut src) else {
-                        continue;
-                    };
-                    if config.is_stop_requested() {
-                        break;
-                    }
-                    let size = d.size.min(dev_len - c);
-                    if d.size_validated && config.skip_carved_regions {
-                        let skip_to = c + size;
-                        let skip_to = if unaligned {
-                            skip_to
-                        } else {
-                            align_up(skip_to, block)
-                        };
-                        next = next.max(skip_to);
-                    }
-                    if !config.enabled_categories.contains(d.category) {
-                        summary.files_filtered += 1;
-                        break;
-                    }
-                    let overlap = config
-                        .known_extents
-                        .as_ref()
-                        .map_or(0, |idx| idx.overlap_bytes(c, size));
-                    if config.overlap_policy.excludes(overlap, size) {
-                        summary.files_filtered += 1;
-                        break;
-                    }
-                    let hit = CarvedFile {
-                        id: next_id,
-                        kind: det.kind(),
-                        category: d.category,
-                        extension: d.extension,
-                        mime_type: d.mime,
-                        offset: c,
-                        size,
-                        confidence: d.confidence,
-                        size_validated: d.size_validated,
-                        suggested_name: format!("carved_{c:012x}.{}", d.extension),
-                        overlaps_known_extent: overlap > 0,
-                        known_extent_overlap_bytes: overlap,
-                    };
-                    next_id += 1;
-                    summary.files_found += 1;
-                    on_hit(hit);
-                    break;
-                }
-                if check_stop {
-                    if config.is_stop_requested() {
-                        summary.cancelled = true;
-                        summary.bytes_scanned = c.min(end) - start;
-                        break 'scan;
-                    }
-                    if last_progress.elapsed() >= MID_CHUNK_PROGRESS {
-                        summary.bytes_scanned = c.min(end) - start;
-                        on_progress(progress(&summary));
-                        last_progress = Instant::now();
-                        reported = true;
-                    }
-                }
-                c = next;
+            let (c, stopped) = Self::scan_chunk_data(
+                &dispatch,
+                &env,
+                config,
+                &mut window,
+                data,
+                chunk_start,
+                chunk_end,
+                start,
+                end,
+                dev_len,
+                block,
+                step,
+                unaligned,
+                cand.max(detect_from),
+                &mut next_id,
+                &mut summary,
+                &mut last_progress,
+                &mut reported,
+                &mut on_hit,
+                &mut on_progress,
+            );
+            if stopped {
+                break;
             }
             if on_chunk.is_some() {
                 detect_from = c;
@@ -404,6 +519,266 @@ impl Carver {
             last_progress = Instant::now();
             reported = true;
         }
+        if !reported || summary.cancelled {
+            on_progress(progress(&summary));
+        }
+        Ok(summary)
+    }
+
+    fn carve_inner_pipelined<R, H, P>(
+        &self,
+        reader: &R,
+        config: &CarveConfig,
+        mut on_hit: H,
+        mut on_progress: P,
+        mut on_chunk: Option<&mut ChunkObserver<'_>>,
+    ) -> io::Result<CarveSummary>
+    where
+        R: ReadAt + Sync + ?Sized,
+        H: FnMut(CarvedFile),
+        P: FnMut(CarveProgress),
+    {
+        let block = config.block_size;
+        if block == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "block_size must be greater than zero",
+            ));
+        }
+        let dev_len = reader.len();
+        let start = config.start_offset.min(dev_len);
+        let end = config.end_offset.unwrap_or(dev_len).clamp(start, dev_len);
+        let total = end - start;
+        let chunk_len = ((config.read_chunk_size as u64 / block).max(1) * block).min(1 << 30);
+
+        // Single-chunk scans have nothing to overlap; avoid spawning a thread.
+        if total <= chunk_len {
+            return self.carve_inner(reader, config, on_hit, on_progress, on_chunk);
+        }
+
+        let unaligned = config.scan_unaligned;
+        let step = if unaligned { 1 } else { block };
+        let dispatch = self.build_dispatch(config);
+        let tail_extra = align_up(PROBE_HEAD_LEN as u64, block) as usize;
+        let buf_cap = chunk_len as usize + tail_extra;
+        let adapter = DynReader(reader);
+        let rd: &dyn ReadAt = &adapter;
+        let mut window = Window::new();
+        let env = SrcEnv {
+            reader: rd,
+            dev_len,
+            stop: &config.stop_flag,
+            block_size: block,
+        };
+        let mut summary = CarveSummary {
+            total_bytes: total,
+            ..CarveSummary::default()
+        };
+        let mut next_id = 0u64;
+        let mut cand = if unaligned {
+            start
+        } else {
+            align_up(start, block)
+        };
+        let mut reported = false;
+        let mut last_progress = Instant::now();
+        let skip_extents = config.skip_extents.as_deref();
+        let mut detect_from = cand;
+
+        struct ReadReq {
+            chunk_start: u64,
+            main_len: usize,
+            want: usize,
+            buf: Vec<u8>,
+        }
+        struct ReadDone {
+            filled: usize,
+            unreadable: u64,
+            buf: Vec<u8>,
+        }
+
+        std::thread::scope(|scope| {
+            let (req_tx, req_rx) = sync_channel::<ReadReq>(2);
+            let (done_tx, done_rx) = sync_channel::<ReadDone>(2);
+
+            scope.spawn(move || {
+                let r_adapter = DynReader(reader);
+                let r_rd: &dyn ReadAt = &r_adapter;
+                while let Ok(mut req) = req_rx.recv() {
+                    let (filled, unreadable) = read_chunk(
+                        r_rd,
+                        req.chunk_start,
+                        &mut req.buf[..req.want],
+                        req.main_len,
+                        block,
+                    );
+                    if done_tx
+                        .send(ReadDone {
+                            filled,
+                            unreadable,
+                            buf: req.buf,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let mut spare_buf: Option<Vec<u8>> = Some(vec![0u8; buf_cap]);
+            let mut inflight: Option<u64> = None;
+
+            // Seed the first chunk read immediately on a second buffer.
+            if let Some((cs, _, main_len, want)) = next_chunk_plan(
+                cand,
+                end,
+                dev_len,
+                chunk_len,
+                block,
+                step,
+                unaligned,
+                skip_extents,
+            ) {
+                let sent = req_tx.send(ReadReq {
+                    chunk_start: cs,
+                    main_len,
+                    want,
+                    buf: vec![0u8; buf_cap],
+                });
+                if sent.is_ok() {
+                    inflight = Some(cs);
+                }
+            }
+
+            while cand < end {
+                if config.is_stop_requested() {
+                    summary.cancelled = true;
+                    break;
+                }
+                let Some((chunk_start, chunk_end, main_len, want)) = next_chunk_plan(
+                    cand,
+                    end,
+                    dev_len,
+                    chunk_len,
+                    block,
+                    step,
+                    unaligned,
+                    skip_extents,
+                ) else {
+                    cand = end;
+                    summary.bytes_scanned = end - start;
+                    break;
+                };
+                cand = chunk_start;
+
+                // Obtain the buffer for `chunk_start` (reusing the prefetched chunk when
+                // its offset matches, or issuing a fresh read if a carved hit jumped ahead).
+                let done = if inflight == Some(chunk_start) {
+                    inflight = None;
+                    match done_rx.recv() {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    }
+                } else {
+                    if inflight.take().is_some() {
+                        let stale = done_rx.recv().ok();
+                        if let Some(d) = stale {
+                            spare_buf = Some(d.buf);
+                        }
+                    }
+                    let buf = spare_buf.take().unwrap_or_else(|| vec![0u8; buf_cap]);
+                    if req_tx
+                        .send(ReadReq {
+                            chunk_start,
+                            main_len,
+                            want,
+                            buf,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    match done_rx.recv() {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    }
+                };
+
+                // Immediately kick off reading the predicted next chunk while we observe
+                // and carve the current chunk on this thread.
+                let next_plan = if inflight.is_none() && !config.is_stop_requested() {
+                    next_chunk_plan(
+                        chunk_end,
+                        end,
+                        dev_len,
+                        chunk_len,
+                        block,
+                        step,
+                        unaligned,
+                        skip_extents,
+                    )
+                } else {
+                    None
+                };
+                if let (Some((ns, _, nmain, nwant)), Some(buf)) = (next_plan, spare_buf.take()) {
+                    let sent = req_tx.send(ReadReq {
+                        chunk_start: ns,
+                        main_len: nmain,
+                        want: nwant,
+                        buf,
+                    });
+                    if sent.is_ok() {
+                        inflight = Some(ns);
+                    }
+                }
+
+                summary.unreadable_bytes += done.unreadable;
+                let data = &done.buf[..done.filled];
+                if let Some(observe) = on_chunk.as_mut() {
+                    observe(chunk_start, &data[..main_len.min(data.len())]);
+                }
+
+                let (c, stopped) = Self::scan_chunk_data(
+                    &dispatch,
+                    &env,
+                    config,
+                    &mut window,
+                    data,
+                    chunk_start,
+                    chunk_end,
+                    start,
+                    end,
+                    dev_len,
+                    block,
+                    step,
+                    unaligned,
+                    cand.max(detect_from),
+                    &mut next_id,
+                    &mut summary,
+                    &mut last_progress,
+                    &mut reported,
+                    &mut on_hit,
+                    &mut on_progress,
+                );
+                spare_buf = Some(done.buf);
+                if stopped {
+                    break;
+                }
+                if on_chunk.is_some() {
+                    detect_from = c;
+                    cand = chunk_end;
+                } else {
+                    cand = c.max(chunk_end);
+                }
+                summary.bytes_scanned = cand.min(end) - start;
+                on_progress(progress(&summary));
+                last_progress = Instant::now();
+                reported = true;
+            }
+            drop(req_tx);
+            drop(done_rx);
+        });
+
         if !reported || summary.cancelled {
             on_progress(progress(&summary));
         }
@@ -425,6 +800,57 @@ impl Carver {
         self.carve_stream(reader, config, |hit| out.push(hit), |_| {})?;
         Ok(out)
     }
+}
+
+struct Dispatch<'a> {
+    dets: Vec<&'a dyn Detector>,
+    table: Vec<Vec<usize>>,
+    unaligned_table: Vec<Vec<usize>>,
+    hot_first: [bool; 256],
+    hot_at: Vec<(usize, [bool; 256])>,
+    fast_skip: bool,
+    max_sizes: Vec<u64>,
+    skip_zero_blocks: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn next_chunk_plan(
+    mut cand: u64,
+    end: u64,
+    dev_len: u64,
+    chunk_len: u64,
+    block: u64,
+    step: u64,
+    unaligned: bool,
+    skip_extents: Option<&ExtentIndex>,
+) -> Option<(u64, u64, usize, usize)> {
+    while cand < end {
+        if let Some((_, se)) = skip_extents.and_then(|s| s.containing_range(cand)) {
+            let jumped = if unaligned { se } else { align_up(se, block) };
+            cand = jumped.max(cand + step).min(end);
+            continue;
+        }
+        let chunk_start = cand;
+        let mut chunk_end = chunk_start.saturating_add(chunk_len).min(end);
+        if let Some((ss, _)) = skip_extents
+            .and_then(|s| s.next_range_from(chunk_start))
+            .filter(|&(ss, _)| ss > chunk_start && ss < chunk_end)
+        {
+            let cut = if unaligned { ss } else { ss - (ss % block) };
+            if cut > chunk_start {
+                chunk_end = cut;
+            }
+        }
+        let main_len = (chunk_end - chunk_start) as usize;
+        let want = if unaligned {
+            align_up(main_len as u64 + PROBE_HEAD_LEN as u64, block).min(dev_len - chunk_start)
+                as usize
+        } else {
+            align_up(main_len as u64, block).min(dev_len - chunk_start) as usize
+        };
+        return Some((chunk_start, chunk_end, main_len, want));
+    }
+    None
 }
 
 /// Returns the first position in `[from, to)` whose byte can start a

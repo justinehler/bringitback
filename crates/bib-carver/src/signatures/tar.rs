@@ -28,16 +28,18 @@ fn typeflag_valid(t: u8) -> bool {
     )
 }
 
+const ASCII_GRAPHIC: &[u8] =
+    b"!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
 impl Detector for Tar {
     fn kind(&self) -> SignatureKind {
         SignatureKind::Tar
     }
 
     fn lead(&self) -> Lead<'_> {
-        // The magic is at offset 257, beyond `head`: probed only at block
-        // boundaries (see `aligned_only`) so unaligned scans stay fast. Tar
-        // archives start on a block like any other file.
-        Lead::Any
+        // The first header's name is a non-empty printable ASCII path, and `aligned_only`
+        // keeps unaligned scans fast.
+        Lead::Bytes(ASCII_GRAPHIC)
     }
 
     fn aligned_only(&self) -> bool {
@@ -49,8 +51,10 @@ impl Detector for Tar {
     }
 
     fn probe(&self, head: &[u8]) -> bool {
-        // The first header's name is a non-empty printable path.
+        // The first header's name is a non-empty printable path; when the caller passes
+        // >= 262 bytes of in-chunk lookahead, verify the `ustar` magic directly in memory.
         head.first().is_some_and(|&b| b.is_ascii_graphic())
+            && head.get(257..262).is_none_or(|m| m == b"ustar")
     }
 
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {

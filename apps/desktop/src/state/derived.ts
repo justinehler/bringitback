@@ -333,6 +333,60 @@ function compare(
   };
 }
 
+function sortLarge(
+  items: FsEntry[],
+  key: SortKey,
+  dir: 1 | -1,
+  entryMeta: Map<string, EntryMeta>,
+  folderBytes?: Map<string, number>,
+): void {
+  const n = items.length;
+  const decorated = new Array<{ e: FsEntry; name: string; num: number }>(n);
+  for (let i = 0; i < n; i++) {
+    const e = items[i]!;
+    const m = entryMeta.get(e.id);
+    const name = m ? m.nameKey : e.name.toLowerCase();
+    let num = 0;
+    if (key === "size") {
+      num = e.kind === "folder" && folderBytes ? (folderBytes.get(e.id) ?? 0) : e.size;
+    } else if (key === "modified") {
+      num = m ? m.modMs : e.modified ? Date.parse(e.modified) : 0;
+    } else if (key === "health") {
+      num = HEALTH_RANK[e.health];
+    } else if (key === "source") {
+      num = SOURCE_RANK[e.source.tier];
+    }
+    decorated[i] = { e, name, num };
+  }
+  if (key === "name") {
+    decorated.sort((a, b) => (a.name < b.name ? -dir : a.name > b.name ? dir : 0));
+  } else {
+    decorated.sort((a, b) => {
+      const d = a.num - b.num;
+      if (d !== 0) return d * dir;
+      return a.name < b.name ? -dir : a.name > b.name ? dir : 0;
+    });
+  }
+  for (let i = 0; i < n; i++) {
+    items[i] = decorated[i]!.e;
+  }
+}
+
+function sortEntries(
+  items: FsEntry[],
+  key: SortKey,
+  dir: 1 | -1,
+  entryMeta: Map<string, EntryMeta>,
+  folderBytes?: Map<string, number>,
+): void {
+  if (items.length <= 1) return;
+  if (items.length <= NATURAL_SORT_LIMIT) {
+    items.sort(compare(key, dir, entryMeta, true, folderBytes));
+  } else {
+    sortLarge(items, key, dir, entryMeta, folderBytes);
+  }
+}
+
 export interface ListingResult {
   items: FsEntry[];
   mode: "folder" | "view";
@@ -347,6 +401,7 @@ export function useListing(): ListingResult {
   const children = useApp((s) => s.children);
   const entryMeta = useApp((s) => s.entryMeta);
   const folderBytes = useApp((s) => s.folderBytes);
+  const viewCounts = useApp((s) => s.viewCounts);
   const view = useApp((s) => s.view);
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
@@ -384,24 +439,27 @@ export function useListing(): ListingResult {
       const files = kids.filter(
         (k) => k.kind === "file" && !(hideDup && hideDup.has(k.id)) && (!active || matches(k, entryMeta.get(k.id), ctx)),
       );
-      const naturalFolders = folders.length <= NATURAL_SORT_LIMIT;
-      const naturalFiles = files.length <= NATURAL_SORT_LIMIT;
-      folders.sort(
-        compare(
-          sort.key === "size" ? "size" : "name",
-          sort.key === "name" || sort.key === "size" ? sort.dir : 1,
-          entryMeta,
-          naturalFolders,
-          folderBytes,
-        ),
+      sortEntries(
+        folders,
+        sort.key === "size" ? "size" : "name",
+        sort.key === "name" || sort.key === "size" ? sort.dir : 1,
+        entryMeta,
+        folderBytes,
       );
-      files.sort(compare(sort.key, sort.dir, entryMeta, naturalFiles));
+      sortEntries(files, sort.key, sort.dir, entryMeta);
       return { items: [...folders, ...files], mode: "folder", fileCount: files.length };
     };
 
     if (folderId) return listFolder(folderId);
     const v = view ?? { kind: "all" as const };
     if (v.kind === "lost") return lost ? listFolder(lost.id) : { items: [], mode: "folder", fileCount: 0 };
+    if (
+      (v.kind === "deleted" && viewCounts.deleted === 0) ||
+      (v.kind === "carved" && viewCounts.carved === 0) ||
+      (v.kind === "checkpoints" && viewCounts.checkpoints === 0)
+    ) {
+      return { items: [], mode: "view", fileCount: 0 };
+    }
 
     const items: FsEntry[] = [];
     const active = filtersActive(filters);
@@ -411,10 +469,9 @@ export function useListing(): ListingResult {
       if (active && !matches(e, entryMeta.get(e.id), ctx)) continue;
       items.push(e);
     }
-    const natural = items.length <= NATURAL_SORT_LIMIT;
-    items.sort(compare(sort.key, sort.dir, entryMeta, natural));
+    sortEntries(items, sort.key, sort.dir, entryMeta);
     return { items, mode: "view", fileCount: items.length };
-  }, [rev, entries, children, entryMeta, folderBytes, view, folderId, filters, sort, foldDuplicates, dupIndex]);
+  }, [rev, entries, children, entryMeta, folderBytes, viewCounts, view, folderId, filters, sort, foldDuplicates, dupIndex]);
 }
 
 export function useViewCounts(): ViewCounts {

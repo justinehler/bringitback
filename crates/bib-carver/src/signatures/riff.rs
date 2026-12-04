@@ -61,6 +61,10 @@ impl Detector for WebP {
         &[FileCategory::Photo]
     }
 
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 30 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP"
+    }
+
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
         if head.len() < 30 || &head[..4] != b"RIFF" || &head[8..12] != b"WEBP" {
             return None;
@@ -95,6 +99,14 @@ impl Detector for Avi {
 
     fn categories(&self) -> &'static [FileCategory] {
         &[FileCategory::Video]
+    }
+
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 24
+            && &head[..4] == b"RIFF"
+            && &head[8..12] == b"AVI "
+            && &head[12..16] == b"LIST"
+            && &head[20..24] == b"hdrl"
     }
 
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
@@ -148,6 +160,12 @@ impl Detector for Wav {
 
     fn categories(&self) -> &'static [FileCategory] {
         &[FileCategory::Audio]
+    }
+
+    fn probe(&self, head: &[u8]) -> bool {
+        head.len() >= 36
+            && &head[8..12] == b"WAVE"
+            && (&head[..4] == b"RIFF" || &head[..4] == b"RF64")
     }
 
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {

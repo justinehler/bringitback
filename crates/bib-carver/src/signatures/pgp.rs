@@ -304,16 +304,69 @@ fn armor(src: &mut Src<'_>, head: &[u8]) -> Option<Detection> {
     format.validated(end, Confidence::High)
 }
 
+fn header_from_slice(head: &[u8]) -> Option<Header> {
+    let b = *head.first()?;
+    if b & 0x80 == 0 {
+        return None;
+    }
+    if b & 0x40 != 0 {
+        let tag = b & 0x3F;
+        let b0 = u64::from(*head.get(1)?);
+        let (n, len, partial) = match b0 {
+            0..=191 => (1, b0, false),
+            192..=223 => (2, ((b0 - 192) << 8) + u64::from(*head.get(2)?) + 192, false),
+            255 => {
+                let s = head.get(2..6)?;
+                (
+                    5,
+                    u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])),
+                    false,
+                )
+            }
+            _ => (1, 1u64 << (b0 & 0x1F), true),
+        };
+        if partial && !matches!(tag, 8 | 9 | 11 | 18 | 20) {
+            return None;
+        }
+        Some(Header {
+            tag,
+            hlen: 1 + n,
+            len: Some(len),
+            partial,
+        })
+    } else {
+        let tag = (b >> 2) & 0x0F;
+        let (n, len) = match b & 3 {
+            0 => (1, u64::from(*head.get(1)?)),
+            1 => {
+                let s = head.get(1..3)?;
+                (2, u64::from(u16::from_be_bytes([s[0], s[1]])))
+            }
+            2 => {
+                let s = head.get(1..5)?;
+                (4, u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])))
+            }
+            _ => (0, u64::MAX),
+        };
+        Some(Header {
+            tag,
+            hlen: 1 + n,
+            len: (n > 0).then_some(len),
+            partial: false,
+        })
+    }
+}
+
 impl Detector for Pgp {
     fn kind(&self) -> SignatureKind {
         SignatureKind::Pgp
     }
 
     fn lead(&self) -> Lead<'_> {
-        // Twenty possible first bytes: probed only at block boundaries (see
+        // Twenty possible first bytes, probed only at block boundaries (see
         // `aligned_only`) so unaligned scans stay fast. OpenPGP files start
         // on a block like any other file.
-        Lead::Any
+        Lead::Bytes(LEADS)
     }
 
     fn aligned_only(&self) -> bool {
@@ -321,7 +374,29 @@ impl Detector for Pgp {
     }
 
     fn probe(&self, head: &[u8]) -> bool {
-        head.first().is_some_and(|b| LEADS.contains(b))
+        let Some(&b0) = head.first() else {
+            return false;
+        };
+        if !LEADS.contains(&b0) {
+            return false;
+        }
+        if b0 == b'-' {
+            return head.starts_with(b"-----BEGIN PGP ");
+        }
+        let Some(first) = header_from_slice(head) else {
+            return false;
+        };
+        if !matches!(first.tag, 1 | 2 | 3 | 5 | 6) || first.partial {
+            return false;
+        }
+        let Some(len) = first.len else {
+            return false;
+        };
+        if !(4..=max_first_len(first.tag)).contains(&len) {
+            return false;
+        }
+        head.get(first.hlen as usize..)
+            .is_some_and(|q| quick_valid(first.tag, q))
     }
 
     fn categories(&self) -> &'static [FileCategory] {

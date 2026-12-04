@@ -458,17 +458,63 @@ impl BTree {
             match node.desc.kind {
                 KIND_LEAF => break n,
                 KIND_INDEX => {
-                    let mut child = None;
-                    for i in 0..node.len() {
-                        let Some((k, d)) = node.record(i).and_then(|r| split_record(r, fixed))
-                        else {
-                            continue;
-                        };
-                        if child.is_some() && cmp(k) != Ordering::Less {
-                            break;
+                    let count = node.len();
+                    let child = if count >= 8 {
+                        // Binary search for the last record whose key is `< target`
+                        // (falling back to linear scan if any record is malformed).
+                        let mut lo = 0usize;
+                        let mut hi = count;
+                        let mut ok = true;
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            match node.record(mid).and_then(|r| split_record(r, fixed)) {
+                                Some((k, _)) => {
+                                    if cmp(k) == Ordering::Less {
+                                        lo = mid + 1;
+                                    } else {
+                                        hi = mid;
+                                    }
+                                }
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
                         }
-                        child = be32(d, 0).or(child);
-                    }
+                        if ok {
+                            let idx = lo.saturating_sub(1);
+                            node.record(idx)
+                                .and_then(|r| split_record(r, fixed))
+                                .and_then(|(_, d)| be32(d, 0))
+                        } else {
+                            let mut c = None;
+                            for i in 0..count {
+                                let Some((k, d)) =
+                                    node.record(i).and_then(|r| split_record(r, fixed))
+                                else {
+                                    continue;
+                                };
+                                if c.is_some() && cmp(k) != Ordering::Less {
+                                    break;
+                                }
+                                c = be32(d, 0).or(c);
+                            }
+                            c
+                        }
+                    } else {
+                        let mut c = None;
+                        for i in 0..count {
+                            let Some((k, d)) = node.record(i).and_then(|r| split_record(r, fixed))
+                            else {
+                                continue;
+                            };
+                            if c.is_some() && cmp(k) != Ordering::Less {
+                                break;
+                            }
+                            c = be32(d, 0).or(c);
+                        }
+                        c
+                    };
                     n = child.ok_or_else(|| corrupt(format!("index node {n} is empty")))?;
                 }
                 k => return Err(corrupt(format!("node {n} of kind {k} inside the tree"))),

@@ -25,9 +25,10 @@ pub fn read_from_extents(
     let Some(buf) = buf.get_mut(..total) else {
         return Ok(0);
     };
-    buf.fill(0);
     // First extent that ends after `offset`.
     let first = extents.partition_point(|e| e.logical_end() <= offset);
+    let mut covered = 0usize;
+    let mut pending: Option<(usize, usize, u64)> = None;
     for e in extents.get(first..).unwrap_or_default() {
         if e.logical_offset >= end {
             break;
@@ -46,13 +47,39 @@ pub fn read_from_extents(
         ) else {
             continue;
         };
-        let Some(dst) = buf.get_mut(dst_start..dst_end) else {
+        if dst_end > total || dst_start >= dst_end {
             continue;
-        };
+        }
         let src = phys
             .checked_add(start - e.logical_offset)
             .ok_or_else(|| bib_io::invalid_input("extent offset overflows"))?;
-        dev.read_exact_at(src, dst)?;
+        if let Some((p_start, p_end, p_src)) = pending {
+            if dst_start == p_end && p_src.checked_add((p_end - p_start) as u64) == Some(src) {
+                pending = Some((p_start, dst_end, p_src));
+                covered = covered.max(dst_end);
+                continue;
+            }
+            if let Some(dst) = buf.get_mut(p_start..p_end) {
+                dev.read_exact_at(p_src, dst)?;
+            }
+        }
+        if dst_start > covered {
+            if let Some(gap) = buf.get_mut(covered..dst_start) {
+                gap.fill(0);
+            }
+        }
+        pending = Some((dst_start, dst_end, src));
+        covered = covered.max(dst_end);
+    }
+    if let Some((p_start, p_end, p_src)) = pending {
+        if let Some(dst) = buf.get_mut(p_start..p_end) {
+            dev.read_exact_at(p_src, dst)?;
+        }
+    }
+    if covered < total {
+        if let Some(tail) = buf.get_mut(covered..total) {
+            tail.fill(0);
+        }
     }
     Ok(total)
 }
@@ -60,6 +87,8 @@ pub fn read_from_extents(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use bib_io::MemoryBlockDevice;
 
@@ -102,5 +131,58 @@ mod tests {
             read_from_extents(&dev, &extents, 28, 28, &mut small).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn coalesces_physically_contiguous_extents() {
+        struct CountingDev {
+            inner: MemoryBlockDevice,
+            reads: AtomicUsize,
+        }
+        impl BlockDevice for CountingDev {
+            fn len(&self) -> u64 {
+                self.inner.len()
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_at(offset, buf)
+            }
+        }
+        let disk: Vec<u8> = (0..=255u8).cycle().take(8192).collect();
+        let dev = CountingDev {
+            inner: MemoryBlockDevice::new(disk.clone()),
+            reads: AtomicUsize::new(0),
+        };
+        let extents = [
+            ExtentRun {
+                logical_offset: 0,
+                phys_offset: Some(512),
+                len: 100,
+            },
+            ExtentRun {
+                logical_offset: 100,
+                phys_offset: Some(612),
+                len: 200,
+            },
+            ExtentRun {
+                logical_offset: 300,
+                phys_offset: Some(812),
+                len: 300,
+            },
+            // Non-contiguous jump after a hole.
+            ExtentRun {
+                logical_offset: 700,
+                phys_offset: Some(2048),
+                len: 100,
+            },
+        ];
+        let mut buf = [0xAAu8; 900];
+        let n = read_from_extents(&dev, &extents, 900, 0, &mut buf).unwrap();
+        assert_eq!(n, 900);
+        assert_eq!(dev.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(&buf[..600], &disk[512..1112]);
+        assert!(buf[600..700].iter().all(|&b| b == 0));
+        assert_eq!(&buf[700..800], &disk[2048..2148]);
+        assert!(buf[800..900].iter().all(|&b| b == 0));
     }
 }
