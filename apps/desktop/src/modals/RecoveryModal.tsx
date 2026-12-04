@@ -1,11 +1,34 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CheckCircle2, FolderOpen, HardDrive, OctagonAlert, ShieldAlert, AlertTriangle } from "lucide-react";
-import { bridge, type ConflictStrategy, type DestinationCheck, type DestinationInfo, type RecoveryProgress, type Unsubscribe } from "@/api/bridge";
-import { Button, Callout, Modal, ProgressBar, Segmented, Spinner, Switch, cx } from "@/components/ui";
+import { CheckCircle2, Film, FolderOpen, HardDrive, Minimize2, OctagonAlert, ShieldAlert, AlertTriangle, X } from "lucide-react";
+import { bridge, type ConflictStrategy, type DestinationCheck, type DestinationInfo, type RecoveryProgress } from "@/api/bridge";
+import { cancelRecoveryJob, enqueueRecoveryJob, minimizeRecoveryJob, releaseRecoveryJob, takePendingModalJob, useRecoveryJobs } from "@/components/RecoveryTray";
+import { Button, Callout, IconButton, Modal, ProgressBar, Segmented, Spinner, Switch, Tag, cx } from "@/components/ui";
 import { formatBytes, formatCount } from "@/lib/format";
 import { revealLabel } from "@/lib/platform";
 import { descendantFiles } from "@/state/derived";
 import { useApp } from "@/state/store";
+
+const LAST_DEST_KEY = "bib.lastRecoveryDest";
+const VIDEO_RE = /\.(mp4|mov|m4v)$/i;
+
+function readLastDest(): string | null {
+  try {
+    return localStorage.getItem(LAST_DEST_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveLastDest(path: string) {
+  try {
+    localStorage.setItem(LAST_DEST_KEY, path);
+  } catch {
+    /* storage unavailable: the folder just won't be remembered */
+  }
+}
+
+const usable = (d: DestinationCheck) => d.writable && !d.sameDevice;
+const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
 
 export function RecoveryModal() {
   const open = useApp((s) => s.recoveryOpen);
@@ -22,17 +45,26 @@ export function RecoveryModal() {
 
   const [suggested, setSuggested] = useState<DestinationInfo[]>([]);
   const [dest, setDest] = useState<DestinationCheck | null>(null);
+  const [lastDest, setLastDest] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [conflict, setConflict] = useState<ConflictStrategy>("keepBoth");
   const [hierarchy, setHierarchy] = useState(true);
   const [timestamps, setTimestamps] = useState(true);
   const [includePartial, setIncludePartial] = useState(true);
   const [writeManifest, setWriteManifest] = useState(true);
-  const [progress, setProgress] = useState<RecoveryProgress | null>(null);
+  const [repairMedia, setRepairMedia] = useState(false);
+  const [referencePath, setReferencePath] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
-  const unsub = useRef<Unsubscribe | null>(null);
-  const submittedRef = useRef<Array<{ id: string; name: string }>>([]);
-  const deselectedJobRef = useRef<string | null>(null);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const job = useRecoveryJobs((s) => (jobId ? (s.jobs.find((j) => j.jobId === jobId) ?? null) : null));
+  const progress = job?.progress ?? null;
+
+  // Refs so the close handler always sees the job this modal is showing.
+  const jobRef = useRef<string | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  // Bumped whenever the user picks a folder, so a slow "last used" check can't override it.
+  const pickSeq = useRef(0);
 
   const files = useMemo(() => {
     void rev;
@@ -78,19 +110,42 @@ export function RecoveryModal() {
     return { bytes, intact, partial, overwritten, recoverable: intact + (includePartial ? partial : 0) };
   }, [files, includePartial]);
 
+  const hasVideo = useMemo(() => files.some((f) => f.health !== "overwritten" && VIDEO_RE.test(f.name)), [files]);
+
   useEffect(() => {
     if (!open) return;
     let live = true;
-    setProgress(null);
+    const pending = takePendingModalJob();
+    jobRef.current = pending;
+    setJobId(pending);
     setDest(null);
     void bridge()
       .suggestedDestinations()
       .then((d) => live && setSuggested(d))
       .catch(() => undefined);
+
+    // Pre-select the folder used last time, when it's still a safe place to write.
+    const last = readLastDest();
+    setLastDest(last);
+    const sessionId = useApp.getState().session?.id;
+    if (!pending && last && sessionId) {
+      const seq = pickSeq.current;
+      setChecking(true);
+      void bridge()
+        .checkDestination(last, sessionId)
+        .then((c) => {
+          if (live && seq === pickSeq.current && usable(c)) setDest(c);
+        })
+        .catch(() => undefined)
+        .finally(() => live && seq === pickSeq.current && setChecking(false));
+    }
+
     return () => {
       live = false;
-      unsub.current?.();
-      unsub.current = null;
+      // Closing never stops a recovery: a running job moves to the tray, a finished one is cleared.
+      const id = jobRef.current;
+      jobRef.current = null;
+      if (id) releaseRecoveryJob(id);
     };
   }, [open]);
 
@@ -98,19 +153,46 @@ export function RecoveryModal() {
 
   const choose = async (d: DestinationInfo | null) => {
     if (!d || !session) return;
+    const seq = ++pickSeq.current;
     setChecking(true);
     try {
-      setDest(await bridge().checkDestination(d.path, session.id));
+      const c = await bridge().checkDestination(d.path, session.id);
+      if (seq !== pickSeq.current) return;
+      setDest(c);
+      if (usable(c)) {
+        saveLastDest(c.path);
+        setLastDest(c.path);
+      }
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     } finally {
-      setChecking(false);
+      if (seq === pickSeq.current) setChecking(false);
     }
   };
 
   const pick = async () => {
     try {
       await choose(await bridge().pickDestination());
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const pickReference = async () => {
+    try {
+      if (bridge().mode === "tauri") {
+        const dialog = await import("@tauri-apps/plugin-dialog");
+        const chosen = await dialog.open({
+          title: "Choose a healthy video from the same camera",
+          multiple: false,
+          directory: false,
+          filters: [{ name: "Videos", extensions: ["mp4", "MP4", "mov", "MOV", "m4v", "M4V"] }],
+        });
+        if (typeof chosen === "string") setReferencePath(chosen);
+      } else {
+        // Demo mode has no real file system to browse.
+        setReferencePath("/Users/alex/Movies/Camera/GX010042.MP4");
+      }
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -124,53 +206,33 @@ export function RecoveryModal() {
     setStarting(true);
     try {
       const recoverFiles = files.filter((f) => f.health !== "overwritten" && (includePartial || f.health !== "partial"));
-      const recoverIds = recoverFiles.map((f) => f.id);
-      submittedRef.current = recoverFiles.map((f) => ({ id: f.id, name: f.name }));
-      deselectedJobRef.current = null;
-      const jobId = await bridge().startRecovery({
-        sessionId: session.id,
-        entryIds: recoverIds,
-        destination: dest.path,
-        conflict,
-        preserveHierarchy: hierarchy,
-        preserveTimestamps: timestamps,
-        includePartial,
-        writeManifest,
-      });
-      unsub.current?.();
-      unsub.current = await bridge().onRecoveryProgress(jobId, (next) => {
-        if (next.state === "done" && deselectedJobRef.current !== next.jobId) {
-          deselectedJobRef.current = next.jobId;
-          const failedNames = new Set(next.failed.map((f) => f.name));
-          const toClear = submittedRef.current.filter((f) => !failedNames.has(f.name)).map((f) => f.id);
-          if (toClear.length > 0) {
-            useApp.getState().toggleSelect(toClear, false);
-          }
-        }
-        setProgress((prev) => {
-          if (prev && prev.jobId === next.jobId && prev.state !== "running" && next.state === "running") {
-            return prev;
-          }
-          return next;
-        });
-      });
-      const initial: RecoveryProgress = {
-        jobId,
-        state: "running",
-        filesDone: 0,
-        filesTotal: recoverIds.length,
-        bytesDone: 0,
+      saveLastDest(dest.path);
+      setLastDest(dest.path);
+      const id = await enqueueRecoveryJob({
+        plan: {
+          sessionId: session.id,
+          entryIds: recoverFiles.map((f) => f.id),
+          destination: dest.path,
+          conflict,
+          preserveHierarchy: hierarchy,
+          preserveTimestamps: timestamps,
+          includePartial,
+          writeManifest,
+          repairMedia,
+          referenceVideoPath: repairMedia && hasVideo ? referencePath : null,
+        },
+        files: recoverFiles.map((f) => ({ id: f.id, name: f.name })),
         bytesTotal: stats.bytes,
-        currentFile: null,
-        recovered: 0,
-        partial: 0,
-        skipped: 0,
-        failed: [],
-        destination: dest.path,
-        repaired: 0,
-      };
-      // Never overwrite a real progress/done event that already arrived before this line ran.
-      setProgress((prev) => prev ?? initial);
+        label: `${formatCount(recoverFiles.length)} ${recoverFiles.length === 1 ? "file" : "files"}, ${formatBytes(stats.bytes)}`,
+        destinationLabel: dest.label && dest.label !== dest.path ? dest.label : baseName(dest.path),
+      });
+      if (openRef.current) {
+        jobRef.current = id;
+        setJobId(id);
+      } else {
+        // The modal was closed (e.g. the scan was closed) while the job was starting.
+        releaseRecoveryJob(id);
+      }
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     } finally {
@@ -180,19 +242,10 @@ export function RecoveryModal() {
 
   const running = progress?.state === "running";
   const done = progress && progress.state !== "running";
-  const close = () => {
-    if (running) return;
+  const close = () => setOpen(false);
+  const runInBackground = () => {
+    if (jobId) minimizeRecoveryJob(jobId);
     setOpen(false);
-  };
-
-  const cancel = async () => {
-    if (!progress) return;
-    try {
-      await bridge().cancelRecovery(progress.jobId);
-    } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error");
-    }
-    setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
   };
 
   const title = done
@@ -205,11 +258,13 @@ export function RecoveryModal() {
       ? "Recovering files…"
       : `Recover ${formatCount(files.length)} ${files.length === 1 ? "file" : "files"}, ${formatBytes(stats.bytes)}`;
 
+  const showPath = dest && !suggested.some((s) => s.path === dest.path);
+
   return (
     <Modal
       open={open}
       onClose={close}
-      dismissable={!running}
+      dismissable={!starting}
       width={560}
       title={title}
       icon={done && progress.state === "done" ? <CheckCircle2 size={16} className="text-intact" /> : undefined}
@@ -226,15 +281,22 @@ export function RecoveryModal() {
             >
               {revealLabel}
             </Button>
-            <Button variant="primary" onClick={() => setOpen(false)}>
+            <Button variant="primary" onClick={close}>
               Done
             </Button>
           </>
         ) : running ? (
-          <Button onClick={() => void cancel()}>Stop recovery</Button>
+          <>
+            <Button variant="ghost" onClick={() => jobId && void cancelRecoveryJob(jobId)}>
+              Stop recovery
+            </Button>
+            <Button variant="primary" icon={<Minimize2 size={14} />} onClick={runInBackground} data-autofocus>
+              Run in background
+            </Button>
+          </>
         ) : (
           <>
-            <Button variant="ghost" onClick={close}>
+            <Button variant="ghost" onClick={close} disabled={starting}>
               Cancel
             </Button>
             <Button variant="primary" className="!bg-brand hover:!bg-brand-hover disabled:!bg-line-strong" disabled={blocked || starting} onClick={() => void start()} icon={starting ? <Spinner size={13} /> : undefined}>
@@ -274,7 +336,10 @@ export function RecoveryModal() {
                       <span className={cx("flex size-4 items-center justify-center rounded-full border", sel ? "border-accent" : "border-line-strong")}>{sel && <span className="size-2 rounded-full bg-accent" />}</span>
                       <HardDrive size={15} className="text-subtle" />
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[12.5px]">{d.label}</span>
+                        <span className="flex items-center gap-1.5">
+                          <span className="truncate text-[12.5px]">{d.label}</span>
+                          {d.path === lastDest && <Tag tone="accent">Last used</Tag>}
+                        </span>
                         <span className="block truncate text-[11px] text-subtle">
                           {d.deviceName}
                           {same && <span className="ml-1.5 text-overwritten">same drive as the scan</span>}
@@ -286,15 +351,18 @@ export function RecoveryModal() {
                 })}
               </div>
             )}
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <Button icon={<FolderOpen size={14} />} onClick={() => void pick()}>
-                Choose folder…
+                {showPath ? "Change folder…" : "Choose folder…"}
               </Button>
               {checking && <Spinner size={13} />}
-              {dest && !suggested.some((s) => s.path === dest.path) && (
-                <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={dest.path}>
-                  {dest.path}
-                </span>
+              {showPath && (
+                <>
+                  <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={dest.path}>
+                    {dest.path}
+                  </span>
+                  {dest.path === lastDest && <Tag tone="accent">Last used</Tag>}
+                </>
               )}
             </div>
 
@@ -334,6 +402,37 @@ export function RecoveryModal() {
             <Switch checked={timestamps} onChange={setTimestamps} label="Keep original dates" />
             <Switch checked={includePartial} onChange={setIncludePartial} label="Include partial files" />
             <Switch checked={writeManifest} onChange={setWriteManifest} label="Write SHA-256 manifest" description="Saves checksums and a recovery report in the output folder." />
+            <Switch
+              checked={repairMedia}
+              onChange={setRepairMedia}
+              label="Attempt best-effort repair on damaged photos & videos"
+              description="Damaged JPEGs and camera videos get a fixed copy saved next to them (name.repaired.ext); the recovered original is never changed."
+            />
+            {repairMedia && hasVideo && (
+              <div className="flex flex-col gap-2 rounded-[9px] border border-line bg-sunken/60 px-3 py-2.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[12.5px] text-fg">
+                      Reference clip from same camera <span className="text-subtle">(optional)</span>
+                    </div>
+                    <div className="mt-0.5 text-[11.5px] leading-snug text-muted">A healthy video shot on the same camera helps rebuild truncated MP4s.</div>
+                  </div>
+                  <Button size="sm" icon={<Film size={13} />} onClick={() => void pickReference()}>
+                    {referencePath ? "Change…" : "Choose…"}
+                  </Button>
+                </div>
+                {referencePath && (
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted" title={referencePath}>
+                      {referencePath}
+                    </span>
+                    <IconButton size="sm" label="Remove reference clip" onClick={() => setReferencePath(null)}>
+                      <X size={13} />
+                    </IconButton>
+                  </div>
+                )}
+              </div>
+            )}
           </section>
         </div>
       )}
@@ -373,6 +472,11 @@ function ProgressView({ p }: { p: RecoveryProgress }) {
           </div>
           <Stat label="Failed" value={p.failed.length} tone="overwritten" />
         </div>
+        {p.repaired > 0 && (
+          <p className="-mt-1 text-[12px] text-muted">
+            Repaired {formatCount(p.repaired)} damaged {p.repaired === 1 ? "photo or video" : "photos and videos"}. Look for files ending in <span className="font-mono text-[11.5px]">.repaired</span>.
+          </p>
+        )}
         {p.failed.length > 0 && (
           <div className="scroll-quiet max-h-32 overflow-y-auto rounded-[8px] border border-line">
             {p.failed.map((f, i) => (
@@ -398,6 +502,7 @@ function ProgressView({ p }: { p: RecoveryProgress }) {
         </span>
       </div>
       <div className="truncate text-[12px] text-subtle">{p.currentFile ?? "Preparing…"}</div>
+      <p className="mt-1 text-[12px] leading-snug text-muted">You can keep browsing while this runs. Choose Run in background and progress moves to the corner of the window.</p>
     </div>
   );
 }

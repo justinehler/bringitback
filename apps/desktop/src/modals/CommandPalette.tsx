@@ -1,11 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, Copy, Disc3, FolderOpen, LayoutGrid, Monitor, Moon, PanelRightOpen, RotateCcw, Save, ScanSearch, Search, Sun, Trash2 } from "lucide-react";
+import { ArrowLeft, Binary, Clapperboard, Copy, Disc3, FileCode2, FileDown, Files, FolderOpen, Layers, LayoutGrid, ListRestart, Monitor, Moon, PanelRightOpen, RefreshCw, RotateCcw, Save, ScanSearch, Search, Settings, Sun, Trash2 } from "lucide-react";
 import { DeviceIcon, EntryIcon } from "@/components/common";
+import { useRecoveryJobs } from "@/components/RecoveryTray";
 import { HealthBadge, Kbd, cx } from "@/components/ui";
+import { openSettings } from "@/modals/SettingsModal";
 import { FS_LABEL, formatBytes } from "@/lib/format";
 import { displayPath } from "@/state/derived";
 import { loadSavedScan, openDiskImage, saveCurrentSession } from "@/state/actions";
 import { useApp } from "@/state/store";
+
+/** Power tools live in their own panels; they listen for this event. */
+const openTool = (tool: "partitions" | "raid" | "raw-search" | "video-rebuild" | "duplicates" | "custom-rules") =>
+  window.dispatchEvent(new CustomEvent("bib:open-tool", { detail: tool }));
 
 interface Item {
   id: string;
@@ -127,6 +133,7 @@ function usePaletteItems(q: string, close: () => void): Item[] {
   const entries = useApp((s) => s.entries);
   const entryMeta = useApp((s) => s.entryMeta);
   const rev = useApp((s) => s.rev);
+  const trayJobs = useRecoveryJobs((s) => s.jobs.filter((j) => j.minimized).length);
 
   return useMemo(() => {
     void rev;
@@ -151,11 +158,27 @@ function usePaletteItems(q: string, close: () => void): Item[] {
     actions.push({ id: "image", group: "Actions", label: "Open disk image", icon: <Disc3 size={15} />, run: run(() => void openDiskImage()) });
     actions.push({ id: "load", group: "Actions", label: "Load saved scan", icon: <FolderOpen size={15} />, run: run(() => void loadSavedScan()) });
     actions.push({ id: "imager", group: "Actions", label: "Create disk image", icon: <Copy size={15} />, run: run(() => st.setImagerOpen(true)) });
+    if (trayJobs > 0)
+      actions.push({ id: "recovery-tray", group: "Actions", label: "Show background recovery", icon: <RotateCcw size={15} />, run: run(() => useRecoveryJobs.getState().setCollapsed(false)) });
+
+    if (ws) {
+      actions.push({ id: "tool-raw-search", group: "Tools", label: "Search raw disk bytes…", icon: <Binary size={15} />, run: run(() => openTool("raw-search")) });
+      actions.push({ id: "tool-video-rebuild", group: "Tools", label: "Rebuild fragmented camera videos…", icon: <Clapperboard size={15} />, run: run(() => openTool("video-rebuild")) });
+      actions.push({ id: "tool-duplicates", group: "Tools", label: "Find duplicate files…", icon: <Files size={15} />, run: run(() => openTool("duplicates")) });
+      actions.push({ id: "tool-custom-rules", group: "Tools", label: "Edit custom carving rules…", icon: <FileCode2 size={15} />, run: run(() => openTool("custom-rules")) });
+    } else {
+      actions.push({ id: "tool-partitions", group: "Tools", label: "Find lost partitions…", icon: <ListRestart size={15} />, run: run(() => openTool("partitions")) });
+      actions.push({ id: "tool-raid", group: "Tools", label: "Assemble software RAID / LVM…", icon: <Layers size={15} />, run: run(() => openTool("raid")) });
+    }
+
+    actions.push({ id: "settings", group: "App", label: "Settings & Updates", icon: <Settings size={15} />, run: run(() => openSettings()) });
+    actions.push({ id: "check-updates", group: "App", label: "Check for updates", icon: <RefreshCw size={15} />, run: run(() => openSettings("check-updates")) });
+    actions.push({ id: "diagnostics", group: "App", label: "Export diagnostic report", icon: <FileDown size={15} />, run: run(() => openSettings("export-diagnostics")) });
     for (const t of ["system", "light", "dark"] as const) {
       if (t !== theme)
         actions.push({
           id: `theme-${t}`,
-          group: "Actions",
+          group: "App",
           label: t === "system" ? "Theme: match system" : t === "light" ? "Theme: light" : "Theme: dark",
           icon: t === "system" ? <Monitor size={15} /> : t === "light" ? <Sun size={15} /> : <Moon size={15} />,
           run: run(() => st.setTheme(t)),
@@ -218,7 +241,7 @@ function usePaletteItems(q: string, close: () => void): Item[] {
       out.push({ id: "hint", group: "Scan a drive", label: "Type a drive or volume name", icon: <ScanSearch size={15} />, run: () => inputFocus() });
     }
     return out;
-  }, [q, screen, hasSession, layout, inspectorEnabled, selectionSize, theme, devices, entries, entryMeta, rev, close]);
+  }, [q, screen, hasSession, layout, inspectorEnabled, selectionSize, theme, devices, entries, entryMeta, rev, close, trayJobs]);
 }
 
 function inputFocus() {

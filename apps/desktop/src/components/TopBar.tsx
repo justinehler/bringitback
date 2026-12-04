@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, ChevronLeft, CirclePause, CircleStop, LayoutGrid, List, Monitor, Moon, PanelRight, PanelRightOpen, Pause, Play, Save, Search, Square, Sun } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronLeft, CirclePause, CircleStop, LayoutGrid, List, Monitor, Moon, PanelRight, PanelRightOpen, Pause, Play, Save, Search, Settings, Square, Sun } from "lucide-react";
 import { bridge, type ScanSession } from "@/api/bridge";
 import { useApp, type ThemePref } from "@/state/store";
 import { useSelectionSummary } from "@/state/derived";
@@ -6,6 +6,7 @@ import { saveCurrentSession } from "@/state/actions";
 import { MOD } from "@/lib/platform";
 import { formatBytes, formatCount, formatDuration, formatRate } from "@/lib/format";
 import { LogoMarkAdaptive } from "./common";
+import { RecoveryTrayPill } from "./RecoveryTray";
 import { Button, FsPill, IconButton, Kbd, Segmented, Spinner, Tag, cx } from "./ui";
 
 const NEXT_THEME: Record<ThemePref, ThemePref> = { system: "light", light: "dark", dark: "system" };
@@ -104,8 +105,12 @@ export function TopBar() {
             </IconButton>
           </>
         )}
+        <RecoveryTrayPill />
         <IconButton label={THEME_LABEL[theme]} onClick={() => setTheme(NEXT_THEME[theme])}>
           <ThemeIcon size={16} />
+        </IconButton>
+        <IconButton label="Settings & updates" onClick={() => window.dispatchEvent(new CustomEvent("bib:open-settings"))}>
+          <Settings size={16} />
         </IconButton>
         {inWorkspace && (
           <Button
