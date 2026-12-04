@@ -135,17 +135,22 @@ dependencies = [
 name = "bib-cli"
 version = "0.0.3"
 dependencies = [
+ "aes",
  "apfs-testgen",
  "bib-carver",
+ "bib-crypto",
  "bib-engine",
  "bib-fs",
  "bib-io",
  "bib-partitions",
+ "bib-raid",
  "clap",
+ "pbkdf2",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

@@ -100,6 +100,60 @@ pub fn percent(done: u64, total: u64) -> String {
     }
 }
 
+/// A transfer rate, e.g. `12.3 MiB/s`, or `-` when unknown.
+pub fn rate(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        "-".into()
+    } else {
+        format!("{}/s", bytes(bytes_per_sec))
+    }
+}
+
+/// Shortens `s` to at most `max` characters, ending in `…` when cut.
+pub fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Parses a byte size: `4096`, `0x1000`, `64K`, `64KiB`, `1.5M`, `2G` (binary units).
+pub fn parse_size(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let bad = || format!("invalid size {s:?} (examples: 4096, 64K, 1M, 2GiB)");
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).map_err(|_| bad());
+    }
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let unit = unit.trim().to_ascii_lowercase();
+    let mult: u64 = match unit.trim_end_matches("ib").trim_end_matches('b') {
+        "" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        "t" => 1 << 40,
+        "s" if unit == "s" => 512,
+        _ => return Err(bad()),
+    };
+    if num.is_empty() {
+        return Err(bad());
+    }
+    if let Ok(n) = num.parse::<u64>() {
+        return n.checked_mul(mult).ok_or_else(bad);
+    }
+    let f: f64 = num.parse().map_err(|_| bad())?;
+    let v = f * mult as f64;
+    if !v.is_finite() || v < 0.0 || v > u64::MAX as f64 {
+        return Err(bad());
+    }
+    Ok(v.round() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +168,22 @@ mod tests {
         assert_eq!(date(Some(951_782_400_000 + 3_723_000)), "2000-02-29 01:02");
         assert_eq!(date(None), "-");
         assert_eq!(percent(1, 4), " 25.0%");
+        assert_eq!(ellipsize("abcdef", 4), "abc…");
+        assert_eq!(ellipsize("abc", 4), "abc");
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("4096"), Ok(4096));
+        assert_eq!(parse_size("0x1000"), Ok(4096));
+        assert_eq!(parse_size("64K"), Ok(65_536));
+        assert_eq!(parse_size("64KiB"), Ok(65_536));
+        assert_eq!(parse_size("64kb"), Ok(65_536));
+        assert_eq!(parse_size("1.5M"), Ok(1_572_864));
+        assert_eq!(parse_size("2G"), Ok(2 << 30));
+        assert_eq!(parse_size("8s"), Ok(4096));
+        assert!(parse_size("").is_err());
+        assert!(parse_size("12q").is_err());
+        assert!(parse_size("K").is_err());
     }
 }

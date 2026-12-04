@@ -13,7 +13,14 @@
     clippy::unimplemented
 )]
 
+mod crypto;
+mod dedup;
 mod fmt;
+mod imaging;
+mod partitions;
+mod raid;
+mod repair;
+mod sessions;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,16 +34,15 @@ use bib_engine::verify::verify_deleted;
 use bib_engine::{
     default_registry, export_entries, ConflictPolicy, EngineError, EngineEvent, EntryCategory,
     ExportOptions, RecoveryContext, ScanConfig, ScanMode, ScanSession, ScanStatus, Scanner,
-    SessionEntry, SessionFilter, SortKey, Source, TargetChoice, UnlockCredentials,
+    SessionEntry, SessionFilter, SortKey, Source, SourceInfo, TargetChoice, UnlockCredentials,
 };
 use bib_fs::{EntryKind, EntrySource, RecoveryHealth};
-use bib_io::{
-    read_smart_health, BusType, DeviceDescriptor, DiskImager, ImagingOptions, SmartHealth,
-    SmartStatus,
-};
+use bib_io::{read_smart_health, BusType, DeviceDescriptor, SmartHealth, SmartStatus};
 use bib_partitions::PartitionScheme;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+
+use crate::crypto::{ContainerReport, OpenedSource, Selection, UnlockArgs};
 
 #[derive(Parser)]
 #[command(
@@ -61,24 +67,32 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Show partitions, filesystems, encryption and checkpoints
-    Inspect {
-        /// Disk image or device
-        source: PathBuf,
-        /// JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    /// Show partitions, filesystems, encrypted containers and checkpoints
+    Inspect(InspectArgs),
+    /// Find lost or deleted partitions by their filesystem signatures
+    Partitions(partitions::PartitionsArgs),
+    /// Unlock a LUKS, BitLocker or VeraCrypt container and show (or image) its contents
+    Unlock(UnlockCmdArgs),
     /// Scan a drive or image and save the results to a session
     Scan(ScanArgs),
     /// List the contents of a saved session
     List(ListArgs),
     /// Recover files from a session (or scan a source and recover in one step)
     Recover(RecoverArgs),
-    /// Copy a drive to an image file, skipping unreadable sectors
-    Image(ImageArgs),
+    /// Copy a failing drive to an image with resumable multi-pass bad-sector rescue
+    Image(imaging::ImageArgs),
     /// Search raw disk bytes for UTF-8, UTF-16 or hex patterns
     Search(SearchArgs),
+    /// Software RAID, LVM, AppleRAID, Core Storage, LDM and Storage Spaces
+    #[command(subcommand)]
+    Raid(raid::RaidCmd),
+    /// Find byte-identical files in a saved session
+    Dedup(dedup::DedupArgs),
+    /// Repair a truncated JPEG or an unfinalized MP4/MOV video
+    Repair(repair::RepairArgs),
+    /// Recent and resumable scan sessions
+    #[command(subcommand)]
+    Sessions(sessions::SessionsCmd),
     /// Serve read-only device access over stdin/stdout (used by the desktop app)
     Helper {
         /// Required: the helper only ever runs read-only
@@ -113,28 +127,48 @@ impl From<ModeArg> for ScanMode {
     }
 }
 
-#[derive(Args, Clone)]
-struct UnlockArgs {
-    /// Volume password
-    #[arg(long, env = "BIB_PASSWORD", hide_env_values = true)]
-    password: Option<String>,
-    /// Recovery key
-    #[arg(long, env = "BIB_RECOVERY_KEY", hide_env_values = true)]
-    recovery_key: Option<String>,
+#[derive(Args)]
+struct InspectArgs {
+    /// Disk image or device
+    source: PathBuf,
+    /// Credentials to look inside encrypted containers
+    #[command(flatten)]
+    unlock: UnlockArgs,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
 }
 
-impl UnlockArgs {
-    fn credentials(&self) -> Option<UnlockCredentials> {
-        (self.password.is_some() || self.recovery_key.is_some()).then(|| UnlockCredentials {
-            password: self.password.clone(),
-            recovery_key: self.recovery_key.clone(),
-        })
-    }
+#[derive(Args)]
+struct UnlockCmdArgs {
+    /// Disk image or device
+    source: PathBuf,
+    /// Partition holding the container (default: auto-detect)
+    #[arg(long, short = 'p', conflicts_with = "whole")]
+    partition: Option<u32>,
+    /// The container is the whole device
+    #[arg(long)]
+    whole: bool,
+    #[command(flatten)]
+    unlock: UnlockArgs,
+    /// Write the decrypted volume to this raw image (contains plaintext: keep it safe)
+    #[arg(long, short = 'o')]
+    output: Option<PathBuf>,
+    /// Replace an existing --output file
+    #[arg(long, requires = "output")]
+    overwrite: bool,
+    /// Allow writing the image to the source drive (unsafe)
+    #[arg(long, requires = "output")]
+    allow_same_device: bool,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args, Clone)]
 struct TargetArgs {
-    /// Partition number to scan (default: the first with a filesystem)
+    /// Partition number to scan (default: the first with a filesystem). An encrypted
+    /// partition (LUKS, BitLocker, VeraCrypt) is unlocked and scanned inside
     #[arg(long, short = 'p', conflicts_with = "whole")]
     partition: Option<u32>,
     /// Scan the whole device instead of a partition
@@ -155,7 +189,17 @@ struct TargetArgs {
 }
 
 impl TargetArgs {
-    fn config(&self, creds: Option<UnlockCredentials>) -> CliResult<ScanConfig> {
+    fn selection(&self) -> Selection {
+        Selection::new(self.partition, self.whole)
+    }
+
+    /// The scan configuration; inside an unlocked container the partition choice was
+    /// used to find the container, so the plaintext is scanned automatically.
+    fn config(
+        &self,
+        creds: Option<UnlockCredentials>,
+        in_container: bool,
+    ) -> CliResult<ScanConfig> {
         let custom_rules = match &self.rules {
             Some(path) => {
                 let text = std::fs::read_to_string(path)?;
@@ -166,6 +210,7 @@ impl TargetArgs {
         };
         Ok(ScanConfig {
             target: match (self.partition, self.whole) {
+                _ if in_container => TargetChoice::Auto,
                 (Some(n), _) => TargetChoice::Partition(n),
                 (None, true) => TargetChoice::WholeDevice,
                 (None, false) => TargetChoice::Auto,
@@ -229,7 +274,7 @@ struct FilterArgs {
     duplicates: bool,
 }
 
-fn parse_category(s: &str) -> Result<EntryCategory, String> {
+pub(crate) fn parse_category(s: &str) -> Result<EntryCategory, String> {
     EntryCategory::parse(s).ok_or_else(|| format!("unknown category {s:?}"))
 }
 
@@ -325,29 +370,6 @@ struct RecoverArgs {
     json: bool,
 }
 
-#[derive(Args)]
-struct ImageArgs {
-    /// Device or image to copy
-    source: PathBuf,
-    /// Destination image file
-    dest: PathBuf,
-    /// Write a JSON map of unreadable ranges
-    #[arg(long)]
-    map: Option<PathBuf>,
-    /// Do not retry failed reads sector by sector (faster on dying drives)
-    #[arg(long)]
-    no_retry: bool,
-    /// Replace an existing destination file
-    #[arg(long)]
-    overwrite: bool,
-    /// Allow writing the image to the source drive (unsafe)
-    #[arg(long)]
-    allow_same_device: bool,
-    /// JSON output
-    #[arg(long)]
-    json: bool,
-}
-
 #[derive(Clone, Copy, ValueEnum)]
 enum SearchEncoding {
     Utf8,
@@ -379,18 +401,24 @@ struct SearchArgs {
     json: bool,
 }
 
-type CliResult<T = ExitCode> = Result<T, EngineError>;
+pub(crate) type CliResult<T = ExitCode> = Result<T, EngineError>;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.cmd {
         Cmd::Devices { smart, json } => devices(smart, json),
-        Cmd::Inspect { source, json } => inspect(&source, json),
+        Cmd::Inspect(a) => inspect(a),
+        Cmd::Partitions(a) => partitions::partitions(a),
+        Cmd::Unlock(a) => unlock_cmd(a),
         Cmd::Scan(a) => scan(a),
         Cmd::List(a) => list(a),
         Cmd::Recover(a) => recover(a),
-        Cmd::Image(a) => image(a),
+        Cmd::Image(a) => imaging::image(a),
         Cmd::Search(a) => search_cmd(a),
+        Cmd::Raid(c) => raid::raid(c),
+        Cmd::Dedup(a) => dedup::dedup(a),
+        Cmd::Repair(a) => repair::repair(a),
+        Cmd::Sessions(c) => sessions::sessions(c),
         Cmd::Helper {
             read_only,
             allow_files,
@@ -405,7 +433,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn print_json<T: Serialize>(v: &T) -> CliResult<()> {
+pub(crate) fn print_json<T: Serialize>(v: &T) -> CliResult<()> {
     let mut out = std::io::stdout().lock();
     serde_json::to_writer_pretty(&mut out, v)?;
     writeln!(out)?;
@@ -414,7 +442,7 @@ fn print_json<T: Serialize>(v: &T) -> CliResult<()> {
 
 // ---------------------------------------------------------------- devices / inspect
 
-fn scheme_name(s: PartitionScheme) -> &'static str {
+pub(crate) fn scheme_name(s: PartitionScheme) -> &'static str {
     match s {
         PartitionScheme::Gpt => "GPT",
         PartitionScheme::Mbr => "MBR",
@@ -530,20 +558,16 @@ fn devices(smart: bool, json: bool) -> CliResult {
     Ok(ExitCode::SUCCESS)
 }
 
-fn inspect(source: &Path, json: bool) -> CliResult {
-    let info = bib_engine::open_source(source)?;
-    if json {
-        print_json(&info)?;
-        return Ok(ExitCode::SUCCESS);
-    }
+/// Prints the partitions and filesystems of `info`, each line prefixed with `indent`.
+pub(crate) fn print_source_info(info: &SourceInfo, indent: &str) {
     println!(
-        "{} — {}, {}",
+        "{indent}{} — {}, {}",
         info.path,
         fmt::bytes(info.size_bytes),
         scheme_name(info.scheme)
     );
     if info.descriptor.trim_likely {
-        println!("TRIM is likely enabled: deleted file contents may already be erased.");
+        println!("{indent}TRIM is likely enabled: deleted file contents may already be erased.");
     }
     for v in &info.volumes {
         let name = match v.partition {
@@ -563,25 +587,29 @@ fn inspect(source: &Path, json: bool) -> CliResult {
                     .map(|l| format!(" \"{l}\""))
                     .unwrap_or_default();
                 println!(
-                    "  {name:<6} {:<6}{label}  {} at {}  {part}",
+                    "{indent}  {name:<6} {:<6}{label}  {} at {}  {part}",
                     fs.kind.display_name(),
                     fmt::bytes(v.len_bytes),
                     v.offset_bytes
                 );
                 if let Some(enc) = fs.encryption_info.as_ref().filter(|_| fs.encrypted) {
-                    let mut line = format!("         encrypted ({})", enc.scheme);
+                    let mut line = format!("{indent}         encrypted ({})", enc.scheme);
                     if let Some(r) = &enc.hardware_locked_reason {
                         line.push_str(&format!(": {r}"));
                     } else {
-                        line.push_str(": unlock with --password or --recovery-key");
+                        line.push_str(
+                            ": unlock with --password-file, --ask-password or --recovery-key",
+                        );
                     }
                     println!("{line}");
                 } else if fs.encrypted {
-                    println!("         encrypted: unlock with --password or --recovery-key");
+                    println!(
+                        "{indent}         encrypted: unlock with --password-file, --ask-password or --recovery-key"
+                    );
                 }
             }
             None => println!(
-                "  {name:<6} {:<6}  {} at {}  {part}",
+                "{indent}  {name:<6} {:<6}  {} at {}  {part}",
                 "-",
                 fmt::bytes(v.len_bytes),
                 v.offset_bytes
@@ -595,7 +623,7 @@ fn inspect(source: &Path, json: bool) -> CliResult {
                 .max()
                 .unwrap_or(0);
             println!(
-                "         {} history point(s), newest #{latest}: {}",
+                "{indent}         {} history point(s), newest #{latest}: {}",
                 v.history_points.len(),
                 v.history_points
                     .iter()
@@ -605,13 +633,192 @@ fn inspect(source: &Path, json: bool) -> CliResult {
             );
         }
         if let Some(e) = &v.open_error {
-            println!("         could not open: {e}");
+            println!("{indent}         could not open: {e}");
         }
     }
     for w in &info.warnings {
-        println!("warning: {w}");
+        println!("{indent}warning: {w}");
+    }
+}
+
+/// Prints an encrypted container and, once unlocked, what it holds.
+fn print_container(c: &ContainerReport, source: &Path) {
+    let mut line = format!("  {}", c.title());
+    if let Some(cipher) = &c.info.cipher {
+        line.push_str(&format!(", {cipher}"));
+    }
+    if let Some(label) = &c.info.label {
+        line.push_str(&format!(", \"{label}\""));
+    }
+    if let Some(uuid) = &c.info.uuid {
+        line.push_str(&format!(", {uuid}"));
+    }
+    println!("{line}");
+    let active: Vec<&str> = c
+        .info
+        .key_slots
+        .iter()
+        .filter(|k| k.active)
+        .map(|k| k.kind.as_str())
+        .collect();
+    if !active.is_empty() {
+        println!(
+            "         {} key slot(s): {}",
+            active.len(),
+            active.join(", ")
+        );
+    }
+    for w in &c.info.warnings {
+        println!("         note: {w}");
+    }
+    if let Some(e) = &c.unlock_error {
+        println!("         could not unlock: {e}");
+    }
+    match &c.contents {
+        Some(inner) => {
+            println!(
+                "         unlocked{}: {} of plaintext",
+                c.volume
+                    .map(|v| format!(" ({v} volume)"))
+                    .unwrap_or_default(),
+                fmt::bytes(c.plaintext_bytes.unwrap_or(0))
+            );
+            print_source_info(inner, "         ");
+        }
+        None if c.unlock_error.is_none() => {
+            let sel = c
+                .location
+                .partition
+                .map_or_else(String::new, |n| format!(" -p {n}"));
+            println!(
+                "         unlock: bib unlock {}{sel} --ask-password{}",
+                source.display(),
+                if c.info.certain { "" } else { " --veracrypt" }
+            );
+        }
+        None => {}
+    }
+}
+
+#[derive(Serialize)]
+struct InspectReport {
+    #[serde(flatten)]
+    info: SourceInfo,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    encrypted_containers: Vec<ContainerReport>,
+}
+
+fn inspect(a: InspectArgs) -> CliResult {
+    let registry = default_registry();
+    let source = Source::open(&a.source)?;
+    let info = source.inspect(&registry);
+    let secrets = a.unlock.secrets(&a.source.display().to_string())?;
+    let containers = crypto::inspect_containers(&source, &a.unlock, &secrets, &registry);
+    if a.json {
+        print_json(&InspectReport {
+            info,
+            encrypted_containers: containers,
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    print_source_info(&info, "");
+    if !containers.is_empty() {
+        println!("Encrypted containers:");
+        for c in &containers {
+            print_container(c, &a.source);
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+struct UnlockReport {
+    container: ContainerReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<imaging::ImageJsonOwned>,
+}
+
+fn unlock_cmd(a: UnlockCmdArgs) -> CliResult {
+    let registry = default_registry();
+    let sel = Selection::new(a.partition, a.whole);
+    let outer = Source::open(&a.source)?;
+    if let Some(out) = &a.output {
+        let dir = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        bib_engine::check_destination(&outer, dir, a.allow_same_device)?;
+    }
+    let OpenedSource {
+        source, container, ..
+    } = crypto::open_for_scan(outer, sel, &a.unlock, true)?;
+    let Some(mut container) = container else {
+        let hint = if a.unlock.wants_veracrypt() {
+            ""
+        } else {
+            " (VeraCrypt/TrueCrypt volumes have no signature: add --veracrypt)"
+        };
+        return Err(EngineError::NotFound(format!(
+            "no encrypted container found on {}{hint}",
+            a.source.display()
+        )));
+    };
+    let mut image = None;
+    if let Some(out) = &a.output {
+        let dev = source.device();
+        let outcome = imaging::RescueJob {
+            dest: out,
+            mapfile: None,
+            report_path: None,
+            opts: bib_io::ImagingOptions {
+                overwrite: a.overwrite,
+                ..bib_io::ImagingOptions::default()
+            },
+            reverse: false,
+            quiet: a.json,
+        }
+        .run(dev.as_ref())?;
+        image = Some(imaging::ImageJsonOwned::new(outcome, out));
+    } else {
+        container.contents = Some(source.inspect(&registry));
+    }
+    let ok = image.as_ref().is_none_or(|i| i.report.completed);
+    if a.json {
+        print_json(&UnlockReport { container, image })?;
+    } else {
+        println!(
+            "Unlocked the {}{} — {} of plaintext",
+            container.title(),
+            container
+                .volume
+                .map(|v| format!(" ({v} volume)"))
+                .unwrap_or_default(),
+            fmt::bytes(container.plaintext_bytes.unwrap_or(0))
+        );
+        if let Some(inner) = &container.contents {
+            print_source_info(inner, "  ");
+        }
+        if let Some(i) = &image {
+            println!(
+                "Wrote the decrypted volume ({}) to {} — it holds plaintext, keep it safe",
+                fmt::bytes(i.report.rescued_bytes),
+                i.path.display()
+            );
+        }
+        let sel = container
+            .location
+            .partition
+            .map_or_else(String::new, |n| format!(" -p {n}"));
+        println!(
+            "Next: bib scan {}{sel} <same credentials>",
+            a.source.display()
+        );
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    })
 }
 
 // ---------------------------------------------------------------- scan
@@ -726,7 +933,16 @@ struct ScanReport {
 }
 
 fn scan(a: ScanArgs) -> CliResult {
-    let source = Source::open(&a.source)?;
+    let OpenedSource {
+        source,
+        container,
+        engine_credentials: creds,
+    } = crypto::open_for_scan(
+        Source::open(&a.source)?,
+        a.target.selection(),
+        &a.unlock,
+        a.json,
+    )?;
     let path = a
         .session
         .clone()
@@ -735,9 +951,10 @@ fn scan(a: ScanArgs) -> CliResult {
         remove_session(&path)?;
     }
     let mut session = ScanSession::open_or_create(&path)?;
-    let creds = a.unlock.credentials();
-    let config = a.target.config(creds.clone())?;
-    let summary = run_scan(&source, &config, &mut session, a.json)?;
+    let config = a.target.config(creds.clone(), container.is_some())?;
+    let summary = run_scan(&source, &config, &mut session, a.json);
+    sessions::register(&path, &session);
+    let summary = summary?;
     let verified = if a.verify && summary.status == ScanStatus::Completed {
         let reg = default_registry();
         let ctx = RecoveryContext::with_source(&reg, session, source, creds.as_ref())?;
@@ -893,6 +1110,32 @@ fn list(a: ListArgs) -> CliResult {
 
 // ---------------------------------------------------------------- recover
 
+/// Opens a saved session for reading file contents, unlocking the encrypted container it
+/// scanned if there was one (returned as the outer source, for destination checks).
+pub(crate) fn open_context(
+    session_path: &Path,
+    unlock: &UnlockArgs,
+) -> CliResult<(RecoveryContext, Option<Source>)> {
+    let registry = default_registry();
+    let session = ScanSession::open(session_path)?;
+    let meta = session
+        .scan_meta()?
+        .ok_or_else(|| EngineError::InvalidArgument("the session holds no scan".into()))?;
+    match crypto::reopen_session_source(&meta.source_path, unlock)? {
+        Some((outer, inner)) => Ok((
+            RecoveryContext::with_source(&registry, session, inner, None)?,
+            Some(outer),
+        )),
+        None => {
+            let creds = unlock.secrets(&meta.source_path)?.engine_credentials();
+            Ok((
+                RecoveryContext::open(&registry, session, creds.as_ref())?,
+                None,
+            ))
+        }
+    }
+}
+
 fn select_ids(ctx: &RecoveryContext, a: &RecoverArgs) -> CliResult<(Vec<i64>, bool)> {
     let session = ctx.session();
     if !a.ids.is_empty() || !a.paths.is_empty() {
@@ -932,17 +1175,26 @@ fn select_ids(ctx: &RecoveryContext, a: &RecoverArgs) -> CliResult<(Vec<i64>, bo
 
 fn recover(a: RecoverArgs) -> CliResult {
     let registry = default_registry();
-    let creds = a.unlock.credentials();
     let ctx = if ScanSession::is_session_file(&a.input) {
-        RecoveryContext::open(&registry, ScanSession::open(&a.input)?, creds.as_ref())?
+        let (ctx, outer) = open_context(&a.input, &a.unlock)?;
+        if let Some(outer) = &outer {
+            // The plaintext source cannot tell where it lives: check the outer one.
+            bib_engine::check_destination(outer, &a.out, a.allow_same_device)?;
+        }
+        ctx
     } else {
-        let source = Source::open(&a.input)?;
+        let outer = Source::open(&a.input)?;
         // Refuse a bad destination before spending time on the scan.
-        bib_engine::check_destination(&source, &a.out, a.allow_same_device)?;
+        bib_engine::check_destination(&outer, &a.out, a.allow_same_device)?;
+        let OpenedSource {
+            source,
+            container,
+            engine_credentials: creds,
+        } = crypto::open_for_scan(outer, a.target.selection(), &a.unlock, a.json)?;
         let mut session = ScanSession::in_memory()?;
         let summary = run_scan(
             &source,
-            &a.target.config(creds.clone())?,
+            &a.target.config(creds.clone(), container.is_some())?,
             &mut session,
             a.json,
         )?;
@@ -1013,63 +1265,6 @@ fn recover(a: RecoverArgs) -> CliResult {
         println!("  … {} more failures", report.errors.len() - 20);
     }
     Ok(code)
-}
-
-// ---------------------------------------------------------------- image
-
-fn image(a: ImageArgs) -> CliResult {
-    let source = Source::open(&a.source)?;
-    let dest_dir = a
-        .dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    bib_engine::check_destination(&source, dest_dir, a.allow_same_device)?;
-    let imager = DiskImager::new(ImagingOptions {
-        retry_bad_sectors: !a.no_retry,
-        overwrite: a.overwrite,
-        mapfile: a.map.clone(),
-        ..ImagingOptions::default()
-    });
-    let mut progress = fmt::Progress::new(a.json);
-    let report = imager.image_to_path(source.raw_device().as_ref(), &a.dest, &mut |p| {
-        progress.update(
-            &format!(
-                "Imaging {} {} / {} · {} unreadable",
-                fmt::percent(p.bytes_done, p.bytes_total),
-                fmt::bytes(p.bytes_done),
-                fmt::bytes(p.bytes_total),
-                fmt::bytes(p.bad_bytes)
-            ),
-            false,
-        );
-    })?;
-    progress.finish();
-    if a.json {
-        print_json(&report)?;
-    } else {
-        println!(
-            "Imaged {} to {}{}",
-            fmt::bytes(report.bytes_done),
-            a.dest.display(),
-            if report.bad_bytes > 0 {
-                format!(
-                    " ({} unreadable, written as zeros)",
-                    fmt::bytes(report.bad_bytes)
-                )
-            } else {
-                String::new()
-            }
-        );
-        if let Some(m) = &a.map {
-            println!("Bad-sector map: {}", m.display());
-        }
-    }
-    Ok(if report.completed {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(3)
-    })
 }
 
 // ---------------------------------------------------------------- search

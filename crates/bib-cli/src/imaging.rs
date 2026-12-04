@@ -1,0 +1,405 @@
+//! `bib image`: resumable, multi-pass (`ddrescue`-style) imaging of a failing drive.
+
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use bib_engine::{EngineError, Source};
+use bib_io::{
+    BlockDevice, BlockStatus, DiskImager, ImagingMap, ImagingOptions, ImagingPhase,
+    ImagingProgress, ImagingReport,
+};
+use clap::Args;
+use serde::Serialize;
+
+use crate::{fmt, print_json, CliResult};
+
+#[derive(Args)]
+pub struct ImageArgs {
+    /// Device or image to copy
+    source: PathBuf,
+    /// Destination image file
+    dest: PathBuf,
+    /// Resumable rescue map (GNU ddrescue format; JSON if it ends in .json). If it
+    /// already exists the job resumes where it stopped and only unread areas are read
+    #[arg(long, value_name = "PATH")]
+    mapfile: Option<PathBuf>,
+    /// Write a JSON summary of unreadable ranges when done
+    #[arg(long, value_name = "PATH")]
+    map: Option<PathBuf>,
+    /// Retry passes over bad sectors after trimming and splitting
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    retries: u32,
+    /// Largest skip after consecutive read errors (e.g. 64M); 0 disables skipping
+    #[arg(long, value_name = "BYTES", value_parser = fmt::parse_size)]
+    skip_size: Option<u64>,
+    /// Run the first copying pass backwards, from the end of the source
+    #[arg(long)]
+    reverse: bool,
+    /// Copy only: do not trim, split or retry failed areas (fastest on dying drives)
+    #[arg(long)]
+    no_retry: bool,
+    /// Replace an existing destination file (ignored when resuming from --mapfile)
+    #[arg(long)]
+    overwrite: bool,
+    /// Allow writing the image to the source drive (unsafe)
+    #[arg(long)]
+    allow_same_device: bool,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Serialize)]
+pub struct ImageJson<'a> {
+    #[serde(flatten)]
+    pub report: &'a ImagingReport,
+    pub resumed: bool,
+    pub bad_areas: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mapfile: Option<&'a Path>,
+}
+
+/// JSON form of a finished rescue written to `path`.
+#[derive(Serialize)]
+pub struct ImageJsonOwned {
+    pub path: PathBuf,
+    pub resumed: bool,
+    pub bad_areas: u64,
+    #[serde(flatten)]
+    pub report: ImagingReport,
+}
+
+impl ImageJsonOwned {
+    pub fn new(o: RescueOutcome, path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            resumed: o.resumed,
+            bad_areas: o.bad_areas,
+            report: o.report,
+        }
+    }
+}
+
+pub fn phase_name(p: ImagingPhase) -> &'static str {
+    match p {
+        ImagingPhase::Copying => "copying",
+        ImagingPhase::Trimming => "trimming",
+        ImagingPhase::Splitting => "splitting",
+        ImagingPhase::Retrying => "retrying",
+        ImagingPhase::Finished => "finished",
+    }
+}
+
+/// One progress line for the multi-pass imager.
+pub fn progress_line(p: &ImagingProgress) -> String {
+    let mut line = format!(
+        "{:<9} pass {} {} · rescued {} / {}",
+        phase_name(p.phase),
+        p.pass.max(1),
+        fmt::percent(p.bytes_done, p.bytes_total),
+        fmt::bytes(p.rescued_bytes),
+        fmt::bytes(p.bytes_total),
+    );
+    if p.bad_areas > 0 || p.bad_bytes > 0 {
+        line.push_str(&format!(
+            " · bad {} in {} area(s)",
+            fmt::bytes(p.bad_bytes),
+            fmt::count(p.bad_areas)
+        ));
+    }
+    let pending = p.non_trimmed_bytes + p.non_split_bytes;
+    if pending > 0 {
+        line.push_str(&format!(" · {} to retry", fmt::bytes(pending)));
+    }
+    line.push_str(&format!(" · {}", fmt::rate(p.read_rate_bps)));
+    line
+}
+
+/// Opens the destination: a new file, or the existing image of a resumed job.
+fn open_dest(dest: &Path, resume: bool, overwrite: bool) -> CliResult<File> {
+    let mut oo = std::fs::OpenOptions::new();
+    oo.write(true);
+    if resume {
+        if !dest.is_file() {
+            return Err(EngineError::NotFound(format!(
+                "cannot resume: the mapfile exists but the image {} does not",
+                dest.display()
+            )));
+        }
+    } else if overwrite {
+        oo.create(true).truncate(true);
+    } else {
+        oo.create_new(true);
+    }
+    oo.open(dest).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            EngineError::InvalidArgument(format!(
+                "{} already exists (pass --overwrite to replace it, or --mapfile to resume)",
+                dest.display()
+            ))
+        } else {
+            EngineError::Io(e)
+        }
+    })
+}
+
+/// A backward copying pass over the areas not tried yet, with skip-ahead (backwards)
+/// after read errors. Failed chunks are left to the imager's trimming phase; skipped
+/// areas stay untried for its forward passes.
+fn reverse_pass(
+    dev: &dyn BlockDevice,
+    out: &mut File,
+    map: &mut ImagingMap,
+    opts: &ImagingOptions,
+    mapfile: Option<&Path>,
+    progress: &mut dyn FnMut(&ImagingProgress),
+) -> CliResult<()> {
+    let sector = u64::from(dev.block_size().max(512));
+    let chunk = (opts.chunk_size.max(1) as u64).div_ceil(sector) * sector;
+    let mut buf = vec![0u8; usize::try_from(chunk).unwrap_or(1 << 20)];
+    let started = Instant::now();
+    let rescued_at_start = map.bytes(BlockStatus::Finished);
+    let mut last_save = Instant::now();
+    let mut last_report: Option<Instant> = None;
+    let mut skip = 0u64;
+    for (start, end) in map.ranges(BlockStatus::NonTried).into_iter().rev() {
+        let mut pos = end;
+        while pos > start {
+            let begin = (pos - 1) / chunk * chunk;
+            let begin = begin.max(start);
+            let len = pos - begin;
+            let slot = buf.get_mut(..len as usize).unwrap_or_default();
+            match dev.read_exact_at(begin, slot) {
+                Ok(()) => {
+                    out.seek(SeekFrom::Start(begin))?;
+                    out.write_all(slot)?;
+                    map.set_range(begin, len, BlockStatus::Finished);
+                    skip = 0;
+                    pos = begin;
+                }
+                Err(_) => {
+                    map.set_range(begin, len, BlockStatus::NonTrimmed);
+                    pos = begin;
+                    if opts.skip_size > 0 {
+                        skip = if skip == 0 {
+                            opts.min_skip_size.max(sector)
+                        } else {
+                            skip.saturating_mul(2).min(opts.skip_size)
+                        };
+                        let target = pos.saturating_sub(skip).max(start);
+                        pos = target / sector * sector;
+                        pos = pos.max(start);
+                    }
+                }
+            }
+            map.set_current(pos, ImagingPhase::Copying, 1);
+            if let Some(m) = mapfile {
+                if last_save.elapsed() >= opts.checkpoint_interval {
+                    out.sync_data()?;
+                    map.save(m)?;
+                    last_save = Instant::now();
+                }
+            }
+            if last_report.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
+                last_report = Some(Instant::now());
+                let secs = started.elapsed().as_secs_f64();
+                let rescued = map.bytes(BlockStatus::Finished);
+                progress(&ImagingProgress {
+                    bytes_done: map.size() - map.bytes(BlockStatus::NonTried),
+                    bytes_total: map.size(),
+                    bad_bytes: map.bytes(BlockStatus::BadSector),
+                    bad_ranges: map.areas(BlockStatus::BadSector),
+                    phase: ImagingPhase::Copying,
+                    pass: 1,
+                    current_pos: pos,
+                    rescued_bytes: rescued,
+                    non_tried_bytes: map.bytes(BlockStatus::NonTried),
+                    non_trimmed_bytes: map.bytes(BlockStatus::NonTrimmed),
+                    non_split_bytes: map.bytes(BlockStatus::NonSplit),
+                    bad_areas: map.areas(BlockStatus::BadSector),
+                    read_rate_bps: if secs > 0.0 {
+                        ((rescued - rescued_at_start) as f64 / secs) as u64
+                    } else {
+                        0
+                    },
+                });
+            }
+        }
+    }
+    if let Some(m) = mapfile {
+        out.sync_data()?;
+        map.save(m)?;
+    }
+    Ok(())
+}
+
+/// Runs (or resumes) a rescue of `dev` into `dest`.
+pub struct RescueJob<'a> {
+    pub dest: &'a Path,
+    pub mapfile: Option<&'a Path>,
+    pub report_path: Option<&'a Path>,
+    pub opts: ImagingOptions,
+    pub reverse: bool,
+    pub quiet: bool,
+}
+
+pub struct RescueOutcome {
+    pub report: ImagingReport,
+    pub resumed: bool,
+    pub bad_areas: u64,
+}
+
+impl RescueJob<'_> {
+    pub fn run(self, dev: &dyn BlockDevice) -> CliResult<RescueOutcome> {
+        let resumed_map = match self.mapfile {
+            Some(p) if p.exists() => Some(ImagingMap::load(p).map_err(|e| {
+                EngineError::InvalidArgument(format!(
+                    "cannot read the mapfile {}: {e}",
+                    p.display()
+                ))
+            })?),
+            _ => None,
+        };
+        let resumed = resumed_map.is_some();
+        let mut file = open_dest(self.dest, resumed, self.opts.overwrite)?;
+        let mut map = resumed_map.unwrap_or_else(|| ImagingMap::new(dev.len()));
+        map.fit_to(dev.len())?;
+        if resumed && !self.quiet {
+            eprintln!(
+                "Resuming from {}: {} rescued, {} left to read, {} in failed areas",
+                self.mapfile
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                fmt::bytes(map.bytes(BlockStatus::Finished)),
+                fmt::bytes(map.bytes(BlockStatus::NonTried)),
+                fmt::bytes(
+                    map.size()
+                        - map.bytes(BlockStatus::Finished)
+                        - map.bytes(BlockStatus::NonTried)
+                ),
+            );
+        }
+        let mut progress = fmt::Progress::new(self.quiet);
+        let mut on_progress = |p: &ImagingProgress| progress.update(&progress_line(p), false);
+        let mapfile_opts = ImagingOptions {
+            mapfile_path: self.mapfile.map(Path::to_path_buf),
+            mapfile: None,
+            ..self.opts
+        };
+        if self.reverse && map.bytes(BlockStatus::NonTried) > 0 {
+            reverse_pass(
+                dev,
+                &mut file,
+                &mut map,
+                &mapfile_opts,
+                self.mapfile,
+                &mut on_progress,
+            )?;
+        }
+        let imager = DiskImager::new(mapfile_opts);
+        let result = imager.rescue(dev, &mut file, &mut map, &mut on_progress);
+        let flushed = file.sync_all();
+        progress.finish();
+        let report = result?;
+        flushed?;
+        if let Some(p) = self.report_path {
+            report.write_mapfile(p)?;
+        }
+        Ok(RescueOutcome {
+            bad_areas: map.areas(BlockStatus::BadSector),
+            report,
+            resumed,
+        })
+    }
+}
+
+pub fn image(a: ImageArgs) -> CliResult {
+    let source = Source::open(&a.source)?;
+    let dest_dir = a
+        .dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    bib_engine::check_destination(&source, dest_dir, a.allow_same_device)?;
+    for extra in [&a.mapfile, &a.map].into_iter().flatten() {
+        let dir = extra
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        bib_engine::check_destination(&source, dir, a.allow_same_device)?;
+    }
+    let defaults = ImagingOptions::default();
+    let opts = ImagingOptions {
+        retry_bad_sectors: !a.no_retry,
+        max_retries: a.retries,
+        skip_size: a.skip_size.unwrap_or(defaults.skip_size),
+        min_skip_size: a
+            .skip_size
+            .map_or(defaults.min_skip_size, |s| defaults.min_skip_size.min(s)),
+        overwrite: a.overwrite,
+        ..defaults
+    };
+    let dev = source.raw_device();
+    let out = RescueJob {
+        dest: &a.dest,
+        mapfile: a.mapfile.as_deref(),
+        report_path: a.map.as_deref(),
+        opts,
+        reverse: a.reverse,
+        quiet: a.json,
+    }
+    .run(dev.as_ref())?;
+    let report = &out.report;
+    if a.json {
+        print_json(&ImageJson {
+            report,
+            resumed: out.resumed,
+            bad_areas: out.bad_areas,
+            mapfile: a.mapfile.as_deref(),
+        })?;
+    } else {
+        println!(
+            "{} {} of {} to {}",
+            if report.completed {
+                "Imaged"
+            } else {
+                "Stopped after imaging"
+            },
+            fmt::bytes(report.rescued_bytes),
+            fmt::bytes(report.source_len),
+            a.dest.display()
+        );
+        if report.bad_bytes > 0 {
+            println!(
+                "  {} unreadable in {} area(s), written as zeros",
+                fmt::bytes(report.bad_bytes),
+                fmt::count(report.bad_ranges.len() as u64)
+            );
+            if a.retries == 0 && !a.no_retry {
+                println!("  More retry passes may rescue more: add --retries 3");
+            }
+        }
+        if let Some(m) = &a.mapfile {
+            println!(
+                "Mapfile: {}{}",
+                m.display(),
+                if report.completed && report.bad_bytes == 0 {
+                    String::new()
+                } else {
+                    " (run the same command again to resume or retry)".into()
+                }
+            );
+        }
+        if let Some(m) = &a.map {
+            println!("Bad-sector summary: {}", m.display());
+        }
+    }
+    Ok(if report.completed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    })
+}
