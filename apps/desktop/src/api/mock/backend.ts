@@ -1415,7 +1415,7 @@ export function createMockBridge(): BibBridge {
 
     async checkForUpdates() {
       await wait(800);
-      return { currentVersion: "0.0.3", latestVersion: "0.0.3", releaseUrl: "https://github.com/justinehler/bringitback/releases/tag/v0.0.3", updateAvailable: false };
+      return { currentVersion: "0.0.4", latestVersion: "0.0.4", releaseUrl: "https://github.com/justinehler/bringitback/releases/tag/v0.0.4", updateAvailable: false };
     },
 
     async openExternalUrl(url) {
