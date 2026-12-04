@@ -168,6 +168,17 @@ jobs:
           fi
           pnpm install --frozen-lockfile
           pnpm exec tauri build --target "${{ matrix.tauri_target }}" --bundles "${{ matrix.tauri_bundles }}"
+          if [[ "${{ runner.os }}" == "macOS" && -n "${APPLE_API_KEY_PATH:-}" && -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
+            shopt -s nullglob
+            for dmg in src-tauri/target/"${{ matrix.tauri_target }}"/release/bundle/dmg/*.dmg; do
+              xcrun notarytool submit "$dmg" \
+                --key "$APPLE_API_KEY_PATH" \
+                --key-id "$APPLE_API_KEY" \
+                --issuer "$APPLE_API_ISSUER" \
+                --wait
+              xcrun stapler staple "$dmg"
+            done
+          fi
 
       - name: Collect desktop bundles
         if: steps.detect.outputs.desktop == 'true'
