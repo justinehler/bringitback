@@ -194,6 +194,7 @@ dependencies = [
  "fs-ufs",
  "fs-xfs",
  "fs-zfs",
+ "libc",
  "plist",
  "rusqlite",
  "serde",

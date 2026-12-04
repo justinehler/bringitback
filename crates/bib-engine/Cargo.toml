@@ -31,6 +31,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Only the `O_NOFOLLOW` flag constant (the helper opens device nodes without following
+# a symbolic link swapped in at the last component); no FFI calls.
+libc = "0.2"
+
 [dev-dependencies]
 apfs-testgen.workspace = true
 tempfile = "3"

@@ -25,6 +25,9 @@ use std::io::Cursor;
 use image::codecs::png::PngEncoder;
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits};
 
+use miniz_oxide::inflate::stream::{InflateState, inflate};
+use miniz_oxide::{DataFormat, MZFlush, MZStatus};
+
 use crate::bmff;
 use crate::signatures::psd;
 use crate::util::{be16_at, be32_at, be64_at, le16_at, le32_at};
@@ -35,6 +38,9 @@ pub const MAX_PREVIEW_PIXELS: u64 = 64_000_000;
 const MAX_DECODE_ALLOC: u64 = 512 << 20;
 /// Bounds for the requested preview size.
 const MAX_PREVIEW_DIM: u32 = 8192;
+/// Largest single PSD row buffered while decoding a composite (rows are decoded one at
+/// a time, so this bounds the decoder's memory).
+const MAX_PSD_ROW_BYTES: u64 = 256 << 20;
 
 /// How a preview was produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +261,9 @@ fn psd_composite(bytes: &[u8], max_dim: u32) -> Option<DecodedPreview> {
     let (ow, oh) = (w.div_ceil(step), h.div_ceil(step));
     let need = usize::from(needed_channels(hdr.mode, hdr.channels));
     let row_bytes = usize::try_from(hdr.row_bytes()).ok()?;
+    if row_bytes as u64 > MAX_PSD_ROW_BYTES {
+        return None;
+    }
     let rows = usize::from(hdr.channels) * h;
     let mut planes = vec![vec![0u8; ow * oh]; need];
     let mut row = vec![0u8; row_bytes];
@@ -296,30 +305,30 @@ fn psd_composite(bytes: &[u8], max_dim: u32) -> Option<DecodedPreview> {
             }
         }
         2 | 3 => {
-            let want = need * h * row_bytes;
-            let raw =
-                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes.get(pos..)?, want)
-                    .or_else(|e| {
-                        // The stream holds every channel; only the first `need` are wanted.
-                        if e.output.len() >= want {
-                            Ok(e.output)
-                        } else {
-                            Err(e)
-                        }
-                    })
-                    .ok()?;
-            if raw.len() < want {
-                return None;
-            }
+            // Inflate one row at a time: the stream can hold far more than any preview
+            // needs (a 32-bit CMYK document is up to 1 GiB), so it is never buffered
+            // whole. Only the first `need` channels are read; the rest is left alone.
+            let mut z = InflateState::new_boxed(DataFormat::Zlib);
+            let mut input = bytes.get(pos..)?;
             for r in 0..need * h {
-                let src = &raw[r * row_bytes..(r + 1) * row_bytes];
-                if compression == 3 {
-                    row.copy_from_slice(src);
-                    undo_prediction(&mut row, hdr.depth);
-                    store(r / h, r % h, &row, &mut planes);
-                } else {
-                    store(r / h, r % h, src, &mut planes);
+                let mut filled = 0usize;
+                while filled < row_bytes {
+                    let res = inflate(&mut z, input, row.get_mut(filled..)?, MZFlush::None);
+                    input = input.get(res.bytes_consumed..)?;
+                    filled += res.bytes_written;
+                    match res.status {
+                        Ok(MZStatus::StreamEnd) if filled < row_bytes => return None,
+                        Ok(_) if res.bytes_consumed == 0 && res.bytes_written == 0 => {
+                            return None;
+                        }
+                        Ok(_) => {}
+                        Err(_) => return None,
+                    }
                 }
+                if compression == 3 {
+                    undo_prediction(&mut row, hdr.depth);
+                }
+                store(r / h, r % h, &row, &mut planes);
             }
         }
         _ => return None,
@@ -566,7 +575,7 @@ fn item_bytes(file: &[u8], idat: Option<&[u8]>, loc: &Location) -> Option<Vec<u8
         } else {
             usize::try_from(len).ok()?
         };
-        if v.len() + len > 64 << 20 {
+        if v.len().checked_add(len)? > 64 << 20 {
             return None;
         }
         v.extend_from_slice(src.get(off..off.checked_add(len)?)?);
@@ -869,6 +878,49 @@ mod tests {
             }
         }
         v
+    }
+
+    /// C-M3: ZIP-compressed composites are inflated one row at a time (never into one
+    /// buffer the size of the whole document), across many inflate calls.
+    #[test]
+    fn psd_zip_composite_is_streamed_row_by_row() {
+        let (w, h) = (1500u32, 1200u32);
+        let mut v = psd(3, 8, 3, 0, false, |_, _, _| 0);
+        // Patch the dimensions, drop the raw rows and append a ZIP stream instead.
+        v[14..18].copy_from_slice(&h.to_be_bytes());
+        v[18..22].copy_from_slice(&w.to_be_bytes());
+        let header_end = 26 + 4 + 4 + 4;
+        v.truncate(header_end);
+        v.extend_from_slice(&2u16.to_be_bytes());
+        let raw: Vec<u8> = (0..3 * w * h).map(|i| ((i % w) / 6) as u8).collect();
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1);
+        let mut full = v.clone();
+        full.extend_from_slice(&z);
+        let p = decode_png(&transcode_preview_to_png("psd", &full, 64).unwrap());
+        assert!(p.width() <= 128 && p.height() <= 128);
+        // A truncated stream fails cleanly.
+        let mut cut = v;
+        cut.extend_from_slice(&z[..z.len() / 2]);
+        assert!(transcode_preview_to_png("psd", &cut, 64).is_none());
+    }
+
+    /// C-L6: extent lengths that would overflow the running total are refused, not a
+    /// panic.
+    #[test]
+    fn item_bytes_rejects_overflowing_extents() {
+        let file = [0u8; 32];
+        let loc = Location {
+            id: 1,
+            method: 0,
+            extents: vec![(0, 16), (0, u64::MAX)],
+        };
+        assert!(item_bytes(&file, None, &loc).is_none());
+        let ok = Location {
+            id: 1,
+            method: 0,
+            extents: vec![(0, 16), (16, 0)],
+        };
+        assert_eq!(item_bytes(&file, None, &ok).map(|v| v.len()), Some(32));
     }
 
     #[test]

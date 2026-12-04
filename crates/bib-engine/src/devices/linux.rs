@@ -330,12 +330,43 @@ pub(crate) fn split_dev(dev: u64) -> (u64, u64) {
 }
 
 /// The whole-disk sysfs directories backing block device `major:minor`, following
-/// partitions up to their disk and device-mapper / md devices down to their members.
+/// partitions up to their disk, device-mapper / md devices down to their members, loop
+/// devices to the disks of the filesystem holding their backing file, and members of a
+/// multi-device btrfs filesystem to every other member.
+///
+/// Returns an empty list when any part of the chain cannot be resolved (a loop device
+/// whose backing file is gone, for instance): callers must then refuse rather than
+/// guess.
 pub(crate) fn backing_disks(sys_dev_block: &Path, major: u64, minor: u64) -> Vec<PathBuf> {
+    // `/sys/dev/block` -> `/sys/fs/btrfs`.
+    let sys_fs_btrfs = sys_dev_block
+        .parent()
+        .and_then(Path::parent)
+        .map(|sys| sys.join("fs/btrfs"))
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/btrfs"));
+    backing_disks_with(sys_dev_block, &sys_fs_btrfs, major, minor, &|file| {
+        host_block_devices(sys_dev_block, file)
+    })
+}
+
+/// Resolves the `major:minor` of the block devices holding a file.
+pub(crate) type HostDevicesFn<'a> = &'a dyn Fn(&Path) -> Option<Vec<(u64, u64)>>;
+
+/// [`backing_disks`] with the btrfs sysfs folder and the resolver of the block devices
+/// holding a (loop backing) file supplied by the caller.
+pub(crate) fn backing_disks_with(
+    sys_dev_block: &Path,
+    sys_fs_btrfs: &Path,
+    major: u64,
+    minor: u64,
+    host_devices: HostDevicesFn<'_>,
+) -> Vec<PathBuf> {
     let Ok(start) = std::fs::canonicalize(sys_dev_block.join(format!("{major}:{minor}"))) else {
         return Vec::new();
     };
+    let btrfs = btrfs_members(sys_fs_btrfs);
     let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut stack = vec![start];
     let mut guard = 0usize;
     while let Some(dir) = stack.pop() {
@@ -343,11 +374,38 @@ pub(crate) fn backing_disks(sys_dev_block: &Path, major: u64, minor: u64) -> Vec
         if guard > 1024 {
             break;
         }
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        // Every member of a multi-device btrfs filesystem holds part of it.
+        if let Some(members) = btrfs.get(&dir) {
+            stack.extend(members.iter().filter(|m| **m != dir).cloned());
+        }
         let disk = if dir.join("partition").exists() {
             dir.parent().map(Path::to_path_buf).unwrap_or(dir.clone())
         } else {
             dir.clone()
         };
+        if let Ok(text) = std::fs::read_to_string(disk.join("loop/backing_file")) {
+            let file = text.trim_end_matches('\n');
+            if file.is_empty() || file.ends_with(" (deleted)") {
+                return Vec::new();
+            }
+            let Some(devs) = host_devices(Path::new(file)) else {
+                return Vec::new();
+            };
+            let mut resolved = false;
+            for (maj, min) in devs {
+                if let Ok(d) = std::fs::canonicalize(sys_dev_block.join(format!("{maj}:{min}"))) {
+                    stack.push(d);
+                    resolved = true;
+                }
+            }
+            if !resolved {
+                return Vec::new();
+            }
+            continue;
+        }
         let slaves: Vec<PathBuf> = std::fs::read_dir(disk.join("slaves"))
             .map(|rd| {
                 rd.filter_map(|e| e.ok())
@@ -364,6 +422,54 @@ pub(crate) fn backing_disks(sys_dev_block: &Path, major: u64, minor: u64) -> Vec
         }
     }
     out
+}
+
+/// Member block devices (canonical sysfs folders) of each btrfs filesystem, keyed by
+/// each member: `/sys/fs/btrfs/<fsid>/devices/<name>` links to the member's folder.
+fn btrfs_members(sys_fs_btrfs: &Path) -> HashMap<PathBuf, Vec<PathBuf>> {
+    let mut map = HashMap::new();
+    let Ok(fss) = std::fs::read_dir(sys_fs_btrfs) else {
+        return map;
+    };
+    for fs in fss.filter_map(|e| e.ok()) {
+        let Ok(devs) = std::fs::read_dir(fs.path().join("devices")) else {
+            continue;
+        };
+        let members: Vec<PathBuf> = devs
+            .filter_map(|e| e.ok())
+            .filter_map(|e| std::fs::canonicalize(e.path()).ok())
+            .collect();
+        if members.len() > 1 {
+            for m in &members {
+                map.insert(m.clone(), members.clone());
+            }
+        }
+    }
+    map
+}
+
+/// `major:minor` of the block device(s) holding `file`. Filesystems with an anonymous
+/// device number (btrfs, for instance) are resolved through the mount table; their
+/// other members are found by [`backing_disks_with`].
+fn host_block_devices(sys_dev_block: &Path, file: &Path) -> Option<Vec<(u64, u64)>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let m = std::fs::metadata(file).ok()?;
+    let (maj, min) = split_dev(m.dev());
+    if sys_dev_block.join(format!("{maj}:{min}")).exists() {
+        return Some(vec![(maj, min)]);
+    }
+    let canon = std::fs::canonicalize(file).ok()?;
+    let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
+    let table = mount_table(&mounts);
+    let (_, src) = table.iter().find(|(mp, _)| canon.starts_with(mp))?;
+    if !src.starts_with("/dev/") {
+        return None;
+    }
+    let sm = std::fs::metadata(src).ok()?;
+    if !sm.file_type().is_block_device() {
+        return None;
+    }
+    Some(vec![split_dev(sm.rdev())])
 }
 
 #[cfg(test)]
@@ -420,6 +526,63 @@ mod tests {
         assert!(b.is_removable && !b.is_internal && !b.is_ssd && !b.trim_likely);
         assert_eq!(b.name, "Flash");
         assert_eq!(lsblk["sdb1"].mount_point.as_deref(), Some("/media/stick"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backing_disks_follow_loop_files_and_btrfs_members() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let block = tmp.path().join("devices/block");
+        let dev_block = tmp.path().join("dev/block");
+        let btrfs = tmp.path().join("fs/btrfs");
+        write(&block.join("sda/sda1/partition"), "1\n");
+        write(&block.join("sdb/sdb1/partition"), "1\n");
+        write(&block.join("sdc/size"), "1\n");
+        write(&block.join("loop0/loop/backing_file"), "/images/disk.img\n");
+        write(
+            &block.join("loop1/loop/backing_file"),
+            "/gone.img (deleted)\n",
+        );
+        std::fs::create_dir_all(&dev_block).unwrap();
+        for (num, target) in [
+            ("8:1", "sda/sda1"),
+            ("8:17", "sdb/sdb1"),
+            ("8:32", "sdc"),
+            ("7:0", "loop0"),
+            ("7:1", "loop1"),
+        ] {
+            symlink(block.join(target), dev_block.join(num)).unwrap();
+        }
+        std::fs::create_dir_all(btrfs.join("f00d/devices")).unwrap();
+        symlink(block.join("sda/sda1"), btrfs.join("f00d/devices/sda1")).unwrap();
+        symlink(block.join("sdb/sdb1"), btrfs.join("f00d/devices/sdb1")).unwrap();
+
+        let canon = |p: &str| std::fs::canonicalize(block.join(p)).unwrap();
+        let hosts = |f: &Path| (f == Path::new("/images/disk.img")).then(|| vec![(8, 32)]);
+        let sorted = |mut v: Vec<PathBuf>| {
+            v.sort();
+            v
+        };
+        // A plain disk.
+        assert_eq!(
+            backing_disks_with(&dev_block, &btrfs, 8, 32, &hosts),
+            vec![canon("sdc")]
+        );
+        // A btrfs member resolves to every member's disk.
+        assert_eq!(
+            sorted(backing_disks_with(&dev_block, &btrfs, 8, 1, &hosts)),
+            sorted(vec![canon("sda"), canon("sdb")])
+        );
+        // A loop device resolves to the disk holding its backing file...
+        assert_eq!(
+            backing_disks_with(&dev_block, &btrfs, 7, 0, &hosts),
+            vec![canon("sdc")]
+        );
+        // ...and is unresolvable (empty: callers refuse) when the file is gone.
+        assert!(backing_disks_with(&dev_block, &btrfs, 7, 1, &hosts).is_empty());
+        let none = |_: &Path| None;
+        assert!(backing_disks_with(&dev_block, &btrfs, 7, 0, &none).is_empty());
     }
 
     #[test]

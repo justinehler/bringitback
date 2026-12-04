@@ -9,7 +9,10 @@
 //! * only opens disk and partition device nodes (see
 //!   [`is_disk_device_path`](crate::devices::is_disk_device_path)), so an elevated helper
 //!   cannot be used to read protected files or devices such as `/dev/mem`; regular image
-//!   files are served only when started with `--allow-files`;
+//!   files are served only when started with `--allow-files`. On Unix the path is
+//!   resolved first and then opened with `O_NOFOLLOW`, and the type of what was actually
+//!   opened is checked again, so a symbolic link swapped in between the check and the
+//!   open cannot redirect it;
 //! * bounds every request (header size, read size, open handles).
 //!
 //! # Wire format
@@ -30,13 +33,14 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bib_io::{BlockDevice, CachedBlockDevice, DeviceDescriptor};
 use serde::{Deserialize, Serialize};
 
-use crate::devices::{
-    is_disk_device_path, list_devices, open_read_only, preferred_device_path, raw_device_size,
-};
+#[cfg(not(unix))]
+use crate::devices::open_read_only;
+use crate::devices::{is_disk_device_path, list_devices, preferred_device_path, raw_device_size};
 use crate::error::{EngineError, Result};
 
 /// Protocol version reported by `hello`.
@@ -379,34 +383,25 @@ pub fn serve(
                     fail(id, "limit", "too many open devices")
                 } else {
                     let preferred = preferred_device_path(p);
+                    let files = policy.allow_regular_files;
                     let opened = if preferred != p {
-                        match open_read_only(&preferred) {
-                            Ok(dev) => Ok((dev, preferred)),
+                        match open_for_helper(&preferred, files) {
+                            Ok(dev) => Ok(dev),
                             Err(e)
                                 if matches!(
                                     e.kind(),
                                     std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::NotFound
                                 ) =>
                             {
-                                open_read_only(p).map(|dev| (dev, p.to_path_buf()))
+                                open_for_helper(p, files)
                             }
                             Err(e) => Err(e),
                         }
                     } else {
-                        open_read_only(p).map(|dev| (dev, p.to_path_buf()))
+                        open_for_helper(p, files)
                     };
                     match opened {
-                        Ok((dev, opened_path)) => {
-                            let dev = if dev.len() == 0 {
-                                let sz = raw_device_size(&opened_path);
-                                if sz > 0 {
-                                    dev.with_len(sz)
-                                } else {
-                                    dev
-                                }
-                            } else {
-                                dev
-                            };
+                        Ok(dev) => {
                             let handle = next_handle;
                             next_handle += 1;
                             let resp = Response {
@@ -417,7 +412,7 @@ pub fn serve(
                                 block_size: Some(dev.block_size()),
                                 ..Response::default()
                             };
-                            handles.insert(handle, Arc::new(dev));
+                            handles.insert(handle, dev);
                             resp
                         }
                         Err(e) => fail(id, io_error_code(&e), e.to_string()),
@@ -718,17 +713,165 @@ impl HelperClient {
     }
 }
 
+/// How long dropping a [`HelperClient`] waits for the helper process to exit, once
+/// after closing its pipes and once more after killing it.
+const HELPER_EXIT_WAIT: Duration = Duration::from_millis(500);
+
 impl Drop for HelperClient {
     fn drop(&mut self) {
         if !self.is_dead() {
             let _ = self.call(Request::Bye, None);
         }
-        if let Ok(mut io) = self.io.lock() {
-            if let Some(mut child) = io.child.take() {
+        let mut io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        // Close our ends of the pipes first, so a helper blocked on reading a request
+        // or writing a response sees end-of-file (or a broken pipe) and exits.
+        io.writer = Box::new(std::io::sink());
+        io.reader = BufReader::new(Box::new(std::io::empty()));
+        if let Some(mut child) = io.child.take() {
+            // Never block forever: an elevated helper may not be killable by us.
+            if !wait_bounded(&mut child, HELPER_EXIT_WAIT) {
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = wait_bounded(&mut child, HELPER_EXIT_WAIT);
             }
         }
+    }
+}
+
+/// Waits up to `limit` for `child` to exit; `true` when it did.
+fn wait_bounded(child: &mut Child, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            _ => return false,
+        }
+    }
+}
+
+/// Opens `path` read-only for the helper and checks what was actually opened: a disk
+/// device, or (with `allow_files`) a regular file. On Unix the path is resolved first
+/// and the result opened with `O_NOFOLLOW`, so a symbolic link swapped in after the
+/// policy check cannot redirect the open; the opened file's own type is then verified.
+fn open_for_helper(path: &Path, allow_files: bool) -> std::io::Result<Arc<dyn BlockDevice>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        let canonical = std::fs::canonicalize(path)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&canonical)?;
+        let meta = file.metadata()?;
+        let ft = meta.file_type();
+        let device = ft.is_block_device() || (cfg!(target_os = "macos") && ft.is_char_device());
+        if !(device || (allow_files && ft.is_file())) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a disk device", path.display()),
+            ));
+        }
+        let alignment = if ft.is_char_device() { 4096 } else { 1 };
+        let mut len = meta.len();
+        if len == 0 {
+            use std::io::{Seek, SeekFrom};
+            let mut f = &file;
+            len = f.seek(SeekFrom::End(0)).unwrap_or(0);
+            let _ = f.seek(SeekFrom::Start(0));
+        }
+        if len == 0 {
+            len = raw_device_size(&canonical);
+        }
+        Ok(Arc::new(NoFollowDevice {
+            file,
+            len,
+            alignment,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = allow_files;
+        let dev = open_read_only(path)?;
+        let dev = if dev.len() == 0 {
+            match raw_device_size(path) {
+                0 => dev,
+                sz => dev.with_len(sz),
+            }
+        } else {
+            dev
+        };
+        Ok(Arc::new(dev))
+    }
+}
+
+/// A device opened by [`open_for_helper`] on Unix: positional, read-only reads, widened
+/// to whole aligned sectors for character devices (macOS `/dev/rdiskN`).
+#[cfg(unix)]
+#[derive(Debug)]
+struct NoFollowDevice {
+    file: std::fs::File,
+    len: u64,
+    alignment: u32,
+}
+
+#[cfg(unix)]
+impl NoFollowDevice {
+    fn read_full(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let Some(rest) = buf.get_mut(done..) else {
+                break;
+            };
+            match self.file.read_at(rest, offset.saturating_add(done as u64)) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+}
+
+#[cfg(unix)]
+impl BlockDevice for NoFollowDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
+        if offset >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = usize::try_from((buf.len() as u64).min(self.len - offset)).unwrap_or(0);
+        let Some(buf) = buf.get_mut(..want) else {
+            return Ok(0);
+        };
+        let align = u64::from(self.alignment);
+        if align <= 1
+            || (offset.checked_rem(align) == Some(0) && (want as u64).checked_rem(align) == Some(0))
+        {
+            return self.read_full(offset, buf);
+        }
+        let start = offset - offset % align;
+        let end = offset
+            .checked_add(want as u64)
+            .and_then(|e| e.checked_add(align - 1))
+            .map(|e| e - e % align)
+            .ok_or_else(|| bib_io::invalid_input("read range overflows"))?;
+        let span =
+            usize::try_from(end - start).map_err(|_| bib_io::invalid_input("read too large"))?;
+        let mut bounce = vec![0u8; span];
+        let got = self.read_full(start, &mut bounce)?;
+        let skip = usize::try_from(offset - start).unwrap_or(0);
+        let avail = got.saturating_sub(skip).min(want);
+        if let (Some(d), Some(s)) = (buf.get_mut(..avail), bounce.get(skip..skip + avail)) {
+            d.copy_from_slice(s);
+        }
+        Ok(avail)
+    }
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn block_size(&self) -> u32 {
+        self.alignment.max(512)
     }
 }
 
@@ -874,6 +1017,39 @@ mod tests {
         drop(dev);
         drop(client);
         server.join().unwrap();
+    }
+
+    /// D-M1: what was actually opened is checked, not just the path.
+    #[cfg(unix)]
+    #[test]
+    fn helper_open_checks_the_opened_file_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("disk.img");
+        std::fs::write(&img, vec![7u8; 8192]).unwrap();
+        // A regular file only with `allow_files`.
+        assert!(open_for_helper(&img, false).is_err());
+        let dev = open_for_helper(&img, true).unwrap();
+        assert_eq!(dev.len(), 8192);
+        // Folders and non-disk character devices never.
+        assert!(open_for_helper(dir.path(), true).is_err());
+        #[cfg(target_os = "linux")]
+        assert!(open_for_helper(Path::new("/dev/null"), true).is_err());
+        // A link is resolved before the policy-checked open (never followed by it).
+        let link = dir.path().join("link.img");
+        std::os::unix::fs::symlink(&img, &link).unwrap();
+        assert_eq!(open_for_helper(&link, true).unwrap().len(), 8192);
+    }
+
+    /// D-L2: waiting for a helper process is bounded.
+    #[cfg(unix)]
+    #[test]
+    fn helper_exit_wait_is_bounded() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let start = Instant::now();
+        assert!(!wait_bounded(&mut child, Duration::from_millis(100)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        child.kill().unwrap();
+        assert!(wait_bounded(&mut child, Duration::from_secs(5)));
     }
 
     #[test]

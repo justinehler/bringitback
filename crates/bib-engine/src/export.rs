@@ -15,13 +15,19 @@
 //!   names); paths are built component by component under the destination, so nothing
 //!   can escape it. Existing symbolic links in the way are never followed.
 //! * Symbolic links in the scan are reported as skipped rather than recreated.
+//! * **No clobbering.** With [`ConflictPolicy::Overwrite`], content is written to a new
+//!   temporary file next to the destination and renamed over it only once it is
+//!   complete, so a read error or a cancel leaves an existing file untouched (and the
+//!   rename replaces a symbolic link planted in the way instead of following it). Two
+//!   entries of the same export that map to the same name are never written over each
+//!   other: the second gets a numbered name, as with [`ConflictPolicy::KeepBoth`].
 //!
 //! With [`ExportOptions::write_manifest`], every recovered file is hashed while it is
 //! written and the destination receives `recovery-manifest.sha256` (`sha256sum -c`
 //! format: `<sha256>  <relative path>`) and `recovery-report.json` (what was recovered,
 //! from where, and what was skipped or failed).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -231,8 +237,9 @@ fn write_manifest_files(
     ctx: &RecoveryContext,
     root: &Path,
     report: &mut ExportReport,
+    names: &mut DestNames,
 ) -> std::io::Result<()> {
-    let (mut f, manifest) = create_file(root, MANIFEST_NAME, ConflictPolicy::KeepBoth)?
+    let out = create_file(root, MANIFEST_NAME, ConflictPolicy::KeepBoth, names)?
         .ok_or_else(|| std::io::Error::other("manifest name unavailable"))?;
     let mut text = String::new();
     for r in &report.files {
@@ -241,8 +248,7 @@ fn write_manifest_files(
         text.push_str(&r.path);
         text.push('\n');
     }
-    f.write_all(text.as_bytes())?;
-    f.flush()?;
+    let manifest = out.write_all_and_commit(text.as_bytes(), names)?;
     report.manifest_path = Some(manifest.to_string_lossy().into_owned());
     let manifest_name = manifest
         .file_name()
@@ -267,20 +273,27 @@ fn write_manifest_files(
         errors: &report.errors,
     };
     let json = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
-    let (mut f, path) = create_file(root, REPORT_NAME, ConflictPolicy::KeepBoth)?
+    let out = create_file(root, REPORT_NAME, ConflictPolicy::KeepBoth, names)?
         .ok_or_else(|| std::io::Error::other("report name unavailable"))?;
-    f.write_all(&json)?;
-    f.flush()?;
+    let path = out.write_all_and_commit(&json, names)?;
     report.report_path = Some(path.to_string_lossy().into_owned());
     Ok(())
 }
 
 // ---------------------------------------------------------------------- names
 
-const RESERVED: [&str; 22] = [
+const RESERVED: [&str; 24] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "CONIN$",
+    "CONOUT$",
 ];
+
+/// Removes the trailing dots and spaces Windows strips from names.
+fn trim_trailing_dots(s: &mut String) {
+    while s.ends_with('.') || s.ends_with(' ') {
+        s.pop();
+    }
+}
 
 /// Makes an on-disk name safe as a single path component on every platform.
 pub fn sanitize_component(name: &str) -> String {
@@ -292,9 +305,7 @@ pub fn sanitize_component(name: &str) -> String {
             c => c,
         })
         .collect();
-    while s.ends_with('.') || s.ends_with(' ') {
-        s.pop();
-    }
+    trim_trailing_dots(&mut s);
     if s.is_empty() || s.chars().all(|c| c == '.') {
         return "_".into();
     }
@@ -316,6 +327,11 @@ pub fn sanitize_component(name: &str) -> String {
         }
         s.truncate(cut);
         s.push_str(&ext);
+        // The cut may have landed just after a dot or a space.
+        trim_trailing_dots(&mut s);
+        if s.is_empty() {
+            return "_".into();
+        }
     }
     s
 }
@@ -499,6 +515,18 @@ pub fn check_destination(source: &Source, dest: &Path, allow_same_device: bool) 
     }
     let dest_c = canonical_destination(dest)?;
     match source.origin() {
+        // A caller-supplied device (RAID, decrypted volume, ...) is checked against the
+        // physical origins it was built from, when the caller named them.
+        SourceOrigin::Provided(_) => source
+            .backing()
+            .iter()
+            .try_for_each(|o| check_origin(o, &dest_c)),
+        origin => check_origin(origin, &dest_c),
+    }
+}
+
+fn check_origin(origin: &SourceOrigin, dest_c: &Path) -> Result<()> {
+    match origin {
         SourceOrigin::Provided(_) => Ok(()),
         SourceOrigin::ImageFile(img) => {
             let img_c = std::fs::canonicalize(img)?;
@@ -513,7 +541,7 @@ pub fn check_destination(source: &Source, dest: &Path, allow_same_device: bool) 
             }
             Ok(())
         }
-        SourceOrigin::RawDevice(dev) => match same_physical_device(dev, &dest_c) {
+        SourceOrigin::RawDevice(dev) => match same_physical_device(dev, dest_c) {
             Some(false) => Ok(()),
             Some(true) => Err(EngineError::SameDevice(format!(
                 "refusing to recover onto the disk being recovered ({}): writing there can \
@@ -701,14 +729,88 @@ fn ensure_dir(
     Ok(path)
 }
 
+/// Destination names handed out during one export run.
+#[derive(Debug, Default)]
+struct DestNames {
+    /// Final paths written in this run: never overwritten by a later entry.
+    written: HashSet<PathBuf>,
+    /// Next ` (n)` suffix to try per destination path, so N same-named files cost O(N)
+    /// probes in total instead of O(N²).
+    next_suffix: HashMap<PathBuf, u32>,
+    /// Sequence number of temporary files.
+    tmp_seq: u64,
+}
+
+/// A destination file being written.
+#[derive(Debug)]
+struct OutFile {
+    file: File,
+    /// Where the content ends up.
+    path: PathBuf,
+    /// The temporary sibling written instead of `path` (overwrite), renamed over it by
+    /// [`OutFile::commit`].
+    tmp: Option<PathBuf>,
+}
+
+impl OutFile {
+    /// Drops the partial content. An existing file at `path` is left untouched when a
+    /// temporary file was used.
+    fn discard(self) {
+        let OutFile { file, path, tmp } = self;
+        drop(file);
+        let _ = std::fs::remove_file(tmp.as_ref().unwrap_or(&path));
+    }
+
+    /// Finishes the file (renaming a temporary file over the destination) and returns
+    /// its final path.
+    fn commit(self, names: &mut DestNames) -> std::io::Result<PathBuf> {
+        let OutFile { file, path, tmp } = self;
+        // Close before renaming: Windows cannot rename an open file.
+        drop(file);
+        if let Some(t) = tmp {
+            if let Err(e) = std::fs::rename(&t, &path) {
+                let _ = std::fs::remove_file(&t);
+                return Err(e);
+            }
+        }
+        names.written.insert(path.clone());
+        Ok(path)
+    }
+
+    fn write_all_and_commit(
+        mut self,
+        data: &[u8],
+        names: &mut DestNames,
+    ) -> std::io::Result<PathBuf> {
+        if let Err(e) = self.file.write_all(data).and_then(|()| self.file.flush()) {
+            self.discard();
+            return Err(e);
+        }
+        self.commit(names)
+    }
+}
+
 /// Opens the destination file according to `policy`; `None` means skip.
 fn create_file(
     dir: &Path,
     name: &str,
     policy: ConflictPolicy,
-) -> std::io::Result<Option<(File, PathBuf)>> {
+    names: &mut DestNames,
+) -> std::io::Result<Option<OutFile>> {
     let path = dir.join(name);
+    let plain = |file: File, path: PathBuf| {
+        Some(OutFile {
+            file,
+            path,
+            tmp: None,
+        })
+    };
     match policy {
+        // A name already written by this export is never replaced: the second entry
+        // gets a numbered name instead.
+        ConflictPolicy::Overwrite if names.written.contains(&path) => {
+            create_numbered(dir, name, names).map(|(f, p)| plain(f, p))
+        }
         ConflictPolicy::Overwrite => {
             if let Ok(m) = std::fs::symlink_metadata(&path) {
                 if !m.is_file() {
@@ -718,41 +820,70 @@ fn create_file(
                     )));
                 }
             }
-            let f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)?;
-            Ok(Some((f, path)))
-        }
-        ConflictPolicy::Skip => match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(f) => Ok(Some((f, path))),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-            Err(e) => Err(e),
-        },
-        ConflictPolicy::KeepBoth => {
-            for n in 0u32..10_000 {
-                let candidate = if n == 0 {
-                    path.clone()
-                } else {
-                    dir.join(numbered(name, n))
-                };
-                match OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&candidate)
-                {
-                    Ok(f) => return Ok(Some((f, candidate))),
+            // Write a new sibling and rename it over `path` once complete. Creating it
+            // with `create_new` never follows a link, and the rename replaces whatever
+            // is at `path` (even a symbolic link swapped in meanwhile) without
+            // following it.
+            loop {
+                names.tmp_seq += 1;
+                let tmp = dir.join(format!(
+                    ".bib-recover-{}-{}.tmp",
+                    std::process::id(),
+                    names.tmp_seq
+                ));
+                match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                    Ok(file) => {
+                        return Ok(Some(OutFile {
+                            file,
+                            path,
+                            tmp: Some(tmp),
+                        }))
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(e),
                 }
             }
-            Err(std::io::Error::other(format!(
-                "too many files named {name} in {}",
-                dir.display()
-            )))
+        }
+        ConflictPolicy::Skip => match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => Ok(plain(f, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e),
+        },
+        ConflictPolicy::KeepBoth => create_numbered(dir, name, names).map(|(f, p)| plain(f, p)),
+    }
+}
+
+/// Creates `name`, or the first free `name (n)`, in `dir`.
+fn create_numbered(
+    dir: &Path,
+    name: &str,
+    names: &mut DestNames,
+) -> std::io::Result<(File, PathBuf)> {
+    let key = dir.join(name);
+    let start = names.next_suffix.get(&key).copied().unwrap_or(0);
+    for n in start..=u32::MAX {
+        let candidate = if n == 0 {
+            key.clone()
+        } else {
+            dir.join(numbered(name, n))
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                names.next_suffix.insert(key, n.saturating_add(1));
+                return Ok((f, candidate));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
+    Err(std::io::Error::other(format!(
+        "too many files named {name} in {}",
+        dir.display()
+    )))
 }
 
 const CHUNK: usize = 4 << 20;
@@ -804,6 +935,7 @@ pub fn export_entries(
     let mut created: Vec<(PathBuf, Option<i64>)> = Vec::new();
     let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
     verified_dirs.insert(root.clone());
+    let mut names = DestNames::default();
     let mut buf = vec![0u8; CHUNK];
     'items: for item in items {
         if opts.stop_flag.load(Ordering::Relaxed) {
@@ -860,7 +992,7 @@ pub fn export_entries(
                 continue;
             }
         };
-        let (mut file, path) = match create_file(&dir, name, opts.conflict) {
+        let mut out = match create_file(&dir, name, opts.conflict, &mut names) {
             Ok(Some(f)) => f,
             Ok(None) => {
                 report.skipped.push(issue("already exists".into()));
@@ -885,8 +1017,7 @@ pub fn export_entries(
         let loc = match ctx.session().content_location(e.id) {
             Ok(l) => l,
             Err(err) => {
-                drop(file);
-                let _ = std::fs::remove_file(&path);
+                out.discard();
                 report.errors.push(issue(err.to_string()));
                 prog.files_done += 1;
                 continue;
@@ -896,16 +1027,15 @@ pub fn export_entries(
         let mut offset = 0u64;
         while offset < e.size {
             if opts.stop_flag.load(Ordering::Relaxed) {
-                drop(file);
-                let _ = std::fs::remove_file(&path);
+                out.discard();
+                report.bytes_written = report.bytes_written.saturating_sub(offset);
                 report.cancelled = true;
                 break 'items;
             }
             let read_res = ctx.read_location(&loc, offset, &mut buf);
             let n = match read_res {
                 Ok(0) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&path);
+                    out.discard();
                     report.bytes_written = report.bytes_written.saturating_sub(offset);
                     report.errors.push(issue(format!(
                         "content ended at byte {offset} of {}",
@@ -916,8 +1046,7 @@ pub fn export_entries(
                 }
                 Ok(n) => n,
                 Err(err) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&path);
+                    out.discard();
                     report.bytes_written = report.bytes_written.saturating_sub(offset);
                     report.errors.push(issue(err.to_string()));
                     prog.files_done += 1;
@@ -925,10 +1054,9 @@ pub fn export_entries(
                 }
             };
             let chunk = buf.get(..n).unwrap_or_default();
-            if let Err(err) = file.write_all(chunk) {
+            if let Err(err) = out.file.write_all(chunk) {
                 let fatal = is_fatal_dest_error(&err);
-                drop(file);
-                let _ = std::fs::remove_file(&path);
+                out.discard();
                 report.bytes_written = report.bytes_written.saturating_sub(offset);
                 report.errors.push(issue(err.to_string()));
                 prog.files_done += 1;
@@ -951,35 +1079,43 @@ pub fn export_entries(
         }
         if opts.set_times {
             if let Some(t) = e.modified.and_then(ms_to_time) {
-                let _ = file.set_modified(t);
+                let _ = out.file.set_modified(t);
             }
         }
-        if let Err(err) = file.flush() {
-            let fatal = is_fatal_dest_error(&err);
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            report.bytes_written = report.bytes_written.saturating_sub(offset);
-            report.errors.push(issue(err.to_string()));
-            if fatal {
-                prog.files_done += 1;
-                break 'items;
+        let committed = match out.file.flush() {
+            Ok(()) => out.commit(&mut names),
+            Err(err) => {
+                out.discard();
+                Err(err)
             }
-        } else {
-            report.files_recovered += 1;
-            if matches!(e.health, RecoveryHealth::Partial { .. }) {
-                report.partial_recovered += 1;
+        };
+        match committed {
+            Err(err) => {
+                let fatal = is_fatal_dest_error(&err);
+                report.bytes_written = report.bytes_written.saturating_sub(offset);
+                report.errors.push(issue(err.to_string()));
+                if fatal {
+                    prog.files_done += 1;
+                    break 'items;
+                }
             }
-            // Every written file is listed (callers mark them recovered or post-process
-            // them); the hash is only computed for the manifest.
-            report.files.push(RecoveredFile {
-                path: relative(&root, &path),
-                sha256: hasher.map(|h| hex(&h.finalize())).unwrap_or_default(),
-                size: offset,
-                entry_id: e.id,
-                original_path: e.path.clone(),
-                source: e.source,
-                health: health_name(&e.health),
-            });
+            Ok(path) => {
+                report.files_recovered += 1;
+                if matches!(e.health, RecoveryHealth::Partial { .. }) {
+                    report.partial_recovered += 1;
+                }
+                // Every written file is listed (callers mark them recovered or post-process
+                // them); the hash is only computed for the manifest.
+                report.files.push(RecoveredFile {
+                    path: relative(&root, &path),
+                    sha256: hasher.map(|h| hex(&h.finalize())).unwrap_or_default(),
+                    size: offset,
+                    entry_id: e.id,
+                    original_path: e.path.clone(),
+                    source: e.source,
+                    health: health_name(&e.health),
+                });
+            }
         }
         prog.files_done += 1;
         if last_progress.elapsed() >= PROGRESS_EVERY {
@@ -991,7 +1127,7 @@ pub fn export_entries(
     progress(&prog);
     report.dirs_created = created.len() as u64;
     if opts.write_manifest {
-        if let Err(err) = write_manifest_files(ctx, &root, &mut report) {
+        if let Err(err) = write_manifest_files(ctx, &root, &mut report, &mut names) {
             report.errors.push(ExportIssue {
                 entry_id: 0,
                 path: MANIFEST_NAME.into(),
@@ -1014,7 +1150,7 @@ pub fn export_entries(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -1074,6 +1210,198 @@ mod tests {
         if let Some((mp, _)) = table.iter().find(|(_, s)| s == "tmpfs") {
             assert_eq!(linux_same_device(Path::new(src), mp), Some(false));
         }
+    }
+
+    #[test]
+    fn truncation_never_leaves_a_trailing_dot_or_space() {
+        // No usable extension (too long), and the 240-byte cut lands right after a dot.
+        let name = format!("{}.{}", "a".repeat(239), "b".repeat(20));
+        let s = sanitize_component(&name);
+        assert_eq!(s, "a".repeat(239));
+        let name = format!("{} {}", "a".repeat(239), "b".repeat(20));
+        assert_eq!(sanitize_component(&name), "a".repeat(239));
+        assert_eq!(sanitize_component("CONIN$"), "_CONIN$");
+        assert_eq!(sanitize_component("conout$.txt"), "_conout$.txt");
+    }
+
+    /// A context over a memory image holding carved hits `(offset, size, name)`.
+    fn carved_ctx(img: Vec<u8>, hits: &[(u64, u64, &str)]) -> (RecoveryContext, Vec<i64>) {
+        use crate::scanner::{ScanMode, ScanStatus};
+        use crate::session::{ScanMeta, ScanSession};
+        use bib_carver::{CarvedFile, Confidence, FileCategory, SignatureKind};
+
+        let source =
+            Source::from_device("mem", Arc::new(bib_io::MemoryBlockDevice::new(img))).unwrap();
+        let spec = source.target(None).unwrap().spec;
+        let mut session = ScanSession::in_memory().unwrap();
+        session
+            .put_scan_meta(&ScanMeta {
+                source_path: "mem".into(),
+                source_size: source.len(),
+                target: spec,
+                mode: ScanMode::CarveOnly,
+                history_id: None,
+                status: ScanStatus::Completed,
+                started_at: 0,
+                updated_at: 0,
+                finished_at: None,
+                metadata_mode: None,
+                carve_done: true,
+                carve_checkpoint: 0,
+                carve_total: 0,
+                error: None,
+            })
+            .unwrap();
+        let carved: Vec<(CarvedFile, u64)> = hits
+            .iter()
+            .enumerate()
+            .map(|(i, &(offset, size, name))| {
+                (
+                    CarvedFile {
+                        id: i as u64 + 1,
+                        kind: SignatureKind::Jpeg,
+                        category: FileCategory::Photo,
+                        extension: "jpg",
+                        mime_type: "image/jpeg",
+                        offset,
+                        size,
+                        confidence: Confidence::High,
+                        size_validated: true,
+                        suggested_name: name.to_string(),
+                        overlaps_known_extent: false,
+                        known_extent_overlap_bytes: 0,
+                    },
+                    0,
+                )
+            })
+            .collect();
+        let ids = session
+            .insert_carved(&carved)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EntryKind::File)
+            .map(|e| e.id)
+            .collect();
+        let ctx = RecoveryContext::with_source(&crate::default_registry(), session, source, None)
+            .unwrap();
+        (ctx, ids)
+    }
+
+    fn overwrite_opts() -> ExportOptions {
+        ExportOptions {
+            conflict: ConflictPolicy::Overwrite,
+            allow_same_device: true,
+            set_times: false,
+            ..ExportOptions::default()
+        }
+    }
+
+    /// C-H3: two entries of one export mapping to the same name must not overwrite each
+    /// other (losing the first and counting it twice).
+    #[test]
+    fn overwrite_never_replaces_a_file_written_by_the_same_export() {
+        let mut img = vec![0u8; 64 << 10];
+        img[4096..8192].fill(b'A');
+        img[16384..20480].fill(b'B');
+        let (ctx, ids) = carved_ctx(img, &[(4096, 4096, "same.jpg"), (16384, 4096, "same.jpg")]);
+        assert_eq!(ids.len(), 2);
+        let out = tempfile::tempdir().unwrap();
+        std::fs::write(out.path().join("same.jpg"), b"old").unwrap();
+        let report =
+            export_entries(&ctx, &ids, out.path(), &overwrite_opts(), &mut |_| {}).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.files_recovered, 2);
+        let paths: HashSet<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, HashSet::from(["same.jpg", "same (1).jpg"]));
+        // The pre-existing file was replaced once; both recovered contents survive.
+        let a = std::fs::read(out.path().join("same.jpg")).unwrap();
+        let b = std::fs::read(out.path().join("same (1).jpg")).unwrap();
+        assert_eq!(a, vec![b'A'; 4096]);
+        assert_eq!(b, vec![b'B'; 4096]);
+        // No temporary files are left behind.
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 2);
+    }
+
+    /// C-L5: a failed read (or a cancel) under `Overwrite` leaves an existing file
+    /// untouched.
+    #[test]
+    fn overwrite_keeps_the_existing_file_when_the_read_fails() {
+        // The hit runs past the end of the image, so its content ends early.
+        let (ctx, ids) = carved_ctx(vec![7u8; 16 << 10], &[(8192, 64 << 10, "photo.jpg")]);
+        let out = tempfile::tempdir().unwrap();
+        let existing = out.path().join("photo.jpg");
+        std::fs::write(&existing, b"precious").unwrap();
+        let report =
+            export_entries(&ctx, &ids, out.path(), &overwrite_opts(), &mut |_| {}).unwrap();
+        assert_eq!(report.files_recovered, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"precious");
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 1);
+
+        // Cancelled before anything is read: same guarantee.
+        let (ctx, ids) = carved_ctx(vec![7u8; 16 << 10], &[(0, 4096, "photo.jpg")]);
+        let opts = overwrite_opts();
+        let report = export_entries(&ctx, &ids, out.path(), &opts, &mut |p| {
+            if p.files_total > 0 {
+                opts.stop_flag.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"precious");
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn keep_both_numbers_many_same_named_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut names = DestNames::default();
+        for n in 0..50u32 {
+            let out = create_file(dir.path(), "x.txt", ConflictPolicy::KeepBoth, &mut names)
+                .unwrap()
+                .unwrap();
+            let want = if n == 0 {
+                "x.txt".to_string()
+            } else {
+                numbered("x.txt", n)
+            };
+            assert_eq!(out.path, dir.path().join(want));
+            out.commit(&mut names).unwrap();
+        }
+        // The next free suffix is remembered: no re-probing from (1).
+        assert_eq!(names.next_suffix.get(&dir.path().join("x.txt")), Some(&50));
+    }
+
+    /// C-M2: a provided device (RAID, decrypted volume) is checked against the image
+    /// files and raw devices it was built from.
+    #[test]
+    fn provided_sources_are_checked_against_their_backing_origins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("member0.img");
+        std::fs::write(&img, b"x").unwrap();
+        let dev = || -> Arc<dyn bib_io::BlockDevice> {
+            Arc::new(bib_io::MemoryBlockDevice::new(vec![0u8; 4096]))
+        };
+        let plain = Source::from_device("raid", dev()).unwrap();
+        assert!(plain.backing().is_empty());
+        assert!(check_destination(&plain, &tmp.path().join("out"), false).is_ok());
+        let backed = Source::from_device_with_backing(
+            "raid",
+            dev(),
+            [
+                SourceOrigin::Provided("ignored".into()),
+                SourceOrigin::ImageFile(img.clone()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(backed.backing(), &[SourceOrigin::ImageFile(img)]);
+        assert!(matches!(
+            check_destination(&backed, &tmp.path().join("out"), false),
+            Err(EngineError::SameDevice(_))
+        ));
+        assert!(check_destination(&backed, &tmp.path().join("out"), true).is_ok());
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert!(check_destination(&backed, elsewhere.path(), false).is_ok());
     }
 
     #[test]

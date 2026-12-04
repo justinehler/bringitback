@@ -5,17 +5,21 @@
 //! how far the scan got and its status. The index is rewritten atomically (temporary
 //! file + rename), so a crash never leaves it half-written; if it is missing or corrupt
 //! it is rebuilt by scanning the workspace (and any extra folders) for `.bibscan` files,
-//! which are also picked up when they were created without the registry.
+//! which are also picked up when they were created without the registry. A corrupt
+//! index is first kept aside as `recent-sessions.json.corrupt-<ms>` rather than silently
+//! replaced. Session files that cannot be read are not re-opened until they change.
 //!
 //! A scan that is still marked [`ScanStatus::Running`] but is not running in this process
-//! was interrupted by a crash or a forced quit: [`RecentSessions::list_recent`] flags it
-//! as [`RecentSession::interrupted`] so the UI can offer to resume it.
+//! nor in another live one (see [`ScanSession::scan_lock_holder`]) was interrupted by a
+//! crash or a forced quit: [`RecentSessions::list_recent`] flags it as
+//! [`RecentSession::interrupted`] so the UI can offer to resume it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +73,8 @@ pub struct RecentSession {
     #[serde(default)]
     pub error: Option<String>,
     /// `true` when the session says [`ScanStatus::Running`] but no scan in this process
-    /// is writing it: it was interrupted (crash, forced quit) and can be resumed.
+    /// or another live one is writing it: it was interrupted (crash, forced quit) and can
+    /// be resumed.
     /// Computed by [`RecentSessions::list_recent`]; not stored.
     #[serde(default, skip_deserializing)]
     pub interrupted: bool,
@@ -147,7 +152,31 @@ pub struct RecentSessions {
     scan_dirs: Vec<PathBuf>,
     /// Sessions a scan in this process is currently writing.
     active: Mutex<HashSet<PathBuf>>,
+    /// Session files that could not be read, with the size and modification time they
+    /// had then: not re-opened (each try can wait on SQLite locks) until they change.
+    unreadable: Mutex<HashMap<PathBuf, FileStamp>>,
     lock: Mutex<()>,
+}
+
+/// Size and modification time of a file.
+type FileStamp = (u64, Option<SystemTime>);
+
+fn stamp(path: &Path) -> Option<FileStamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+/// How long discovery waits on a session file locked by another connection.
+const DISCOVER_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// What reading the index found.
+enum Loaded {
+    /// No index yet.
+    Missing,
+    /// The index's sessions.
+    Ok(Vec<RecentSession>),
+    /// An index that cannot be parsed (or is from a newer version).
+    Unreadable,
 }
 
 /// Canonical form of a session path (as given when it cannot be resolved).
@@ -169,6 +198,7 @@ impl RecentSessions {
             scan_dirs: vec![dir.clone()],
             dir,
             active: Mutex::new(HashSet::new()),
+            unreadable: Mutex::new(HashMap::new()),
             lock: Mutex::new(()),
         })
     }
@@ -200,11 +230,39 @@ impl RecentSessions {
         self.active.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Reads the index; `None` when it is missing or unreadable (rebuilt by scanning).
-    fn load(&self) -> Option<Vec<RecentSession>> {
-        let bytes = std::fs::read(self.index_path()).ok()?;
-        let idx: IndexFile = serde_json::from_slice(&bytes).ok()?;
-        (idx.version <= INDEX_VERSION).then_some(idx.sessions)
+    fn unreadable_guard(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, FileStamp>> {
+        self.unreadable.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reads the index.
+    fn load(&self) -> Loaded {
+        let bytes = match std::fs::read(self.index_path()) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing,
+            Err(_) => return Loaded::Unreadable,
+        };
+        match serde_json::from_slice::<IndexFile>(&bytes) {
+            Ok(idx) if idx.version <= INDEX_VERSION => Loaded::Ok(idx.sessions),
+            _ => Loaded::Unreadable,
+        }
+    }
+
+    /// The index's sessions for a read-modify-write. An unreadable index is kept aside
+    /// (never silently overwritten) and rebuilt from the session files on disk; the
+    /// flag says the list must be saved.
+    fn load_for_update(&self) -> (Vec<RecentSession>, bool) {
+        match self.load() {
+            Loaded::Ok(list) => (list, false),
+            Loaded::Missing => (Vec::new(), false),
+            Loaded::Unreadable => {
+                let index = self.index_path();
+                let aside = self
+                    .dir
+                    .join(format!("{INDEX_FILE}.corrupt-{}", crate::util::now_ms()));
+                let _ = std::fs::rename(&index, &aside);
+                (self.discover(&[]), true)
+            }
+        }
     }
 
     fn save(&self, sessions: &[RecentSession]) -> Result<()> {
@@ -249,14 +307,27 @@ impl RecentSessions {
                 {
                     continue;
                 }
-                if !ScanSession::is_session_file(&path) {
+                let st = stamp(&path);
+                if st.is_some() && self.unreadable_guard().get(&norm) == st.as_ref() {
                     continue;
                 }
-                let rec = ScanSession::open(&path)
-                    .ok()
-                    .and_then(|s| RecentSession::from_session(&s).ok().flatten());
-                if let Some(rec) = rec {
-                    found.push(rec);
+                let rec = if ScanSession::is_session_file(&path) {
+                    ScanSession::open_with_busy_timeout(&path, DISCOVER_BUSY_TIMEOUT)
+                        .ok()
+                        .and_then(|s| RecentSession::from_session(&s).ok().flatten())
+                } else {
+                    None
+                };
+                match rec {
+                    Some(rec) => {
+                        self.unreadable_guard().remove(&norm);
+                        found.push(rec);
+                    }
+                    None => {
+                        if let Some(st) = st {
+                            self.unreadable_guard().insert(norm, st);
+                        }
+                    }
                 }
             }
         }
@@ -276,9 +347,7 @@ impl RecentSessions {
     /// missing from the index are added to it; interrupted scans are flagged.
     pub fn list_recent(&self) -> Result<Vec<RecentSession>> {
         let _g = self.guard();
-        let loaded = self.load();
-        let corrupt = loaded.is_none() && self.index_path().exists();
-        let mut list = loaded.unwrap_or_default();
+        let (mut list, corrupt) = self.load_for_update();
         let found = self.discover(&list);
         let changed = !found.is_empty() || corrupt;
         list.extend(found);
@@ -288,7 +357,9 @@ impl RecentSessions {
         }
         let active = self.active();
         for r in &mut list {
-            r.interrupted = r.status == ScanStatus::Running && !active.contains(&r.session_path);
+            r.interrupted = r.status == ScanStatus::Running
+                && !active.contains(&r.session_path)
+                && ScanSession::scan_lock_holder(&r.session_path).is_none();
         }
         Ok(list)
     }
@@ -335,7 +406,7 @@ impl RecentSessions {
         let _g = self.guard();
         rec.session_path = normalize(&rec.session_path);
         rec.interrupted = false;
-        let mut list = self.load().unwrap_or_default();
+        let (mut list, _) = self.load_for_update();
         list.retain(|r| !same_path(&r.session_path, &rec.session_path));
         list.push(rec);
         Self::sort_and_cap(&mut list);
@@ -346,12 +417,12 @@ impl RecentSessions {
     /// registered.
     pub fn remove(&self, session_path: &Path) -> Result<bool> {
         let _g = self.guard();
-        let mut list = self.load().unwrap_or_default();
+        let (mut list, corrupt) = self.load_for_update();
         let before = list.len();
         list.retain(|r| !same_path(&r.session_path, session_path));
         self.active().retain(|p| !same_path(p, session_path));
         let removed = list.len() != before;
-        if removed {
+        if removed || corrupt {
             self.save(&list)?;
         }
         Ok(removed)
@@ -360,11 +431,11 @@ impl RecentSessions {
     /// Drops records whose `.bibscan` file no longer exists. Returns how many.
     pub fn prune_missing(&self) -> Result<usize> {
         let _g = self.guard();
-        let mut list = self.load().unwrap_or_default();
+        let (mut list, corrupt) = self.load_for_update();
         let before = list.len();
         list.retain(|r| r.session_path.is_file());
         let pruned = before - list.len();
-        if pruned > 0 {
+        if pruned > 0 || corrupt {
             self.save(&list)?;
         }
         Ok(pruned)
@@ -485,11 +556,49 @@ mod tests {
         assert_eq!(list.len(), 2, "{list:?}");
         assert_eq!(list[0].status, ScanStatus::Completed);
         assert_eq!(list[1].status, ScanStatus::Failed);
-        // Corrupt index: rebuilt from disk.
+        // Corrupt index: kept aside, then rebuilt from disk.
         std::fs::write(reg.index_path(), b"{ truncated").unwrap();
         assert_eq!(reg.list_recent().unwrap().len(), 2);
         let raw = std::fs::read(reg.index_path()).unwrap();
         assert!(serde_json::from_slice::<IndexFile>(&raw).is_ok());
+        let backups: Vec<_> = std::fs::read_dir(ws.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{INDEX_FILE}.corrupt-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), b"{ truncated");
+        // An update over a corrupt index keeps the sessions found on disk too.
+        std::fs::write(reg.index_path(), b"[]]").unwrap();
+        let third = make_session(&ws.path().join("three.bibscan"), ScanStatus::Cancelled, 7);
+        reg.upsert_from_session(&third).unwrap();
+        let raw = std::fs::read(reg.index_path()).unwrap();
+        let idx: IndexFile = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(idx.sessions.len(), 3, "{:?}", idx.sessions);
+        // Files that cannot be read are remembered and not re-opened until they change.
+        assert!(reg
+            .unreadable_guard()
+            .keys()
+            .any(|p| p.ends_with("junk.bibscan")));
+    }
+
+    #[test]
+    fn a_session_scanned_by_another_live_process_is_not_interrupted() {
+        let ws = tempfile::tempdir().unwrap();
+        let path = ws.path().join("busy.bibscan");
+        let s = make_session(&path, ScanStatus::Running, now_ms());
+        // Another registry (another process) sees the scan lock of a live process.
+        let lock = s.lock_for_scan().unwrap().unwrap();
+        let reg = RecentSessions::new(ws.path()).unwrap();
+        let list = reg.list_recent().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].interrupted);
+        drop(lock);
+        assert!(reg.list_recent().unwrap()[0].interrupted);
     }
 
     #[test]
