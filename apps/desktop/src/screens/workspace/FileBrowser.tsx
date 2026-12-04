@@ -381,7 +381,7 @@ function ListView({ listing }: { listing: ListingResult }) {
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items);
-  const { totals, selected } = useFolderSelection();
+  const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const entries = useApp((s) => s.entries);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
@@ -542,7 +542,13 @@ function ListView({ listing }: { listing: ListingResult }) {
                   {showPath && <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-subtle @[520px]:inline">{displayPath(entries, e)}</span>}
                 </div>
                 <div className="px-2">{isFolder ? <span className="font-mono text-[11.5px] text-subtle">{formatCount(total)} files</span> : <HealthBadge health={e.health} contentStatus={e.contentStatus} />}</div>
-                <div className="tnum px-2 text-right font-mono text-[12px] text-muted">{isFolder ? "" : formatBytes(e.size)}</div>
+                <div className="tnum px-2 text-right font-mono text-[12px] text-muted">
+                  {isFolder ? (
+                    total > 0 ? <span className="text-subtle">{formatBytes(folderBytes.get(e.id) ?? 0)}</span> : ""
+                  ) : (
+                    formatBytes(e.size)
+                  )}
+                </div>
                 <div className="tnum hidden truncate px-2 text-[12px] text-muted @[580px]:block">{formatDate(e.modified)}</div>
                 <div className="hidden truncate px-2 text-[12px] text-subtle @[840px]:block">{sourceLabel(e.source)}</div>
               </div>
@@ -564,7 +570,7 @@ function GridView({ listing }: { listing: ListingResult }) {
   const { items } = listing;
   const session = useApp((s) => s.session)!;
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items);
-  const { totals, selected } = useFolderSelection();
+  const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const ref = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
   const [layout, setLayout] = useState({ cols: 4, rowH: 180 });
@@ -697,7 +703,13 @@ function GridView({ listing }: { listing: ListingResult }) {
                       <div className="truncate text-[12px] font-medium" title={e.name}>
                         {e.name}
                       </div>
-                      <div className="truncate font-mono text-[10.5px] text-subtle">{isFolder ? `${formatCount(total)} files` : formatBytes(e.size)}</div>
+                      <div className="truncate font-mono text-[10.5px] text-subtle">
+                        {isFolder
+                          ? total > 0
+                            ? `${formatCount(total)} files · ${formatBytes(folderBytes.get(e.id) ?? 0)}`
+                            : "0 files"
+                          : formatBytes(e.size)}
+                      </div>
                     </div>
                   </div>
                 );

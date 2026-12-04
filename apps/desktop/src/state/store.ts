@@ -110,6 +110,7 @@ interface State {
   viewCounts: ViewCounts;
   extCounts: Map<string, number>;
   folderTotals: Map<string, number>;
+  folderBytes: Map<string, number>;
   rev: number;
   switchingCheckpoint: boolean;
 
@@ -249,6 +250,7 @@ export const useApp = create<State & Actions>((set, get) => {
     s.entryMeta.clear();
     s.extCounts.clear();
     s.folderTotals.clear();
+    s.folderBytes.clear();
     Object.assign(s.viewCounts, emptyCounts());
     lastRevAt = 0;
     clearTimers();
@@ -260,14 +262,16 @@ export const useApp = create<State & Actions>((set, get) => {
       clearTimeout(folderRebuildTimer);
       folderRebuildTimer = null;
     }
-    const { entries, folderTotals } = get();
+    const { entries, folderTotals, folderBytes } = get();
     folderTotals.clear();
+    folderBytes.clear();
     for (const e of entries.values()) {
       if (e.kind !== "file") continue;
       let p = e.parentId;
       let depth = 0;
       while (p && depth < 128) {
         folderTotals.set(p, (folderTotals.get(p) ?? 0) + 1);
+        folderBytes.set(p, (folderBytes.get(p) ?? 0) + e.size);
         p = entries.get(p)?.parentId ?? null;
         depth++;
       }
@@ -293,7 +297,7 @@ export const useApp = create<State & Actions>((set, get) => {
 
   const index = (list: FsEntry[], reset: boolean, immediateRev = false) => {
     const s = get();
-    const { entries, children, entryMeta, viewCounts, extCounts, folderTotals } = s;
+    const { entries, children, entryMeta, viewCounts, extCounts, folderTotals, folderBytes } = s;
     const wasEmpty = entries.size === 0;
     if (reset) clearIndexes();
 
@@ -334,6 +338,7 @@ export const useApp = create<State & Actions>((set, get) => {
           let depth = 0;
           while (p && depth < 128) {
             folderTotals.set(p, (folderTotals.get(p) ?? 0) + 1);
+            folderBytes.set(p, (folderBytes.get(p) ?? 0) + e.size);
             const parent = entries.get(p);
             if (!parent) {
               needsFolderRebuild = true;
@@ -345,6 +350,15 @@ export const useApp = create<State & Actions>((set, get) => {
         } else if (children.has(e.id)) {
           // A folder arrived after some of its children: recompute ancestor totals lazily.
           needsFolderRebuild = true;
+        }
+      } else if (e.kind === "file" && prev.size !== e.size) {
+        const delta = e.size - prev.size;
+        let p = e.parentId;
+        let depth = 0;
+        while (p && depth < 128) {
+          folderBytes.set(p, Math.max(0, (folderBytes.get(p) ?? 0) + delta));
+          p = entries.get(p)?.parentId ?? null;
+          depth++;
         }
       }
     }
@@ -455,6 +469,7 @@ export const useApp = create<State & Actions>((set, get) => {
     viewCounts: emptyCounts(),
     extCounts: new Map(),
     folderTotals: new Map(),
+    folderBytes: new Map(),
     rev: 0,
     switchingCheckpoint: false,
     view: { kind: "all" },

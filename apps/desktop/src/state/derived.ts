@@ -165,7 +165,13 @@ function fastNameCmp(a: FsEntry, b: FsEntry, entryMeta: Map<string, EntryMeta>, 
   return ka < kb ? -1 : ka > kb ? 1 : 0;
 }
 
-function compare(key: SortKey, dir: 1 | -1, entryMeta: Map<string, EntryMeta>, natural: boolean) {
+function compare(
+  key: SortKey,
+  dir: 1 | -1,
+  entryMeta: Map<string, EntryMeta>,
+  natural: boolean,
+  folderBytes?: Map<string, number>,
+) {
   return (a: FsEntry, b: FsEntry) => {
     let d = 0;
     switch (key) {
@@ -175,9 +181,12 @@ function compare(key: SortKey, dir: 1 | -1, entryMeta: Map<string, EntryMeta>, n
       case "health":
         d = HEALTH_RANK[a.health] - HEALTH_RANK[b.health];
         break;
-      case "size":
-        d = a.size - b.size;
+      case "size": {
+        const sa = a.kind === "folder" && folderBytes ? (folderBytes.get(a.id) ?? 0) : a.size;
+        const sb = b.kind === "folder" && folderBytes ? (folderBytes.get(b.id) ?? 0) : b.size;
+        d = sa - sb;
         break;
+      }
       case "modified": {
         const ma = entryMeta.get(a.id)?.modMs ?? (a.modified ? Date.parse(a.modified) : 0);
         const mb = entryMeta.get(b.id)?.modMs ?? (b.modified ? Date.parse(b.modified) : 0);
@@ -206,6 +215,7 @@ export function useListing(): ListingResult {
   const entries = useApp((s) => s.entries);
   const children = useApp((s) => s.children);
   const entryMeta = useApp((s) => s.entryMeta);
+  const folderBytes = useApp((s) => s.folderBytes);
   const view = useApp((s) => s.view);
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
@@ -238,7 +248,15 @@ export function useListing(): ListingResult {
       const files = kids.filter((k) => k.kind === "file" && matches(k, entryMeta.get(k.id), filters, text, cutoffMs));
       const naturalFolders = folders.length <= NATURAL_SORT_LIMIT;
       const naturalFiles = files.length <= NATURAL_SORT_LIMIT;
-      folders.sort(compare("name", sort.key === "name" ? sort.dir : 1, entryMeta, naturalFolders));
+      folders.sort(
+        compare(
+          sort.key === "size" ? "size" : "name",
+          sort.key === "name" || sort.key === "size" ? sort.dir : 1,
+          entryMeta,
+          naturalFolders,
+          folderBytes,
+        ),
+      );
       files.sort(compare(sort.key, sort.dir, entryMeta, naturalFiles));
       return { items: [...folders, ...files], mode: "folder", fileCount: files.length };
     };
@@ -257,7 +275,7 @@ export function useListing(): ListingResult {
     const natural = items.length <= NATURAL_SORT_LIMIT;
     items.sort(compare(sort.key, sort.dir, entryMeta, natural));
     return { items, mode: "view", fileCount: items.length };
-  }, [rev, entries, children, entryMeta, view, folderId, filters, sort]);
+  }, [rev, entries, children, entryMeta, folderBytes, view, folderId, filters, sort]);
 }
 
 export function useViewCounts(): ViewCounts {
@@ -277,11 +295,12 @@ export function useViewCounts(): ViewCounts {
   }, [rev, viewCounts]);
 }
 
-/** Per-folder file totals and selected counts, for tri-state folder checkboxes. */
+/** Per-folder file totals, recursive byte sizes, and selected counts. */
 export function useFolderSelection() {
   const rev = useApp((s) => s.rev);
   const entries = useApp((s) => s.entries);
   const folderTotals = useApp((s) => s.folderTotals);
+  const folderBytes = useApp((s) => s.folderBytes);
   const selection = useApp((s) => s.selection);
 
   const selected = useMemo(() => {
@@ -300,7 +319,7 @@ export function useFolderSelection() {
     return s;
   }, [selection, entries, rev]);
 
-  return { totals: folderTotals, selected };
+  return { totals: folderTotals, bytes: folderBytes, selected };
 }
 
 export function useSelectionSummary() {

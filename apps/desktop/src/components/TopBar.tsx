@@ -114,7 +114,12 @@ export function TopBar() {
             disabled={sel.count === 0}
             onClick={() => setRecoveryOpen(true)}
           >
-            Recover{sel.count > 0 && <span className="tnum opacity-90">({formatCount(sel.count)})</span>}
+            Recover
+            {sel.count > 0 && (
+              <span className="tnum opacity-90">
+                ({formatCount(sel.count)} · {formatBytes(sel.bytes)})
+              </span>
+            )}
           </Button>
         )}
       </div>

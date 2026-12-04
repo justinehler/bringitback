@@ -4,6 +4,7 @@ import { bridge, type ConflictStrategy, type DestinationCheck, type DestinationI
 import { Button, Callout, Modal, ProgressBar, Segmented, Spinner, Switch, cx } from "@/components/ui";
 import { formatBytes, formatCount } from "@/lib/format";
 import { revealLabel } from "@/lib/platform";
+import { descendantFiles } from "@/state/derived";
 import { useApp } from "@/state/store";
 
 export function RecoveryModal() {
@@ -12,6 +13,7 @@ export function RecoveryModal() {
   const ids = useApp((s) => s.recoveryIds);
   const selection = useApp((s) => s.selection);
   const entries = useApp((s) => s.entries);
+  const children = useApp((s) => s.children);
   const rev = useApp((s) => s.rev);
   const session = useApp((s) => s.session);
   const devices = useApp((s) => s.devices);
@@ -35,8 +37,27 @@ export function RecoveryModal() {
   const files = useMemo(() => {
     void rev;
     const list = ids ?? [...selection];
-    return list.map((id) => entries.get(id)).filter((e): e is NonNullable<typeof e> => !!e && e.kind === "file");
-  }, [ids, selection, entries, rev]);
+    const seen = new Set<string>();
+    const out: NonNullable<ReturnType<typeof entries.get>>[] = [];
+    for (const id of list) {
+      const e = entries.get(id);
+      if (!e) continue;
+      if (e.kind === "folder") {
+        for (const fid of descendantFiles(children, entries, e.id)) {
+          if (seen.has(fid)) continue;
+          const f = entries.get(fid);
+          if (f && f.kind === "file") {
+            seen.add(fid);
+            out.push(f);
+          }
+        }
+      } else if (!seen.has(e.id)) {
+        seen.add(e.id);
+        out.push(e);
+      }
+    }
+    return out;
+  }, [ids, selection, entries, children, rev]);
 
   const stats = useMemo(() => {
     let bytes = 0;
@@ -173,7 +194,15 @@ export function RecoveryModal() {
     setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
   };
 
-  const title = done ? (progress.state === "done" ? "Recovery complete" : progress.state === "failed" ? "Recovery failed" : "Recovery stopped") : running ? "Recovering files…" : `Recover ${formatCount(files.length)} ${files.length === 1 ? "file" : "files"}`;
+  const title = done
+    ? progress.state === "done"
+      ? "Recovery complete"
+      : progress.state === "failed"
+        ? "Recovery failed"
+        : "Recovery stopped"
+    : running
+      ? "Recovering files…"
+      : `Recover ${formatCount(files.length)} ${files.length === 1 ? "file" : "files"}, ${formatBytes(stats.bytes)}`;
 
   return (
     <Modal
@@ -208,7 +237,7 @@ export function RecoveryModal() {
               Cancel
             </Button>
             <Button variant="primary" className="!bg-brand hover:!bg-brand-hover disabled:!bg-line-strong" disabled={blocked || starting} onClick={() => void start()} icon={starting ? <Spinner size={13} /> : undefined}>
-              Recover {formatCount(stats.recoverable)} {stats.recoverable === 1 ? "file" : "files"}
+              Recover {formatCount(stats.recoverable)} {stats.recoverable === 1 ? "file" : "files"}, {formatBytes(stats.bytes)}
             </Button>
           </>
         )
