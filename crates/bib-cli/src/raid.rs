@@ -720,7 +720,7 @@ fn assemble(a: AssembleArgs) -> CliResult {
     Ok(if ok {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(3)
+        crate::partial_exit()
     })
 }
 

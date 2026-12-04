@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1169,12 +1170,15 @@ impl Backend {
     }
 
     /// Removes a virtual array, or locks a decrypted container again (pass the
-    /// encrypted partition's id). Open scans of it become unavailable.
+    /// encrypted partition's id). Scans and jobs reading it (or a recovered partition
+    /// on it) are stopped, open scans of it become unavailable, and their cached
+    /// previews are dropped from memory.
     pub fn remove_virtual_device(&self, device_id: &str) -> BridgeResult<()> {
-        if let Some(vid) = lock(&self.inner.containers).remove(device_id) {
+        let container_vid = lock(&self.inner.containers).remove(device_id);
+        if let Some(vid) = container_vid {
             lock(&self.inner.virtuals).remove(&vid);
             lock(&self.inner.unlocked).remove(device_id);
-            self.reset_sessions_on(&virtual_path(&vid));
+            self.stop_users_of(&virtual_path(&vid));
             return Ok(());
         }
         let removed = lock(&self.inner.virtuals).remove(device_id);
@@ -1184,7 +1188,7 @@ impl Backend {
                     lock(&self.inner.containers).remove(partition_id);
                     lock(&self.inner.unlocked).remove(partition_id);
                 }
-                self.reset_sessions_on(&virtual_path(device_id));
+                self.stop_users_of(&virtual_path(device_id));
                 Ok(())
             }
             None => Err(BridgeError::NotFound(
@@ -1193,14 +1197,37 @@ impl Backend {
         }
     }
 
-    fn reset_sessions_on(&self, path: &Path) {
-        for h in lock(&self.inner.sessions).values() {
-            if h.source_path == path {
-                h.main.reset();
-                for v in lock(&h.views).values() {
-                    v.reset();
-                }
+    /// Stops everything reading `root` (a virtual device that was removed or locked
+    /// again), directly or through a recovered-partition slice of it:
+    /// - running scans stop where they are and become `Paused`, so they can continue
+    ///   once the volume is unlocked or the array assembled again;
+    /// - background jobs (recovery, search, imaging, ...) are cancelled;
+    /// - open connections (which hold the decrypted device) are dropped, and the cached
+    ///   preview bytes, RAW thumbnails and transcoded previews of those scans purged.
+    fn stop_users_of(&self, root: &Path) {
+        let affected: Vec<Arc<super::ScanHandle>> = lock(&self.inner.sessions)
+            .values()
+            .filter(|h| reads_from(&h.source_path, root))
+            .cloned()
+            .collect();
+        for h in &affected {
+            if lock(&h.live).state == ScanState::Running {
+                h.pause_requested.store(true, Ordering::Relaxed);
+                // Also cuts short the content check of a scan that is finishing.
+                h.cancel_requested.store(true, Ordering::Relaxed);
+                lock(&h.stop).store(true, Ordering::Relaxed);
             }
+        }
+        for j in lock(&self.inner.jobs).values() {
+            if j.source.as_deref().is_some_and(|s| reads_from(s, root)) {
+                j.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        self.inner.io_priority.wake_all();
+        // With the sessions lock released: a reset waits for in-flight reads.
+        for h in &affected {
+            Self::reset_views(h);
+            self.purge_preview_caches(&h.id);
         }
     }
 
@@ -1238,6 +1265,22 @@ impl Backend {
             device_id.clone(),
             Some(recovered_partition_id(&device_id, offset, length)),
         ))
+    }
+}
+
+/// `true` when `path` reads from `root`: it is `root`, or a recovered-partition slice
+/// of it (slices of slices included).
+pub(super) fn reads_from(path: &Path, root: &Path) -> bool {
+    let root = root.to_string_lossy();
+    let mut cur = path.to_string_lossy().into_owned();
+    loop {
+        if cur == root {
+            return true;
+        }
+        match parse_slice_path(&cur) {
+            Some((_, _, parent)) => cur = parent.to_string(),
+            None => return false,
+        }
     }
 }
 

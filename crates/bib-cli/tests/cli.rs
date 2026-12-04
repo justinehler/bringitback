@@ -430,3 +430,38 @@ fn devices_json_is_always_valid() {
     let v = json(&["devices", "--json"]);
     assert!(v.is_array());
 }
+
+#[test]
+fn exit_codes_and_json_errors_follow_the_contract() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing.bibscan");
+
+    // A hard error: exit 1, and `--json` callers still get a JSON object on stdout.
+    let err = run(&["list", s(&missing), "--json"]);
+    assert_eq!(err.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&err.stdout).unwrap_or_else(|e| {
+        panic!("{e}: {}", String::from_utf8_lossy(&err.stdout));
+    });
+    assert!(v["error"].as_str().is_some_and(|m| !m.is_empty()));
+    assert_eq!(v["exitCode"], 1);
+    assert!(!err.stderr.is_empty());
+
+    // Without --json, stdout stays empty.
+    let plain = run(&["list", s(&missing)]);
+    assert_eq!(plain.status.code(), Some(1));
+    assert!(plain.stdout.is_empty());
+
+    // Invalid arguments: exit 2 (clap's usage-error convention), JSON too when asked.
+    let usage = run(&["list", "--no-such-flag", "--json"]);
+    assert_eq!(usage.status.code(), Some(2));
+    let v: Value = serde_json::from_slice(&usage.stdout).unwrap();
+    assert_eq!(v["exitCode"], 2);
+    assert!(v["error"]
+        .as_str()
+        .is_some_and(|m| m.contains("no-such-flag")));
+    assert_eq!(run(&["frobnicate"]).status.code(), Some(2));
+
+    // Help and version are not errors.
+    assert_eq!(run(&["--help"]).status.code(), Some(0));
+    assert_eq!(run(&["--version"]).status.code(), Some(0));
+}

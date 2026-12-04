@@ -110,6 +110,37 @@ struct SessionJson<'a> {
     resume_command: Option<String>,
 }
 
+/// Quotes `s` as one shell word, so a copied resume command works with paths holding
+/// spaces, quotes or shell metacharacters. Plain words are left as they are.
+///
+/// POSIX shells: single quotes, with each `'` written as `'\''`. Windows (PowerShell):
+/// single quotes, with each single quote (including the typographic ones PowerShell
+/// also treats as quotes) doubled.
+pub(crate) fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | '/' | ':' | '@' | '%' | '+' | ',' | '=')
+        });
+    if plain {
+        return s.to_string();
+    }
+    if cfg!(windows) {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('\'');
+        for c in s.chars() {
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                out.push(c);
+            }
+            out.push(c);
+        }
+        out.push('\'');
+        out
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 fn resume_command(r: &RecentSession) -> Option<String> {
     r.is_resumable().then(|| {
         // Sessions of unlocked containers record `<outer>::<kind>@<p2|whole>`.
@@ -125,9 +156,10 @@ fn resume_command(r: &RecentSession) -> Option<String> {
             None => (r.source_path.as_str(), String::new()),
         };
         format!(
-            "bib scan {source}{select} --mode {} --session {}",
+            "bib scan {}{select} --mode {} --session {}",
+            shell_quote(source),
             mode_label(r),
-            r.session_path.display()
+            shell_quote(&r.session_path.to_string_lossy())
         )
     })
 }
@@ -220,5 +252,36 @@ pub fn sessions(cmd: SessionsCmd) -> CliResult {
     match cmd {
         SessionsCmd::List(a) => list(a),
         SessionsCmd::Prune(a) => prune(a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_quote;
+
+    #[test]
+    fn plain_words_are_left_alone() {
+        assert_eq!(shell_quote("/dev/disk4s1"), "/dev/disk4s1");
+        assert_eq!(shell_quote("drive.bibscan"), "drive.bibscan");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn posix_quoting_survives_spaces_and_quotes() {
+        assert_eq!(
+            shell_quote("/Volumes/My Disk/a.img"),
+            "'/Volumes/My Disk/a.img'"
+        );
+        assert_eq!(shell_quote("it's $HOME"), "'it'\\''s $HOME'");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a;rm -rf ~"), "'a;rm -rf ~'");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_quoting_doubles_every_single_quote() {
+        assert_eq!(shell_quote("C:\\My Disk\\a.img"), "'C:\\My Disk\\a.img'");
+        assert_eq!(shell_quote("it's"), "'it''s'");
+        assert_eq!(shell_quote("it\u{2019}s"), "'it\u{2019}\u{2019}s'");
     }
 }

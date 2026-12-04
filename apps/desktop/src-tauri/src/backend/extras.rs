@@ -74,24 +74,55 @@ fn status_of(r: &RecentSession, open: bool) -> RecentStatus {
     }
 }
 
-/// `1.2.3` -> `[1, 2, 3]` (pre-release suffixes ignored).
-fn version_parts(v: &str) -> Vec<u64> {
-    v.trim()
-        .trim_start_matches(['v', 'V'])
-        .split(['-', '+'])
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .map(|p| p.parse().unwrap_or(0))
-        .collect()
+/// `v1.2.3-beta.1+build` -> (`[1, 2, 3]`, `["beta", "1"]`); build metadata is ignored.
+fn version_parts(v: &str) -> (Vec<u64>, Vec<String>) {
+    let v = v.trim().trim_start_matches(['v', 'V']);
+    let v = v.split_once('+').map_or(v, |(core, _)| core);
+    let (core, pre) = match v.split_once('-') {
+        Some((core, pre)) => (core, pre.split('.').map(str::to_string).collect()),
+        None => (v, Vec::new()),
+    };
+    let core = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+    (core, pre)
 }
 
+/// SemVer 2.0 precedence of two pre-release identifier lists (both non-empty or both
+/// empty; a release is handled by the caller).
+fn cmp_prerelease(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for (x, y) in a.iter().zip(b) {
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(m), Ok(n)) => m.cmp(&n),
+            // Numeric identifiers sort before alphanumeric ones.
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => x.cmp(y),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// `true` when `latest` has higher SemVer precedence than `current`; a pre-release
+/// sorts below its release (`0.1.0-beta.1` < `0.1.0`), so testers are told when the
+/// final version ships.
 fn newer(latest: &str, current: &str) -> bool {
-    let (mut a, mut b) = (version_parts(latest), version_parts(current));
+    use std::cmp::Ordering;
+    let ((mut a, pa), (mut b, pb)) = (version_parts(latest), version_parts(current));
     let n = a.len().max(b.len());
     a.resize(n, 0);
     b.resize(n, 0);
-    a > b
+    let ord = a
+        .cmp(&b)
+        .then_with(|| match (pa.is_empty(), pb.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => cmp_prerelease(&pa, &pb),
+        });
+    ord == Ordering::Greater
 }
 
 impl Backend {
@@ -471,7 +502,7 @@ impl Backend {
                 "completed": recent.iter().filter(|r| r.status == ScanStatus::Completed).count(),
             },
             "jobs": job_summary,
-            "activeJobs": lock(&self.inner.jobs).values().filter(|f| !f.load(Ordering::Relaxed)).count(),
+            "activeJobs": lock(&self.inner.jobs).values().filter(|j| !j.stop.load(Ordering::Relaxed)).count(),
         })
     }
 
@@ -504,6 +535,9 @@ fn fetch_latest_release() -> Result<serde_json::Value, String> {
         "--connect-timeout",
         "5",
         "--proto",
+        "=https",
+        // Redirects (GitHub API -> CDN) must stay on HTTPS too.
+        "--proto-redir",
         "=https",
         "--max-filesize",
         "2000000",
@@ -544,5 +578,23 @@ mod tests {
         assert!(!newer("0.0.3", "0.0.3"));
         assert!(!newer("0.0.3-beta", "0.0.3"));
         assert!(!newer("0.0.2", "0.0.3"));
+    }
+
+    #[test]
+    fn prereleases_follow_semver_precedence() {
+        // Testers on a pre-release hear about the final release.
+        assert!(newer("0.1.0", "0.1.0-beta.1"));
+        assert!(newer("v0.1.0", "0.1.0-rc.2"));
+        assert!(!newer("0.1.0-beta.1", "0.1.0"));
+        assert!(newer("0.1.0-beta.2", "0.1.0-beta.1"));
+        assert!(newer("0.1.0-beta.11", "0.1.0-beta.2"));
+        assert!(newer("0.1.0-rc.1", "0.1.0-beta.9"));
+        assert!(newer("0.1.0-beta", "0.1.0-alpha.3"));
+        assert!(newer("0.1.0-alpha.1", "0.1.0-alpha"));
+        assert!(newer("0.1.0-alpha.beta", "0.1.0-alpha.1"));
+        assert!(!newer("0.1.0-beta.1", "0.1.0-beta.1"));
+        // Build metadata doesn't count.
+        assert!(!newer("0.1.0+build.7", "0.1.0"));
+        assert!(newer("0.1.1-beta.1", "0.1.0"));
     }
 }

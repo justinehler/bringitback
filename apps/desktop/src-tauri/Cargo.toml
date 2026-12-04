@@ -46,10 +46,11 @@ bib-carver = { path = "../../../crates/bib-carver" }
 bib-partitions = { path = "../../../crates/bib-partitions" }
 bib-crypto = { path = "../../../crates/bib-crypto" }
 bib-raid = { path = "../../../crates/bib-raid" }
+# SHA-256 of repaired copies added to the recovery manifest.
+sha2 = "0.10"
 
 [dev-dependencies]
 apfs-testgen = { path = "../../../crates/apfs-testgen" }
-sha2 = "0.10"
 # Independent encryptors for the LUKS / VeraCrypt unlock fixtures in tests/.
 aes = "0.8"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }

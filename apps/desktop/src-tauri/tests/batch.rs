@@ -614,7 +614,14 @@ fn luks_container_unlocks_and_scans_its_inner_filesystem() {
             .unwrap()
             .same_device
     );
-    // Locking again makes the session's source unavailable (and the badge locked).
+    // Previewing caches the (small) decrypted file in memory...
+    assert!(!matches!(
+        b.get_preview(&session.id, &photo.id).unwrap(),
+        PreviewPayload::None { .. }
+    ));
+    assert!(b.read_entry(&session.id, &photo.id, 0, 16).is_ok());
+    // ...and locking again makes the session's source unavailable (and the badge
+    // locked), with no decrypted bytes left to serve from that cache.
     b.remove_virtual_device(&part.id).unwrap();
     let relocked = b.list_devices().unwrap();
     let p = relocked

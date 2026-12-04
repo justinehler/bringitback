@@ -51,7 +51,7 @@ use crate::crypto::{ContainerReport, OpenedSource, Selection, UnlockArgs};
     version,
     about = "BringItBack — read-only file, partition, RAID, and disk recovery",
     long_about = "BringItBack (bib) recovers deleted files, lost partitions, encrypted volumes, and software RAID arrays across APFS, HFS+, NTFS, exFAT, FAT, ext2/3/4, Btrfs, XFS, ZFS, ReFS, F2FS, UDF/ISO 9660, and UFS.\n\nEvery command opens source drives and disk images strictly read-only. Recovery refuses to write back onto the source drive unless explicitly overridden.",
-    after_long_help = "AUTOMATION & SCRIPTING:\n  --json              Emit machine-readable JSON on stdout (progress stays on stderr)\n  BIB_PASSWORD        Passphrase for FileVault, LUKS, BitLocker, or VeraCrypt (or use --password-file)\n  BIB_RECOVERY_KEY    Recovery key for FileVault or 48-digit BitLocker recovery password\n\nEXIT CODES:\n  0  Success\n  1  Error (invalid arguments, I/O error, bad credentials, same-device guard)\n  2  Partial or no-op outcome (e.g. scan cancelled, some files skipped/failed, or nothing to repair)\n\nEXAMPLES:\n  bib devices --smart --json\n  bib inspect /dev/disk4 --json\n  bib scan /dev/disk4 -m full -s drive.bibscan\n  bib list drive.bibscan --deleted-only --category photo --json\n  bib recover drive.bibscan --deleted-only --manifest -o /Volumes/Backup/Recovered\n  bib image /dev/disk4 /Volumes/Backup/failing.img --mapfile failing.map\n\nRun `bib <command> --help` for full options on any subcommand.",
+    after_long_help = "AUTOMATION & SCRIPTING:\n  --json              Emit machine-readable JSON on stdout (progress stays on stderr)\n  BIB_PASSWORD        Passphrase for FileVault, LUKS, BitLocker, or VeraCrypt (or use --password-file)\n  BIB_RECOVERY_KEY    Recovery key for FileVault or 48-digit BitLocker recovery password\n\nEXIT CODES:\n  0  Success\n  1  Error (I/O error, unreadable source, bad credentials, same-device guard)\n  2  Invalid command-line arguments (usage error)\n  3  Partial or no-op outcome (e.g. scan stopped early, some files skipped/failed, or nothing to repair)\n\nWith --json, an error is also reported on stdout as {\"error\": \"...\", \"exitCode\": N}.\n\nEXAMPLES:\n  bib devices --smart --json\n  bib inspect /dev/disk4 --json\n  bib scan /dev/disk4 -m full -s drive.bibscan\n  bib list drive.bibscan --deleted-only --category photo --json\n  bib recover drive.bibscan --deleted-only --manifest -o /Volumes/Backup/Recovered\n  bib image /dev/disk4 /Volumes/Backup/failing.img --mapfile failing.map\n\nRun `bib <command> --help` for full options on any subcommand.",
     propagate_version = true
 )]
 struct Cli {
@@ -249,7 +249,8 @@ struct ScanArgs {
     target: TargetArgs,
     #[command(flatten)]
     unlock: UnlockArgs,
-    /// Session file (default: <source name>.bibscan in the current folder)
+    /// Session file (default: <source name>.bibscan in the current folder, or in a
+    /// per-user cache folder when the current folder is on the drive being scanned)
     #[arg(long, short = 's')]
     session: Option<PathBuf>,
     /// Start over instead of resuming an existing session
@@ -419,8 +420,59 @@ struct SearchArgs {
 
 pub(crate) type CliResult<T = ExitCode> = Result<T, EngineError>;
 
+/// Exit status of a hard error (I/O, unreadable source, bad credentials, same-device
+/// guard).
+pub(crate) const EXIT_ERROR: u8 = 1;
+/// Exit status of invalid command-line arguments (clap's usage-error convention).
+pub(crate) const EXIT_USAGE: u8 = 2;
+/// Exit status of a partial or no-op outcome: a scan stopped early, some files were
+/// skipped or failed, an image has unreadable sectors, or there was nothing to repair.
+/// Scripts treat it as "check the report" rather than as a failure.
+pub(crate) const EXIT_PARTIAL: u8 = 3;
+
+/// [`EXIT_PARTIAL`] as an [`ExitCode`].
+pub(crate) fn partial_exit() -> ExitCode {
+    ExitCode::from(EXIT_PARTIAL)
+}
+
+/// `true` when `--json` was passed to any (sub)command, before a `--` terminator.
+fn json_requested(args: &[std::ffi::OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .take_while(|a| a.as_os_str() != "--")
+        .any(|a| a.as_os_str() == "--json")
+}
+
+/// Reports a failure as JSON on stdout (for `--json` consumers, who would otherwise
+/// see an empty stdout); the human-readable message still goes to stderr.
+fn print_json_error(message: &str, exit_code: u8) {
+    let v = serde_json::json!({ "error": message, "exitCode": exit_code });
+    if let Ok(text) = serde_json::to_string_pretty(&v) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{text}");
+        let _ = out.flush();
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let json = json_requested(&args);
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            // `--help` / `--version` go to stdout and are not errors.
+            if !e.use_stderr() {
+                return ExitCode::SUCCESS;
+            }
+            if json {
+                let rendered = e.render().to_string();
+                let first = rendered.lines().next().unwrap_or("invalid arguments");
+                print_json_error(first.trim_start_matches("error: ").trim(), EXIT_USAGE);
+            }
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
     let result = match cli.cmd {
         Cmd::Devices { smart, json } => devices(smart, json),
         Cmd::Inspect(a) => inspect(a),
@@ -446,7 +498,10 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("bib: {e}");
-            ExitCode::from(1)
+            if json {
+                print_json_error(&e.to_string(), EXIT_ERROR);
+            }
+            ExitCode::from(EXIT_ERROR)
         }
     }
 }
@@ -835,19 +890,97 @@ fn unlock_cmd(a: UnlockCmdArgs) -> CliResult {
     Ok(if ok {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(3)
+        partial_exit()
     })
 }
 
 // ---------------------------------------------------------------- scan
 
-fn default_session_path(source: &Path) -> PathBuf {
+/// `<source name>.bibscan`.
+fn session_file_name(source: &Path) -> String {
     let stem = source
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "scan".into());
-    PathBuf::from(format!("{stem}.bibscan"))
+    format!("{stem}.bibscan")
+}
+
+/// Per-user folders a session can fall back to, most specific first.
+fn fallback_session_dirs() -> Vec<PathBuf> {
+    let env_dir = |k: &str| {
+        std::env::var_os(k)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let mut dirs = Vec::new();
+    if cfg!(windows) {
+        if let Some(d) = env_dir("LOCALAPPDATA") {
+            dirs.push(d.join("BringItBack").join("sessions"));
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Some(h) = env_dir("HOME") {
+            dirs.push(h.join("Library/Caches/BringItBack/sessions"));
+        }
+    } else if let Some(d) = env_dir("XDG_CACHE_HOME") {
+        dirs.push(d.join("bringitback/sessions"));
+    } else if let Some(h) = env_dir("HOME") {
+        dirs.push(h.join(".cache/bringitback/sessions"));
+    }
+    dirs.push(std::env::temp_dir().join("bringitback-sessions"));
+    dirs
+}
+
+/// Where `bib scan` keeps its session when `--session` is omitted: `<source name>.bibscan`
+/// in the current folder, unless that folder is on the drive being scanned (for example
+/// `cd /Volumes/USB && bib scan /dev/disk4s1`): writing there could overwrite the very
+/// files being recovered, so the session goes to a per-user cache folder on another
+/// drive instead, with a notice. When no such folder exists the scan is refused.
+fn default_session_path(outer: &Source, source_path: &Path) -> CliResult<PathBuf> {
+    let name = session_file_name(source_path);
+    let cwd = std::env::current_dir()?;
+    // Disk images are only read: a session next to one cannot overwrite its contents.
+    if !matches!(outer.origin(), bib_engine::SourceOrigin::RawDevice(_))
+        || bib_engine::check_destination(outer, &cwd, false).is_ok()
+    {
+        return Ok(PathBuf::from(name));
+    }
+    for dir in fallback_session_dirs() {
+        // Check before creating anything, so nothing is written to the source drive.
+        if bib_engine::check_destination(outer, &dir, false).is_err()
+            || std::fs::create_dir_all(&dir).is_err()
+        {
+            continue;
+        }
+        let path = dir.join(&name);
+        eprintln!(
+            "bib: the current folder is on the drive being scanned, so the session is saved \
+             to {} instead (pass --session to choose another file; list it with \
+             `bib sessions list --dir {}`)",
+            path.display(),
+            sessions::shell_quote(&dir.to_string_lossy())
+        );
+        return Ok(path);
+    }
+    Err(EngineError::SameDevice(format!(
+        "refusing to save the scan session in {}: it is on the drive being scanned, and \
+         writing there can overwrite the files you are trying to get back. Pass \
+         --session <file> on another drive",
+        cwd.display()
+    )))
+}
+
+/// Warns when an explicit `--session` file lies on the drive being scanned.
+fn warn_session_on_source(outer: &Source, session: &Path) {
+    if matches!(outer.origin(), bib_engine::SourceOrigin::RawDevice(_))
+        && bib_engine::check_destination(outer, session, false).is_err()
+    {
+        eprintln!(
+            "bib: warning: the session file {} may be on the drive being scanned; writing \
+             there can overwrite deleted files. Prefer a session on another drive",
+            session.display()
+        );
+    }
 }
 
 fn remove_session(path: &Path) -> CliResult<()> {
@@ -951,20 +1084,19 @@ struct ScanReport {
 }
 
 fn scan(a: ScanArgs) -> CliResult {
+    let outer = Source::open(&a.source)?;
+    let path = match &a.session {
+        Some(p) => {
+            warn_session_on_source(&outer, p);
+            p.clone()
+        }
+        None => default_session_path(&outer, &a.source)?,
+    };
     let OpenedSource {
         source,
         container,
         engine_credentials: creds,
-    } = crypto::open_for_scan(
-        Source::open(&a.source)?,
-        a.target.selection(),
-        &a.unlock,
-        a.json,
-    )?;
-    let path = a
-        .session
-        .clone()
-        .unwrap_or_else(|| default_session_path(&a.source));
+    } = crypto::open_for_scan(outer, a.target.selection(), &a.unlock, a.json)?;
     if a.new {
         remove_session(&path)?;
     }
@@ -996,7 +1128,7 @@ fn finish_scan(
 ) -> CliResult {
     let code = match summary.status {
         ScanStatus::Completed => ExitCode::SUCCESS,
-        _ => ExitCode::from(3),
+        _ => partial_exit(),
     };
     if json {
         print_json(&ScanReport {
@@ -1258,7 +1390,7 @@ fn recover(a: RecoverArgs) -> CliResult {
     let code = if report.errors.is_empty() {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(3)
+        partial_exit()
     };
     if a.json {
         print_json(&report)?;
