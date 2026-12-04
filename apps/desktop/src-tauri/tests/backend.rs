@@ -527,6 +527,8 @@ fn open_scan_preview_hex_recover_save_and_reload() {
         preserve_timestamps: true,
         include_partial,
         write_manifest: true,
+        repair_media: false,
+        reference_video_path: None,
     };
     let err = b
         .start_recovery(plan(
@@ -677,6 +679,8 @@ fn checkpoints_switch_the_visible_tree() {
             preserve_timestamps: false,
             include_partial: true,
             write_manifest: true,
+            repair_media: false,
+            reference_video_path: None,
         })
         .unwrap();
     let fin = wait_job(&s.sink.recovery, |p: &RecoveryProgress| {
@@ -718,6 +722,10 @@ fn disk_imaging_copies_the_partition_and_guards_the_source() {
         format: ImageFormat::Raw,
         skip_bad_sectors: false,
         read_retries: 1,
+        mapfile_path: None,
+        max_retries: None,
+        skip_size: None,
+        reverse: None,
     };
     assert_eq!(
         b.create_disk_image(req(&s.img)).unwrap_err().code(),
@@ -749,6 +757,8 @@ fn disk_imaging_copies_the_partition_and_guards_the_source() {
             partition_id: part.id.clone(),
             method: UnlockMethod::Password,
             secret: "x".into(),
+            pim: None,
+            hidden: None,
         })
         .unwrap_err();
     assert_eq!(err.code(), "invalidInput");
@@ -775,6 +785,8 @@ fn encrypted_volumes_unlock_with_password_and_scan() {
             partition_id: part.id.clone(),
             method: UnlockMethod::Password,
             secret: "wrong".into(),
+            pim: None,
+            hidden: None,
         })
         .unwrap_err();
     assert_eq!(wrong.code(), "badCredentials");
@@ -783,6 +795,8 @@ fn encrypted_volumes_unlock_with_password_and_scan() {
             partition_id: part.id.clone(),
             method: UnlockMethod::Password,
             secret: f.password.clone().unwrap(),
+            pim: None,
+            hidden: None,
         })
         .unwrap();
     let unlocked = devices.iter().find(|d| d.id == dev.id).unwrap();
@@ -813,8 +827,8 @@ fn pull_mode_pages_entries_without_push_flood_and_dedups_active_scans() {
     let img = root.join("disk.img");
     std::fs::write(&img, &d.image).unwrap();
     let sink = Arc::new(Collect::default());
-    let b = Backend::new_pull_mode(root.join("sessions"), sink.clone())
-        .with_job_delay(Duration::ZERO);
+    let b =
+        Backend::new_pull_mode(root.join("sessions"), sink.clone()).with_job_delay(Duration::ZERO);
     let dev = b.open_disk_image(&img.to_string_lossy()).unwrap();
     let part = &dev.partitions[0];
 

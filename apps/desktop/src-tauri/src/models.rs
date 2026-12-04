@@ -19,6 +19,11 @@ pub enum FilesystemKind {
     Btrfs,
     Xfs,
     Zfs,
+    Refs,
+    F2fs,
+    Udf,
+    Iso9660,
+    Ufs,
     Unknown,
 }
 
@@ -48,6 +53,7 @@ pub enum EncryptionKind {
     Filevault,
     Bitlocker,
     Luks,
+    Veracrypt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +71,39 @@ pub struct EncryptionInfo {
     pub accepts: Vec<UnlockMethod>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// Exact container format: `"LUKS1"`, `"LUKS2"`, `"BitLocker"`, `"VeraCrypt"`,
+    /// `"FileVault"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    /// Payload cipher, when the header names it (`aes-xts-plain64`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<String>,
+    /// VeraCrypt: a custom PIM may be entered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_pim: bool,
+    /// VeraCrypt: a hidden volume may be opened instead of the outer one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_hidden: bool,
+    /// `true` when the container was only guessed (VeraCrypt has no signature).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
+}
+
+impl EncryptionInfo {
+    /// A container that accepts a password and a recovery key, with no extra detail.
+    pub fn basic(kind: EncryptionKind, locked: bool) -> Self {
+        Self {
+            kind,
+            locked,
+            accepts: vec![UnlockMethod::Password, UnlockMethod::RecoveryKey],
+            hint: None,
+            scheme: None,
+            cipher: None,
+            supports_pim: false,
+            supports_hidden: false,
+            uncertain: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +150,9 @@ pub struct PartitionInfo {
     pub role: Option<String>,
     pub encryption: Option<EncryptionInfo>,
     pub advisories: Vec<Advisory>,
+    /// Found by the lost-partition scanner and attached by the user (not in the table).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -165,6 +207,36 @@ pub struct DeviceInfo {
     pub advisories: Vec<Advisory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_path: Option<String>,
+    /// Set for virtual devices: assembled RAID arrays and logical volumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_info: Option<VirtualDeviceInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VirtualKind {
+    /// Linux md software RAID.
+    Md,
+    /// LVM2 logical volume.
+    Lvm,
+    AppleRaid,
+    CoreStorage,
+    /// Windows dynamic disk (LDM) volume.
+    Ldm,
+    StorageSpaces,
+    /// Assembled from manually entered RAID parameters.
+    ManualRaid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VirtualDeviceInfo {
+    pub kind: VirtualKind,
+    /// e.g. `RAID 5 · 64 KiB chunks · 3 of 4 members`.
+    pub detail: String,
+    /// Device or partition ids the array is built from (`null` = missing slot).
+    pub member_ids: Vec<Option<String>>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -615,6 +687,13 @@ pub struct RecoveryPlan {
     pub include_partial: bool,
     #[serde(default = "default_true")]
     pub write_manifest: bool,
+    /// Try to repair damaged JPEG and MP4/MOV files after they are written (the repaired
+    /// copy is saved next to the original as `name.repaired.ext`).
+    #[serde(default)]
+    pub repair_media: bool,
+    /// A healthy video from the same camera, used to rebuild a missing MP4 index.
+    #[serde(default)]
+    pub reference_video_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -648,6 +727,9 @@ pub struct RecoveryProgress {
     pub skipped: u64,
     pub failed: Vec<FailedFile>,
     pub destination: String,
+    /// Damaged photos and videos repaired after export (`repair_media`).
+    #[serde(default)]
+    pub repaired: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -686,6 +768,30 @@ pub struct ImagingRequest {
     pub format: ImageFormat,
     pub skip_bad_sectors: bool,
     pub read_retries: u8,
+    /// Rescue map (GNU ddrescue format, or JSON when it ends in `.json`). An existing map
+    /// resumes the job. Default: `<destination>.map`.
+    #[serde(default)]
+    pub mapfile_path: Option<String>,
+    /// Retry passes over bad sectors (default: `read_retries`).
+    #[serde(default)]
+    pub max_retries: Option<u32>,
+    /// Largest skip after consecutive read errors, in bytes (default 64 MiB; 0 = never
+    /// skip).
+    #[serde(default)]
+    pub skip_size: Option<u64>,
+    /// Read the first copying pass backward from the end of the drive.
+    #[serde(default)]
+    pub reverse: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImagingPhase {
+    Copying,
+    Trimming,
+    Splitting,
+    Retrying,
+    Done,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -700,6 +806,17 @@ pub struct ImagingProgress {
     pub output_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    pub phase: ImagingPhase,
+    pub pass: u32,
+    pub rescued_bytes: u64,
+    pub non_tried_bytes: u64,
+    pub non_trimmed_bytes: u64,
+    pub non_split_bytes: u64,
+    pub bad_bytes: u64,
+    pub bad_areas: u64,
+    pub read_rate_bps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mapfile_path: Option<String>,
 }
 
 /// Unlock secrets are never logged or serialized back out (`Debug` is redacted).
@@ -709,6 +826,12 @@ pub struct UnlockRequest {
     pub partition_id: String,
     pub method: UnlockMethod,
     pub secret: String,
+    /// VeraCrypt Personal Iterations Multiplier (absent or 0 = default).
+    #[serde(default)]
+    pub pim: Option<u32>,
+    /// VeraCrypt: require the hidden volume (the password must open it).
+    #[serde(default)]
+    pub hidden: Option<bool>,
 }
 
 impl std::fmt::Debug for UnlockRequest {
@@ -717,6 +840,8 @@ impl std::fmt::Debug for UnlockRequest {
             .field("partition_id", &self.partition_id)
             .field("method", &self.method)
             .field("secret", &"<redacted>")
+            .field("pim", &self.pim.map(|_| "<redacted>"))
+            .field("hidden", &self.hidden)
             .finish()
     }
 }
@@ -757,4 +882,428 @@ pub struct EntriesPage {
     pub entries: Vec<FsEntry>,
     pub next_cursor: i64,
     pub has_more: bool,
+}
+
+/* ------------------------------------------------------------------------ */
+/* Lost partitions                                                           */
+/* ------------------------------------------------------------------------ */
+
+/// One filesystem found by the lost-partition scanner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveredPartition {
+    /// Byte offset on the device.
+    pub offset: u64,
+    /// Length in bytes.
+    pub length: u64,
+    /// `false` when the filesystem doesn't record its size (the length runs to the next
+    /// partition or the end of the device).
+    pub length_exact: bool,
+    pub fs: FilesystemKind,
+    /// What was found (`NTFS`, `ext4`, `LUKS2`, ...).
+    pub kind_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_size: Option<u32>,
+    /// 0-100.
+    pub confidence: u8,
+    pub evidence: Vec<String>,
+    /// A partition of the current table starts at the same offset.
+    pub in_live_table: bool,
+    /// Offset of an enclosing partition this hit lies inside, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nested_in: Option<u64>,
+    /// LUKS or BitLocker container.
+    pub encrypted: bool,
+    /// Already attached to the device's partition list.
+    pub attached: bool,
+}
+
+/// Emitted on `bib://partscan/<job id>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionScanProgress {
+    pub job_id: String,
+    pub device_id: String,
+    pub deep: bool,
+    pub state: JobState,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// Validated hits so far (before merging duplicates).
+    pub hits: u64,
+    /// The partitions found (complete once `state` is no longer `running`).
+    pub found: Vec<RecoveredPartition>,
+    pub unreadable_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/* ------------------------------------------------------------------------ */
+/* RAID / LVM                                                                */
+/* ------------------------------------------------------------------------ */
+
+/// One device examined by `probe_raid_members`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RaidMemberProbe {
+    /// Device or partition id.
+    pub id: String,
+    pub label: String,
+    pub size: u64,
+    /// Multi-device metadata found on it, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<VirtualKind>,
+    /// md: array name, level and role; LVM: PV UUID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// An array or logical volume that can be assembled from the probed devices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RaidCandidateInfo {
+    /// Stable id of the candidate (pass it in `AssembleArrayRequest::candidate_ids`).
+    pub id: String,
+    pub kind: VirtualKind,
+    pub name: String,
+    pub uuid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Filesystem found on the assembled volume.
+    pub fs: FilesystemKind,
+    /// `false` when it can't be assembled (`error` says why).
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+    /// Probed devices carrying this format's metadata.
+    pub members: Vec<RaidMemberProbe>,
+    /// Already registered as a virtual device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RaidLevelWire {
+    Linear,
+    Raid0,
+    Raid1,
+    Raid4,
+    Raid5,
+    Raid6,
+    Raid10,
+}
+
+/// RAID parameters entered by hand when the array's metadata is lost.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualRaidParams {
+    pub level: RaidLevelWire,
+    /// Stripe unit in bytes (default 512 KiB; ignored for linear and RAID 1).
+    #[serde(default)]
+    pub chunk_size: Option<u64>,
+    /// Parity layout for RAID 4/5/6: `left-symmetric` (default), `left-asymmetric`,
+    /// `right-symmetric`, `right-asymmetric`, `parity-first`, `parity-last`; RAID 10:
+    /// `n2` (near 2, default), `f2`, `o2`, ...
+    #[serde(default)]
+    pub layout: Option<String>,
+    /// Member devices or partitions in role order; `null` marks a missing slot.
+    pub member_order: Vec<Option<String>>,
+    /// Where the array data starts on each member (default 0).
+    #[serde(default)]
+    pub data_offset: Option<u64>,
+    /// Bytes of each member holding array data (default: the smallest member).
+    #[serde(default)]
+    pub member_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssembleArrayRequest {
+    /// Devices or partitions to auto-assemble from their metadata.
+    #[serde(default)]
+    pub device_ids: Vec<String>,
+    /// Only register these candidates (from `probe_raid_members`); default: all
+    /// available.
+    #[serde(default)]
+    pub candidate_ids: Option<Vec<String>>,
+    /// Assemble from these parameters instead of on-disk metadata.
+    #[serde(default)]
+    pub manual: Option<ManualRaidParams>,
+    /// Display name of a manually assembled array.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/* ------------------------------------------------------------------------ */
+/* Raw search                                                                */
+/* ------------------------------------------------------------------------ */
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    Utf8,
+    /// UTF-16 little-endian (Windows, NTFS, many app databases).
+    Utf16,
+    Hex,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawSearchRequest {
+    /// Search the drive or partition of this scan...
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// ...or this device (and optional partition).
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub partition_id: Option<String>,
+    pub query: String,
+    pub mode: SearchMode,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    /// Stop after this many hits (default 1000, at most 100 000).
+    #[serde(default)]
+    pub max_hits: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawSearchHit {
+    /// Offset of the match within the searched partition (or device).
+    pub offset: u64,
+    /// Offset of the match on the whole device.
+    pub device_offset: u64,
+    pub length: u64,
+    /// The matched bytes decoded for display.
+    pub matched_text: String,
+    /// Offset (within the searched range) of the first context byte.
+    pub context_offset: u64,
+    /// Space-separated hex of the match and its surroundings.
+    pub context_hex: String,
+    /// The same bytes as printable ASCII (`.` for the rest).
+    pub context_ascii: String,
+}
+
+/// Emitted on `bib://search/<job id>`; `hits` holds the hits found since the previous
+/// event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawSearchProgress {
+    pub job_id: String,
+    pub state: JobState,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub hits: Vec<RawSearchHit>,
+    pub total_hits: u64,
+    pub hit_limit_reached: bool,
+    pub unreadable_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/* ------------------------------------------------------------------------ */
+/* Camera video reassembly                                                   */
+/* ------------------------------------------------------------------------ */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoReassemblyRequest {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub partition_id: Option<String>,
+    /// File-system cluster size if known (default: try common sizes).
+    #[serde(default)]
+    pub cluster_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReassembledClip {
+    pub id: String,
+    /// `mp4` or `mov`.
+    pub extension: String,
+    pub size: u64,
+    pub brand: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
+    pub confidence: CarveConfidence,
+    /// Start of the file (its `ftyp` box) on the searched range.
+    pub offset: u64,
+    /// Pieces the file was stitched from.
+    pub fragments: u32,
+    pub cluster_size: u64,
+    pub verified_samples: u64,
+    pub total_samples: u64,
+    /// Every sample was located and verified.
+    pub complete: bool,
+}
+
+/// Emitted on `bib://videorebuild/<job id>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoRebuildProgress {
+    pub job_id: String,
+    pub state: JobState,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub clips: Vec<ReassembledClip>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedClipInfo {
+    pub clip_id: String,
+    pub path: String,
+    pub bytes_written: u64,
+    pub complete: bool,
+}
+
+/* ------------------------------------------------------------------------ */
+/* Custom carving rules                                                      */
+/* ------------------------------------------------------------------------ */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomRuleSummary {
+    pub name: String,
+    pub extension: String,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomRulesState {
+    pub toml: String,
+    pub parsed_count: u32,
+    pub rules: Vec<CustomRuleSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/* ------------------------------------------------------------------------ */
+/* Recent sessions                                                           */
+/* ------------------------------------------------------------------------ */
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecentStatus {
+    Running,
+    Paused,
+    Done,
+    Failed,
+    /// The app quit (or crashed) while the scan was running.
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentSessionInfo {
+    /// The `.bibscan` file (pass it to `load_session`).
+    pub path: String,
+    pub source_label: String,
+    pub source_available: bool,
+    pub fs: FilesystemKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_label: Option<String>,
+    pub mode: ScanMode,
+    pub status: RecentStatus,
+    pub resumable: bool,
+    pub entries_found: u64,
+    pub carved_found: u64,
+    pub bytes_scanned: u64,
+    pub bytes_total: u64,
+    pub started_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Id of the open scan using this file, if it is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_session_id: Option<String>,
+}
+
+/* ------------------------------------------------------------------------ */
+/* Background jobs, duplicates, updates                                       */
+/* ------------------------------------------------------------------------ */
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobKind {
+    Recovery,
+    Imaging,
+    PartitionScan,
+    RawSearch,
+    VideoRebuild,
+    DuplicateScan,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobInfo {
+    pub job_id: String,
+    pub kind: JobKind,
+    pub state: JobState,
+    pub started_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// The latest progress event of the job (the same payload as its event channel).
+    pub last_progress: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroupInfo {
+    pub sha256: String,
+    pub size: u64,
+    /// The copy worth recovering.
+    pub canonical_id: String,
+    pub duplicate_ids: Vec<String>,
+    pub redundant_bytes: u64,
+}
+
+/// Emitted on `bib://dedup/<job id>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateScanProgress {
+    pub job_id: String,
+    pub session_id: String,
+    pub state: JobState,
+    pub files_done: u64,
+    pub files_total: u64,
+    /// Complete once `state` is `done`.
+    pub groups: Vec<DuplicateGroupInfo>,
+    pub redundant_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    pub update_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }

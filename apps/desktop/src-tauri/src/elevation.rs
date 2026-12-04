@@ -195,12 +195,12 @@ fn classify_helper_open_error(e: EngineError, path: &str) -> BridgeError {
                 BridgeError::from(e)
             }
         }
-        EngineError::Io(io) if io.kind() == std::io::ErrorKind::ResourceBusy => BridgeError::Busy(
-            format!(
+        EngineError::Io(io) if io.kind() == std::io::ErrorKind::ResourceBusy => {
+            BridgeError::Busy(format!(
                 "“{path}” is currently busy because macOS/OS has one of its volumes mounted \
                  exclusively. Unmount its volumes (without ejecting) and try again."
-            ),
-        ),
+            ))
+        }
         _ => BridgeError::from(e),
     }
 }
@@ -208,9 +208,8 @@ fn classify_helper_open_error(e: EngineError, path: &str) -> BridgeError {
 #[cfg(any(target_os = "macos", windows))]
 fn random_hex_token() -> BridgeResult<String> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| {
-        BridgeError::Engine(format!("Couldn't generate helper session token: {e}"))
-    })?;
+    getrandom::fill(&mut bytes)
+        .map_err(|e| BridgeError::Engine(format!("Couldn't generate helper session token: {e}")))?;
     let mut out = String::with_capacity(64);
     for b in bytes {
         use std::fmt::Write as _;
@@ -305,7 +304,11 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let reader = stream.try_clone().map_err(BridgeError::Io)?;
-                match helper::accept_authenticated(reader, stream.try_clone().map_err(BridgeError::Io)?, &token) {
+                match helper::accept_authenticated(
+                    reader,
+                    stream.try_clone().map_err(BridgeError::Io)?,
+                    &token,
+                ) {
                     Ok(client) => {
                         let _ = stream.set_read_timeout(None);
                         let _ = stream.set_write_timeout(None);

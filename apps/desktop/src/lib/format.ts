@@ -81,5 +81,10 @@ export const FS_LABEL: Record<string, string> = {
   btrfs: "Btrfs",
   xfs: "XFS",
   zfs: "ZFS",
+  refs: "ReFS",
+  f2fs: "F2FS",
+  udf: "UDF",
+  iso9660: "ISO 9660",
+  ufs: "UFS",
   unknown: "Unknown",
 };

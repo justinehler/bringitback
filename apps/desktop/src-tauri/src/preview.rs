@@ -255,6 +255,29 @@ pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
             Err(e) => text(404, &e.to_string()),
         };
     }
+    if info.transcode {
+        match backend.read_transcoded_preview(session, entry) {
+            Ok(Some((mime, bytes, _, _))) => {
+                let mut headers = base_headers();
+                if thumb {
+                    if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
+                        cc.1 = "private, max-age=300".into();
+                    }
+                }
+                headers.push(("Content-Type", mime.into()));
+                headers.push(("Content-Length", bytes.len().to_string()));
+                return PreviewResponse {
+                    status: 200,
+                    headers,
+                    body: if head_only { Vec::new() } else { bytes },
+                };
+            }
+            // Not decodable: fall back to the original bytes (WebP/AVIF/HEIC/TIFF render
+            // natively in some webviews).
+            Ok(None) => {}
+            Err(e) => return text(404, &e.to_string()),
+        }
+    }
     if thumb {
         match info.preview {
             // The webview scales the original; cap size so giant uncompressed images

@@ -71,7 +71,24 @@ export function ImagerModal() {
           return next;
         });
       });
-      const initial: ImagingProgress = { jobId, state: "running", bytesDone: 0, bytesTotal: device.size, throughput: 0, badSectors: 0, outputPath: dest.path };
+      const initial: ImagingProgress = {
+        jobId,
+        state: "running",
+        bytesDone: 0,
+        bytesTotal: device.size,
+        throughput: 0,
+        badSectors: 0,
+        outputPath: dest.path,
+        phase: "copying",
+        pass: 1,
+        rescuedBytes: 0,
+        nonTriedBytes: device.size,
+        nonTrimmedBytes: 0,
+        nonSplitBytes: 0,
+        badBytes: 0,
+        badAreas: 0,
+        readRateBps: 0,
+      };
       setProgress((prev) => prev ?? initial);
     } catch (err) {
       useApp.getState().handleActionError(err, () => void start());

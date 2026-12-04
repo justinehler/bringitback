@@ -6,12 +6,27 @@
  * exact up to 2^53 bytes (8 PiB), which covers every device we can address.
  */
 
-export type FilesystemKind = "apfs" | "hfsplus" | "ntfs" | "exfat" | "fat32" | "ext4" | "btrfs" | "xfs" | "zfs" | "unknown";
+export type FilesystemKind =
+  | "apfs"
+  | "hfsplus"
+  | "ntfs"
+  | "exfat"
+  | "fat32"
+  | "ext4"
+  | "btrfs"
+  | "xfs"
+  | "zfs"
+  | "refs"
+  | "f2fs"
+  | "udf"
+  | "iso9660"
+  | "ufs"
+  | "unknown";
 
 export type MediaKind = "ssd" | "hdd" | "flash" | "image";
 export type BusKind = "usb" | "thunderbolt" | "nvme" | "sata" | "sd" | "image";
 
-export type EncryptionKind = "filevault" | "bitlocker" | "luks";
+export type EncryptionKind = "filevault" | "bitlocker" | "luks" | "veracrypt";
 
 export interface EncryptionInfo {
   kind: EncryptionKind;
@@ -19,6 +34,16 @@ export interface EncryptionInfo {
   /** Which secrets the volume accepts, e.g. a password or a FileVault Personal Recovery Key. */
   accepts: Array<"password" | "recoveryKey">;
   hint?: string;
+  /** Exact container format: "LUKS1", "LUKS2", "BitLocker", "VeraCrypt", "FileVault". */
+  scheme?: string;
+  /** Payload cipher named by the header, e.g. "aes-xts-plain64". */
+  cipher?: string;
+  /** VeraCrypt: a custom PIM may be entered. */
+  supportsPim?: boolean;
+  /** VeraCrypt: a hidden volume may be opened instead of the outer one. */
+  supportsHidden?: boolean;
+  /** Only guessed (VeraCrypt volumes have no signature). */
+  uncertain?: boolean;
 }
 
 export type AdvisoryCode = "trim" | "quickFormatted" | "smartWarning" | "imageReadOnly" | "systemVolume";
@@ -47,6 +72,8 @@ export interface PartitionInfo {
   role?: string;
   encryption: EncryptionInfo | null;
   advisories: Advisory[];
+  /** Found by the lost-partition scanner and attached by the user (not in the partition table). */
+  recovered?: boolean;
 }
 
 export type SmartStatus = "healthy" | "warning" | "failing" | "unknown";
@@ -79,6 +106,19 @@ export interface DeviceInfo {
   advisories: Advisory[];
   /** Set for disk images opened from a file. */
   imagePath?: string;
+  /** Set for assembled RAID arrays and logical volumes. */
+  virtualInfo?: VirtualDeviceInfo;
+}
+
+export type VirtualKind = "md" | "lvm" | "appleRaid" | "coreStorage" | "ldm" | "storageSpaces" | "manualRaid";
+
+export interface VirtualDeviceInfo {
+  kind: VirtualKind;
+  /** e.g. "Linux RAID · 3.6 TB of 4 members". */
+  detail: string;
+  /** Member device or partition ids; null marks a missing slot. */
+  memberIds: Array<string | null>;
+  warnings: string[];
 }
 
 export type ScanMode = "quick" | "deep";
@@ -267,6 +307,10 @@ export interface RecoveryPlan {
   preserveTimestamps: boolean;
   includePartial: boolean;
   writeManifest?: boolean;
+  /** Repair damaged JPEG and MP4/MOV files after they are written (saved as `name.repaired.ext`). */
+  repairMedia?: boolean;
+  /** A healthy video from the same camera, used to rebuild a missing MP4 index. */
+  referenceVideoPath?: string | null;
 }
 
 export interface RecoveryProgress {
@@ -282,6 +326,8 @@ export interface RecoveryProgress {
   skipped: number;
   failed: Array<{ name: string; reason: string }>;
   destination: string;
+  /** Damaged photos and videos repaired after export (`repairMedia`). */
+  repaired: number;
 }
 
 export interface DestinationInfo {
@@ -305,7 +351,17 @@ export interface ImagingRequest {
   format: "raw" | "dmg";
   skipBadSectors: boolean;
   readRetries: number;
+  /** Rescue map (GNU ddrescue format, JSON when it ends in .json); an existing map resumes. Default `<image>.map`. */
+  mapfilePath?: string | null;
+  /** Retry passes over bad sectors (default: readRetries). */
+  maxRetries?: number | null;
+  /** Largest skip after consecutive read errors, in bytes (default 64 MiB; 0 = never skip). */
+  skipSize?: number | null;
+  /** Read the first copying pass backward from the end of the drive. */
+  reverse?: boolean | null;
 }
+
+export type ImagingPhase = "copying" | "trimming" | "splitting" | "retrying" | "done";
 
 export interface ImagingProgress {
   jobId: string;
@@ -316,12 +372,28 @@ export interface ImagingProgress {
   badSectors: number;
   outputPath: string;
   error?: string | null;
+  phase: ImagingPhase;
+  /** Pass within the phase (1-based). */
+  pass: number;
+  rescuedBytes: number;
+  nonTriedBytes: number;
+  nonTrimmedBytes: number;
+  nonSplitBytes: number;
+  badBytes: number;
+  badAreas: number;
+  readRateBps: number;
+  /** The rescue map kept for resuming (absent after a clean run without an explicit map). */
+  mapfilePath?: string;
 }
 
 export interface UnlockRequest {
   partitionId: string;
   method: "password" | "recoveryKey";
   secret: string;
+  /** VeraCrypt Personal Iterations Multiplier (omit or 0 for the default). */
+  pim?: number | null;
+  /** VeraCrypt: require the hidden volume. */
+  hidden?: boolean | null;
 }
 
 export type ScanEvent =
@@ -333,6 +405,268 @@ export interface EntriesPage {
   entries: FsEntry[];
   nextCursor: number;
   hasMore: boolean;
+}
+
+export type JobState = "running" | "done" | "cancelled" | "failed";
+
+/* ---------------------------- Lost partitions ---------------------------- */
+
+export interface RecoveredPartition {
+  offset: number;
+  length: number;
+  /** false when the filesystem doesn't record its size (it runs to the next partition or the end). */
+  lengthExact: boolean;
+  fs: FilesystemKind;
+  /** What was found: "NTFS", "ext4", "LUKS2", ... */
+  kindLabel: string;
+  label?: string;
+  uuid?: string;
+  blockSize?: number;
+  /** 0-100. */
+  confidence: number;
+  evidence: string[];
+  inLiveTable: boolean;
+  nestedIn?: number;
+  encrypted: boolean;
+  /** Already attached to the device's partition list. */
+  attached: boolean;
+}
+
+/** Emitted on `bib://partscan/<jobId>`. `found` is complete once `state` is no longer "running". */
+export interface PartitionScanProgress {
+  jobId: string;
+  deviceId: string;
+  deep: boolean;
+  state: JobState;
+  bytesDone: number;
+  bytesTotal: number;
+  hits: number;
+  found: RecoveredPartition[];
+  unreadableBytes: number;
+  error?: string;
+}
+
+/* ------------------------------ RAID / LVM ------------------------------- */
+
+export interface RaidMemberProbe {
+  /** Device or partition id. */
+  id: string;
+  label: string;
+  size: number;
+  kind?: VirtualKind;
+  detail?: string;
+}
+
+export interface RaidCandidateInfo {
+  /** Pass in `AssembleArrayRequest.candidateIds`. */
+  id: string;
+  kind: VirtualKind;
+  name: string;
+  uuid: string;
+  size?: number;
+  fs: FilesystemKind;
+  available: boolean;
+  error?: string;
+  warnings: string[];
+  members: RaidMemberProbe[];
+  /** Set when already registered as a virtual device. */
+  deviceId?: string;
+}
+
+export type RaidLevel = "linear" | "raid0" | "raid1" | "raid4" | "raid5" | "raid6" | "raid10";
+
+export interface ManualRaidParams {
+  level: RaidLevel;
+  /** Stripe unit in bytes (default 512 KiB). */
+  chunkSize?: number | null;
+  /** RAID 4/5/6: "left-symmetric" (default), "left-asymmetric", "right-symmetric", "right-asymmetric", "parity-first", "parity-last". RAID 10: "n2", "f2", "o2". */
+  layout?: string | null;
+  /** Members in role order; null marks a missing slot. */
+  memberOrder: Array<string | null>;
+  dataOffset?: number | null;
+  memberSize?: number | null;
+}
+
+export interface AssembleArrayRequest {
+  /** Devices or partitions to auto-assemble from their metadata. */
+  deviceIds?: string[];
+  /** Register only these candidates (default: every available one). */
+  candidateIds?: string[] | null;
+  /** Assemble from parameters instead of on-disk metadata. */
+  manual?: ManualRaidParams | null;
+  name?: string | null;
+}
+
+/* ------------------------------ Raw search ------------------------------- */
+
+export type SearchMode = "utf8" | "utf16" | "hex";
+
+export interface RawSearchRequest {
+  /** Search the drive/partition of this scan... */
+  sessionId?: string | null;
+  /** ...or this device (and optional partition). */
+  deviceId?: string | null;
+  partitionId?: string | null;
+  query: string;
+  mode: SearchMode;
+  caseSensitive: boolean;
+  /** Default 1000, at most 100 000. */
+  maxHits?: number | null;
+}
+
+export interface RawSearchHit {
+  /** Offset within the searched partition (or device). */
+  offset: number;
+  /** Offset on the whole device. */
+  deviceOffset: number;
+  length: number;
+  matchedText: string;
+  contextOffset: number;
+  contextHex: string;
+  contextAscii: string;
+}
+
+/** Emitted on `bib://search/<jobId>`; `hits` holds the hits found since the previous event. */
+export interface RawSearchProgress {
+  jobId: string;
+  state: JobState;
+  bytesDone: number;
+  bytesTotal: number;
+  hits: RawSearchHit[];
+  totalHits: number;
+  hitLimitReached: boolean;
+  unreadableBytes: number;
+  error?: string;
+}
+
+/* ------------------------- Camera video rebuild -------------------------- */
+
+export interface VideoReassemblyRequest {
+  sessionId?: string | null;
+  deviceId?: string | null;
+  partitionId?: string | null;
+  /** File-system cluster size if known (default: try common sizes). */
+  clusterSize?: number | null;
+}
+
+export interface ReassembledClip {
+  id: string;
+  extension: "mp4" | "mov" | string;
+  size: number;
+  brand: string;
+  codec?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  confidence: CarveConfidence;
+  offset: number;
+  fragments: number;
+  clusterSize: number;
+  verifiedSamples: number;
+  totalSamples: number;
+  complete: boolean;
+}
+
+/** Emitted on `bib://videorebuild/<jobId>`. */
+export interface VideoRebuildProgress {
+  jobId: string;
+  state: JobState;
+  bytesDone: number;
+  bytesTotal: number;
+  clips: ReassembledClip[];
+  error?: string;
+}
+
+export interface ExportedClipInfo {
+  clipId: string;
+  path: string;
+  bytesWritten: number;
+  complete: boolean;
+}
+
+/* ----------------------------- Custom rules ------------------------------ */
+
+export interface CustomRuleSummary {
+  name: string;
+  extension: string;
+  category: string;
+}
+
+export interface CustomRulesState {
+  toml: string;
+  parsedCount: number;
+  rules: CustomRuleSummary[];
+  error?: string;
+}
+
+/* ---------------------------- Recent sessions ---------------------------- */
+
+export type RecentStatus = "running" | "paused" | "done" | "failed" | "interrupted";
+
+export interface RecentSessionInfo {
+  /** The `.bibscan` file; pass it to `loadSession`. */
+  path: string;
+  sourceLabel: string;
+  sourceAvailable: boolean;
+  fs: FilesystemKind;
+  volumeLabel?: string;
+  mode: ScanMode;
+  status: RecentStatus;
+  resumable: boolean;
+  entriesFound: number;
+  carvedFound: number;
+  bytesScanned: number;
+  bytesTotal: number;
+  startedAt: string;
+  updatedAt: string;
+  error?: string;
+  /** Id of the open scan using this file. */
+  openSessionId?: string;
+}
+
+/* ---------------------- Jobs, duplicates, updates ------------------------ */
+
+export type JobKind = "recovery" | "imaging" | "partitionScan" | "rawSearch" | "videoRebuild" | "duplicateScan";
+
+export interface JobInfo {
+  jobId: string;
+  kind: JobKind;
+  state: JobState;
+  startedAt: string;
+  finishedAt?: string;
+  /** The latest progress event (same payload as the job's event channel). */
+  lastProgress: unknown;
+}
+
+export interface DuplicateGroupInfo {
+  sha256: string;
+  size: number;
+  /** The copy worth recovering. */
+  canonicalId: string;
+  duplicateIds: string[];
+  redundantBytes: number;
+}
+
+/** Emitted on `bib://dedup/<jobId>`. `groups` is complete once `state` is "done". */
+export interface DuplicateScanProgress {
+  jobId: string;
+  sessionId: string;
+  state: JobState;
+  filesDone: number;
+  filesTotal: number;
+  groups: DuplicateGroupInfo[];
+  redundantBytes: number;
+  error?: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion?: string;
+  releaseUrl?: string;
+  updateAvailable: boolean;
+  notes?: string;
+  /** Set when the check couldn't complete (offline, GitHub unreachable). */
+  error?: string;
 }
 
 export type Unsubscribe = () => void;

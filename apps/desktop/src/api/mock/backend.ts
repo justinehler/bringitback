@@ -8,19 +8,35 @@ import type { BibBridge, StartScanRequest } from "../bridge";
 import {
   BridgeError,
   type CarvedSummary,
+  type CustomRulesState,
   type DestinationCheck,
   type DestinationInfo,
   type DeviceInfo,
+  type DuplicateGroupInfo,
+  type DuplicateScanProgress,
   type ExifInfo,
   type ExtentRun,
+  type FilesystemKind,
   type FsEntry,
   type HistoryPoint,
   type ImagingProgress,
+  type JobInfo,
+  type JobKind,
+  type JobState,
+  type PartitionInfo,
+  type PartitionScanProgress,
   type PreviewPayload,
+  type RaidCandidateInfo,
+  type RawSearchHit,
+  type RawSearchProgress,
+  type ReassembledClip,
+  type RecentSessionInfo,
+  type RecoveredPartition,
   type RecoveryProgress,
   type ScanEvent,
   type ScanPhase,
   type ScanSession,
+  type VideoRebuildProgress,
 } from "../types";
 import { between, intBetween, pick, rng } from "@/lib/seeded";
 import { datasetFor, viewAt, type Dataset, type MockEntry } from "./dataset";
@@ -122,10 +138,109 @@ function emptyCarved(): CarvedSummary {
   return { photo: 0, video: 0, document: 0, archive: 0, audio: 0, other: 0, bytes: 0 };
 }
 
+/** Existing mock datasets reused for partitions that only exist at runtime (attached, decrypted, virtual). */
+const DATASET_FOR_FS: Partial<Record<FilesystemKind, string>> = {
+  ntfs: "wd-ntfs",
+  ext4: "wd-ext4",
+  btrfs: "wd-btrfs",
+  exfat: "sd-card",
+  fat32: "sd-card",
+  apfs: "img-data",
+};
+
+const SAMPLE_RULES = `# Teach the carver a format it doesn't know.
+[[rule]]
+name        = "Example CAD drawing"
+extension   = "cadx"
+category    = "document"
+mime_type   = "application/x-example-cad"
+header_hex  = "43 41 44 58 01 00 ?? ??"
+footer_hex  = "45 4E 44 43 41 44 58 21"
+max_size    = "256 MiB"
+`;
+
+/** Minimal validation mirroring the engine's rules parser (enough for UI development). */
+function mockRulesState(toml: string): CustomRulesState {
+  const blocks = toml.split(/^\s*\[\[rules?\]\]\s*$/m).slice(1);
+  const rules = [];
+  for (const [i, b] of blocks.entries()) {
+    const get = (k: string) => b.match(new RegExp(`^\\s*${k}\\s*=\\s*"([^"]*)"`, "m"))?.[1];
+    const name = get("name");
+    const extension = get("extension");
+    const header = get("header_hex");
+    if (!name || !extension || !header) {
+      return { toml, parsedCount: 0, rules: [], error: `rule ${i + 1}: name, extension and header_hex are required` };
+    }
+    if (!/^([0-9a-fA-F]{2}|\?\?)(\s+([0-9a-fA-F]{2}|\?\?))*$/.test(header.trim())) {
+      return { toml, parsedCount: 0, rules: [], error: `rule ${i + 1}: header_hex must be hex bytes or ?? wildcards` };
+    }
+    rules.push({ name, extension, category: get("category") ?? "document" });
+  }
+  if (!blocks.length && toml.trim() && !toml.trim().split("\n").every((l) => l.trim().startsWith("#") || !l.trim())) {
+    return { toml, parsedCount: 0, rules: [], error: "line 1: use [[rule]] tables for each rule" };
+  }
+  return { toml, parsedCount: rules.length, rules };
+}
+
 export function createMockBridge(): BibBridge {
   let devices = initialDevices();
   const sessions = new Map<string, SessionRec>();
   let seq = 0;
+  const datasetAlias = new Map<string, string>();
+  const jobLog = new Map<string, JobInfo>();
+  const jobTimers = new Map<string, ReturnType<typeof setInterval>>();
+  const jobListeners = new Map<string, Set<(p: never) => void>>();
+  const recoveredIds = new Map<string, Set<string>>();
+  const videoClips = new Map<string, ReassembledClip[]>();
+  let customRules = SAMPLE_RULES;
+  const removedRecent = new Set<string>();
+
+  const startJob = (kind: JobKind, prefix: string) => {
+    const jobId = `${prefix}-${++seq}`;
+    jobLog.set(jobId, { jobId, kind, state: "running", startedAt: new Date().toISOString(), lastProgress: null });
+    jobListeners.set(jobId, jobListeners.get(jobId) ?? new Set());
+    return jobId;
+  };
+  const publish = <T extends { state: JobState }>(jobId: string, p: T) => {
+    const j = jobLog.get(jobId);
+    if (j) {
+      j.state = p.state;
+      j.lastProgress = structuredClone(p);
+      if (p.state !== "running") j.finishedAt ??= new Date().toISOString();
+    }
+    jobListeners.get(jobId)?.forEach((l) => (l as (x: T) => void)(structuredClone(p)));
+  };
+  const listenJob = async <T>(jobId: string, cb: (p: T) => void) => {
+    const set = jobListeners.get(jobId) ?? new Set();
+    jobListeners.set(jobId, set);
+    const l = cb as (p: never) => void;
+    set.add(l);
+    return () => {
+      set.delete(l);
+    };
+  };
+  const stopJob = (jobId: string) => {
+    const t = jobTimers.get(jobId);
+    if (t) clearInterval(t);
+    jobTimers.delete(jobId);
+  };
+  /** Ticks `step(fraction)` ~25 times over `ms`, then `finish()`. */
+  const runJob = (jobId: string, ms: number, step: (f: number) => void, finish: () => void) => {
+    let f = 0;
+    const timer = setInterval(() => {
+      f = Math.min(1, f + 120 / ms);
+      if (f >= 1) {
+        stopJob(jobId);
+        finish();
+      } else step(f);
+    }, 120);
+    jobTimers.set(jobId, timer);
+  };
+  const cancelJob = (jobId: string, cancelled: () => void) => {
+    if (!jobTimers.has(jobId)) return;
+    stopJob(jobId);
+    cancelled();
+  };
   const recoveryListeners = new Map<string, Set<(p: RecoveryProgress) => void>>();
   const recoveryTimers = new Map<string, ReturnType<typeof setInterval>>();
   const imagingListeners = new Map<string, Set<(p: ImagingProgress) => void>>();
@@ -241,7 +356,7 @@ export function createMockBridge(): BibBridge {
       if (!found) throw new BridgeError("noPartition", "That partition is no longer available.");
       const { p } = found;
       if (p.encryption?.locked) throw new BridgeError("locked", `Unlock “${p.name}” before scanning it.`);
-      ds = datasetFor(p.id, p.offset, p.size);
+      ds = datasetFor(datasetAlias.get(p.id) ?? p.id, p.offset, p.size);
       rangeStart = p.offset;
       rangeSize = p.size;
       label = `${device.name} › ${p.name}`;
@@ -490,7 +605,16 @@ export function createMockBridge(): BibBridge {
       await wait(900);
       const found = findPartition(req.partitionId);
       if (!found) throw new BridgeError("noPartition", "That volume is no longer connected.");
-      if (req.method === "recoveryKey") {
+      const kind = found.p.encryption?.kind;
+      if (req.method === "recoveryKey" && (kind === "luks" || kind === "veracrypt")) {
+        throw new BridgeError("invalidInput", `${kind === "luks" ? "LUKS" : "VeraCrypt"} volumes are unlocked with their password.`);
+      }
+      if (req.hidden && kind !== "veracrypt") throw new BridgeError("invalidInput", "Only VeraCrypt volumes have hidden volumes.");
+      if (req.method === "recoveryKey" && kind === "bitlocker") {
+        if (req.secret.replace(/\D/g, "").length !== 48) {
+          throw new BridgeError("badCredentials", "A BitLocker recovery key is 48 digits in eight groups of six.");
+        }
+      } else if (req.method === "recoveryKey") {
         if (!/^([A-Z0-9]{4}-){5}[A-Z0-9]{4}$/.test(req.secret.trim().toUpperCase())) {
           throw new BridgeError("badSecret", "A Personal Recovery Key is 24 letters and numbers in six groups of four.");
         }
@@ -704,8 +828,10 @@ export function createMockBridge(): BibBridge {
         skipped: 0,
         failed: [],
         destination: plan.destination,
+        repaired: 0,
       };
       recoveryListeners.set(jobId, new Set());
+      jobLog.set(jobId, { jobId, kind: "recovery", state: "running", startedAt: new Date().toISOString(), lastProgress: null });
       const perTick = Math.max(total / 45, 1);
       let i = 0;
       let carry = 0;
@@ -736,8 +862,18 @@ export function createMockBridge(): BibBridge {
           p.state = "done";
           p.currentFile = null;
           p.bytesDone = total;
+          if (plan.repairMedia) p.repaired = files.filter((f) => f.health === "partial" && /\.(jpe?g|mp4|mov)$/i.test(f.name)).length;
+          const marks = recoveredIds.get(plan.sessionId) ?? new Set<string>();
+          files.filter((f) => f.health !== "overwritten").forEach((f) => marks.add(f.id));
+          recoveredIds.set(plan.sessionId, marks);
           clearInterval(timer);
           recoveryTimers.delete(jobId);
+        }
+        const log = jobLog.get(jobId);
+        if (log) {
+          log.state = p.state;
+          log.lastProgress = { ...p, failed: [...p.failed] };
+          if (p.state !== "running") log.finishedAt ??= new Date().toISOString();
         }
         recoveryListeners.get(jobId)?.forEach((l) => l({ ...p, failed: [...p.failed] }));
       }, 110);
@@ -779,15 +915,50 @@ export function createMockBridge(): BibBridge {
       if (describe(req.destination).deviceId === device.id) throw new BridgeError("sameDevice", "A disk image can't be written to the disk being imaged.");
       const size = req.partitionId ? (device.partitions.find((p) => p.id === req.partitionId)?.size ?? device.size) : device.size;
       const jobId = `img-${++seq}`;
-      const p: ImagingProgress = { jobId, state: "running", bytesDone: 0, bytesTotal: size, throughput: 0, badSectors: 0, outputPath: req.destination };
+      const p: ImagingProgress = {
+        jobId,
+        state: "running",
+        bytesDone: 0,
+        bytesTotal: size,
+        throughput: 0,
+        badSectors: 0,
+        outputPath: req.destination,
+        phase: "copying",
+        pass: 1,
+        rescuedBytes: 0,
+        nonTriedBytes: size,
+        nonTrimmedBytes: 0,
+        nonSplitBytes: 0,
+        badBytes: 0,
+        badAreas: 0,
+        readRateBps: 0,
+        mapfilePath: req.mapfilePath ?? `${req.destination}.map`,
+      };
       imagingListeners.set(jobId, imagingListeners.get(jobId) ?? new Set());
       const timer = setInterval(() => {
         p.throughput = rateFor(device) * between(Math.random, 0.85, 1.03);
+        p.readRateBps = Math.round(p.throughput);
         p.bytesDone = Math.min(size, p.bytesDone + size / 60);
-        if (device.media === "hdd" && Math.random() < 0.08) p.badSectors += intBetween(Math.random, 1, 8);
+        if (device.media === "hdd" && Math.random() < 0.08) {
+          const n = intBetween(Math.random, 1, 8);
+          p.badSectors += n;
+          p.badAreas += 1;
+          p.nonTrimmedBytes += n * device.sectorSize;
+        }
+        p.nonTriedBytes = size - p.bytesDone;
+        p.rescuedBytes = p.bytesDone - p.nonTrimmedBytes;
         if (p.bytesDone >= size) {
+          if (p.nonTrimmedBytes > 0 && !req.skipBadSectors) {
+            // Trim and split the failed areas down to single bad sectors.
+            p.phase = "splitting";
+            p.badBytes = p.badSectors * device.sectorSize;
+            p.rescuedBytes = size - p.badBytes;
+            p.nonTrimmedBytes = 0;
+          }
+          p.phase = "done";
           p.state = "done";
           p.throughput = 0;
+          if (p.badBytes === 0 && !req.mapfilePath) delete p.mapfilePath;
           clearInterval(timer);
           imagingTimers.delete(jobId);
         }
@@ -808,6 +979,448 @@ export function createMockBridge(): BibBridge {
       imagingListeners.set(jobId, set);
       set.add(cb);
       return () => set.delete(cb);
+    },
+
+    /* ------------------------------ lost partitions ------------------------------ */
+
+    async startPartitionScan(deviceId, deep) {
+      await wait(150);
+      const device = devices.find((d) => d.id === deviceId);
+      if (!device) throw new BridgeError("notFound", "That drive is no longer connected.");
+      const jobId = startJob("partitionScan", "partscan");
+      const MiB = 1024 * 1024;
+      const align = (n: number) => Math.floor(n / MiB) * MiB;
+      const ntfsLen = align(device.size * 0.42);
+      const exfatOff = MiB + ntfsLen;
+      const found: RecoveredPartition[] = [
+        { offset: MiB, length: ntfsLen, lengthExact: true, fs: "ntfs", kindLabel: "NTFS", label: "Old Backup", uuid: "4C1A9E2F1A9E1B2C", blockSize: 4096, confidence: 96, evidence: ["primary boot sector", "$MFT", "$MFTMirr"], inLiveTable: false, encrypted: false, attached: false },
+        { offset: exfatOff, length: align(device.size * 0.3), lengthExact: true, fs: "exfat", kindLabel: "exFAT", label: "CAMERA", uuid: "6F21-0A3B", blockSize: 131072, confidence: 88, evidence: ["primary boot region", "boot checksum"], inLiveTable: false, encrypted: false, attached: false },
+      ];
+      if (deep) {
+        found.push({ offset: exfatOff + align(device.size * 0.3), length: align(device.size * 0.2), lengthExact: false, fs: "unknown", kindLabel: "LUKS2", uuid: "2b1f6c8e-0d4e-4f3a-9a77-5e1c0f9b4d21", confidence: 99, evidence: ["LUKS2 primary header", "LUKS2 secondary header"], inLiveTable: false, encrypted: true, attached: false });
+      }
+      const attachedIds = new Set(device.partitions.filter((p) => p.recovered).map((p) => p.offset));
+      for (const f of found) f.attached = attachedIds.has(f.offset);
+      const p: PartitionScanProgress = { jobId, deviceId, deep, state: "running", bytesDone: 0, bytesTotal: device.size, hits: 0, found: [], unreadableBytes: 0 };
+      runJob(
+        jobId,
+        deep ? 5000 : 2200,
+        (f) => {
+          p.bytesDone = Math.round(device.size * f);
+          p.hits = found.filter((x) => x.offset <= p.bytesDone).length;
+          publish(jobId, p);
+        },
+        () => {
+          p.bytesDone = device.size;
+          p.hits = found.length;
+          p.found = found;
+          p.state = "done";
+          publish(jobId, p);
+        },
+      );
+      return jobId;
+    },
+
+    async cancelPartitionScan(jobId) {
+      cancelJob(jobId, () => {
+        const last = jobLog.get(jobId)?.lastProgress as PartitionScanProgress | null;
+        if (last) publish(jobId, { ...last, state: "cancelled" as const });
+      });
+    },
+
+    onPartitionScanProgress: (jobId, cb) => listenJob(jobId, cb),
+
+    async addRecoveredPartition(deviceId, offset, length, label, fsHint) {
+      await wait(400);
+      const device = devices.find((d) => d.id === deviceId);
+      if (!device) throw new BridgeError("notFound", "That drive is no longer connected.");
+      if (offset + length > device.size) throw new BridgeError("invalidInput", "That range runs past the end of the drive.");
+      const fs = (fsHint?.toLowerCase() as FilesystemKind | undefined) ?? "unknown";
+      const id = `${deviceId}:r${offset}-${length}`;
+      const partition: PartitionInfo = {
+        id,
+        deviceId,
+        name: label?.trim() || (fs === "unknown" ? "Recovered partition" : `Recovered ${fs.toUpperCase()} partition`),
+        node: `${device.name} · recovered at ${offset}`,
+        fs,
+        size: length,
+        used: null,
+        offset,
+        mountPoint: null,
+        encryption: null,
+        advisories: [],
+        recovered: true,
+      };
+      const alias = DATASET_FOR_FS[fs];
+      if (alias) datasetAlias.set(id, alias);
+      devices = devices.map((d) =>
+        d.id === deviceId ? { ...d, partitions: [...d.partitions.filter((p) => p.id !== id), partition].sort((a, b) => a.offset - b.offset) } : d,
+      );
+      return structuredClone(devices.find((d) => d.id === deviceId)!);
+    },
+
+    async removeRecoveredPartition(partitionId) {
+      devices = devices.map((d) => ({ ...d, partitions: d.partitions.filter((p) => !(p.id === partitionId && p.recovered)) }));
+    },
+
+    /* --------------------------------- RAID / LVM -------------------------------- */
+
+    async probeRaidMembers(deviceIds) {
+      await wait(600);
+      const members = deviceIds.map((id) => {
+        const d = devices.find((x) => x.id === id);
+        const p = devices.flatMap((x) => x.partitions).find((x) => x.id === id);
+        return { id, label: p?.name ?? d?.name ?? id, size: p?.size ?? d?.size ?? 0 };
+      });
+      if (members.length < 2) return [];
+      const size = Math.min(...members.map((m) => m.size));
+      const cand: RaidCandidateInfo = {
+        id: `vdev-md-${deviceIds.join("-")}`,
+        kind: "md",
+        name: "md/nas:md0",
+        uuid: "a5b4c3d2:e1f00918:27364554:63728190",
+        size,
+        fs: "ext4",
+        available: true,
+        warnings: [],
+        members: members.map((m, i) => ({ ...m, kind: "md" as const, detail: `nas:md0 · RAID 1 · member ${i + 1} of ${members.length}` })),
+      };
+      const existing = devices.find((d) => d.id === cand.id);
+      if (existing) cand.deviceId = existing.id;
+      return [cand];
+    },
+
+    async assembleVirtualArray(req) {
+      await wait(700);
+      const manual = req.manual ?? null;
+      const ids = manual ? manual.memberOrder : (req.deviceIds ?? []);
+      const present = ids.filter((x): x is string => !!x);
+      if (!present.length) throw new BridgeError("invalidInput", "Choose the drives or partitions that belong to the array.");
+      const sizes = present.map((id) => devices.flatMap((d) => d.partitions).find((p) => p.id === id)?.size ?? devices.find((d) => d.id === id)?.size ?? 0);
+      const member = Math.min(...sizes);
+      const n = ids.length;
+      const level = manual?.level ?? "raid1";
+      const missing = n - present.length;
+      const tolerated = level === "raid1" ? n - 1 : level === "raid5" || level === "raid4" ? 1 : level === "raid6" ? 2 : 0;
+      if (missing > tolerated) throw new BridgeError("invalidInput", `The array can't be assembled: ${missing} members missing, at most ${tolerated} tolerated`);
+      const dataDisks = level === "raid0" || level === "linear" ? n : level === "raid1" ? 1 : level === "raid10" ? n / 2 : level === "raid6" ? n - 2 : n - 1;
+      const size = Math.floor(member * dataDisks);
+      const id = manual ? `vdev-manual-${++seq}` : `vdev-md-${present.join("-")}`;
+      const name = req.name?.trim() || (manual ? `${level.toUpperCase().replace("RAID", "RAID ")} array` : "md/nas:md0");
+      const partId = `${id}:whole`;
+      datasetAlias.set(partId, "wd-ext4");
+      const dev: DeviceInfo = {
+        id,
+        name,
+        model: manual ? "RAID array" : "Linux RAID",
+        vendor: "",
+        node: `${level.toUpperCase()} · ${present.length} of ${n} members`,
+        bus: "image",
+        media: "image",
+        size,
+        sectorSize: 512,
+        isInternal: false,
+        isRemovable: false,
+        isSystem: false,
+        trim: { supported: false, enabled: false },
+        partitions: [
+          { id: partId, deviceId: id, name: "nas-data", node: `${name} · whole volume`, fs: "ext4", size, used: null, offset: 0, mountPoint: null, encryption: null, advisories: [] },
+        ],
+        advisories: [{ code: "imageReadOnly", level: "info", title: "Assembled read-only", body: "BringItBack reads this array from its member drives and never writes to them." }],
+        virtualInfo: {
+          kind: manual ? "manualRaid" : "md",
+          detail: `${level.toUpperCase()} · ${present.length} of ${n} members`,
+          memberIds: ids,
+          warnings: missing ? [`${missing} member${missing === 1 ? " is" : "s are"} missing: data is rebuilt from parity or mirrors where possible`] : [],
+        },
+      };
+      devices = [...devices.filter((d) => d.id !== id), dev];
+      return [structuredClone(dev)];
+    },
+
+    async removeVirtualDevice(deviceId) {
+      if (devices.some((d) => d.id === deviceId && d.virtualInfo)) {
+        devices = devices.filter((d) => d.id !== deviceId);
+        return;
+      }
+      const found = findPartition(deviceId);
+      if (!found?.p.encryption) throw new BridgeError("notFound", "That virtual drive is no longer open.");
+      devices = devices.map((d) => ({
+        ...d,
+        partitions: d.partitions.map((p) => (p.id === deviceId && p.encryption ? { ...p, encryption: { ...p.encryption, locked: true } } : p)),
+      }));
+    },
+
+    /* --------------------------------- raw search -------------------------------- */
+
+    async startRawSearch(req) {
+      if (!req.query) throw new BridgeError("invalidInput", "Type something to search for.");
+      if (req.mode === "hex" && !/^(0x)?[0-9a-fA-F]{2}([\s:-]*[0-9a-fA-F]{2})*$/.test(req.query.trim())) {
+        throw new BridgeError("invalidInput", "That isn't a valid hex pattern.");
+      }
+      let total: number;
+      let base = 0;
+      if (req.sessionId) {
+        const r = rec(req.sessionId);
+        total = r.rangeSize;
+        base = r.rangeStart;
+      } else {
+        const d = devices.find((x) => x.id === req.deviceId);
+        if (!d) throw new BridgeError("notFound", "Choose a scan, drive or partition to search.");
+        const p = d.partitions.find((x) => x.id === req.partitionId);
+        total = p?.size ?? d.size;
+        base = p?.offset ?? 0;
+      }
+      const jobId = startJob("rawSearch", "search");
+      const max = Math.min(req.maxHits ?? 1000, 100_000);
+      const r0 = rng(`${jobId}:${req.query}`);
+      const want = Math.min(max, intBetween(r0, 3, 40));
+      const offsets = Array.from({ length: want }, () => Math.floor(r0() * (total - 4096) / 512) * 512 + intBetween(r0, 0, 400)).sort((a, b) => a - b);
+      const bytes = req.mode === "hex" ? req.query.replace(/0x|[\s:-]/g, "").length / 2 : req.mode === "utf16" ? req.query.length * 2 : new TextEncoder().encode(req.query).length;
+      const hexOf = (t: string) => Array.from(new TextEncoder().encode(t), (b) => b.toString(16).padStart(2, "0")).join(" ");
+      const hits: RawSearchHit[] = offsets.map((offset) => {
+        const before = "…user=alex; path=";
+        const after = "; size=4096…";
+        const shown = req.mode === "hex" ? req.query.toLowerCase().replace(/0x/g, "") : req.query;
+        return {
+          offset,
+          deviceOffset: base + offset,
+          length: bytes,
+          matchedText: shown,
+          contextOffset: Math.max(0, offset - before.length),
+          contextHex: hexOf(before + (req.mode === "hex" ? "...." : req.query) + after),
+          contextAscii: before + (req.mode === "hex" ? "...." : req.query) + after,
+        };
+      });
+      const p: RawSearchProgress = { jobId, state: "running", bytesDone: 0, bytesTotal: total, hits: [], totalHits: 0, hitLimitReached: false, unreadableBytes: 0 };
+      let sent = 0;
+      const flush = () => {
+        const fresh = hits.slice(sent).filter((h) => h.offset <= p.bytesDone);
+        sent += fresh.length;
+        p.hits = fresh;
+        p.totalHits = sent;
+        publish(jobId, p);
+      };
+      runJob(
+        jobId,
+        3500,
+        (f) => {
+          p.bytesDone = Math.round(total * f);
+          flush();
+        },
+        () => {
+          p.bytesDone = total;
+          p.state = "done";
+          p.hitLimitReached = want >= max;
+          flush();
+        },
+      );
+      return jobId;
+    },
+
+    async cancelRawSearch(jobId) {
+      cancelJob(jobId, () => {
+        const last = jobLog.get(jobId)?.lastProgress as RawSearchProgress | null;
+        if (last) publish(jobId, { ...last, hits: [], state: "cancelled" as const });
+      });
+    },
+
+    onRawSearchProgress: (jobId, cb) => listenJob(jobId, cb),
+
+    /* ------------------------------ video reassembly ----------------------------- */
+
+    async startVideoReassembly(req) {
+      const total = req.sessionId ? rec(req.sessionId).rangeSize : (devices.find((d) => d.id === req.deviceId)?.size ?? 0);
+      if (!total) throw new BridgeError("notFound", "Choose a scan, drive or partition.");
+      const jobId = startJob("videoRebuild", "videorebuild");
+      const clips: ReassembledClip[] = [
+        { id: "clip-1", extension: "mp4", size: 412_331_008, brand: "mp41", codec: "avc1", width: 3840, height: 2160, durationSec: 96.4, confidence: "high", offset: 1_073_741_824, fragments: 214, clusterSize: 131072, verifiedSamples: 5784, totalSamples: 5784, complete: true },
+        { id: "clip-2", extension: "mp4", size: 187_904_000, brand: "mp41", codec: "hvc1", width: 2704, height: 1520, durationSec: 61.2, confidence: "medium", offset: 2_281_701_376, fragments: 97, clusterSize: 131072, verifiedSamples: 3601, totalSamples: 3672, complete: false },
+        { id: "clip-3", extension: "mov", size: 58_720_256, brand: "qt  ", codec: "avc1", width: 1920, height: 1080, durationSec: 22.5, confidence: "medium", offset: 3_221_225_472, fragments: 12, clusterSize: 32768, verifiedSamples: 675, totalSamples: 675, complete: true },
+      ];
+      const p: VideoRebuildProgress = { jobId, state: "running", bytesDone: 0, bytesTotal: total, clips: [] };
+      runJob(
+        jobId,
+        4000,
+        (f) => {
+          p.bytesDone = Math.round(total * f);
+          publish(jobId, p);
+        },
+        () => {
+          p.bytesDone = total;
+          p.clips = clips;
+          p.state = "done";
+          videoClips.set(jobId, clips);
+          publish(jobId, p);
+        },
+      );
+      return jobId;
+    },
+
+    async cancelVideoReassembly(jobId) {
+      cancelJob(jobId, () => {
+        const last = jobLog.get(jobId)?.lastProgress as VideoRebuildProgress | null;
+        if (last) publish(jobId, { ...last, state: "cancelled" as const });
+      });
+    },
+
+    onVideoRebuildProgress: (jobId, cb) => listenJob(jobId, cb),
+
+    async exportReassembledVideo(jobId, clipId, destPath) {
+      await wait(900);
+      const clip = videoClips.get(jobId)?.find((c) => c.id === clipId);
+      if (!clip) throw new BridgeError("notFound", "Those reassembly results are no longer available.");
+      const dir = destPath ?? PICKED.path;
+      return { clipId, path: `${dir}/${clipId}-${clip.offset.toString(16)}.${clip.extension}`, bytesWritten: clip.size, complete: clip.complete };
+    },
+
+    /* -------------------------------- custom rules ------------------------------- */
+
+    async getCustomRules() {
+      await wait(120);
+      return mockRulesState(customRules);
+    },
+
+    async saveCustomRules(toml) {
+      await wait(250);
+      const state = mockRulesState(toml);
+      if (state.error) throw new BridgeError("invalidInput", `The rules couldn't be saved: ${state.error}`);
+      customRules = toml;
+      return state;
+    },
+
+    /* ------------------------------- recent sessions ----------------------------- */
+
+    async listRecentSessions() {
+      await wait(150);
+      const open: RecentSessionInfo[] = [...sessions.values()].map((r) => ({
+        path: r.session.savedPath ?? `/Users/alex/Library/Caches/BringItBack/sessions/${r.session.id}.bibscan`,
+        sourceLabel: r.session.sourceLabel,
+        sourceAvailable: true,
+        fs: r.session.fs,
+        mode: r.session.mode,
+        status: r.session.state === "running" ? "running" : r.session.state === "done" ? "done" : r.session.state === "failed" ? "failed" : "paused",
+        resumable: r.session.state !== "done",
+        entriesFound: r.session.counts.found,
+        carvedFound: r.session.counts.carved,
+        bytesScanned: r.session.bytesScanned,
+        bytesTotal: r.session.bytesTotal,
+        startedAt: r.session.startedAt,
+        updatedAt: new Date().toISOString(),
+        openSessionId: r.session.id,
+      }));
+      const past: RecentSessionInfo[] = [
+        {
+          path: "/Users/alex/Library/Caches/BringItBack/sessions/scan-18c2f0a1.bibscan",
+          sourceLabel: "Untitled on SanDisk Extreme PRO",
+          sourceAvailable: true,
+          fs: "exfat",
+          volumeLabel: "Untitled",
+          mode: "deep",
+          status: "interrupted",
+          resumable: true,
+          entriesFound: 1843,
+          carvedFound: 412,
+          bytesScanned: 41_000_000_000,
+          bytesTotal: 127_865_454_592,
+          startedAt: "2026-12-01T18:22:04Z",
+          updatedAt: "2026-12-01T18:49:37Z",
+        },
+      ];
+      return [...open, ...past.filter((p) => !removedRecent.has(p.path))];
+    },
+
+    async removeRecentSession(path) {
+      removedRecent.add(path);
+    },
+
+    /* --------------------------- marks, jobs, duplicates -------------------------- */
+
+    async getRecoveredIds(sessionId) {
+      rec(sessionId);
+      return [...(recoveredIds.get(sessionId) ?? [])];
+    },
+
+    async listJobs(kind) {
+      return [...jobLog.values()].filter((j) => !kind || j.kind === kind).reverse().map((j) => structuredClone(j));
+    },
+
+    async listRecoveryJobs() {
+      return [...jobLog.values()].filter((j) => j.kind === "recovery").reverse().map((j) => structuredClone(j));
+    },
+
+    async startDuplicateScan(sessionId) {
+      const r = rec(sessionId);
+      const jobId = startJob("duplicateScan", "dedup");
+      const files = visible(r).filter((e) => e.kind === "file" && e.size > 0);
+      const bySize = new Map<number, typeof files>();
+      for (const f of files) bySize.set(f.size, [...(bySize.get(f.size) ?? []), f]);
+      const groups: DuplicateGroupInfo[] = [];
+      for (const [size, list] of bySize) {
+        if (list.length < 2) continue;
+        const ranked = [...list].sort((a, b) => Number(a.deleted) - Number(b.deleted) || Number(a.source.tier === "carved") - Number(b.source.tier === "carved"));
+        groups.push({
+          sha256: Array.from({ length: 32 }, (_, i) => ((size * (i + 7)) % 256).toString(16).padStart(2, "0")).join(""),
+          size,
+          canonicalId: ranked[0]!.id,
+          duplicateIds: ranked.slice(1).map((e) => e.id),
+          redundantBytes: size * (ranked.length - 1),
+        });
+      }
+      // Mock datasets rarely repeat sizes: treat a few carved photos/videos as the raw copies
+      // of a file-system entry of the same category (the most common real duplicate).
+      const used = new Set(groups.flatMap((g) => [g.canonicalId, ...g.duplicateIds]));
+      const named = files.filter((e) => e.source.tier !== "carved" && !used.has(e.id));
+      for (const c of files.filter((e) => e.source.tier === "carved" && (e.category === "photo" || e.category === "video")).slice(0, 6)) {
+        const twin = named.find((e) => e.category === c.category && !used.has(e.id));
+        if (!twin) continue;
+        used.add(twin.id);
+        groups.push({
+          sha256: Array.from({ length: 32 }, (_, i) => ((twin.size + i * 31) % 256).toString(16).padStart(2, "0")).join(""),
+          size: twin.size,
+          canonicalId: twin.id,
+          duplicateIds: [c.id],
+          redundantBytes: twin.size,
+        });
+      }
+      const p: DuplicateScanProgress = { jobId, sessionId, state: "running", filesDone: 0, filesTotal: files.length, groups: [], redundantBytes: 0 };
+      runJob(
+        jobId,
+        2500,
+        (f) => {
+          p.filesDone = Math.round(files.length * f);
+          publish(jobId, p);
+        },
+        () => {
+          p.filesDone = files.length;
+          p.groups = groups;
+          p.redundantBytes = groups.reduce((s, g) => s + g.redundantBytes, 0);
+          p.state = "done";
+          publish(jobId, p);
+        },
+      );
+      return jobId;
+    },
+
+    async cancelDuplicateScan(jobId) {
+      cancelJob(jobId, () => {
+        const last = jobLog.get(jobId)?.lastProgress as DuplicateScanProgress | null;
+        if (last) publish(jobId, { ...last, state: "cancelled" as const });
+      });
+    },
+
+    onDuplicateScanProgress: (jobId, cb) => listenJob(jobId, cb),
+
+    /* ------------------------------------ app ------------------------------------ */
+
+    async checkForUpdates() {
+      await wait(800);
+      return { currentVersion: "0.0.3", latestVersion: "0.0.3", releaseUrl: "https://github.com/justinehler/bringitback/releases/tag/v0.0.3", updateAvailable: false };
+    },
+
+    async exportDiagnostics(path) {
+      await wait(400);
+      return path ?? "/Users/alex/Desktop/BringItBack diagnostics.json";
     },
   };
 }

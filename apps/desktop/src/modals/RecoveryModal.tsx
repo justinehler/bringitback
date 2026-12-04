@@ -167,6 +167,7 @@ export function RecoveryModal() {
         skipped: 0,
         failed: [],
         destination: dest.path,
+        repaired: 0,
       };
       // Never overwrite a real progress/done event that already arrived before this line ran.
       setProgress((prev) => prev ?? initial);

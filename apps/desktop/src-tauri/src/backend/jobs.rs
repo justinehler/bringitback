@@ -1,0 +1,840 @@
+//! Background jobs beyond scans: lost-partition scans, raw content search, camera video
+//! reassembly, content-duplicate folding, and the job registry behind `list_jobs`.
+//!
+//! Every job runs on its own thread, honours its cancel flag, streams progress through
+//! the [`super::EventSink`] and records its latest progress so the UI can catch up after
+//! subscribing late (`list_jobs`).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bib_carver::camera_video::{self, ReassembledVideo, VideoScanOptions};
+use bib_carver::search::{self, SearchHit, SearchOptions, SearchQuery};
+use bib_engine::{RecoveryContext, ScanSession as EngineSession, TargetChoice};
+use bib_fs::EntryKind;
+use bib_io::BlockDevice;
+use bib_partitions::recover::{scan_lost_partitions, PartitionScanOptions};
+use serde::Serialize;
+
+use super::convert::{self, entry_wire_id, iso_ms, now_ms};
+use super::virtual_dev::parse_slice_path;
+use super::{absolute, lock, open_recovery_ctx, Backend, IoPriority, PacedBlockDevice};
+use crate::error::{BridgeError, BridgeResult};
+use crate::models::*;
+
+/// How often running jobs emit progress.
+const JOB_EMIT_EVERY: Duration = Duration::from_millis(200);
+/// Finished jobs kept for `list_jobs`.
+const JOB_LOG_KEEP: usize = 64;
+/// Reassembly results kept for export.
+const VIDEO_RESULTS_KEEP: usize = 8;
+
+/// The latest state of a job, as listed by `list_jobs`.
+pub(super) struct JobRecord {
+    pub job_id: String,
+    pub kind: JobKind,
+    pub state: JobState,
+    pub started_ms: i64,
+    pub finished_ms: Option<i64>,
+    pub last: serde_json::Value,
+}
+
+/// Reassembled videos of one `start_video_reassembly` job.
+pub(super) struct VideoJob {
+    source_path: PathBuf,
+    target: TargetChoice,
+    clips: Vec<(String, ReassembledVideo)>,
+}
+
+pub(super) type VideoResults = Mutex<Vec<(String, VideoJob)>>;
+
+/// What a search or reassembly reads.
+struct JobTarget {
+    source_path: PathBuf,
+    target: TargetChoice,
+    device: Arc<dyn BlockDevice>,
+    /// Offset of the searched range on the physical device.
+    base_offset: u64,
+}
+
+/// Reads a block device for the carver, yielding to interactive reads and tracking how
+/// far the job has read.
+struct JobReader<'a> {
+    dev: &'a dyn BlockDevice,
+    gate: &'a IoPriority,
+    high_water: AtomicU64,
+    on_read: &'a (dyn Fn(u64) + Sync),
+}
+
+impl bib_carver::ReadAt for JobReader<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.gate.wait_if_interactive();
+        let n = self.dev.read_at(offset, buf)?;
+        let end = offset.saturating_add(n as u64);
+        let prev = self.high_water.fetch_max(end, Ordering::Relaxed);
+        if end > prev {
+            (self.on_read)(end);
+        }
+        Ok(n)
+    }
+
+    fn len(&self) -> u64 {
+        self.dev.len()
+    }
+}
+
+/// A plain block device as a carver reader (exports).
+struct DevReader<'a>(&'a dyn BlockDevice);
+
+impl bib_carver::ReadAt for DevReader<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read_at(offset, buf)
+    }
+
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+}
+
+fn hex_bytes(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 3);
+    for (i, x) in b.iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
+}
+
+fn ascii(b: &[u8]) -> String {
+    b.iter()
+        .map(|&c| {
+            if (0x20..0x7f).contains(&c) {
+                c as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+fn utf16le(b: &[u8]) -> String {
+    let units: Vec<u16> = b
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u16::from_le_bytes(*p))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn wire_confidence(c: bib_carver::Confidence) -> CarveConfidence {
+    match c {
+        bib_carver::Confidence::High => CarveConfidence::High,
+        bib_carver::Confidence::Medium => CarveConfidence::Medium,
+        _ => CarveConfidence::Low,
+    }
+}
+
+/// Throttle for job progress events.
+struct Throttle(Option<Instant>);
+
+impl Throttle {
+    fn ready(&mut self) -> bool {
+        if self.0.is_some_and(|t| t.elapsed() < JOB_EMIT_EVERY) {
+            return false;
+        }
+        self.0 = Some(Instant::now());
+        true
+    }
+}
+
+impl Backend {
+    /* ------------------------------ registry -------------------------------- */
+
+    /// Starts a cancellable job thread (after the subscribe delay) and records it.
+    pub(super) fn spawn_job<F>(&self, prefix: &str, kind: JobKind, run: F) -> BridgeResult<String>
+    where
+        F: FnOnce(&Backend, &str, &Arc<AtomicBool>) + Send + 'static,
+    {
+        let job = self.next_id(prefix);
+        let stop = Arc::new(AtomicBool::new(false));
+        lock(&self.inner.jobs).insert(job.clone(), Arc::clone(&stop));
+        {
+            let mut log = lock(&self.inner.job_log);
+            log.push(JobRecord {
+                job_id: job.clone(),
+                kind,
+                state: JobState::Running,
+                started_ms: now_ms(),
+                finished_ms: None,
+                last: serde_json::Value::Null,
+            });
+            let finished = log.iter().filter(|r| r.state != JobState::Running).count();
+            if finished > JOB_LOG_KEEP {
+                if let Some(i) = log.iter().position(|r| r.state != JobState::Running) {
+                    log.remove(i);
+                }
+            }
+        }
+        let me = self.clone();
+        let id = job.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("bib-{job}"))
+            .spawn(move || {
+                std::thread::sleep(me.inner.job_delay);
+                run(&me, &id, &stop);
+                lock(&me.inner.jobs).remove(&id);
+            });
+        if let Err(e) = spawned {
+            lock(&self.inner.jobs).remove(&job);
+            lock(&self.inner.job_log).retain(|r| r.job_id != job);
+            return Err(BridgeError::Io(e));
+        }
+        Ok(job)
+    }
+
+    /// Records the latest progress of a job.
+    pub(super) fn record_job<T: Serialize>(&self, job_id: &str, state: JobState, progress: &T) {
+        let value = serde_json::to_value(progress).unwrap_or(serde_json::Value::Null);
+        let mut log = lock(&self.inner.job_log);
+        if let Some(r) = log.iter_mut().find(|r| r.job_id == job_id) {
+            r.state = state;
+            r.last = value;
+            if state != JobState::Running && r.finished_ms.is_none() {
+                r.finished_ms = Some(now_ms());
+            }
+        }
+    }
+
+    /// Active and recent background jobs, newest first (optionally of one kind).
+    pub fn list_jobs(&self, kind: Option<JobKind>) -> Vec<JobInfo> {
+        let log = lock(&self.inner.job_log);
+        let mut out: Vec<JobInfo> = log
+            .iter()
+            .filter(|r| kind.is_none_or(|k| r.kind == k))
+            .map(|r| JobInfo {
+                job_id: r.job_id.clone(),
+                kind: r.kind,
+                state: r.state,
+                started_at: iso_ms(r.started_ms),
+                finished_at: r.finished_ms.map(iso_ms),
+                last_progress: r.last.clone(),
+            })
+            .collect();
+        out.reverse();
+        out
+    }
+
+    /// Active and recent recovery jobs, newest first.
+    pub fn list_recovery_jobs(&self) -> Vec<JobInfo> {
+        self.list_jobs(Some(JobKind::Recovery))
+    }
+
+    /// Cancels any background job by id (scans have their own commands).
+    pub fn cancel_background_job(&self, job_id: &str) -> BridgeResult<()> {
+        if let Some(f) = lock(&self.inner.jobs).get(job_id) {
+            f.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn emit_partscan(&self, p: &PartitionScanProgress) {
+        self.record_job(&p.job_id, p.state, p);
+        self.inner.sink.partition_scan_progress(p);
+    }
+
+    fn emit_search(&self, p: &RawSearchProgress) {
+        // The job log keeps the totals, not every hit batch.
+        let mut summary = p.clone();
+        summary.hits.clear();
+        self.record_job(&p.job_id, p.state, &summary);
+        self.inner.sink.raw_search_progress(p);
+    }
+
+    fn emit_video(&self, p: &VideoRebuildProgress) {
+        self.record_job(&p.job_id, p.state, p);
+        self.inner.sink.video_rebuild_progress(p);
+    }
+
+    fn emit_dedup(&self, p: &DuplicateScanProgress) {
+        self.record_job(&p.job_id, p.state, p);
+        self.inner.sink.duplicate_scan_progress(p);
+    }
+
+    /* ------------------------- lost-partition scan --------------------------- */
+
+    /// Scans a device for filesystems whose partition-table entries are missing.
+    /// Progress and the partitions found stream on `bib://partscan/<job id>`.
+    pub fn start_partition_scan(&self, device_id: &str, deep: bool) -> BridgeResult<String> {
+        let (path, _) = self.device_path(device_id)?;
+        let source = self.open_source(&path)?;
+        let total = source.len();
+        drop(source);
+        let device_id = device_id.to_string();
+        self.spawn_job("partscan", JobKind::PartitionScan, move |me, job, stop| {
+            let mut p = PartitionScanProgress {
+                job_id: job.to_string(),
+                device_id: device_id.clone(),
+                deep,
+                state: JobState::Running,
+                bytes_done: 0,
+                bytes_total: total,
+                hits: 0,
+                found: Vec::new(),
+                unreadable_bytes: 0,
+                error: None,
+            };
+            me.emit_partscan(&p);
+            let result = (|| -> BridgeResult<bib_partitions::recover::LostPartitionScan> {
+                let gate = Arc::clone(&me.inner.io_priority);
+                let source = me
+                    .open_source(&path)?
+                    .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate)));
+                let dev = source.raw_device();
+                let mut opts = if deep {
+                    PartitionScanOptions::deep(512)
+                } else {
+                    PartitionScanOptions::default()
+                };
+                opts.max_results = 256;
+                opts.stop_flag = Some(Arc::clone(stop));
+                let mut throttle = Throttle(None);
+                scan_lost_partitions(dev.as_ref(), &opts, |x| {
+                    p.bytes_done = x.bytes_done;
+                    p.bytes_total = x.bytes_total;
+                    p.hits = x.hits as u64;
+                    if throttle.ready() {
+                        me.emit_partscan(&p);
+                    }
+                })
+                .map_err(|e| BridgeError::Engine(e.to_string()))
+            })();
+            match result {
+                Ok(report) => {
+                    let attached: Vec<(u64, u64)> = lock(&me.inner.attached)
+                        .iter()
+                        .filter(|a| a.device_id == device_id)
+                        .map(|a| (a.offset, a.length))
+                        .collect();
+                    p.found = report
+                        .partitions
+                        .iter()
+                        .map(|r| {
+                            use bib_partitions::recover::RecoveredFsKind as R;
+                            RecoveredPartition {
+                                offset: r.offset_bytes,
+                                length: r.len_bytes,
+                                length_exact: r.len_exact,
+                                fs: convert::recovered_fs_kind(r.kind),
+                                kind_label: r.kind.name().to_string(),
+                                label: r.label.clone(),
+                                uuid: r.uuid.clone(),
+                                block_size: r.block_size,
+                                confidence: r.confidence,
+                                evidence: r.evidence.clone(),
+                                in_live_table: r.in_live_table,
+                                nested_in: r.nested_in,
+                                encrypted: matches!(r.kind, R::Luks1 | R::Luks2 | R::BitLocker),
+                                attached: attached.contains(&(r.offset_bytes, r.len_bytes)),
+                            }
+                        })
+                        .collect();
+                    p.bytes_done = report.bytes_scanned.max(p.bytes_done);
+                    p.unreadable_bytes = report.unreadable_bytes;
+                    p.state = if report.cancelled {
+                        JobState::Cancelled
+                    } else {
+                        p.bytes_done = p.bytes_total;
+                        JobState::Done
+                    };
+                }
+                Err(e) => {
+                    p.state = JobState::Failed;
+                    p.error = Some(e.to_string());
+                }
+            }
+            me.emit_partscan(&p);
+        })
+    }
+
+    /// Stops a lost-partition scan (what it found so far is reported).
+    pub fn cancel_partition_scan(&self, job_id: &str) -> BridgeResult<()> {
+        self.cancel_background_job(job_id)
+    }
+
+    /* ---------------------------- search targets ----------------------------- */
+
+    fn job_target(
+        &self,
+        session_id: Option<&str>,
+        device_id: Option<&str>,
+        partition_id: Option<&str>,
+    ) -> BridgeResult<(PathBuf, TargetChoice)> {
+        if let Some(sid) = session_id {
+            let h = self.handle(sid)?;
+            return Ok((h.source_path.clone(), h.target));
+        }
+        let device_id = device_id.ok_or_else(|| {
+            BridgeError::InvalidInput("Choose a scan, drive or partition to search.".into())
+        })?;
+        let r = self.resolve_target(device_id, partition_id)?;
+        Ok((r.source_path, r.target))
+    }
+
+    fn open_job_target(&self, source_path: &Path, target: TargetChoice) -> BridgeResult<JobTarget> {
+        let source = self.open_source(source_path)?;
+        let t = match target {
+            TargetChoice::Auto => source.auto_target(&self.inner.registry)?.0,
+            TargetChoice::WholeDevice => source.target(None)?,
+            TargetChoice::Partition(n) => source.target(Some(n))?,
+        };
+        let slice_base = parse_slice_path(&source_path.to_string_lossy()).map_or(0, |(o, ..)| o);
+        Ok(JobTarget {
+            source_path: source_path.to_path_buf(),
+            target,
+            device: t.device,
+            base_offset: slice_base.saturating_add(t.spec.offset_bytes),
+        })
+    }
+
+    /* ------------------------------ raw search ------------------------------- */
+
+    /// Searches the raw bytes of a scanned drive/partition (or any device) for text or
+    /// hex. Hits and progress stream on `bib://search/<job id>`.
+    pub fn start_raw_search(&self, req: RawSearchRequest) -> BridgeResult<String> {
+        let query_text = req.query.clone();
+        if query_text.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "Type something to search for.".into(),
+            ));
+        }
+        if query_text.chars().count() > 1024 {
+            return Err(BridgeError::InvalidInput(
+                "Search for at most 1024 characters at a time.".into(),
+            ));
+        }
+        let query = match req.mode {
+            SearchMode::Utf8 => SearchQuery::Utf8 {
+                text: query_text,
+                case_insensitive: !req.case_sensitive,
+            },
+            SearchMode::Utf16 => SearchQuery::Utf16Le {
+                text: query_text,
+                case_insensitive: !req.case_sensitive,
+            },
+            SearchMode::Hex => SearchQuery::parse_hex(&query_text).map_err(|e| {
+                BridgeError::InvalidInput(format!("That isn't a valid hex pattern: {e}."))
+            })?,
+        };
+        let (source_path, target) = self.job_target(
+            req.session_id.as_deref(),
+            req.device_id.as_deref(),
+            req.partition_id.as_deref(),
+        )?;
+        let t = self.open_job_target(&source_path, target)?;
+        let max_hits = u64::from(req.max_hits.unwrap_or(1000).clamp(1, 100_000));
+        let mode = req.mode;
+        self.spawn_job("search", JobKind::RawSearch, move |me, job, stop| {
+            let total = t.device.len();
+            let state = Mutex::new((
+                RawSearchProgress {
+                    job_id: job.to_string(),
+                    state: JobState::Running,
+                    bytes_done: 0,
+                    bytes_total: total,
+                    hits: Vec::new(),
+                    total_hits: 0,
+                    hit_limit_reached: false,
+                    unreadable_bytes: 0,
+                    error: None,
+                },
+                Throttle(None),
+            ));
+            me.emit_search(&lock(&state).0);
+            let flush = |force: bool| {
+                let mut g = lock(&state);
+                let (p, throttle) = &mut *g;
+                if force || throttle.ready() {
+                    me.emit_search(p);
+                    p.hits.clear();
+                }
+            };
+            let on_read = |end: u64| {
+                lock(&state).0.bytes_done = end.min(total);
+                flush(false);
+            };
+            let reader = JobReader {
+                dev: t.device.as_ref(),
+                gate: &me.inner.io_priority,
+                high_water: AtomicU64::new(0),
+                on_read: &on_read,
+            };
+            let opts = SearchOptions {
+                max_hits,
+                stop_flag: Some(Arc::clone(stop)),
+                ..SearchOptions::default()
+            };
+            let base = t.base_offset;
+            let result = search::search_raw(&reader, &query, &opts, |h: SearchHit| {
+                let matched = h.matched();
+                let matched_text = match mode {
+                    SearchMode::Utf8 => String::from_utf8_lossy(matched).into_owned(),
+                    SearchMode::Utf16 => utf16le(matched),
+                    SearchMode::Hex => hex_bytes(matched),
+                };
+                let hit = RawSearchHit {
+                    offset: h.offset,
+                    device_offset: base.saturating_add(h.offset),
+                    length: h.length as u64,
+                    matched_text,
+                    context_offset: h.context_offset,
+                    context_hex: hex_bytes(&h.context),
+                    context_ascii: ascii(&h.context),
+                };
+                {
+                    let mut g = lock(&state);
+                    g.0.total_hits += 1;
+                    g.0.hits.push(hit);
+                }
+                flush(false);
+            });
+            {
+                let mut g = lock(&state);
+                let p = &mut g.0;
+                match result {
+                    Ok(summary) => {
+                        p.unreadable_bytes = summary.unreadable_bytes;
+                        p.hit_limit_reached = summary.hit_limit_reached;
+                        p.state = if summary.cancelled {
+                            JobState::Cancelled
+                        } else {
+                            p.bytes_done = total;
+                            JobState::Done
+                        };
+                    }
+                    Err(e) => {
+                        p.state = JobState::Failed;
+                        p.error = Some(e.to_string());
+                    }
+                }
+            }
+            flush(true);
+        })
+    }
+
+    /// Stops a raw search.
+    pub fn cancel_raw_search(&self, job_id: &str) -> BridgeResult<()> {
+        self.cancel_background_job(job_id)
+    }
+
+    /* -------------------------- camera video rebuild -------------------------- */
+
+    /// Finds fragmented camera/drone MP4 and MOV files on a scanned drive (or any device)
+    /// and works out how to stitch them back together. Progress and the clips found
+    /// stream on `bib://videorebuild/<job id>`.
+    pub fn start_video_reassembly(&self, req: VideoReassemblyRequest) -> BridgeResult<String> {
+        let (source_path, target) = self.job_target(
+            req.session_id.as_deref(),
+            req.device_id.as_deref(),
+            req.partition_id.as_deref(),
+        )?;
+        let t = self.open_job_target(&source_path, target)?;
+        let cluster = req.cluster_size.filter(|c| (512..=(64 << 20)).contains(c));
+        self.spawn_job(
+            "videorebuild",
+            JobKind::VideoRebuild,
+            move |me, job, stop| {
+                let total = t.device.len();
+                let state = Mutex::new((
+                    VideoRebuildProgress {
+                        job_id: job.to_string(),
+                        state: JobState::Running,
+                        bytes_done: 0,
+                        bytes_total: total,
+                        clips: Vec::new(),
+                        error: None,
+                    },
+                    Throttle(None),
+                ));
+                me.emit_video(&lock(&state).0);
+                let on_read = |end: u64| {
+                    let mut g = lock(&state);
+                    let (p, throttle) = &mut *g;
+                    p.bytes_done = end.min(total);
+                    if throttle.ready() {
+                        me.emit_video(p);
+                    }
+                };
+                let reader = JobReader {
+                    dev: t.device.as_ref(),
+                    gate: &me.inner.io_priority,
+                    high_water: AtomicU64::new(0),
+                    on_read: &on_read,
+                };
+                let opts = VideoScanOptions {
+                    cluster_size: cluster,
+                    stop_flag: Some(Arc::clone(stop)),
+                    max_videos: 2000,
+                    ..VideoScanOptions::default()
+                };
+                let result = camera_video::scan_camera_videos(&reader, &opts);
+                let mut g = lock(&state);
+                let p = &mut g.0;
+                match result {
+                    Ok(scan) => {
+                        let clips: Vec<(String, ReassembledVideo)> = scan
+                            .videos
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| (format!("clip-{}", i + 1), v))
+                            .collect();
+                        p.clips = clips
+                            .iter()
+                            .map(|(id, v)| ReassembledClip {
+                                id: id.clone(),
+                                extension: v.extension().to_string(),
+                                size: v.total_size,
+                                brand: v.brand.trim().to_string(),
+                                codec: v.codec.clone(),
+                                width: v.width,
+                                height: v.height,
+                                duration_sec: v.duration_ms.map(|ms| ms as f64 / 1000.0),
+                                confidence: wire_confidence(v.confidence),
+                                offset: v.ftyp_offset,
+                                fragments: u32::try_from(v.segments.len()).unwrap_or(u32::MAX),
+                                cluster_size: v.cluster_size,
+                                verified_samples: v.verified_samples,
+                                total_samples: v.total_samples,
+                                complete: v.complete,
+                            })
+                            .collect();
+                        p.state = if scan.cancelled {
+                            JobState::Cancelled
+                        } else {
+                            p.bytes_done = total;
+                            JobState::Done
+                        };
+                        let mut results = lock(&me.inner.video_results);
+                        results.retain(|(id, _)| id != job);
+                        if results.len() >= VIDEO_RESULTS_KEEP {
+                            results.remove(0);
+                        }
+                        results.push((
+                            job.to_string(),
+                            VideoJob {
+                                source_path: t.source_path.clone(),
+                                target: t.target,
+                                clips,
+                            },
+                        ));
+                    }
+                    Err(e) => {
+                        p.state = JobState::Failed;
+                        p.error = Some(e.to_string());
+                    }
+                }
+                me.emit_video(p);
+            },
+        )
+    }
+
+    /// Stops a camera video reassembly.
+    pub fn cancel_video_reassembly(&self, job_id: &str) -> BridgeResult<()> {
+        self.cancel_background_job(job_id)
+    }
+
+    /// Writes a reassembled clip to `dest_path` (a folder, or a new file name). The
+    /// destination must not be on the drive the clip comes from.
+    pub fn export_reassembled_video(
+        &self,
+        job_id: &str,
+        clip_id: &str,
+        dest_path: &str,
+    ) -> BridgeResult<ExportedClipInfo> {
+        let dest = absolute(dest_path)?;
+        let (source_path, target, video) = {
+            let results = lock(&self.inner.video_results);
+            let (_, job) = results.iter().find(|(id, _)| id == job_id).ok_or_else(|| {
+                BridgeError::NotFound("Those reassembly results are no longer available.".into())
+            })?;
+            let (_, v) = job
+                .clips
+                .iter()
+                .find(|(id, _)| id == clip_id)
+                .ok_or_else(|| BridgeError::NotFound("That clip isn't in the results.".into()))?;
+            (job.source_path.clone(), job.target, v.clone())
+        };
+        let file = if dest.is_dir() {
+            unique_name(
+                &dest,
+                &format!("{clip_id}-{:x}", video.ftyp_offset),
+                video.extension(),
+            )
+        } else {
+            if dest.exists() {
+                return Err(BridgeError::InvalidInput(format!(
+                    "“{}” already exists; choose another name.",
+                    super::display_name(&dest)
+                )));
+            }
+            dest.clone()
+        };
+        let dir = file
+            .parent()
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| BridgeError::InvalidInput("That folder doesn't exist.".into()))?
+            .to_path_buf();
+        self.guard_destination(&source_path, &dir)?;
+        let t = self.open_job_target(&source_path, target)?;
+        let _io = self.inner.io_priority.enter();
+        let mut part = file.as_os_str().to_owned();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let written = (|| -> std::io::Result<u64> {
+            let mut out = std::io::BufWriter::new(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&part)?,
+            );
+            let n =
+                camera_video::export_reassembled(&DevReader(t.device.as_ref()), &video, &mut out)?;
+            use std::io::Write;
+            out.flush()?;
+            out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            Ok(n)
+        })();
+        let written = match written {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(BridgeError::Io(e));
+            }
+        };
+        std::fs::rename(&part, &file)?;
+        Ok(ExportedClipInfo {
+            clip_id: clip_id.to_string(),
+            path: file.to_string_lossy().into_owned(),
+            bytes_written: written,
+            complete: video.complete,
+        })
+    }
+
+    /* --------------------------- content duplicates --------------------------- */
+
+    /// Groups the files of a scan whose contents are identical (SHA-256), so only one
+    /// copy of each needs recovering. Progress and the groups stream on
+    /// `bib://dedup/<job id>`.
+    pub fn start_duplicate_scan(&self, session_id: &str) -> BridgeResult<String> {
+        let h = self.handle(session_id)?;
+        let session_id = session_id.to_string();
+        self.spawn_job("dedup", JobKind::DuplicateScan, move |me, job, stop| {
+            let mut p = DuplicateScanProgress {
+                job_id: job.to_string(),
+                session_id: session_id.clone(),
+                state: JobState::Running,
+                files_done: 0,
+                files_total: 0,
+                groups: Vec::new(),
+                redundant_bytes: 0,
+                error: None,
+            };
+            me.emit_dedup(&p);
+            let creds = h.creds();
+            let result = (|| -> BridgeResult<Vec<bib_engine::DuplicateGroup>> {
+                let session = EngineSession::open(&h.main.path)?;
+                let ctx: RecoveryContext = open_recovery_ctx(&me.inner, session, creds.as_ref())?;
+                let mut ids = Vec::new();
+                let mut after = 0i64;
+                loop {
+                    let page = ctx.session().entries_after(after, 5000)?;
+                    let Some(last) = page.last() else {
+                        break;
+                    };
+                    after = last.0.id;
+                    ids.extend(
+                        page.iter()
+                            .filter(|(e, d)| {
+                                e.kind == EntryKind::File
+                                    && e.size > 0
+                                    && !convert::is_hidden_duplicate(e, d)
+                            })
+                            .map(|(e, _)| e.id),
+                    );
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(BridgeError::Engine("cancelled".into()));
+                    }
+                }
+                let mut throttle = Throttle(None);
+                Ok(bib_engine::find_content_duplicates(
+                    &ctx,
+                    &ids,
+                    stop,
+                    &mut |done, total| {
+                        p.files_done = done;
+                        p.files_total = total;
+                        if throttle.ready() {
+                            me.emit_dedup(&p);
+                        }
+                    },
+                )?)
+            })();
+            match result {
+                Ok(groups) => {
+                    p.groups = groups
+                        .iter()
+                        .map(|g| DuplicateGroupInfo {
+                            sha256: g.sha256.clone(),
+                            size: g.size,
+                            canonical_id: entry_wire_id(None, g.canonical_id),
+                            duplicate_ids: g
+                                .duplicate_ids
+                                .iter()
+                                .map(|&i| entry_wire_id(None, i))
+                                .collect(),
+                            redundant_bytes: g.redundant_bytes(),
+                        })
+                        .collect();
+                    p.redundant_bytes = p.groups.iter().map(|g| g.redundant_bytes).sum();
+                    p.files_done = p.files_total;
+                    p.state = JobState::Done;
+                }
+                Err(_) if stop.load(Ordering::Relaxed) => p.state = JobState::Cancelled,
+                Err(e) => {
+                    p.state = JobState::Failed;
+                    p.error = Some(e.to_string());
+                }
+            }
+            me.emit_dedup(&p);
+        })
+    }
+
+    /// Stops a duplicate scan.
+    pub fn cancel_duplicate_scan(&self, job_id: &str) -> BridgeResult<()> {
+        self.cancel_background_job(job_id)
+    }
+}
+
+/// `dir/<stem>.<ext>`, or `dir/<stem> (n).<ext>` when taken.
+fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    (2..10_000)
+        .map(|n| dir.join(format!("{stem} ({n}).{ext}")))
+        .find(|p| !p.exists())
+        .unwrap_or(first)
+}
+
+pub(super) fn empty_video_results() -> VideoResults {
+    Mutex::new(Vec::new())
+}
+
+pub(super) fn empty_job_log() -> Mutex<Vec<JobRecord>> {
+    Mutex::new(Vec::new())
+}
