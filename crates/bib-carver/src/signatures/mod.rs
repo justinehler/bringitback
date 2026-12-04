@@ -9,18 +9,31 @@ use crate::source::Src;
 use crate::types::{Confidence, FileCategory, SignatureKind};
 
 mod bmp;
+mod bplist;
+mod compress;
+mod email;
+pub(crate) mod exr;
 mod flac;
 mod gif;
 mod isobmff;
 mod jpeg;
+mod kdbx;
 mod matroska;
 mod mp3;
 mod ogg;
+mod ole2;
 mod pdf;
+mod pgp;
 mod png;
+pub(crate) mod psd;
+mod pst;
+mod raf;
+mod rar;
 mod riff;
 mod rtf;
+mod sevenz;
 mod sqlite;
+mod tar;
 mod text;
 mod tiff;
 mod zip;
@@ -129,15 +142,31 @@ pub(crate) fn registry() -> Vec<Box<dyn Detector>> {
         Box::new(riff::Wav),
         Box::new(bmp::Bmp),
         Box::new(tiff::Tiff),
+        Box::new(raf::Raf),
+        Box::new(psd::Psd),
+        Box::new(exr::Exr),
         Box::new(isobmff::Isobmff),
         Box::new(matroska::Matroska),
         Box::new(pdf::Pdf),
         Box::new(zip::Zip),
+        Box::new(sevenz::SevenZip),
+        Box::new(rar::Rar),
+        Box::new(compress::Gzip),
+        Box::new(compress::Zstd),
+        Box::new(compress::Xz),
+        Box::new(compress::Bzip2),
+        Box::new(ole2::Ole2),
+        Box::new(pst::Pst),
+        Box::new(kdbx::Kdbx),
+        Box::new(bplist::Bplist),
         Box::new(rtf::Rtf),
         Box::new(sqlite::Sqlite),
         Box::new(flac::Flac),
         Box::new(ogg::Ogg),
+        Box::new(pgp::Pgp),
         Box::new(mp3::Mp3),
+        Box::new(tar::Tar),
+        Box::new(email::Email),
         Box::new(text::Text),
     ]
 }
@@ -150,6 +179,11 @@ pub(crate) fn be16(b: &[u8]) -> u16 {
 #[inline]
 pub(crate) fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+pub(crate) fn be64(b: &[u8]) -> u64 {
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 #[inline]
@@ -195,6 +229,26 @@ mod tests {
             b"ID3\x03\x00\x00",
             b"\xFF\xFB\x90\x00",
             b"Hello",
+            b"FUJIFILMCCD-RAW 0201FF383501X-T3\0\0",
+            b"IIRO\x08\x00\x00\x00",
+            b"IIU\x00\x08\x00\x00\x00",
+            b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03",
+            b"\x76\x2F\x31\x01\x02\x00\x00\x00channels\0chlist\0",
+            b"7z\xBC\xAF\x27\x1C\x00\x04",
+            b"Rar!\x1A\x07\x00",
+            b"Rar!\x1A\x07\x01\x00",
+            b"\x1F\x8B\x08\x00\x00\x00\x00\x00\x00\x03",
+            b"\x28\xB5\x2F\xFD\x04\x00",
+            b"\xFD7zXZ\x00\x00\x01",
+            b"BZh91AY&SY",
+            b"bplist00\xD1",
+            b"!BDN\x00\x00\x00\x00SM\x17\x00",
+            b"From alice@example.com Mon Jan  1 00:00:00 2024\n",
+            b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1",
+            b"\x03\xD9\xA2\x9A\x67\xFB\x4B\xB5\x01\x00\x04\x00",
+            b"\x85\x01\x0C\x03",
+            b"\xC6\x33\x04",
+            b"-----BEGIN PGP MESSAGE-----\n",
         ];
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = move || {

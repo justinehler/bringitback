@@ -764,7 +764,7 @@ impl SeqSource for GzSource<'_> {
     }
 }
 
-fn parse_octal(field: &[u8]) -> Option<u64> {
+pub(crate) fn parse_octal(field: &[u8]) -> Option<u64> {
     // GNU base-256 for large values.
     if let Some(&first) = field.first()
         && first & 0x80 != 0
@@ -791,7 +791,7 @@ fn parse_octal(field: &[u8]) -> Option<u64> {
     Some(v)
 }
 
-fn tar_header_valid(h: &[u8]) -> bool {
+pub(crate) fn tar_header_valid(h: &[u8]) -> bool {
     if h.len() < 512 || h.iter().all(|b| *b == 0) {
         return false;
     }

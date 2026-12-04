@@ -173,7 +173,7 @@ pub enum SignatureKind {
     WebP,
     /// Windows bitmap.
     Bmp,
-    /// TIFF and TIFF-based camera RAW (CR2, DNG, NEF, ARW, PEF).
+    /// TIFF and TIFF-based camera RAW (CR2, DNG, NEF, ARW, PEF, ORF, RW2).
     Tiff,
     /// ISO base media file format: MP4, MOV, M4V, M4A, 3GP, HEIC, AVIF, CR3.
     Isobmff,
@@ -199,6 +199,38 @@ pub enum SignatureKind {
     Mp3,
     /// UTF-8 text heuristic.
     Text,
+    /// Fujifilm RAF camera RAW.
+    Raf,
+    /// Adobe Photoshop PSD / PSB.
+    Psd,
+    /// OpenEXR high dynamic range image.
+    Exr,
+    /// 7-Zip archive.
+    SevenZip,
+    /// RAR archive (v1.5-4.x and v5).
+    Rar,
+    /// gzip stream (one or more members).
+    Gzip,
+    /// Zstandard frames.
+    Zstd,
+    /// xz stream.
+    Xz,
+    /// bzip2 stream.
+    Bzip2,
+    /// POSIX / GNU tar archive.
+    Tar,
+    /// Apple binary property list.
+    Bplist,
+    /// Outlook PST / OST mail store.
+    Pst,
+    /// RFC 5322 e-mail message or mbox mailbox (opt-in, text category).
+    Email,
+    /// OLE2 compound file (legacy DOC, XLS, PPT, MSG and others).
+    Ole2,
+    /// KeePass KDBX password database.
+    Kdbx,
+    /// OpenPGP binary packet stream or ASCII-armored block.
+    Pgp,
     /// A user-defined signature rule (see [`crate::custom_rules`]).
     Custom,
 }
@@ -208,7 +240,7 @@ const GIB: u64 = 1 << 30;
 
 impl SignatureKind {
     /// Every detector family.
-    pub const ALL: [SignatureKind; 19] = [
+    pub const ALL: [SignatureKind; 35] = [
         SignatureKind::Jpeg,
         SignatureKind::Png,
         SignatureKind::Gif,
@@ -227,6 +259,22 @@ impl SignatureKind {
         SignatureKind::Ogg,
         SignatureKind::Mp3,
         SignatureKind::Text,
+        SignatureKind::Raf,
+        SignatureKind::Psd,
+        SignatureKind::Exr,
+        SignatureKind::SevenZip,
+        SignatureKind::Rar,
+        SignatureKind::Gzip,
+        SignatureKind::Zstd,
+        SignatureKind::Xz,
+        SignatureKind::Bzip2,
+        SignatureKind::Tar,
+        SignatureKind::Bplist,
+        SignatureKind::Pst,
+        SignatureKind::Email,
+        SignatureKind::Ole2,
+        SignatureKind::Kdbx,
+        SignatureKind::Pgp,
         SignatureKind::Custom,
     ];
 
@@ -253,6 +301,22 @@ impl SignatureKind {
             SignatureKind::Ogg => 8 * GIB,
             SignatureKind::Mp3 => 2 * GIB,
             SignatureKind::Text => 16 * MIB,
+            SignatureKind::Raf => 512 * MIB,
+            SignatureKind::Psd => 4 * GIB,
+            SignatureKind::Exr => 2 * GIB,
+            SignatureKind::SevenZip => 64 * GIB,
+            SignatureKind::Rar => 64 * GIB,
+            SignatureKind::Gzip => 16 * GIB,
+            SignatureKind::Zstd => 16 * GIB,
+            SignatureKind::Xz => 16 * GIB,
+            SignatureKind::Bzip2 => 4 * GIB,
+            SignatureKind::Tar => 64 * GIB,
+            SignatureKind::Bplist => 128 * MIB,
+            SignatureKind::Pst => 64 * GIB,
+            SignatureKind::Email => 256 * MIB,
+            SignatureKind::Ole2 => 4 * GIB,
+            SignatureKind::Kdbx => GIB,
+            SignatureKind::Pgp => 4 * GIB,
             SignatureKind::Custom => 4 * GIB,
         }
     }
@@ -278,6 +342,22 @@ impl SignatureKind {
             SignatureKind::Ogg => "ogg",
             SignatureKind::Mp3 => "mp3",
             SignatureKind::Text => "text",
+            SignatureKind::Raf => "raf",
+            SignatureKind::Psd => "psd",
+            SignatureKind::Exr => "exr",
+            SignatureKind::SevenZip => "7z",
+            SignatureKind::Rar => "rar",
+            SignatureKind::Gzip => "gzip",
+            SignatureKind::Zstd => "zstd",
+            SignatureKind::Xz => "xz",
+            SignatureKind::Bzip2 => "bzip2",
+            SignatureKind::Tar => "tar",
+            SignatureKind::Bplist => "bplist",
+            SignatureKind::Pst => "pst",
+            SignatureKind::Email => "email",
+            SignatureKind::Ole2 => "ole2",
+            SignatureKind::Kdbx => "kdbx",
+            SignatureKind::Pgp => "pgp",
             SignatureKind::Custom => "custom",
         }
     }

@@ -10,7 +10,7 @@ use bib_carver::{
 };
 use common::*;
 
-const DISK: usize = 6 << 20;
+const DISK: usize = 8 << 20;
 
 fn payloads(rng: &mut Rng) -> Vec<(&'static str, &'static str, Vec<u8>)> {
     vec![
@@ -114,6 +114,33 @@ fn payloads(rng: &mut Rng) -> Vec<(&'static str, &'static str, Vec<u8>)> {
         ("ogg vorbis", "ogg", ogg(rng, false)),
         ("ogg opus", "opus", ogg(rng, true)),
         ("mp3", "mp3", mp3(rng)),
+        ("olympus raw", "orf", tiff_flavour(rng, b"IIRO")),
+        ("panasonic raw", "rw2", tiff_flavour(rng, b"IIU\0")),
+        ("fuji raw", "raf", raf(rng)),
+        ("canon cr3", "cr3", cr3(rng)),
+        ("photoshop rle", "psd", psd(rng, false)),
+        ("photoshop large raw", "psb", psd(rng, true)),
+        ("openexr scanline", "exr", exr(rng, false)),
+        ("openexr tiled", "exr", exr(rng, true)),
+        ("7-zip", "7z", sevenz(rng)),
+        ("rar4", "rar", rar4(rng)),
+        ("rar5", "rar", rar5(rng)),
+        ("gzip two members", "gz", gzip(rng)),
+        ("zstd frames", "zst", zstd(rng)),
+        ("xz", "xz", xz(rng)),
+        ("bzip2", "bz2", bzip2(rng)),
+        ("tar", "tar", tar(rng)),
+        ("binary plist", "plist", bplist()),
+        ("outlook pst", "pst", pst(rng)),
+        ("word 97", "doc", ole2(rng, "WordDocument")),
+        ("excel 97", "xls", ole2(rng, "Workbook")),
+        ("powerpoint 97", "ppt", ole2(rng, "PowerPoint Document")),
+        ("outlook msg", "msg", ole2(rng, "__substg1.0_0037001F")),
+        ("generic ole", "ole", ole2(rng, "Contents")),
+        ("keepass", "kdbx", kdbx(rng)),
+        ("pgp message", "gpg", pgp_message(rng)),
+        ("pgp public key", "gpg", pgp_public_key(rng)),
+        ("pgp armor", "asc", pgp_armor(rng)),
     ]
 }
 
@@ -421,7 +448,22 @@ fn category_filter_limits_results() {
         .filter(|e| {
             matches!(
                 e.ext,
-                "jpg" | "png" | "gif" | "webp" | "bmp" | "tif" | "nef" | "heic" | "avif"
+                "jpg"
+                    | "png"
+                    | "gif"
+                    | "webp"
+                    | "bmp"
+                    | "tif"
+                    | "nef"
+                    | "heic"
+                    | "avif"
+                    | "orf"
+                    | "rw2"
+                    | "raf"
+                    | "cr3"
+                    | "psd"
+                    | "psb"
+                    | "exr"
             )
         })
         .count();
@@ -554,6 +596,70 @@ fn text_heuristic_is_opt_in() {
     assert!(found.iter().all(|h| h.category == FileCategory::Text
         && h.confidence == Confidence::Low
         && h.size_validated));
+}
+
+#[test]
+fn email_is_opt_in_and_extends_over_its_body() {
+    let mut disk = Rng::new(2).bytes(64 * 1024);
+    let mail = eml();
+    disk[8192..12288].fill(0);
+    disk[8192..8192 + mail.len()].copy_from_slice(&mail);
+    let mut mbox = b"From alice@example.com Mon Jan  1 10:00:00 2024\n".to_vec();
+    mbox.extend(mail.iter().filter(|&&b| b != b'\r'));
+    mbox.extend_from_slice(b"\nFrom bob@example.org Tue Jan  2 10:00:00 2024\nFrom: Bob <bob@example.org>\nTo: a@example.com\nSubject: Re\nDate: Tue, 2 Jan 2024\n\nThanks!\n");
+    disk[20480..24576].fill(0);
+    disk[20480..20480 + mbox.len()].copy_from_slice(&mbox);
+
+    let found = Carver::new()
+        .carve(disk.as_slice(), &CarveConfig::default())
+        .unwrap();
+    assert!(found.is_empty(), "{found:#?}");
+    let config = CarveConfig {
+        enabled_categories: CategorySet::all(),
+        ..CarveConfig::default()
+    };
+    let found = Carver::new().carve(disk.as_slice(), &config).unwrap();
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert_eq!(
+        (found[0].offset, found[0].size, found[0].extension),
+        (8192, mail.len() as u64, "eml")
+    );
+    assert_eq!(found[0].kind, SignatureKind::Email);
+    assert_eq!(
+        (found[1].offset, found[1].size, found[1].extension),
+        (20480, mbox.len() as u64, "mbox")
+    );
+}
+
+#[test]
+fn new_formats_report_kinds_and_mime_types() {
+    let (disk, _) = build(0xBEEF);
+    let found = Carver::new()
+        .carve(disk.as_slice(), &CarveConfig::default())
+        .unwrap();
+    let get = |ext: &str| found.iter().find(|h| h.extension == ext).unwrap();
+    assert_eq!(get("raf").kind, SignatureKind::Raf);
+    assert_eq!(get("orf").kind, SignatureKind::Tiff);
+    assert_eq!(get("rw2").mime_type, "image/x-panasonic-rw2");
+    assert_eq!(get("cr3").mime_type, "image/x-canon-cr3");
+    assert_eq!(get("cr3").category, FileCategory::Photo);
+    assert_eq!(get("psd").kind, SignatureKind::Psd);
+    assert_eq!(get("exr").kind, SignatureKind::Exr);
+    assert_eq!(get("7z").kind, SignatureKind::SevenZip);
+    assert_eq!(get("7z").confidence, Confidence::High);
+    assert_eq!(get("rar").category, FileCategory::Archive);
+    assert_eq!(get("gz").confidence, Confidence::High);
+    assert_eq!(get("zst").kind, SignatureKind::Zstd);
+    assert_eq!(get("xz").kind, SignatureKind::Xz);
+    assert_eq!(get("bz2").confidence, Confidence::High);
+    assert_eq!(get("tar").kind, SignatureKind::Tar);
+    assert_eq!(get("plist").kind, SignatureKind::Bplist);
+    assert_eq!(get("pst").category, FileCategory::Document);
+    assert_eq!(get("doc").mime_type, "application/msword");
+    assert_eq!(get("msg").kind, SignatureKind::Ole2);
+    assert_eq!(get("kdbx").category, FileCategory::Database);
+    assert_eq!(get("gpg").kind, SignatureKind::Pgp);
+    assert_eq!(get("asc").mime_type, "application/pgp-encrypted");
 }
 
 #[test]

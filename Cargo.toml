@@ -44,6 +44,9 @@ fs-hfsplus = { path = "crates/fs-hfsplus" }
 fs-xfs = { path = "crates/fs-xfs" }
 fs-zfs = { path = "crates/fs-zfs" }
 apfs-testgen = { path = "crates/apfs-testgen" }
+# Pure-Rust raster decoders for cross-platform previews (TIFF, BMP, WebP, HDR, EXR)
+# and the PNG encoder. No C libraries, no default features.
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp", "webp", "hdr", "exr"] }
 memchr = "2.7"
 miniz_oxide = "0.8"
 serde = { version = "1.0", features = ["derive"] }
