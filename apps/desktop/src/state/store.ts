@@ -482,7 +482,9 @@ export const useApp = create<State & Actions>((set, get) => {
     detailOpen: false,
     detailTab: "preview",
     inspectorEnabled: false,
-    advancedOpen: false,
+    // Advanced (Raw carved, Checkpoints, Lost folders) starts expanded so deep-scan
+    // results and their live counts are visible without hunting for them.
+    advancedOpen: true,
     unlockPartitionId: null,
     recoveryOpen: false,
     recoveryIds: null,

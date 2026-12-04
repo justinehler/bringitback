@@ -66,6 +66,36 @@ pub trait MountedFs: Send + Sync {
     /// the same batch as) their children.
     fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError>;
 
+    /// Like [`scan`](Self::scan), but shares the engine's single combined block sweep.
+    ///
+    /// The engine offers `sweep` when a scan both reads deep metadata and carves the
+    /// device (e.g. [`ScanMode::FullWithCarve`](crate::ScanMode::FullWithCarve)). A
+    /// driver whose deep scan would otherwise read the whole device itself (APFS hunting
+    /// for orphaned B-tree nodes) instead calls [`BlockSweep::run`] **at most once**,
+    /// after emitting everything it can find from metadata alone. The engine then carves
+    /// the device once and hands every chunk it reads to the driver's
+    /// [`SweepObserver`], so the free space is read a single time for both jobs.
+    ///
+    /// The engine offers a sweep starting past the beginning of the device only when an
+    /// earlier fused sweep of the same session already showed the driver everything
+    /// before it (a resumed scan).
+    ///
+    /// When [`BlockSweep::run`] reports an incomplete sweep (the scan was stopped), the
+    /// driver should still emit what it found and then return
+    /// [`BibFsError::Cancelled`] so the metadata pass is not marked complete.
+    ///
+    /// The default implementation ignores `sweep` and calls [`scan`](Self::scan); the
+    /// engine notices the sweep was not used and carves on its own afterwards.
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        let _ = sweep;
+        self.scan(opts, emit)
+    }
+
     /// The current allocation state of the volume's blocks, used to score
     /// [`RecoveryHealth`](crate::RecoveryHealth) of deleted entries and to limit carving
     /// to free space. `None` when the filesystem has no usable allocation map.
@@ -84,6 +114,41 @@ pub trait MountedFs: Send + Sync {
     /// Reads raw bytes of the underlying device at `phys_offset` (hex view, carving).
     /// Returns `0` at or past the end of the device.
     fn read_raw_bytes(&self, phys_offset: u64, buf: &mut [u8]) -> Result<usize, BibFsError>;
+}
+
+/// Receives the raw bytes read by the engine's combined block sweep (see
+/// [`MountedFs::scan_with_sweep`]).
+pub trait SweepObserver {
+    /// Called for each chunk the sweep reads, in increasing offset order. `offset` is the
+    /// byte offset of `data[0]` on the device the filesystem was opened from. Chunks are
+    /// usually aligned to the filesystem block size, but ranges the engine chose not to
+    /// read (known live file data) are skipped, and a stopped sweep ends early.
+    /// Unreadable regions arrive as zeros.
+    fn on_chunk(&mut self, offset: u64, data: &[u8]);
+}
+
+/// The outcome of [`BlockSweep::run`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// First device byte the sweep covered (non-zero when resuming a stopped scan).
+    pub start_offset: u64,
+    /// Bytes covered from `start_offset`, including ranges that were skipped.
+    pub bytes_scanned: u64,
+    /// `true` when the sweep reached the end of the device.
+    pub complete: bool,
+}
+
+/// The engine's single combined block sweep, offered to a driver by
+/// [`MountedFs::scan_with_sweep`].
+pub trait BlockSweep {
+    /// Runs the sweep (signature carving) over the device, feeding every chunk it reads
+    /// to `observer`, and returns when the sweep ends. A second call does nothing and
+    /// returns an incomplete, empty report.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the sweep itself failed (the engine reports the cause separately).
+    fn run(&mut self, observer: &mut dyn SweepObserver) -> Result<SweepReport, BibFsError>;
 }
 
 impl std::fmt::Debug for dyn FilesystemDriver {

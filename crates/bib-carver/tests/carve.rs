@@ -734,3 +734,60 @@ fn aligned_carve_issues_block_aligned_reads_and_skips_live_extents() {
     );
     assert!(found.len() >= expected.len() - 2);
 }
+
+/// `carve_stream_observed` reports the same hits as `carve_stream` while handing every
+/// byte of the range to the observer exactly once, in order, even where a validated hit
+/// lets detection jump past the end of a read chunk.
+#[test]
+fn observed_carving_shows_every_byte_once_and_finds_the_same_hits() {
+    let mut rng = Rng::new(77);
+    let mut disk = vec![0u8; 2 << 20];
+    let mut at = 4096usize;
+    for (_, _, data) in payloads(&mut rng).into_iter().take(12) {
+        if at + data.len() >= disk.len() {
+            break;
+        }
+        disk[at..at + data.len()].copy_from_slice(&data);
+        at = (at + data.len()).next_multiple_of(4096) + 8192;
+    }
+    let config = CarveConfig {
+        block_size: 512,
+        read_chunk_size: 16 * 1024,
+        start_offset: 1024,
+        ..CarveConfig::default()
+    };
+    let carver = Carver::new();
+    let plain = carver.carve(disk.as_slice(), &config).unwrap();
+    assert!(
+        plain
+            .iter()
+            .any(|h| h.offset / 16_384 != (h.offset + h.size - 1) / 16_384),
+        "the test needs a hit spanning read chunks"
+    );
+    let mut observed = Vec::new();
+    let mut next = config.start_offset;
+    let summary = carver
+        .carve_stream_observed(
+            disk.as_slice(),
+            &config,
+            |h| observed.push(h),
+            |_| {},
+            |offset, data| {
+                assert_eq!(offset, next, "chunks must be contiguous");
+                assert_eq!(data, &disk[offset as usize..offset as usize + data.len()]);
+                next += data.len() as u64;
+            },
+        )
+        .unwrap();
+    assert_eq!(next, disk.len() as u64);
+    assert!(!summary.cancelled);
+    assert_eq!(
+        summary.bytes_scanned,
+        disk.len() as u64 - config.start_offset
+    );
+    let key = |h: &CarvedFile| (h.offset, h.size, h.kind);
+    assert_eq!(
+        observed.iter().map(key).collect::<Vec<_>>(),
+        plain.iter().map(key).collect::<Vec<_>>()
+    );
+}

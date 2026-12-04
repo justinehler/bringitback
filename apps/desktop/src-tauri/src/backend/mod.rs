@@ -1367,9 +1367,12 @@ impl Backend {
                         live.phase = next_key;
                         // Reset byte/rate tracking when starting a new block-sweep phase
                         // so elapsed time from an earlier phase does not skew MB/s or ETA.
-                        if matches!(next_key, PhaseKey::Carving | PhaseKey::Metadata)
-                            && phase.contains("scanning")
-                        {
+                        if next_key == PhaseKey::Carving {
+                            // The (fused) carving sweep continues from the resume point
+                            // reported by `Started`, so keep it.
+                            let at = live.bytes_done;
+                            live.reset_rate(at);
+                        } else if next_key == PhaseKey::Metadata && phase.contains("scanning") {
                             live.reset_rate(0);
                         }
                     }

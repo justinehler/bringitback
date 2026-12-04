@@ -581,3 +581,191 @@ fn quick_formatted_gpt_and_block_zero_still_open_through_the_driver() {
     }
     assert!(map.contains_key(&format!("/{}/Documents/readme.txt", f.volume_name)));
 }
+
+/// A stand-in for the engine's carving sweep: reads `dev` from `start` in deliberately
+/// odd-sized chunks (blocks straddle chunk boundaries) and stops after `limit` bytes.
+struct TestSweep {
+    dev: Arc<dyn BlockDevice>,
+    start: u64,
+    limit: u64,
+    chunk: usize,
+    runs: usize,
+    bytes: u64,
+}
+
+impl TestSweep {
+    fn new(dev: Arc<dyn BlockDevice>) -> Self {
+        Self {
+            dev,
+            start: 0,
+            limit: u64::MAX,
+            chunk: 1_000_003,
+            runs: 0,
+            bytes: 0,
+        }
+    }
+}
+
+impl bib_fs::BlockSweep for TestSweep {
+    fn run(
+        &mut self,
+        observer: &mut dyn bib_fs::SweepObserver,
+    ) -> Result<bib_fs::SweepReport, bib_fs::BibFsError> {
+        self.runs += 1;
+        let end = self.dev.len();
+        let mut buf = vec![0u8; self.chunk];
+        let mut off = self.start;
+        while off < end && off - self.start < self.limit {
+            let n = (end - off).min(self.chunk as u64) as usize;
+            self.dev.read_exact_at(off, &mut buf[..n]).unwrap();
+            observer.on_chunk(off, &buf[..n]);
+            self.bytes += n as u64;
+            off += n as u64;
+        }
+        Ok(bib_fs::SweepReport {
+            start_offset: self.start,
+            bytes_scanned: off - self.start,
+            complete: off >= end,
+        })
+    }
+}
+
+fn fused_scan(
+    fs: &dyn MountedFs,
+    sweep: &mut TestSweep,
+) -> (Vec<FsEntry>, Vec<String>, Result<(), bib_fs::BibFsError>) {
+    let mut entries = Vec::new();
+    let mut phases = Vec::new();
+    let r = fs.scan_with_sweep(
+        &ScanOptions::new(ScanMode::FullWithCarve),
+        &mut |ev| match ev {
+            ScanEvent::EntriesBatch(b) => entries.extend(b),
+            ScanEvent::PhaseChanged { phase } => phases.push(phase),
+            _ => {}
+        },
+        sweep,
+    );
+    (entries, phases, r)
+}
+
+fn entry_set(entries: &[FsEntry]) -> std::collections::BTreeSet<(String, bool, String)> {
+    entries
+        .iter()
+        .map(|e| (e.path.clone(), e.deleted, format!("{:?}", e.source)))
+        .collect()
+}
+
+/// The fused sweep (orphaned metadata classified from the engine's carving reads) finds
+/// exactly what the standalone container sweep finds, reading the device once.
+#[test]
+fn fused_sweep_matches_the_standalone_container_sweep() {
+    let cases: Vec<(&str, Fixture, bool)> = vec![
+        ("orphaned_leaves", fixtures::orphaned_leaves(), false),
+        (
+            "orphaned_lost_parent",
+            fixtures::orphaned_lost_parent(),
+            false,
+        ),
+        ("stale_records", fixtures::stale_records(), false),
+        ("reformatted", fixtures::reformatted(), false),
+        (
+            "lost_container_omap",
+            fixtures::lost_container_omap(),
+            false,
+        ),
+        // Whole disk: the container starts past the GPT, unaligned to the chunks.
+        ("quick_formatted", fixtures::quick_formatted(), true),
+    ];
+    for (name, f, whole_disk) in cases {
+        let open = || -> (Arc<dyn BlockDevice>, Box<dyn MountedFs>) {
+            if whole_disk {
+                use bib_fs::FilesystemDriver;
+                let dev: Arc<dyn BlockDevice> = Arc::new(f.device());
+                let fs = ApfsDriver::new().open(Arc::clone(&dev)).unwrap();
+                (dev, fs)
+            } else {
+                let dev = partition(&f);
+                let (_, fs) = registry().open_best(Arc::clone(&dev)).unwrap();
+                (dev, fs)
+            }
+        };
+        let (_, fs) = open();
+        let standalone = scan(fs.as_ref(), &ScanOptions::new(ScanMode::DeepMetadata));
+        let (dev, fs) = open();
+        let mut sweep = TestSweep::new(Arc::clone(&dev));
+        let (entries, phases, r) = fused_scan(fs.as_ref(), &mut sweep);
+        r.unwrap();
+        assert_eq!(sweep.runs, 1, "{name}: one sweep");
+        assert_eq!(
+            sweep.bytes,
+            dev.len(),
+            "{name}: the sweep covers the device once"
+        );
+        assert!(
+            !phases
+                .iter()
+                .any(|p| p.contains("scanning container blocks")),
+            "{name}: no separate container sweep"
+        );
+        let problems = conformance::check_entries(&entries);
+        assert!(problems.is_empty(), "{name}: {problems:#?}");
+        assert_eq!(
+            entry_set(&entries),
+            entry_set(&standalone.entries),
+            "{name}: fused and standalone results differ"
+        );
+    }
+}
+
+#[test]
+fn fused_sweep_with_an_unlocked_encrypted_volume() {
+    let f = fixtures::encrypted();
+    let creds = UnlockCredentials {
+        password: f.password.clone(),
+        recovery_key: None,
+    };
+    let mut a = mount(&f);
+    a.unlock(&creds).unwrap();
+    let standalone = scan(a.as_ref(), &ScanOptions::new(ScanMode::DeepMetadata));
+    let mut b = mount(&f);
+    b.unlock(&creds).unwrap();
+    let mut sweep = TestSweep::new(partition(&f));
+    let (entries, _, r) = fused_scan(b.as_ref(), &mut sweep);
+    r.unwrap();
+    assert_eq!(entry_set(&entries), entry_set(&standalone.entries));
+}
+
+/// A sweep stopped early still places the orphans seen so far and reports `Cancelled`;
+/// fast scans and non-deep paths never use the sweep.
+#[test]
+fn fused_sweep_stopped_early_places_what_it_found() {
+    let f = fixtures::orphaned_leaves();
+    let fs = mount(&f);
+    let dev = partition(&f);
+    let mut sweep = TestSweep::new(Arc::clone(&dev));
+    // Every orphaned leaf lies before this point; the rest of the container is not read.
+    let past_orphans = (f.orphan_leaf_blocks.iter().max().unwrap() + 1) * u64::from(f.block_size);
+    sweep.limit = past_orphans;
+    let (entries, _, r) = fused_scan(fs.as_ref(), &mut sweep);
+    assert!(matches!(r, Err(bib_fs::BibFsError::Cancelled)), "{r:?}");
+    assert!(sweep.bytes < dev.len());
+    for p in f.deleted.keys() {
+        let e = find_deleted(&entries, &format!("/{}/{p}", f.volume_name));
+        assert_eq!(e.source, EntrySource::DeletedOrphan);
+    }
+
+    let mut unused = TestSweep::new(dev);
+    let mut n = 0;
+    fs.scan_with_sweep(
+        &ScanOptions::new(ScanMode::FastOnly),
+        &mut |ev| {
+            if let ScanEvent::EntriesBatch(b) = ev {
+                n += b.len();
+            }
+        },
+        &mut unused,
+    )
+    .unwrap();
+    assert!(n > 0);
+    assert_eq!(unused.runs, 0, "a fast scan leaves the sweep to the engine");
+}

@@ -47,6 +47,9 @@ impl<R: ReadAt + ?Sized> ReadAt for DynReader<'_, R> {
     }
 }
 
+/// Receives `(offset, bytes)` for each chunk read ([`Carver::carve_stream_observed`]).
+type ChunkObserver<'a> = dyn FnMut(u64, &[u8]) + 'a;
+
 fn align_up(x: u64, block: u64) -> u64 {
     x.checked_next_multiple_of(block).unwrap_or(u64::MAX)
 }
@@ -80,8 +83,55 @@ impl Carver {
         &self,
         reader: &R,
         config: &CarveConfig,
+        on_hit: H,
+        on_progress: P,
+    ) -> io::Result<CarveSummary>
+    where
+        R: ReadAt + ?Sized,
+        H: FnMut(CarvedFile),
+        P: FnMut(CarveProgress),
+    {
+        self.carve_inner(reader, config, on_hit, on_progress, None)
+    }
+
+    /// Like [`Carver::carve_stream`], but also hands every chunk it reads to
+    /// `on_chunk(offset, bytes)` before scanning it, so another consumer (such as a
+    /// filesystem driver hunting for orphaned metadata) can inspect the same bytes
+    /// without reading the device a second time.
+    ///
+    /// Chunks arrive in increasing offset order and cover `[start_offset, end_offset)`
+    /// except for [`CarveConfig::skip_extents`] ranges. Unlike a plain scan, regions
+    /// covered by a validated hit ([`CarveConfig::skip_carved_regions`]) are still read
+    /// and observed; only signature detection skips them. Unreadable regions are
+    /// observed as zeros, and a stopped scan ends early.
+    ///
+    /// # Errors
+    ///
+    /// See [`Carver::carve_stream`].
+    pub fn carve_stream_observed<R, H, P, O>(
+        &self,
+        reader: &R,
+        config: &CarveConfig,
+        on_hit: H,
+        on_progress: P,
+        mut on_chunk: O,
+    ) -> io::Result<CarveSummary>
+    where
+        R: ReadAt + ?Sized,
+        H: FnMut(CarvedFile),
+        P: FnMut(CarveProgress),
+        O: FnMut(u64, &[u8]),
+    {
+        self.carve_inner(reader, config, on_hit, on_progress, Some(&mut on_chunk))
+    }
+
+    fn carve_inner<R, H, P>(
+        &self,
+        reader: &R,
+        config: &CarveConfig,
         mut on_hit: H,
         mut on_progress: P,
+        mut on_chunk: Option<&mut ChunkObserver<'_>>,
     ) -> io::Result<CarveSummary>
     where
         R: ReadAt + ?Sized,
@@ -187,6 +237,9 @@ impl Carver {
         let mut reported = false;
         let mut last_progress = Instant::now();
         let skip_extents = config.skip_extents.as_deref();
+        // With an observer every byte must be read once, so a validated hit that runs
+        // past the chunk only defers detection (to `detect_from`), not reading.
+        let mut detect_from = cand;
 
         'scan: while cand < end {
             if config.is_stop_requested() {
@@ -226,8 +279,11 @@ impl Carver {
                 read_chunk(rd, chunk_start, &mut buf[..want], main_len, block);
             summary.unreadable_bytes += unreadable;
             let data = &buf[..filled];
+            if let Some(observe) = on_chunk.as_mut() {
+                observe(chunk_start, &data[..main_len.min(data.len())]);
+            }
 
-            let mut c = cand;
+            let mut c = cand.max(detect_from);
             while c < chunk_end {
                 if let Some((_, se)) = skip_extents.and_then(|s| s.containing_range(c)) {
                     let jumped = if unaligned { se } else { align_up(se, block) };
@@ -322,7 +378,12 @@ impl Carver {
                 }
                 c = next;
             }
-            cand = c.max(chunk_end);
+            if on_chunk.is_some() {
+                detect_from = c;
+                cand = chunk_end;
+            } else {
+                cand = c.max(chunk_end);
+            }
             summary.bytes_scanned = cand.min(end) - start;
             on_progress(progress(&summary));
             last_progress = Instant::now();

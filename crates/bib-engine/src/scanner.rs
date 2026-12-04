@@ -3,9 +3,13 @@
 //! [`Scanner::run`] scans one target (a partition or the whole device) of a [`Source`]:
 //!
 //! 1. probes and opens the filesystem, unlocking it when credentials are given;
-//! 2. runs the driver's metadata scan **and** `bib-carver` signature carving at the same
-//!    time on two threads, so raw hits show up early (DMDE-style) while the directory
-//!    tree is still being rebuilt;
+//! 2. runs the driver's metadata scan first (live folders appear within seconds), then
+//!    `bib-carver` signature carving, never both at once (two concurrent full-disk sweeps
+//!    thrash spinning disks). When the driver also needs to read every block for its deep
+//!    scan (APFS orphaned metadata), it does so through
+//!    [`MountedFs::scan_with_sweep`]: carving runs as the driver's block sweep and hands
+//!    it every chunk it reads, so the free space is read **once** for both jobs and raw
+//!    hits stream from the first seconds of the sweep;
 //! 3. stores everything in the [`ScanSession`] as it arrives and streams
 //!    [`EngineEvent`]s to the caller;
 //! 4. indexes the extents of every recovered file and flags carved hits that overlap
@@ -18,7 +22,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,8 +31,9 @@ use bib_carver::{
     FileCategory,
 };
 use bib_fs::{
-    score_extents, AllocationBitmap, BibFsError, DriverRegistry, HistoryPoint, MountedFs,
-    ProbeResult, RecoveryHealth, ScanEvent, ScanOptions, UnlockCredentials,
+    score_extents, AllocationBitmap, BibFsError, BlockDevice, BlockSweep, DriverRegistry,
+    HistoryPoint, MountedFs, ProbeResult, RecoveryHealth, ScanEvent, ScanOptions, SweepObserver,
+    SweepReport, UnlockCredentials,
 };
 use serde::{Deserialize, Serialize};
 
@@ -267,6 +272,95 @@ enum Msg {
     Hit(CarvedFile),
     Carve(CarveProgress),
     CarveDone(std::result::Result<CarveSummary, String>),
+    /// The driver is about to start the fused block sweep; reply with the live extents
+    /// to skip once every entry it emitted before has been stored.
+    SweepStart(SyncSender<Option<Arc<ExtentIndex>>>),
+}
+
+/// Phase name of the combined carving + orphaned-metadata sweep (contains "carving", so
+/// the desktop UI shows it as the carving phase).
+pub const FUSED_SWEEP_PHASE: &str =
+    "carving: one pass over free space for raw files and orphaned metadata";
+
+/// The engine's carving pass, offered to a driver as its block sweep
+/// ([`MountedFs::scan_with_sweep`]). Runs on the driver's thread; hits, progress and the
+/// outcome travel through the same channel as the driver's own events.
+struct EngineSweep {
+    tx: SyncSender<Msg>,
+    dev: Arc<dyn BlockDevice>,
+    config: CarveConfig,
+    used: bool,
+}
+
+impl BlockSweep for EngineSweep {
+    fn run(
+        &mut self,
+        observer: &mut dyn SweepObserver,
+    ) -> std::result::Result<SweepReport, BibFsError> {
+        let start_offset = self.config.start_offset;
+        if self.used {
+            return Ok(SweepReport {
+                start_offset,
+                ..SweepReport::default()
+            });
+        }
+        self.used = true;
+        let (reply_tx, reply_rx) = sync_channel(1);
+        if self.tx.send(Msg::SweepStart(reply_tx)).is_err() {
+            return Err(BibFsError::Cancelled);
+        }
+        // A dropped reply means the scan is failing; the stop flag is set by then.
+        self.config.skip_extents = reply_rx.recv().ok().flatten();
+        let tx = &self.tx;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            Carver::new().carve_stream_observed(
+                self.dev.as_ref(),
+                &self.config,
+                |h| {
+                    let _ = tx.send(Msg::Hit(h));
+                },
+                |p| {
+                    let _ = tx.send(Msg::Carve(p));
+                },
+                |offset, data| observer.on_chunk(offset, data),
+            )
+        }));
+        let r = match r {
+            Ok(Ok(s)) => Ok(s),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("the carver crashed".to_string()),
+        };
+        let report = match &r {
+            Ok(s) => Ok(SweepReport {
+                start_offset,
+                bytes_scanned: s.bytes_scanned,
+                complete: !s.cancelled,
+            }),
+            Err(e) => Err(BibFsError::Other(format!("carving stopped: {e}"))),
+        };
+        let _ = self.tx.send(Msg::CarveDone(r));
+        report
+    }
+}
+
+/// The carving configuration of a scan, starting at `start`.
+fn carve_config(
+    config: &ScanConfig,
+    block_size: u64,
+    start: u64,
+    stop: &Arc<AtomicBool>,
+) -> CarveConfig {
+    let mut cc = CarveConfig {
+        block_size,
+        start_offset: start,
+        stop_flag: Arc::clone(stop),
+        custom_rules: config.custom_rules.clone(),
+        ..CarveConfig::default()
+    };
+    if config.carve_text {
+        cc.enabled_categories.insert(FileCategory::Text);
+    }
+    cc
 }
 
 /// Carved hits are written in batches of this size.
@@ -414,6 +508,18 @@ impl RunState<'_> {
                     self.last_checkpoint = Instant::now();
                 }
                 self.progress("carving".into(), pos, self.carve_total);
+            }
+            Msg::SweepStart(reply) => {
+                // Every entry the driver emitted before the sweep has been stored (the
+                // channel is FIFO): link live folders now and hand over the live extents.
+                self.merge_pending(true);
+                self.session.resolve_parents()?;
+                let skip = (self.track_live_extents && !self.live_pending.is_empty())
+                    .then(|| Arc::new(ExtentIndex::new(std::mem::take(&mut self.live_pending))));
+                (self.emit)(EngineEvent::PhaseChanged {
+                    phase: FUSED_SWEEP_PHASE.into(),
+                });
+                let _ = reply.send(skip);
             }
             Msg::CarveDone(r) => {
                 self.flush_hits()?;
@@ -684,6 +790,17 @@ impl Scanner {
         // Running two full-disk sweeps simultaneously thrashes spinning HDD heads and
         // serializes every read behind the elevated helper socket, collapsing throughput
         // by 10–30× and delaying folder discovery until the end of the scan.
+        //
+        // A deep scan that also carves offers the carving pass to the driver as its block
+        // sweep, so a driver that must read every block (APFS orphaned metadata) shares
+        // the carver's reads instead of sweeping the device a second time. A resumed scan
+        // only offers it when the earlier run was such a fused scan (the driver has then
+        // already seen every byte before the carving checkpoint).
+        let prefix_seen = carve_start == 0
+            || existing
+                .as_ref()
+                .is_some_and(|m| m.mode == ScanMode::FullWithCarve);
+        let offer_sweep = want_carve && prefix_seen;
         if let (true, Some(f)) = (run_metadata, fs.as_deref()) {
             let (tx, rx) = sync_channel::<Msg>(256);
             std::thread::scope(|s| {
@@ -693,11 +810,21 @@ impl Scanner {
                     history_id: config.history_id.clone(),
                     stop_flag: Arc::clone(&stop),
                 };
+                let sweep = offer_sweep.then(|| EngineSweep {
+                    tx: tx.clone(),
+                    dev: Arc::clone(&target.device),
+                    config: carve_config(config, block_size, carve_start, &stop),
+                    used: false,
+                });
                 s.spawn(move || {
                     let r = catch_unwind(AssertUnwindSafe(|| {
-                        f.scan(&opts, &mut |ev| {
+                        let mut emit = |ev| {
                             let _ = tx.send(Msg::Fs(ev));
-                        })
+                        };
+                        match sweep {
+                            Some(mut sweep) => f.scan_with_sweep(&opts, &mut emit, &mut sweep),
+                            None => f.scan(&opts, &mut emit),
+                        }
                     }))
                     .unwrap_or_else(|_| {
                         Err(BibFsError::Other("the filesystem driver crashed".into()))
@@ -729,24 +856,20 @@ impl Scanner {
             }
         }
 
-        if want_carve && first_error.is_none() && !stop.load(Ordering::Relaxed) {
+        // The driver ran the carving pass as its block sweep (`CarveDone` arrived), or the
+        // carving pass runs now on its own.
+        let swept = outcome.carve.is_some();
+        if want_carve && !swept && first_error.is_none() && !stop.load(Ordering::Relaxed) {
             state.merge_pending(true);
             let skip_extents = (config.skip_live_extents && !state.live_pending.is_empty())
                 .then(|| Arc::new(ExtentIndex::new(std::mem::take(&mut state.live_pending))));
             let (tx, rx) = sync_channel::<Msg>(256);
             std::thread::scope(|s| {
                 let dev = Arc::clone(&target.device);
-                let mut cc = CarveConfig {
-                    block_size,
-                    start_offset: carve_start,
-                    stop_flag: Arc::clone(&stop),
-                    custom_rules: config.custom_rules.clone(),
+                let cc = CarveConfig {
                     skip_extents,
-                    ..CarveConfig::default()
+                    ..carve_config(config, block_size, carve_start, &stop)
                 };
-                if config.carve_text {
-                    cc.enabled_categories.insert(FileCategory::Text);
-                }
                 s.spawn(move || {
                     let hit_tx = tx.clone();
                     let r = catch_unwind(AssertUnwindSafe(|| {

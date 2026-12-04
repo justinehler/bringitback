@@ -41,7 +41,7 @@ pub mod types;
 
 pub use bib_io::BlockDevice;
 pub use bitmap::{score_extents, AllocationBitmap, BlockBitmap};
-pub use driver::{FilesystemDriver, MountedFs};
+pub use driver::{BlockSweep, FilesystemDriver, MountedFs, SweepObserver, SweepReport};
 pub use error::BibFsError;
 pub use extents::read_from_extents;
 pub use registry::{DriverRegistry, ProbeMatch};

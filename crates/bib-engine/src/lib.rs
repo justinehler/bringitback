@@ -72,7 +72,8 @@ pub use export::{
 pub use preview::{EntryReader, RecoveryContext};
 pub use recent::{RecentSession, RecentSessions};
 pub use scanner::{
-    EngineEvent, ScanConfig, ScanMode, ScanProgress, ScanStatus, ScanSummary, Scanner, TargetChoice,
+    EngineEvent, ScanConfig, ScanMode, ScanProgress, ScanStatus, ScanSummary, Scanner,
+    TargetChoice, FUSED_SWEEP_PHASE,
 };
 pub use session::{
     CarvedCategoryCount, EntryDetails, FolderNode, HealthState, ScanMeta, ScanSession,
