@@ -1,0 +1,29 @@
+[package]
+name = "bib-crypto"
+description = "Read-only LUKS1/LUKS2, BitLocker and VeraCrypt/TrueCrypt container unlocking for BringItBack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bib-io.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# Pure-Rust RustCrypto primitives: the AES block cipher (XTS, CBC, ESSIV and CCM modes
+# are built on it in `primitives`), HMAC-based PBKDF2, SHA-1 for legacy LUKS1 headers,
+# Argon2i/Argon2id for LUKS2 keyslots, and key-material wiping.
+aes = { version = "0.8", features = ["zeroize"] }
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+base64 = "0.22"
+crc32fast = "1"
+zeroize = "1"
+
+[lints]
+workspace = true

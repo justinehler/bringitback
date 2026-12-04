@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/bib-io",
     "crates/bib-partitions",
+    "crates/bib-crypto",
+    "crates/bib-raid",
     "crates/bib-fs",
     "crates/bib-carver",
     "crates/bib-engine",
@@ -32,6 +34,8 @@ homepage = "https://ehler.ca/BringItBack"
 [workspace.dependencies]
 bib-io = { path = "crates/bib-io" }
 bib-partitions = { path = "crates/bib-partitions" }
+bib-crypto = { path = "crates/bib-crypto" }
+bib-raid = { path = "crates/bib-raid" }
 bib-fs = { path = "crates/bib-fs" }
 bib-carver = { path = "crates/bib-carver" }
 bib-engine = { path = "crates/bib-engine" }
