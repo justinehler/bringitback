@@ -73,7 +73,11 @@ done
 echo "symlink Docs/a.txt /link" >> "$MANIFEST"
 cd /
 
-hdiutil detach -quiet "$MNT"
+for _ in 1 2 3 4 5; do
+  if hdiutil detach -quiet "$MNT" 2>/dev/null; then break; fi
+  sleep 1
+done
+hdiutil detach -quiet -force "$MNT" >/dev/null 2>&1 || true
 hdiutil convert -quiet "$WORK/$NAME.dmg" -format UDTO -o "$WORK/$NAME"
 mv "$WORK/$NAME.cdr" "$OUT/$NAME.img"
 mv "$MANIFEST" "$OUT/$NAME.manifest"

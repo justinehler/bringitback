@@ -174,13 +174,17 @@ test_macos_fat_fs() { # test_macos_fat_fs <label> <hdiutil_fs> <size>
   mkdir -p "$mnt/Docs" "$mnt/Trash"
   printf 'macOS %s live note\n' "$label" > "$mnt/Docs/live.txt"
   python3 - "$mnt/Trash/deleted-mac.bin" <<'PY'
-import hashlib, sys
+import hashlib, os, sys
 out = b"".join(hashlib.sha256(f"mac-{i}".encode()).digest() for i in range(4096))
-open(sys.argv[1], "wb").write(out)
+with open(sys.argv[1], "wb") as f:
+    f.write(out)
+    f.flush()
+    os.fsync(f.fileno())
 PY
   local sha_del
   sha_del="$(sha256_file "$mnt/Trash/deleted-mac.bin")"
   sync
+  sleep 2
   rm -f "$mnt/Trash/deleted-mac.bin"
   sync
   for _ in 1 2 3 4 5; do

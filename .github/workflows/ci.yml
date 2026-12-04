@@ -35,13 +35,15 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Generate real Apple APFS fixtures (macOS only)
+      - name: Generate real Apple APFS & HFS+ fixtures (macOS only)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           scripts/generate-macos-fixtures.sh "$RUNNER_TEMP/bib-apfs-fixtures"
+          bash crates/fs-hfsplus/tests/fixtures/generate-macos.sh "$RUNNER_TEMP/bib-hfs-real"
           echo "BIB_APFS_REAL_IMAGE=$RUNNER_TEMP/bib-apfs-fixtures/apfs-real-basic.img" >> "$GITHUB_ENV"
           echo "BIB_APFS_REAL_ENCRYPTED_IMAGE=$RUNNER_TEMP/bib-apfs-fixtures/apfs-real-encrypted.img" >> "$GITHUB_ENV"
+          echo "BIB_HFS_REAL_IMAGE=$RUNNER_TEMP/bib-hfs-real/hfs-real.img" >> "$GITHUB_ENV"
           echo "BIB_REQUIRE_REAL_IMAGE=1" >> "$GITHUB_ENV"
       - name: Require real ext fixtures (Linux)
         if: runner.os == 'Linux'
