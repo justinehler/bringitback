@@ -434,6 +434,11 @@ fn sig_matches(window: &[u8], pos: usize, s: &Sig) -> bool {
 // The scanner
 // ---------------------------------------------------------------------------------------
 
+/// Upper bound on raw hits kept before consolidation (bounds memory on pathological disks).
+const MAX_HITS: usize = 200_000;
+/// Upper bound on remembered (probe, offset) pairs.
+const MAX_PROBED: usize = 1 << 20;
+
 struct Scanner<'a> {
     dev: &'a dyn BlockDevice,
     probed: HashSet<(Probe, u64)>,
@@ -454,7 +459,11 @@ impl Scanner<'_> {
             let Some(at) = cand.checked_add(s.struct_rel) else {
                 continue;
             };
-            if !self.probed.insert((s.probe, at)) {
+            if self.probed.len() >= MAX_PROBED {
+                // Only nearby duplicates matter; forgetting old ones bounds memory.
+                self.probed.clear();
+            }
+            if !self.probed.insert((s.probe, at)) || self.hits.len() >= MAX_HITS {
                 continue;
             }
             for hit in run_probe(self.dev, s.probe, at) {
