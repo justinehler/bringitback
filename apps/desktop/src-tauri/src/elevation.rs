@@ -183,11 +183,11 @@ fn classify_helper_open_error(e: EngineError, path: &str) -> BridgeError {
             #[cfg(target_os = "macos")]
             {
                 let _ = path;
-                return BridgeError::FullDiskAccess(
+                BridgeError::FullDiskAccess(
                     "macOS blocked access to this drive even with administrator permission. \
                      Enable Full Disk Access for BringItBack in System Settings and try again."
                         .into(),
-                );
+                )
             }
             #[cfg(not(target_os = "macos"))]
             {
