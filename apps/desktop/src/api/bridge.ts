@@ -11,6 +11,7 @@ import type {
   DestinationCheck,
   DestinationInfo,
   DeviceInfo,
+  EntriesPage,
   ExtentRun,
   FsEntry,
   HexBlock,
@@ -46,16 +47,21 @@ export interface BibBridge {
   unlockVolume(req: UnlockRequest): Promise<DeviceInfo[]>;
   /** Opens a disk image. With no path, shows the native file picker. Resolves null when cancelled. */
   openDiskImage(path?: string): Promise<DeviceInfo | null>;
+  /** Opens macOS System Settings -> Privacy & Security -> Full Disk Access. */
+  openFullDiskAccessSettings(): Promise<void>;
 
   // Scanning
   startScan(req: StartScanRequest): Promise<ScanSession>;
   pauseScan(sessionId: string): Promise<void>;
   resumeScan(sessionId: string): Promise<void>;
   cancelScan(sessionId: string): Promise<void>;
+  closeSession(sessionId: string): Promise<void>;
   saveSession(sessionId: string): Promise<string | null>;
   /** Loads a saved `.bibscan` session. With no path, shows the native file picker. */
   loadSession(path?: string): Promise<ScanSession | null>;
   getEntries(sessionId: string): Promise<FsEntry[]>;
+  /** Pulls one cursor-paged slice of entries (used in Tauri pull mode for backpressure). */
+  getEntriesPage(sessionId: string, afterId: number, limit: number): Promise<EntriesPage>;
   /** Switches the visible tree to an older APFS checkpoint / snapshot (null = latest). */
   setCheckpoint(sessionId: string, xid: number | null): Promise<ScanSession>;
   onScanEvent(sessionId: string, cb: (e: ScanEvent) => void): Promise<Unsubscribe>;
@@ -141,10 +147,12 @@ async function createTauriBridge(): Promise<BibBridge> {
       if (!chosen) return null;
       return call<DeviceInfo>("open_disk_image", { path: chosen });
     },
+    openFullDiskAccessSettings: () => call("open_full_disk_access_settings"),
     startScan: (req) => call("start_scan", { req }),
     pauseScan: (sessionId) => call("pause_scan", { sessionId }),
     resumeScan: (sessionId) => call("resume_scan", { sessionId }),
     cancelScan: (sessionId) => call("cancel_scan", { sessionId }),
+    closeSession: (sessionId) => call("close_session", { sessionId }),
     async saveSession(sessionId) {
       const path = await dialog.save({
         title: "Save scan session",
@@ -167,6 +175,7 @@ async function createTauriBridge(): Promise<BibBridge> {
       return call<ScanSession>("load_session", { path: chosen });
     },
     getEntries: (sessionId) => call("get_entries", { sessionId }),
+    getEntriesPage: (sessionId, afterId, limit) => call("get_entries_page", { sessionId, afterId, limit }),
     setCheckpoint: (sessionId, xid) => call("set_checkpoint", { sessionId, xid }),
     async onScanEvent(sessionId, cb) {
       return listen<ScanEvent>(`bib://scan/${sessionId}`, (e) => cb(e.payload));
@@ -225,10 +234,15 @@ let resolved: BibBridge | null = null;
 
 /** Resolves the bridge once (Tauri when available, otherwise the mock backend). */
 export function loadBridge(): Promise<BibBridge> {
-  bridgePromise ??= (isTauri() ? createTauriBridge() : import("./mock/backend").then((m) => m.createMockBridge())).then((b) => {
-    resolved = b;
-    return b;
-  });
+  bridgePromise ??= (isTauri() ? createTauriBridge() : import("./mock/backend").then((m) => m.createMockBridge()))
+    .then((b) => {
+      resolved = b;
+      return b;
+    })
+    .catch((err) => {
+      bridgePromise = null;
+      throw err;
+    });
   return bridgePromise;
 }
 

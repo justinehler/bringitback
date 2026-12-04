@@ -1,4 +1,4 @@
-import { CheckCircle2, ChevronLeft, CirclePause, CircleStop, LayoutGrid, List, Monitor, Moon, PanelRight, PanelRightOpen, Pause, Play, Save, Search, Square, Sun } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronLeft, CirclePause, CircleStop, LayoutGrid, List, Monitor, Moon, PanelRight, PanelRightOpen, Pause, Play, Save, Search, Square, Sun } from "lucide-react";
 import { bridge, type ScanSession } from "@/api/bridge";
 import { useApp, type ThemePref } from "@/state/store";
 import { useSelectionSummary } from "@/state/derived";
@@ -154,6 +154,8 @@ function InlineScanPill({ session: s }: { session: ScanSession }) {
         <CirclePause size={14} className="shrink-0 text-partial" />
       ) : s.state === "done" ? (
         <CheckCircle2 size={14} className="shrink-0 text-intact" />
+      ) : s.state === "failed" ? (
+        <AlertTriangle size={14} className="shrink-0 text-overwritten" />
       ) : (
         <CircleStop size={14} className="shrink-0 text-muted" />
       )}
@@ -161,11 +163,23 @@ function InlineScanPill({ session: s }: { session: ScanSession }) {
       {live ? (
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate font-medium text-fg">{s.phase.label}</span>
-          <span className="tnum shrink-0 font-mono text-[11.5px] text-muted">{(frac * 100).toFixed(frac < 0.1 ? 1 : 0)}%</span>
-          <span className="hidden shrink-0 font-mono text-[11px] text-subtle xl:inline">
-            {running ? `${formatRate(s.throughput)} · ${formatDuration(s.etaSeconds)} left` : "Paused"}
-          </span>
+          {s.bytesScanned > 0 && s.bytesTotal > 0 ? (
+            <>
+              <span className="tnum shrink-0 font-mono text-[11.5px] text-muted">{(frac * 100).toFixed(frac < 0.1 ? 1 : 0)}%</span>
+              <span className="hidden shrink-0 font-mono text-[11px] text-subtle xl:inline">
+                {running ? `${formatRate(s.throughput)} · ${formatDuration(s.etaSeconds)} left` : "Paused"}
+              </span>
+            </>
+          ) : (
+            <span className="tnum shrink-0 font-mono text-[11.5px] text-muted">
+              {running ? (s.counts.found > 0 ? `${formatCount(s.counts.found)} files found` : "Reading metadata…") : "Paused"}
+            </span>
+          )}
         </div>
+      ) : s.state === "failed" ? (
+        <span className="truncate text-[11.5px] font-medium text-overwritten" title={s.error ?? undefined}>
+          Scan failed{s.counts.found > 0 ? ` · ${formatCount(s.counts.found)} files found` : ""}
+        </span>
       ) : (
         <span className="truncate font-mono text-[11.5px] text-muted">
           {formatBytes(s.bytesScanned)} scanned · {formatCount(s.counts.found)} files

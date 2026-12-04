@@ -83,13 +83,10 @@ pub fn fingerprint(ctx: &RecoveryContext, id: i64, size: u64) -> Option<Fingerpr
 
 /// Finds duplicates with fingerprint confirmation and records them in the session.
 pub fn deduplicate(ctx: &RecoveryContext) -> Result<DedupReport> {
-    let mut cache: HashMap<i64, Option<Fingerprint>> = HashMap::new();
     let mut computed = 0u64;
     let mut fp = |c: &DedupCandidate| -> Option<Fingerprint> {
-        *cache.entry(c.id).or_insert_with(|| {
-            computed += 1;
-            fingerprint(ctx, c.id, c.size)
-        })
+        computed += 1;
+        fingerprint(ctx, c.id, c.size)
     };
     let mut report = run(ctx.session(), Some(&mut fp))?;
     report.fingerprinted = computed;
@@ -118,15 +115,16 @@ fn run(session: &ScanSession, mut fp: Option<FingerprintFn<'_>>) -> Result<Dedup
     let mut report = DedupReport::default();
     let mut groups: Vec<(String, Vec<DedupCandidate>, bool)> = Vec::new();
     for ((p, size), g) in by_phys {
-        groups.push((format!("phys:{p}:{size}"), g, false));
+        if g.len() >= 2 && spans_tiers(&g) {
+            groups.push((format!("phys:{p}:{size}"), g, false));
+        }
     }
     for ((path, size), g) in by_path {
-        groups.push((format!("path:{size}:{path}"), g, true));
+        if g.len() >= 2 && spans_tiers(&g) {
+            groups.push((format!("path:{size}:{path}"), g, true));
+        }
     }
     for (key, group, needs_fp) in groups {
-        if group.len() < 2 || !spans_tiers(&group) {
-            continue;
-        }
         // Split the group by fingerprint. Without a fingerprint function, physical
         // groups are taken as they are (same bytes on disk) and path groups skipped.
         let subgroups: Vec<Vec<DedupCandidate>> = match fp.as_mut() {

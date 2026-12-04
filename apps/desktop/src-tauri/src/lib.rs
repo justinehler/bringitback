@@ -5,6 +5,7 @@
 //! The `desktop` feature adds the Tauri shell around them.
 
 pub mod backend;
+pub mod elevation;
 pub mod error;
 pub mod models;
 pub mod preview;
@@ -29,20 +30,23 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("BringItBack"))
                 .join("sessions");
             let sink = Arc::new(commands::TauriSink::new(app.handle().clone()));
-            app.manage(backend::Backend::new(work_dir, sink));
+            app.manage(backend::Backend::new_pull_mode(work_dir, sink));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_devices,
             commands::unlock_volume,
             commands::open_disk_image,
+            commands::open_full_disk_access_settings,
             commands::start_scan,
             commands::pause_scan,
             commands::resume_scan,
             commands::cancel_scan,
+            commands::close_session,
             commands::save_session,
             commands::load_session,
             commands::get_entries,
+            commands::get_entries_page,
             commands::set_checkpoint,
             commands::get_preview,
             commands::get_history,
@@ -57,6 +61,13 @@ pub fn run() {
             commands::create_disk_image,
             commands::cancel_imaging,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running BringItBack");
+        .build(tauri::generate_context!())
+        .expect("error while building BringItBack")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(b) = app.try_state::<backend::Backend>() {
+                    b.shutdown();
+                }
+            }
+        });
 }

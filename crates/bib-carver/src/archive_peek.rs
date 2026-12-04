@@ -383,10 +383,11 @@ fn zip_from_central_directory(
         return Ok(None);
     }
     let cd_size = eocd.cd_size.min(reader.len().saturating_sub(cd_start));
+    const MAX_CD_READ: u64 = 16 << 20;
     if cd_size > 1 << 30 {
         return Err(PeekError::Corrupt("central directory is implausibly large"));
     }
-    let cd = read_upto_vec(reader, cd_start, cd_size as usize);
+    let cd = read_upto_vec(reader, cd_start, cd_size.min(MAX_CD_READ) as usize);
     let mut sniff = KindSniffer::default();
     let mut entries = Vec::new();
     let mut total = 0u64;
@@ -578,17 +579,20 @@ fn find_forward(reader: &dyn ReadAt, from: u64, needle: &[u8]) -> Option<u64> {
     find_forward_any(reader, from, &[needle]).map(|(at, _)| at)
 }
 
-/// First occurrence of any of `needles` at or after `from`.
+/// First occurrence of any of `needles` at or after `from` (bounded to 16 MiB so a
+/// truncated or corrupt multi-gigabyte archive never stalls preview generation).
 fn find_forward_any<'n>(
     reader: &dyn ReadAt,
     from: u64,
     needles: &[&'n [u8]],
 ) -> Option<(u64, &'n [u8])> {
     const STEP: usize = 1 << 20;
-    let len = reader.len();
+    const MAX_SCAN: u64 = 16 << 20;
+    let limit = reader.len().min(from.saturating_add(MAX_SCAN));
     let mut pos = from;
-    while pos < len {
-        let buf = read_upto_vec(reader, pos, STEP + 3);
+    while pos < limit {
+        let remain = usize::try_from(limit - pos).unwrap_or(STEP + 3);
+        let buf = read_upto_vec(reader, pos, remain.min(STEP + 3));
         if buf.len() < 4 {
             return None;
         }
@@ -635,7 +639,7 @@ impl SeqSource for PlainSource<'_> {
 
 /// Cap on total decompressed bytes streamed when peeking a `.tar.gz` archive,
 /// preventing gzip bombs from stalling preview generation.
-const MAX_GZIP_DECOMPRESSED: u64 = 256 << 20;
+const MAX_GZIP_DECOMPRESSED: u64 = 32 << 20;
 
 /// Streaming gzip decoder over a [`ReadAt`].
 struct GzSource<'a> {

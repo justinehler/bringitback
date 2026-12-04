@@ -32,6 +32,9 @@ pub(crate) fn db_to_size(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
+/// Cap subprocess stdout so a runaway tool cannot OOM device enumeration.
+const MAX_COMMAND_STDOUT: u64 = 16 << 20;
+
 /// Runs `program args...` and returns its stdout when it exits successfully within
 /// `timeout`. Missing programs, failures and timeouts all yield `None` (device
 /// enumeration degrades gracefully in sandboxes).
@@ -43,10 +46,10 @@ pub(crate) fn run_command(program: &str, args: &[&str], timeout: Duration) -> Op
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
+        let _ = stdout.take(MAX_COMMAND_STDOUT).read_to_end(&mut out);
         out
     });
     let start = Instant::now();
@@ -57,12 +60,16 @@ pub(crate) fn run_command(program: &str, args: &[&str], timeout: Duration) -> Op
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                // Do not block forever on reader.join() if a grandchild inherited stdout.
+                return None;
             }
         }
     };
-    let out = reader.join().ok()?;
-    status.filter(|s| s.success()).map(|_| out)
+    let status = status?;
+    if !status.success() {
+        return None;
+    }
+    reader.join().ok()
 }
 
 /// Formats a byte count for humans (`1.5 GB`), using decimal units like Finder and

@@ -370,8 +370,13 @@ impl NtfsMounted {
                 s.size
             )));
         }
-        // BlockBitmap rejects absurd sizes before we allocate the buffer.
-        BlockBitmap::new(0, self.boot.cluster_size, clusters, true)?;
+        // Reject absurd cluster counts (>256 MiB bitmap) before allocating the raw buffer.
+        const MAX_BITMAP_BYTES: u64 = 256 << 20;
+        if clusters == 0 || need > MAX_BITMAP_BYTES {
+            return Err(corrupt(format!(
+                "bitmap cluster count {clusters} out of range"
+            )));
+        }
         let mut bytes = vec![0u8; usize::try_from(need).map_err(|_| corrupt("bitmap size"))?];
         self.read_stream_at(s, 0, &mut bytes)?;
         BlockBitmap::from_lsb_bytes(0, self.boot.cluster_size, clusters, &bytes)

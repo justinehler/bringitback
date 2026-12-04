@@ -81,7 +81,36 @@ export function DeviceIcon({ device, size = 18 }: { device: DeviceInfo; size?: n
   return <I size={size} strokeWidth={1.6} />;
 }
 
-/** Grid thumbnail; loads lazily through the bridge. */
+const thumbCallbacks = new WeakMap<Element, () => void>();
+let sharedThumbObserver: IntersectionObserver | null = null;
+
+function observeThumb(el: Element, onVisible: () => void): () => void {
+  if (!sharedThumbObserver) {
+    sharedThumbObserver = new IntersectionObserver(
+      (list) => {
+        for (const item of list) {
+          if (item.isIntersecting) {
+            const cb = thumbCallbacks.get(item.target);
+            if (cb) {
+              thumbCallbacks.delete(item.target);
+              sharedThumbObserver?.unobserve(item.target);
+              cb();
+            }
+          }
+        }
+      },
+      { rootMargin: "200px" },
+    );
+  }
+  thumbCallbacks.set(el, onVisible);
+  sharedThumbObserver.observe(el);
+  return () => {
+    thumbCallbacks.delete(el);
+    sharedThumbObserver?.unobserve(el);
+  };
+}
+
+/** Grid thumbnail; loads lazily through the bridge using a shared IntersectionObserver. */
 export function Thumb({ sessionId, entry, size = 320, className }: { sessionId: string; entry: FsEntry; size?: number; className?: string }) {
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -92,11 +121,9 @@ export function Thumb({ sessionId, entry, size = 320, className }: { sessionId: 
   // Only request thumbnails that are (nearly) on screen.
   useEffect(() => {
     const el = ref.current;
-    if (!el || onScreen) return;
-    const io = new IntersectionObserver((list) => list.some((x) => x.isIntersecting) && setOnScreen(true), { rootMargin: "200px" });
-    io.observe(el);
-    return () => io.disconnect();
-  }, [onScreen]);
+    if (!el || onScreen || !visual || entry.health === "overwritten") return;
+    return observeThumb(el, () => setOnScreen(true));
+  }, [onScreen, visual, entry.health]);
 
   useEffect(() => {
     if (!visual || !onScreen || entry.health === "overwritten") return;
@@ -122,7 +149,7 @@ export function Thumb({ sessionId, entry, size = 320, className }: { sessionId: 
   return (
     <div ref={ref} className={cx("overflow-hidden bg-sunken", className)}>
       {url ? (
-        <img src={url} alt="" draggable={false} className="anim-fade size-full object-cover" onError={() => setFailed(true)} />
+        <img src={url} alt="" draggable={false} decoding="async" loading="lazy" className="anim-fade size-full object-cover" onError={() => setFailed(true)} />
       ) : (
         <div className="size-full animate-pulse bg-hover" />
       )}

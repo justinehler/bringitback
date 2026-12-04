@@ -12,6 +12,7 @@ export function RecoveryModal() {
   const ids = useApp((s) => s.recoveryIds);
   const selection = useApp((s) => s.selection);
   const entries = useApp((s) => s.entries);
+  const rev = useApp((s) => s.rev);
   const session = useApp((s) => s.session);
   const devices = useApp((s) => s.devices);
   const mode = useApp((s) => s.mode);
@@ -30,9 +31,10 @@ export function RecoveryModal() {
   const unsub = useRef<Unsubscribe | null>(null);
 
   const files = useMemo(() => {
+    void rev;
     const list = ids ?? [...selection];
     return list.map((id) => entries.get(id)).filter((e): e is NonNullable<typeof e> => !!e && e.kind === "file");
-  }, [ids, selection, entries]);
+  }, [ids, selection, entries, rev]);
 
   const stats = useMemo(() => {
     let bytes = 0;
@@ -55,10 +57,15 @@ export function RecoveryModal() {
 
   useEffect(() => {
     if (!open) return;
+    let live = true;
     setProgress(null);
     setDest(null);
-    void bridge().suggestedDestinations().then(setSuggested);
+    void bridge()
+      .suggestedDestinations()
+      .then((d) => live && setSuggested(d))
+      .catch(() => undefined);
     return () => {
+      live = false;
       unsub.current?.();
       unsub.current = null;
     };
@@ -104,8 +111,31 @@ export function RecoveryModal() {
         includePartial,
         writeManifest,
       });
-      unsub.current = await bridge().onRecoveryProgress(jobId, setProgress);
-      setProgress({ jobId, state: "running", filesDone: 0, filesTotal: recoverIds.length, bytesDone: 0, bytesTotal: stats.bytes, currentFile: null, recovered: 0, partial: 0, skipped: 0, failed: [], destination: dest.path });
+      unsub.current?.();
+      unsub.current = await bridge().onRecoveryProgress(jobId, (next) => {
+        setProgress((prev) => {
+          if (prev && prev.jobId === next.jobId && prev.state !== "running" && next.state === "running") {
+            return prev;
+          }
+          return next;
+        });
+      });
+      const initial: RecoveryProgress = {
+        jobId,
+        state: "running",
+        filesDone: 0,
+        filesTotal: recoverIds.length,
+        bytesDone: 0,
+        bytesTotal: stats.bytes,
+        currentFile: null,
+        recovered: 0,
+        partial: 0,
+        skipped: 0,
+        failed: [],
+        destination: dest.path,
+      };
+      // Never overwrite a real progress/done event that already arrived before this line ran.
+      setProgress((prev) => prev ?? initial);
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     } finally {
@@ -121,11 +151,16 @@ export function RecoveryModal() {
   };
 
   const cancel = async () => {
-    if (progress) await bridge().cancelRecovery(progress.jobId);
-    setProgress((p) => (p ? { ...p, state: "cancelled" } : p));
+    if (!progress) return;
+    try {
+      await bridge().cancelRecovery(progress.jobId);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+    setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
   };
 
-  const title = done ? (progress.state === "done" ? "Recovery complete" : "Recovery stopped") : running ? "Recovering files…" : `Recover ${formatCount(files.length)} ${files.length === 1 ? "file" : "files"}`;
+  const title = done ? (progress.state === "done" ? "Recovery complete" : progress.state === "failed" ? "Recovery failed" : "Recovery stopped") : running ? "Recovering files…" : `Recover ${formatCount(files.length)} ${files.length === 1 ? "file" : "files"}`;
 
   return (
     <Modal
@@ -138,7 +173,14 @@ export function RecoveryModal() {
       footer={
         done ? (
           <>
-            <Button onClick={() => void bridge().revealPath(progress.destination)} icon={<FolderOpen size={14} />}>
+            <Button
+              onClick={() =>
+                void bridge()
+                  .revealPath(progress.destination)
+                  .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"))
+              }
+              icon={<FolderOpen size={14} />}
+            >
               {revealLabel}
             </Button>
             <Button variant="primary" onClick={() => setOpen(false)}>

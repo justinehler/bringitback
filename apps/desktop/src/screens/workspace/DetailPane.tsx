@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, FileX2, MousePointerClick, ShieldAlert, X } from "lucide-react";
 import { bridge, type FsEntry, type PreviewPayload } from "@/api/bridge";
 import { Button, Callout, HealthBadge, IconButton, Segmented, Spinner } from "@/components/ui";
@@ -24,10 +24,14 @@ export function DetailPane() {
 
   const [width, setWidth] = useState(340);
   const dragging = useRef(false);
+  const cleanupResize = useRef<(() => void) | null>(null);
   const targetWidth = inspectorEnabled && tab === "inspector" && entry ? Math.max(width, 460) : width;
+
+  useEffect(() => () => cleanupResize.current?.(), []);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
+    cleanupResize.current?.();
     dragging.current = true;
     const startX = e.clientX;
     const startW = targetWidth;
@@ -40,7 +44,9 @@ export function DetailPane() {
       dragging.current = false;
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      cleanupResize.current = null;
     };
+    cleanupResize.current = onUp;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   };
@@ -106,7 +112,13 @@ export function DetailPane() {
             )}
           </div>
           <div className="scroll-quiet min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
-            {inspectorEnabled && tab === "inspector" ? <Inspector entry={entry} /> : entry.kind === "folder" ? <FolderSummary entry={entry} /> : <FilePreview entry={entry} />}
+            {inspectorEnabled && tab === "inspector" ? (
+              <Inspector key={entry.id} entry={entry} />
+            ) : entry.kind === "folder" ? (
+              <FolderSummary key={entry.id} entry={entry} />
+            ) : (
+              <FilePreview key={entry.id} entry={entry} />
+            )}
           </div>
         </>
       )}
@@ -117,14 +129,25 @@ export function DetailPane() {
 function FolderSummary({ entry }: { entry: FsEntry }) {
   const children = useApp((s) => s.children);
   const entries = useApp((s) => s.entries);
+  const rev = useApp((s) => s.rev);
   const toggleSelect = useApp((s) => s.toggleSelect);
   const openFolder = useApp((s) => s.openFolder);
   const { totals, selected } = useFolderSelection();
-  const files = descendantFiles(children, entries, entry.id);
+  const { files, bytes, deleted } = useMemo(() => {
+    void rev;
+    const list = descendantFiles(children, entries, entry.id);
+    let b = 0;
+    let d = 0;
+    for (const id of list) {
+      const f = entries.get(id);
+      if (!f) continue;
+      b += f.size;
+      if (f.deleted) d++;
+    }
+    return { files: list, bytes: b, deleted: d };
+  }, [children, entries, entry.id, rev]);
   const total = totals.get(entry.id) ?? 0;
   const sel = selected.get(entry.id) ?? 0;
-  const bytes = files.reduce((s, id) => s + (entries.get(id)?.size ?? 0), 0);
-  const deleted = files.filter((id) => entries.get(id)?.deleted).length;
   return (
     <div className="flex flex-col gap-4">
       <Facts
@@ -197,7 +220,7 @@ function FilePreview({ entry }: { entry: FsEntry }) {
       ) : payload.kind === "image" ? (
         <ImagePreview p={payload} />
       ) : payload.kind === "text" ? (
-        <TextPreview p={payload} />
+        <TextPreview p={payload} partial={entry.health === "partial"} />
       ) : payload.kind === "pdf" ? (
         <PdfPreview p={payload} />
       ) : payload.kind === "video" ? (

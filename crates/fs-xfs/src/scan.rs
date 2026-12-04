@@ -796,8 +796,10 @@ impl<'a> Recovery<'a> {
         let total_free: u64 = sb.fdblocks.saturating_mul(bs);
         let mut buf = vec![0u8; SWEEP_WINDOW as usize];
         let mut dbuf = vec![0u8; dbs];
+        const MAX_SWEPT_INODES: usize = 250_000;
+        const MAX_SWEPT_DIRS: usize = 50_000;
         let mut found_inodes: Vec<(u64, Vec<u8>)> = Vec::new();
-        for agno in 0..sb.agcount {
+        'outer: for agno in 0..sb.agcount {
             let free = ag::free_extents(fs.dev(), &sb, agno)
                 .unwrap_or_else(|| vec![(0, sb.ag_length(agno))]);
             for (start, count) in free {
@@ -808,7 +810,7 @@ impl<'a> Recovery<'a> {
                     if let Some(l) = limit {
                         if self.swept_bytes >= l {
                             self.sweep_truncated = true;
-                            break;
+                            break 'outer;
                         }
                     }
                     let nblocks = (end - agbno).min(SWEEP_WINDOW / bs);
@@ -827,6 +829,9 @@ impl<'a> Recovery<'a> {
                             continue;
                         };
                         if dir::is_data_block(blk, &sb) {
+                            if self.swept_dirs.len() >= MAX_SWEPT_DIRS {
+                                continue;
+                            }
                             let full = if dbs as u64 <= bs {
                                 Some(blk)
                             } else if fs.dev().read_exact_at(off + b * bs, &mut dbuf).is_ok() {
@@ -840,6 +845,9 @@ impl<'a> Recovery<'a> {
                             }
                             continue;
                         }
+                        if found_inodes.len() >= MAX_SWEPT_INODES {
+                            continue;
+                        }
                         for slot in 0..usize::from(sb.inopblock) {
                             let s = slot * isize;
                             let Some(raw) = blk.get(s..s + isize) else {
@@ -851,6 +859,9 @@ impl<'a> Recovery<'a> {
                             let agino = ((agbno + b) << sb.inopblog) | slot as u64;
                             let ino = sb.make_ino(agno, agino as u32);
                             found_inodes.push((ino, raw.to_vec()));
+                            if found_inodes.len() >= MAX_SWEPT_INODES {
+                                break;
+                            }
                         }
                     }
                     self.swept_bytes += nblocks * bs;
@@ -1237,7 +1248,13 @@ fn emit_recovered(
         }
     }
     // Parents before children.
-    out.sort_by_key(|e| (e.path.matches('/').count(), e.path.clone()));
+    out.sort_unstable_by(|a, b| {
+        a.path
+            .matches('/')
+            .count()
+            .cmp(&b.path.matches('/').count())
+            .then_with(|| a.path.cmp(&b.path))
+    });
     for e in out {
         em.push(e, opts)?;
     }

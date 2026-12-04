@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, FolderOpen, OctagonAlert, AlertTriangle } from "lucide-react";
+import { CheckCircle2, FolderOpen, OctagonAlert, AlertTriangle, ShieldAlert } from "lucide-react";
 import { bridge, type DestinationCheck, type ImagingProgress, type Unsubscribe } from "@/api/bridge";
 import { DeviceIcon } from "@/components/common";
 import { Button, Callout, Modal, ProgressBar, Segmented, Spinner, Switch, cx } from "@/components/ui";
@@ -27,6 +27,7 @@ export function ImagerModal() {
   const [dest, setDest] = useState<DestinationCheck | null>(null);
   const [progress, setProgress] = useState<ImagingProgress | null>(null);
   const [busy, setBusy] = useState(false);
+  const [openingImage, setOpeningImage] = useState(false);
   const unsub = useRef<Unsubscribe | null>(null);
 
   useEffect(() => {
@@ -34,6 +35,7 @@ export function ImagerModal() {
     setDeviceId(preset ?? null);
     setDest(null);
     setProgress(null);
+    setOpeningImage(false);
     return () => {
       unsub.current?.();
       unsub.current = null;
@@ -43,7 +45,7 @@ export function ImagerModal() {
   const device = devices.find((d) => d.id === deviceId);
   const ext = format === "dmg" ? "dmg" : "img";
   const noSpace = !!device && dest?.freeBytes != null && dest.freeBytes < device.size;
-  const blocked = !device || !dest || dest.sameDevice || noSpace;
+  const blocked = !device || !dest || dest.sameDevice || !dest.writable || noSpace;
 
   const chooseDest = async () => {
     if (!device) return;
@@ -56,21 +58,31 @@ export function ImagerModal() {
   };
 
   const start = async () => {
-    if (blocked || !device || !dest) return;
+    if (blocked || !device || !dest || busy) return;
     setBusy(true);
     try {
       const jobId = await bridge().createDiskImage({ deviceId: device.id, partitionId: null, destination: dest.path, format, skipBadSectors: skipBad, readRetries: Number(retries) });
-      unsub.current = await bridge().onImagingProgress(jobId, setProgress);
-      setProgress({ jobId, state: "running", bytesDone: 0, bytesTotal: device.size, throughput: 0, badSectors: 0, outputPath: dest.path });
+      unsub.current?.();
+      unsub.current = await bridge().onImagingProgress(jobId, (next) => {
+        setProgress((prev) => {
+          if (prev && prev.jobId === next.jobId && prev.state !== "running" && next.state === "running") {
+            return prev;
+          }
+          return next;
+        });
+      });
+      const initial: ImagingProgress = { jobId, state: "running", bytesDone: 0, bytesTotal: device.size, throughput: 0, badSectors: 0, outputPath: dest.path };
+      setProgress((prev) => prev ?? initial);
     } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error");
+      useApp.getState().handleActionError(err, () => void start());
     } finally {
       setBusy(false);
     }
   };
 
   const scanImage = async () => {
-    if (!progress) return;
+    if (!progress || openingImage) return;
+    setOpeningImage(true);
     try {
       const img = await bridge().openDiskImage(progress.outputPath);
       setOpen(false);
@@ -78,11 +90,16 @@ export function ImagerModal() {
       if (img) await startScan(img.id, img.partitions[0]?.id ?? null, "quick");
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setOpeningImage(false);
     }
   };
 
   const running = progress?.state === "running";
   const done = progress?.state === "done";
+  const failed = progress?.state === "failed";
+  const cancelled = progress?.state === "cancelled";
+  const finished = !!progress && !running;
 
   return (
     <Modal
@@ -90,21 +107,27 @@ export function ImagerModal() {
       onClose={() => !running && setOpen(false)}
       dismissable={!running}
       width={540}
-      title={done ? "Disk image saved" : running ? "Creating disk image…" : "Create disk image"}
-      icon={done ? <CheckCircle2 size={16} className="text-intact" /> : undefined}
+      title={done ? "Disk image saved" : failed ? "Disk image failed" : cancelled ? "Disk image stopped" : running ? "Creating disk image…" : "Create disk image"}
+      icon={done ? <CheckCircle2 size={16} className="text-intact" /> : failed ? <OctagonAlert size={16} className="text-overwritten" /> : undefined}
       footer={
         done ? (
           <>
             <Button onClick={() => setOpen(false)}>Close</Button>
-            <Button variant="primary" onClick={() => void scanImage()}>
+            <Button variant="primary" disabled={openingImage} onClick={() => void scanImage()} icon={openingImage ? <Spinner size={13} /> : undefined}>
               Scan this image
             </Button>
           </>
+        ) : finished ? (
+          <Button variant="primary" onClick={() => setOpen(false)}>
+            Close
+          </Button>
         ) : running ? (
           <Button
             onClick={() => {
-              void bridge().cancelImaging(progress.jobId);
-              setProgress({ ...progress, state: "cancelled" });
+              void bridge()
+                .cancelImaging(progress.jobId)
+                .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
+              setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
             }}
           >
             Stop
@@ -123,7 +146,7 @@ export function ImagerModal() {
     >
       {progress ? (
         <div className="flex flex-col gap-3 py-1">
-          <ProgressBar value={progress.bytesTotal ? progress.bytesDone / progress.bytesTotal : 0} tone={done ? "intact" : "accent"} />
+          <ProgressBar value={progress.bytesTotal ? progress.bytesDone / progress.bytesTotal : 0} tone={done ? "intact" : failed ? "overwritten" : "accent"} />
           <div className="flex flex-wrap justify-between gap-2 font-mono text-[11.5px] text-muted">
             <span>
               {formatBytes(progress.bytesDone)} of {formatBytes(progress.bytesTotal)}
@@ -139,7 +162,12 @@ export function ImagerModal() {
           <div className="truncate font-mono text-[11.5px] text-subtle" data-selectable>
             {progress.outputPath}
           </div>
-          {progress.state === "cancelled" && <p className="text-[12.5px] text-muted">Stopped. The partial image is incomplete; delete it or start again.</p>}
+          {failed && (
+            <Callout tone="danger" icon={<OctagonAlert size={16} />} title="Imaging stopped by an error">
+              {progress.error || "The drive stopped responding or the destination couldn't be written."}
+            </Callout>
+          )}
+          {cancelled && <p className="text-[12.5px] text-muted">Stopped. The partial image is incomplete; delete it or start again.</p>}
         </div>
       ) : (
         <div className="flex flex-col gap-5">
@@ -209,6 +237,11 @@ export function ImagerModal() {
             {dest?.sameDevice && (
               <Callout tone="danger" icon={<OctagonAlert size={16} />} title="Choose a different drive">
                 An image can't be saved onto the drive it's copying.
+              </Callout>
+            )}
+            {dest && !dest.writable && (
+              <Callout tone="danger" icon={<ShieldAlert size={16} />} title="Folder isn't writable">
+                Choose another location or check permissions.
               </Callout>
             )}
             {noSpace && device && (

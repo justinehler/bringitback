@@ -41,6 +41,10 @@ pub enum BusType {
     Unknown,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// A partition as reported by the operating system (not parsed by BringItBack).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DevicePartition {
@@ -54,12 +58,22 @@ pub struct DevicePartition {
     pub offset_bytes: u64,
     /// Partition size in bytes.
     pub size_bytes: u64,
+    /// Bytes currently used on this volume, if reported by the OS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
     /// Volume label, if known.
     pub label: Option<String>,
     /// File system type reported by the OS (e.g. `apfs`, `ntfs`, `ext4`), if known.
     pub fs_type: Option<String>,
     /// Current mount point, if mounted.
     pub mount_point: Option<String>,
+    /// `true` for OS-internal, firmware, EFI, recovery or swap partitions that are
+    /// hidden behind a secondary toggle in the UI by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_system: bool,
+    /// `true` when the OS reports the volume as encrypted (FileVault, BitLocker, LUKS).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_encrypted: bool,
 }
 
 /// Metadata about one recoverable source: a physical disk, a partition or an image file.
@@ -146,6 +160,7 @@ mod tests {
                 label: Some("EFI".into()),
                 fs_type: Some("msdos".into()),
                 mount_point: None,
+                ..DevicePartition::default()
             }],
         };
         let json = serde_json::to_string(&d).unwrap();

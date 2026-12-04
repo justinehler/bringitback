@@ -68,6 +68,11 @@ pub async fn open_disk_image(state: State<'_, Backend>, path: String) -> BridgeR
     blocking(&state, move |b| b.open_disk_image(&path)).await
 }
 
+#[tauri::command]
+pub async fn open_full_disk_access_settings() -> BridgeResult<()> {
+    crate::elevation::open_full_disk_access_settings()
+}
+
 /* ------------------------------- scanning ------------------------------- */
 
 #[tauri::command]
@@ -94,6 +99,11 @@ pub async fn cancel_scan(state: State<'_, Backend>, session_id: String) -> Bridg
 }
 
 #[tauri::command]
+pub async fn close_session(state: State<'_, Backend>, session_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.close_session(&session_id)).await
+}
+
+#[tauri::command]
 pub async fn save_session(
     state: State<'_, Backend>,
     session_id: String,
@@ -113,6 +123,19 @@ pub async fn get_entries(
     session_id: String,
 ) -> BridgeResult<Vec<FsEntry>> {
     blocking(&state, move |b| b.get_entries(&session_id)).await
+}
+
+#[tauri::command]
+pub async fn get_entries_page(
+    state: State<'_, Backend>,
+    session_id: String,
+    after_id: i64,
+    limit: u32,
+) -> BridgeResult<EntriesPage> {
+    blocking(&state, move |b| {
+        b.get_entries_page(&session_id, after_id, limit)
+    })
+    .await
 }
 
 #[tauri::command]

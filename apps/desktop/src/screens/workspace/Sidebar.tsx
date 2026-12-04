@@ -1,9 +1,9 @@
-import { memo, useEffect, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Archive, ChevronRight, FileText, Files, Film, FolderSearch, History, Image as ImageIcon, Layers, Music2, Trash2 } from "lucide-react";
 import { Checkbox, cx } from "@/components/ui";
 import { EntryIcon } from "@/components/common";
 import { formatCount } from "@/lib/format";
-import { descendantFiles, roots, useFolderSelection, useViewCounts } from "@/state/derived";
+import { descendantFiles, NAME_COLLATOR, roots, useFolderSelection, useViewCounts } from "@/state/derived";
 import { useApp, type SmartView } from "@/state/store";
 
 const sameView = (a: SmartView | null, b: SmartView) => {
@@ -145,16 +145,36 @@ function NavItem({ active, onClick, icon, label, count, indent, trailing }: { ac
   );
 }
 
+const MAX_TREE_DEPTH = 64;
+const SUBFOLDER_PAGE_SIZE = 200;
+
 function FolderTree() {
   const entries = useApp((s) => s.entries);
   const children = useApp((s) => s.children);
-  useApp((s) => s.rev);
+  const folderId = useApp((s) => s.folderId);
+  const rev = useApp((s) => s.rev);
   const { root } = roots(entries, children);
   const { totals, selected } = useFolderSelection();
+
+  // Compute the active folder's ancestor chain once per navigation instead of per TreeNode.
+  const activeAncestors = useMemo(() => {
+    void rev;
+    const set = new Set<string>();
+    let cur = folderId ? entries.get(folderId)?.parentId ?? null : null;
+    let guard = 0;
+    while (cur && guard < MAX_TREE_DEPTH) {
+      if (set.has(cur)) break;
+      set.add(cur);
+      cur = entries.get(cur)?.parentId ?? null;
+      guard++;
+    }
+    return set;
+  }, [folderId, entries, rev]);
+
   if (!root) return <div className="px-2 py-1.5 text-[12px] text-subtle">Scanning folders…</div>;
   return (
     <div role="tree" aria-label="Folders" className="flex flex-col gap-px">
-      <TreeNode id={root.id} depth={0} totals={totals} selected={selected} label="Root" defaultOpen />
+      <TreeNode id={root.id} depth={0} totals={totals} selected={selected} activeAncestors={activeAncestors} label="Root" defaultOpen />
     </div>
   );
 }
@@ -164,6 +184,7 @@ const TreeNode = memo(function TreeNode({
   depth,
   totals,
   selected,
+  activeAncestors,
   label,
   defaultOpen,
 }: {
@@ -171,42 +192,49 @@ const TreeNode = memo(function TreeNode({
   depth: number;
   totals: Map<string, number>;
   selected: Map<string, number>;
+  activeAncestors: Set<string>;
   label?: string;
   defaultOpen?: boolean;
 }) {
   const entry = useApp((s) => s.entries.get(id));
   const children = useApp((s) => s.children);
   const entries = useApp((s) => s.entries);
+  const entryMeta = useApp((s) => s.entryMeta);
   const folderId = useApp((s) => s.folderId);
   const openFolder = useApp((s) => s.openFolder);
   const toggleSelect = useApp((s) => s.toggleSelect);
   const [open, setOpen] = useState(!!defaultOpen || depth < 1);
-  const isAncestor = useApp((s) => {
-    let cur = s.folderId ? s.entries.get(s.folderId)?.parentId : null;
-    while (cur) {
-      if (cur === id) return true;
-      cur = s.entries.get(cur)?.parentId ?? null;
-    }
-    return false;
-  });
+  const [visibleLimit, setVisibleLimit] = useState(SUBFOLDER_PAGE_SIZE);
+  const isAncestor = activeAncestors.has(id);
+
   useEffect(() => {
     if (isAncestor) setOpen(true);
   }, [isAncestor]);
-  if (!entry) return null;
-  const subfolders = (children.get(id) ?? [])
+
+  if (!entry || depth >= MAX_TREE_DEPTH) return null;
+  const rawSubs = (children.get(id) ?? [])
     .map((c) => entries.get(c)!)
-    .filter((e) => e && e.kind === "folder")
-    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    .filter((e) => e && e.kind === "folder");
+  const subfolders =
+    rawSubs.length <= 2000
+      ? rawSubs.sort((a, b) => NAME_COLLATOR.compare(a.name, b.name))
+      : rawSubs.sort((a, b) => {
+          const ka = entryMeta.get(a.id)?.nameKey ?? a.name.toLowerCase();
+          const kb = entryMeta.get(b.id)?.nameKey ?? b.name.toLowerCase();
+          return ka < kb ? -1 : ka > kb ? 1 : 0;
+        });
   const total = totals.get(id) ?? 0;
   const sel = selected.get(id) ?? 0;
   const active = folderId === id;
+  const shown = open ? subfolders.slice(0, visibleLimit) : [];
+  const hiddenCount = open ? Math.max(0, subfolders.length - shown.length) : 0;
 
   return (
     <div role="treeitem" aria-expanded={subfolders.length ? open : undefined} aria-selected={active}>
       <div
         onClick={() => openFolder(id)}
         className={cx("group flex h-7 cursor-default items-center gap-1.5 rounded-[7px] pr-2 text-[13px] transition-colors", active ? "bg-accent-soft text-fg" : "text-muted hover:bg-hover hover:text-fg")}
-        style={{ paddingLeft: 4 + depth * 14 }}
+        style={{ paddingLeft: 4 + Math.min(depth, 16) * 14 }}
       >
         <button
           type="button"
@@ -233,7 +261,20 @@ const TreeNode = memo(function TreeNode({
         </span>
         <span className="tnum font-mono text-[10.5px] text-subtle">{total > 0 ? formatCount(total) : ""}</span>
       </div>
-      {open && subfolders.map((f) => <TreeNode key={f.id} id={f.id} depth={depth + 1} totals={totals} selected={selected} />)}
+      {open &&
+        shown.map((f) => (
+          <TreeNode key={f.id} id={f.id} depth={depth + 1} totals={totals} selected={selected} activeAncestors={activeAncestors} />
+        ))}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          onClick={() => setVisibleLimit((l) => l + SUBFOLDER_PAGE_SIZE)}
+          className="flex h-6 w-full items-center rounded-[6px] text-left text-[11.5px] text-subtle hover:bg-hover hover:text-fg"
+          style={{ paddingLeft: 26 + Math.min(depth + 1, 16) * 14 }}
+        >
+          Show {formatCount(Math.min(hiddenCount, SUBFOLDER_PAGE_SIZE))} more ({formatCount(hiddenCount)} remaining)
+        </button>
+      )}
     </div>
   );
 });

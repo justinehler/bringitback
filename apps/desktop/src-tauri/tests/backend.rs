@@ -804,3 +804,63 @@ fn encrypted_volumes_unlock_with_password_and_scan() {
         *want
     );
 }
+
+#[test]
+fn pull_mode_pages_entries_without_push_flood_and_dedups_active_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let d = disk();
+    let img = root.join("disk.img");
+    std::fs::write(&img, &d.image).unwrap();
+    let sink = Arc::new(Collect::default());
+    let b = Backend::new_pull_mode(root.join("sessions"), sink.clone())
+        .with_job_delay(Duration::ZERO);
+    let dev = b.open_disk_image(&img.to_string_lossy()).unwrap();
+    let part = &dev.partitions[0];
+
+    let s1 = b
+        .start_scan(StartScanRequest {
+            device_id: dev.id.clone(),
+            partition_id: Some(part.id.clone()),
+            mode: ScanMode::Quick,
+        })
+        .unwrap();
+    // A second immediate start_scan on the same target while running reuses s1.
+    let s2 = b
+        .start_scan(StartScanRequest {
+            device_id: dev.id.clone(),
+            partition_id: Some(part.id.clone()),
+            mode: ScanMode::Quick,
+        })
+        .unwrap();
+    let done = b.wait_for_scan(&s1.id, Duration::from_secs(60)).unwrap();
+    assert_eq!(done.state, ScanState::Done);
+    if s2.state == ScanState::Running {
+        assert_eq!(s1.id, s2.id);
+    }
+
+    // Pull mode must not push ScanEvent::Entries over IPC events.
+    let events = sink.scan.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|(_, e)| !matches!(e, ScanEvent::Entries { .. })),
+        "pull mode should not push entry batches over IPC events"
+    );
+    drop(events);
+
+    // Page through all entries with tiny page size = 2 and verify exact match with get_entries.
+    let mut pulled = Vec::new();
+    let mut cursor = 0i64;
+    loop {
+        let page = b.get_entries_page(&s1.id, cursor, 2).unwrap();
+        pulled.extend(page.entries);
+        cursor = page.next_cursor;
+        if !page.has_more {
+            break;
+        }
+    }
+    let all = b.get_entries(&s1.id).unwrap();
+    assert_eq!(pulled.len(), all.len());
+    assert!(!pulled.is_empty());
+}

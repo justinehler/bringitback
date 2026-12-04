@@ -274,6 +274,7 @@ struct RunState<'a> {
     session: &'a mut ScanSession,
     emit: &'a mut dyn FnMut(EngineEvent),
     bitmap: Option<Box<dyn AllocationBitmap>>,
+    track_extents: bool,
     index: ExtentIndex,
     pending: Vec<ExtentRange>,
     hits: Vec<CarvedFile>,
@@ -343,13 +344,17 @@ impl RunState<'_> {
                             e.health = score_extents(b.as_ref(), &e.extents);
                         }
                     }
-                    self.pending.extend(
-                        e.extents
-                            .iter()
-                            .filter_map(|x| Some(ExtentRange::new(x.phys_offset?, x.len))),
-                    );
+                    if self.track_extents {
+                        self.pending.extend(
+                            e.extents
+                                .iter()
+                                .filter_map(|x| Some(ExtentRange::new(x.phys_offset?, x.len))),
+                        );
+                    }
                 }
-                self.merge_pending(false);
+                if self.track_extents {
+                    self.merge_pending(false);
+                }
                 let stored = self.session.insert_fs_entries(&batch)?;
                 self.entries += stored.len() as u64;
                 self.deleted += stored.iter().filter(|e| e.deleted).count() as u64;
@@ -613,6 +618,7 @@ impl Scanner {
             session,
             emit,
             bitmap,
+            track_extents: want_carve || resumed,
             index: ExtentIndex::default(),
             pending: Vec::new(),
             hits: Vec::new(),

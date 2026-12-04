@@ -456,10 +456,20 @@ impl<'a> Walker<'a> {
             return None;
         }
         let low = e.first_cluster & 0xFFFF;
-        (1..=(geo.max_cluster() >> 16)).find_map(|hi| {
+        // Cap probes so a huge FAT32 volume with many deleted directories can't
+        // trigger thousands of uncancellable random seeks per directory.
+        const MAX_HIGH_WORD_PROBES: u32 = 512;
+        let max_hi = (geo.max_cluster() >> 16).min(MAX_HIGH_WORD_PROBES);
+        for hi in 1..=max_hi {
+            if self.opts.is_cancelled() {
+                return None;
+            }
             let c = (hi << 16) | low;
-            read_dot(c).filter(|d| d.self_cluster == c).map(|_| c)
-        })
+            if read_dot(c).is_some_and(|d| d.self_cluster == c) {
+                return Some(c);
+            }
+        }
+        None
     }
 
     fn process_fat(&mut self, task: &DirTask) -> Vec<DirTask> {

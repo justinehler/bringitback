@@ -275,6 +275,8 @@ pub struct ScanSession {
     pub active_checkpoint: Option<u64>,
     pub carved: CarvedSummary,
     pub saved_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub map: SectorMap,
 }
 
@@ -696,6 +698,8 @@ pub struct ImagingProgress {
     pub throughput: f64,
     pub bad_sectors: u64,
     pub output_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Unlock secrets are never logged or serialized back out (`Debug` is redacted).
@@ -744,4 +748,13 @@ pub enum ScanEvent {
         session_id: String,
         entries: Vec<FsEntry>,
     },
+}
+
+/// One cursor-paged slice of scan entries returned by `get_entries_page`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntriesPage {
+    pub entries: Vec<FsEntry>,
+    pub next_cursor: i64,
+    pub has_more: bool,
 }

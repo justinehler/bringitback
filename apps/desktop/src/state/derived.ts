@@ -1,9 +1,15 @@
 import { useMemo } from "react";
 import type { FsEntry } from "@/api/bridge";
-import { useApp, type Filters, type SmartView, type SortKey } from "./store";
+import { useApp, type EntryMeta, type Filters, type SmartView, type SortKey, type ViewCounts } from "./store";
+
+export type { ViewCounts };
 
 type Children = Map<string | null, string[]>;
 type Entries = Map<string, FsEntry>;
+
+export const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const NATURAL_SORT_LIMIT = 5_000;
+const EMPTY_SELECTION_MAP = new Map<string, number>();
 
 export function roots(entries: Entries, children: Children) {
   const top = (children.get(null) ?? []).map((id) => entries.get(id)!).filter(Boolean);
@@ -14,25 +20,63 @@ export function roots(entries: Entries, children: Children) {
 
 export function descendantFiles(children: Children, entries: Entries, id: string): string[] {
   const out: string[] = [];
+  const visited = new Set<string>([id]);
   const stack = [id];
   while (stack.length) {
     const cur = stack.pop()!;
     for (const c of children.get(cur) ?? []) {
       const e = entries.get(c);
       if (!e) continue;
-      if (e.kind === "folder") stack.push(c);
-      else out.push(c);
+      if (e.kind === "folder") {
+        if (!visited.has(c)) {
+          visited.add(c);
+          stack.push(c);
+        }
+      } else {
+        out.push(c);
+      }
     }
   }
   return out;
 }
 
+function hasMatchingDescendant(
+  children: Children,
+  entries: Entries,
+  entryMeta: Map<string, EntryMeta>,
+  id: string,
+  f: Filters,
+  text: string,
+  cutoffMs: number,
+): boolean {
+  const visited = new Set<string>([id]);
+  const stack = [id];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    for (const c of children.get(cur) ?? []) {
+      const e = entries.get(c);
+      if (!e) continue;
+      if (e.kind === "folder") {
+        if (!visited.has(c)) {
+          visited.add(c);
+          stack.push(c);
+        }
+      } else if (matches(e, entryMeta.get(c), f, text, cutoffMs)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function pathOf(entries: Entries, id: string | null): FsEntry[] {
   const out: FsEntry[] = [];
   let cur = id ? entries.get(id) : undefined;
-  while (cur) {
+  let guard = 0;
+  while (cur && guard < 128) {
     out.unshift(cur);
     cur = cur.parentId ? entries.get(cur.parentId) : undefined;
+    guard++;
   }
   return out;
 }
@@ -55,7 +99,7 @@ export function entryExt(name: string): string {
   return idx > 0 && idx < name.length - 1 ? name.slice(idx + 1).toLowerCase() : "";
 }
 
-function matches(e: FsEntry, f: Filters, text: string, nowMs: number): boolean {
+function matches(e: FsEntry, meta: EntryMeta | undefined, f: Filters, text: string, cutoffMs: number): boolean {
   if (f.deletedOnly && !e.deleted) return false;
   if (f.hideOverwritten && e.health === "overwritten") return false;
   if (f.sizeRange !== "all") {
@@ -65,20 +109,18 @@ function matches(e: FsEntry, f: Filters, text: string, nowMs: number): boolean {
     if (f.sizeRange === "gt100m" && e.size < 100 * MB) return false;
     if (f.sizeRange === "gt1g" && e.size < GB) return false;
   }
-  if (f.dateRange !== "all") {
-    const ts = e.modified ? Date.parse(e.modified) : 0;
-    const cutoff =
-      f.dateRange === "24h"
-        ? nowMs - DAY_MS
-        : f.dateRange === "7d"
-          ? nowMs - 7 * DAY_MS
-          : f.dateRange === "30d"
-            ? nowMs - 30 * DAY_MS
-            : nowMs - 365 * DAY_MS;
-    if (!ts || ts < cutoff) return false;
+  if (cutoffMs > 0) {
+    const ts = meta ? meta.modMs : e.modified ? Date.parse(e.modified) : 0;
+    if (!ts || ts < cutoffMs) return false;
   }
-  if (f.ext !== "all" && entryExt(e.name) !== f.ext) return false;
-  if (text && !e.name.toLowerCase().includes(text)) return false;
+  if (f.ext !== "all") {
+    const ext = meta ? meta.ext : entryExt(e.name);
+    if (ext !== f.ext) return false;
+  }
+  if (text) {
+    const nameKey = meta ? meta.nameKey : e.name.toLowerCase();
+    if (!nameKey.includes(text)) return false;
+  }
   return true;
 }
 
@@ -106,28 +148,29 @@ export const filtersActive = (f: Filters) =>
 
 export function useAvailableExtensions(): Array<{ ext: string; count: number }> {
   const rev = useApp((s) => s.rev);
-  const entries = useApp((s) => s.entries);
+  const extCounts = useApp((s) => s.extCounts);
   return useMemo(() => {
     void rev;
-    const map = new Map<string, number>();
-    for (const e of entries.values()) {
-      if (e.kind !== "file") continue;
-      const ext = entryExt(e.name);
-      if (ext) map.set(ext, (map.get(ext) ?? 0) + 1);
-    }
-    return [...map.entries()]
+    return [...extCounts.entries()]
       .map(([ext, count]) => ({ ext, count }))
-      .sort((a, b) => b.count - a.count || a.ext.localeCompare(b.ext))
+      .sort((a, b) => b.count - a.count || (a.ext < b.ext ? -1 : a.ext > b.ext ? 1 : 0))
       .slice(0, 24);
-  }, [rev, entries]);
+  }, [rev, extCounts]);
 }
 
-function compare(key: SortKey, dir: 1 | -1) {
+function fastNameCmp(a: FsEntry, b: FsEntry, entryMeta: Map<string, EntryMeta>, natural: boolean): number {
+  if (natural) return NAME_COLLATOR.compare(a.name, b.name);
+  const ka = entryMeta.get(a.id)?.nameKey ?? a.name.toLowerCase();
+  const kb = entryMeta.get(b.id)?.nameKey ?? b.name.toLowerCase();
+  return ka < kb ? -1 : ka > kb ? 1 : 0;
+}
+
+function compare(key: SortKey, dir: 1 | -1, entryMeta: Map<string, EntryMeta>, natural: boolean) {
   return (a: FsEntry, b: FsEntry) => {
     let d = 0;
     switch (key) {
       case "name":
-        d = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+        d = fastNameCmp(a, b, entryMeta, natural);
         break;
       case "health":
         d = HEALTH_RANK[a.health] - HEALTH_RANK[b.health];
@@ -135,14 +178,17 @@ function compare(key: SortKey, dir: 1 | -1) {
       case "size":
         d = a.size - b.size;
         break;
-      case "modified":
-        d = (a.modified ? Date.parse(a.modified) : 0) - (b.modified ? Date.parse(b.modified) : 0);
+      case "modified": {
+        const ma = entryMeta.get(a.id)?.modMs ?? (a.modified ? Date.parse(a.modified) : 0);
+        const mb = entryMeta.get(b.id)?.modMs ?? (b.modified ? Date.parse(b.modified) : 0);
+        d = ma - mb;
         break;
+      }
       case "source":
         d = SOURCE_RANK[a.source.tier] - SOURCE_RANK[b.source.tier];
         break;
     }
-    if (d === 0 && key !== "name") d = a.name.localeCompare(b.name, undefined, { numeric: true });
+    if (d === 0 && key !== "name") d = fastNameCmp(a, b, entryMeta, natural);
     return d * dir;
   };
 }
@@ -159,111 +205,102 @@ export function useListing(): ListingResult {
   const rev = useApp((s) => s.rev);
   const entries = useApp((s) => s.entries);
   const children = useApp((s) => s.children);
+  const entryMeta = useApp((s) => s.entryMeta);
   const view = useApp((s) => s.view);
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
   const sort = useApp((s) => s.sort);
 
   return useMemo(() => {
+    void rev;
     const text = filters.text.trim().toLowerCase();
     const nowMs = Date.now();
-    const cmp = compare(sort.key, sort.dir);
+    const cutoffMs =
+      filters.dateRange === "all"
+        ? 0
+        : filters.dateRange === "24h"
+          ? nowMs - DAY_MS
+          : filters.dateRange === "7d"
+            ? nowMs - 7 * DAY_MS
+            : filters.dateRange === "30d"
+              ? nowMs - 30 * DAY_MS
+              : nowMs - 365 * DAY_MS;
+
     const { lost } = roots(entries, children);
     const listFolder = (fid: string): ListingResult => {
       const kids = (children.get(fid) ?? []).map((id) => entries.get(id)!).filter(Boolean);
       const active = filtersActive(filters);
-      const folders = kids.filter((k) => k.kind === "folder" && (!active || descendantFiles(children, entries, k.id).some((d) => matches(entries.get(d)!, filters, text, nowMs))));
-      const files = kids.filter((k) => k.kind === "file" && matches(k, filters, text, nowMs));
-      folders.sort(compare("name", sort.key === "name" ? sort.dir : 1));
-      files.sort(cmp);
+      const folders = kids.filter(
+        (k) =>
+          k.kind === "folder" &&
+          (!active || hasMatchingDescendant(children, entries, entryMeta, k.id, filters, text, cutoffMs)),
+      );
+      const files = kids.filter((k) => k.kind === "file" && matches(k, entryMeta.get(k.id), filters, text, cutoffMs));
+      const naturalFolders = folders.length <= NATURAL_SORT_LIMIT;
+      const naturalFiles = files.length <= NATURAL_SORT_LIMIT;
+      folders.sort(compare("name", sort.key === "name" ? sort.dir : 1, entryMeta, naturalFolders));
+      files.sort(compare(sort.key, sort.dir, entryMeta, naturalFiles));
       return { items: [...folders, ...files], mode: "folder", fileCount: files.length };
     };
-    void rev;
+
     if (folderId) return listFolder(folderId);
     const v = view ?? { kind: "all" as const };
     if (v.kind === "lost") return lost ? listFolder(lost.id) : { items: [], mode: "folder", fileCount: 0 };
-    const items: FsEntry[] = [];
-    for (const e of entries.values()) if (e.kind === "file" && inView(e, v) && matches(e, filters, text, nowMs)) items.push(e);
-    items.sort(cmp);
-    return { items, mode: "view", fileCount: items.length };
-  }, [rev, entries, children, view, folderId, filters, sort]);
-}
 
-export interface ViewCounts {
-  all: number;
-  deleted: number;
-  byCategory: Record<"photo" | "video" | "document" | "audio" | "archive", number>;
-  carved: number;
-  carvedBy: Record<"photo" | "video" | "document" | "archive" | "audio", number>;
-  checkpoints: number;
-  lost: number;
+    const items: FsEntry[] = [];
+    const active = filtersActive(filters);
+    for (const e of entries.values()) {
+      if (e.kind !== "file" || !inView(e, v)) continue;
+      if (active && !matches(e, entryMeta.get(e.id), filters, text, cutoffMs)) continue;
+      items.push(e);
+    }
+    const natural = items.length <= NATURAL_SORT_LIMIT;
+    items.sort(compare(sort.key, sort.dir, entryMeta, natural));
+    return { items, mode: "view", fileCount: items.length };
+  }, [rev, entries, children, entryMeta, view, folderId, filters, sort]);
 }
 
 export function useViewCounts(): ViewCounts {
   const rev = useApp((s) => s.rev);
-  const entries = useApp((s) => s.entries);
+  const viewCounts = useApp((s) => s.viewCounts);
   return useMemo(() => {
     void rev;
-    const c: ViewCounts = {
-      all: 0,
-      deleted: 0,
-      byCategory: { photo: 0, video: 0, document: 0, audio: 0, archive: 0 },
-      carved: 0,
-      carvedBy: { photo: 0, video: 0, document: 0, archive: 0, audio: 0 },
-      checkpoints: 0,
-      lost: 0,
+    return {
+      all: viewCounts.all,
+      deleted: viewCounts.deleted,
+      byCategory: { ...viewCounts.byCategory },
+      carved: viewCounts.carved,
+      carvedBy: { ...viewCounts.carvedBy },
+      checkpoints: viewCounts.checkpoints,
+      lost: viewCounts.lost,
     };
-    for (const e of entries.values()) {
-      if (e.kind !== "file") continue;
-      c.all++;
-      if (e.deleted) c.deleted++;
-      const cat = e.category === "text" || e.category === "code" ? "document" : e.category;
-      if (cat in c.byCategory) c.byCategory[cat as keyof ViewCounts["byCategory"]]++;
-      if (e.source.tier === "carved") {
-        c.carved++;
-        const k = e.category === "text" ? "document" : e.category;
-        if (k in c.carvedBy) c.carvedBy[k as keyof ViewCounts["carvedBy"]]++;
-      }
-      if (e.source.tier === "checkpoint" || e.source.tier === "snapshot") c.checkpoints++;
-      if (e.source.tier === "orphan") c.lost++;
-    }
-    return c;
-  }, [rev, entries]);
+  }, [rev, viewCounts]);
 }
 
 /** Per-folder file totals and selected counts, for tri-state folder checkboxes. */
 export function useFolderSelection() {
   const rev = useApp((s) => s.rev);
   const entries = useApp((s) => s.entries);
+  const folderTotals = useApp((s) => s.folderTotals);
   const selection = useApp((s) => s.selection);
 
-  const totals = useMemo(() => {
-    void rev;
-    const t = new Map<string, number>();
-    for (const e of entries.values()) {
-      if (e.kind !== "file") continue;
-      let p = e.parentId;
-      while (p) {
-        t.set(p, (t.get(p) ?? 0) + 1);
-        p = entries.get(p)?.parentId ?? null;
-      }
-    }
-    return t;
-  }, [rev, entries]);
-
   const selected = useMemo(() => {
+    void rev;
+    if (selection.size === 0) return EMPTY_SELECTION_MAP;
     const s = new Map<string, number>();
     for (const id of selection) {
       let p = entries.get(id)?.parentId ?? null;
-      while (p) {
+      let guard = 0;
+      while (p && guard < 128) {
         s.set(p, (s.get(p) ?? 0) + 1);
         p = entries.get(p)?.parentId ?? null;
+        guard++;
       }
     }
     return s;
   }, [selection, entries, rev]);
 
-  return { totals, selected };
+  return { totals: folderTotals, selected };
 }
 
 export function useSelectionSummary() {
@@ -275,6 +312,7 @@ export function useSelectionSummary() {
     let bytes = 0;
     let partial = 0;
     let overwritten = 0;
+    if (selection.size === 0) return { count: 0, bytes: 0, partial: 0, overwritten: 0 };
     for (const id of selection) {
       const e = entries.get(id);
       if (!e) continue;

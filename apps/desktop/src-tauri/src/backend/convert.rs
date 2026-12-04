@@ -246,7 +246,7 @@ pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> Dev
     let partitions = d
         .partitions
         .iter()
-        .map(|p| os_partition(d, p, is_system))
+        .map(|p| os_partition(d, p))
         .collect();
     let mut advisories = Vec::new();
     if let Some(h) = smart.filter(|h| h.recommend_image_first) {
@@ -287,32 +287,79 @@ pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> Dev
     }
 }
 
-fn os_partition(d: &DeviceDescriptor, p: &DevicePartition, system_disk: bool) -> PartitionInfo {
+fn is_hidden_system_partition(p: &DevicePartition) -> bool {
+    if p.is_system {
+        return true;
+    }
+    if let Some(m) = p.mount_point.as_deref() {
+        if m == "/boot"
+            || m == "/boot/efi"
+            || m == "/efi"
+            || m == "/Volumes/Recovery"
+            || (m.starts_with("/System/Volumes/")
+                && !m.eq_ignore_ascii_case("/System/Volumes/Data"))
+        {
+            return true;
+        }
+    }
+    if let Some(t) = p.fs_type.as_deref() {
+        let l = t.to_ascii_lowercase();
+        if l == "efi"
+            || l == "apple_apfs_isc"
+            || l == "apple_apfs_recovery"
+            || l == "apple_boot"
+            || l == "swap"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn os_partition(d: &DeviceDescriptor, p: &DevicePartition) -> PartitionInfo {
     let fs = p
         .fs_type
         .as_deref()
         .map(fs_from_os_name)
         .unwrap_or(FilesystemKind::Unknown);
-    let mut advisories = Vec::new();
-    if system_disk && p.mount_point.as_deref().is_some_and(is_system_mount) {
-        advisories.push(system_advisory());
-    }
-    let encryption = p.fs_type.as_deref().and_then(|t| {
-        let t = t.to_ascii_lowercase();
-        let kind = if t.contains("luks") {
-            Some(EncryptionKind::Luks)
-        } else if t.contains("bitlocker") {
-            Some(EncryptionKind::Bitlocker)
-        } else {
-            None
-        };
-        kind.map(|kind| EncryptionInfo {
-            kind,
-            locked: true,
-            accepts: vec![UnlockMethod::Password, UnlockMethod::RecoveryKey],
-            hint: None,
+    let encryption = p
+        .fs_type
+        .as_deref()
+        .and_then(|t| {
+            let t = t.to_ascii_lowercase();
+            let kind = if t.contains("luks") {
+                Some(EncryptionKind::Luks)
+            } else if t.contains("bitlocker") {
+                Some(EncryptionKind::Bitlocker)
+            } else if p.is_encrypted {
+                Some(match fs {
+                    FilesystemKind::Ntfs => EncryptionKind::Bitlocker,
+                    FilesystemKind::Ext4 | FilesystemKind::Btrfs | FilesystemKind::Xfs => {
+                        EncryptionKind::Luks
+                    }
+                    _ => EncryptionKind::Filevault,
+                })
+            } else {
+                None
+            };
+            kind.map(|kind| EncryptionInfo {
+                kind,
+                // Mounted encrypted volumes (e.g. macOS startup FileVault) stay scannable
+                // with a FileVault badge; unmounted encrypted volumes prompt to unlock first.
+                locked: p.mount_point.is_none(),
+                accepts: vec![UnlockMethod::Password, UnlockMethod::RecoveryKey],
+                hint: None,
+            })
         })
-    });
+        .or_else(|| {
+            p.is_encrypted.then(|| EncryptionInfo {
+                kind: EncryptionKind::Filevault,
+                locked: p.mount_point.is_none(),
+                accepts: vec![UnlockMethod::Password, UnlockMethod::RecoveryKey],
+                hint: None,
+            })
+        });
+    let role = is_hidden_system_partition(p).then(|| "System".to_string());
     PartitionInfo {
         id: partition_id(&d.id, Some(p.index)),
         device_id: d.id.clone(),
@@ -324,13 +371,13 @@ fn os_partition(d: &DeviceDescriptor, p: &DevicePartition, system_disk: bool) ->
         node: p.path.clone().unwrap_or_else(|| p.id.clone()),
         fs,
         size: p.size_bytes,
-        used: None,
+        used: p.used_bytes,
         offset: p.offset_bytes,
         mount_point: p.mount_point.clone(),
         container_id: None,
-        role: None,
+        role,
         encryption,
-        advisories,
+        advisories: Vec::new(),
     }
 }
 

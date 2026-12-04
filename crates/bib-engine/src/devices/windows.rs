@@ -149,17 +149,29 @@ pub(crate) fn parse(json: &[u8]) -> Vec<DeviceDescriptor> {
         let index = num(p, "PartitionNumber").unwrap_or(0);
         let letter = drive_letter(p);
         let vol = letter.and_then(|l| volumes.get(&l));
+        let ptype = text(p, "Type");
+        let is_system = letter.is_none()
+            && ptype.is_some_and(|t| {
+                let l = t.to_ascii_lowercase();
+                l.contains("system")
+                    || l.contains("reserved")
+                    || l.contains("recovery")
+                    || l.contains("efi")
+            });
         parts.entry(disk).or_default().push(DevicePartition {
             id: format!("Disk {disk} Partition {index}"),
             path: letter.map(|l| format!("\\\\.\\{l}:")),
             index: u32::try_from(index).unwrap_or(0),
             offset_bytes: num(p, "Offset").unwrap_or(0),
             size_bytes: num(p, "Size").unwrap_or(0),
+            used_bytes: None,
             label: vol.and_then(|v| v.0.clone()),
             fs_type: vol
                 .and_then(|v| v.1.clone())
-                .or_else(|| text(p, "Type").map(str::to_string)),
+                .or_else(|| ptype.map(str::to_string)),
             mount_point: letter.map(|l| format!("{l}:\\")),
+            is_system,
+            is_encrypted: false,
         });
     }
     let mut out: Vec<DeviceDescriptor> = items(root.get("disks"))
@@ -189,7 +201,11 @@ pub(crate) fn parse(json: &[u8]) -> Vec<DeviceDescriptor> {
             })
         })
         .collect();
-    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.sort_by_key(|d| {
+        d.id.strip_prefix("PhysicalDrive")
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    });
     out
 }
 

@@ -512,15 +512,27 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Runs `program args...` without a shell; returns stdout if the program started and
 /// finished within the timeout (whatever its exit code).
-fn run_tool(program: &str, args: &[&str]) -> Option<Vec<u8>> {
-    let mut child = Command::new(program)
+enum ToolRun {
+    NotFound,
+    Output(Vec<u8>),
+    Failed,
+}
+
+fn run_tool_checked(program: &str, args: &[&str]) -> ToolRun {
+    let mut child = match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ToolRun::NotFound,
+        Err(_) => return ToolRun::Failed,
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        return ToolRun::Failed;
+    };
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
         let _ = stdout.by_ref().take(16 << 20).read_to_end(&mut out);
@@ -534,11 +546,22 @@ fn run_tool(program: &str, args: &[&str]) -> Option<Vec<u8>> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return ToolRun::Failed;
             }
         }
     }
-    reader.join().ok()
+    match reader.join() {
+        Ok(out) => ToolRun::Output(out),
+        Err(_) => ToolRun::Failed,
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn run_tool(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    match run_tool_checked(program, args) {
+        ToolRun::Output(out) => Some(out),
+        ToolRun::NotFound | ToolRun::Failed => None,
+    }
 }
 
 fn smartctl_candidates() -> Vec<String> {
@@ -569,12 +592,17 @@ fn smartctl_device_arg(node: &str) -> String {
 fn read_smartctl(node: &str) -> Option<Readings> {
     let dev = smartctl_device_arg(node);
     for program in smartctl_candidates() {
-        if let Some(out) = run_tool(&program, &["-j", "-H", "-A", &dev]) {
-            let text = String::from_utf8_lossy(&out);
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if v.get("smartctl").is_some() {
-                    return Some(readings_from_smartctl(&v));
+        match run_tool_checked(&program, &["-j", "-H", "-A", &dev]) {
+            ToolRun::NotFound => continue,
+            ToolRun::Failed => return None,
+            ToolRun::Output(out) => {
+                let text = String::from_utf8_lossy(&out);
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if v.get("smartctl").is_some() {
+                        return Some(readings_from_smartctl(&v));
+                    }
                 }
+                return None;
             }
         }
     }

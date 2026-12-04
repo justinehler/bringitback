@@ -115,15 +115,29 @@ fn within(buf: &[u8], limit: usize, magic: &[u8]) -> bool {
     hay.windows(magic.len()).any(|w| w == magic)
 }
 
-/// ISO base media (MP4, MOV, HEIC, ...): a `ftyp` box first, or a QuickTime atom.
+/// ISO base media (MP4, MOV, HEIC, ...): a `ftyp` box first (or after a leading
+/// `free`/`skip`/`wide` box), or a QuickTime atom.
 fn iso_bmff(head: &[u8], quicktime: bool) -> bool {
     if at(head, 4, b"ftyp") {
         return true;
     }
-    quicktime
+    if quicktime
         && [b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"]
             .iter()
             .any(|a| at(head, 4, *a))
+    {
+        return true;
+    }
+    // Some cameras/muxers place a small `free`/`skip`/`wide` box before `ftyp`.
+    if [b"free", b"skip", b"wide"].iter().any(|a| at(head, 4, *a)) {
+        if let Some(arr) = head.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) {
+            let sz = u32::from_be_bytes(arr) as usize;
+            if sz >= 8 && sz + 8 <= head.len() && at(head, sz + 4, b"ftyp") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn riff(head: &[u8], form: &[u8; 4]) -> bool {
@@ -131,7 +145,7 @@ fn riff(head: &[u8], form: &[u8; 4]) -> bool {
 }
 
 fn tiff(head: &[u8]) -> bool {
-    at(head, 0, b"II*\0") || at(head, 0, b"MM\0*")
+    at(head, 0, b"II*\0") || at(head, 0, b"MM\0*") || at(head, 0, b"II+\0") || at(head, 0, b"MM\0+")
 }
 
 fn zip(head: &[u8]) -> bool {
@@ -334,16 +348,16 @@ pub fn verify_deleted(
     let mut report = VerifyReport::default();
     let mut after = 0i64;
     'pages: loop {
-        let page = ctx.session().entries_after(after, 1000)?;
+        if report.checked >= limit || stop() {
+            break;
+        }
+        let page = ctx.session().verify_deleted_candidates(after, 1000)?;
         let Some(last) = page.last() else {
             break;
         };
         after = last.0.id;
         let mut batch = Vec::new();
         for (e, _) in &page {
-            if !e.deleted || e.kind != EntryKind::File || e.size == 0 {
-                continue;
-            }
             if report.checked >= limit || stop() {
                 ctx.session().set_content_statuses(&batch)?;
                 break 'pages;

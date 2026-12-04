@@ -376,21 +376,30 @@ enum Target {
 /// Entries of one volume being assembled, with the paths already placed.
 struct VolOut {
     out: Vec<FsEntry>,
-    /// Inode -> (path, kind) of everything emitted for this volume.
+    /// Inode -> (path, kind) of everything emitted for this volume (only needed when
+    /// merging multiple sources such as checkpoints, snapshots or orphans).
     placed: HashMap<u64, (String, EntryKind)>,
+    track_placed: bool,
 }
 
 impl VolOut {
     fn new() -> Self {
+        Self::with_tracking(true)
+    }
+
+    fn with_tracking(track_placed: bool) -> Self {
         Self {
             out: Vec::new(),
             placed: HashMap::new(),
+            track_placed,
         }
     }
 
     fn push(&mut self, e: FsEntry) {
-        if let Some((_, inode)) = split_entry_id(e.id) {
-            self.placed.insert(inode, (e.path.clone(), e.kind));
+        if self.track_placed {
+            if let Some((_, inode)) = split_entry_id(e.id) {
+                self.placed.insert(inode, (e.path.clone(), e.kind));
+            }
         }
         self.out.push(e);
     }
@@ -657,7 +666,7 @@ impl ApfsMounted {
                     vol.name, live.damaged
                 ));
             }
-            let mut vo = VolOut::new();
+            let mut vo = VolOut::with_tracking(deep || xid != live_xid);
             if xid == live_xid {
                 let mut paths = HashMap::new();
                 if opts.include_live {
@@ -699,6 +708,8 @@ impl ApfsMounted {
                     self.place_orphans(vol, &pool, Some(&live), bitmap.as_ref(), &mut vo);
                 }
             }
+            // Free the raw B-tree inode/extent maps before emitting the assembled entries.
+            drop(live);
             emitter.flush_volume(vo.out)?;
             emitter.progress(&phase, opts)?;
         }
@@ -1748,12 +1759,15 @@ impl Emitter<'_> {
         self.entries(list)
     }
 
-    fn entries(&mut self, mut list: Vec<FsEntry>) -> Result<(), BibFsError> {
-        while !list.is_empty() {
-            let rest = list.split_off(list.len().min(DEFAULT_BATCH_SIZE));
-            self.found += list.len() as u64;
-            (self.emit)(ScanEvent::EntriesBatch(list));
-            list = rest;
+    fn entries(&mut self, list: Vec<FsEntry>) -> Result<(), BibFsError> {
+        let mut it = list.into_iter();
+        loop {
+            let batch: Vec<FsEntry> = it.by_ref().take(DEFAULT_BATCH_SIZE).collect();
+            if batch.is_empty() {
+                break;
+            }
+            self.found += batch.len() as u64;
+            (self.emit)(ScanEvent::EntriesBatch(batch));
         }
         Ok(())
     }

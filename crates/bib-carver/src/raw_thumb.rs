@@ -423,11 +423,19 @@ fn validate_jpeg(
     if max_len < 4 || max_len > max_bytes as u64 {
         return None;
     }
-    let data = read_exact_vec(reader, off, max_len as usize)
+    let mut data = read_exact_vec(reader, off, max_len as usize)
         .or_else(|| Some(read_upto_vec(reader, off, max_len as usize)))?;
-    let (end, w, h) = jpeg_extent(&data)?;
-    let mut data = data;
-    data.truncate(end);
+    let (w, h) = if let Some((end, w, h)) = jpeg_extent(&data) {
+        data.truncate(end);
+        (w, h)
+    } else if let Some((w, h)) = jpeg_truncated_best_effort(&data) {
+        // Best-effort preview of a truncated embedded JPEG: append EOI so decoders render
+        // every intact scanline instead of failing outright.
+        data.extend_from_slice(&[0xFF, 0xD9]);
+        (w, h)
+    } else {
+        return None;
+    };
     Some(RawPreview {
         jpeg_bytes: data,
         width: Some(u32::from(w)),
@@ -435,6 +443,54 @@ fn validate_jpeg(
         source_format: format,
         offset: off,
     })
+}
+
+/// Checks whether a truncated JPEG has valid SOF + SOS headers plus entropy data so
+/// appending `FF D9` yields a decodable partial preview.
+fn jpeg_truncated_best_effort(d: &[u8]) -> Option<(u16, u16)> {
+    if d.get(..3)? != [0xFF, 0xD8, 0xFF] {
+        return None;
+    }
+    let mut p = 2usize;
+    let mut dims = None;
+    loop {
+        if *d.get(p)? != 0xFF {
+            return None;
+        }
+        while *d.get(p)? == 0xFF {
+            p += 1;
+        }
+        let m = *d.get(p)?;
+        p += 1;
+        match m {
+            0xD9 => return dims,
+            0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+        let len = usize::from(be16_at(d, p)?);
+        if len < 2 {
+            return None;
+        }
+        let seg = d.get(p + 2..p + len)?;
+        match m {
+            0xC0 | 0xC1 | 0xC2 | 0xC9 | 0xCA => {
+                let h = be16_at(seg, 1)?;
+                let w = be16_at(seg, 3)?;
+                if w == 0 || h == 0 {
+                    return None;
+                }
+                dims = Some((w, h));
+            }
+            0xC3 | 0xC5..=0xC7 | 0xCB | 0xCD..=0xCF => return None,
+            _ => {}
+        }
+        p += len;
+        if m == 0xDA {
+            let (w, h) = dims?;
+            // Require at least 64 bytes of entropy payload after SOS.
+            return (d.len().saturating_sub(p) >= 64).then_some((w, h));
+        }
+    }
 }
 
 /// Walks JPEG segments and entropy-coded data. Returns the length up to and

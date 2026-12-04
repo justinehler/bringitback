@@ -217,9 +217,13 @@ pub fn carve(
             if opts.keys.is_empty() || block.iter().all(|&b| b == 0) {
                 continue;
             }
-            // Encrypted volume nodes: decrypt the first unit to look at the header.
+            // Encrypted volume nodes: decrypt the first unit on the stack to look at the header.
+            let Some(head_src) = block.get(..XTS_UNIT) else {
+                continue;
+            };
+            let mut head = [0u8; XTS_UNIT];
             for (ki, key) in opts.keys.iter().enumerate() {
-                let mut head = block.get(..XTS_UNIT).unwrap_or_default().to_vec();
+                head.copy_from_slice(head_src);
                 if key
                     .decrypt(&mut head, paddr.saturating_mul(units_per_block))
                     .is_err()

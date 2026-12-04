@@ -677,7 +677,12 @@ impl Pool {
                 match Dnode::parse(raw, b.endian) {
                     Some(d) => {
                         let slots = d.slots();
-                        visit(blkid * per + slot as u64, d);
+                        if let Some(id) = blkid
+                            .checked_mul(per)
+                            .and_then(|v| v.checked_add(slot as u64))
+                        {
+                            visit(id, d);
+                        }
                         slot += slots;
                     }
                     None => slot += 1,

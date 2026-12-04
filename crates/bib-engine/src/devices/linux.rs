@@ -139,6 +139,18 @@ fn partitions(
             let index = u32::try_from(read_u64(&sub.join("partition"))?).ok()?;
             let info = lsblk.get(&name).cloned().unwrap_or_default();
             let path = join_linux_dev(dev_dir, &name);
+            let mount_point = mounts.get(&path).cloned().or(info.mount_point);
+            let is_system = mount_point
+                .as_deref()
+                .is_some_and(|m| m == "/boot/efi" || m == "/efi" || m == "/boot")
+                || info
+                    .fs_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("swap"));
+            let is_encrypted = info
+                .fs_type
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("luks"));
             Some(DevicePartition {
                 id: name,
                 index,
@@ -146,10 +158,13 @@ fn partitions(
                     .unwrap_or(0)
                     .saturating_mul(512),
                 size_bytes: read_u64(&sub.join("size")).unwrap_or(0).saturating_mul(512),
+                used_bytes: None,
                 label: info.label,
                 fs_type: info.fs_type,
-                mount_point: mounts.get(&path).cloned().or(info.mount_point),
+                mount_point,
                 path: Some(path),
+                is_system,
+                is_encrypted,
             })
         })
         .collect();

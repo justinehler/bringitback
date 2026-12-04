@@ -5,8 +5,12 @@ import { Button, Segmented, Spinner } from "@/components/ui";
 import { Modal } from "@/components/ui";
 import { useApp } from "@/state/store";
 
-/** Formats a FileVault Personal Recovery Key as XXXX-XXXX-XXXX-XXXX-XXXX-XXXX while typing. */
-function formatRecoveryKey(v: string) {
+/** Formats a FileVault PRK (6×4 alphanumeric) or BitLocker recovery key (8×6 digits). */
+function formatRecoveryKey(v: string, kind: "bitlocker" | "luks" | "filevault") {
+  if (kind === "bitlocker") {
+    const digits = v.replace(/\D/g, "").slice(0, 48);
+    return digits.match(/.{1,6}/g)?.join("-") ?? "";
+  }
   const raw = v.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 24);
   return raw.match(/.{1,4}/g)?.join("-") ?? "";
 }
@@ -49,7 +53,11 @@ export function UnlockModal() {
       toast(`“${partition.name}” unlocked`, "success");
       close();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (err instanceof Error && "code" in err && (err.code === "fullDiskAccess" || err.code === "elevationCancelled")) {
+        useApp.getState().handleActionError(err);
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       // Never keep the secret around after an attempt.
       setSecret("");
@@ -58,8 +66,11 @@ export function UnlockModal() {
     }
   };
 
-  const kind = partition?.encryption?.kind === "bitlocker" ? "BitLocker" : partition?.encryption?.kind === "luks" ? "LUKS" : "FileVault";
-  const keyLabel = partition?.encryption?.kind === "bitlocker" ? "BitLocker recovery key" : "Personal Recovery Key";
+  const encKind = partition?.encryption?.kind === "bitlocker" ? "bitlocker" : partition?.encryption?.kind === "luks" ? "luks" : "filevault";
+  const kind = encKind === "bitlocker" ? "BitLocker" : encKind === "luks" ? "LUKS" : "FileVault";
+  const keyLabel = encKind === "bitlocker" ? "BitLocker recovery key" : "Personal Recovery Key";
+  const keyPlaceholder =
+    encKind === "bitlocker" ? "000000-000000-000000-000000-000000-000000-000000-000000" : "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX";
 
   return (
     <Modal
@@ -116,8 +127,8 @@ export function UnlockModal() {
               autoCapitalize="off"
               spellCheck={false}
               value={secret}
-              onChange={(e) => setSecret(method === "recoveryKey" ? formatRecoveryKey(e.target.value) : e.target.value)}
-              placeholder={method === "recoveryKey" ? "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" : ""}
+              onChange={(e) => setSecret(method === "recoveryKey" ? formatRecoveryKey(e.target.value, encKind) : e.target.value)}
+              placeholder={method === "recoveryKey" ? keyPlaceholder : ""}
               className={method === "recoveryKey" ? "min-w-0 flex-1 bg-transparent font-mono text-[12.5px] tracking-wide outline-none placeholder:text-subtle" : "min-w-0 flex-1 bg-transparent text-[13px] outline-none"}
               aria-invalid={!!error}
             />

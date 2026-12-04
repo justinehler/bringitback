@@ -161,7 +161,14 @@ pub fn resource_fork_chunks(
             // Classic resource-fork layout: big-endian header, then a little-endian
             // block table located at data_offset + 4.
             let data_off = u32::from_be_bytes(crate::util::array(header_bytes, 0, C)?) as usize;
-            let table = data_off + 4;
+            if data_off > 65_536 {
+                return Err(Error::corrupt(format!(
+                    "resource fork data offset {data_off} out of range"
+                )));
+            }
+            let table = data_off
+                .checked_add(4)
+                .ok_or_else(|| Error::corrupt("resource fork offset overflow"))?;
             let count = u32_at(header_bytes, table, C)? as usize;
             if count != chunk_count {
                 return Err(Error::corrupt(format!(
@@ -169,9 +176,13 @@ pub fn resource_fork_chunks(
                 )));
             }
             for i in 0..count {
-                let off = u32_at(header_bytes, table + 4 + i * 8, C)? as u64;
-                let len = u32_at(header_bytes, table + 8 + i * 8, C)? as u64;
-                out.push((table as u64 + off, len));
+                let base = table
+                    .checked_add(4)
+                    .and_then(|t| i.checked_mul(8).and_then(|o| t.checked_add(o)))
+                    .ok_or_else(|| Error::corrupt("resource fork table overflow"))?;
+                let off = u32_at(header_bytes, base, C)? as u64;
+                let len = u32_at(header_bytes, base + 4, C)? as u64;
+                out.push(((table as u64).saturating_add(off), len));
             }
         }
         Compression::LzvnResource
@@ -216,14 +227,33 @@ pub fn resource_fork_table_len(
     chunk_count: usize,
     prefix: &[u8],
 ) -> Result<usize> {
-    match kind {
+    const MAX_TABLE_BYTES: usize = 32 << 20;
+    let len = match kind {
         Compression::ZlibResource => {
             let data_off =
                 u32::from_be_bytes(crate::util::array(prefix, 0, "resource fork header")?) as usize;
-            Ok(data_off + 8 + chunk_count * 8)
+            if data_off > 65_536 {
+                return Err(Error::corrupt(format!(
+                    "resource fork data offset {data_off} out of range"
+                )));
+            }
+            chunk_count
+                .checked_mul(8)
+                .and_then(|n| n.checked_add(8))
+                .and_then(|n| n.checked_add(data_off))
+                .ok_or_else(|| Error::corrupt("resource fork table size overflow"))?
         }
-        _ => Ok((chunk_count + 1) * 4),
+        _ => chunk_count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| Error::corrupt("resource fork table size overflow"))?,
+    };
+    if len > MAX_TABLE_BYTES {
+        return Err(Error::LimitExceeded(format!(
+            "resource fork chunk table {len} bytes exceeds limit"
+        )));
     }
+    Ok(len)
 }
 
 /// Decodes an LZVN stream into exactly `expected_len` bytes (or fewer, if the stream

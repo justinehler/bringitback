@@ -4,7 +4,6 @@
 //! to the underlying storage. Errors are plain [`std::io::Error`]s so that every crate can
 //! convert them with `?`.
 
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -208,7 +207,7 @@ impl BlockDevice for FileBlockDevice {
             return Ok(0);
         };
         let align = u64::from(self.alignment);
-        if align <= 1 {
+        if align <= 1 || (offset.is_multiple_of(align) && (want as u64).is_multiple_of(align)) {
             return read_full(&self.file, offset, buf);
         }
         let start = offset - offset % align;
@@ -341,16 +340,50 @@ impl<D: BlockDevice> BlockDevice for SliceBlockDevice<D> {
     }
 }
 
+/// Returns `true` when an I/O error indicates the device disappeared or its transport
+/// died (unplugged USB drive, exited privileged helper, revoked access), rather than a
+/// localized unreadable media sector (`EIO`).
+pub fn is_fatal_device_error(e: &std::io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::NotFound
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(6 | 9 | 19)) {
+        // ENXIO (6), EBADF (9), ENODEV (19)
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(21 | 433 | 1167)) {
+        // ERROR_NOT_READY (21), ERROR_NO_SUCH_DEVICE (433), ERROR_DEVICE_NOT_CONNECTED (1167)
+        return true;
+    }
+    false
+}
+
+/// Cap on stored bad-sector interval entries so a completely failing drive cannot OOM.
+const MAX_BAD_RANGES: usize = 65_536;
+/// Stop retrying individual sectors within one read after this many consecutive failures.
+const MAX_CONSECUTIVE_BAD_SECTORS: usize = 64;
+
 /// Wraps a failing device and keeps going: unreadable sectors are zero-filled and
-/// recorded instead of aborting the whole read.
+/// recorded as coalesced byte ranges instead of aborting the whole read.
 ///
-/// When a read fails, it is retried one sector at a time so that only the sectors that
-/// actually fail are lost. Sectors already known to be bad are not retried.
+/// Fatal transport / device-unplugged errors (`ENXIO`, `ENODEV`, `BrokenPipe`, etc.)
+/// propagate immediately so scans fail cleanly instead of zero-filling terabytes.
 #[derive(Debug)]
 pub struct TolerantBlockDevice<D> {
     inner: D,
     sector_size: u32,
-    bad: Mutex<BTreeSet<u64>>,
+    /// Sorted, non-overlapping, coalesced half-open bad byte ranges `[start, end)`.
+    bad: Mutex<Vec<(u64, u64)>>,
 }
 
 impl<D: BlockDevice> TolerantBlockDevice<D> {
@@ -365,21 +398,43 @@ impl<D: BlockDevice> TolerantBlockDevice<D> {
         Self {
             inner,
             sector_size: sector_size.max(1),
-            bad: Mutex::new(BTreeSet::new()),
+            bad: Mutex::new(Vec::new()),
         }
     }
 
-    /// Byte offsets of every sector that failed to read so far, in ascending order.
+    /// Byte offsets of bad sectors recorded so far (capped to avoid huge allocations
+    /// if millions of sectors failed).
     pub fn bad_sectors(&self) -> Vec<u64> {
-        self.bad
-            .lock()
-            .map(|s| s.iter().copied().collect())
-            .unwrap_or_default()
+        let sector = u64::from(self.sector_size);
+        let Ok(ranges) = self.bad.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &(start, end) in ranges.iter() {
+            let mut pos = start;
+            while pos < end && out.len() < 100_000 {
+                out.push(pos);
+                pos = pos.saturating_add(sector);
+            }
+            if out.len() >= 100_000 {
+                break;
+            }
+        }
+        out
     }
 
     /// Number of bad sectors recorded so far.
     pub fn bad_sector_count(&self) -> usize {
-        self.bad.lock().map(|s| s.len()).unwrap_or(0)
+        let sector = u64::from(self.sector_size);
+        self.bad
+            .lock()
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .map(|&(s, e)| usize::try_from((e - s) / sector).unwrap_or(usize::MAX))
+                    .fold(0usize, usize::saturating_add)
+            })
+            .unwrap_or(0)
     }
 
     /// Size of the retry granularity in bytes.
@@ -393,23 +448,55 @@ impl<D: BlockDevice> TolerantBlockDevice<D> {
     }
 
     fn is_known_bad(&self, sector_offset: u64) -> bool {
-        self.bad
-            .lock()
-            .map(|s| s.contains(&sector_offset))
-            .unwrap_or(false)
+        let Ok(ranges) = self.bad.lock() else {
+            return false;
+        };
+        let idx = ranges.partition_point(|&(s, _)| s <= sector_offset);
+        idx > 0 && ranges.get(idx - 1).is_some_and(|&(_, e)| sector_offset < e)
     }
 
-    fn mark_bad(&self, sector_offset: u64) {
-        if let Ok(mut s) = self.bad.lock() {
-            s.insert(sector_offset);
+    fn mark_bad_range(&self, start: u64, end: u64) {
+        if start >= end {
+            return;
         }
+        let Ok(mut ranges) = self.bad.lock() else {
+            return;
+        };
+        let idx = ranges.partition_point(|&(s, _)| s < start);
+        // Merge with predecessor if overlapping/adjacent.
+        let mut merge_start = start;
+        let mut merge_end = end;
+        let mut first = idx;
+        if first > 0 {
+            if let Some(&(ps, pe)) = ranges.get(first - 1) {
+                if pe >= merge_start {
+                    merge_start = ps;
+                    merge_end = merge_end.max(pe);
+                    first -= 1;
+                }
+            }
+        }
+        let mut last = idx;
+        while let Some(&(ns, ne)) = ranges.get(last) {
+            if ns <= merge_end {
+                merge_end = merge_end.max(ne);
+                last += 1;
+            } else {
+                break;
+            }
+        }
+        if first == last && ranges.len() >= MAX_BAD_RANGES {
+            return;
+        }
+        ranges.splice(first..last, [(merge_start, merge_end)]);
     }
 
     fn range_has_known_bad(&self, start: u64, end: u64) -> bool {
-        self.bad
-            .lock()
-            .map(|s| s.range(start..end).next().is_some())
-            .unwrap_or(false)
+        let Ok(ranges) = self.bad.lock() else {
+            return false;
+        };
+        let idx = ranges.partition_point(|&(_, e)| e <= start);
+        ranges.get(idx).is_some_and(|&(s, _)| s < end)
     }
 }
 
@@ -427,14 +514,17 @@ impl<D: BlockDevice> BlockDevice for TolerantBlockDevice<D> {
         let first_sector = offset - offset % sector;
         let end = offset + n as u64;
         if !self.range_has_known_bad(first_sector, end) {
-            if let Ok(got) = self.inner.read_at(offset, buf) {
-                if got == n {
-                    return Ok(n);
-                }
+            match self.inner.read_at(offset, buf) {
+                Ok(got) if got == n => return Ok(n),
+                Ok(_) => {}
+                Err(e) if is_fatal_device_error(&e) => return Err(e),
+                Err(_) => {}
             }
         }
-        // Slow path: sector by sector, zero-filling failures.
+        // Slow path: sector by sector, zero-filling localized media failures while
+        // propagating fatal disconnect errors immediately.
         let mut pos = offset;
+        let mut consecutive_bad = 0usize;
         while pos < end {
             let sector_start = pos - pos % sector;
             let chunk_end = (sector_start + sector).min(end);
@@ -443,11 +533,30 @@ impl<D: BlockDevice> BlockDevice for TolerantBlockDevice<D> {
             let Some(dst) = buf.get_mut(dst_off..dst_off + len) else {
                 break;
             };
-            let ok = !self.is_known_bad(sector_start)
-                && matches!(self.inner.read_exact_at(pos, dst), Ok(()));
-            if !ok {
+            if self.is_known_bad(sector_start) {
                 dst.fill(0);
-                self.mark_bad(sector_start);
+                pos = chunk_end;
+                continue;
+            }
+            if consecutive_bad >= MAX_CONSECUTIVE_BAD_SECTORS {
+                // Avoid thousands of consecutive hardware timeouts inside one dead region.
+                if let Some(rest) = buf.get_mut(dst_off..) {
+                    rest.fill(0);
+                }
+                let rem_end = end.div_ceil(sector).saturating_mul(sector);
+                self.mark_bad_range(sector_start, rem_end);
+                break;
+            }
+            match self.inner.read_exact_at(pos, dst) {
+                Ok(()) => {
+                    consecutive_bad = 0;
+                }
+                Err(e) if is_fatal_device_error(&e) => return Err(e),
+                Err(_) => {
+                    dst.fill(0);
+                    self.mark_bad_range(sector_start, sector_start.saturating_add(sector));
+                    consecutive_bad += 1;
+                }
             }
             pos = chunk_end;
         }

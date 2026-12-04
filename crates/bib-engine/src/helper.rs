@@ -28,13 +28,13 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bib_io::{BlockDevice, DeviceDescriptor};
 use serde::{Deserialize, Serialize};
 
-use crate::devices::{is_disk_device_path, list_devices, open_read_only};
+use crate::devices::{is_disk_device_path, list_devices, open_read_only, raw_device_size};
 use crate::error::{EngineError, Result};
 
 /// Protocol version reported by `hello`.
@@ -179,6 +179,118 @@ fn fail(id: u64, code: &str, message: impl Into<String>) -> Response {
     }
 }
 
+fn io_error_code(e: &std::io::Error) -> &'static str {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(1) {
+        return "operation_not_permitted";
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(16) {
+        return "resource_busy";
+    }
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        std::io::ErrorKind::ResourceBusy => "resource_busy",
+        std::io::ErrorKind::NotFound => "not_found",
+        _ => "io",
+    }
+}
+
+/// Constant-time byte slice equality for helper handshake tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_and_unlink_token(token_file: &Path) -> std::io::Result<String> {
+    let raw = std::fs::read_to_string(token_file)?;
+    let _ = std::fs::remove_file(token_file);
+    let token = raw.trim().to_string();
+    if token.len() < 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bib_io::invalid_input("invalid helper auth token"));
+    }
+    Ok(token)
+}
+
+/// Connects to a Unix domain socket created by the desktop app, authenticates with the
+/// one-time token in `token_file` (deleting the file immediately), and serves read-only
+/// helper requests until `bye` or disconnect.
+#[cfg(unix)]
+pub fn connect_and_serve_unix(
+    socket_path: &Path,
+    token_file: &Path,
+    policy: &HelperPolicy,
+) -> std::io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    let token = read_and_unlink_token(token_file)?;
+    let mut stream = UnixStream::connect(socket_path)?;
+    stream.write_all(token.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    let mut reader = stream.try_clone()?;
+    serve(&mut reader, &mut stream, policy)
+}
+
+/// Connects to a loopback TCP address (`127.0.0.1:<port>`) created by the desktop app,
+/// authenticates with the one-time token in `token_file` (deleting the file immediately),
+/// and serves read-only helper requests until `bye` or disconnect.
+pub fn connect_and_serve_tcp(
+    addr: &str,
+    token_file: &Path,
+    policy: &HelperPolicy,
+) -> std::io::Result<()> {
+    use std::net::{SocketAddr, TcpStream};
+    let parsed: SocketAddr = addr
+        .parse()
+        .map_err(|_| bib_io::invalid_input("invalid helper address"))?;
+    if !parsed.ip().is_loopback() {
+        return Err(bib_io::invalid_input(
+            "helper TCP connections are restricted to loopback",
+        ));
+    }
+    let token = read_and_unlink_token(token_file)?;
+    let mut stream = TcpStream::connect(parsed)?;
+    let _ = stream.set_nodelay(true);
+    stream.write_all(token.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    let mut reader = stream.try_clone()?;
+    serve(&mut reader, &mut stream, policy)
+}
+
+/// Reads the initial one-time authentication line from a reverse-connected helper stream
+/// and returns a [`HelperClient`] if it matches `expected_token`.
+pub fn accept_authenticated<R, W>(
+    mut reader: R,
+    writer: W,
+    expected_token: &str,
+) -> Result<HelperClient>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    let want_len = expected_token.len() + 1;
+    let mut got = vec![0u8; want_len];
+    reader.read_exact(&mut got)?;
+    let valid = got.last() == Some(&b'\n')
+        && got
+            .get(..expected_token.len())
+            .is_some_and(|head| constant_time_eq(head, expected_token.as_bytes()));
+    if !valid {
+        return Err(EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "helper authentication failed",
+        )));
+    }
+    HelperClient::new(reader, writer)
+}
+
 /// Serves helper requests from `input` until `bye` or end of stream. Responses (and read
 /// payloads) are the only bytes ever written, all to `output`.
 pub fn serve(
@@ -225,6 +337,16 @@ pub fn serve(
                 } else {
                     match open_read_only(p) {
                         Ok(dev) => {
+                            let dev = if dev.len() == 0 {
+                                let sz = raw_device_size(p);
+                                if sz > 0 {
+                                    dev.with_len(sz)
+                                } else {
+                                    dev
+                                }
+                            } else {
+                                dev
+                            };
                             let handle = next_handle;
                             next_handle += 1;
                             let resp = Response {
@@ -238,7 +360,7 @@ pub fn serve(
                             handles.insert(handle, Arc::new(dev));
                             resp
                         }
-                        Err(e) => fail(id, "io", e.to_string()),
+                        Err(e) => fail(id, io_error_code(&e), e.to_string()),
                     }
                 }
             }
@@ -335,6 +457,7 @@ struct ClientIo {
 pub struct HelperClient {
     io: Mutex<ClientIo>,
     next_id: AtomicU64,
+    dead: AtomicBool,
 }
 
 impl std::fmt::Debug for HelperClient {
@@ -344,6 +467,12 @@ impl std::fmt::Debug for HelperClient {
 }
 
 impl HelperClient {
+    /// Returns `true` if the underlying helper process or IPC stream has terminated or
+    /// desynchronized and this client must be discarded.
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
     /// Connects over `reader`/`writer` and performs the `hello` handshake.
     pub fn new(
         reader: impl Read + Send + 'static,
@@ -381,6 +510,7 @@ impl HelperClient {
                 child,
             }),
             next_id: AtomicU64::new(1),
+            dead: AtomicBool::new(false),
         };
         let (r, _) = c.call(Request::Hello, None)?;
         if r.version != Some(PROTOCOL_VERSION) || r.read_only != Some(true) {
@@ -394,19 +524,47 @@ impl HelperClient {
 
     /// Sends `req`; read payloads go into `data` when given.
     fn call(&self, request: Request, data: Option<&mut [u8]>) -> Result<(Response, usize)> {
+        if self.is_dead() {
+            return Err(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the helper exited",
+            )));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut io = self
             .io
             .lock()
             .map_err(|_| EngineError::Io(std::io::Error::other("helper connection poisoned")))?;
         let frame = serde_json::to_vec(&RequestFrame { id, request })?;
-        write_frame(&mut io.writer, &frame)?;
-        io.writer.flush()?;
-        let resp = read_frame(&mut io.reader)?
-            .ok_or_else(|| EngineError::Io(std::io::Error::other("the helper exited")))?;
-        let resp: Response = serde_json::from_slice(&resp)?;
+        if let Err(e) = write_frame(&mut io.writer, &frame).and_then(|()| io.writer.flush()) {
+            self.dead.store(true, Ordering::Release);
+            return Err(EngineError::Io(e));
+        }
+        let resp = match read_frame(&mut io.reader) {
+            Ok(Some(buf)) => buf,
+            Ok(None) => {
+                self.dead.store(true, Ordering::Release);
+                return Err(EngineError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the helper exited",
+                )));
+            }
+            Err(e) => {
+                self.dead.store(true, Ordering::Release);
+                return Err(EngineError::Io(e));
+            }
+        };
+        let resp: Response = match serde_json::from_slice(&resp) {
+            Ok(r) => r,
+            Err(e) => {
+                self.dead.store(true, Ordering::Release);
+                return Err(EngineError::from(e));
+            }
+        };
         if resp.id != id {
-            return Err(EngineError::Io(std::io::Error::other(
+            self.dead.store(true, Ordering::Release);
+            return Err(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
                 "helper response out of order",
             )));
         }
@@ -416,13 +574,18 @@ impl HelperClient {
             match data {
                 Some(buf) if n <= buf.len() => {
                     let dst = buf.get_mut(..n).unwrap_or_default();
-                    io.reader.read_exact(dst)?;
+                    if let Err(e) = io.reader.read_exact(dst) {
+                        self.dead.store(true, Ordering::Release);
+                        return Err(EngineError::Io(e));
+                    }
                     got = n;
                 }
                 _ => {
-                    return Err(EngineError::Io(std::io::Error::other(
+                    self.dead.store(true, Ordering::Release);
+                    return Err(EngineError::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
                         "unexpected helper payload",
-                    )))
+                    )));
                 }
             }
         }
@@ -434,6 +597,21 @@ impl HelperClient {
             return Err(match e.code.as_str() {
                 "not_allowed" | "bad_request" | "limit" | "bad_handle" => {
                     EngineError::InvalidArgument(e.message)
+                }
+                "operation_not_permitted" => EngineError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("operation not permitted: {}", e.message),
+                )),
+                "permission_denied" => EngineError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    e.message,
+                )),
+                "resource_busy" => EngineError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ResourceBusy,
+                    e.message,
+                )),
+                "not_found" => {
+                    EngineError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, e.message))
                 }
                 _ => EngineError::Io(std::io::Error::other(e.message)),
             });
@@ -472,9 +650,12 @@ impl HelperClient {
 
 impl Drop for HelperClient {
     fn drop(&mut self) {
-        let _ = self.call(Request::Bye, None);
+        if !self.is_dead() {
+            let _ = self.call(Request::Bye, None);
+        }
         if let Ok(mut io) = self.io.lock() {
             if let Some(mut child) = io.child.take() {
+                let _ = child.kill();
                 let _ = child.wait();
             }
         }
@@ -535,6 +716,9 @@ impl BlockDevice for HelperDevice {
 
 impl Drop for HelperDevice {
     fn drop(&mut self) {
+        if self.client.is_dead() {
+            return;
+        }
         let _ = self.client.call(
             Request::Close {
                 handle: self.handle,
@@ -613,5 +797,46 @@ mod tests {
         assert_eq!(b.error.unwrap().code, "bad_handle");
         let huge = (MAX_HEADER as u32 + 1).to_le_bytes();
         assert!(read_frame(&mut huge.as_slice()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_auth_serves_and_unlinks_token() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h.sock");
+        let tok_file = dir.path().join("tok");
+        let img = dir.path().join("disk.img");
+        let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&img, &data).unwrap();
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::fs::write(&tok_file, token).unwrap();
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let sock_bg = sock.clone();
+        let tok_bg = tok_file.clone();
+        let server = std::thread::spawn(move || {
+            connect_and_serve_unix(
+                &sock_bg,
+                &tok_bg,
+                &HelperPolicy {
+                    allow_regular_files: true,
+                },
+            )
+            .unwrap();
+        });
+
+        let (stream, _) = listener.accept().unwrap();
+        let reader = stream.try_clone().unwrap();
+        let client = Arc::new(accept_authenticated(reader, stream, token).unwrap());
+        assert!(!tok_file.exists(), "token file must be unlinked on read");
+
+        let dev = client.open_device(&img.to_string_lossy()).unwrap();
+        let mut buf = vec![0u8; 4096];
+        dev.read_exact_at(2048, &mut buf).unwrap();
+        assert_eq!(&buf[..], &data[2048..6144]);
+        drop(dev);
+        drop(client);
+        server.join().unwrap();
     }
 }

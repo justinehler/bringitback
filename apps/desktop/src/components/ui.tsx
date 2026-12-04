@@ -220,11 +220,17 @@ export function Kbd({ children }: { children: ReactNode }) {
   return <kbd className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[4px] border border-line-strong bg-sunken px-1 font-sans text-[10.5px] font-medium text-subtle">{children}</kbd>;
 }
 
-export function ProgressBar({ value, tone = "accent", className }: { value: number; tone?: "accent" | "active" | "intact"; className?: string }) {
+export function ProgressBar({ value, tone = "accent", className }: { value: number; tone?: "accent" | "active" | "intact" | "overwritten"; className?: string }) {
   return (
     <div className={cx("h-1.5 overflow-hidden rounded-full bg-line", className)} role="progressbar" aria-valuenow={Math.round(value * 100)} aria-valuemin={0} aria-valuemax={100}>
       <div
-        className={cx("h-full rounded-full transition-[width] duration-300 ease-out", tone === "accent" && "bg-accent", tone === "active" && "bg-active", tone === "intact" && "bg-intact")}
+        className={cx(
+          "h-full rounded-full transition-[width] duration-300 ease-out",
+          tone === "accent" && "bg-accent",
+          tone === "active" && "bg-active",
+          tone === "intact" && "bg-intact",
+          tone === "overwritten" && "bg-overwritten",
+        )}
         style={{ width: `${Math.max(0, Math.min(1, value)) * 100}%` }}
       />
     </div>
@@ -241,6 +247,9 @@ export function Spinner({ size = 14 }: { size?: number }) {
 }
 
 /* ---------------------------------- Modal -------------------------------- */
+
+/** Tracks stacked open modals so Escape only dismisses the top-most one. */
+const modalStack: string[] = [];
 
 export function Modal({
   open,
@@ -271,6 +280,7 @@ export function Modal({
 
   useEffect(() => {
     if (!open) return;
+    modalStack.push(titleId);
     const prev = document.activeElement as HTMLElement | null;
     const t = setTimeout(() => {
       // Prefer an explicit target, then the first field in the body, then any enabled control.
@@ -282,6 +292,7 @@ export function Modal({
       el?.focus();
     }, 20);
     const onKey = (e: KeyboardEvent) => {
+      if (modalStack[modalStack.length - 1] !== titleId) return;
       if (e.key === "Escape" && dismissRef.current) {
         e.stopPropagation();
         onCloseRef.current();
@@ -304,9 +315,11 @@ export function Modal({
     return () => {
       clearTimeout(t);
       window.removeEventListener("keydown", onKey, true);
+      const idx = modalStack.lastIndexOf(titleId);
+      if (idx >= 0) modalStack.splice(idx, 1);
       prev?.focus?.();
     };
-  }, [open]);
+  }, [open, titleId]);
 
   if (!open) return null;
   return (

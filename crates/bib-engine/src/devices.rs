@@ -265,6 +265,18 @@ fn needs_aligned_reads(path: &Path) -> bool {
     }
 }
 
+fn is_eperm(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 /// Opens a file or device node strictly read-only. Raw devices that need aligned reads
 /// get 4 KiB alignment (a multiple of every common sector size).
 pub(crate) fn open_read_only(path: &Path) -> std::io::Result<FileBlockDevice> {
@@ -294,6 +306,32 @@ fn normalize_dev(p: &str) -> String {
 
 /// Finds the descriptor of a raw device path among the attached drives (whole disk or
 /// one of its partitions).
+/// Queries the byte length of a raw block/character device when `File::metadata().len()`
+/// and `seek(End)` both return `0` (standard on macOS `/dev/rdiskN` and Windows
+/// `\\.\PhysicalDriveN`).
+pub(crate) fn raw_device_size(path: &Path) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        let s = path.to_string_lossy();
+        let id = s
+            .strip_prefix("/dev/r")
+            .or_else(|| s.strip_prefix("/dev/"))
+            .unwrap_or(&s);
+        if let Some(info) = macos::diskutil_info(id) {
+            if let Some(sz) = info
+                .get("TotalSize")
+                .or_else(|| info.get("Size"))
+                .and_then(plist::Value::as_unsigned_integer)
+            {
+                if sz > 0 {
+                    return sz;
+                }
+            }
+        }
+    }
+    find_descriptor(path, 0).size_bytes
+}
+
 fn find_descriptor(path: &Path, len: u64) -> DeviceDescriptor {
     let want = normalize_dev(&path.to_string_lossy());
     let devices = list_devices().unwrap_or_default();
@@ -373,16 +411,33 @@ fn dmg_data_fork(dev: &dyn BlockDevice) -> Option<std::result::Result<(u64, u64)
 impl Source {
     /// Opens a disk image or raw device read-only and discovers its partition table.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let given = path.as_ref();
+        Self::open_inner(path.as_ref(), None)
+    }
+
+    /// Opens a disk image or raw device read-only using an already-known
+    /// [`DeviceDescriptor`], avoiding an extra OS drive-enumeration pass.
+    pub fn open_with_descriptor(
+        path: impl AsRef<Path>,
+        descriptor: DeviceDescriptor,
+    ) -> Result<Self> {
+        Self::open_inner(path.as_ref(), Some(descriptor))
+    }
+
+    fn open_inner(given: &Path, known_descriptor: Option<DeviceDescriptor>) -> Result<Self> {
         let path = preferred_device_path(given);
         let raw_device = is_raw_device_path(&path);
         let mut warnings = Vec::new();
         let file = open_read_only(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied && raw_device {
+                let reason = if is_eperm(&e) {
+                    "operation not permitted"
+                } else {
+                    "permission denied"
+                };
                 EngineError::Io(std::io::Error::new(
                     e.kind(),
                     format!(
-                        "permission denied opening {}: raw devices need administrator rights",
+                        "{reason} opening {}: raw devices need administrator rights",
                         path.display()
                     ),
                 ))
@@ -392,7 +447,8 @@ impl Source {
         })?;
         let (origin, descriptor, raw): (SourceOrigin, DeviceDescriptor, Arc<dyn BlockDevice>) =
             if raw_device {
-                let mut descriptor = find_descriptor(&path, file.len());
+                let mut descriptor =
+                    known_descriptor.unwrap_or_else(|| find_descriptor(&path, file.len()));
                 let file = if file.len() == 0 && descriptor.size_bytes > 0 {
                     file.with_len(descriptor.size_bytes)
                 } else {
@@ -443,6 +499,33 @@ impl Source {
         Self::build(origin, descriptor, raw, warnings)
     }
 
+    /// Wraps a raw device opened through an elevated read-only helper while preserving
+    /// its [`SourceOrigin::RawDevice`] path for session storage and reopening.
+    pub fn from_helper_device(
+        path: impl AsRef<Path>,
+        device: Arc<dyn BlockDevice>,
+        known_descriptor: Option<DeviceDescriptor>,
+    ) -> Result<Self> {
+        let path = preferred_device_path(path.as_ref());
+        let mut descriptor =
+            known_descriptor.unwrap_or_else(|| find_descriptor(&path, device.len()));
+        if descriptor.size_bytes == 0 {
+            descriptor.size_bytes = device.len();
+        }
+        if device.is_empty() {
+            return Err(EngineError::InvalidArgument(format!(
+                "{} is empty or its size cannot be determined",
+                path.display()
+            )));
+        }
+        Self::build(
+            SourceOrigin::RawDevice(path),
+            descriptor,
+            device,
+            Vec::new(),
+        )
+    }
+
     /// Wraps a caller-supplied device (in-memory image, helper-process device, ...).
     pub fn from_device(name: impl Into<String>, device: Arc<dyn BlockDevice>) -> Result<Self> {
         let name = name.into();
@@ -464,7 +547,13 @@ impl Source {
         raw: Arc<dyn BlockDevice>,
         mut warnings: Vec<String>,
     ) -> Result<Self> {
-        let tolerant = Arc::new(TolerantBlockDevice::with_sector_size(Arc::clone(&raw), 512));
+        // Match the underlying device's alignment/block size (4 KiB on raw macOS/Windows
+        // devices) so bad-sector retries don't amplify 8x on the same failing 4 KiB block.
+        let retry_granularity = raw.block_size().max(512);
+        let tolerant = Arc::new(TolerantBlockDevice::with_sector_size(
+            Arc::clone(&raw),
+            retry_granularity,
+        ));
         let table = match discover_partitions(tolerant.as_ref()) {
             Ok(t) => t,
             Err(e) => {

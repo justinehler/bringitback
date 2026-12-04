@@ -608,6 +608,8 @@ impl ScanSession {
         }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "OFF")?;
+        conn.pragma_update(None, "cache_size", -64_000)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         if new {
             conn.execute_batch(SCHEMA)?;
             conn.execute(
@@ -859,7 +861,9 @@ impl ScanSession {
                 ])?;
                 if n == 1 {
                     let id = tx.last_insert_rowid();
-                    fs_ids.insert(e.id, id);
+                    if e.kind == EntryKind::Directory {
+                        fs_ids.insert(e.id, id);
+                    }
                     out.push(SessionEntry {
                         id,
                         parent_id,
@@ -877,11 +881,13 @@ impl ScanSession {
                         health: e.health,
                         carved: None,
                     });
-                } else if let Some(id) = sel
-                    .query_row([u64_to_db(e.id)], |r| r.get::<_, i64>(0))
-                    .optional()?
-                {
-                    fs_ids.insert(e.id, id);
+                } else if e.kind == EntryKind::Directory {
+                    if let Some(id) = sel
+                        .query_row([u64_to_db(e.id)], |r| r.get::<_, i64>(0))
+                        .optional()?
+                    {
+                        fs_ids.insert(e.id, id);
+                    }
                 }
             }
         }
@@ -964,6 +970,13 @@ impl ScanSession {
         {
             let root_name = CARVED_DIR.trim_start_matches('/');
             let root = Self::synthetic_dir(&tx, dirs, CARVED_DIR, root_name, None, &mut out)?;
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO entries (parent_id, name, path, kind, category, extension, size, \
+                 deleted, source, health, carved_offset, carved_kind, mime, confidence, \
+                 size_validated, overlap_bytes) \
+                 VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6, 1, 'raw_carved', 'unknown', ?7, ?8, ?9, ?10, ?11, ?12) \
+                 ON CONFLICT(carved_offset) DO NOTHING",
+            )?;
             for (hit, overlap) in hits {
                 let category = EntryCategory::from_carved(hit.category);
                 let dir_name = category_dir(category);
@@ -971,27 +984,20 @@ impl ScanSession {
                 let dir =
                     Self::synthetic_dir(&tx, dirs, &dir_path, dir_name, Some(root), &mut out)?;
                 let path = format!("{dir_path}/{}", hit.suggested_name);
-                let n = tx.execute(
-                    "INSERT INTO entries (parent_id, name, path, kind, category, extension, size, \
-                     deleted, source, health, carved_offset, carved_kind, mime, confidence, \
-                     size_validated, overlap_bytes) \
-                     VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6, 1, 'raw_carved', 'unknown', ?7, ?8, ?9, ?10, ?11, ?12) \
-                     ON CONFLICT(carved_offset) DO NOTHING",
-                    params![
-                        dir,
-                        hit.suggested_name,
-                        path,
-                        category.as_str(),
-                        hit.extension,
-                        size_to_db(hit.size),
-                        size_to_db(hit.offset),
-                        hit.kind.name(),
-                        hit.mime_type,
-                        confidence_str(hit.confidence),
-                        i64::from(hit.size_validated),
-                        size_to_db(*overlap),
-                    ],
-                )?;
+                let n = ins.execute(params![
+                    dir,
+                    hit.suggested_name,
+                    path,
+                    category.as_str(),
+                    hit.extension,
+                    size_to_db(hit.size),
+                    size_to_db(hit.offset),
+                    hit.kind.name(),
+                    hit.mime_type,
+                    confidence_str(hit.confidence),
+                    i64::from(hit.size_validated),
+                    size_to_db(*overlap),
+                ])?;
                 if n == 1 {
                     out.push(SessionEntry {
                         id: tx.last_insert_rowid(),
@@ -1306,6 +1312,31 @@ impl ScanSession {
             Ok((row_to_entry(r)?, Self::details_from_row(r, width)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Up to `limit` deleted non-empty files with id > `after_id`. Avoids scanning
+    /// millions of live entries during post-scan content verification.
+    pub fn verify_deleted_candidates(
+        &self,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<(SessionEntry, EntryDetails)>> {
+        let width = ENTRY_COLS.split(", ").count();
+        let mut st = self.conn.prepare_cached(&Self::details_sql(
+            "WHERE e.id > ?1 AND e.deleted = 1 AND e.kind = 'file' AND e.size > 0 \
+             ORDER BY e.id LIMIT ?2",
+        ))?;
+        let rows = st.query_map(params![after_id, size_to_db(limit.min(MAX_PAGE))], |r| {
+            Ok((row_to_entry(r)?, Self::details_from_row(r, width)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Best-effort WAL checkpoint so the journal file shrinks once a scan settles.
+    pub fn checkpoint_wal(&self) {
+        if self.path.is_some() {
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
     }
 
     /// The entries with these session ids (unknown ids are left out), with details.

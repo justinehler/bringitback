@@ -511,6 +511,10 @@ export function createMockBridge(): BibBridge {
       return structuredClone(dev);
     },
 
+    async openFullDiskAccessSettings() {
+      // No-op in browser mock mode.
+    },
+
     async startScan(req: StartScanRequest) {
       await wait(250);
       const device = devices.find((d) => d.id === req.deviceId);
@@ -551,6 +555,16 @@ export function createMockBridge(): BibBridge {
       emit(r, { type: "progress", session: structuredClone(r.session) });
     },
 
+    async closeSession(sid) {
+      const r = sessions.get(sid);
+      if (r) {
+        if (r.timer) clearInterval(r.timer);
+        r.timer = null;
+        r.listeners.clear();
+        sessions.delete(sid);
+      }
+    },
+
     async saveSession(sid) {
       const r = rec(sid);
       await wait(600);
@@ -574,6 +588,15 @@ export function createMockBridge(): BibBridge {
     async getEntries(sid) {
       const r = rec(sid);
       return visible(r).map(strip);
+    },
+
+    async getEntriesPage(sid, afterId, limit) {
+      const r = rec(sid);
+      const all = visible(r);
+      const start = Math.max(0, afterId);
+      const slice = all.slice(start, start + limit).map(strip);
+      const nextCursor = start + slice.length;
+      return { entries: slice, nextCursor, hasMore: nextCursor < all.length };
     },
 
     async setCheckpoint(sid, xid) {

@@ -19,6 +19,10 @@ pub enum BridgeError {
     #[error("{0}")]
     Busy(String),
     #[error("{0}")]
+    FullDiskAccess(String),
+    #[error("Administrator permission was cancelled.")]
+    ElevationCancelled,
+    #[error("{0}")]
     Unsupported(String),
     #[error("{0}")]
     Engine(String),
@@ -35,6 +39,8 @@ impl BridgeError {
             Self::SameDevice(_) => "sameDevice",
             Self::BadCredentials(_) => "badCredentials",
             Self::Busy(_) => "busy",
+            Self::FullDiskAccess(_) => "fullDiskAccess",
+            Self::ElevationCancelled => "elevationCancelled",
             Self::Unsupported(_) => "unsupported",
             Self::Engine(_) => "engine",
             Self::Io(_) => "io",

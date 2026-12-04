@@ -25,6 +25,24 @@ fn le32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// Sniffs the MIME type of common raster images from magic bytes, for best-effort
+/// previews of misnamed or partially damaged photos.
+pub fn sniff_image_mime(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\xFF\xD8\xFF") {
+        Some("image/jpeg")
+    } else if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else if head.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
 /// Width, height and format name of an image from its first bytes.
 pub fn image_info(head: &[u8]) -> Option<(u32, u32, &'static str)> {
     if head.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -62,16 +80,20 @@ pub fn image_info(head: &[u8]) -> Option<(u32, u32, &'static str)> {
                 continue;
             }
             let marker = *head.get(i + 1)?;
-            if marker == 0xFF || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            if marker == 0xFF || marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker)
+            {
                 i += if marker == 0xFF { 1 } else { 2 };
                 continue;
             }
             let len = be16(head, i + 2)? as usize;
+            if len < 2 {
+                return None;
+            }
             let sof = matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
             if sof {
                 return Some((be16(head, i + 7)?, be16(head, i + 5)?, "JPEG"));
             }
-            i += 2 + len;
+            i = i.checked_add(2)?.checked_add(len)?;
         }
         return None;
     }
@@ -92,17 +114,22 @@ fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
         let size = be32(data, pos)? as usize;
-        let typ = data.get(pos + 4..pos + 8)?;
+        let typ = data.get(pos.checked_add(4)?..pos.checked_add(8)?)?;
         let (hdr, size) = match size {
-            1 => (16, usize::try_from(be64(data, pos + 8)?).ok()?),
-            0 => (8, data.len() - pos),
-            s => (8, s),
+            1 => (
+                16usize,
+                usize::try_from(be64(data, pos.checked_add(8)?)?).ok()?,
+            ),
+            0 => (8usize, data.len().checked_sub(pos)?),
+            s => (8usize, s),
         };
         if size < hdr {
             return None;
         }
-        let body = data.get(pos + hdr..pos + size)?;
-        pos += size;
+        let body_start = pos.checked_add(hdr)?;
+        let end = pos.checked_add(size)?;
+        let body = data.get(body_start..end)?;
+        pos = end;
         Some((typ, body))
     })
 }

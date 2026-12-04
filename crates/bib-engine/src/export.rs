@@ -76,6 +76,9 @@ pub struct ExportOptions {
     pub preserve_paths: bool,
     /// When expanding folders, only export deleted files.
     pub deleted_only: bool,
+    /// Include partially overwritten files (default `true`). When `false`, files with
+    /// `RecoveryHealth::Partial` or `Overwritten` are skipped even inside expanded folders.
+    pub include_partial: bool,
     /// Restore modification times.
     pub set_times: bool,
     /// Cooperative cancellation.
@@ -97,6 +100,7 @@ impl Default for ExportOptions {
             allow_same_device: false,
             preserve_paths: false,
             deleted_only: false,
+            include_partial: true,
             set_times: true,
             stop_flag: Arc::new(AtomicBool::new(false)),
             write_manifest: false,
@@ -137,6 +141,8 @@ pub struct ExportReport {
     pub out_dir: String,
     /// Files written completely.
     pub files_recovered: u64,
+    /// Subset of `files_recovered` whose recorded health was partial.
+    pub partial_recovered: u64,
     /// Folders created.
     pub dirs_created: u64,
     /// Bytes written.
@@ -562,6 +568,19 @@ fn plan(
             rel.push("root".into());
         }
         if entry.kind != EntryKind::Directory {
+            if !opts.include_partial
+                && matches!(
+                    entry.health,
+                    RecoveryHealth::Partial { .. } | RecoveryHealth::Overwritten
+                )
+            {
+                report.skipped.push(ExportIssue {
+                    entry_id: entry.id,
+                    path: entry.path,
+                    reason: "partial or overwritten file skipped by options".into(),
+                });
+                continue;
+            }
             if seen.insert(entry.id) {
                 items.push(Item { entry, rel });
             }
@@ -589,6 +608,19 @@ fn plan(
                 crel.push(sanitize_component(&child.name));
                 if child.kind == EntryKind::Directory {
                     stack.push((child, crel));
+                } else if !opts.include_partial
+                    && matches!(
+                        child.health,
+                        RecoveryHealth::Partial { .. } | RecoveryHealth::Overwritten
+                    )
+                {
+                    if (!opts.deleted_only || child.deleted) && seen.insert(child.id) {
+                        report.skipped.push(ExportIssue {
+                            entry_id: child.id,
+                            path: child.path,
+                            reason: "partial or overwritten file skipped by options".into(),
+                        });
+                    }
                 } else if (!opts.deleted_only || child.deleted) && seen.insert(child.id) {
                     items.push(Item {
                         entry: child,
@@ -697,6 +729,15 @@ fn create_file(
 
 const CHUNK: usize = 1 << 20;
 
+/// Destination write errors that affect every remaining file and should stop the export
+/// immediately rather than generating thousands of identical failures.
+fn is_fatal_dest_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::ReadOnlyFilesystem
+    ) || matches!(err.raw_os_error(), Some(28 | 30 | 112 | 39))
+}
+
 /// Recovers entries `ids` (files, or folders with all their descendants) into
 /// `out_dir`. See the [module documentation](self) for the safety rules.
 ///
@@ -769,8 +810,12 @@ pub fn export_entries(
         let dir = match ensure_dir(&root, parent, &mut created, None) {
             Ok(d) => d,
             Err(err) => {
+                let fatal = is_fatal_dest_error(&err);
                 report.errors.push(issue(err.to_string()));
                 prog.files_done += 1;
+                if fatal {
+                    break 'items;
+                }
                 continue;
             }
         };
@@ -783,8 +828,12 @@ pub fn export_entries(
                 continue;
             }
             Err(err) => {
+                let fatal = is_fatal_dest_error(&err);
                 report.errors.push(issue(err.to_string()));
                 prog.files_done += 1;
+                if fatal {
+                    break 'items;
+                }
                 continue;
             }
         };
@@ -807,27 +856,20 @@ pub fn export_entries(
                 report.cancelled = true;
                 break 'items;
             }
-            let res = ctx.read_location(&loc, offset, &mut buf).and_then(|n| {
-                if n == 0 {
-                    return Err(EngineError::Io(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!("content ended at byte {offset} of {}", e.size),
+            let read_res = ctx.read_location(&loc, offset, &mut buf);
+            let n = match read_res {
+                Ok(0) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    report.bytes_written = report.bytes_written.saturating_sub(offset);
+                    report.errors.push(issue(format!(
+                        "content ended at byte {offset} of {}",
+                        e.size
                     )));
+                    prog.files_done += 1;
+                    continue 'items;
                 }
-                let chunk = buf.get(..n).unwrap_or_default();
-                file.write_all(chunk)?;
-                if let Some(h) = hasher.as_mut() {
-                    h.update(chunk);
-                }
-                Ok(n)
-            });
-            match res {
-                Ok(n) => {
-                    offset += n as u64;
-                    prog.bytes_done += n as u64;
-                    report.bytes_written += n as u64;
-                    progress(&prog);
-                }
+                Ok(n) => n,
                 Err(err) => {
                     drop(file);
                     let _ = std::fs::remove_file(&path);
@@ -836,7 +878,27 @@ pub fn export_entries(
                     prog.files_done += 1;
                     continue 'items;
                 }
+            };
+            let chunk = buf.get(..n).unwrap_or_default();
+            if let Err(err) = file.write_all(chunk) {
+                let fatal = is_fatal_dest_error(&err);
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                report.bytes_written = report.bytes_written.saturating_sub(offset);
+                report.errors.push(issue(err.to_string()));
+                prog.files_done += 1;
+                if fatal {
+                    break 'items;
+                }
+                continue 'items;
             }
+            if let Some(h) = hasher.as_mut() {
+                h.update(chunk);
+            }
+            offset += n as u64;
+            prog.bytes_done += n as u64;
+            report.bytes_written += n as u64;
+            progress(&prog);
         }
         if opts.set_times {
             if let Some(t) = e.modified.and_then(ms_to_time) {
@@ -844,9 +906,20 @@ pub fn export_entries(
             }
         }
         if let Err(err) = file.flush() {
+            let fatal = is_fatal_dest_error(&err);
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            report.bytes_written = report.bytes_written.saturating_sub(offset);
             report.errors.push(issue(err.to_string()));
+            if fatal {
+                prog.files_done += 1;
+                break 'items;
+            }
         } else {
             report.files_recovered += 1;
+            if matches!(e.health, RecoveryHealth::Partial { .. }) {
+                report.partial_recovered += 1;
+            }
             if let Some(h) = hasher {
                 report.files.push(RecoveredFile {
                     path: relative(&root, &path),

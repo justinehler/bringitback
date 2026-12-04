@@ -57,13 +57,16 @@ impl Emitter<'_> {
         });
     }
 
-    fn entries(&mut self, mut list: Vec<FsEntry>, opts: &ScanOptions) -> Result<()> {
-        while !list.is_empty() {
+    fn entries(&mut self, list: Vec<FsEntry>, opts: &ScanOptions) -> Result<()> {
+        let mut it = list.into_iter();
+        loop {
             opts.check_cancelled()?;
-            let rest = list.split_off(list.len().min(DEFAULT_BATCH_SIZE));
-            self.found += list.len() as u64;
-            (self.emit)(ScanEvent::EntriesBatch(list));
-            list = rest;
+            let batch: Vec<FsEntry> = it.by_ref().take(DEFAULT_BATCH_SIZE).collect();
+            if batch.is_empty() {
+                break;
+            }
+            self.found += batch.len() as u64;
+            (self.emit)(ScanEvent::EntriesBatch(batch));
         }
         Ok(())
     }

@@ -184,7 +184,10 @@ impl DiskImager {
             s => s,
         };
         let sector64 = u64::from(sector);
-        let chunk = (self.opts.chunk_size.max(1) as u64).div_ceil(sector64) * sector64;
+        let chunk = (self.opts.chunk_size.max(1) as u64)
+            .div_ceil(sector64)
+            .checked_mul(sector64)
+            .ok_or_else(|| invalid_input("chunk size overflows"))?;
         let chunk = usize::try_from(chunk).map_err(|_| invalid_input("chunk size too large"))?;
         let total = dev.len();
         let mut report = ImagingReport {
@@ -197,6 +200,7 @@ impl DiskImager {
         progress(&report.progress());
         while pos < total {
             if self.opts.stop_flag.load(Ordering::Relaxed) {
+                let _ = out.flush();
                 report.cancelled = true;
                 return Ok(report);
             }
@@ -204,8 +208,16 @@ impl DiskImager {
             let Some(b) = buf.get_mut(..want) else {
                 break;
             };
-            if dev.read_exact_at(pos, b).is_err() {
-                self.recover_chunk(dev, pos, b, sector64, &mut report);
+            if let Err(e) = dev.read_exact_at(pos, b) {
+                if crate::device::is_fatal_device_error(&e) {
+                    let _ = out.flush();
+                    return Err(e);
+                }
+                if self.recover_chunk(dev, pos, b, sector64, &mut report)? {
+                    let _ = out.flush();
+                    report.cancelled = true;
+                    return Ok(report);
+                }
             }
             out.write_all(b)?;
             pos += want as u64;
@@ -218,6 +230,7 @@ impl DiskImager {
     }
 
     /// Re-reads a failed chunk sector by sector, zero-filling and recording failures.
+    /// Returns `Ok(true)` if cancelled mid-chunk, or `Err` on a fatal device disconnect.
     fn recover_chunk(
         &self,
         dev: &dyn BlockDevice,
@@ -225,15 +238,18 @@ impl DiskImager {
         buf: &mut [u8],
         sector: u64,
         report: &mut ImagingReport,
-    ) {
+    ) -> Result<bool> {
         if !self.opts.retry_bad_sectors {
             buf.fill(0);
             report.record_bad(pos, buf.len() as u64);
-            return;
+            return Ok(false);
         }
         let len = buf.len() as u64;
         let mut off = 0u64;
         while off < len {
+            if self.opts.stop_flag.load(Ordering::Relaxed) {
+                return Ok(true);
+            }
             // Sectors are aligned to the device, not to the chunk.
             let abs = pos + off;
             let next = (abs - abs % sector + sector).min(pos + len);
@@ -244,12 +260,16 @@ impl DiskImager {
             let Some(dst) = buf.get_mut(s..e) else {
                 break;
             };
-            if dev.read_exact_at(abs, dst).is_err() {
+            if let Err(err) = dev.read_exact_at(abs, dst) {
+                if crate::device::is_fatal_device_error(&err) {
+                    return Err(err);
+                }
                 dst.fill(0);
                 report.record_bad(abs, n);
             }
             off += n;
         }
+        Ok(false)
     }
 }
 

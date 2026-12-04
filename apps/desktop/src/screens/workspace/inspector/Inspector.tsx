@@ -231,25 +231,33 @@ function MetaTable({ entry }: { entry: FsEntry }) {
   );
 }
 
+const EXTENT_PAGE = 200;
+
 function ExtentMap({ runs }: { runs: ExtentRun[] }) {
+  const [limit, setLimit] = useState(EXTENT_PAGE);
   const total = runs.reduce((s, r) => s + r.length, 0);
   if (!runs.length) return <div className="text-[12px] text-muted">No data blocks are mapped for this entry.</div>;
   const intact = runs.filter((r) => r.state === "intact").reduce((s, r) => s + r.length, 0);
+  const barRuns = runs.slice(0, 256);
+  const tableRuns = runs.slice(0, limit);
+  const remaining = Math.max(0, runs.length - tableRuns.length);
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex h-5 overflow-hidden rounded-[5px] ring-1 ring-line">
-        {runs.map((r, i) => (
-          <div
-            key={i}
-            title={`${r.state}: ${formatBytes(r.length)} at ${hex(r.physicalOffset)}`}
-            className={cx("h-full border-r border-surface last:border-r-0", r.state === "intact" ? "bg-intact/80" : r.state === "overwritten" ? "hatch-overwritten bg-overwritten-soft" : "bg-line-strong")}
-            style={{ width: `${Math.max(1.5, (r.length / total) * 100)}%` }}
-          />
-        ))}
-      </div>
+      {total > 0 && (
+        <div className="flex h-5 overflow-hidden rounded-[5px] ring-1 ring-line">
+          {barRuns.map((r, i) => (
+            <div
+              key={i}
+              title={`${r.state}: ${formatBytes(r.length)} at ${hex(r.physicalOffset)}`}
+              className={cx("h-full border-r border-surface last:border-r-0", r.state === "intact" ? "bg-intact/80" : r.state === "overwritten" ? "hatch-overwritten bg-overwritten-soft" : "bg-line-strong")}
+              style={{ width: `${Math.max(1.5, (r.length / total) * 100)}%` }}
+            />
+          ))}
+        </div>
+      )}
       <div className="flex justify-between text-[11px] text-muted">
         <span>
-          {runs.length} {runs.length === 1 ? "extent" : "extents"}
+          {formatCount(runs.length)} {runs.length === 1 ? "extent" : "extents"}
         </span>
         <span className="font-mono">
           {formatBytes(intact)} intact of {formatBytes(total)}
@@ -265,7 +273,7 @@ function ExtentMap({ runs }: { runs: ExtentRun[] }) {
             </tr>
           </thead>
           <tbody>
-            {runs.map((r, i) => (
+            {tableRuns.map((r, i) => (
               <tr key={i} className="border-t border-line">
                 <td className="px-2.5 py-1 text-muted">{hex(r.logicalOffset)}</td>
                 <td className={cx("px-2.5 py-1", r.state === "overwritten" ? "text-overwritten" : "text-fg")} data-selectable>
@@ -276,6 +284,15 @@ function ExtentMap({ runs }: { runs: ExtentRun[] }) {
             ))}
           </tbody>
         </table>
+        {remaining > 0 && (
+          <button
+            type="button"
+            onClick={() => setLimit((n) => n + EXTENT_PAGE)}
+            className="w-full border-t border-line bg-sunken/50 px-2.5 py-1.5 text-center font-sans text-[11.5px] text-muted hover:bg-hover hover:text-fg"
+          >
+            Show {Math.min(remaining, EXTENT_PAGE)} more ({formatCount(remaining)} remaining)
+          </button>
+        )}
       </div>
     </div>
   );
@@ -287,16 +304,19 @@ function HexViewer({ entry, runs }: { entry: FsEntry; runs: ExtentRun[] }) {
   const session = useApp((s) => s.session)!;
   const [offset, setOffset] = useState(0);
   const [block, setBlock] = useState<HexBlock | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [jump, setJump] = useState("");
 
   useEffect(() => setOffset(0), [entry.id]);
   useEffect(() => {
     let live = true;
+    setBlock(null);
+    setError(null);
     void bridge()
       .readHex(session.id, entry.id, offset, PAGE)
       .then((b) => live && setBlock(b))
-      .catch(() => live && setBlock(null));
+      .catch((err: unknown) => live && setError(err instanceof Error ? err.message : String(err)));
     return () => {
       live = false;
     };
@@ -339,7 +359,9 @@ function HexViewer({ entry, runs }: { entry: FsEntry; runs: ExtentRun[] }) {
         </form>
       </div>
       <div className="scroll-quiet max-h-[320px] overflow-auto bg-surface py-1.5 font-mono text-[10.5px] leading-[1.65]" onMouseLeave={() => setHover(null)} data-selectable>
-        {!block ? (
+        {error ? (
+          <div className="px-3 py-2 font-sans text-[12px] text-muted">{error}</div>
+        ) : !block ? (
           <div className="px-3 py-2">
             <Spinner />
           </div>

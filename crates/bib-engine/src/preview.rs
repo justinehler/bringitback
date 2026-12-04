@@ -151,15 +151,33 @@ impl RecoveryContext {
                 if offset >= *size || buf.is_empty() {
                     return Ok(0);
                 }
-                let n = usize::try_from((*size - offset).min(buf.len() as u64)).unwrap_or(0);
-                let Some(dst) = buf.get_mut(..n) else {
-                    return Ok(0);
-                };
                 let pos = start
                     .checked_add(offset)
                     .ok_or_else(|| EngineError::InvalidArgument("offset overflows".into()))?;
-                self.target.device.read_exact_at(pos, dst)?;
-                Ok(n)
+                let dev_avail = self.target.device.len().saturating_sub(pos);
+                let want = (*size - offset).min(buf.len() as u64).min(dev_avail);
+                let n = usize::try_from(want).unwrap_or(0);
+                if n == 0 {
+                    return Ok(0);
+                }
+                let Some(dst) = buf.get_mut(..n) else {
+                    return Ok(0);
+                };
+                let mut done = 0usize;
+                while done < n {
+                    let Some(rem) = dst.get_mut(done..) else {
+                        break;
+                    };
+                    let k = self
+                        .target
+                        .device
+                        .read_at(pos.saturating_add(done as u64), rem)?;
+                    if k == 0 {
+                        break;
+                    }
+                    done += k;
+                }
+                Ok(done)
             }
             ContentLocation::Fs(entry) => {
                 let fs = self.fs.as_ref().ok_or_else(|| {
@@ -245,6 +263,47 @@ impl std::fmt::Debug for EntryReader<'_> {
             .field("size", &self.size)
             .field("pos", &self.pos)
             .finish()
+    }
+}
+
+impl EntryReader<'_> {
+    /// Total length of the entry in bytes.
+    pub fn len(&self) -> u64 {
+        self.size
+    }
+
+    /// `true` when the entry has zero bytes.
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    /// Reads up to `buf.len()` bytes at `offset` without re-querying SQLite for the
+    /// entry's content location.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if offset >= self.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let max_len = usize::try_from(self.size - offset)
+            .unwrap_or(usize::MAX)
+            .min(buf.len())
+            .min(MAX_RANGE);
+        let Some(dst) = buf.get_mut(..max_len) else {
+            return Ok(0);
+        };
+        let mut done = 0usize;
+        while done < max_len {
+            let Some(rem) = dst.get_mut(done..) else {
+                break;
+            };
+            let n = self
+                .ctx
+                .read_location(&self.loc, offset.saturating_add(done as u64), rem)?;
+            if n == 0 {
+                break;
+            }
+            done += n;
+        }
+        Ok(done)
     }
 }
 

@@ -131,6 +131,7 @@ export interface ScanSession {
   activeCheckpoint: number | null;
   carved: CarvedSummary;
   savedPath: string | null;
+  error?: string | null;
   /** Readable sector map: values 0..1 = scan coverage per bucket, hits per bucket in `hits`. */
   map: { buckets: number; hits: number[]; damaged: number[] };
 }
@@ -314,6 +315,7 @@ export interface ImagingProgress {
   throughput: number;
   badSectors: number;
   outputPath: string;
+  error?: string | null;
 }
 
 export interface UnlockRequest {
@@ -326,6 +328,12 @@ export type ScanEvent =
   | { type: "progress"; session: ScanSession }
   | { type: "entries"; sessionId: string; entries: FsEntry[] }
   | { type: "reset"; sessionId: string; entries: FsEntry[] };
+
+export interface EntriesPage {
+  entries: FsEntry[];
+  nextCursor: number;
+  hasMore: boolean;
+}
 
 export type Unsubscribe = () => void;
 

@@ -165,10 +165,19 @@ fn read_cu(
     vcn: u64,
     clusters: u64,
 ) -> Result<Vec<u8>> {
-    let cu_end = vcn + clusters;
+    let cu_end = vcn.saturating_add(clusters);
+    let cu_bytes = usize::try_from(
+        clusters
+            .checked_mul(cs)
+            .ok_or_else(|| corrupt("compression unit overflows"))?,
+    )
+    .map_err(|_| corrupt("compression unit too large"))?;
     let mut raw = Vec::new();
     let mut allocated = 0u64;
     for r in runs {
+        if r.vcn >= cu_end {
+            break;
+        }
         let start = r.vcn.max(vcn);
         let stop = r.end_vcn().min(cu_end);
         if start >= stop {
@@ -177,18 +186,28 @@ fn read_cu(
         let Some(lcn) = r.lcn else {
             continue;
         };
-        let n = stop - start;
-        let phys = (lcn + (start - r.vcn))
+        let n = (stop - start).min(clusters.saturating_sub(allocated));
+        if n == 0 {
+            break;
+        }
+        let phys = (lcn.saturating_add(start - r.vcn))
             .checked_mul(cs)
             .ok_or_else(|| corrupt("LCN overflow"))?;
+        let add = usize::try_from(
+            n.checked_mul(cs)
+                .ok_or_else(|| corrupt("compression run overflows"))?,
+        )
+        .map_err(|_| corrupt("compression run too large"))?;
         let at = raw.len();
-        raw.resize(at + (n * cs) as usize, 0);
+        if at.saturating_add(add) > cu_bytes {
+            return Err(corrupt("overlapping runs exceed compression unit size"));
+        }
+        raw.resize(at + add, 0);
         if let Some(dst) = raw.get_mut(at..) {
             dev.read_exact_at(phys, dst)?;
         }
         allocated += n;
     }
-    let cu_bytes = (clusters * cs) as usize;
     if allocated == 0 {
         Ok(vec![0u8; cu_bytes])
     } else if allocated >= clusters {

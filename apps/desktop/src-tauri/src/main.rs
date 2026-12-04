@@ -2,5 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    if bringitback_desktop_lib::elevation::maybe_run_helper() {
+        return;
+    }
     bringitback_desktop_lib::run();
 }

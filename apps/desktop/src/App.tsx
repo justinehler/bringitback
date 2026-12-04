@@ -3,6 +3,7 @@ import { TopBar } from "@/components/TopBar";
 import { Toasts } from "@/components/Toasts";
 import { CommandPalette } from "@/modals/CommandPalette";
 import { ImagerModal } from "@/modals/ImagerModal";
+import { PermissionModal } from "@/modals/PermissionModal";
 import { RecoveryModal } from "@/modals/RecoveryModal";
 import { UnlockModal } from "@/modals/UnlockModal";
 import { Home } from "@/screens/home/Home";
@@ -46,6 +47,7 @@ export function App() {
       <UnlockModal />
       <RecoveryModal />
       <ImagerModal />
+      <PermissionModal />
       <CommandPalette />
       <Toasts />
     </div>

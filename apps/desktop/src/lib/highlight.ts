@@ -6,41 +6,35 @@
 export type Tok = { t: string; c?: "kw" | "str" | "num" | "com" | "key" | "type" | "punct" | "h" | "em" | "code" | "link" | "quote" | "list" | "col" };
 export type Lang = "markdown" | "json" | "typescript" | "rust" | "plain" | "csv";
 
-const TS_KW = /^(?:import|from|export|default|const|let|var|function|return|if|else|for|while|of|in|new|throw|try|catch|finally|class|extends|interface|type|as|async|await|null|undefined|true|false|this|void|typeof|keyof)\b/;
-const RS_KW = /^(?:use|fn|let|mut|pub|struct|enum|impl|trait|match|if|else|for|while|loop|return|mod|crate|self|Self|as|where|move|ref|const|static|true|false|Some|None|Ok|Err)\b/;
+const TS_KW = /^(?:import|from|export|default|const|let|var|function|return|if|else|for|while|of|in|new|throw|try|catch|finally|class|extends|interface|type|as|async|await|null|undefined|true|false|this|void|typeof|keyof)$/;
+const RS_KW = /^(?:use|fn|let|mut|pub|struct|enum|impl|trait|match|if|else|for|while|loop|return|mod|crate|self|Self|as|where|move|ref|const|static|true|false|Some|None|Ok|Err)$/;
 
-function code(line: string, kw: RegExp, lineComment: string): Tok[] {
+/** Cap syntax highlighting on very large or minified payloads so preview stays instant. */
+const MAX_HIGHLIGHT_BYTES = 64 * 1024;
+const MAX_HIGHLIGHT_LINE = 2000;
+
+function code(line: string, kw: RegExp): Tok[] {
+  if (line.length > MAX_HIGHLIGHT_LINE) return [{ t: line }];
   const out: Tok[] = [];
-  let i = 0;
-  while (i < line.length) {
-    const rest = line.slice(i);
-    let m: RegExpExecArray | null;
-    if (rest.startsWith(lineComment)) {
-      out.push({ t: rest, c: "com" });
-      break;
-    }
-    if ((m = /^(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|`(?:[^`\\]|\\.)*`?)/.exec(rest))) {
-      out.push({ t: m[0], c: "str" });
-    } else if ((m = /^\b\d[\d_]*(?:\.\d+)?(?:u8|u16|u32|u64|usize|i64)?\b/.exec(rest))) {
-      out.push({ t: m[0], c: "num" });
-    } else if ((m = kw.exec(rest))) {
-      out.push({ t: m[0], c: "kw" });
-    } else if ((m = /^[A-Z][A-Za-z0-9_]*/.exec(rest))) {
-      out.push({ t: m[0], c: "type" });
-    } else if ((m = /^[A-Za-z_$][\w$]*/.exec(rest))) {
-      out.push({ t: m[0] });
-    } else if ((m = /^[{}()[\];,.<>=:+\-*/!&|?]+/.exec(rest))) {
-      out.push({ t: m[0], c: "punct" });
-    } else {
-      m = /^\s+|^./.exec(rest)!;
-      out.push({ t: m[0] });
-    }
-    i += m[0].length;
+  const re = /(\/\/.*)|("(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|`(?:[^`\\]|\\.)*`?)|(\b\d[\d_]*(?:\.\d+)?(?:u8|u16|u32|u64|usize|i64)?\b)|([A-Za-z_$][\w$]*)|([{}()[\];,.<>=:+\-*/!&|?]+)|(\s+|.)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(line))) {
+    if (m[1]) out.push({ t: m[1], c: "com" });
+    else if (m[2]) out.push({ t: m[2], c: "str" });
+    else if (m[3]) out.push({ t: m[3], c: "num" });
+    else if (m[4]) {
+      const id = m[4];
+      if (kw.test(id)) out.push({ t: id, c: "kw" });
+      else if (id[0]! >= "A" && id[0]! <= "Z") out.push({ t: id, c: "type" });
+      else out.push({ t: id });
+    } else if (m[5]) out.push({ t: m[5], c: "punct" });
+    else out.push({ t: m[0] });
   }
   return out;
 }
 
 function json(line: string): Tok[] {
+  if (line.length > MAX_HIGHLIGHT_LINE) return [{ t: line }];
   const out: Tok[] = [];
   const re = /("(?:[^"\\]|\\.)*")(\s*:)?|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|\b(true|false|null)\b|([{}[\],:])|(\s+)|(.)/g;
   let m: RegExpExecArray | null;
@@ -57,6 +51,7 @@ function json(line: string): Tok[] {
 }
 
 function inlineMd(s: string): Tok[] {
+  if (s.length > MAX_HIGHLIGHT_LINE) return [{ t: s }];
   const out: Tok[] = [];
   const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*]+\*)|(\[[^\]]+\]\([^)]+\))|([^`*[]+|.)/g;
   let m: RegExpExecArray | null;
@@ -71,10 +66,10 @@ function inlineMd(s: string): Tok[] {
 
 export function highlight(text: string, lang: Lang): Tok[][] {
   const lines = text.replace(/\n$/, "").split("\n");
-  if (lang === "plain") return lines.map((l) => [{ t: l }]);
+  if (lang === "plain" || text.length > MAX_HIGHLIGHT_BYTES) return lines.map((l) => [{ t: l }]);
   if (lang === "json") return lines.map(json);
-  if (lang === "typescript") return lines.map((l) => code(l, TS_KW, "//"));
-  if (lang === "rust") return lines.map((l) => code(l, RS_KW, "//"));
+  if (lang === "typescript") return lines.map((l) => code(l, TS_KW));
+  if (lang === "rust") return lines.map((l) => code(l, RS_KW));
   if (lang === "csv")
     return lines.map((l, row) =>
       l.split(",").flatMap((cell, i, arr) => {

@@ -19,6 +19,8 @@ pub const SCHEME: &str = "bib-preview";
 pub const MAX_CHUNK: u64 = 8 << 20;
 /// Files up to this size are sent whole when no `Range` is given.
 pub const MAX_WHOLE: u64 = 64 << 20;
+/// Largest image streamed directly as a grid thumbnail without blowing up webview RAM.
+pub const MAX_THUMB: u64 = 16 << 20;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PreviewRoute {
@@ -236,6 +238,11 @@ pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
         return match backend.read_raw_preview_jpeg(session, entry) {
             Ok(Some(jpeg)) => {
                 let mut headers = base_headers();
+                if thumb {
+                    if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
+                        cc.1 = "private, max-age=300".into();
+                    }
+                }
                 headers.push(("Content-Type", "image/jpeg".into()));
                 headers.push(("Content-Length", jpeg.len().to_string()));
                 PreviewResponse {
@@ -250,10 +257,14 @@ pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
     }
     if thumb {
         match info.preview {
-            // The webview scales the original; small enough for a grid cell.
-            PreviewKind::Image if info.size <= MAX_WHOLE => {}
+            // The webview scales the original; cap size so giant uncompressed images
+            // never exhaust webview memory when scrolling a photo grid.
+            PreviewKind::Image if info.size <= MAX_THUMB => {}
             PreviewKind::Video => {
                 let mut headers = base_headers();
+                if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
+                    cc.1 = "private, max-age=300".into();
+                }
                 headers.push(("Content-Type", "image/svg+xml".into()));
                 headers.push(("Content-Length", VIDEO_POSTER.len().to_string()));
                 return PreviewResponse {
@@ -300,7 +311,19 @@ pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
     // The content may end early (damaged or shorter than recorded): say what was sent.
     let sent = if head_only { len } else { body.len() as u64 };
     let mut headers = base_headers();
-    headers.push(("Content-Type", info.mime.into()));
+    if thumb {
+        if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
+            cc.1 = "private, max-age=300".into();
+        }
+    }
+    // For images starting at byte 0, prefer sniffed magic MIME so misnamed photos still
+    // decode in the webview (best-effort preview).
+    let mime = if info.preview == PreviewKind::Image && start == 0 {
+        crate::backend::media::sniff_image_mime(&body).unwrap_or(info.mime)
+    } else {
+        info.mime
+    };
+    headers.push(("Content-Type", mime.into()));
     headers.push(("Accept-Ranges", "bytes".into()));
     headers.push(("Content-Length", sent.to_string()));
     if status == 206 && sent > 0 {
@@ -313,6 +336,41 @@ pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
         status,
         headers,
         body,
+    }
+}
+
+#[cfg(feature = "desktop")]
+static PREVIEW_SLOTS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "desktop")]
+const MAX_CONCURRENT_PREVIEWS: usize = 6;
+
+#[cfg(feature = "desktop")]
+struct PreviewPermit;
+
+#[cfg(feature = "desktop")]
+impl PreviewPermit {
+    fn acquire() -> Self {
+        let (mu, cv) =
+            PREVIEW_SLOTS.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let mut active = mu.lock().unwrap_or_else(|p| p.into_inner());
+        while *active >= MAX_CONCURRENT_PREVIEWS {
+            active = cv.wait(active).unwrap_or_else(|p| p.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+#[cfg(feature = "desktop")]
+impl Drop for PreviewPermit {
+    fn drop(&mut self) {
+        if let Some((mu, cv)) = PREVIEW_SLOTS.get() {
+            let mut active = mu.lock().unwrap_or_else(|p| p.into_inner());
+            *active = active.saturating_sub(1);
+            cv.notify_one();
+        }
     }
 }
 
@@ -345,8 +403,10 @@ pub fn handle<R: tauri::Runtime>(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    // Engine reads can be slow on failing drives; never block the protocol thread.
+    // Engine reads can be slow on failing drives; never block the protocol thread, and
+    // cap concurrent workers so a burst of grid thumbnails doesn't thrash the disk.
     std::thread::spawn(move || {
+        let _permit = PreviewPermit::acquire();
         let r = serve(
             &backend,
             PreviewRequest {

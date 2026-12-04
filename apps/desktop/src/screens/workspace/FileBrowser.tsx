@@ -89,6 +89,19 @@ function UnifiedBrowserBar() {
   const active = filtersActive(filters);
   const inputRef = useRef<HTMLInputElement>(null);
   const inDeletedView = view?.kind === "deleted";
+  const [draftText, setDraftText] = useState(filters.text);
+
+  // Sync external filter resets (e.g., Clear button or switching sessions) into the input.
+  useEffect(() => {
+    setDraftText(filters.text);
+  }, [filters.text]);
+
+  // Debounce search typing so filtering 500k+ entries doesn't run on every keystroke.
+  useEffect(() => {
+    if (draftText === filters.text) return;
+    const t = setTimeout(() => setFilters({ text: draftText }), 180);
+    return () => clearTimeout(t);
+  }, [draftText, filters.text, setFilters]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -102,8 +115,10 @@ function UnifiedBrowserBar() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const clearAll = () =>
+  const clearAll = () => {
+    setDraftText("");
     setFilters({ deletedOnly: false, hideOverwritten: false, dateRange: "all", sizeRange: "all", ext: "all", text: "" });
+  };
 
   return (
     <div className="flex min-h-[42px] shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line px-3 py-1.5">
@@ -116,9 +131,9 @@ function UnifiedBrowserBar() {
           <Search size={13} className="text-subtle" />
           <input
             ref={inputRef}
-            value={filters.text}
-            onChange={(e) => setFilters({ text: e.target.value })}
-            onKeyDown={(e) => e.key === "Escape" && (setFilters({ text: "" }), e.currentTarget.blur())}
+            value={draftText}
+            onChange={(e) => setDraftText(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && (setDraftText(""), setFilters({ text: "" }), e.currentTarget.blur())}
             placeholder="Search files…"
             aria-label="Search files"
             className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:text-subtle"
@@ -339,6 +354,8 @@ function useRowInteractions(items: FsEntry[]) {
 /* -------------------------------- list view ------------------------------ */
 
 const ROW_H = 31;
+/** Stay well below WebKit/Blink's ~16.7M px CSS element height limit when listing 1M+ files. */
+const MAX_SCROLL_H = 10_000_000;
 // Show Modified early (@[580px]) and Found via on wider panes (@[840px])
 const COLS =
   "grid-cols-[28px_minmax(0,1fr)_96px_78px] @[580px]:grid-cols-[28px_minmax(180px,1fr)_96px_80px_106px] @[840px]:grid-cols-[28px_minmax(200px,1fr)_102px_84px_112px_138px]";
@@ -347,19 +364,50 @@ function ListView({ listing }: { listing: ListingResult }) {
   const { items } = listing;
   const sort = useApp((s) => s.sort);
   const setSort = useApp((s) => s.setSort);
+  const view = useApp((s) => s.view);
+  const folderId = useApp((s) => s.folderId);
+  const filters = useApp((s) => s.filters);
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items);
   const { totals, selected } = useFolderSelection();
   const entries = useApp((s) => s.entries);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [range, setRange] = useState({ start: 0, end: 60 });
+  const rafRef = useRef<number | null>(null);
+  const [range, setRange] = useState({ start: 0, end: 80, offset: 0 });
+
+  const virtualH = items.length * ROW_H;
+  const canvasH = Math.min(virtualH, MAX_SCROLL_H);
 
   const measure = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const start = Math.max(0, Math.floor(el.scrollTop / ROW_H) - 10);
-    const end = Math.min(items.length, Math.ceil((el.scrollTop + el.clientHeight) / ROW_H) + 10);
-    setRange((r) => (r.start === start && r.end === end ? r : { start, end }));
-  }, [items.length]);
+    const overscan = 30;
+    const maxScroll = Math.max(0, canvasH - el.clientHeight);
+    const maxVirtual = Math.max(0, virtualH - el.clientHeight);
+    const virtualTop = maxScroll > 0 && virtualH > MAX_SCROLL_H ? (el.scrollTop / maxScroll) * maxVirtual : el.scrollTop;
+    const start = Math.max(0, Math.floor(virtualTop / ROW_H) - overscan);
+    const end = Math.min(items.length, Math.ceil((virtualTop + el.clientHeight) / ROW_H) + overscan);
+    // Offset converts virtual row coordinates back into canvas coordinates around el.scrollTop.
+    const offset = el.scrollTop - virtualTop;
+    setRange((r) => (r.start === start && r.end === end && Math.abs(r.offset - offset) < 0.5 ? r : { start, end, offset }));
+  }, [items.length, canvasH, virtualH]);
+
+  const onScroll = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      measure();
+    });
+  }, [measure]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [view, folderId, filters, sort]);
 
   useLayoutEffect(measure, [measure]);
   useEffect(() => {
@@ -370,18 +418,42 @@ function ListView({ listing }: { listing: ListingResult }) {
     return () => ro.disconnect();
   }, [measure]);
 
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   useEffect(() => {
     const el = scrollRef.current;
-    const idx = items.findIndex((x) => x.id === focusedId);
-    if (!el || idx < 0) return;
+    if (!el || !focusedId) return;
+    const idx = itemsRef.current.findIndex((x) => x.id === focusedId);
+    if (idx < 0) return;
+    const maxScroll = Math.max(0, canvasH - el.clientHeight);
+    const maxVirtual = Math.max(0, virtualH - el.clientHeight);
+    const toScroll = (vTop: number) => (maxVirtual > 0 && virtualH > MAX_SCROLL_H ? (vTop / maxVirtual) * maxScroll : vTop);
+    const curVTop = maxScroll > 0 && virtualH > MAX_SCROLL_H ? (el.scrollTop / maxScroll) * maxVirtual : el.scrollTop;
     const top = idx * ROW_H;
-    if (top < el.scrollTop) el.scrollTop = top;
-    else if (top + ROW_H > el.scrollTop + el.clientHeight) el.scrollTop = top + ROW_H - el.clientHeight;
-  }, [focusedId, items]);
+    if (top < curVTop) el.scrollTop = toScroll(top);
+    else if (top + ROW_H > curVTop + el.clientHeight) el.scrollTop = toScroll(top + ROW_H - el.clientHeight);
+  }, [focusedId, canvasH, virtualH]);
 
-  const allIds = useMemo(() => items.flatMap(filesOf), [items, filesOf]);
-  const allSelected = allIds.length > 0 && allIds.every((id) => selection.has(id));
-  const someSelected = !allSelected && allIds.some((id) => selection.has(id));
+  // O(1) when nothing is selected; avoid allocating an N-element array on every scan batch.
+  const { allSelected, someSelected } = useMemo(() => {
+    if (selection.size === 0 || items.length === 0) return { allSelected: false, someSelected: false };
+    let anySel = false;
+    let anyUnsel = false;
+    for (const item of items) {
+      if (item.kind === "file") {
+        if (selection.has(item.id)) anySel = true;
+        else anyUnsel = true;
+      } else {
+        const tot = totals.get(item.id) ?? 0;
+        if (tot === 0) continue;
+        const sel = selected.get(item.id) ?? 0;
+        if (sel > 0) anySel = true;
+        if (sel < tot) anyUnsel = true;
+      }
+      if (anySel && anyUnsel) break;
+    }
+    return { allSelected: anySel && !anyUnsel, someSelected: anySel && anyUnsel };
+  }, [items, selection, totals, selected]);
   const showPath = listing.mode === "view";
 
   const header = (key: SortKey, label: string, align: "left" | "right" = "left") => (
@@ -400,7 +472,12 @@ function ListView({ listing }: { listing: ListingResult }) {
     <div className="flex min-h-0 flex-1 flex-col">
       <div className={cx("grid h-8 shrink-0 items-center border-b border-line pr-3 pl-2", COLS)} role="row">
         <div className="flex justify-center">
-          <Checkbox label="Select all in this list" checked={allSelected} indeterminate={someSelected} onChange={(v) => toggleSelect(allIds, v)} />
+          <Checkbox
+            label="Select all in this list"
+            checked={allSelected}
+            indeterminate={someSelected}
+            onChange={(v) => toggleSelect(items.flatMap(filesOf), v)}
+          />
         </div>
         {header("name", "Name")}
         {header("health", "Status")}
@@ -410,7 +487,7 @@ function ListView({ listing }: { listing: ListingResult }) {
       </div>
       <div
         ref={scrollRef}
-        onScroll={measure}
+        onScroll={onScroll}
         tabIndex={0}
         role="grid"
         aria-label="Files"
@@ -418,7 +495,7 @@ function ListView({ listing }: { listing: ListingResult }) {
         onKeyDown={(e) => onKeyDown(e)}
         className="scroll-quiet min-h-0 flex-1 overflow-y-auto outline-none focus-visible:outline-none"
       >
-        <div style={{ height: items.length * ROW_H, position: "relative" }}>
+        <div style={{ height: canvasH, position: "relative" }}>
           {items.slice(range.start, range.end).map((e, i) => {
             const idx = range.start + i;
             const isFolder = e.kind === "folder";
@@ -438,7 +515,7 @@ function ListView({ listing }: { listing: ListingResult }) {
                   focused ? "bg-accent-soft" : sel > 0 && sel === total ? "bg-selection" : idx % 2 === 1 ? "bg-hover/35" : "",
                   !focused && "hover:bg-hover",
                 )}
-                style={{ top: idx * ROW_H, height: ROW_H }}
+                style={{ top: idx * ROW_H + range.offset, height: ROW_H }}
               >
                 <div className="flex justify-center">
                   <Checkbox label={`Select ${e.name}`} checked={total > 0 && sel === total} indeterminate={sel > 0 && sel < total} disabled={total === 0} onChange={(v) => toggleSelect(filesOf(e), v)} />
@@ -466,83 +543,152 @@ function ListView({ listing }: { listing: ListingResult }) {
 
 /* -------------------------------- grid view ------------------------------ */
 
+const GRID_GAP = 12;
+const GRID_PAD = 12;
+const GRID_FOOTER_H = 44;
+
 function GridView({ listing }: { listing: ListingResult }) {
   const { items } = listing;
   const session = useApp((s) => s.session)!;
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items);
   const { totals, selected } = useFolderSelection();
   const ref = useRef<HTMLDivElement>(null);
-  const [cols, setCols] = useState(4);
-  const [limit, setLimit] = useState(120);
+  const rafRef = useRef<number | null>(null);
+  const [layout, setLayout] = useState({ cols: 4, rowH: 180 });
+  const [range, setRange] = useState({ startRow: 0, endRow: 10, offset: 0 });
 
+  const rowCount = Math.ceil(items.length / layout.cols);
+  const rowStep = layout.rowH + GRID_GAP;
+  const virtualH = rowCount > 0 ? rowCount * rowStep - GRID_GAP : 0;
+  const canvasH = Math.min(virtualH, MAX_SCROLL_H);
+
+  const measure = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    const innerW = Math.max(152, el.clientWidth - GRID_PAD * 2);
+    const cols = Math.max(1, Math.floor((innerW + GRID_GAP) / (152 + GRID_GAP)));
+    const tileW = (innerW - GRID_GAP * (cols - 1)) / cols;
+    const rowH = Math.round(tileW * 0.75 + GRID_FOOTER_H);
+    const step = rowH + GRID_GAP;
+    const rows = Math.ceil(items.length / cols);
+    const vH = rows > 0 ? rows * step - GRID_GAP : 0;
+    const cH = Math.min(vH, MAX_SCROLL_H);
+    const maxScroll = Math.max(0, cH - el.clientHeight);
+    const maxVirtual = Math.max(0, vH - el.clientHeight);
+    const vTop = maxScroll > 0 && vH > MAX_SCROLL_H ? (el.scrollTop / maxScroll) * maxVirtual : el.scrollTop;
+    const overscan = 3;
+    const startRow = Math.max(0, Math.floor(vTop / step) - overscan);
+    const endRow = Math.min(rows, Math.ceil((vTop + el.clientHeight) / step) + overscan);
+    const offset = el.scrollTop - vTop;
+    setLayout((prev) => (prev.cols === cols && prev.rowH === rowH ? prev : { cols, rowH }));
+    setRange((prev) => (prev.startRow === startRow && prev.endRow === endRow && Math.abs(prev.offset - offset) < 0.5 ? prev : { startRow, endRow, offset }));
+  }, [items.length]);
+
+  const onScroll = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      measure();
+    });
+  }, [measure]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  useLayoutEffect(measure, [measure]);
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setCols(Math.max(1, Math.floor((el.clientWidth - 24 + 12) / (152 + 12)))));
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [measure]);
 
-  useEffect(() => setLimit(120), [items]);
+  const view = useApp((s) => s.view);
+  const folderId = useApp((s) => s.folderId);
+  const filters = useApp((s) => s.filters);
+  const sort = useApp((s) => s.sort);
+
+  useEffect(() => {
+    if (ref.current) ref.current.scrollTop = 0;
+  }, [view, folderId, filters, sort]);
+
+  const visibleRows: number[] = [];
+  for (let r = range.startRow; r < range.endRow; r++) visibleRows.push(r);
 
   return (
     <div
       ref={ref}
       tabIndex={0}
-      onKeyDown={(e) => onKeyDown(e, cols)}
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        if (el.scrollTop + el.clientHeight > el.scrollHeight - 400 && limit < items.length) setLimit((l) => l + 120);
-      }}
+      onKeyDown={(e) => onKeyDown(e, layout.cols)}
+      onScroll={onScroll}
       className="scroll-quiet min-h-0 flex-1 overflow-y-auto p-3 outline-none"
       role="grid"
       aria-label="Files"
     >
-      <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(152px, 1fr))` }}>
-        {items.slice(0, limit).map((e) => {
-          const isFolder = e.kind === "folder";
-          const total = isFolder ? (totals.get(e.id) ?? 0) : 1;
-          const sel = isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0;
-          const checked = total > 0 && sel === total;
-          const focused = focusedId === e.id;
+      <div style={{ height: canvasH, position: "relative" }}>
+        {visibleRows.map((rowIdx) => {
+          const start = rowIdx * layout.cols;
+          const slice = items.slice(start, start + layout.cols);
           return (
             <div
-              key={e.id}
-              role="gridcell"
-              aria-selected={checked}
-              onClick={(ev) => onClick(e, ev)}
-              onDoubleClick={() => onOpen(e)}
-              className={cx("group relative flex flex-col overflow-hidden rounded-[9px] border transition-colors", focused ? "border-accent ring-2 ring-accent/30" : checked ? "border-accent/60" : "border-line hover:border-line-strong")}
+              key={rowIdx}
+              className="absolute inset-x-0 grid gap-3"
+              style={{
+                top: rowIdx * rowStep + range.offset,
+                gridTemplateColumns: `repeat(${layout.cols}, minmax(0, 1fr))`,
+              }}
             >
-              <div className="relative aspect-[4/3] overflow-hidden bg-sunken">
-                {isFolder ? (
-                  <div className="flex size-full items-center justify-center">
-                    <EntryIcon entry={e} size={40} />
+              {slice.map((e) => {
+                const isFolder = e.kind === "folder";
+                const total = isFolder ? (totals.get(e.id) ?? 0) : 1;
+                const sel = isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0;
+                const checked = total > 0 && sel === total;
+                const focused = focusedId === e.id;
+                return (
+                  <div
+                    key={e.id}
+                    role="gridcell"
+                    aria-selected={checked}
+                    onClick={(ev) => onClick(e, ev)}
+                    onDoubleClick={() => onOpen(e)}
+                    className={cx("group relative flex flex-col overflow-hidden rounded-[9px] border transition-colors", focused ? "border-accent ring-2 ring-accent/30" : checked ? "border-accent/60" : "border-line hover:border-line-strong")}
+                  >
+                    <div className="relative aspect-[4/3] overflow-hidden bg-sunken">
+                      {isFolder ? (
+                        <div className="flex size-full items-center justify-center">
+                          <EntryIcon entry={e} size={40} />
+                        </div>
+                      ) : (
+                        <Thumb sessionId={session.id} entry={e} size={300} className="absolute inset-0" />
+                      )}
+                      <div className={cx("absolute top-1.5 left-1.5 transition-opacity", checked || sel > 0 ? "opacity-100" : "opacity-0 group-hover:opacity-100")}>
+                        <Checkbox label={`Select ${e.name}`} checked={checked} indeterminate={sel > 0 && sel < total} onChange={(v) => toggleSelect(filesOf(e), v)} className="shadow-sm" />
+                      </div>
+                      {!isFolder && (
+                        <div className="absolute top-1.5 right-1.5 rounded-full bg-black/45 p-[3px] backdrop-blur-sm">
+                          <HealthBadge health={e.health} contentStatus={e.contentStatus} compact />
+                        </div>
+                      )}
+                      {e.preview === "video" && e.durationSec !== undefined && (
+                        <div className="absolute right-1.5 bottom-1.5 flex items-center gap-1 rounded-[4px] bg-black/60 px-1.5 py-0.5 font-mono text-[10.5px] text-white">
+                          <Play size={9} fill="currentColor" />
+                          {formatClock(e.durationSec)}
+                        </div>
+                      )}
+                    </div>
+                    <div className="border-t border-line px-2 py-1.5">
+                      <div className="truncate text-[12px] font-medium" title={e.name}>
+                        {e.name}
+                      </div>
+                      <div className="truncate font-mono text-[10.5px] text-subtle">{isFolder ? `${formatCount(total)} files` : formatBytes(e.size)}</div>
+                    </div>
                   </div>
-                ) : (
-                  <Thumb sessionId={session.id} entry={e} size={300} className="absolute inset-0" />
-                )}
-                <div className={cx("absolute top-1.5 left-1.5 transition-opacity", checked || sel > 0 ? "opacity-100" : "opacity-0 group-hover:opacity-100")}>
-                  <Checkbox label={`Select ${e.name}`} checked={checked} indeterminate={sel > 0 && sel < total} onChange={(v) => toggleSelect(filesOf(e), v)} className="shadow-sm" />
-                </div>
-                {!isFolder && (
-                  <div className="absolute top-1.5 right-1.5 rounded-full bg-black/45 p-[3px] backdrop-blur-sm">
-                    <HealthBadge health={e.health} contentStatus={e.contentStatus} compact />
-                  </div>
-                )}
-                {e.preview === "video" && e.durationSec !== undefined && (
-                  <div className="absolute right-1.5 bottom-1.5 flex items-center gap-1 rounded-[4px] bg-black/60 px-1.5 py-0.5 font-mono text-[10.5px] text-white">
-                    <Play size={9} fill="currentColor" />
-                    {formatClock(e.durationSec)}
-                  </div>
-                )}
-              </div>
-              <div className="border-t border-line px-2 py-1.5">
-                <div className="truncate text-[12px] font-medium" title={e.name}>
-                  {e.name}
-                </div>
-                <div className="truncate font-mono text-[10.5px] text-subtle">{isFolder ? `${formatCount(total)} files` : formatBytes(e.size)}</div>
-              </div>
+                );
+              })}
             </div>
           );
         })}
@@ -573,6 +719,11 @@ function EmptyState({ listing }: { listing: ListingResult }) {
     );
   } else if (scanning) {
     title = "Scanning…";
+  } else if (session.state === "failed") {
+    title = "Scan stopped by an error";
+    body = <p className="text-[12.5px] text-subtle">{session.error || "The drive couldn't be read."}</p>;
+  } else if (session.state === "cancelled") {
+    title = "Scan stopped before any files were found in this view";
   } else if (view?.kind === "carved" && session.mode === "quick") {
     title = "Raw carving requires a deep scan";
     body = (

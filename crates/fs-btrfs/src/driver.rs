@@ -35,7 +35,7 @@
 //! Deleted entries are scored against the live extent tree (see [`crate::alloc`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use bib_fs::{
     read_from_extents, AllocationBitmap, BibFsError, BlockDevice, EntryKind, EntrySource,
@@ -156,7 +156,7 @@ impl FilesystemDriver for BtrfsDriver {
         Ok(Box::new(BtrfsMounted {
             fs,
             info,
-            alloc: OnceLock::new(),
+            alloc: Mutex::new(None),
             cache: Mutex::new(None),
         }))
     }
@@ -218,7 +218,7 @@ fn build_info(fs: &BtrfsFs) -> ProbeResult {
 struct BtrfsMounted {
     fs: BtrfsFs,
     info: ProbeResult,
-    alloc: OnceLock<Result<Arc<AllocIndex>, String>>,
+    alloc: Mutex<Option<Result<Arc<AllocIndex>, String>>>,
     cache: Mutex<Option<CachedExtent>>,
 }
 
@@ -714,12 +714,15 @@ impl Emitter<'_> {
                 b.id,
             ))
         });
-        while !list.is_empty() {
+        let mut it = list.into_iter();
+        loop {
             opts.check_cancelled()?;
-            let rest = list.split_off(list.len().min(DEFAULT_BATCH_SIZE));
-            self.found += list.len() as u64;
-            (self.emit)(ScanEvent::EntriesBatch(list));
-            list = rest;
+            let batch: Vec<FsEntry> = it.by_ref().take(DEFAULT_BATCH_SIZE).collect();
+            if batch.is_empty() {
+                break;
+            }
+            self.found += batch.len() as u64;
+            (self.emit)(ScanEvent::EntriesBatch(batch));
         }
         opts.check_cancelled()
     }
@@ -739,14 +742,30 @@ fn tree_label(roots: &RootTree, tree: u64) -> String {
 }
 
 impl BtrfsMounted {
-    fn alloc(&self) -> Result<Arc<AllocIndex>, String> {
-        self.alloc
-            .get_or_init(|| {
-                AllocIndex::build(&self.fs, &|| false)
-                    .map(Arc::new)
-                    .map_err(|e| e.to_string())
-            })
-            .clone()
+    fn alloc(&self, opts: &ScanOptions) -> Result<Result<Arc<AllocIndex>, String>, BibFsError> {
+        if let Ok(guard) = self.alloc.lock() {
+            if let Some(cached) = guard.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+        let stop = || opts.is_cancelled();
+        match AllocIndex::build(&self.fs, &stop) {
+            Ok(a) => {
+                let res = Ok(Arc::new(a));
+                if let Ok(mut guard) = self.alloc.lock() {
+                    *guard = Some(res.clone());
+                }
+                Ok(res)
+            }
+            Err(BibFsError::Cancelled) => Err(BibFsError::Cancelled),
+            Err(e) => {
+                let res = Err(e.to_string());
+                if let Ok(mut guard) = self.alloc.lock() {
+                    *guard = Some(res.clone());
+                }
+                Ok(res)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1585,7 +1604,7 @@ impl MountedFs for BtrfsMounted {
         let mut sink = Sink::default();
         let needs_alloc = deep || !matches!(target, Target::Live);
         let alloc = if needs_alloc {
-            match self.alloc() {
+            match self.alloc(opts)? {
                 Ok(a) => Some(a),
                 Err(e) => {
                     em.warn(format!(
@@ -1650,7 +1669,7 @@ impl MountedFs for BtrfsMounted {
     }
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
-        match self.alloc() {
+        match self.alloc(&ScanOptions::default())? {
             Ok(a) => Ok(Some(Box::new(SharedBitmap(a)))),
             Err(_) => Ok(None),
         }
