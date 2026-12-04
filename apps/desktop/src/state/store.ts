@@ -1,5 +1,16 @@
 import { create } from "zustand";
-import { bridge, BridgeError, type DeviceInfo, type FsEntry, type ScanEvent, type ScanMode, type ScanSession, type Unsubscribe } from "@/api/bridge";
+import {
+  bridge,
+  BridgeError,
+  type DeviceInfo,
+  type DuplicateGroupInfo,
+  type DuplicateScanProgress,
+  type FsEntry,
+  type ScanEvent,
+  type ScanMode,
+  type ScanSession,
+  type Unsubscribe,
+} from "@/api/bridge";
 
 export type ThemePref = "system" | "light" | "dark";
 
@@ -14,16 +25,36 @@ export type SmartView =
 export type SortKey = "name" | "health" | "size" | "modified" | "source";
 
 export type DateRangeFilter = "all" | "24h" | "7d" | "30d" | "1y";
-export type SizeFilter = "all" | "lt1m" | "gt1m" | "gt10m" | "gt100m" | "gt1g";
+export type SizeFilter = "all" | "lt1m" | "gt1m" | "gt10m" | "gt50m" | "gt100m" | "gt1g";
+/** File-type narrowing used by presets ("docs" covers documents, text, code and archives). */
+export type TypeFilter = "all" | "photo" | "video" | "audio" | "docs";
+/** Which timestamp the date filter compares: last modified, or when the file was deleted. */
+export type DateBasis = "modified" | "deleted";
 
 export interface Filters {
   deletedOnly: boolean;
   hideOverwritten: boolean;
   dateRange: DateRangeFilter;
+  dateBasis: DateBasis;
   sizeRange: SizeFilter;
+  typeFilter: TypeFilter;
   ext: string;
   text: string;
+  /** Hide noisy OS and developer cache paths (.Spotlight-V100, .DS_Store, node_modules, Caches…). Off by default. */
+  hideSystemFiles: boolean;
 }
+
+/** A named set of filter criteria. Built-in presets ship with the app; custom ones live in localStorage. */
+export interface FilterPreset {
+  id: string;
+  name: string;
+  description?: string;
+  builtin?: boolean;
+  /** Criteria applied on top of the defaults when the preset is chosen. */
+  filters: Partial<Filters>;
+}
+
+export type WorkspaceTool = "raw-search" | "video-rebuild" | "custom-rules" | "duplicates";
 
 export interface Toast {
   id: number;
@@ -135,6 +166,21 @@ interface State {
   paletteOpen: boolean;
   fullDiskAccessPrompt: FullDiskAccessPrompt | null;
   toasts: Toast[];
+
+  /** Saved custom filter presets (persisted under `bib.filterPresets`). */
+  filterPresets: FilterPreset[];
+  /** Entry ids of the open scan that were already recovered (this run or earlier). */
+  recoveredIds: Set<string>;
+
+  duplicateGroups: DuplicateGroupInfo[];
+  duplicateScanning: boolean;
+  duplicateProgress: { done: number; total: number } | null;
+  /** Hide extra identical copies, keeping the best one. Off until the user turns it on. */
+  foldDuplicates: boolean;
+
+  rawSearchOpen: boolean;
+  videoRebuildOpen: boolean;
+  customRulesOpen: boolean;
 }
 
 interface Actions {
@@ -166,16 +212,101 @@ interface Actions {
   dismissFullDiskAccessPrompt(): void;
   toast(text: string, tone?: Toast["tone"]): void;
   dismissToast(id: number): void;
+
+  applyFilterPreset(p: FilterPreset): void;
+  saveFilterPreset(name: string): FilterPreset | null;
+  deleteFilterPreset(id: string): void;
+  markRecovered(ids: string[]): void;
+  runDuplicateScan(): Promise<void>;
+  cancelDuplicateScan(): void;
+  setFoldDuplicates(v: boolean): void;
+  setRawSearchOpen(v: boolean): void;
+  setVideoRebuildOpen(v: boolean): void;
+  setCustomRulesOpen(v: boolean): void;
+  openTool(tool: WorkspaceTool): void;
 }
 
-const DEFAULT_FILTERS: Filters = {
+export const DEFAULT_FILTERS: Filters = {
   deletedOnly: false,
   hideOverwritten: false,
   dateRange: "all",
+  dateBasis: "modified",
   sizeRange: "all",
+  typeFilter: "all",
   ext: "all",
   text: "",
+  hideSystemFiles: false,
 };
+
+/** One-click presets. None is applied automatically. */
+export const BUILTIN_PRESETS: FilterPreset[] = [
+  { id: "builtin:deleted-photos", name: "Deleted photos", description: "Photos that were deleted", builtin: true, filters: { deletedOnly: true, typeFilter: "photo" } },
+  {
+    id: "builtin:recent-deleted",
+    name: "Recently deleted (30 days)",
+    description: "Anything deleted in the last month",
+    builtin: true,
+    filters: { deletedOnly: true, dateRange: "30d", dateBasis: "deleted" },
+  },
+  { id: "builtin:large-videos", name: "Large videos (> 50 MB)", description: "Big clips worth checking first", builtin: true, filters: { typeFilter: "video", sizeRange: "gt50m" } },
+  { id: "builtin:docs-archives", name: "Documents & archives", description: "Docs, text, spreadsheets and zip files", builtin: true, filters: { typeFilter: "docs" } },
+];
+
+const PRESETS_KEY = "bib.filterPresets";
+const DATE_RANGES: DateRangeFilter[] = ["all", "24h", "7d", "30d", "1y"];
+const SIZE_RANGES: SizeFilter[] = ["all", "lt1m", "gt1m", "gt10m", "gt50m", "gt100m", "gt1g"];
+const TYPE_FILTERS: TypeFilter[] = ["all", "photo", "video", "audio", "docs"];
+
+/** Keeps only well-formed filter fields from untrusted (stored) JSON. */
+function sanitizeFilters(raw: unknown): Partial<Filters> {
+  if (!raw || typeof raw !== "object") return {};
+  const r = raw as Record<string, unknown>;
+  const out: Partial<Filters> = {};
+  if (typeof r.deletedOnly === "boolean") out.deletedOnly = r.deletedOnly;
+  if (typeof r.hideOverwritten === "boolean") out.hideOverwritten = r.hideOverwritten;
+  if (typeof r.hideSystemFiles === "boolean") out.hideSystemFiles = r.hideSystemFiles;
+  if (DATE_RANGES.includes(r.dateRange as DateRangeFilter)) out.dateRange = r.dateRange as DateRangeFilter;
+  if (r.dateBasis === "modified" || r.dateBasis === "deleted") out.dateBasis = r.dateBasis;
+  if (SIZE_RANGES.includes(r.sizeRange as SizeFilter)) out.sizeRange = r.sizeRange as SizeFilter;
+  if (TYPE_FILTERS.includes(r.typeFilter as TypeFilter)) out.typeFilter = r.typeFilter as TypeFilter;
+  if (typeof r.ext === "string" && r.ext.length <= 32) out.ext = r.ext;
+  if (typeof r.text === "string" && r.text.length <= 256) out.text = r.text;
+  return out;
+}
+
+const readPresets = (): FilterPreset[] => {
+  try {
+    const raw = localStorage.getItem(PRESETS_KEY);
+    if (!raw) return [];
+    const list: unknown = JSON.parse(raw);
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((p): p is Record<string, unknown> => !!p && typeof p === "object" && typeof (p as { id?: unknown }).id === "string" && typeof (p as { name?: unknown }).name === "string")
+      .slice(0, 50)
+      .map((p) => ({ id: p.id as string, name: (p.name as string).slice(0, 80), filters: sanitizeFilters(p.filters) }));
+  } catch {
+    return [];
+  }
+};
+
+const writePresets = (list: FilterPreset[]) => {
+  try {
+    localStorage.setItem(PRESETS_KEY, JSON.stringify(list.map(({ id, name, filters }) => ({ id, name, filters }))));
+  } catch {
+    /* storage unavailable: presets still work for this session */
+  }
+};
+
+/** Filters a preset produces (everything else back to defaults; the system-files toggle is kept). */
+export function presetFilters(p: FilterPreset, current: Filters): Filters {
+  return { ...DEFAULT_FILTERS, hideSystemFiles: current.hideSystemFiles, ...p.filters };
+}
+
+/** True when `f` is exactly what applying preset `p` would produce. */
+export function presetMatches(p: FilterPreset, f: Filters): boolean {
+  const want = presetFilters(p, f);
+  return (Object.keys(want) as Array<keyof Filters>).every((k) => want[k] === f[k]);
+}
 
 const readTheme = (): ThemePref => {
   try {
@@ -207,6 +338,9 @@ let revTimer: ReturnType<typeof setTimeout> | null = null;
 let folderRebuildTimer: ReturnType<typeof setTimeout> | null = null;
 let folderTotalsDirty = false;
 let lastRevAt = 0;
+let dupJobId: string | null = null;
+let dupUnsub: Unsubscribe | null = null;
+let dupEpoch = 0;
 
 export const useApp = create<State & Actions>((set, get) => {
   const clearTimers = () => {
@@ -442,6 +576,47 @@ export const useApp = create<State & Actions>((set, get) => {
     }
   };
 
+  /** Drops duplicate-scan subscriptions and per-session power-tool state. */
+  const resetSessionTools = (): Pick<State, "recoveredIds" | "duplicateGroups" | "duplicateScanning" | "duplicateProgress" | "foldDuplicates" | "rawSearchOpen" | "videoRebuildOpen"> => {
+    ++dupEpoch;
+    dupUnsub?.();
+    dupUnsub = null;
+    if (dupJobId) {
+      const id = dupJobId;
+      dupJobId = null;
+      void bridge()
+        .cancelDuplicateScan(id)
+        .catch(() => {
+          /* job already finished */
+        });
+    }
+    return {
+      recoveredIds: new Set(),
+      duplicateGroups: [],
+      duplicateScanning: false,
+      duplicateProgress: null,
+      foldDuplicates: false,
+      rawSearchOpen: false,
+      videoRebuildOpen: false,
+    };
+  };
+
+  const loadRecoveredIds = async (sessionId: string, epoch: number) => {
+    try {
+      const ids = await bridge().getRecoveredIds(sessionId);
+      if (epoch !== sessionEpoch || get().session?.id !== sessionId) return;
+      if (ids.length === 0) return;
+      // Merge with anything marked while the request was in flight.
+      set((s) => {
+        const next = new Set(s.recoveredIds);
+        for (const id of ids) next.add(id);
+        return { recoveredIds: next };
+      });
+    } catch {
+      /* marks are a convenience; ignore failures */
+    }
+  };
+
   const handleActionError = (err: unknown, retry?: () => void) => {
     if (err instanceof BridgeError) {
       if (err.code === "elevationCancelled") return;
@@ -493,6 +668,15 @@ export const useApp = create<State & Actions>((set, get) => {
     paletteOpen: false,
     fullDiskAccessPrompt: null,
     toasts: [],
+    filterPresets: readPresets(),
+    recoveredIds: new Set(),
+    duplicateGroups: [],
+    duplicateScanning: false,
+    duplicateProgress: null,
+    foldDuplicates: false,
+    rawSearchOpen: false,
+    videoRebuildOpen: false,
+    customRulesOpen: false,
 
     init(mode) {
       set({ mode });
@@ -560,7 +744,9 @@ export const useApp = create<State & Actions>((set, get) => {
         detailTab: "preview",
         recoveryOpen: false,
         recoveryIds: null,
+        ...resetSessionTools(),
       });
+      void loadRecoveredIds(s.id, epoch);
       try {
         const unsub = await bridge().onScanEvent(s.id, onEvent);
         if (epoch !== sessionEpoch) {
@@ -602,6 +788,7 @@ export const useApp = create<State & Actions>((set, get) => {
         view: { kind: "all" },
         folderId: null,
         filters: DEFAULT_FILTERS,
+        ...resetSessionTools(),
       });
       if (s) {
         try {
@@ -628,7 +815,8 @@ export const useApp = create<State & Actions>((set, get) => {
           if (epoch !== sessionEpoch) return;
           index(all, true, true);
         }
-        set({ session: next, selection: new Set(), focusedId: null, folderId: null, view: { kind: "all" } });
+        const { recoveredIds } = get();
+        set({ session: next, selection: new Set(), focusedId: null, folderId: null, view: { kind: "all" }, ...resetSessionTools(), recoveredIds });
       } catch (err) {
         if (epoch === sessionEpoch) handleActionError(err);
       } finally {
@@ -704,5 +892,153 @@ export const useApp = create<State & Actions>((set, get) => {
     dismissToast(id) {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
     },
+
+    applyFilterPreset(p) {
+      set((s) => ({ filters: presetFilters(p, s.filters) }));
+    },
+    saveFilterPreset(name) {
+      const trimmed = name.trim().slice(0, 80);
+      if (!trimmed) return null;
+      const { text, ...rest } = get().filters;
+      const filters: Partial<Filters> = { ...rest, ...(text.trim() ? { text } : {}) };
+      const preset: FilterPreset = { id: `custom:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, name: trimmed, filters };
+      const next = [...get().filterPresets.filter((p) => p.name.toLowerCase() !== trimmed.toLowerCase()), preset];
+      writePresets(next);
+      set({ filterPresets: next });
+      return preset;
+    },
+    deleteFilterPreset(id) {
+      const next = get().filterPresets.filter((p) => p.id !== id);
+      writePresets(next);
+      set({ filterPresets: next });
+    },
+
+    markRecovered(ids) {
+      if (ids.length === 0) return;
+      set((s) => {
+        let changed = false;
+        const next = new Set(s.recoveredIds);
+        for (const id of ids) {
+          if (!next.has(id)) {
+            next.add(id);
+            changed = true;
+          }
+        }
+        return changed ? { recoveredIds: next } : {};
+      });
+    },
+
+    async runDuplicateScan() {
+      const s = get().session;
+      if (!s || get().duplicateScanning) return;
+      const epoch = ++dupEpoch;
+      dupUnsub?.();
+      dupUnsub = null;
+      set({ duplicateScanning: true, duplicateProgress: { done: 0, total: 0 } });
+      const finish = (p: DuplicateScanProgress) => {
+        dupUnsub?.();
+        dupUnsub = null;
+        dupJobId = null;
+        if (p.state === "done") {
+          set({ duplicateScanning: false, duplicateProgress: null, duplicateGroups: p.groups });
+          const copies = p.groups.reduce((n, g) => n + g.duplicateIds.length, 0);
+          get().toast(copies > 0 ? `Found ${formatCountPlain(copies)} duplicate ${copies === 1 ? "copy" : "copies"}. Turn on “Fold duplicates” to hide them.` : "No duplicate files found.", copies > 0 ? "success" : "neutral");
+        } else {
+          set({ duplicateScanning: false, duplicateProgress: null });
+          if (p.state === "failed") get().toast(p.error || "The duplicate scan couldn't finish.", "error");
+        }
+      };
+      try {
+        const jobId = await bridge().startDuplicateScan(s.id);
+        if (epoch !== dupEpoch) {
+          void bridge().cancelDuplicateScan(jobId).catch(() => undefined);
+          return;
+        }
+        dupJobId = jobId;
+        const unsub = await bridge().onDuplicateScanProgress(jobId, (p) => {
+          if (epoch !== dupEpoch || p.jobId !== dupJobId) return;
+          if (p.state === "running") {
+            set({ duplicateProgress: { done: p.filesDone, total: p.filesTotal } });
+          } else {
+            finish(p);
+          }
+        });
+        if (epoch !== dupEpoch) {
+          unsub();
+          return;
+        }
+        dupUnsub = unsub;
+      } catch (err) {
+        if (epoch !== dupEpoch) return;
+        dupJobId = null;
+        set({ duplicateScanning: false, duplicateProgress: null });
+        handleActionError(err);
+      }
+    },
+    cancelDuplicateScan() {
+      const jobId = dupJobId;
+      ++dupEpoch;
+      dupUnsub?.();
+      dupUnsub = null;
+      dupJobId = null;
+      set({ duplicateScanning: false, duplicateProgress: null });
+      if (jobId) void bridge().cancelDuplicateScan(jobId).catch(() => undefined);
+    },
+    setFoldDuplicates(foldDuplicates) {
+      set({ foldDuplicates });
+    },
+
+    setRawSearchOpen(rawSearchOpen) {
+      set({ rawSearchOpen });
+    },
+    setVideoRebuildOpen(videoRebuildOpen) {
+      set({ videoRebuildOpen });
+    },
+    setCustomRulesOpen(customRulesOpen) {
+      set({ customRulesOpen });
+    },
+    openTool(tool) {
+      const s = get();
+      switch (tool) {
+        case "raw-search":
+          if (s.session) set({ rawSearchOpen: true });
+          break;
+        case "video-rebuild":
+          if (s.session) set({ videoRebuildOpen: true });
+          break;
+        case "custom-rules":
+          set({ customRulesOpen: true });
+          break;
+        case "duplicates":
+          if (!s.session) break;
+          if (s.duplicateGroups.length > 0) s.setFoldDuplicates(true);
+          else void s.runDuplicateScan();
+          break;
+      }
+    },
   };
 });
+
+const formatCountPlain = (n: number) => n.toLocaleString("en-US");
+
+/**
+ * Other parts of the app (recovery dialog, recovery tray) announce finished
+ * recoveries with `window.dispatchEvent(new CustomEvent("bib:recovered", { detail }))`,
+ * where `detail` is `string[]` or `{ sessionId?: string; ids: string[] }`.
+ */
+if (typeof window !== "undefined") {
+  window.addEventListener("bib:recovered", (ev) => {
+    const detail = (ev as CustomEvent<unknown>).detail;
+    let ids: unknown;
+    let sessionId: unknown;
+    if (Array.isArray(detail)) ids = detail;
+    else if (detail && typeof detail === "object") {
+      ids = (detail as { ids?: unknown }).ids ?? (detail as { entryIds?: unknown }).entryIds;
+      sessionId = (detail as { sessionId?: unknown }).sessionId;
+    }
+    if (!Array.isArray(ids)) return;
+    const st = useApp.getState();
+    if (typeof sessionId === "string" && st.session && sessionId !== st.session.id) return;
+    st.markRecovered(ids.filter((x): x is string => typeof x === "string"));
+  });
+}

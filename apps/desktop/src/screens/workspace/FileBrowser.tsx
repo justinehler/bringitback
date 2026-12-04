@@ -1,12 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
-import { ArrowDown, ArrowUp, ChevronRight, EyeOff, FilterX, Play, Search, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, EyeOff, FilterX, Play, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { bridge, type EntrySource, type FsEntry } from "@/api/bridge";
-import { Button, Checkbox, HealthBadge, cx } from "@/components/ui";
+import { Button, Checkbox, HealthBadge, ProgressBar, Spinner, Switch, cx } from "@/components/ui";
 import { EntryIcon, Thumb } from "@/components/common";
 import { formatBytes, formatClock, formatCount, formatDate } from "@/lib/format";
 import { modKey } from "@/lib/platform";
-import { descendantFiles, displayPath, filtersActive, pathOf, roots, useAvailableExtensions, useFolderSelection, useListing, useSelectionSummary, type ListingResult } from "@/state/derived";
-import { useApp, type DateRangeFilter, type SizeFilter, type SortKey } from "@/state/store";
+import {
+  descendantFiles,
+  displayPath,
+  filtersActive,
+  pathOf,
+  roots,
+  useAvailableExtensions,
+  useDuplicateIndex,
+  useFolderSelection,
+  useListing,
+  useSelectionSummary,
+  type ListingResult,
+} from "@/state/derived";
+import { BUILTIN_PRESETS, DEFAULT_FILTERS, presetMatches, useApp, type DateRangeFilter, type FilterPreset, type SizeFilter, type SortKey, type TypeFilter } from "@/state/store";
 import { CheckpointBar } from "./CheckpointBar";
 
 export function sourceLabel(s: EntrySource): string {
@@ -60,9 +72,17 @@ const SIZE_OPTIONS: Array<{ value: SizeFilter; label: string }> = [
   { value: "lt1m", label: "< 1 MB" },
   { value: "gt1m", label: "> 1 MB" },
   { value: "gt10m", label: "> 10 MB" },
+  { value: "gt50m", label: "> 50 MB" },
   { value: "gt100m", label: "> 100 MB" },
   { value: "gt1g", label: "> 1 GB" },
 ];
+
+const TYPE_LABEL: Record<Exclude<TypeFilter, "all">, string> = {
+  photo: "Photos",
+  video: "Videos",
+  audio: "Audio",
+  docs: "Documents & archives",
+};
 
 export function FileBrowser() {
   const listing = useListing();
@@ -74,6 +94,7 @@ export function FileBrowser() {
   return (
     <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label="Files">
       <UnifiedBrowserBar />
+      <DuplicateBanner />
       {showCheckpointBar && <CheckpointBar />}
       {listing.items.length === 0 ? <EmptyState listing={listing} /> : layout === "list" ? <ListView listing={listing} /> : <GridView listing={listing} />}
       <StatusBar listing={listing} />
@@ -117,8 +138,9 @@ function UnifiedBrowserBar() {
 
   const clearAll = () => {
     setDraftText("");
-    setFilters({ deletedOnly: false, hideOverwritten: false, dateRange: "all", sizeRange: "all", ext: "all", text: "" });
+    setFilters(DEFAULT_FILTERS);
   };
+  const deletedBasis = filters.dateBasis === "deleted";
 
   return (
     <div className="flex min-h-[42px] shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line px-3 py-1.5">
@@ -141,11 +163,11 @@ function UnifiedBrowserBar() {
         </label>
 
         <FilterSelect
-          ariaLabel="Modified date"
+          ariaLabel={deletedBasis ? "Deleted date" : "Modified date"}
           value={filters.dateRange}
           active={filters.dateRange !== "all"}
-          onChange={(v) => setFilters({ dateRange: v as DateRangeFilter })}
-          options={DATE_OPTIONS}
+          onChange={(v) => setFilters({ dateRange: v as DateRangeFilter, dateBasis: v === "all" ? "modified" : filters.dateBasis })}
+          options={deletedBasis ? DATE_OPTIONS.map((o) => (o.value === "all" ? o : { ...o, label: `Deleted · ${o.label.replace("Last", "last")}` })) : DATE_OPTIONS}
         />
 
         <FilterSelect
@@ -178,6 +200,15 @@ function UnifiedBrowserBar() {
           <EyeOff size={12} />
           Hide dead
         </Chip>
+
+        {filters.typeFilter !== "all" && (
+          <Chip active onClick={() => setFilters({ typeFilter: "all" })} title="Show every file type">
+            {TYPE_LABEL[filters.typeFilter]}
+            <X size={11} className="-mr-0.5 text-subtle" />
+          </Chip>
+        )}
+
+        <PresetsMenu />
 
         {active && (
           <Button size="sm" variant="ghost" icon={<FilterX size={13} />} onClick={clearAll}>
@@ -283,6 +314,268 @@ function Chip({ active, onClick, title, children }: { active: boolean; onClick: 
   );
 }
 
+/* -------------------------------- presets -------------------------------- */
+
+function PresetsMenu() {
+  const filters = useApp((s) => s.filters);
+  const setFilters = useApp((s) => s.setFilters);
+  const custom = useApp((s) => s.filterPresets);
+  const applyPreset = useApp((s) => s.applyFilterPreset);
+  const savePreset = useApp((s) => s.saveFilterPreset);
+  const deletePreset = useApp((s) => s.deleteFilterPreset);
+  const toast = useApp((s) => s.toast);
+  const [open, setOpen] = useState(false);
+  const [naming, setNaming] = useState(false);
+  const [name, setName] = useState("");
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  const activePreset = useMemo(() => [...BUILTIN_PRESETS, ...custom].find((p) => filtersActive(filters) && presetMatches(p, filters)) ?? null, [custom, filters]);
+
+  useEffect(() => {
+    if (!open) {
+      setNaming(false);
+      setName("");
+      return;
+    }
+    const onDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [open]);
+
+  const choose = (p: FilterPreset) => {
+    if (activePreset?.id === p.id) setFilters({ ...DEFAULT_FILTERS, hideSystemFiles: filters.hideSystemFiles });
+    else applyPreset(p);
+    setOpen(false);
+  };
+
+  const save = () => {
+    const p = savePreset(name);
+    if (!p) return;
+    toast(`Saved “${p.name}”`, "success");
+    setNaming(false);
+    setName("");
+  };
+
+  const canSave = filtersActive({ ...filters, hideSystemFiles: false });
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        title="One-click filter presets"
+        className={cx(
+          "inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-[7px] border px-2 text-[12px] transition-colors",
+          activePreset || filters.hideSystemFiles ? "border-accent/50 bg-accent-soft text-fg" : "border-line text-muted hover:border-line-strong hover:text-fg",
+        )}
+      >
+        <SlidersHorizontal size={12} className="shrink-0" />
+        <span className="truncate">{activePreset ? activePreset.name : "Presets"}</span>
+        {filters.hideSystemFiles && !activePreset && <span className="size-1.5 shrink-0 rounded-full bg-accent" aria-label="System files hidden" />}
+        <ChevronDown size={11} className="shrink-0 text-subtle" />
+      </button>
+
+      {open && (
+        <div role="dialog" aria-label="Filter presets" className="anim-pop absolute top-[calc(100%+6px)] right-0 z-40 w-[290px] overflow-hidden rounded-[10px] border border-line-strong bg-raised shadow-pop">
+          <div className="px-3 pt-2.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-subtle">Quick presets</div>
+          <div className="flex flex-col px-1.5 pb-1.5">
+            {BUILTIN_PRESETS.map((p) => (
+              <PresetRow key={p.id} preset={p} active={activePreset?.id === p.id} onChoose={() => choose(p)} />
+            ))}
+          </div>
+
+          {custom.length > 0 && (
+            <>
+              <div className="border-t border-line px-3 pt-2.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-subtle">Saved</div>
+              <div className="scroll-quiet flex max-h-[160px] flex-col overflow-y-auto px-1.5 pb-1.5">
+                {custom.map((p) => (
+                  <PresetRow key={p.id} preset={p} active={activePreset?.id === p.id} onChoose={() => choose(p)} onDelete={() => deletePreset(p.id)} />
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="border-t border-line px-3 py-2.5">
+            <Switch
+              checked={filters.hideSystemFiles}
+              onChange={(v) => setFilters({ hideSystemFiles: v })}
+              label="Hide system & cache files"
+              description="Skips .DS_Store, Spotlight, Trash, Recycle Bin, caches and node_modules."
+            />
+          </div>
+
+          <div className="border-t border-line bg-sunken/60 px-3 py-2">
+            {naming ? (
+              <form
+                className="flex items-center gap-1.5"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  save();
+                }}
+              >
+                <input
+                  autoFocus
+                  value={name}
+                  maxLength={80}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Preset name"
+                  aria-label="Preset name"
+                  className="h-7 min-w-0 flex-1 rounded-[7px] border border-line bg-surface px-2 text-[12px] outline-none placeholder:text-subtle focus:border-accent"
+                />
+                <Button size="sm" variant="primary" type="submit" disabled={!name.trim()}>
+                  Save
+                </Button>
+              </form>
+            ) : (
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={!canSave}
+                  onClick={() => setNaming(true)}
+                  title={canSave ? "Save the current filters as a preset" : "Set some filters first"}
+                  className="text-[12px] font-medium text-accent hover:underline disabled:text-subtle disabled:no-underline"
+                >
+                  Save current filters…
+                </button>
+                {activePreset && (
+                  <button type="button" onClick={() => choose(activePreset)} className="text-[12px] text-muted hover:text-fg">
+                    Clear preset
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PresetRow({ preset, active, onChoose, onDelete }: { preset: FilterPreset; active: boolean; onChoose: () => void; onDelete?: () => void }) {
+  return (
+    <div className={cx("group flex items-center rounded-[7px] transition-colors", active ? "bg-accent-soft" : "hover:bg-hover")}>
+      <button type="button" aria-pressed={active} onClick={onChoose} className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left">
+        <span className={cx("flex size-3.5 shrink-0 items-center justify-center", active ? "text-accent" : "text-transparent")}>
+          <Check size={12} strokeWidth={2.5} />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[12.5px] text-fg">{preset.name}</span>
+          {preset.description && <span className="block truncate text-[11px] text-subtle">{preset.description}</span>}
+        </span>
+      </button>
+      {onDelete && (
+        <button
+          type="button"
+          aria-label={`Delete preset ${preset.name}`}
+          title="Delete preset"
+          onClick={onDelete}
+          className="mr-1 rounded p-1 text-subtle opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-fg focus-visible:opacity-100"
+        >
+          <X size={12} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------- duplicates ------------------------------ */
+
+function DuplicateBanner() {
+  const groups = useApp((s) => s.duplicateGroups);
+  const scanning = useApp((s) => s.duplicateScanning);
+  const progress = useApp((s) => s.duplicateProgress);
+  const fold = useApp((s) => s.foldDuplicates);
+  const setFold = useApp((s) => s.setFoldDuplicates);
+  const cancel = useApp((s) => s.cancelDuplicateScan);
+  const runScan = useApp((s) => s.runDuplicateScan);
+  const dup = useDuplicateIndex();
+
+  if (!scanning && dup.extraCount === 0) return null;
+
+  if (scanning) {
+    const frac = progress && progress.total > 0 ? progress.done / progress.total : 0;
+    return (
+      <div className="flex h-9 shrink-0 items-center gap-3 border-b border-line bg-canvas/60 px-3 text-[12px] text-muted">
+        <Spinner size={12} />
+        <span className="shrink-0">Looking for identical files…</span>
+        <ProgressBar value={frac} className="max-w-[220px] flex-1" />
+        {progress && progress.total > 0 && (
+          <span className="tnum shrink-0 font-mono text-[11px] text-subtle">
+            {formatCount(progress.done)} / {formatCount(progress.total)}
+          </span>
+        )}
+        <Button size="sm" variant="ghost" className="ml-auto" onClick={cancel}>
+          Cancel
+        </Button>
+      </div>
+    );
+  }
+
+  const copies = dup.extraCount;
+  return (
+    <div className="flex h-9 shrink-0 items-center gap-2.5 border-b border-line bg-canvas/60 px-3 text-[12px] text-muted">
+      <Copy size={13} className={fold ? "text-accent" : "text-subtle"} />
+      <span className="min-w-0 truncate">
+        <span className="tnum font-medium text-fg">
+          {formatCount(copies)} duplicate {copies === 1 ? "copy" : "copies"}
+        </span>{" "}
+        <span className="tnum font-mono text-[11px]">({formatBytes(dup.redundantBytes)})</span> {fold ? "folded — best copy shown" : `found in ${formatCount(groups.length)} ${groups.length === 1 ? "group" : "groups"}`}
+      </span>
+      <div className="ml-auto flex shrink-0 items-center gap-1">
+        {!fold && (
+          <Button size="sm" variant="ghost" onClick={() => void runScan()} title="Scan again">
+            Rescan
+          </Button>
+        )}
+        <Button size="sm" variant={fold ? "ghost" : "secondary"} onClick={() => setFold(!fold)}>
+          {fold ? "Show all" : "Fold duplicates"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function CopiesPill({ count }: { count: number }) {
+  return (
+    <span
+      title={`${count} identical copies found — best copy shown`}
+      className="tnum inline-flex h-[17px] shrink-0 items-center rounded-full bg-hover px-1.5 font-mono text-[10.5px] font-medium text-muted"
+    >
+      ×{count}
+    </span>
+  );
+}
+
+function RecoveredBadge({ compact }: { compact?: boolean }) {
+  return (
+    <span
+      title="Already recovered"
+      aria-label="Recovered"
+      className={cx(
+        "inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded-full bg-intact-soft text-[10.5px] font-medium text-intact",
+        compact ? "w-[17px] justify-center" : "px-1.5",
+      )}
+    >
+      <Check size={10} strokeWidth={3} />
+      {!compact && <span className="hidden @[640px]:inline">Recovered</span>}
+    </span>
+  );
+}
+
 /* ------------------------------ interactions ----------------------------- */
 
 function useRowInteractions(items: FsEntry[]) {
@@ -383,6 +676,10 @@ function ListView({ listing }: { listing: ListingResult }) {
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const entries = useApp((s) => s.entries);
+  const recoveredIds = useApp((s) => s.recoveredIds);
+  const fold = useApp((s) => s.foldDuplicates);
+  const dup = useDuplicateIndex();
+  const copiesOf = fold ? dup.copies : null;
   const scrollRef = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
   const [range, setRange] = useState({ start: 0, end: 80, offset: 0 });
@@ -539,6 +836,8 @@ function ListView({ listing }: { listing: ListingResult }) {
                     {e.name}
                   </span>
                   {e.deleted && <Trash2 size={11} className="shrink-0 text-subtle" aria-label="Deleted" />}
+                  {copiesOf?.has(e.id) && <CopiesPill count={copiesOf.get(e.id)!} />}
+                  {!isFolder && recoveredIds.has(e.id) && <RecoveredBadge />}
                   {showPath && <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-subtle @[520px]:inline">{displayPath(entries, e)}</span>}
                 </div>
                 <div className="px-2">{isFolder ? <span className="font-mono text-[11.5px] text-subtle">{formatCount(total)} files</span> : <HealthBadge health={e.health} contentStatus={e.contentStatus} />}</div>
@@ -571,6 +870,10 @@ function GridView({ listing }: { listing: ListingResult }) {
   const session = useApp((s) => s.session)!;
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
+  const recoveredIds = useApp((s) => s.recoveredIds);
+  const fold = useApp((s) => s.foldDuplicates);
+  const dup = useDuplicateIndex();
+  const copiesOf = fold ? dup.copies : null;
   const ref = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
   const [layout, setLayout] = useState({ cols: 4, rowH: 180 });
@@ -692,6 +995,12 @@ function GridView({ listing }: { listing: ListingResult }) {
                           <HealthBadge health={e.health} contentStatus={e.contentStatus} compact />
                         </div>
                       )}
+                      {!isFolder && (recoveredIds.has(e.id) || copiesOf?.has(e.id)) && (
+                        <div className="absolute bottom-1.5 left-1.5 flex items-center gap-1">
+                          {recoveredIds.has(e.id) && <RecoveredBadge compact />}
+                          {copiesOf?.has(e.id) && <CopiesPill count={copiesOf.get(e.id)!} />}
+                        </div>
+                      )}
                       {e.preview === "video" && e.durationSec !== undefined && (
                         <div className="absolute right-1.5 bottom-1.5 flex items-center gap-1 rounded-[4px] bg-black/60 px-1.5 py-0.5 font-mono text-[10.5px] text-white">
                           <Play size={9} fill="currentColor" />
@@ -738,7 +1047,7 @@ function EmptyState({ listing }: { listing: ListingResult }) {
   if (filtersActive(filters)) {
     title = "No matching files";
     body = (
-      <Button size="sm" onClick={() => setFilters({ deletedOnly: false, hideOverwritten: false, dateRange: "all", sizeRange: "all", ext: "all", text: "" })}>
+      <Button size="sm" onClick={() => setFilters(DEFAULT_FILTERS)}>
         Clear filters
       </Button>
     );
