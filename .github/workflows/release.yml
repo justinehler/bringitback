@@ -146,6 +146,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          # GitHub Actions exposes unset repository secrets as empty strings.
+          # Unset any empty signing/notarization variables so tauri-bundler
+          # does not attempt Apple ID notarization with APPLE_ID="" / APPLE_PASSWORD="".
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+                   APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_P8 \
+                   APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID \
+                   TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
+            [[ -z "${!v:-}" ]] && unset "$v"
+          done
           if [[ -n "${APPLE_API_KEY_P8:-}" ]]; then
             key_path="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY:-notary}.p8"
             if printf '%s' "$APPLE_API_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
@@ -155,6 +164,7 @@ jobs:
             fi
             chmod 600 "$key_path"
             export APPLE_API_KEY_PATH="$key_path"
+            unset APPLE_ID APPLE_PASSWORD
           fi
           pnpm install --frozen-lockfile
           pnpm exec tauri build --target "${{ matrix.tauri_target }}" --bundles "${{ matrix.tauri_bundles }}"

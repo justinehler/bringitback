@@ -171,15 +171,21 @@ test_macos_fat_fs() { # test_macos_fat_fs <label> <hdiutil_fs> <size>
   hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$mnt" "$dmg"
   ATTACHED+=("$mnt")
 
-  mkdir -p "$mnt/Docs" "$mnt/Trash"
+  # Prevent macOS background daemons (Spotlight / fseventsd) from writing into
+  # freshly freed blocks during unmount and overwriting the deleted test file.
+  mkdir -p "$mnt/.fseventsd" "$mnt/Docs" "$mnt/Trash"
+  : > "$mnt/.fseventsd/no_log"
+  : > "$mnt/.metadata_never_index"
   printf 'macOS %s live note\n' "$label" > "$mnt/Docs/live.txt"
   python3 - "$mnt/Trash/deleted-mac.bin" <<'PY'
-import hashlib, os, sys
+import fcntl, hashlib, os, sys
 out = b"".join(hashlib.sha256(f"mac-{i}".encode()).digest() for i in range(4096))
 with open(sys.argv[1], "wb") as f:
     f.write(out)
     f.flush()
     os.fsync(f.fileno())
+    if hasattr(fcntl, "F_FULLFSYNC"):
+        fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)
 PY
   local sha_del
   sha_del="$(sha256_file "$mnt/Trash/deleted-mac.bin")"
