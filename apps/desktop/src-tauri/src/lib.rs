@@ -59,6 +59,7 @@ pub fn run() {
             commands::start_recovery,
             commands::cancel_recovery,
             commands::reveal_path,
+            commands::open_external_url,
             commands::check_image_destination,
             commands::create_disk_image,
             commands::cancel_imaging,

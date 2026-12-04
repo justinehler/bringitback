@@ -75,7 +75,7 @@ export function Sidebar() {
         </button>
 
         {advancedOpen && (
-          <nav className="mt-1 flex flex-col gap-px" aria-label="Advanced views">
+          <nav className="scroll-quiet mt-1 flex max-h-[45vh] flex-col gap-px overflow-y-auto" aria-label="Advanced views">
             {showCarved && (
               <>
                 <NavItem

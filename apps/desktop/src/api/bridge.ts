@@ -156,6 +156,8 @@ export interface BibBridge {
 
   // App
   checkForUpdates(): Promise<UpdateCheckResult>;
+  /** Opens an HTTPS URL (such as a GitHub release page) in the user's default browser. */
+  openExternalUrl(url: string): Promise<void>;
   /** Writes the sanitized diagnostics report. With no path, shows a save dialog; resolves the path or null. */
   exportDiagnostics(path?: string): Promise<string | null>;
 }
@@ -347,6 +349,7 @@ async function createTauriBridge(): Promise<BibBridge> {
     },
 
     checkForUpdates: () => call("check_for_updates"),
+    openExternalUrl: (url) => call("open_external_url", { url }),
     async exportDiagnostics(path) {
       const dest =
         path ??

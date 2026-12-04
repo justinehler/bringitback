@@ -6,7 +6,7 @@
 //! `BIB_PASSWORD` / `BIB_RECOVERY_KEY` environment variables, `--password` /
 //! `--recovery-key`, or a no-echo terminal prompt; they are never printed or logged.
 
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -140,6 +140,7 @@ fn read_secret_file(path: &Path) -> CliResult<Zeroizing<String>> {
 /// Reads one line from the controlling terminal with echo turned off.
 #[cfg(unix)]
 pub fn prompt_secret(prompt: &str) -> CliResult<Zeroizing<String>> {
+    use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
     let no_tty = |e: std::io::Error| {
         EngineError::InvalidArgument(format!(

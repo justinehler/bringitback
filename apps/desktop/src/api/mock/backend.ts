@@ -1418,6 +1418,11 @@ export function createMockBridge(): BibBridge {
       return { currentVersion: "0.0.3", latestVersion: "0.0.3", releaseUrl: "https://github.com/justinehler/bringitback/releases/tag/v0.0.3", updateAvailable: false };
     },
 
+    async openExternalUrl(url) {
+      const w = window.open(url, "_blank", "noopener,noreferrer");
+      if (!w) throw new Error("Browser blocked opening the link.");
+    },
+
     async exportDiagnostics(path) {
       await wait(400);
       return path ?? "/Users/alex/Desktop/BringItBack diagnostics.json";

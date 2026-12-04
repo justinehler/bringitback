@@ -335,6 +335,19 @@ pub async fn reveal_path(app: AppHandle, path: String) -> BridgeResult<()> {
         .map_err(|e| BridgeError::InvalidInput(format!("Couldn't show “{path}”: {e}")))
 }
 
+#[tauri::command]
+pub async fn open_external_url(app: AppHandle, url: String) -> BridgeResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    if !url.starts_with("https://") {
+        return Err(BridgeError::InvalidInput(
+            "Only HTTPS links can be opened in the browser.".into(),
+        ));
+    }
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| BridgeError::InvalidInput(format!("Couldn't open “{url}”: {e}")))
+}
+
 /* -------------------------------- imaging ------------------------------- */
 
 #[tauri::command]

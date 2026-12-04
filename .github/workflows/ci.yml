@@ -53,6 +53,11 @@ jobs:
       - name: Desktop backend tests (headless)
         if: runner.os == 'Linux'
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --no-default-features
+      - name: Desktop Tauri shell clippy (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p apps/desktop/dist
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
   desktop-frontend:
     name: Desktop Frontend (TypeScript + Vite)

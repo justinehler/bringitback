@@ -81,12 +81,12 @@ export function SettingsModal() {
   };
 
   const openRelease = async (url: string) => {
-    const w = window.open(url, "_blank");
-    if (w) {
-      w.opener = null;
+    try {
+      await bridge().openExternalUrl(url);
       return;
+    } catch {
+      // Fall back to copying the URL if the OS launcher or browser popup blocker declines.
     }
-    // The desktop shell may not open external links; hand the user the link instead.
     try {
       await navigator.clipboard.writeText(url);
       toast("Release link copied. Paste it into your browser to download.", "neutral");
@@ -139,7 +139,7 @@ export function SettingsModal() {
           </Row>
           {update && !checking && <UpdateResult result={update} onOpenRelease={(u) => void openRelease(u)} onRetry={() => void checkUpdates()} />}
 
-          <Row label="Diagnostic report" description="Useful if you're reporting a problem to support.">
+          <Row label="Diagnostic report" description="Helpful when filing a bug report on GitHub.">
             <Button size="sm" icon={exporting ? <Spinner size={12} /> : <FileDown size={13} />} disabled={exporting} onClick={() => void exportReport()}>
               {exporting ? "Saving…" : "Export…"}
             </Button>

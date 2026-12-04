@@ -3,6 +3,7 @@ import { TopBar } from "@/components/TopBar";
 import { RecoveryTray } from "@/components/RecoveryTray";
 import { Toasts } from "@/components/Toasts";
 import { CommandPalette } from "@/modals/CommandPalette";
+import { CustomRulesModal } from "@/modals/CustomRulesModal";
 import { ImagerModal } from "@/modals/ImagerModal";
 import { PermissionModal } from "@/modals/PermissionModal";
 import { RecoveryModal } from "@/modals/RecoveryModal";
@@ -53,6 +54,17 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [previewTarget]);
 
+  useEffect(() => {
+    if (previewTarget) return;
+    const onOpenTool = (ev: Event) => {
+      const detail = (ev as CustomEvent<unknown>).detail;
+      const name = typeof detail === "string" ? detail : detail && typeof detail === "object" ? (detail as { tool?: unknown }).tool : null;
+      if (name === "custom-rules") useApp.getState().openTool("custom-rules");
+    };
+    window.addEventListener("bib:open-tool", onOpenTool);
+    return () => window.removeEventListener("bib:open-tool", onOpenTool);
+  }, [previewTarget]);
+
   if (previewTarget) {
     return (
       <>
@@ -71,6 +83,7 @@ export function App() {
       <ImagerModal />
       <PermissionModal />
       <SettingsModal />
+      <CustomRulesModal />
       <CommandPalette />
       <RecoveryTray />
       <Toasts />

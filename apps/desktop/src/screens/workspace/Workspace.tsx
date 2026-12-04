@@ -1,7 +1,6 @@
 import { useEffect } from "react";
 import { AlertTriangle } from "lucide-react";
 import { Button, Callout } from "@/components/ui";
-import { CustomRulesModal } from "@/modals/CustomRulesModal";
 import { RawSearchModal } from "@/modals/RawSearchModal";
 import { VideoReassemblyModal } from "@/modals/VideoReassemblyModal";
 import { useApp, type WorkspaceTool } from "@/state/store";
@@ -9,7 +8,7 @@ import { DetailPane } from "./DetailPane";
 import { FileBrowser } from "./FileBrowser";
 import { Sidebar } from "./Sidebar";
 
-const TOOLS: readonly WorkspaceTool[] = ["raw-search", "video-rebuild", "custom-rules", "duplicates"];
+const TOOLS: readonly WorkspaceTool[] = ["raw-search", "video-rebuild", "duplicates"];
 
 /** Reads the tool name from `bib:open-tool` events: `detail` is the name or `{ tool }`. */
 function toolFromEvent(ev: Event): WorkspaceTool | null {
@@ -56,7 +55,6 @@ export function Workspace() {
       </div>
       <RawSearchModal />
       <VideoReassemblyModal />
-      <CustomRulesModal />
     </div>
   );
 }

@@ -3,6 +3,7 @@ import { Clapperboard, FolderOpen, OctagonAlert } from "lucide-react";
 import { bridge, type ExportedClipInfo, type ReassembledClip, type Unsubscribe, type VideoRebuildProgress } from "@/api/bridge";
 import { Button, Callout, Modal, ProgressBar, Spinner, Tag, cx } from "@/components/ui";
 import { formatBytes, formatClock, formatCount } from "@/lib/format";
+import { revealLabel } from "@/lib/platform";
 import { useApp } from "@/state/store";
 
 const CODEC_LABEL: Record<string, string> = {
@@ -236,7 +237,7 @@ export function VideoReassemblyModal() {
                     </span>
                     <div className="flex justify-end">
                       {ex && !ex.busy ? (
-                        <Button size="sm" variant="ghost" icon={<FolderOpen size={13} />} onClick={() => reveal(ex.info.path)}>
+                        <Button size="sm" variant="ghost" icon={<FolderOpen size={13} />} title={revealLabel} onClick={() => reveal(ex.info.path)}>
                           Reveal
                         </Button>
                       ) : (

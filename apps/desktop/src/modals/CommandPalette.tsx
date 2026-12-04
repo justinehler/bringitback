@@ -165,11 +165,11 @@ function usePaletteItems(q: string, close: () => void): Item[] {
       actions.push({ id: "tool-raw-search", group: "Tools", label: "Search raw disk bytes…", icon: <Binary size={15} />, run: run(() => openTool("raw-search")) });
       actions.push({ id: "tool-video-rebuild", group: "Tools", label: "Rebuild fragmented camera videos…", icon: <Clapperboard size={15} />, run: run(() => openTool("video-rebuild")) });
       actions.push({ id: "tool-duplicates", group: "Tools", label: "Find duplicate files…", icon: <Files size={15} />, run: run(() => openTool("duplicates")) });
-      actions.push({ id: "tool-custom-rules", group: "Tools", label: "Edit custom carving rules…", icon: <FileCode2 size={15} />, run: run(() => openTool("custom-rules")) });
     } else {
       actions.push({ id: "tool-partitions", group: "Tools", label: "Find lost partitions…", icon: <ListRestart size={15} />, run: run(() => openTool("partitions")) });
       actions.push({ id: "tool-raid", group: "Tools", label: "Assemble software RAID / LVM…", icon: <Layers size={15} />, run: run(() => openTool("raid")) });
     }
+    actions.push({ id: "tool-custom-rules", group: "Tools", label: "Edit custom carving rules…", icon: <FileCode2 size={15} />, run: run(() => openTool("custom-rules")) });
 
     actions.push({ id: "settings", group: "App", label: "Settings & Updates", icon: <Settings size={15} />, run: run(() => openSettings()) });
     actions.push({ id: "check-updates", group: "App", label: "Check for updates", icon: <RefreshCw size={15} />, run: run(() => openSettings("check-updates")) });

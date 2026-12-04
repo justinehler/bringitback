@@ -393,7 +393,7 @@ function SmartPreflight({
       {device && (
         <div className="flex flex-col gap-3.5">
           <Callout tone={failing ? "danger" : "caution"} icon={<ShieldAlert size={15} />} title={failing ? `${device.name} is failing` : `${device.name} is showing wear`}>
-            This drive is reporting hardware wear or failing sectors. Running a long Deep Scan directly can stress it further—we recommend creating a resilient disk image first.
+            This drive is reporting hardware wear or failing sectors. Running a long Deep Scan directly can stress it further — we recommend creating a resilient disk image first.
           </Callout>
           <p className="text-[12.5px] leading-[1.55] text-muted">
             A disk image copies the readable data once, skipping bad spots and coming back to them later. You can then scan the copy as often as you like without touching the drive again.
@@ -502,7 +502,7 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
             variant="ghost"
             disabled={busy}
             icon={startingWhole ? <Spinner size={13} /> : <Layers size={14} />}
-            title="Scan the entire physical disk for lost partitions and raw files"
+            title="Deep-scan the entire disk for files across unallocated space"
             onClick={() => onDeepScan(device, null)}
           >
             {startingWhole ? "Opening…" : "Scan whole disk"}
