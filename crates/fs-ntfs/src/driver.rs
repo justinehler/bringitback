@@ -342,6 +342,7 @@ impl NtfsMounted {
                 self.boot.cluster_size,
                 s.compression_unit,
                 s.size,
+                s.initialized,
                 offset,
                 buf,
             );
@@ -489,7 +490,10 @@ fn read_entry(fs: &NtfsMounted, entry: &FsEntry, offset: u64, buf: &mut [u8]) ->
             resident: flag("resident"),
             size: entry.size,
             allocated: entry.size,
-            initialized: entry.size,
+            initialized: meta
+                .get("initialized_size")
+                .and_then(Value::as_u64)
+                .map_or(entry.size, |v| v.min(entry.size)),
             runs,
             flags: if flag("compressed") {
                 crate::record::attr_flags::COMPRESSED

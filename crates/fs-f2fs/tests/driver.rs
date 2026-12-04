@@ -251,3 +251,44 @@ fn falls_back_to_backup_superblock_and_older_pack() {
     let old = find(&entries, "/old.txt", false);
     assert_eq!(read_all(fs.as_ref(), old), pattern(5000, 30));
 }
+
+#[test]
+fn compressed_and_encrypted_inodes_are_not_intact_raw_bytes() {
+    let f = fixture();
+    let fs = open(f.image.clone());
+    let entries = scan(fs.as_ref(), ScanMode::FastOnly);
+    let block_of = |path: &str| {
+        find(&entries, path, false).fs_meta["node_block"]
+            .as_u64()
+            .unwrap() as usize
+    };
+    let notes = block_of("/docs/notes.txt");
+    let big = block_of("/big.bin");
+    drop(fs);
+
+    let mut img = f.image.clone();
+    // i_flags lives at offset 80 of the inode block.
+    img[notes * BS + 80..notes * BS + 84].copy_from_slice(&0x0000_0004u32.to_le_bytes());
+    img[big * BS + 80..big * BS + 84].copy_from_slice(&0x0000_0800u32.to_le_bytes());
+    let fs = open(img);
+    let entries = scan(fs.as_ref(), ScanMode::FastOnly);
+
+    let comp = find(&entries, "/docs/notes.txt", false);
+    assert_eq!(comp.fs_meta["compressed"], true);
+    assert_eq!(comp.health, RecoveryHealth::Unknown);
+    assert!(comp.extents.is_empty());
+    let mut buf = vec![0u8; BS];
+    let err = fs.read_entry_at(comp, 0, &mut buf).unwrap_err();
+    assert_eq!(err.code(), "unsupported", "{err}");
+
+    let enc = find(&entries, "/big.bin", false);
+    assert_eq!(enc.fs_meta["encrypted"], true);
+    assert_eq!(enc.health, RecoveryHealth::Unknown);
+    assert!(enc.extents.is_empty());
+    let err = fs.read_entry_at(enc, 0, &mut buf).unwrap_err();
+    assert_eq!(err.code(), "locked", "{err}");
+
+    // Unflagged files are unaffected.
+    let hello = find(&entries, "/hello.txt", false);
+    assert_eq!(hello.health, RecoveryHealth::Intact);
+}

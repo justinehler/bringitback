@@ -52,6 +52,12 @@ pub mod mode {
     pub const S_IFLNK: u16 = 0xA000;
 }
 
+/// `di_flags` bits.
+pub mod diflags {
+    /// File data lives on the realtime device (`XFS_DIFLAG_REALTIME`).
+    pub const REALTIME: u16 = 0x0001;
+}
+
 /// `di_flags2` bits.
 pub mod flags2 {
     /// Timestamps are 64-bit nanosecond counters.

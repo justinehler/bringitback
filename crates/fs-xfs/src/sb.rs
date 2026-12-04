@@ -197,9 +197,17 @@ impl Superblock {
 
     fn is_consistent(&self) -> bool {
         let pow2 = |v: u64, lo: u64, hi: u64, log: u8| {
-            v.is_power_of_two() && (lo..=hi).contains(&v) && u32::from(log) < 64 && v == 1 << log
+            v.is_power_of_two() && (lo..=hi).contains(&v) && 1u64.checked_shl(log.into()) == Some(v)
         };
         let v = self.version();
+        // Every product below is computed checked: absurd values never wrap.
+        let ag_span = u64::from(self.agblocks).checked_mul(u64::from(self.agcount));
+        let ag_span_but_last = self
+            .agcount
+            .checked_sub(1)
+            .and_then(|n| u64::from(self.agblocks).checked_mul(u64::from(n)));
+        let dir_block = u64::from(self.blocksize).checked_shl(u32::from(self.dirblklog));
+        let fs_bytes = self.dblocks.checked_mul(u64::from(self.blocksize));
         (v == 4 || v == 5)
             && pow2(u64::from(self.blocksize), 512, 65536, self.blocklog)
             && pow2(u64::from(self.sectsize), 512, 32768, self.sectlog)
@@ -211,10 +219,11 @@ impl Superblock {
             && self.agcount >= 1
             && u32::from(self.agblklog) == ceil_log2(u64::from(self.agblocks))
             && self.dblocks > 0
-            && self.dblocks <= u64::from(self.agblocks) * u64::from(self.agcount)
-            && self.dblocks > u64::from(self.agblocks) * u64::from(self.agcount - 1)
+            && fs_bytes.is_some()
+            && ag_span.is_some_and(|s| self.dblocks <= s)
+            && ag_span_but_last.is_some_and(|s| self.dblocks > s)
             && self.dirblklog <= 8
-            && (u64::from(self.blocksize) << self.dirblklog) <= 65536
+            && dir_block.is_some_and(|d| d <= 65536)
             && (v != 5 || self.inodesize >= 512)
             && u32::from(self.agblklog) + u32::from(self.inopblog) < 56
     }
@@ -259,7 +268,9 @@ impl Superblock {
 
     /// Directory block size in bytes.
     pub fn dir_blksize(&self) -> u32 {
-        self.blocksize << self.dirblklog
+        self.blocksize
+            .checked_shl(u32::from(self.dirblklog))
+            .unwrap_or(self.blocksize)
     }
 
     /// Filesystem size in bytes.
@@ -280,13 +291,19 @@ impl Superblock {
     }
 
     /// Byte offset of the start of allocation group `agno`.
+    /// Saturates at `u64::MAX` (never wraps) for out-of-range values.
     pub fn ag_offset(&self, agno: u32) -> u64 {
-        u64::from(agno) * u64::from(self.agblocks) * u64::from(self.blocksize)
+        u64::from(agno)
+            .checked_mul(u64::from(self.agblocks))
+            .and_then(|b| b.checked_mul(u64::from(self.blocksize)))
+            .unwrap_or(u64::MAX)
     }
 
     /// Length of allocation group `agno` in blocks (the last one may be short).
     pub fn ag_length(&self, agno: u32) -> u32 {
-        let start = u64::from(agno) * u64::from(self.agblocks);
+        let Some(start) = u64::from(agno).checked_mul(u64::from(self.agblocks)) else {
+            return 0;
+        };
         let len = self
             .dblocks
             .saturating_sub(start)
@@ -299,13 +316,17 @@ impl Superblock {
         if agno >= self.agcount || agbno >= self.ag_length(agno) {
             return None;
         }
-        Some(self.ag_offset(agno) + u64::from(agbno) * u64::from(self.blocksize))
+        let ag = u64::from(agno)
+            .checked_mul(u64::from(self.agblocks))?
+            .checked_mul(u64::from(self.blocksize))?;
+        ag.checked_add(u64::from(agbno).checked_mul(u64::from(self.blocksize))?)
     }
 
     /// Splits a filesystem block number (`agno << agblklog | agbno`).
     pub fn split_fsb(&self, fsb: u64) -> (u64, u64) {
         let shift = u32::from(self.agblklog);
-        (fsb >> shift, fsb & ((1u64 << shift) - 1))
+        let mask = 1u64.checked_shl(shift).map_or(u64::MAX, |v| v - 1);
+        (fsb.checked_shr(shift).unwrap_or(0), fsb & mask)
     }
 
     /// Byte offset of filesystem block `fsb`, if inside the filesystem.
@@ -317,22 +338,25 @@ impl Superblock {
     /// Linear block index (`agno * agblocks + agbno`) of `fsb`, if valid.
     pub fn fsb_linear(&self, fsb: u64) -> Option<u64> {
         let off = self.fsb_offset(fsb)?;
-        Some(off / u64::from(self.blocksize))
+        off.checked_div(u64::from(self.blocksize))
     }
 
     /// Splits an inode number into (AG, AG block, index within the block).
     pub fn split_ino(&self, ino: u64) -> (u64, u64, u64) {
         let ib = u32::from(self.inopblog);
         let ab = u32::from(self.agblklog);
-        let offset = ino & ((1u64 << ib) - 1);
-        let agbno = (ino >> ib) & ((1u64 << ab) - 1);
+        let mask = |bits: u32| 1u64.checked_shl(bits).map_or(u64::MAX, |v| v - 1);
+        let offset = ino & mask(ib);
+        let agbno = ino.checked_shr(ib).unwrap_or(0) & mask(ab);
         let agno = ino.checked_shr(ib + ab).unwrap_or(0);
         (agno, agbno, offset)
     }
 
     /// Builds an inode number.
     pub fn make_ino(&self, agno: u32, agino: u32) -> u64 {
-        (u64::from(agno) << (u32::from(self.agblklog) + u32::from(self.inopblog)))
+        u64::from(agno)
+            .checked_shl(u32::from(self.agblklog) + u32::from(self.inopblog))
+            .unwrap_or(0)
             | u64::from(agino)
     }
 
@@ -343,7 +367,7 @@ impl Superblock {
         }
         let (agno, agbno, idx) = self.split_ino(ino);
         let base = self.agb_offset(u32::try_from(agno).ok()?, u32::try_from(agbno).ok()?)?;
-        Some(base + idx * u64::from(self.inodesize))
+        base.checked_add(idx.checked_mul(u64::from(self.inodesize))?)
     }
 
     /// Bits needed for the largest inode number.

@@ -19,7 +19,10 @@ const MAX_NODES: usize = 1 << 20;
 /// Most indirect blocks read for one inode (each distinct block is read once).
 const MAX_INDIRECT_READS: usize = 1 << 22;
 /// Most mapped runs kept for one inode.
+#[cfg(not(test))]
 const MAX_RUNS: usize = 1 << 22;
+#[cfg(test)]
+const MAX_RUNS: usize = 1 << 10;
 
 /// Something that reads filesystem blocks.
 pub trait BlockRead {
@@ -54,6 +57,8 @@ pub struct Mapping {
     pub meta_blocks: Vec<u64>,
     /// The first problem met, if any.
     pub damage: Option<String>,
+    /// Runs were dropped at a safety cap: the map is incomplete.
+    pub truncated: bool,
 }
 
 impl Mapping {
@@ -64,7 +69,13 @@ impl Mapping {
     }
 
     fn push(&mut self, logical: u64, physical: u64, len: u64, uninit: bool) {
-        if len == 0 || self.runs.len() >= MAX_RUNS {
+        if len == 0 {
+            return;
+        }
+        if self.runs.len() >= MAX_RUNS {
+            // Dropping runs silently would let a truncated map score as intact.
+            self.truncated = true;
+            self.note("extent map truncated");
             return;
         }
         if let Some(last) = self.runs.last_mut() {
@@ -307,6 +318,7 @@ fn walk_indirect(
         return;
     }
     if seen.len() >= MAX_INDIRECT_READS || m.runs.len() >= MAX_RUNS {
+        m.truncated = true;
         m.note("block map too large");
         return;
     }
@@ -364,6 +376,21 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| vec![0; self.bs as usize]))
         }
+    }
+
+    #[test]
+    fn run_cap_is_recorded_as_damage() {
+        let mut m = Mapping::default();
+        // Non-contiguous runs so none merge.
+        for i in 0..(MAX_RUNS as u64 + 5) {
+            m.push(i * 2, i * 3, 1, false);
+        }
+        assert_eq!(m.runs.len(), MAX_RUNS);
+        assert_eq!(m.damage.as_deref(), Some("extent map truncated"));
+        assert!(m.truncated);
+        let mut ok = Mapping::default();
+        ok.push(0, 10, 1, false);
+        assert_eq!(ok.damage, None);
     }
 
     fn header(b: &mut [u8], entries: u16, max: u16, depth: u16) {

@@ -19,7 +19,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use bib_fs::{
-    AllocationBitmap, BibFsError, EntryKind, EntrySource, ExtentRun, ScanMode, ScanOptions,
+    AllocationBitmap, BibFsError, EntryKind, EntrySource, ExtentRun, RecoveryHealth, ScanMode,
+    ScanOptions,
 };
 use serde_json::{json, Map};
 
@@ -249,12 +250,18 @@ fn inode_node(
     meta.insert("parent_inode".into(), json!(inode.pino));
     meta.insert("node_cp_version".into(), json!(inode.footer.cp_ver));
     meta.insert("ctime_ms".into(), json!(inode.ctime.ms()));
-    if inode.flags & F2FS_ENCRYPT_FL != 0 {
+    let encrypted = inode.flags & F2FS_ENCRYPT_FL != 0;
+    let compressed = inode.flags & F2FS_COMPR_FL != 0;
+    if encrypted {
         meta.insert("encrypted".into(), json!(true));
     }
-    if inode.flags & F2FS_COMPR_FL != 0 {
+    if compressed {
         meta.insert("compressed".into(), json!(true));
     }
+    // fscrypt ciphertext and F2FS cluster-compressed data are not decoded: emitting
+    // their blocks as plain extents would hand out ciphertext / compressed clusters
+    // labelled intact. Such entries carry no content and an `Unknown` health.
+    let opaque = kind != EntryKind::Directory && (encrypted || compressed);
     if !inode.name.is_empty() && inode.name != name {
         meta.insert("inode_name".into(), json!(display_bytes(&inode.name)));
     }
@@ -263,6 +270,11 @@ fn inode_node(
     let size_cap = |len: usize| len.min(usize::try_from(inode.size).unwrap_or(usize::MAX));
     match kind {
         EntryKind::Directory => {}
+        _ if opaque => {
+            let what = if encrypted { "encrypted" } else { "compressed" };
+            meta.insert("storage".into(), json!(what));
+            meta.insert("content_unavailable".into(), json!(true));
+        }
         _ if inode.has_inline_data() => {
             let n = size_cap(inode.inline_area.len());
             inline = Some(inode.inline_area.get(..n).unwrap_or_default().to_vec());
@@ -318,7 +330,7 @@ fn inode_node(
         accessed: inode.atime.ms(),
         deleted,
         source,
-        health: None,
+        health: opaque.then_some(RecoveryHealth::Unknown),
         extents,
         inline,
         meta,

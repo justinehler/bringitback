@@ -343,16 +343,20 @@ impl<D: BlockDevice> BlockDevice for SliceBlockDevice<D> {
 
 /// Returns `true` when an I/O error indicates the device disappeared or its transport
 /// died (unplugged USB drive, exited privileged helper, revoked access), rather than a
-/// localized unreadable media sector (`EIO`).
+/// localized unreadable region.
+///
+/// `NotFound` and `UnexpectedEof` are *not* fatal: assembled devices report a missing
+/// RAID / LVM member or an unmapped extent as `NotFound`, and a truncated image file
+/// or member area as a short read (`UnexpectedEof`). Those are holes to zero-fill and
+/// record, not reasons to abort a scan or an imaging run. A helper whose process
+/// exits answers `BrokenPipe` from then on, which stays fatal.
 pub fn is_fatal_device_error(e: &std::io::Error) -> bool {
     if matches!(
         e.kind(),
         std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::UnexpectedEof
             | std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::ConnectionAborted
             | std::io::ErrorKind::PermissionDenied
-            | std::io::ErrorKind::NotFound
     ) {
         return true;
     }
@@ -840,6 +844,61 @@ mod tests {
         t.read_at(1000, &mut small).unwrap();
         assert!(small[..24].iter().all(|&b| b == 0xAB));
         assert!(small[24..].iter().all(|&b| b == 0));
+    }
+
+    /// A device assembled from members where one region belongs to a missing member
+    /// (`NotFound`) and the tail is a truncated image (`UnexpectedEof`).
+    struct Holey {
+        data: Vec<u8>,
+    }
+    impl BlockDevice for Holey {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            let end = offset + buf.len() as u64;
+            if offset < 2048 && end > 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "RAID member 1 is missing",
+                ));
+            }
+            if end > 3584 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "image truncated",
+                ));
+            }
+            Ok(read_from_slice(&self.data, offset, buf))
+        }
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
+    #[test]
+    fn missing_members_and_truncation_are_holes_not_disconnects() {
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::InvalidData,
+        ] {
+            assert!(!is_fatal_device_error(&std::io::Error::new(kind, "x")));
+        }
+        assert!(is_fatal_device_error(&std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "helper exited"
+        )));
+        let t = TolerantBlockDevice::with_sector_size(
+            Holey {
+                data: vec![0x5A; 4096],
+            },
+            512,
+        );
+        let mut buf = vec![1u8; 4096];
+        assert_eq!(t.read_at(0, &mut buf).unwrap(), 4096);
+        assert!(buf[..1024].iter().all(|&b| b == 0x5A));
+        assert!(buf[1024..2048].iter().all(|&b| b == 0));
+        assert!(buf[2048..3584].iter().all(|&b| b == 0x5A));
+        assert!(buf[3584..].iter().all(|&b| b == 0));
+        assert_eq!(t.bad_sectors(), vec![1024, 1536, 3584]);
     }
 
     #[test]

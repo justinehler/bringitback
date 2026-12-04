@@ -165,6 +165,18 @@ enum Kdf2 {
 }
 
 fn build_luks2(pass: &str, kdf: Kdf2, sector_size: usize, plain: &[u8], label: &str) -> Vec<u8> {
+    build_luks2_with(pass, kdf, sector_size, plain, label, &|j| j)
+}
+
+/// Like [`build_luks2`], with `edit` applied to the JSON metadata before it is written.
+fn build_luks2_with(
+    pass: &str,
+    kdf: Kdf2,
+    sector_size: usize,
+    plain: &[u8],
+    label: &str,
+    edit: &dyn Fn(String) -> String,
+) -> Vec<u8> {
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
     let mk = noise(64, 11);
     let stripes = 4000usize;
@@ -203,6 +215,7 @@ fn build_luks2(pass: &str, kdf: Kdf2, sector_size: usize, plain: &[u8], label: &
         b64(&digest),
         seg_off - area_off
     );
+    let json = edit(json);
     let mut d = vec![0u8; seg_off + plain.len()];
     for (off, magic) in [
         (0usize, crate::luks::LUKS_MAGIC),
@@ -283,6 +296,81 @@ fn luks2_argon2_keyslots_with_4k_sectors() {
         assert_eq!(read_all(&*open), plain);
         check_unaligned(&*open, &plain);
     }
+}
+
+#[test]
+fn luks2_keyslot_count_is_capped() {
+    let plain = plaintext(16 * KIB);
+    // 40 extra (unusable) keyslots with ids 1..=40 next to the real keyslot 0.
+    let extra: String = (1..=40)
+        .map(|i| format!(r#""{i}":{{"type":"luks2"}},"#))
+        .collect();
+    let dev = mem(build_luks2_with(
+        "pw",
+        Kdf2::Pbkdf2,
+        512,
+        &plain,
+        "",
+        &|j| j.replacen(r#"{"keyslots":{"#, &format!(r#"{{"keyslots":{{{extra}"#), 1),
+    ));
+    let info = probe_encrypted_container(&*dev).unwrap();
+    assert_eq!(info.key_slots.len(), crate::luks::MAX_KEYSLOTS);
+    assert!(
+        info.warnings.iter().any(|w| w.contains("limit of 32")),
+        "{:?}",
+        info.warnings
+    );
+    // The genuine keyslot still unlocks.
+    let open = unlock_container(dev, &ContainerCredentials::passphrase("pw")).unwrap();
+    assert_eq!(read_all(&*open), plain);
+}
+
+#[test]
+fn luks2_excessive_argon2_memory_is_refused_cleanly() {
+    let plain = plaintext(16 * KIB);
+    // 2 GiB Argon2 memory cost: refused as unsupported without allocating it.
+    let dev = mem(build_luks2_with(
+        "pw",
+        Kdf2::Argon2("argon2id"),
+        512,
+        &plain,
+        "",
+        &|j| j.replace(r#""memory":256"#, r#""memory":2097152"#),
+    ));
+    let t = std::time::Instant::now();
+    let r = unlock_container(dev, &ContainerCredentials::passphrase("pw"));
+    assert!(matches!(r, Err(CryptoError::Unsupported(_))), "{r:?}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    assert!(matches!(
+        crate::primitives::argon2(
+            crate::primitives::Argon2Kind::Id,
+            b"pw",
+            &[0u8; 16],
+            1,
+            crate::primitives::MAX_ARGON2_MEMORY_KIB + 1,
+            1,
+            32
+        ),
+        Err(CryptoError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn kdf_work_budget_is_bounded() {
+    use crate::primitives::{KdfBudget, MAX_ARGON2_MEMORY_KIB, MAX_PBKDF2_ITERATIONS};
+    let mut b = KdfBudget::default();
+    b.pbkdf2(MAX_PBKDF2_ITERATIONS).unwrap();
+    b.pbkdf2(MAX_PBKDF2_ITERATIONS).unwrap();
+    assert!(matches!(b.pbkdf2(1), Err(CryptoError::Unsupported(_))));
+    // Out-of-range costs are refused by the KDF itself and not charged.
+    let mut b = KdfBudget::default();
+    for _ in 0..1000 {
+        b.argon2(1, MAX_ARGON2_MEMORY_KIB + 1).unwrap();
+    }
+    for _ in 0..16 {
+        b.argon2(1, MAX_ARGON2_MEMORY_KIB).unwrap();
+    }
+    assert!(matches!(b.argon2(1, 8), Err(CryptoError::Unsupported(_))));
 }
 
 // --------------------------------------------------------------------- BitLocker
@@ -688,4 +776,20 @@ fn truncated_luks_header_is_an_error_not_a_panic() {
     let info = probe_encrypted_container(&*dev).unwrap();
     assert_eq!(info.kind, ContainerKind::Luks1);
     assert!(unlock_container(dev, &ContainerCredentials::passphrase("pw")).is_err());
+}
+
+#[test]
+fn bitlocker_protector_count_is_capped() {
+    let mut plain = ntfs_like_plain(6 * MIB);
+    let prots: Vec<Prot<'_>> = (0..20).map(|_| Prot::Clear).collect();
+    let dev = mem(build_bitlocker(
+        EncryptionMethod::AesXts128,
+        &prots,
+        &mut plain,
+    ));
+    let info = probe_encrypted_container(&*dev).unwrap();
+    assert_eq!(info.key_slots.len(), bitlocker::MAX_PROTECTORS);
+    // A capped list still unlocks through one of the kept clear keys.
+    let open = unlock_container(dev, &ContainerCredentials::default()).unwrap();
+    assert_eq!(read_all(&*open), plain);
 }

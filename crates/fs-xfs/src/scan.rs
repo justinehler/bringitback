@@ -15,7 +15,7 @@ use crate::bmap;
 use crate::bytes::{be16, display_name, to_hex};
 use crate::dir::{self, ft, DirBlock};
 use crate::fs::{FileMap, XfsFs, MAX_SYMLINK};
-use crate::inode::{flags2, fmt, Dinode, XFS_DINODE_MAGIC};
+use crate::inode::{diflags, flags2, fmt, Dinode, XFS_DINODE_MAGIC};
 
 /// Id tag of name-only entries (a deleted name whose inode is gone).
 const TAG_NAME: u64 = 1 << 63;
@@ -232,8 +232,18 @@ fn build_entry(fs: &XfsFs, di: Option<&Dinode>, a: Args) -> FsEntry {
     }
     let mut size = a.size;
     let mut extents = Vec::new();
+    // Realtime file data lives on the separate realtime device, which is not part of
+    // this image: its block numbers are realtime-device extents, not data-device
+    // blocks, so mapping them here would read unrelated data as "intact".
+    let realtime = matches!(a.kind, EntryKind::File | EntryKind::Other)
+        && di.is_some_and(|d| d.flags & diflags::REALTIME != 0);
+    if realtime {
+        meta.insert("realtime".into(), json!(true));
+        meta.insert("content_unavailable".into(), json!(true));
+    }
     match a.kind {
         EntryKind::Directory => size = 0,
+        _ if realtime => {}
         EntryKind::Symlink => {
             if let Some(t) = &a.symlink {
                 size = t.len() as u64;
@@ -259,7 +269,7 @@ fn build_entry(fs: &XfsFs, di: Option<&Dinode>, a: Args) -> FsEntry {
         accessed: di.and_then(|d| ms(&d.atime)),
         deleted: a.deleted,
         source: a.source,
-        health: if a.deleted {
+        health: if a.deleted || realtime {
             RecoveryHealth::Unknown
         } else {
             RecoveryHealth::Intact
@@ -267,6 +277,11 @@ fn build_entry(fs: &XfsFs, di: Option<&Dinode>, a: Args) -> FsEntry {
         extents,
         fs_meta: Value::Object(meta),
     }
+}
+
+/// `true` for entries whose content is on the (absent) realtime device.
+fn is_realtime(e: &FsEntry) -> bool {
+    e.fs_meta.get("realtime").and_then(Value::as_bool) == Some(true)
 }
 
 /// Builds the entry of a live inode.
@@ -1155,7 +1170,9 @@ fn emit_recovered(
                 extra,
             },
         );
-        e.health = if c.allocated {
+        e.health = if is_realtime(&e) {
+            RecoveryHealth::Unknown
+        } else if c.allocated {
             RecoveryHealth::Intact
         } else {
             match bitmap {

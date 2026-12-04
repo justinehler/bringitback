@@ -1649,6 +1649,47 @@ mod tests {
     }
 
     #[test]
+    fn missing_member_holes_are_zero_filled_not_fatal() {
+        // A RAID member is missing for one region (`NotFound`): imaging records the
+        // hole and continues instead of aborting as if the device were unplugged.
+        struct MissingMember(MemoryBlockDevice);
+        impl BlockDevice for MissingMember {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                let end = offset + buf.len() as u64;
+                if offset < 6144 && end > 5120 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "RAID member 2 is missing",
+                    ));
+                }
+                self.0.read_at(offset, buf)
+            }
+            fn len(&self) -> u64 {
+                self.0.len()
+            }
+        }
+        let data = pattern(16_384);
+        let dev = MissingMember(MemoryBlockDevice::new(data.clone()));
+        let imager = DiskImager::new(ImagingOptions {
+            chunk_size: 4096,
+            sector_size: 512,
+            ..ImagingOptions::default()
+        });
+        let mut out = Vec::new();
+        let report = imager.image_to_writer(&dev, &mut out, &mut |_| {}).unwrap();
+        assert!(report.completed);
+        assert_eq!(report.bad_bytes, 1024);
+        assert!(out[5120..6144].iter().all(|&b| b == 0));
+        assert_eq!(&out[..5120], &data[..5120]);
+        assert_eq!(&out[6144..], &data[6144..]);
+
+        let (img, _, report, _) = rescue_mem(&DiskImager::new(opts(4096)), &dev);
+        assert_eq!(report.bad_bytes, 1024);
+        assert_eq!(&img[..5120], &data[..5120]);
+        assert_eq!(&img[6144..], &data[6144..]);
+    }
+
+    #[test]
     fn cancellation_stops_early() {
         let dev = MemoryBlockDevice::new(pattern(64 * 1024));
         let stop = Arc::new(AtomicBool::new(false));

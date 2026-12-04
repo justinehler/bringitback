@@ -318,11 +318,23 @@ impl ExtFs {
 
     /// The block allocation bitmap assembled from every group's `bg_block_bitmap`.
     /// Groups flagged `BLOCK_UNINIT` are free; unreadable bitmaps are allocated.
+    ///
+    /// With bigalloc each bit covers one cluster, so the bitmap's unit is the
+    /// cluster size.
     pub fn allocation_bitmap(&self) -> Result<BlockBitmap, BibFsError> {
-        let bs = self.block_size();
+        let ratio = u64::from(self.sb.cluster_ratio());
+        if ratio == 0 {
+            return Err(BibFsError::Corrupt(
+                "inconsistent bigalloc cluster size".into(),
+            ));
+        }
+        let block = self.block_size();
+        let unit = block.saturating_mul(ratio);
+        let unit_u32 = u32::try_from(unit)
+            .map_err(|_| BibFsError::LimitExceeded(format!("cluster size {unit}")))?;
         let fdb = u64::from(self.sb.first_data_block);
-        let total = self.sb.blocks_count - fdb;
-        let bpg = u64::from(self.sb.blocks_per_group);
+        let total = (self.sb.blocks_count - fdb).div_ceil(ratio);
+        let bpg = u64::from(self.sb.bitmap_bits_per_group());
         let bytes_len = usize::try_from(total.div_ceil(8))
             .map_err(|_| BibFsError::LimitExceeded("bitmap too large".into()))?;
         if total > bib_fs::bitmap::MAX_BITMAP_BLOCKS {
@@ -351,7 +363,7 @@ impl ExtFs {
                 }
             }
         }
-        BlockBitmap::from_lsb_bytes(fdb * bs, bs as u32, total, &bytes)
+        BlockBitmap::from_lsb_bytes(fdb * block, unit_u32, total, &bytes)
     }
 
     /// Superblocks at the standard backup locations that describe a *different*

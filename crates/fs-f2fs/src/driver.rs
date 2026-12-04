@@ -18,9 +18,9 @@
 use std::sync::{Arc, OnceLock};
 
 use bib_fs::{
-    AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, FilesystemDriver, FilesystemKind,
-    FsEntry, HistoryKind, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, ScanEvent,
-    ScanMode, ScanOptions, UnlockCredentials,
+    AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, EntryKind, FilesystemDriver,
+    FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult,
+    ScanEvent, ScanMode, ScanOptions, UnlockCredentials,
 };
 use serde_json::json;
 
@@ -202,6 +202,21 @@ impl MountedFs for F2fsMounted {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, BibFsError> {
+        if entry.kind != EntryKind::Directory {
+            let flag = |k: &str| entry.fs_meta.get(k).and_then(|v| v.as_bool()) == Some(true);
+            if flag("encrypted") {
+                return Err(BibFsError::Locked(format!(
+                    "{}: fscrypt-encrypted F2FS file content cannot be read without its key",
+                    entry.path
+                )));
+            }
+            if flag("compressed") {
+                return Err(BibFsError::Unsupported(format!(
+                    "{}: F2FS compressed file content is not decoded",
+                    entry.path
+                )));
+            }
+        }
         read_entry(self.fs.dev(), entry, offset, buf)
     }
 

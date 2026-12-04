@@ -391,7 +391,17 @@ impl VmdkBlockDevice {
                     "VMDK extent `{name}` is not a plain relative path"
                 )));
             }
-            let dev = FileBlockDevice::open(dir.join(rel))
+            let full = dir.join(rel);
+            // Opening a FIFO blocks until a writer appears and a device node is not an
+            // extent file: only regular files (after following symlinks) are opened.
+            let meta = std::fs::metadata(&full)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("VMDK extent `{name}`: {e}")))?;
+            if !meta.is_file() {
+                return Err(unsupported(format!(
+                    "VMDK extent `{name}` is not a regular file"
+                )));
+            }
+            let dev = FileBlockDevice::open(&full)
                 .map_err(|e| std::io::Error::new(e.kind(), format!("VMDK extent `{name}`: {e}")))?;
             Ok(Arc::new(dev) as Arc<dyn BlockDevice>)
         })
@@ -570,6 +580,32 @@ mod tests {
         )
         .unwrap();
         assert!(VmdkBlockDevice::open(dir.join("evil.vmdk")).is_err());
+        // Extents that are not regular files (a directory, a FIFO) are refused before
+        // being opened, so a FIFO cannot hang the open.
+        std::fs::create_dir(dir.join("subdir")).unwrap();
+        std::fs::write(
+            dir.join("dir.vmdk"),
+            "# Disk DescriptorFile\nRW 8 FLAT \"subdir\" 0\n",
+        )
+        .unwrap();
+        let err = VmdkBlockDevice::open(dir.join("dir.vmdk")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+        #[cfg(unix)]
+        {
+            let made = std::process::Command::new("mkfifo")
+                .arg(dir.join("pipe"))
+                .status()
+                .is_ok_and(|s| s.success());
+            if made {
+                std::fs::write(
+                    dir.join("fifo.vmdk"),
+                    "# Disk DescriptorFile\nRW 8 FLAT \"pipe\" 0\n",
+                )
+                .unwrap();
+                let err = VmdkBlockDevice::open(dir.join("fifo.vmdk")).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

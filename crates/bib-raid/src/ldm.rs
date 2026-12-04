@@ -515,7 +515,7 @@ fn build_component(
         .collect();
     let slice = |start: u64, size: u64, disk: u64| -> Option<Arc<dyn BlockDevice>> {
         let (ph, dev) = disks.get(&disk)?.as_ref()?;
-        let off = (ph.logical_disk_start + start).checked_mul(512)?;
+        let off = ph.logical_disk_start.checked_add(start)?.checked_mul(512)?;
         Some(Arc::new(SliceBlockDevice::new(
             dev.clone(),
             off,

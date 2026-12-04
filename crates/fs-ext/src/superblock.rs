@@ -134,8 +134,12 @@ pub struct Superblock {
     pub first_data_block: u32,
     /// `s_log_block_size`.
     pub log_block_size: u32,
+    /// `s_log_cluster_size` (meaningful with `RO_COMPAT_BIGALLOC`).
+    pub log_cluster_size: u32,
     /// `s_blocks_per_group`.
     pub blocks_per_group: u32,
+    /// `s_clusters_per_group` (meaningful with `RO_COMPAT_BIGALLOC`).
+    pub clusters_per_group: u32,
     /// `s_inodes_per_group`.
     pub inodes_per_group: u32,
     /// `s_mtime` (last mount).
@@ -206,7 +210,9 @@ impl Superblock {
             free_inodes_count: le32(b, 0x10),
             first_data_block: le32(b, 0x14),
             log_block_size: le32(b, 0x18),
+            log_cluster_size: le32(b, 0x1C),
             blocks_per_group: le32(b, 0x20),
+            clusters_per_group: le32(b, 0x24),
             inodes_per_group: le32(b, 0x28),
             mtime: le32(b, 0x2C),
             wtime: le32(b, 0x30),
@@ -248,6 +254,40 @@ impl Superblock {
             1024u32 << self.log_block_size
         } else {
             0
+        }
+    }
+
+    /// `true` with `RO_COMPAT_BIGALLOC` (allocation in multi-block clusters).
+    pub fn is_bigalloc(&self) -> bool {
+        self.has_ro_compat(ro_compat::BIGALLOC)
+    }
+
+    /// Blocks per allocation cluster: `1` without bigalloc, otherwise
+    /// `2^(s_log_cluster_size - s_log_block_size)` (`0` if inconsistent; rejected by
+    /// [`Superblock::validate`]).
+    pub fn cluster_ratio(&self) -> u32 {
+        if !self.is_bigalloc() {
+            return 1;
+        }
+        match self.log_cluster_size.checked_sub(self.log_block_size) {
+            // ext4 caps clusters at 2^30 bytes; blocks are at least 2^10.
+            Some(d) if d <= 20 && self.log_cluster_size <= 20 => 1u32 << d,
+            _ => 0,
+        }
+    }
+
+    /// Allocation unit in bytes: the cluster size with bigalloc, else the block size.
+    pub fn cluster_size(&self) -> u64 {
+        u64::from(self.block_size()).saturating_mul(u64::from(self.cluster_ratio()))
+    }
+
+    /// Allocation-bitmap bits per group: `s_clusters_per_group` with bigalloc, else
+    /// `s_blocks_per_group`.
+    pub fn bitmap_bits_per_group(&self) -> u32 {
+        if self.is_bigalloc() {
+            self.clusters_per_group
+        } else {
+            self.blocks_per_group
         }
     }
 
@@ -369,9 +409,35 @@ impl Superblock {
         if self.rev_level > 1 {
             return Err(format!("unknown revision {}", self.rev_level));
         }
-        if self.blocks_per_group < 8
+        if self.is_bigalloc() {
+            // One bitmap block per group covers `s_clusters_per_group` clusters of
+            // `ratio` blocks each.
+            let ratio = self.cluster_ratio();
+            if ratio == 0 {
+                return Err(format!(
+                    "bad s_log_cluster_size {} (block size log {})",
+                    self.log_cluster_size, self.log_block_size
+                ));
+            }
+            let cpg = self.clusters_per_group;
+            if cpg < 8 || cpg > bs.saturating_mul(8) || cpg & 7 != 0 {
+                return Err(format!("bad s_clusters_per_group {cpg}"));
+            }
+            if cpg.checked_mul(ratio) != Some(self.blocks_per_group) {
+                return Err(format!(
+                    "s_blocks_per_group {} is not s_clusters_per_group {cpg} x {ratio}",
+                    self.blocks_per_group
+                ));
+            }
+            if self.first_data_block != 0 {
+                return Err(format!(
+                    "bad s_first_data_block {} with bigalloc",
+                    self.first_data_block
+                ));
+            }
+        } else if self.blocks_per_group < 8
             || self.blocks_per_group > bs.saturating_mul(8)
-            || !self.blocks_per_group.is_multiple_of(8)
+            || self.blocks_per_group & 7 != 0
         {
             return Err(format!("bad s_blocks_per_group {}", self.blocks_per_group));
         }
@@ -549,6 +615,44 @@ mod tests {
         assert_eq!(Superblock::parse(&b).kind(), FilesystemKind::Ext4);
         b[0x38] = 0;
         assert!(Superblock::parse(&b).validate().is_err());
+    }
+
+    #[test]
+    fn bigalloc_geometry() {
+        // 4 KiB blocks, 64 KiB clusters: 32768 clusters (524288 blocks) per group.
+        let mut b = sample();
+        b[0x4..0x8].copy_from_slice(&(1_048_576u32).to_le_bytes());
+        b[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        b[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+        b[0x1C..0x20].copy_from_slice(&6u32.to_le_bytes());
+        b[0x20..0x24].copy_from_slice(&524_288u32.to_le_bytes());
+        b[0x24..0x28].copy_from_slice(&32_768u32.to_le_bytes());
+        b[0x64..0x68].copy_from_slice(&ro_compat::BIGALLOC.to_le_bytes());
+        let sb = Superblock::parse(&b);
+        assert_eq!(sb.validate(), Ok(()));
+        assert_eq!(sb.kind(), FilesystemKind::Ext4);
+        assert_eq!(sb.cluster_ratio(), 16);
+        assert_eq!(sb.cluster_size(), 65_536);
+        assert_eq!(sb.group_count(), 2);
+        assert_eq!(sb.bitmap_bits_per_group(), 32_768);
+
+        // Inconsistent: blocks_per_group != clusters_per_group * ratio.
+        let mut bad = b.clone();
+        bad[0x20..0x24].copy_from_slice(&524_280u32.to_le_bytes());
+        assert!(Superblock::parse(&bad).validate().is_err());
+        // Too many clusters per group for one bitmap block.
+        let mut bad = b.clone();
+        bad[0x24..0x28].copy_from_slice(&65_536u32.to_le_bytes());
+        bad[0x20..0x24].copy_from_slice(&1_048_576u32.to_le_bytes());
+        assert!(Superblock::parse(&bad).validate().is_err());
+        // Cluster smaller than a block.
+        let mut bad = b.clone();
+        bad[0x1C..0x20].copy_from_slice(&1u32.to_le_bytes());
+        assert!(Superblock::parse(&bad).validate().is_err());
+        // Absurd cluster size.
+        let mut bad = b;
+        bad[0x1C..0x20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Superblock::parse(&bad).validate().is_err());
     }
 
     #[test]

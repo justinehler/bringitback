@@ -4,7 +4,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use bib_io::MemoryBlockDevice;
+use bib_io::{BlockDevice, MemoryBlockDevice};
 use bib_partitions::gpt::{self, crc32, Guid};
 use bib_partitions::{
     scan_lost_partitions, PartitionScanOptions, RecoveredFsKind, RecoveredPartition, ScanMode,
@@ -770,4 +770,56 @@ fn recovered_partition_serializes() {
     assert_eq!(back, found);
     let info = found[0].to_partition_info(1);
     assert_eq!(info.source, bib_partitions::PartitionSource::RawScan);
+}
+
+/// A disk with one unreadable sector.
+struct BadSector {
+    inner: MemoryBlockDevice,
+    bad: u64,
+}
+
+impl BlockDevice for BadSector {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
+        let end = offset + buf.len() as u64;
+        if offset < self.bad + 512 && end > self.bad {
+            return Err(std::io::Error::other("injected media error"));
+        }
+        self.inner.read_at(offset, buf)
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+#[test]
+fn one_bad_sector_does_not_hide_a_scan_window() {
+    // An NTFS volume at an offset that is not 64 KiB aligned, and one bad sector in
+    // the same 4 MiB deep-scan window.
+    let mut d = vec![0u8; 16 << 20];
+    let p = (1 << 20) + 3 * 512;
+    ntfs(&mut d, p, 4 << 20);
+    let dev = BadSector {
+        inner: MemoryBlockDevice::new(d),
+        bad: 3 << 20,
+    };
+    let r = scan_lost_partitions(&dev, &PartitionScanOptions::deep(512), |_| {}).unwrap();
+    assert!(
+        r.partitions
+            .iter()
+            .any(|x| x.kind == RecoveredFsKind::Ntfs && x.offset_bytes == p as u64),
+        "{:#?}",
+        r.partitions
+    );
+    // Only the bad sector itself is unreadable, not the whole window.
+    assert_eq!(r.unreadable_bytes, 512);
+    assert!(!r.cancelled);
+
+    // A raised stop flag cancels (also during consolidation).
+    let stop = Arc::new(AtomicBool::new(true));
+    let opts = PartitionScanOptions {
+        stop_flag: Some(stop),
+        ..PartitionScanOptions::deep(512)
+    };
+    let r = scan_lost_partitions(&dev, &opts, |_| {}).unwrap();
+    assert!(r.cancelled);
 }

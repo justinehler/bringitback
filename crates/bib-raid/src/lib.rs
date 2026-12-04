@@ -110,9 +110,24 @@ pub struct AssembledVolume {
 /// Assembles every md array, LVM logical volume, AppleRAID set and LDM volume that can
 /// be found on `devs`. Core Storage and Storage Spaces need an explicit map (see
 /// [`apple::open_corestorage_lv`] and [`spaces::open_storage_space`]).
+///
+/// Raw md members are not probed for the other formats: an md 0.90 / 1.0 superblock
+/// sits at the end of the device, so a RAID 1 member (or the first member of a RAID 0
+/// / 5) also shows the LVM label of the PV *inside* the array, which would otherwise
+/// produce bogus volume groups reading raw member bytes. LVM is instead probed on the
+/// assembled md arrays too (LVM-on-md).
 pub fn assemble_all(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledVolume> {
     let mut out = Vec::new();
+    let plain: Vec<Arc<dyn BlockDevice>> = devs
+        .iter()
+        .filter(|d| md::read_md_superblock(&***d).is_none())
+        .cloned()
+        .collect();
+    let mut lvm_devs = plain.clone();
     for a in md::assemble_md(devs) {
+        if let Ok(d) = &a.device {
+            lvm_devs.push(d.clone());
+        }
         out.push(AssembledVolume {
             kind: MemberKind::Md,
             name: format!("md/{}", a.name),
@@ -121,7 +136,8 @@ pub fn assemble_all(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledVolume> {
             warnings: a.warnings,
         });
     }
-    for vg in lvm::assemble_lvm(devs) {
+    let devs = &plain;
+    for vg in lvm::assemble_lvm(&lvm_devs) {
         for lv in vg.lvs {
             out.push(AssembledVolume {
                 kind: MemberKind::LvmPv,

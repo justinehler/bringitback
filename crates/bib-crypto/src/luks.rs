@@ -20,7 +20,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::error::{CryptoError, Result};
-use crate::primitives::{af_merge, argon2, pbkdf2, Argon2Kind, HashAlg};
+use crate::primitives::{af_merge, argon2, pbkdf2, Argon2Kind, HashAlg, KdfBudget};
 use crate::sector::{read_sectors, SectorCipher};
 use crate::util::{be16, be32, be64, read_vec, text};
 
@@ -34,6 +34,10 @@ pub const LUKS1_KEY_ENABLED: u32 = 0x00AC_71F3;
 const MAX_STRIPES: u32 = 64_000;
 const MAX_KEY_BYTES: usize = 128;
 const MAX_JSON: u64 = 4 << 20;
+/// LUKS2 defines 32 keyslots (ids 0–31); anything beyond is ignored.
+pub(crate) const MAX_KEYSLOTS: usize = 32;
+/// Most LUKS2 digests considered.
+const MAX_DIGESTS: usize = 32;
 
 /// One keyslot as shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,11 +207,13 @@ impl Luks1 {
 
     fn unlock(&self, dev: Arc<dyn BlockDevice>, pass: &[u8]) -> Result<LuksDevice> {
         let mut last_err = CryptoError::WrongCredentials;
+        let mut budget = KdfBudget::default();
         for s in self.slots.iter().filter(|s| s.active) {
             if s.stripes == 0 || s.stripes > MAX_STRIPES {
                 last_err = CryptoError::Corrupt("LUKS1 keyslot stripes".into());
                 continue;
             }
+            budget.pbkdf2(s.iterations)?;
             let res = (|| -> Result<Option<Zeroizing<Vec<u8>>>> {
                 let dk = pbkdf2(self.hash, pass, &s.salt, s.iterations, self.key_bytes)?;
                 let mk = decrypt_af(
@@ -219,6 +225,7 @@ impl Luks1 {
                     s.stripes as usize,
                     self.hash,
                 )?;
+                budget.pbkdf2(self.mk_iter)?;
                 let check = pbkdf2(self.hash, &mk, &self.mk_salt, self.mk_iter, 20)?;
                 Ok((check.as_slice() == self.mk_digest).then_some(mk))
             })();
@@ -442,8 +449,13 @@ impl Luks2 {
         let mut keyslots = Vec::new();
         let mut slot_info = Vec::new();
         if let Some(obj) = v.get("keyslots").and_then(Value::as_object) {
+            let mut ignored = 0usize;
             for (k, s) in obj {
                 let id: u32 = k.parse().map_err(|_| bad("keyslot id"))?;
+                if id as usize >= MAX_KEYSLOTS || slot_info.len() >= MAX_KEYSLOTS {
+                    ignored += 1;
+                    continue;
+                }
                 let kdf_v = s.get("kdf");
                 let kdf_type = kdf_v
                     .and_then(|x| x.get("type"))
@@ -536,6 +548,11 @@ impl Luks2 {
                     Err(e) => warnings.push(format!("keyslot {id}: {e}")),
                 }
             }
+            if ignored > 0 {
+                warnings.push(format!(
+                    "{ignored} keyslot(s) beyond the LUKS2 limit of {MAX_KEYSLOTS} ignored"
+                ));
+            }
         }
         slot_info.sort_by_key(|s| s.index);
         // Higher priority first (2 = prefer, 0 = ignore unless named).
@@ -543,7 +560,13 @@ impl Luks2 {
 
         let mut digests = Vec::new();
         if let Some(obj) = v.get("digests").and_then(Value::as_object) {
-            for d in obj.values() {
+            if obj.len() > MAX_DIGESTS {
+                warnings.push(format!(
+                    "{} digests; only the first {MAX_DIGESTS} are used",
+                    obj.len()
+                ));
+            }
+            for d in obj.values().take(MAX_DIGESTS) {
                 if d.get("type").and_then(Value::as_str) != Some("pbkdf2") {
                     warnings.push("non-PBKDF2 digest ignored".into());
                     continue;
@@ -627,9 +650,14 @@ impl Luks2 {
 
     fn unlock(&self, dev: Arc<dyn BlockDevice>, pass: &[u8]) -> Result<LuksDevice> {
         let mut last_err = CryptoError::WrongCredentials;
+        let mut budget = KdfBudget::default();
         for ks in &self.keyslots {
             if ks.priority == 0 {
                 continue;
+            }
+            match &ks.kdf {
+                Kdf::Pbkdf2 { iterations, .. } => budget.pbkdf2(*iterations)?,
+                Kdf::Argon2 { time, memory, .. } => budget.argon2(*time, *memory)?,
             }
             let res = (|| -> Result<Option<Zeroizing<Vec<u8>>>> {
                 let dk = match &ks.kdf {
@@ -656,6 +684,7 @@ impl Luks2 {
                     ks.af_hash,
                 )?;
                 for d in self.digests.iter().filter(|d| d.keyslots.contains(&ks.id)) {
+                    budget.pbkdf2(d.iterations)?;
                     let c = pbkdf2(d.hash, &mk, &d.salt, d.iterations, d.digest.len())?;
                     if c.as_slice() == d.digest.as_slice() {
                         if !d.segments.is_empty() && !d.segments.contains(&self.segment.id) {
