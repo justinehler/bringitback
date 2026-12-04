@@ -92,4 +92,31 @@ pub fn default_registry() -> DriverRegistry {
         .with(Arc::new(fs_hfsplus::HfsPlusDriver::new()))
         .with(Arc::new(fs_xfs::XfsDriver::new()))
         .with(Arc::new(fs_zfs::ZfsDriver::new()))
+        .with(Arc::new(fs_refs::RefsDriver::new()))
+        .with(Arc::new(fs_f2fs::F2fsDriver::new()))
+        .with(Arc::new(fs_udf::UdfDriver::new()))
+        .with(Arc::new(fs_ufs::UfsDriver::new()))
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use bib_fs::FilesystemKind;
+
+    #[test]
+    fn default_registry_covers_new_filesystems() {
+        let reg = super::default_registry();
+        for kind in [
+            FilesystemKind::ReFS,
+            FilesystemKind::F2fs,
+            FilesystemKind::Udf,
+            FilesystemKind::Iso9660,
+            FilesystemKind::Ufs,
+        ] {
+            assert!(reg.driver_for(kind).is_some(), "{kind:?}");
+        }
+        assert_eq!(
+            reg.driver_for(FilesystemKind::Iso9660).map(|d| d.kind()),
+            Some(FilesystemKind::Udf)
+        );
+    }
 }

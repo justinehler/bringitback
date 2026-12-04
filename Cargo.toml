@@ -17,6 +17,10 @@ members = [
     "crates/fs-hfsplus",
     "crates/fs-xfs",
     "crates/fs-zfs",
+    "crates/fs-refs",
+    "crates/fs-f2fs",
+    "crates/fs-udf",
+    "crates/fs-ufs",
     "crates/apfs-testgen",
 ]
 # The Tauri desktop shell needs webkit2gtk and is built by its own workflow.
@@ -47,6 +51,10 @@ fs-btrfs = { path = "crates/fs-btrfs" }
 fs-hfsplus = { path = "crates/fs-hfsplus" }
 fs-xfs = { path = "crates/fs-xfs" }
 fs-zfs = { path = "crates/fs-zfs" }
+fs-refs = { path = "crates/fs-refs" }
+fs-f2fs = { path = "crates/fs-f2fs" }
+fs-udf = { path = "crates/fs-udf" }
+fs-ufs = { path = "crates/fs-ufs" }
 apfs-testgen = { path = "crates/apfs-testgen" }
 # Pure-Rust raster decoders for cross-platform previews (TIFF, BMP, WebP, HDR, EXR)
 # and the PNG encoder. No C libraries, no default features.
