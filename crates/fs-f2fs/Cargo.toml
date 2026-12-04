@@ -1,0 +1,17 @@
+[package]
+name = "fs-f2fs"
+description = "Read-only, corruption-tolerant F2FS recovery driver for BringItBack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bib-io.workspace = true
+bib-fs.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

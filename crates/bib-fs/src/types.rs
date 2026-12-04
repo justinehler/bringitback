@@ -41,6 +41,16 @@ pub enum FilesystemKind {
     Xfs,
     /// OpenZFS / ZFS (single-vdev pools).
     Zfs,
+    /// Microsoft ReFS (Resilient File System).
+    ReFS,
+    /// F2FS (Flash-Friendly File System; Linux / Android).
+    F2fs,
+    /// UDF (Universal Disk Format, 1.02–2.60).
+    Udf,
+    /// ISO 9660 (with Joliet / Rock Ridge extensions).
+    Iso9660,
+    /// UFS1 / UFS2 (BSD Fast File System).
+    Ufs,
     /// No recognized filesystem: raw bytes (signature carving only).
     #[default]
     Raw,
@@ -62,6 +72,11 @@ impl FilesystemKind {
         FilesystemKind::HfsPlus,
         FilesystemKind::Xfs,
         FilesystemKind::Zfs,
+        FilesystemKind::ReFS,
+        FilesystemKind::F2fs,
+        FilesystemKind::Udf,
+        FilesystemKind::Iso9660,
+        FilesystemKind::Ufs,
         FilesystemKind::Raw,
     ];
 
@@ -81,6 +96,11 @@ impl FilesystemKind {
             FilesystemKind::HfsPlus => "hfsplus",
             FilesystemKind::Xfs => "xfs",
             FilesystemKind::Zfs => "zfs",
+            FilesystemKind::ReFS => "refs",
+            FilesystemKind::F2fs => "f2fs",
+            FilesystemKind::Udf => "udf",
+            FilesystemKind::Iso9660 => "iso9660",
+            FilesystemKind::Ufs => "ufs",
             FilesystemKind::Raw => "raw",
         }
     }
@@ -101,6 +121,11 @@ impl FilesystemKind {
             FilesystemKind::HfsPlus => "HFS+",
             FilesystemKind::Xfs => "XFS",
             FilesystemKind::Zfs => "ZFS",
+            FilesystemKind::ReFS => "ReFS",
+            FilesystemKind::F2fs => "F2FS",
+            FilesystemKind::Udf => "UDF",
+            FilesystemKind::Iso9660 => "ISO 9660",
+            FilesystemKind::Ufs => "UFS",
             FilesystemKind::Raw => "Raw",
         }
     }
@@ -493,3 +518,22 @@ pub enum ScanEvent {
 
 /// Recommended number of entries per [`ScanEvent::EntriesBatch`].
 pub const DEFAULT_BATCH_SIZE: usize = 1024;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_names_match_serde() {
+        for &k in FilesystemKind::ALL {
+            let v = serde_json::to_value(k).unwrap();
+            assert_eq!(v, k.as_str(), "{k:?}");
+            let back: FilesystemKind = serde_json::from_value(v).unwrap();
+            assert_eq!(back, k);
+            assert!(!k.display_name().is_empty());
+        }
+        assert_eq!(FilesystemKind::ReFS.as_str(), "refs");
+        assert_eq!(FilesystemKind::Iso9660.to_string(), "ISO 9660");
+    }
+}

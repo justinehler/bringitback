@@ -128,9 +128,13 @@ dependencies = [
  "fs-apfs",
  "fs-btrfs",
  "fs-ext",
+ "fs-f2fs",
  "fs-fat",
  "fs-hfsplus",
  "fs-ntfs",
+ "fs-refs",
+ "fs-udf",
+ "fs-ufs",
  "fs-xfs",
  "fs-zfs",
  "plist",
@@ -379,6 +383,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-f2fs"
+version = "0.0.3"
+dependencies = [
+ "bib-fs",
+ "bib-io",
+ "serde_json",
+]
+
+[[package]]
 name = "fs-fat"
 version = "0.0.3"
 dependencies = [
@@ -402,6 +415,33 @@ dependencies = [
 
 [[package]]
 name = "fs-ntfs"
+version = "0.0.3"
+dependencies = [
+ "bib-fs",
+ "bib-io",
+ "serde_json",
+]
+
+[[package]]
+name = "fs-refs"
+version = "0.0.3"
+dependencies = [
+ "bib-fs",
+ "bib-io",
+ "serde_json",
+]
+
+[[package]]
+name = "fs-udf"
+version = "0.0.3"
+dependencies = [
+ "bib-fs",
+ "bib-io",
+ "serde_json",
+]
+
+[[package]]
+name = "fs-ufs"
 version = "0.0.3"
 dependencies = [
  "bib-fs",
