@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use bib_io::BlockDevice;
+use bib_io::{BlockDevice, TolerantBlockDevice};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -423,6 +423,20 @@ const SMART_REGIONS: &[(usize, usize)] = &[
     (128 * 1024, 4096),
 ];
 
+/// `true` if one of the lost-partition scanner's filesystem / volume / container
+/// signatures sits at device offset `offset` (used to judge which sector size makes an
+/// MBR's partition offsets land on real volumes).
+pub(crate) fn has_volume_signature(dev: &dyn BlockDevice, offset: u64) -> bool {
+    let Some(left) = dev.len().checked_sub(offset).filter(|&l| l > 0) else {
+        return false;
+    };
+    let n = usize::try_from(left.min(WINDOW_SPAN as u64)).unwrap_or(0);
+    let Some(window) = read(dev, offset, n) else {
+        return false;
+    };
+    SIGS.iter().any(|s| sig_matches(&window, 0, s))
+}
+
 fn sig_matches(window: &[u8], pos: usize, s: &Sig) -> bool {
     pos.checked_add(s.rel)
         .and_then(|a| a.checked_add(s.magic.len()).map(|b| (a, b)))
@@ -533,8 +547,11 @@ where
     let start = opts.start_bytes.min(dev_len);
     let end = opts.end_bytes.unwrap_or(dev_len).clamp(start, dev_len);
     let live = discover_partitions(dev).ok();
+    // Unreadable sectors are zero-filled one sector at a time instead of failing (and
+    // skipping) a whole multi-MiB scan window; disconnects still propagate.
+    let tolerant = TolerantBlockDevice::with_sector_size(dev, 512);
     let mut scanner = Scanner {
-        dev,
+        dev: &tolerant,
         probed: HashSet::new(),
         hits: Vec::new(),
     };
@@ -582,7 +599,12 @@ where
         p.type_hint = *hint;
         hits.push(p);
     }
-    let mut parts = consolidate(hits, dev_len);
+    report.unreadable_bytes = report
+        .unreadable_bytes
+        .saturating_add((tolerant.bad_sector_count() as u64).saturating_mul(512));
+    let stopped = || opts.stopped();
+    let (mut parts, consolidation_cancelled) = consolidate(hits, dev_len, &stopped);
+    report.cancelled |= consolidation_cancelled;
     for p in &mut parts {
         if let Some((_, _, from)) = table_entries.get(&p.offset_bytes) {
             if !p.evidence.iter().any(|e| e == from) {
@@ -845,8 +867,27 @@ fn smart_scan<F: FnMut(&PartitionScanProgress)>(
     progress(on_progress, report.bytes_scanned, total, scanner);
 }
 
+/// Most distinct hits (after merging same-start duplicates) that consolidation
+/// compares pairwise; the most confident are kept. Bounds the quadratic passes on
+/// pathological disks (up to [`MAX_HITS`] raw hits).
+const MAX_CONSOLIDATE: usize = 8192;
+
 /// Merges duplicate hits, absorbs internal copies and fills unknown lengths.
-fn consolidate(mut hits: Vec<RecoveredPartition>, dev_len: u64) -> Vec<RecoveredPartition> {
+///
+/// Returns the partitions and whether `stopped` interrupted the work (the partial
+/// result is still usable: unprocessed hits are kept as they are).
+fn consolidate(
+    mut hits: Vec<RecoveredPartition>,
+    dev_len: u64,
+    stopped: &dyn Fn() -> bool,
+) -> (Vec<RecoveredPartition>, bool) {
+    let cancelled = std::cell::Cell::new(false);
+    let check = |i: usize| {
+        if !cancelled.get() && i & 255 == 0 && stopped() {
+            cancelled.set(true);
+        }
+        cancelled.get()
+    };
     // 1. Same start, same family: merge evidence.
     hits.sort_by(|a, b| {
         (
@@ -893,14 +934,16 @@ fn consolidate(mut hits: Vec<RecoveredPartition>, dev_len: u64) -> Vec<Recovered
             std::cmp::Reverse(p.len_bytes),
         )
     });
+    merged.truncate(MAX_CONSOLIDATE);
     let mut accepted: Vec<RecoveredPartition> = Vec::new();
-    for h in merged {
-        let absorbed = accepted.iter().any(|a| {
-            let inside = h.offset_bytes >= a.offset_bytes
-                && h.offset_bytes < a.end_bytes()
-                && (!h.len_exact || h.end_bytes() <= a.end_bytes() || !a.len_exact);
-            inside && same_fs(a, &h)
-        });
+    for (i, h) in merged.into_iter().enumerate() {
+        let absorbed = !check(i)
+            && accepted.iter().any(|a| {
+                let inside = h.offset_bytes >= a.offset_bytes
+                    && h.offset_bytes < a.end_bytes()
+                    && (!h.len_exact || h.end_bytes() <= a.end_bytes() || !a.len_exact);
+                inside && same_fs(a, &h)
+            });
         if !absorbed {
             accepted.push(h);
         }
@@ -910,9 +953,16 @@ fn consolidate(mut hits: Vec<RecoveredPartition>, dev_len: u64) -> Vec<Recovered
     let overlaps = |a: &RecoveredPartition, b: &RecoveredPartition| {
         a.offset_bytes < b.end_bytes() && b.offset_bytes < a.end_bytes()
     };
-    let mut drop = vec![false; accepted.len()];
-    for i in 0..accepted.len() {
-        for j in i + 1..accepted.len() {
+    let n = accepted.len();
+    let mut drop = vec![false; n];
+    // Conflict counts do not depend on what is dropped: compute each once (O(n^2))
+    // instead of twice per overlapping pair (O(n^3)).
+    let mut conflicts: Vec<Option<usize>> = vec![None; n];
+    for i in 0..n {
+        if check(i) {
+            break;
+        }
+        for j in i + 1..n {
             let (Some(a), Some(b)) = (accepted.get(i), accepted.get(j)) else {
                 continue;
             };
@@ -922,15 +972,25 @@ fn consolidate(mut hits: Vec<RecoveredPartition>, dev_len: u64) -> Vec<Recovered
             if !(overlaps(a, b) && same_fs(a, b) && a.uuid.is_some()) {
                 continue;
             }
-            let conflicts = |x: &RecoveredPartition| {
-                accepted
+            let mut count = |k: usize| -> usize {
+                if let Some(Some(c)) = conflicts.get(k) {
+                    return *c;
+                }
+                let Some(x) = accepted.get(k) else {
+                    return 0;
+                };
+                let c = accepted
                     .iter()
                     .filter(|o| {
                         !same_fs(o, x) && overlaps(o, x) && o.offset_bytes != x.offset_bytes
                     })
-                    .count()
+                    .count();
+                if let Some(slot) = conflicts.get_mut(k) {
+                    *slot = Some(c);
+                }
+                c
             };
-            let loser = if conflicts(b) < conflicts(a) { i } else { j };
+            let loser = if count(j) < count(i) { i } else { j };
             if let Some(d) = drop.get_mut(loser) {
                 *d = true;
             }
@@ -944,18 +1004,23 @@ fn consolidate(mut hits: Vec<RecoveredPartition>, dev_len: u64) -> Vec<Recovered
         .collect();
     // 4. Hits strictly inside a more confident partition of another kind are flagged
     //    (disk images stored as files, nested volumes).
-    let snapshot = accepted.clone();
-    for h in &mut accepted {
-        let outer = snapshot.iter().find(|a| {
-            a.len_exact
-                && a.confidence >= h.confidence
-                && !same_fs(a, h)
-                && h.offset_bytes > a.offset_bytes
-                && h.offset_bytes < a.end_bytes()
-        });
-        if let Some(o) = outer {
-            h.nested_in = Some(o.offset_bytes);
-            h.confidence = h.confidence.saturating_sub(20);
+    if !cancelled.get() {
+        let snapshot = accepted.clone();
+        for (i, h) in accepted.iter_mut().enumerate() {
+            if check(i) {
+                break;
+            }
+            let outer = snapshot.iter().find(|a| {
+                a.len_exact
+                    && a.confidence >= h.confidence
+                    && !same_fs(a, h)
+                    && h.offset_bytes > a.offset_bytes
+                    && h.offset_bytes < a.end_bytes()
+            });
+            if let Some(o) = outer {
+                h.nested_in = Some(o.offset_bytes);
+                h.confidence = h.confidence.saturating_sub(20);
+            }
         }
     }
     accepted.sort_by_key(|p| (p.offset_bytes, p.kind));
@@ -968,9 +1033,8 @@ fn consolidate(mut hits: Vec<RecoveredPartition>, dev_len: u64) -> Vec<Recovered
     for p in &mut accepted {
         if !p.len_exact {
             let next = starts
-                .iter()
+                .get(starts.partition_point(|&s| s <= p.offset_bytes))
                 .copied()
-                .find(|&s| s > p.offset_bytes)
                 .unwrap_or(dev_len);
             p.len_bytes = next.saturating_sub(p.offset_bytes).max(p.len_bytes);
             if p.offset_bytes.saturating_add(p.len_bytes) > dev_len {
@@ -978,7 +1042,7 @@ fn consolidate(mut hits: Vec<RecoveredPartition>, dev_len: u64) -> Vec<Recovered
             }
         }
     }
-    accepted
+    (accepted, cancelled.get())
 }
 
 fn same_fs(a: &RecoveredPartition, b: &RecoveredPartition) -> bool {

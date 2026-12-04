@@ -557,7 +557,8 @@ impl Pool {
             if base > dn.maxblkid && i > 0 {
                 break;
             }
-            if !self.walk_rec(
+            if !walk_rec(
+                &|b: &BlkPtr| self.read_bp(b),
                 dn,
                 bp,
                 nlevels - 1,
@@ -569,82 +570,6 @@ impl Pool {
                 visit,
                 damaged,
                 &mut budget,
-            )? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk_rec(
-        &self,
-        dn: &Dnode,
-        bp: &BlkPtr,
-        level: u32,
-        base: u64,
-        epbs: u32,
-        stop: &dyn Fn() -> bool,
-        skip_bps: Option<&HashSet<BlkPtr>>,
-        on_bp: &mut Option<&mut dyn FnMut(&BlkPtr)>,
-        visit: &mut dyn FnMut(u64, &BlkPtr),
-        damaged: &mut dyn FnMut(u64, u64, String),
-        budget: &mut u64,
-    ) -> Result<bool, BibFsError> {
-        if bp.is_hole() || base > dn.maxblkid {
-            return Ok(true);
-        }
-        if skip_bps.is_some_and(|s| s.contains(bp)) {
-            return Ok(true);
-        }
-        if let Some(cb) = on_bp.as_deref_mut() {
-            cb(bp);
-        }
-        if level == 0 {
-            if *budget == 0 {
-                return Err(BibFsError::LimitExceeded(
-                    "object has too many blocks".into(),
-                ));
-            }
-            *budget -= 1;
-            visit(base, bp);
-            return Ok(true);
-        }
-        if stop() {
-            return Ok(false);
-        }
-        let shift = epbs * (level - 1);
-        let span = if shift >= 64 { u64::MAX } else { 1u64 << shift };
-        let b = match self.read_bp(bp) {
-            Ok(b) => b,
-            Err(e) => {
-                let total = if epbs + shift >= 64 {
-                    u64::MAX
-                } else {
-                    1u64 << (epbs + shift)
-                };
-                damaged(base, total, e.to_string());
-                return Ok(true);
-            }
-        };
-        for (k, raw) in b.data.as_chunks::<BLKPTR_SIZE>().0.iter().enumerate() {
-            let child_base = base.saturating_add((k as u64).saturating_mul(span));
-            if child_base > dn.maxblkid {
-                break;
-            }
-            let child = BlkPtr::parse(raw, b.endian);
-            if !self.walk_rec(
-                dn,
-                &child,
-                level - 1,
-                child_base,
-                epbs,
-                stop,
-                skip_bps,
-                on_bp,
-                visit,
-                damaged,
-                budget,
             )? {
                 return Ok(false);
             }
@@ -742,10 +667,228 @@ impl Pool {
     }
 }
 
+/// Reads a block pointer's contents.
+type ReadBp<'a> = dyn Fn(&BlkPtr) -> Result<Block, BibFsError> + 'a;
+
+/// Recursive body of [`Pool::walk_l0_filtered`]. `budget` is charged for every
+/// non-hole block pointer visited at *any* level (not only level-0 data pointers), so
+/// a crafted tree of indirect blocks whose leaves are all holes, or which reference
+/// the same indirect block over and over, still terminates after a bounded number of
+/// reads.
+#[allow(clippy::too_many_arguments)]
+fn walk_rec(
+    read: &ReadBp<'_>,
+    dn: &Dnode,
+    bp: &BlkPtr,
+    level: u32,
+    base: u64,
+    epbs: u32,
+    stop: &dyn Fn() -> bool,
+    skip_bps: Option<&HashSet<BlkPtr>>,
+    on_bp: &mut Option<&mut dyn FnMut(&BlkPtr)>,
+    visit: &mut dyn FnMut(u64, &BlkPtr),
+    damaged: &mut dyn FnMut(u64, u64, String),
+    budget: &mut u64,
+) -> Result<bool, BibFsError> {
+    if bp.is_hole() || base > dn.maxblkid {
+        return Ok(true);
+    }
+    if skip_bps.is_some_and(|s| s.contains(bp)) {
+        return Ok(true);
+    }
+    if *budget == 0 {
+        return Err(BibFsError::LimitExceeded(
+            "object has too many blocks".into(),
+        ));
+    }
+    *budget -= 1;
+    if let Some(cb) = on_bp.as_deref_mut() {
+        cb(bp);
+    }
+    if level == 0 {
+        visit(base, bp);
+        return Ok(true);
+    }
+    if stop() {
+        return Ok(false);
+    }
+    let shift = epbs * (level - 1);
+    let span = if shift >= 64 { u64::MAX } else { 1u64 << shift };
+    let b = match read(bp) {
+        Ok(b) => b,
+        Err(e) => {
+            let total = if epbs + shift >= 64 {
+                u64::MAX
+            } else {
+                1u64 << (epbs + shift)
+            };
+            damaged(base, total, e.to_string());
+            return Ok(true);
+        }
+    };
+    for (k, raw) in b.data.as_chunks::<BLKPTR_SIZE>().0.iter().enumerate() {
+        let child_base = base.saturating_add((k as u64).saturating_mul(span));
+        if child_base > dn.maxblkid {
+            break;
+        }
+        let child = BlkPtr::parse(raw, b.endian);
+        if !walk_rec(
+            read,
+            dn,
+            &child,
+            level - 1,
+            child_base,
+            epbs,
+            stop,
+            skip_bps,
+            on_bp,
+            visit,
+            damaged,
+            budget,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// log2 of block pointers per indirect block.
 fn epbs(dn: &Dnode) -> Result<u32, BibFsError> {
     if dn.nlevels > 1 && dn.indblkshift < 10 {
         return Err(corrupt(format!("indirect block shift {}", dn.indblkshift)));
     }
     Ok(u32::from(dn.indblkshift.max(7)) - 7)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::blkptr::{BpSpec, Dva};
+    use std::cell::Cell;
+
+    /// A 128 KiB indirect-block pointer; `level` is encoded in its DVA offset so the
+    /// fake reader below knows what to return.
+    fn indirect_bp(level: u64) -> BlkPtr {
+        BpSpec {
+            dvas: [
+                Dva {
+                    asize: 1 << 17,
+                    offset: (level + 1) << 20,
+                    ..Dva::default()
+                },
+                Dva::default(),
+                Dva::default(),
+            ],
+            lsize: 1 << 17,
+            psize: 1 << 17,
+            birth: 5,
+            ..BpSpec::default()
+        }
+        .build()
+    }
+
+    fn dnode(nlevels: u8, maxblkid: u64) -> Dnode {
+        Dnode {
+            typ: 19,
+            indblkshift: 17,
+            nlevels,
+            nblkptr: 1,
+            bonustype: 0,
+            checksum: 0,
+            compress: 0,
+            flags: 0,
+            datablkszsec: 1,
+            bonuslen: 0,
+            extra_slots: 0,
+            maxblkid,
+            used: 0,
+            blkptr: vec![indirect_bp(u64::from(nlevels) - 1)],
+            bonus: Vec::new(),
+            spill: None,
+            endian: Endian::Little,
+        }
+    }
+
+    /// Every indirect block holds 1024 pointers to the *same* lower-level indirect
+    /// block, and every level-1 block is all holes: no level-0 pointer is ever
+    /// charged, so without a per-visit budget the walk would read ~1024^4 blocks.
+    #[test]
+    fn hole_fanout_tree_is_bounded_by_budget() {
+        let levels = 5u8;
+        let dn = dnode(levels, u64::MAX);
+        let reads = Cell::new(0u64);
+        let read = |b: &BlkPtr| -> Result<Block, BibFsError> {
+            reads.set(reads.get() + 1);
+            let level = (b.dva(0).offset >> 20) - 1;
+            let data: Vec<u8> = if level <= 1 {
+                vec![0u8; 1 << 17]
+            } else {
+                let child = indirect_bp(level - 1).encode(Endian::Little);
+                (0..1024).flat_map(|_| child).collect()
+            };
+            Ok(Block {
+                data: Arc::new(data),
+                endian: Endian::Little,
+            })
+        };
+        let mut budget = 10_000u64;
+        let mut visited = 0u64;
+        let r = walk_rec(
+            &read,
+            &dn,
+            &dn.blkptr[0],
+            u32::from(levels) - 1,
+            0,
+            epbs(&dn).unwrap(),
+            &|| false,
+            None,
+            &mut None,
+            &mut |_, _| visited += 1,
+            &mut |_, _, _| {},
+            &mut budget,
+        );
+        assert!(matches!(r, Err(BibFsError::LimitExceeded(_))), "{r:?}");
+        assert!(reads.get() <= 10_000, "{} reads", reads.get());
+        assert_eq!(visited, 0);
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn budget_counts_indirect_and_data_pointers() {
+        // One indirect block with three data pointers: 1 + 3 charges.
+        let bp = indirect_bp(0);
+        let mut block = vec![0u8; 1 << 17];
+        for k in 0..3 {
+            block[k * BLKPTR_SIZE..(k + 1) * BLKPTR_SIZE]
+                .copy_from_slice(&bp.encode(Endian::Little));
+        }
+        let dn = dnode(2, 10);
+        let read = |_: &BlkPtr| -> Result<Block, BibFsError> {
+            Ok(Block {
+                data: Arc::new(block.clone()),
+                endian: Endian::Little,
+            })
+        };
+        let mut budget = 100u64;
+        let mut ids = Vec::new();
+        let ok = walk_rec(
+            &read,
+            &dn,
+            &dn.blkptr[0],
+            1,
+            0,
+            epbs(&dn).unwrap(),
+            &|| false,
+            None,
+            &mut None,
+            &mut |id, _| ids.push(id),
+            &mut |_, _, _| {},
+            &mut budget,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(ids, vec![0, 1, 2]);
+        assert_eq!(budget, 96);
+    }
 }

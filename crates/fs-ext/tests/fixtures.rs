@@ -549,6 +549,21 @@ fn ext4_4k_inline_data() {
 }
 
 #[test]
+fn ext4_bigalloc_opens_with_cluster_bitmap() {
+    need_fixtures!();
+    let fs = open(image("ext4-bigalloc"));
+    assert_eq!(fs.info().block_size, 4096);
+    assert_eq!(fs.info().kind, FilesystemKind::Ext4);
+    let s = scan(fs.as_ref(), ScanMode::FastOnly);
+    check_live(fs.as_ref(), &s.entries, "ext4-bigalloc");
+    check_deleted(fs.as_ref(), &s.entries, "ext4-bigalloc", &[]);
+    // One bitmap bit per 64 KiB cluster.
+    let bm = fs.allocation_bitmap().unwrap().unwrap();
+    assert_eq!(bm.block_size(), 65_536);
+    assert_eq!(bm.is_range_allocated(0, 4096), RecoveryHealth::Overwritten);
+}
+
+#[test]
 fn allocation_bitmap_and_raw_reads() {
     need_fixtures!();
     let data = image("ext4");

@@ -412,15 +412,26 @@ fn norm_uuid(s: &str) -> String {
 }
 
 /// Scans `devs` for LVM2 PVs and assembles every volume group found (highest metadata
-/// `seqno` wins; PVs are matched by UUID).
+/// `seqno` wins; PVs are matched by UUID). Volume groups are keyed by their VG UUID
+/// (`id`), not their name: two different VGs that happen to share a name (common when
+/// disks from several machines are examined together) stay separate. Devices
+/// carrying a PV UUID already seen (cloned disks, multipath) are reported and the
+/// first one is used.
 pub fn assemble_lvm(devs: &[Arc<dyn BlockDevice>]) -> Vec<VolumeGroup> {
     let mut by_uuid: BTreeMap<String, Arc<dyn BlockDevice>> = BTreeMap::new();
-    let mut texts: BTreeMap<String, (i64, ConfigValue)> = BTreeMap::new();
+    let mut duplicates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // VG key (UUID, or `name:<name>` without one) -> (seqno, name, metadata).
+    let mut texts: BTreeMap<String, (i64, String, ConfigValue)> = BTreeMap::new();
     for d in devs {
         let Some(pv) = read_pv_label(&**d) else {
             continue;
         };
-        by_uuid.insert(norm_uuid(&pv.uuid), d.clone());
+        let key = norm_uuid(&pv.uuid);
+        if by_uuid.contains_key(&key) {
+            duplicates.insert(key);
+            continue;
+        }
+        by_uuid.insert(key, d.clone());
         let Ok(t) = read_metadata_text(&**d, &pv) else {
             continue;
         };
@@ -428,17 +439,42 @@ pub fn assemble_lvm(devs: &[Arc<dyn BlockDevice>]) -> Vec<VolumeGroup> {
             continue;
         };
         for (name, vg) in root.sections() {
+            let id = vg
+                .get("id")
+                .and_then(ConfigValue::str)
+                .map(norm_uuid)
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| format!("name:{name}"));
             let seq = vg.get("seqno").and_then(ConfigValue::int).unwrap_or(0);
-            let better = texts.get(name).is_none_or(|(s, _)| seq > *s);
+            let better = texts.get(&id).is_none_or(|(s, _, _)| seq > *s);
             if better {
-                texts.insert(name.to_string(), (seq, vg.clone()));
+                texts.insert(id, (seq, name.to_string(), vg.clone()));
             }
         }
     }
-    texts
-        .into_iter()
-        .map(|(name, (seq, vg))| build_vg(&name, seq, &vg, &by_uuid))
-        .collect()
+    let mut out: Vec<VolumeGroup> = texts
+        .into_values()
+        .map(|(seq, name, vg)| build_vg(&name, seq, &vg, &by_uuid))
+        .collect();
+    for vg in &mut out {
+        for dup in &duplicates {
+            if vg.pvs.iter().any(|p| norm_uuid(&p.uuid) == *dup) {
+                vg.warnings.push(format!(
+                    "duplicate PV UUID {dup} on several devices; using the first one"
+                ));
+            }
+        }
+    }
+    let names: Vec<String> = out.iter().map(|v| v.name.clone()).collect();
+    for vg in &mut out {
+        if names.iter().filter(|n| **n == vg.name).count() > 1 {
+            vg.warnings.push(format!(
+                "another volume group is also named {:?} (told apart by UUID {})",
+                vg.name, vg.uuid
+            ));
+        }
+    }
+    out
 }
 
 fn build_vg(

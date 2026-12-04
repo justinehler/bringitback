@@ -334,3 +334,60 @@ fn random_garbage_never_panics() {
         let _ = discover_partitions(&MemoryBlockDevice::new(disk));
     }
 }
+
+#[test]
+fn real_mbr_beats_stale_backup_gpt() {
+    // The disk was GPT, then repartitioned as MBR: the primary GPT header is gone, the
+    // backup GPT at the end survived, and sector 0 is a real MBR.
+    let mut disk = gpt_disk();
+    disk[..SS].fill(0);
+    disk[SS..2 * SS].fill(0);
+    put_mbr_entry(&mut disk, 0, 0, 0x80, 0x83, 2048, 4096);
+    let t = discover_partitions(&MemoryBlockDevice::new(disk)).unwrap();
+    assert_eq!(t.scheme, PartitionScheme::Mbr);
+    assert_eq!(t.partitions.len(), 1);
+    assert_eq!(t.partitions[0].offset_bytes, 2048 * 512);
+    assert!(
+        t.warnings.iter().any(|w| w.contains("backup GPT")),
+        "{:?}",
+        t.warnings
+    );
+
+    // A protective MBR with only the backup GPT still uses the GPT.
+    let mut disk = gpt_disk();
+    disk[SS..2 * SS].fill(0);
+    let t = discover_partitions(&MemoryBlockDevice::new(disk)).unwrap();
+    assert_eq!(t.scheme, PartitionScheme::Gpt);
+    assert_eq!(t.partitions.len(), 3);
+}
+
+#[test]
+fn mbr_of_4kn_disk_image_uses_4096_byte_sectors() {
+    // An MBR written for 4096-byte sectors, read from an image reporting 512-byte
+    // blocks: partition 1 at LBA 256 is 1 MiB in, where an NTFS boot sector sits.
+    let mut disk = vec![0u8; 8 << 20];
+    put_mbr_entry(&mut disk, 0, 0, 0, 0x07, 256, 512);
+    put_mbr_entry(&mut disk, 0, 1, 0, 0x83, 1024, 512);
+    disk[(1 << 20) + 3..(1 << 20) + 11].copy_from_slice(b"NTFS    ");
+    // ext superblock magic of partition 2 (4 MiB in).
+    disk[(4 << 20) + 1080..(4 << 20) + 1082].copy_from_slice(&[0x53, 0xEF]);
+    let t = discover_partitions(&MemoryBlockDevice::new(disk.clone())).unwrap();
+    assert_eq!(t.scheme, PartitionScheme::Mbr);
+    assert_eq!(t.sector_size, 4096);
+    assert_eq!(t.partitions[0].offset_bytes, 1 << 20);
+    assert_eq!(t.partitions[0].len_bytes, 2 << 20);
+    assert_eq!(t.partitions[1].offset_bytes, 4 << 20);
+    assert!(
+        t.warnings.iter().any(|w| w.contains("4096")),
+        "{:?}",
+        t.warnings
+    );
+
+    // The same table where the 512-byte reading lands on the volumes stays 512.
+    let mut d512 = vec![0u8; 8 << 20];
+    put_mbr_entry(&mut d512, 0, 0, 0, 0x07, 2048, 4096);
+    d512[2048 * 512 + 3..2048 * 512 + 11].copy_from_slice(b"NTFS    ");
+    let t = discover_partitions(&MemoryBlockDevice::new(d512)).unwrap();
+    assert_eq!(t.sector_size, 512);
+    assert_eq!(t.partitions[0].offset_bytes, 2048 * 512);
+}

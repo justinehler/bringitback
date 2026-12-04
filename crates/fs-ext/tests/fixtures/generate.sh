@@ -225,9 +225,27 @@ build_ext4_4k() {
     for f in tiny.txt medium.bin inline-dir/x.txt; do record live ext4-4k "/$f" "$root/$f"; done
     }
 
+########################################################################################
+# ext4 bigalloc: 4 KiB blocks, 64 KiB clusters (s_blocks_per_group > 8 * block size).
+########################################################################################
+build_ext4_bigalloc() {
+    local root="$WORK/bigalloc-root" img="$OUT/ext4-bigalloc.img"
+    rm -rf "$root" && mkdir -p "$root/dir"
+    printf 'bigalloc small file\n' >"$root/small.txt"
+    gen "$root/dir/large.bin" bigalloc-large 300000
+    gen "$root/dir/doomed.bin" bigalloc-doomed 70000
+    stamp_tree "$root"
+    mkfs.ext4 -q -F -b 4096 -C 65536 -I 256 -O bigalloc,^resize_inode -U "$UUID" \
+        -E "hash_seed=$UUID,root_owner=0:0" -L bib-bigalloc -d "$root" "$img" 64M
+    for f in small.txt dir/large.bin; do record live ext4-bigalloc "/$f" "$root/$f"; done
+    dbg "$img" "rm /dir/doomed.bin"
+    record deleted ext4-bigalloc /dir/doomed.bin "$root/dir/doomed.bin" fast
+    }
+
 build_ext4
 build_ext3
 build_ext2
 build_ext4_4k
+build_ext4_bigalloc
 rm -rf "$WORK"
 mv "$MANIFEST.tmp" "$MANIFEST"

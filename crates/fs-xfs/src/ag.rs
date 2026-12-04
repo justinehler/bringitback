@@ -83,8 +83,10 @@ pub struct Agi {
 fn read_hdr(dev: &dyn BlockDevice, sb: &Superblock, agno: u32, sector: u64) -> Option<Vec<u8>> {
     let len = usize::from(sb.sectsize);
     let mut buf = vec![0u8; len];
-    dev.read_exact_at(sb.ag_offset(agno) + sector * len as u64, &mut buf)
-        .ok()?;
+    let off = sector
+        .checked_mul(len as u64)
+        .and_then(|s| sb.ag_offset(agno).checked_add(s))?;
+    dev.read_exact_at(off, &mut buf).ok()?;
     Some(buf)
 }
 

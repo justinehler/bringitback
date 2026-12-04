@@ -114,13 +114,17 @@ fn decompress_chunk(payload: &[u8], out: &mut Vec<u8>, start: usize) -> bool {
 }
 
 /// Reads `buf.len()` bytes at `offset` of a compressed stream of logical `size`, given
-/// its runs. Returns the number of bytes read.
+/// its runs (sorted by VCN). Bytes at or past `initialized` (the valid data length)
+/// read as zeros, as Windows returns them, instead of whatever stale data the
+/// allocated clusters still hold. Returns the number of bytes read.
+#[allow(clippy::too_many_arguments)]
 pub fn read_compressed(
     dev: &dyn BlockDevice,
     runs: &[DataRun],
     cluster_size: u32,
     compression_unit: u16,
     size: u64,
+    initialized: u64,
     offset: u64,
     buf: &mut [u8],
 ) -> Result<usize> {
@@ -135,19 +139,28 @@ pub fn read_compressed(
     let cu_bytes = cu_clusters * cs;
     let end = offset.saturating_add(buf.len() as u64).min(size);
     let total = usize::try_from(end - offset).map_err(|_| corrupt("read too large"))?;
+    let init = initialized.min(size);
     let mut done = 0usize;
     while done < total {
         let pos = offset + done as u64;
         let cu = pos / cu_bytes;
-        let data = read_cu(dev, runs, cs, cu * cu_clusters, cu_clusters)?;
         let within = usize::try_from(pos - cu * cu_bytes).unwrap_or(0);
         let n = (cu_bytes as usize - within).min(total - done);
         let Some(dst) = buf.get_mut(done..done + n) else {
             break;
         };
         dst.fill(0);
+        // Valid bytes of this piece: those before the initialized size.
+        let valid = usize::try_from(init.saturating_sub(pos))
+            .unwrap_or(usize::MAX)
+            .min(n);
+        if valid == 0 {
+            done += n;
+            continue;
+        }
+        let data = read_cu(dev, runs, cs, cu * cu_clusters, cu_clusters)?;
         if let Some(src) = data.get(within..) {
-            let m = src.len().min(n);
+            let m = src.len().min(valid);
             if let (Some(d), Some(s)) = (dst.get_mut(..m), src.get(..m)) {
                 d.copy_from_slice(s);
             }
@@ -174,7 +187,10 @@ fn read_cu(
     .map_err(|_| corrupt("compression unit too large"))?;
     let mut raw = Vec::new();
     let mut allocated = 0u64;
-    for r in runs {
+    // Runs are sorted by VCN: skip straight to the first one ending after `vcn`
+    // instead of rescanning from the start for every compression unit.
+    let first = runs.partition_point(|r| r.end_vcn() <= vcn);
+    for r in runs.get(first..).unwrap_or_default() {
         if r.vcn >= cu_end {
             break;
         }
@@ -239,6 +255,56 @@ mod tests {
         raw.extend(std::iter::repeat_n(7u8, 4096));
         raw.extend_from_slice(&[0, 0]);
         assert_eq!(decompress(&raw, 10_000), vec![7u8; 4096]);
+    }
+
+    #[test]
+    fn compressed_read_zero_fills_past_initialized_size() {
+        // 512-byte clusters, 16-cluster (8 KiB) compression units, every CU stored
+        // raw (fully allocated) in its own run; CU `i` holds byte `i`.
+        let cs = 512u32;
+        let cu = 16u64;
+        let cus = 2000u64;
+        let mut img = vec![0u8; (cus * cu) as usize * cs as usize];
+        let runs: Vec<DataRun> = (0..cus)
+            .map(|i| {
+                let lcn = (cus - 1 - i) * cu; // reversed on disk
+                let at = (lcn * u64::from(cs)) as usize;
+                img[at..at + 8192].fill(i as u8);
+                DataRun {
+                    vcn: i * cu,
+                    clusters: cu,
+                    lcn: Some(lcn),
+                }
+            })
+            .collect();
+        let dev = bib_io::MemoryBlockDevice::new(img);
+        let size = cus * 8192;
+        let initialized = 8192 + 1000;
+
+        let mut buf = vec![0xFFu8; 3 * 8192];
+        let n = read_compressed(&dev, &runs, cs, 4, size, initialized, 0, &mut buf).unwrap();
+        assert_eq!(n, buf.len());
+        assert!(buf[..8192].iter().all(|&b| b == 0));
+        assert!(buf[8192..9192].iter().all(|&b| b == 1));
+        assert!(buf[9192..].iter().all(|&b| b == 0), "stale data past VDL");
+
+        // Fully initialized: the last CU is found through the binary search.
+        let mut last = vec![0u8; 8192];
+        read_compressed(&dev, &runs, cs, 4, size, size, size - 8192, &mut last).unwrap();
+        assert!(last.iter().all(|&b| b == (cus - 1) as u8));
+        // Reads wholly past the initialized size never touch the disk.
+        read_compressed(
+            &dev,
+            &runs,
+            cs,
+            4,
+            size,
+            initialized,
+            size - 8192,
+            &mut last,
+        )
+        .unwrap();
+        assert!(last.iter().all(|&b| b == 0));
     }
 
     #[test]

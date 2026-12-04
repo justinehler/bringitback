@@ -194,18 +194,60 @@ pub(crate) fn copy_padded(src: &[u8], within: u64, dst: &mut [u8]) {
     }
 }
 
-/// A tiny thread-safe LRU cache of decoded units keyed by a `u64`.
+/// Default byte budget of an [`Lru`]: decoded units of image formats can be large
+/// (E01 chunks, VMDK grains and DMG chunks are header-controlled, up to tens of MiB
+/// each), so caches are bounded by total bytes as well as by entry count.
+pub(crate) const DEFAULT_CACHE_MAX_BYTES: usize = 128 << 20;
+
+/// Approximate heap size of a cached value.
+pub(crate) trait Weigh {
+    /// Bytes held.
+    fn weight(&self) -> usize;
+}
+
+impl<T> Weigh for Vec<T> {
+    fn weight(&self) -> usize {
+        self.capacity().saturating_mul(std::mem::size_of::<T>())
+    }
+}
+
+impl Weigh for u32 {
+    fn weight(&self) -> usize {
+        4
+    }
+}
+
+/// A tiny thread-safe LRU cache of decoded units keyed by a `u64`, bounded by entry
+/// count and by total bytes.
 #[derive(Debug)]
 pub(crate) struct Lru<V> {
     capacity: usize,
-    slots: Mutex<VecDeque<(u64, Arc<V>)>>,
+    max_bytes: usize,
+    slots: Mutex<LruSlots<V>>,
 }
 
-impl<V> Lru<V> {
+#[derive(Debug)]
+struct LruSlots<V> {
+    entries: VecDeque<(u64, Arc<V>, usize)>,
+    bytes: usize,
+}
+
+impl<V: Weigh> Lru<V> {
+    /// At most `capacity` entries and [`DEFAULT_CACHE_MAX_BYTES`] bytes.
     pub(crate) fn new(capacity: usize) -> Self {
+        Self::with_max_bytes(capacity, DEFAULT_CACHE_MAX_BYTES)
+    }
+
+    /// At most `capacity` entries and `max_bytes` bytes. A single value larger than
+    /// `max_bytes` is returned but not cached.
+    pub(crate) fn with_max_bytes(capacity: usize, max_bytes: usize) -> Self {
         Self {
             capacity: capacity.max(1),
-            slots: Mutex::new(VecDeque::new()),
+            max_bytes,
+            slots: Mutex::new(LruSlots {
+                entries: VecDeque::new(),
+                bytes: 0,
+            }),
         }
     }
 
@@ -216,20 +258,42 @@ impl<V> Lru<V> {
         load: impl FnOnce() -> io::Result<V>,
     ) -> io::Result<Arc<V>> {
         if let Ok(mut slots) = self.slots.lock() {
-            if let Some(pos) = slots.iter().position(|(k, _)| *k == key) {
-                if let Some(entry) = slots.remove(pos) {
+            if let Some(pos) = slots.entries.iter().position(|(k, _, _)| *k == key) {
+                if let Some(entry) = slots.entries.remove(pos) {
                     let v = Arc::clone(&entry.1);
-                    slots.push_front(entry);
+                    slots.entries.push_front(entry);
                     return Ok(v);
                 }
             }
         }
         let v = Arc::new(load()?);
+        let w = v.weight();
+        if w > self.max_bytes {
+            return Ok(v);
+        }
         if let Ok(mut slots) = self.slots.lock() {
-            slots.push_front((key, Arc::clone(&v)));
-            slots.truncate(self.capacity);
+            // Another thread may have loaded the same key meanwhile.
+            if let Some(pos) = slots.entries.iter().position(|(k, _, _)| *k == key) {
+                if let Some((_, _, old)) = slots.entries.remove(pos) {
+                    slots.bytes = slots.bytes.saturating_sub(old);
+                }
+            }
+            slots.entries.push_front((key, Arc::clone(&v), w));
+            slots.bytes = slots.bytes.saturating_add(w);
+            while slots.entries.len() > self.capacity || slots.bytes > self.max_bytes {
+                let Some((_, _, old)) = slots.entries.pop_back() else {
+                    break;
+                };
+                slots.bytes = slots.bytes.saturating_sub(old);
+            }
         }
         Ok(v)
+    }
+
+    /// Bytes currently cached.
+    #[cfg(test)]
+    pub(crate) fn cached_bytes(&self) -> usize {
+        self.slots.lock().map(|s| s.bytes).unwrap_or(0)
     }
 }
 
@@ -275,5 +339,35 @@ mod tests {
         // 1, 2 miss; 1 hit; 3 miss (evicts 2); 1 hit; 2 miss.
         assert_eq!(loads, 4);
         assert!(lru.get_or_load(9, || Err(corrupt("x"))).is_err());
+    }
+
+    #[test]
+    fn lru_is_bounded_by_bytes() {
+        // 64 entries allowed, but only 3 MiB: 1 MiB values keep at most 3 cached.
+        let lru: Lru<Vec<u8>> = Lru::with_max_bytes(64, 3 << 20);
+        let mut loads = 0;
+        for k in 0..10u64 {
+            lru.get_or_load(k, || {
+                loads += 1;
+                Ok(vec![0u8; 1 << 20])
+            })
+            .unwrap();
+            assert!(lru.cached_bytes() <= 3 << 20);
+        }
+        assert_eq!(loads, 10);
+        // The three most recent are still cached.
+        for k in 7..10u64 {
+            lru.get_or_load(k, || Err(corrupt("evicted"))).unwrap();
+        }
+        // A value larger than the whole budget is returned but never cached.
+        let big = lru.get_or_load(99, || Ok(vec![1u8; 4 << 20])).unwrap();
+        assert_eq!(big.len(), 4 << 20);
+        assert!(lru.cached_bytes() <= 3 << 20);
+        // The default budget applies to plain `new`.
+        let d: Lru<Vec<u8>> = Lru::new(1000);
+        for k in 0..5u64 {
+            d.get_or_load(k, || Ok(vec![0u8; 64 << 20])).unwrap();
+        }
+        assert!(d.cached_bytes() <= DEFAULT_CACHE_MAX_BYTES);
     }
 }

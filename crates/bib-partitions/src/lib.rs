@@ -194,7 +194,26 @@ fn logical_sector_size(dev: &dyn BlockDevice) -> u32 {
 pub fn discover_partitions(dev: &dyn BlockDevice) -> Result<PartitionTable> {
     let mut warnings = Vec::new();
     match gpt::read_gpt(dev) {
-        Ok(Some(g)) => return Ok(from_gpt(dev, &g, warnings)),
+        Ok(Some(g)) => {
+            // Only the backup GPT survives while sector 0 holds a real (non-protective)
+            // MBR: the disk was repartitioned as MBR and the old GPT's backup copy at the
+            // end of the disk was never wiped. The MBR is the live table.
+            if g.from_backup {
+                if let Ok(Ok(m)) = mbr::read_mbr(dev, logical_sector_size(dev)) {
+                    if !m.is_protective() && !m.partitions.is_empty() {
+                        warnings.push(format!(
+                            "sector 0 holds a valid MBR but only the backup GPT at the end of \
+                             the disk is valid (no primary GPT): the backup GPT ({} \
+                             partition(s)) is likely stale and was ignored; the MBR was used",
+                            g.partitions.len()
+                        ));
+                        let m = prefer_4k_sectors(dev, m, &mut warnings);
+                        return Ok(from_mbr(m, warnings));
+                    }
+                }
+            }
+            return Ok(from_gpt(dev, &g, warnings));
+        }
         Ok(None) => {}
         Err(e) => warnings.push(format!("GPT unreadable: {e}")),
     }
@@ -222,6 +241,7 @@ pub fn discover_partitions(dev: &dyn BlockDevice) -> Result<PartitionTable> {
                 warnings
                     .push("hybrid MBR without a valid GPT; using the MBR's real entries".into());
             }
+            let m = prefer_4k_sectors(dev, m, &mut warnings);
             Ok(from_mbr(m, warnings))
         }
         Ok(Err(mbr::NotMbr::VolumeBootRecord)) => {
@@ -236,6 +256,54 @@ pub fn discover_partitions(dev: &dyn BlockDevice) -> Result<PartitionTable> {
             warnings.push(format!("sector 0 unreadable: {e}"));
             Ok(empty(ss, warnings))
         }
+    }
+}
+
+/// Number of `m`'s partitions whose first bytes carry a recognizable volume signature.
+fn recognizable_starts(dev: &dyn BlockDevice, m: &mbr::Mbr) -> usize {
+    let ss = u64::from(m.sector_size);
+    m.partitions
+        .iter()
+        .filter(|p| {
+            p.start_lba
+                .checked_mul(ss)
+                .is_some_and(|off| recover::has_volume_signature(dev, off))
+        })
+        .count()
+}
+
+/// A 4Kn disk imaged to a file (or exposed through a 512-byte-sector bridge) keeps an
+/// MBR whose LBAs count 4096-byte sectors, but the image reports 512-byte blocks. When
+/// the 512-byte reading does not land on recognizable volumes and the 4096-byte one
+/// lands on more of them (and fits the device), the 4096-byte reading is used.
+fn prefer_4k_sectors(dev: &dyn BlockDevice, m: mbr::Mbr, warnings: &mut Vec<String>) -> mbr::Mbr {
+    if m.sector_size != 512 || m.partitions.is_empty() || m.is_protective() {
+        return m;
+    }
+    let at512 = recognizable_starts(dev, &m);
+    if at512 == m.partitions.len() {
+        return m;
+    }
+    let Ok(Ok(m4k)) = mbr::read_mbr(dev, 4096) else {
+        return m;
+    };
+    let fits = m4k.partitions.iter().all(|p| {
+        p.start_lba
+            .checked_add(p.sector_count)
+            .and_then(|e| e.checked_mul(4096))
+            .is_some_and(|e| e <= dev.len())
+    });
+    let at4k = recognizable_starts(dev, &m4k);
+    if fits && at4k > at512 {
+        warnings.push(format!(
+            "MBR partition offsets only reach recognizable volumes with 4096-byte sectors \
+             ({at4k} vs {at512} of {} partitions with 512-byte sectors): using 4096-byte \
+             sectors",
+            m.partitions.len()
+        ));
+        m4k
+    } else {
+        m
     }
 }
 

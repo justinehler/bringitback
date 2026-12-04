@@ -247,8 +247,10 @@ pub(crate) enum Argon2Kind {
     Id,
 }
 
-/// Largest Argon2 memory cost accepted from disk (cryptsetup's own maximum, 4 GiB).
-pub(crate) const MAX_ARGON2_MEMORY_KIB: u32 = 4 * 1024 * 1024;
+/// Largest Argon2 memory cost accepted from disk: 1 GiB (cryptsetup's default
+/// ceiling). Larger costs are refused as unsupported instead of risking an
+/// out-of-memory abort on a hostile header.
+pub(crate) const MAX_ARGON2_MEMORY_KIB: u32 = 1024 * 1024;
 /// Largest Argon2 time cost accepted from disk.
 pub(crate) const MAX_ARGON2_TIME: u32 = 1000;
 
@@ -262,9 +264,15 @@ pub(crate) fn argon2(
     lanes: u32,
     out_len: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if time == 0 || time > MAX_ARGON2_TIME || memory_kib > MAX_ARGON2_MEMORY_KIB || lanes == 0 {
+    if time == 0 || time > MAX_ARGON2_TIME || lanes == 0 {
         return Err(CryptoError::Corrupt(format!(
             "Argon2 parameters out of range (time {time}, memory {memory_kib} KiB, lanes {lanes})"
+        )));
+    }
+    if memory_kib > MAX_ARGON2_MEMORY_KIB {
+        return Err(CryptoError::Unsupported(format!(
+            "Argon2 memory cost of {memory_kib} KiB exceeds the {MAX_ARGON2_MEMORY_KIB} KiB \
+             safety limit"
         )));
     }
     let params = argon2::Params::new(memory_kib, time, lanes.min(64), Some(out_len))
@@ -278,6 +286,69 @@ pub(crate) fn argon2(
     a.hash_password_into(password, salt, &mut out)
         .map_err(|e| CryptoError::Corrupt(format!("Argon2: {e}")))?;
     Ok(out)
+}
+
+/// Total PBKDF2 iterations one unlock attempt may spend across every keyslot and
+/// digest (two worst-case keyslots; real headers use a few million per slot).
+pub(crate) const PBKDF2_BUDGET: u64 = 2 * MAX_PBKDF2_ITERATIONS as u64;
+/// Total Argon2 work (time cost x memory KiB) one unlock attempt may spend: 16 GiB of
+/// memory passes, e.g. four 1 GiB / 4-pass keyslots.
+pub(crate) const ARGON2_BUDGET: u64 = 16 * 1024 * 1024;
+
+/// Key-derivation work left for one unlock attempt. A hostile header listing many
+/// expensive keyslots (or many digests per keyslot) fails cleanly once it is spent
+/// instead of keeping the caller busy for hours.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KdfBudget {
+    pbkdf2_left: u64,
+    argon2_left: u64,
+}
+
+impl Default for KdfBudget {
+    fn default() -> Self {
+        Self {
+            pbkdf2_left: PBKDF2_BUDGET,
+            argon2_left: ARGON2_BUDGET,
+        }
+    }
+}
+
+impl KdfBudget {
+    /// Charges `iterations` PBKDF2 rounds.
+    /// Out-of-range counts are not charged: [`pbkdf2`] refuses them without work.
+    pub(crate) fn pbkdf2(&mut self, iterations: u32) -> Result<()> {
+        if iterations > MAX_PBKDF2_ITERATIONS {
+            return Ok(());
+        }
+        self.pbkdf2_left = self
+            .pbkdf2_left
+            .checked_sub(u64::from(iterations))
+            .ok_or_else(|| {
+                CryptoError::Unsupported(
+                    "key-derivation work budget exhausted (too many or too expensive \
+                     PBKDF2 keyslots)"
+                        .into(),
+                )
+            })?;
+        Ok(())
+    }
+
+    /// Charges one Argon2 run.
+    /// Out-of-range costs are not charged: [`argon2`] refuses them without work.
+    pub(crate) fn argon2(&mut self, time: u32, memory_kib: u32) -> Result<()> {
+        if time > MAX_ARGON2_TIME || memory_kib > MAX_ARGON2_MEMORY_KIB {
+            return Ok(());
+        }
+        let cost = u64::from(time).saturating_mul(u64::from(memory_kib));
+        self.argon2_left = self.argon2_left.checked_sub(cost).ok_or_else(|| {
+            CryptoError::Unsupported(
+                "key-derivation work budget exhausted (too many or too expensive Argon2 \
+                 keyslots)"
+                    .into(),
+            )
+        })?;
+        Ok(())
+    }
 }
 
 /// The LUKS anti-forensic diffusion function.

@@ -229,6 +229,12 @@ impl MountedFs for XfsMounted {
                 }
                 Ok(n)
             }
+            _ if entry.fs_meta.get("realtime").and_then(|v| v.as_bool()) == Some(true) => {
+                Err(BibFsError::Unsupported(format!(
+                    "{}: data is on the XFS realtime device, which is not part of this volume",
+                    entry.path
+                )))
+            }
             _ => Ok(read_from_extents(
                 self.fs.dev(),
                 &entry.extents,

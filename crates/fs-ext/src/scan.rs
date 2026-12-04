@@ -459,6 +459,9 @@ pub(crate) fn build_entry(view: View<'_>, inode: &Inode, a: EntryArgs) -> (FsEnt
         if let Some(d) = &mapping.damage {
             meta.insert("mapping_damage".into(), json!(d));
         }
+        if mapping.truncated {
+            meta.insert("mapping_truncated".into(), json!(true));
+        }
         inode.size
     };
     if inode.has_flag(flags::ENCRYPT) {
@@ -481,7 +484,7 @@ pub(crate) fn build_entry(view: View<'_>, inode: &Inode, a: EntryArgs) -> (FsEnt
             accessed: inode.atime.ms(),
             deleted,
             source: a.source,
-            health: if deleted {
+            health: if deleted || mapping.truncated {
                 RecoveryHealth::Unknown
             } else {
                 RecoveryHealth::Intact
@@ -494,10 +497,17 @@ pub(crate) fn build_entry(view: View<'_>, inode: &Inode, a: EntryArgs) -> (FsEnt
 }
 
 /// Scores a deleted entry's extents.
+/// A truncated block map never scores intact: its missing runs were not checked.
 fn score(bitmap: Option<&BlockBitmap>, e: &FsEntry) -> RecoveryHealth {
-    match bitmap {
+    let h = match bitmap {
         Some(b) if !e.extents.is_empty() => score_extents(b, &e.extents),
         _ => RecoveryHealth::Unknown,
+    };
+    let truncated = e.fs_meta.get("mapping_truncated").and_then(Value::as_bool) == Some(true);
+    if truncated && h == RecoveryHealth::Intact {
+        RecoveryHealth::Unknown
+    } else {
+        h
     }
 }
 

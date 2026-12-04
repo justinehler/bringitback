@@ -41,6 +41,9 @@ pub const FVE_SIGNATURE: &[u8; 8] = b"-FVE-FS-";
 pub const METADATA_AREA: u64 = 64 * 1024;
 /// SHA-256 rounds of BitLocker key stretching.
 pub const STRETCH_ROUNDS: u64 = 0x10_0000;
+/// Most VMK protectors parsed from one metadata block (each password / recovery
+/// protector costs a full key stretch on unlock).
+pub const MAX_PROTECTORS: usize = 16;
 
 /// FVE entry types.
 pub mod entry_type {
@@ -346,6 +349,9 @@ impl BitLockerVolume {
         for e in entries(hdr.get(48..).unwrap_or_default()) {
             match (e.etype, e.vtype) {
                 (entry_type::VMK, value_type::VMK) => {
+                    if v.prot.len() >= MAX_PROTECTORS {
+                        continue;
+                    }
                     let Some(id) = array::<16>(e.data, 0) else {
                         continue;
                     };
@@ -404,8 +410,11 @@ impl BitLockerVolume {
     ) -> Result<BitLockerDevice> {
         let utf16: Zeroizing<Vec<u8>> =
             Zeroizing::new(password.encode_utf16().flat_map(u16::to_le_bytes).collect());
-        let initial = Zeroizing::new(Sha256::digest(Sha256::digest(&*utf16)).to_vec());
-        self.unlock_with(dev, ProtectorKind::Password, &initial)
+        let mut inner = Zeroizing::new([0u8; 32]);
+        sha256_into(&[&utf16[..]], &mut inner);
+        let mut initial = Zeroizing::new([0u8; 32]);
+        sha256_into(&[&inner[..]], &mut initial);
+        self.unlock_with(dev, ProtectorKind::Password, &initial[..])
     }
 
     /// Unlocks with a 48-digit recovery password (`123456-123456-...`).
@@ -415,8 +424,9 @@ impl BitLockerVolume {
         recovery: &str,
     ) -> Result<BitLockerDevice> {
         let key = parse_recovery_password(recovery)?;
-        let initial = Zeroizing::new(Sha256::digest(*key).to_vec());
-        self.unlock_with(dev, ProtectorKind::RecoveryPassword, &initial)
+        let mut initial = Zeroizing::new([0u8; 32]);
+        sha256_into(&[&key[..]], &mut initial);
+        self.unlock_with(dev, ProtectorKind::RecoveryPassword, &initial[..])
     }
 
     /// Unlocks a volume whose protection is suspended (clear key stored on disk).
@@ -505,15 +515,22 @@ pub(crate) fn stretch_key(initial: &[u8], salt: &[u8; 16]) -> Zeroizing<[u8; 32]
     for (d, s) in init.iter_mut().zip(initial) {
         *d = *s;
     }
+    let mut next = Zeroizing::new([0u8; 32]);
     for i in 0..STRETCH_ROUNDS {
-        let mut h = Sha256::new();
-        h.update(&last[..]);
-        h.update(&init[..]);
-        h.update(salt);
-        h.update(i.to_le_bytes());
-        last.copy_from_slice(&h.finalize());
+        sha256_into(&[&last[..], &init[..], salt, &i.to_le_bytes()], &mut next);
+        last.copy_from_slice(&next[..]);
     }
     last
+}
+
+/// SHA-256 of the concatenated `parts` into `out`, without leaving a copy of the
+/// digest in an unzeroized stack temporary.
+fn sha256_into(parts: &[&[u8]], out: &mut [u8; 32]) {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize_into(sha2::digest::Output::<Sha256>::from_mut_slice(&mut out[..]));
 }
 
 /// Converts a 48-digit recovery password into its 16-byte key.
@@ -762,7 +779,12 @@ impl BlockDevice for BitLockerDevice {
             for (i, sec) in out.chunks_mut(ss as usize).enumerate() {
                 let off = (first + i as u64) * ss;
                 if off < hdr {
-                    let phys = self.volume.header_offset + off;
+                    let phys = self.volume.header_offset.checked_add(off).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "BitLocker header offset overflows",
+                        )
+                    })?;
                     self.inner.read_exact_at(phys, sec)?;
                     self.key.decrypt(sec, phys, ss);
                 } else if self.in_metadata(off) {

@@ -273,7 +273,8 @@ impl BlockDevice for VeraCryptDevice {
         self.len
     }
     fn block_size(&self) -> u32 {
-        self.header.sector_size.max(512)
+        // The header value is attacker-controlled: keep it to sane sector sizes.
+        self.header.sector_size.clamp(512, 4096)
     }
 }
 

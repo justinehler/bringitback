@@ -1428,11 +1428,15 @@ impl BtrfsMounted {
         let bad = || BibFsError::Corrupt("malformed extent description in fs_meta".into());
         let num = |v: &Value, i: usize| v.get(i).and_then(Value::as_u64);
         let sector = self.fs.superblock().sectorsize;
-        for ext in decode {
+        for ext in decode
+            .get(decode_window_start(decode, offset)..)
+            .unwrap_or_default()
+        {
             let kind = ext.get(0).and_then(Value::as_str).ok_or_else(bad)?;
             let fo = num(ext, 1).ok_or_else(bad)?;
             if fo >= end {
-                continue;
+                // Sorted by file offset: nothing further overlaps the window.
+                break;
             }
             match kind {
                 "i" => {
@@ -1504,6 +1508,21 @@ impl BtrfsMounted {
         }
         Ok(total)
     }
+}
+
+/// Index of the first `fs_meta.decode` descriptor that can overlap a read starting at
+/// `offset`. Descriptors are emitted sorted by file offset and non-overlapping
+/// ([`normalize_extents`]), so only the last one starting at or before `offset` can
+/// cover it; a binary search keeps each read O(log n) instead of rescanning every
+/// descriptor (quadratic over a sequential read of a heavily fragmented file).
+fn decode_window_start(decode: &[Value], offset: u64) -> usize {
+    decode
+        .partition_point(|e| {
+            e.get(1)
+                .and_then(Value::as_u64)
+                .is_some_and(|fo| fo <= offset)
+        })
+        .saturating_sub(1)
 }
 
 /// Copies the part of `data` (file bytes starting at `fo + skip`) that overlaps the
@@ -1737,5 +1756,51 @@ impl AllocationBitmap for SharedBitmap {
 
     fn is_range_allocated(&self, phys_offset: u64, len: u64) -> RecoveryHealth {
         self.0.bitmap().is_range_allocated(phys_offset, len)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_window_is_binary_searched() {
+        // 100k contiguous 4 KiB compressed extents, sorted by file offset.
+        let decode: Vec<Value> = (0..100_000u64)
+            .map(|i| json!(["r", i * 4096, 1 << 20, 4096, 0, 4096, 4096, 1]))
+            .collect();
+        assert_eq!(decode_window_start(&decode, 0), 0);
+        assert_eq!(decode_window_start(&decode, 4095), 0);
+        assert_eq!(decode_window_start(&decode, 4096), 1);
+        assert_eq!(decode_window_start(&decode, 50_000 * 4096 + 7), 50_000);
+        assert_eq!(decode_window_start(&decode, u64::MAX), 99_999);
+        // A gap (hole) between descriptors: an offset inside it starts at the
+        // previous descriptor, which simply does not overlap.
+        let gappy = vec![
+            json!(["r", 0, 1, 1, 0, 10, 10, 1]),
+            json!(["r", 100, 1, 1, 0, 10, 10, 1]),
+        ];
+        assert_eq!(decode_window_start(&gappy, 50), 0);
+        assert_eq!(decode_window_start(&gappy, 100), 1);
+        assert_eq!(decode_window_start(&[], 5), 0);
+        // Malformed descriptors never panic.
+        assert_eq!(decode_window_start(&[json!("x"), json!([])], 5), 0);
+
+        // A full sequential read touches O(n log n) descriptors, not O(n^2).
+        let t = std::time::Instant::now();
+        let mut visited = 0u64;
+        for i in 0..100_000u64 {
+            let offset = i * 4096;
+            let end = offset + 4096;
+            for e in &decode[decode_window_start(&decode, offset)..] {
+                if e[1].as_u64().unwrap() >= end {
+                    break;
+                }
+                visited += 1;
+            }
+        }
+        assert_eq!(visited, 100_000);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 }

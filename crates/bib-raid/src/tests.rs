@@ -579,6 +579,151 @@ fn md_v12_raid6_two_missing_and_stale_member() {
     assert_eq!(read_all(&**a.device.as_ref().unwrap()), logical);
 }
 
+/// Sets `feature_map` bits (and an optional 64-bit field) in a v1.2 member image and
+/// re-signs its superblock.
+fn md_set_features(img: &mut [u8], features: u32, field: Option<(usize, u64)>) {
+    let sb = &mut img[4096..8192];
+    let cur = u32::from_le_bytes(sb[8..12].try_into().unwrap());
+    sb[8..12].copy_from_slice(&(cur | features).to_le_bytes());
+    if let Some((off, v)) = field {
+        sb[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    md::resign_v1(sb);
+}
+
+#[test]
+fn md_recovering_member_is_missing_past_recovery_offset() {
+    let chunk = 16 * KIB;
+    let logical = pattern(4 * 3 * chunk, 41);
+    let m = encode_parity(5, 2, 4, chunk, &logical);
+    let uuid = [0x41; 16];
+    let mut imgs: Vec<Vec<u8>> = m
+        .iter()
+        .enumerate()
+        .map(|(i, data)| md_member_v12(uuid, 5, 2, chunk as u64, 4, i as u16, data, 9))
+        .collect();
+    // Member 2 is being rebuilt: only its first two chunks are in sync; the rest is
+    // stale garbage.
+    let in_sync = 2 * chunk;
+    imgs[2][MIB + in_sync..].fill(0xEE);
+    md_set_features(
+        &mut imgs[2],
+        md::feature::RECOVERY_OFFSET,
+        Some((152, (in_sync / 512) as u64)),
+    );
+    let devs: Vec<Arc<dyn BlockDevice>> = imgs.into_iter().map(mem).collect();
+    let sb = md::read_md_superblock(&*devs[2]).unwrap();
+    assert!(sb.checksum_ok);
+    assert_eq!(sb.recovery_offset, Some(in_sync as u64));
+    let a = &md::assemble_md(&devs)[0];
+    assert!(a.missing.is_empty());
+    assert!(
+        a.warnings.iter().any(|w| w.contains("rebuilt")),
+        "{:?}",
+        a.warnings
+    );
+    assert_eq!(read_all(&**a.device.as_ref().unwrap()), logical);
+
+    // RAID 1: the recovering mirror is used before its offset, the other one after.
+    let data = pattern(256 * KIB, 42);
+    let uuid = [0x42; 16];
+    let mut a0 = md_member_v12(uuid, 1, 0, 0, 2, 0, &data, 3);
+    let a1 = md_member_v12(uuid, 1, 0, 0, 2, 1, &data, 3);
+    a0[MIB + 64 * KIB..].fill(0xAB);
+    md_set_features(
+        &mut a0,
+        md::feature::RECOVERY_OFFSET,
+        Some((152, (64 * KIB / 512) as u64)),
+    );
+    let a = &md::assemble_md(&[mem(a0), mem(a1)])[0];
+    assert_eq!(read_all(&**a.device.as_ref().unwrap()), data);
+}
+
+#[test]
+fn md_replacement_prefers_original_member() {
+    let data = pattern(128 * KIB, 43);
+    let uuid = [0x43; 16];
+    let orig = md_member_v12(uuid, 1, 0, 0, 2, 0, &data, 5);
+    let other = md_member_v12(uuid, 1, 0, 0, 2, 1, &data, 5);
+    // A half-built replacement for role 0 (same events, garbage data) listed first.
+    let mut repl = md_member_v12(uuid, 1, 0, 0, 2, 0, &vec![0x77; data.len()], 5);
+    md_set_features(
+        &mut repl,
+        md::feature::REPLACEMENT | md::feature::RECOVERY_OFFSET,
+        Some((152, 0)),
+    );
+    let devs = vec![mem(repl), mem(orig), mem(other)];
+    let a = &md::assemble_md(&devs)[0];
+    let role0 = a.members[0].as_ref().unwrap();
+    assert!(!role0.is_replacement());
+    assert!(a.warnings.iter().any(|w| w.contains("replacement")));
+    assert_eq!(read_all(&**a.device.as_ref().unwrap()), data);
+}
+
+#[test]
+fn md_active_reshape_is_refused() {
+    let chunk = 16 * KIB;
+    let logical = pattern(4 * 3 * chunk, 44);
+    let m = encode_parity(5, 2, 4, chunk, &logical);
+    let uuid = [0x44; 16];
+    let devs: Vec<Arc<dyn BlockDevice>> = m
+        .iter()
+        .enumerate()
+        .map(|(i, data)| {
+            let mut img = md_member_v12(uuid, 5, 2, chunk as u64, 4, i as u16, data, 9);
+            md_set_features(&mut img, md::feature::RESHAPE_ACTIVE, Some((104, 96)));
+            mem(img)
+        })
+        .collect();
+    let a = &md::assemble_md(&devs)[0];
+    let err = a.device.as_ref().unwrap_err();
+    assert!(err.contains("reshape"), "{err}");
+    assert_eq!(
+        md::read_md_superblock(&*devs[0]).unwrap().reshape_position,
+        Some(96 * 512)
+    );
+}
+
+#[test]
+fn md_raid0_unequal_members_capped_at_smallest() {
+    // RAID 0 with `size` = 0 and per-member data sizes of 64 KiB and 128 KiB.
+    let chunk = 16 * KIB;
+    let uuid = [0x45; 16];
+    let small = pattern(64 * KIB, 45);
+    let big = pattern(128 * KIB, 46);
+    let mut imgs = vec![
+        md_member_v12(uuid, 0, 0, chunk as u64, 2, 0, &small, 1),
+        md_member_v12(uuid, 0, 0, chunk as u64, 2, 1, &big, 1),
+    ];
+    for img in &mut imgs {
+        // Clear `size` so the per-member data_size is what describes each member.
+        img[4096 + 80..4096 + 88].fill(0);
+        md::resign_v1(&mut img[4096..8192]);
+    }
+    // Put the larger member first so it is the "fresh" superblock.
+    imgs.swap(0, 1);
+    let devs: Vec<Arc<dyn BlockDevice>> = imgs.into_iter().map(mem).collect();
+    let a = &md::assemble_md(&devs)[0];
+    assert!(
+        a.warnings.iter().any(|w| w.contains("unequal")),
+        "{:?}",
+        a.warnings
+    );
+    let dev = a.device.as_ref().unwrap();
+    assert_eq!(dev.len(), 2 * 64 * KIB as u64);
+    let got = read_all(&**dev);
+    // First zone: chunks alternate between the two members.
+    for c in 0..8 {
+        let src = if c % 2 == 0 { &small } else { &big };
+        let off = (c / 2) * chunk;
+        assert_eq!(
+            &got[c * chunk..(c + 1) * chunk],
+            &src[off..off + chunk],
+            "chunk {c}"
+        );
+    }
+}
+
 #[test]
 fn md_v10_raid10_and_v090_raid1() {
     // 1.0: superblock at the end, data from offset 0.
@@ -871,6 +1016,146 @@ fn lvm_multi_pv_linear_and_striped() {
     l.read_exact_at(0, &mut b).unwrap();
     assert_eq!(b, lin[..10 * ext]);
     assert!(l.read_exact_at(10 * ext as u64, &mut b[..512]).is_err());
+}
+
+/// A one-PV VG named `name` with VG UUID `vg_id` and a 4-extent linear LV `lv`.
+fn single_pv_vg_text(name: &str, vg_id: &str, pv: &str) -> String {
+    format!(
+        r#"{name} {{
+id = "{vg_id}"
+seqno = 1
+extent_size = 128
+physical_volumes {{
+pv0 {{
+id = "{p}"
+pe_start = 2048
+pe_count = 4
+}}
+}}
+logical_volumes {{
+lv {{
+id = "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg"
+segment1 {{
+start_extent = 0
+extent_count = 4
+type = "striped"
+stripe_count = 1
+stripes = [
+"pv0", 0
+]
+}}
+}}
+}}
+}}
+"#,
+        p = dashed(pv)
+    )
+}
+
+#[test]
+fn lvm_vgs_keyed_by_uuid_and_duplicate_pvs_warned() {
+    let a = pattern(4 * 64 * KIB, 51);
+    let b = pattern(4 * 64 * KIB, 52);
+    let da = mem(build_pv(
+        PV0,
+        &single_pv_vg_text("vg0", "AAAAAA-1111-2222-3333-4444-5555-666666", PV0),
+        &a,
+        false,
+    ));
+    let db = mem(build_pv(
+        PV1,
+        &single_pv_vg_text("vg0", "BBBBBB-1111-2222-3333-4444-5555-666666", PV1),
+        &b,
+        false,
+    ));
+    let vgs = lvm::assemble_lvm(&[da.clone(), db.clone()]);
+    assert_eq!(vgs.len(), 2, "same-named VGs must not be merged");
+    for vg in &vgs {
+        assert!(vg.warnings.iter().any(|w| w.contains("also named")));
+        let want = if vg.uuid.starts_with('A') { &a } else { &b };
+        assert_eq!(&read_all(&**vg.lvs[0].device.as_ref().unwrap()), want);
+    }
+
+    // The same PV seen twice (a cloned disk).
+    let vgs = lvm::assemble_lvm(&[da.clone(), da]);
+    assert_eq!(vgs.len(), 1);
+    assert!(
+        vgs[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("duplicate PV UUID")),
+        "{:?}",
+        vgs[0].warnings
+    );
+}
+
+#[test]
+fn assemble_all_lvm_on_md_ignores_raw_members() {
+    // An md 1.0 RAID 0 (superblock at the end, data from 0, 64 KiB chunks) whose
+    // content is an LVM PV: raw member 0 also starts with the PV label and metadata
+    // (they fit in chunk 0), but its PE area holds only every other chunk.
+    let chunk = 64 * KIB;
+    let pe = pattern(4 * 64 * KIB, 53);
+    let pv = build_pv(
+        PV0,
+        &single_pv_vg_text("vgmd", "CCCCCC-1111-2222-3333-4444-5555-666666", PV0),
+        &pe,
+        false,
+    );
+    let per_member = pv.len() / 2;
+    let uuid = [0x53; 16];
+    let devs: Vec<Arc<dyn BlockDevice>> = (0..2usize)
+        .map(|role| {
+            let len = per_member + 64 * KIB;
+            let mut d = vec![0u8; len];
+            for (c, data) in pv.chunks(chunk).enumerate().filter(|(c, _)| c % 2 == role) {
+                let o = (c / 2) * chunk;
+                d[o..o + data.len()].copy_from_slice(data);
+            }
+            let off = md::v10_offset(len as u64).unwrap();
+            let sb = md::build_v1(
+                uuid,
+                0,
+                0,
+                chunk as u64,
+                2,
+                role as u16,
+                0,
+                per_member as u64,
+                off,
+                4,
+            );
+            d[off as usize..off as usize + 4096].copy_from_slice(&sb);
+            mem(d)
+        })
+        .collect();
+    assert!(
+        lvm::read_pv_label(&*devs[0]).is_some(),
+        "raw member looks like a PV"
+    );
+    let vols = crate::assemble_all(&devs);
+    let md_vols: Vec<_> = vols
+        .iter()
+        .filter(|v| v.kind == crate::MemberKind::Md)
+        .collect();
+    let lvm_vols: Vec<_> = vols
+        .iter()
+        .filter(|v| v.kind == crate::MemberKind::LvmPv)
+        .collect();
+    assert_eq!(md_vols.len(), 1);
+    assert_eq!(
+        lvm_vols.len(),
+        1,
+        "{:?}",
+        vols.iter().map(|v| &v.name).collect::<Vec<_>>()
+    );
+    assert_eq!(lvm_vols[0].name, "vgmd/lv");
+    assert!(
+        lvm_vols[0].warnings.is_empty(),
+        "{:?}",
+        lvm_vols[0].warnings
+    );
+    assert_eq!(read_all(&**lvm_vols[0].device.as_ref().unwrap()), pe);
 }
 
 #[test]

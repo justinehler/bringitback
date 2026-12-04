@@ -29,6 +29,17 @@ use crate::util::{array, be32, le16, le32, le64, read_vec, text, uuid_text};
 /// md superblock magic.
 pub const MD_MAGIC: u32 = 0xA92B_4EFC;
 
+/// md 1.x `feature_map` bits (`include/uapi/linux/raid/md_p.h`).
+pub mod feature {
+    /// `recovery_offset` is valid: the member is being rebuilt and only data before
+    /// it is in sync.
+    pub const RECOVERY_OFFSET: u32 = 0x2;
+    /// A reshape (level / layout / chunk / disk-count change) is in progress.
+    pub const RESHAPE_ACTIVE: u32 = 0x4;
+    /// The member is a replacement for another member with the same role.
+    pub const REPLACEMENT: u32 = 0x10;
+}
+
 /// Superblock format version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MdVersion {
@@ -75,9 +86,33 @@ pub struct MdSuperblock {
     pub checksum_ok: bool,
     /// Member device UUID (1.x only).
     pub device_uuid: Option<String>,
+    /// 1.x `feature_map` (0 for 0.90).
+    #[serde(default)]
+    pub feature_map: u32,
+    /// Bytes of this member's data area (from `data_offset`) that are in sync while
+    /// it is being rebuilt (`MD_FEATURE_RECOVERY_OFFSET`); `None` when fully in sync.
+    #[serde(default)]
+    pub recovery_offset: Option<u64>,
+    /// Array sector reached by an active reshape (`MD_FEATURE_RESHAPE_ACTIVE`).
+    #[serde(default)]
+    pub reshape_position: Option<u64>,
+    /// This member's own `data_size` in bytes (1.x; differs between members of an
+    /// md RAID 0 built from unequal devices).
+    #[serde(default)]
+    pub member_data_size: u64,
 }
 
 impl MdSuperblock {
+    /// The member replaces another one with the same role (`MD_FEATURE_REPLACEMENT`).
+    pub fn is_replacement(&self) -> bool {
+        self.feature_map & feature::REPLACEMENT != 0
+    }
+
+    /// A reshape is in progress (`MD_FEATURE_RESHAPE_ACTIVE`).
+    pub fn reshape_active(&self) -> bool {
+        self.feature_map & feature::RESHAPE_ACTIVE != 0
+    }
+
     /// The engine level for this superblock.
     pub fn raid_level(&self) -> Result<RaidLevel> {
         Ok(match self.level {
@@ -156,6 +191,13 @@ fn parse_v1(b: &[u8], sb_offset: u64, version: MdVersion) -> Option<MdSuperblock
     let sectors = |o: usize| le64(b, o).map(|v| v.saturating_mul(512));
     let size = sectors(80)?;
     let data_size = sectors(136)?;
+    let feature_map = le32(b, 8)?;
+    let recovery_offset = (feature_map & feature::RECOVERY_OFFSET != 0)
+        .then(|| sectors(152))
+        .flatten();
+    let reshape_position = (feature_map & feature::RESHAPE_ACTIVE != 0)
+        .then(|| sectors(104))
+        .flatten();
     Some(MdSuperblock {
         version,
         sb_offset,
@@ -172,6 +214,10 @@ fn parse_v1(b: &[u8], sb_offset: u64, version: MdVersion) -> Option<MdSuperblock
         ctime: le64(b, 64)? & 0xFF_FFFF_FFFF,
         checksum_ok,
         device_uuid: Some(uuid_text(&array::<16>(b, 168)?)),
+        feature_map,
+        recovery_offset,
+        reshape_position,
+        member_data_size: data_size,
     })
 }
 
@@ -234,6 +280,10 @@ fn parse_v090(b: &[u8], sb_offset: u64) -> Option<MdSuperblock> {
         ctime: u64::from(w(6)?),
         checksum_ok,
         device_uuid: None,
+        feature_map: 0,
+        recovery_offset: None,
+        reshape_position: None,
+        member_data_size: u64::from(w(8)?) * 1024,
     })
 }
 
@@ -338,10 +388,25 @@ fn assemble_group(group: Vec<(MdSuperblock, Arc<dyn BlockDevice>)>) -> MdArray {
             stale.push((role, s, d));
             continue;
         }
-        let better = slots
+        // A replacement shares its role with the member it replaces: md keeps
+        // reading the original until the replacement is complete, so prefer it.
+        let better = match slots.get(role).and_then(Option::as_ref) {
+            None => true,
+            Some((cur, _)) => match (cur.is_replacement(), s.is_replacement()) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => s.events > cur.events,
+            },
+        };
+        let replacing = slots
             .get(role)
             .and_then(Option::as_ref)
-            .is_none_or(|(cur, _)| s.events > cur.events);
+            .is_some_and(|(cur, _)| cur.is_replacement() != s.is_replacement());
+        if replacing {
+            warnings.push(format!(
+                "role {role} has an original member and a replacement; using the original"
+            ));
+        }
         if better {
             if let Some(slot) = slots.get_mut(role) {
                 *slot = Some((s, d));
@@ -391,6 +456,77 @@ fn assemble_group(group: Vec<(MdSuperblock, Arc<dyn BlockDevice>)>) -> MdArray {
         .filter(|(_, s)| s.is_none())
         .map(|(i, _)| i as u32)
         .collect();
+    // md RAID 0 over unequal devices stripes a first zone over every member up to the
+    // smallest one, then further zones over the larger ones. Only the first zone is
+    // served: never read past the smallest member's data area.
+    if geometry.level == RaidLevel::Raid0 {
+        let sizes: Vec<u64> = slots
+            .iter()
+            .flatten()
+            .map(|(sb, _)| sb.data_size)
+            .filter(|&v| v > 0)
+            .collect();
+        if let (Some(&min), Some(&max)) = (sizes.iter().min(), sizes.iter().max()) {
+            if min != max {
+                warnings.push(format!(
+                    "md RAID 0 members have unequal sizes ({min}..{max} bytes): only the \
+                     first zone ({min} bytes per member) is assembled"
+                ));
+            }
+            geometry.member_size = Some(min);
+        }
+    }
+    // Members being rebuilt are in sync only before their recovery offset; past it
+    // they hold stale data and are treated as missing there, so reads reconstruct from
+    // parity or a mirror instead.
+    let redundant = !matches!(geometry.level, RaidLevel::Raid0 | RaidLevel::Linear);
+    for (role, slot) in slots.iter_mut().enumerate() {
+        let Some((sb, d)) = slot.as_mut() else {
+            continue;
+        };
+        let Some(ro) = sb.recovery_offset else {
+            continue;
+        };
+        if !redundant {
+            continue;
+        }
+        warnings.push(format!(
+            "role {role} is being rebuilt: data past {ro} bytes is reconstructed from the \
+             other members"
+        ));
+        let end = sb.data_offset.saturating_add(ro).min(d.len());
+        *d = Arc::new(InSyncPrefix {
+            inner: d.clone(),
+            end,
+        });
+    }
+    let reshape = slots
+        .iter()
+        .flatten()
+        .map(|(sb, _)| sb)
+        .chain(std::iter::once(&fresh))
+        .find_map(|sb| sb.reshape_active().then_some(sb.reshape_position));
+    if let Some(pos) = reshape {
+        let msg = format!(
+            "md reshape in progress (position {}): the array mixes old and new layouts, \
+             which is not supported; finish the reshape with mdadm first",
+            pos.map_or_else(|| "unknown".to_string(), |p| format!("{p} bytes"))
+        );
+        warnings.push(msg.clone());
+        let members_sb = slots
+            .iter()
+            .map(|s| s.as_ref().map(|(sb, _)| sb.clone()))
+            .collect();
+        return MdArray {
+            uuid: fresh.array_uuid,
+            name: fresh.name,
+            geometry,
+            members: members_sb,
+            missing,
+            warnings,
+            device: Err(msg),
+        };
+    }
     if !missing.is_empty() {
         warnings.push(format!("array is degraded: roles {missing:?} missing"));
     }
@@ -444,6 +580,57 @@ fn assemble_group(group: Vec<(MdSuperblock, Arc<dyn BlockDevice>)>) -> MdArray {
         warnings,
         device,
     }
+}
+
+/// A member being rebuilt: reads at or past `end` (device bytes) fail as if the
+/// member were missing there, so the engine reconstructs them.
+struct InSyncPrefix {
+    inner: Arc<dyn BlockDevice>,
+    end: u64,
+}
+
+impl std::fmt::Debug for InSyncPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InSyncPrefix")
+            .field("end", &self.end)
+            .finish()
+    }
+}
+
+impl BlockDevice for InSyncPrefix {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
+        if offset.saturating_add(buf.len() as u64) > self.end && offset < self.inner.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("md member not yet rebuilt past byte {}", self.end),
+            ));
+        }
+        self.inner.read_at(offset, buf)
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+}
+
+/// Recomputes the checksum of a 1.x superblock (test fixtures only).
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+pub(crate) fn resign_v1(b: &mut [u8]) {
+    let max_dev = u32::from_le_bytes([b[220], b[221], b[222], b[223]]) as usize;
+    let len = 256 + max_dev * 2;
+    let mut sum = 0u64;
+    for (i, w) in b[..len].as_chunks::<4>().0.iter().enumerate() {
+        if i != 216 / 4 {
+            sum += u64::from(u32::from_le_bytes(*w));
+        }
+    }
+    if len % 4 == 2 {
+        sum += u64::from(u16::from_le_bytes([b[len - 2], b[len - 1]]));
+    }
+    b[216..220].copy_from_slice(&fold(sum).to_le_bytes());
 }
 
 /// Writes a 1.x superblock (test fixtures only).

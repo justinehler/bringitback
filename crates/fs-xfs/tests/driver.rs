@@ -333,3 +333,58 @@ fn garbage_is_not_xfs() {
     let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(vec![0u8; 1 << 20]));
     assert!(XfsDriver.open(dev).is_err());
 }
+
+#[test]
+fn realtime_inodes_have_no_data_device_extents() {
+    let f = fixture(Ver::V4);
+    let fs = open(f.image.clone());
+    let entries = scan(fs.as_ref(), ScanMode::FastOnly);
+    let ino = find(&entries, "/hello.txt", false).fs_meta["inode"]
+        .as_u64()
+        .unwrap();
+    drop(fs);
+    // di_flags (be16 at 0x5A of the inode core) |= XFS_DIFLAG_REALTIME.
+    let off = common::Builder::new(Ver::V4).ino_off(ino) + 0x5A;
+    let mut img = f.image.clone();
+    img[off + 1] |= 0x01;
+    let fs = open(img);
+    let entries = scan(fs.as_ref(), ScanMode::FastOnly);
+    let e = find(&entries, "/hello.txt", false);
+    assert_eq!(e.fs_meta["realtime"], true);
+    assert!(e.extents.is_empty());
+    assert_eq!(e.health, RecoveryHealth::Unknown);
+    let mut buf = [0u8; 64];
+    let err = fs.read_entry_at(e, 0, &mut buf).unwrap_err();
+    assert_eq!(err.code(), "unsupported", "{err}");
+}
+
+#[test]
+fn absurd_superblock_geometry_never_panics() {
+    let f = fixture(Ver::V4);
+    let mut img = f.image.clone();
+    // agcount = u32::MAX, agblocks = u32::MAX, dblocks = u64::MAX.
+    img[0x54..0x58].copy_from_slice(&u32::MAX.to_be_bytes());
+    img[0x58..0x5C].copy_from_slice(&u32::MAX.to_be_bytes());
+    img[0x08..0x10].copy_from_slice(&u64::MAX.to_be_bytes());
+    let dev = MemoryBlockDevice::new(img.clone());
+    let _ = XfsDriver.probe(&dev);
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(img));
+    let _ = XfsDriver.open(dev);
+
+    // Geometry helpers on a parsed superblock whose fields are then made absurd.
+    let mut sb = fs_xfs::Superblock::parse(&f.image[..512]).unwrap();
+    sb.agblocks = u32::MAX;
+    sb.blocksize = u32::MAX;
+    sb.agcount = u32::MAX;
+    sb.dblocks = u64::MAX;
+    sb.agblklog = 200;
+    sb.inopblog = 200;
+    assert_eq!(sb.ag_offset(u32::MAX), u64::MAX);
+    assert_eq!(sb.agb_offset(u32::MAX - 1, 5), None);
+    let _ = sb.ag_length(u32::MAX);
+    let _ = sb.split_fsb(u64::MAX);
+    let _ = sb.fsb_offset(u64::MAX);
+    let _ = sb.split_ino(u64::MAX);
+    let _ = sb.make_ino(u32::MAX, 1);
+    let _ = sb.inode_offset(u64::MAX);
+}
