@@ -154,11 +154,12 @@ impl Carver {
         let unaligned = config.scan_unaligned;
         let step = if unaligned { 1 } else { block };
 
-        // First-byte dispatch table over the enabled detectors, in priority
-        // order.
+        // First-byte dispatch tables over the enabled detectors, in priority
+        // order: `table` at block boundaries, `unaligned_table` between them.
         let mut table: Vec<Vec<usize>> = vec![Vec::new(); 256];
-        // For unaligned scans: bytes that can start a signature, and bytes
-        // required at a fixed offset, used to skip uninteresting positions.
+        let mut unaligned_table: Vec<Vec<usize>> = vec![Vec::new(); 256];
+        // For unaligned scans: bytes that can start a non-aligned-only signature,
+        // and bytes required at a fixed offset, used to skip uninteresting positions.
         let mut hot_first = [false; 256];
         let mut hot_at: Vec<(usize, [bool; 256])> = Vec::new();
         let mut fast_skip = unaligned;
@@ -186,30 +187,39 @@ impl Carver {
             {
                 continue;
             }
+            let aligned_only_det = det.aligned_only();
             match det.lead() {
                 Lead::Bytes(bytes) => {
                     for &b in bytes {
                         table[usize::from(b)].push(i);
-                        hot_first[usize::from(b)] = true;
+                        if !aligned_only_det {
+                            unaligned_table[usize::from(b)].push(i);
+                            hot_first[usize::from(b)] = true;
+                        }
                     }
                 }
                 Lead::At { offset, bytes } => {
                     table.iter_mut().for_each(|t| t.push(i));
-                    let mut hot = [false; 256];
-                    for &b in bytes {
-                        hot[usize::from(b)] = true;
+                    if !aligned_only_det {
+                        unaligned_table.iter_mut().for_each(|t| t.push(i));
+                        let mut hot = [false; 256];
+                        for &b in bytes {
+                            hot[usize::from(b)] = true;
+                        }
+                        hot_at.push((offset, hot));
                     }
-                    hot_at.push((offset, hot));
                 }
                 Lead::Any => {
                     table.iter_mut().for_each(|t| t.push(i));
+                    if !aligned_only_det {
+                        unaligned_table.iter_mut().for_each(|t| t.push(i));
+                    }
                     // Byte skipping is only sound if this detector never
                     // fires between block boundaries.
-                    fast_skip &= det.aligned_only();
+                    fast_skip &= aligned_only_det;
                 }
             }
         }
-        let aligned_only: Vec<bool> = dets.iter().map(|d| d.aligned_only()).collect();
         let max_sizes: Vec<u64> = dets.iter().map(|d| d.max_size(config)).collect();
 
         let chunk_len = ((config.read_chunk_size as u64 / block).max(1) * block).min(1 << 30);
@@ -309,9 +319,14 @@ impl Carver {
                 // Validators may run long and `on_hit` may raise the stop
                 // flag, so check it after any detector ran (and periodically).
                 let mut check_stop = c % 65_536 < step;
-                for &di in &table[usize::from(head[0])] {
+                let bucket = if c % block == 0 {
+                    &table[usize::from(head[0])]
+                } else {
+                    &unaligned_table[usize::from(head[0])]
+                };
+                for &di in bucket {
                     let det = dets[di];
-                    if (aligned_only[di] && c % block != 0) || !det.probe(head) {
+                    if !det.probe(head) {
                         continue;
                     }
                     check_stop = true;
