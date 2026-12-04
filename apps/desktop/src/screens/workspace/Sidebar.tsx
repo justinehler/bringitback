@@ -1,9 +1,9 @@
 import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Archive, ChevronRight, FileText, Files, Film, FolderSearch, History, Image as ImageIcon, Layers, Music2, Trash2 } from "lucide-react";
-import { Checkbox, cx } from "@/components/ui";
+import { Archive, ChevronRight, Clapperboard, Copy, FileCode2, FileText, Files, Film, FolderSearch, History, Image as ImageIcon, Layers, Music2, ScanSearch, Trash2 } from "lucide-react";
+import { Checkbox, Spinner, cx } from "@/components/ui";
 import { EntryIcon } from "@/components/common";
 import { formatCount } from "@/lib/format";
-import { descendantFiles, NAME_COLLATOR, roots, useFolderSelection, useViewCounts } from "@/state/derived";
+import { descendantFiles, NAME_COLLATOR, roots, useDuplicateIndex, useFolderSelection, useViewCounts } from "@/state/derived";
 import { useApp, type SmartView } from "@/state/store";
 
 const sameView = (a: SmartView | null, b: SmartView) => {
@@ -114,10 +114,100 @@ export function Sidebar() {
             )}
             {showCheckpoints && item({ kind: "checkpoints" }, <History size={14} />, "Checkpoints", counts.checkpoints)}
             {item({ kind: "lost" }, <FolderSearch size={14} />, "Lost folders", counts.lost)}
+            <div className="mx-2 my-1.5 h-px bg-line" role="separator" />
+            <PowerTools />
           </nav>
         )}
       </div>
     </aside>
+  );
+}
+
+/** Compact links to the workspace power tools (duplicates, raw search, video rebuild, custom rules). */
+function PowerTools() {
+  const groups = useApp((s) => s.duplicateGroups);
+  const scanning = useApp((s) => s.duplicateScanning);
+  const progress = useApp((s) => s.duplicateProgress);
+  const fold = useApp((s) => s.foldDuplicates);
+  const runDuplicateScan = useApp((s) => s.runDuplicateScan);
+  const setFoldDuplicates = useApp((s) => s.setFoldDuplicates);
+  const openTool = useApp((s) => s.openTool);
+  const dup = useDuplicateIndex();
+  const scanned = groups.length > 0;
+
+  const dupTitle = scanning
+    ? "Looking for identical files…"
+    : scanned
+      ? fold
+        ? `${formatCount(dup.extraCount)} extra copies hidden. Click to show them again.`
+        : `${formatCount(dup.extraCount)} extra copies found. Click to fold them so only the best copy shows.`
+      : "Find files that are exact copies of each other";
+  const pct = progress && progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : null;
+
+  return (
+    <>
+      <ToolLink
+        icon={<Copy size={14} />}
+        label={fold && scanned ? "Duplicates folded" : "Duplicates"}
+        title={dupTitle}
+        active={fold && scanned}
+        disabled={scanning}
+        onClick={() => (scanned ? setFoldDuplicates(!fold) : void runDuplicateScan())}
+        trailing={
+          scanning ? (
+            <span className="flex items-center gap-1 text-[10.5px] text-subtle">
+              {pct !== null && <span className="tnum font-mono">{pct}%</span>}
+              <Spinner size={11} />
+            </span>
+          ) : scanned ? (
+            <span className="tnum font-mono text-[11px] text-subtle" title={`${formatCount(groups.length)} groups of identical files`}>
+              {formatCount(groups.length)}
+            </span>
+          ) : (
+            <span className="text-[10.5px] text-subtle/80">Scan</span>
+          )
+        }
+      />
+      <ToolLink icon={<ScanSearch size={14} />} label="Raw search" title="Search the drive's raw bytes for text or a hex pattern" onClick={() => openTool("raw-search")} />
+      <ToolLink icon={<Clapperboard size={14} />} label="Video rebuild" title="Rebuild fragmented camera videos (GoPro, Sony, DJI, Canon)" onClick={() => openTool("video-rebuild")} />
+      <ToolLink icon={<FileCode2 size={14} />} label="Custom rules" title="Teach the deep scan file formats it doesn't know" onClick={() => openTool("custom-rules")} />
+    </>
+  );
+}
+
+function ToolLink({
+  icon,
+  label,
+  title,
+  onClick,
+  active,
+  disabled,
+  trailing,
+}: {
+  icon: ReactNode;
+  label: string;
+  title: string;
+  onClick: () => void;
+  active?: boolean;
+  disabled?: boolean;
+  trailing?: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      disabled={disabled}
+      aria-pressed={active}
+      className={cx(
+        "flex h-[26px] w-full items-center gap-2 rounded-[7px] pr-2 pl-2 text-left text-[12.5px] transition-colors disabled:cursor-default",
+        active ? "bg-accent-soft text-fg" : "text-muted hover:bg-hover hover:text-fg disabled:hover:bg-transparent",
+      )}
+    >
+      <span className={cx("shrink-0", active ? "text-accent" : "text-subtle")}>{icon}</span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {trailing}
+    </button>
   );
 }
 

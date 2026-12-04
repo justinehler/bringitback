@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import type { FsEntry } from "@/api/bridge";
+import type { DuplicateGroupInfo, FsEntry } from "@/api/bridge";
 import { useApp, type EntryMeta, type Filters, type SmartView, type SortKey, type ViewCounts } from "./store";
 
 export type { ViewCounts };
@@ -40,15 +40,7 @@ export function descendantFiles(children: Children, entries: Entries, id: string
   return out;
 }
 
-function hasMatchingDescendant(
-  children: Children,
-  entries: Entries,
-  entryMeta: Map<string, EntryMeta>,
-  id: string,
-  f: Filters,
-  text: string,
-  cutoffMs: number,
-): boolean {
+function hasMatchingDescendant(children: Children, entries: Entries, entryMeta: Map<string, EntryMeta>, id: string, ctx: MatchCtx): boolean {
   const visited = new Set<string>([id]);
   const stack = [id];
   while (stack.length) {
@@ -57,11 +49,11 @@ function hasMatchingDescendant(
       const e = entries.get(c);
       if (!e) continue;
       if (e.kind === "folder") {
-        if (!visited.has(c)) {
+        if (!visited.has(c) && !(ctx.isSystem && ctx.isSystem(e))) {
           visited.add(c);
           stack.push(c);
         }
-      } else if (matches(e, entryMeta.get(c), f, text, cutoffMs)) {
+      } else if (matches(e, entryMeta.get(c), ctx)) {
         return true;
       }
     }
@@ -99,18 +91,110 @@ export function entryExt(name: string): string {
   return idx > 0 && idx < name.length - 1 ? name.slice(idx + 1).toLowerCase() : "";
 }
 
-function matches(e: FsEntry, meta: EntryMeta | undefined, f: Filters, text: string, cutoffMs: number): boolean {
+/* ------------------------- system & cache paths -------------------------- */
+
+/** Folder names whose whole subtree is OS / developer noise. */
+const SYSTEM_FOLDERS = new Set([
+  ".spotlight-v100",
+  ".fseventsd",
+  ".trashes",
+  ".temporaryitems",
+  "$recycle.bin",
+  "system volume information",
+  "node_modules",
+  "caches",
+]);
+/** File names that are OS bookkeeping, not user data. */
+const SYSTEM_FILES = new Set([".ds_store", "thumbs.db", "desktop.ini", ".localized"]);
+
+function isSystemName(nameKey: string, kind: FsEntry["kind"]): boolean {
+  if (kind === "folder") return SYSTEM_FOLDERS.has(nameKey);
+  // AppleDouble resource forks: "._photo.jpg" (and the ".__" variants).
+  return SYSTEM_FILES.has(nameKey) || nameKey.startsWith("._");
+}
+
+/**
+ * Builds a tester for "is this entry a system / cache file or inside one?".
+ * Folder verdicts are memoized, so a full pass stays O(entries) even on deep trees.
+ */
+export function makeSystemTester(entries: Entries, entryMeta: Map<string, EntryMeta>): (e: FsEntry) => boolean {
+  const folderVerdict = new Map<string, boolean>();
+  const nameKey = (e: FsEntry) => entryMeta.get(e.id)?.nameKey ?? e.name.toLowerCase();
+  const folderIsSystem = (id: string | null): boolean => {
+    const chain: string[] = [];
+    let cur = id;
+    let verdict = false;
+    let guard = 0;
+    while (cur && guard < 128) {
+      const cached = folderVerdict.get(cur);
+      if (cached !== undefined) {
+        verdict = cached;
+        break;
+      }
+      const f = entries.get(cur);
+      if (!f) break;
+      if (isSystemName(nameKey(f), "folder")) {
+        verdict = true;
+        folderVerdict.set(cur, true);
+        break;
+      }
+      chain.push(cur);
+      cur = f.parentId;
+      guard++;
+    }
+    for (const c of chain) folderVerdict.set(c, verdict);
+    return verdict;
+  };
+  return (e) => {
+    if (e.kind === "folder") return folderIsSystem(e.id);
+    if (e.source.tier === "carved") return false;
+    return isSystemName(nameKey(e), "file") || folderIsSystem(e.parentId);
+  };
+}
+
+/* -------------------------------- matching ------------------------------- */
+
+interface MatchCtx {
+  f: Filters;
+  text: string;
+  cutoffMs: number;
+  isSystem: ((e: FsEntry) => boolean) | null;
+}
+
+function inType(e: FsEntry, t: Filters["typeFilter"]): boolean {
+  switch (t) {
+    case "all":
+      return true;
+    case "docs":
+      return e.category === "document" || e.category === "text" || e.category === "code" || e.category === "archive";
+    default:
+      return e.category === t;
+  }
+}
+
+function matches(e: FsEntry, meta: EntryMeta | undefined, ctx: MatchCtx): boolean {
+  const { f, text, cutoffMs } = ctx;
   if (f.deletedOnly && !e.deleted) return false;
   if (f.hideOverwritten && e.health === "overwritten") return false;
+  if (f.typeFilter !== "all" && !inType(e, f.typeFilter)) return false;
   if (f.sizeRange !== "all") {
     if (f.sizeRange === "lt1m" && e.size >= MB) return false;
     if (f.sizeRange === "gt1m" && e.size < MB) return false;
     if (f.sizeRange === "gt10m" && e.size < 10 * MB) return false;
+    if (f.sizeRange === "gt50m" && e.size < 50 * MB) return false;
     if (f.sizeRange === "gt100m" && e.size < 100 * MB) return false;
     if (f.sizeRange === "gt1g" && e.size < GB) return false;
   }
   if (cutoffMs > 0) {
-    const ts = meta ? meta.modMs : e.modified ? Date.parse(e.modified) : 0;
+    // "Deleted" basis compares the deletion time when the file system recorded one.
+    const ts =
+      f.dateBasis === "deleted" && e.deletedAt
+        ? Date.parse(e.deletedAt)
+        : meta
+          ? meta.modMs
+          : e.modified
+            ? Date.parse(e.modified)
+            : 0;
     if (!ts || ts < cutoffMs) return false;
   }
   if (f.ext !== "all") {
@@ -121,6 +205,7 @@ function matches(e: FsEntry, meta: EntryMeta | undefined, f: Filters, text: stri
     const nameKey = meta ? meta.nameKey : e.name.toLowerCase();
     if (!nameKey.includes(text)) return false;
   }
+  if (ctx.isSystem && ctx.isSystem(e)) return false;
   return true;
 }
 
@@ -144,7 +229,53 @@ function inView(e: FsEntry, v: SmartView): boolean {
 }
 
 export const filtersActive = (f: Filters) =>
-  f.deletedOnly || f.hideOverwritten || f.dateRange !== "all" || f.sizeRange !== "all" || f.ext !== "all" || f.text.trim() !== "";
+  f.deletedOnly ||
+  f.hideOverwritten ||
+  f.hideSystemFiles ||
+  f.dateRange !== "all" ||
+  f.sizeRange !== "all" ||
+  f.typeFilter !== "all" ||
+  f.ext !== "all" ||
+  f.text.trim() !== "";
+
+/* ------------------------------ duplicates ------------------------------- */
+
+export interface DuplicateIndex {
+  /** Non-canonical copies, hidden while folding is on. */
+  hidden: Set<string>;
+  /** Canonical id -> total identical copies (including itself). */
+  copies: Map<string, number>;
+  /** Number of extra copies across all groups. */
+  extraCount: number;
+  redundantBytes: number;
+}
+
+const EMPTY_DUP_INDEX: DuplicateIndex = { hidden: new Set(), copies: new Map(), extraCount: 0, redundantBytes: 0 };
+const dupIndexCache = new WeakMap<DuplicateGroupInfo[], DuplicateIndex>();
+
+/** O(groups) once per scan result; shared by every caller through a WeakMap cache. */
+export function duplicateIndexOf(groups: DuplicateGroupInfo[]): DuplicateIndex {
+  if (groups.length === 0) return EMPTY_DUP_INDEX;
+  let idx = dupIndexCache.get(groups);
+  if (idx) return idx;
+  const hidden = new Set<string>();
+  const copies = new Map<string, number>();
+  let redundantBytes = 0;
+  for (const g of groups) {
+    if (g.duplicateIds.length === 0) continue;
+    for (const id of g.duplicateIds) if (id !== g.canonicalId) hidden.add(id);
+    copies.set(g.canonicalId, g.duplicateIds.length + 1);
+    redundantBytes += g.redundantBytes;
+  }
+  idx = { hidden, copies, extraCount: hidden.size, redundantBytes };
+  dupIndexCache.set(groups, idx);
+  return idx;
+}
+
+export function useDuplicateIndex(): DuplicateIndex {
+  const groups = useApp((s) => s.duplicateGroups);
+  return duplicateIndexOf(groups);
+}
 
 export function useAvailableExtensions(): Array<{ ext: string; count: number }> {
   const rev = useApp((s) => s.rev);
@@ -220,10 +351,13 @@ export function useListing(): ListingResult {
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
   const sort = useApp((s) => s.sort);
+  const foldDuplicates = useApp((s) => s.foldDuplicates);
+  const dupIndex = useDuplicateIndex();
 
   return useMemo(() => {
     void rev;
     const text = filters.text.trim().toLowerCase();
+    const hideDup = foldDuplicates && dupIndex.hidden.size > 0 ? dupIndex.hidden : null;
     const nowMs = Date.now();
     const cutoffMs =
       filters.dateRange === "all"
@@ -235,6 +369,7 @@ export function useListing(): ListingResult {
             : filters.dateRange === "30d"
               ? nowMs - 30 * DAY_MS
               : nowMs - 365 * DAY_MS;
+    const ctx: MatchCtx = { f: filters, text, cutoffMs, isSystem: filters.hideSystemFiles ? makeSystemTester(entries, entryMeta) : null };
 
     const { lost } = roots(entries, children);
     const listFolder = (fid: string): ListingResult => {
@@ -243,9 +378,12 @@ export function useListing(): ListingResult {
       const folders = kids.filter(
         (k) =>
           k.kind === "folder" &&
-          (!active || hasMatchingDescendant(children, entries, entryMeta, k.id, filters, text, cutoffMs)),
+          !(ctx.isSystem && ctx.isSystem(k)) &&
+          (!active || hasMatchingDescendant(children, entries, entryMeta, k.id, ctx)),
       );
-      const files = kids.filter((k) => k.kind === "file" && matches(k, entryMeta.get(k.id), filters, text, cutoffMs));
+      const files = kids.filter(
+        (k) => k.kind === "file" && !(hideDup && hideDup.has(k.id)) && (!active || matches(k, entryMeta.get(k.id), ctx)),
+      );
       const naturalFolders = folders.length <= NATURAL_SORT_LIMIT;
       const naturalFiles = files.length <= NATURAL_SORT_LIMIT;
       folders.sort(
@@ -269,13 +407,14 @@ export function useListing(): ListingResult {
     const active = filtersActive(filters);
     for (const e of entries.values()) {
       if (e.kind !== "file" || !inView(e, v)) continue;
-      if (active && !matches(e, entryMeta.get(e.id), filters, text, cutoffMs)) continue;
+      if (hideDup && hideDup.has(e.id)) continue;
+      if (active && !matches(e, entryMeta.get(e.id), ctx)) continue;
       items.push(e);
     }
     const natural = items.length <= NATURAL_SORT_LIMIT;
     items.sort(compare(sort.key, sort.dir, entryMeta, natural));
     return { items, mode: "view", fileCount: items.length };
-  }, [rev, entries, children, entryMeta, folderBytes, view, folderId, filters, sort]);
+  }, [rev, entries, children, entryMeta, folderBytes, view, folderId, filters, sort, foldDuplicates, dupIndex]);
 }
 
 export function useViewCounts(): ViewCounts {

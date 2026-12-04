@@ -1,10 +1,12 @@
 import { useEffect, useMemo } from "react";
 import { TopBar } from "@/components/TopBar";
+import { RecoveryTray } from "@/components/RecoveryTray";
 import { Toasts } from "@/components/Toasts";
 import { CommandPalette } from "@/modals/CommandPalette";
 import { ImagerModal } from "@/modals/ImagerModal";
 import { PermissionModal } from "@/modals/PermissionModal";
 import { RecoveryModal } from "@/modals/RecoveryModal";
+import { SettingsModal } from "@/modals/SettingsModal";
 import { UnlockModal } from "@/modals/UnlockModal";
 import { Home } from "@/screens/home/Home";
 import { PreviewWindow } from "@/screens/preview/PreviewWindow";
@@ -68,7 +70,9 @@ export function App() {
       <RecoveryModal />
       <ImagerModal />
       <PermissionModal />
+      <SettingsModal />
       <CommandPalette />
+      <RecoveryTray />
       <Toasts />
     </div>
   );
