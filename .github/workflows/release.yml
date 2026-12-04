@@ -81,11 +81,12 @@ jobs:
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked -p "$CLI_PACKAGE" --target "$t"
           done
-          mkdir -p "staging/$CLI_BIN"
+          mkdir -p "staging/$CLI_BIN/man"
           lipo -create -output "staging/$CLI_BIN/$CLI_BIN" \
             "target/aarch64-apple-darwin/release/$CLI_BIN" \
             "target/x86_64-apple-darwin/release/$CLI_BIN"
-          cp LICENSE README.md "staging/$CLI_BIN/"
+          "staging/$CLI_BIN/$CLI_BIN" man -o "staging/$CLI_BIN/man"
+          cp LICENSE README.md docs/cli.md "staging/$CLI_BIN/"
           tar -C staging -czf "dist/$CLI_BIN-cli-${{ steps.detect.outputs.version }}-macos-universal.tar.gz" "$CLI_BIN"
 
       - name: Build CLI (Windows)
@@ -94,7 +95,7 @@ jobs:
         run: |
           cargo build --release --locked -p $env:CLI_PACKAGE --target ${{ matrix.tauri_target }}
           New-Item -ItemType Directory -Force -Path staging | Out-Null
-          Copy-Item "target/${{ matrix.tauri_target }}/release/$env:CLI_BIN.exe", LICENSE, README.md staging/
+          Copy-Item "target/${{ matrix.tauri_target }}/release/$env:CLI_BIN.exe", LICENSE, README.md, docs/cli.md staging/
           Compress-Archive -Path staging/* -DestinationPath "dist/$env:CLI_BIN-cli-${{ steps.detect.outputs.version }}-windows-x64.zip"
 
       - name: Build CLI (Linux)
@@ -102,8 +103,9 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked -p "$CLI_PACKAGE" --target "${{ matrix.tauri_target }}"
-          mkdir -p "staging/$CLI_BIN"
-          cp "target/${{ matrix.tauri_target }}/release/$CLI_BIN" LICENSE README.md "staging/$CLI_BIN/"
+          mkdir -p "staging/$CLI_BIN/man"
+          cp "target/${{ matrix.tauri_target }}/release/$CLI_BIN" LICENSE README.md docs/cli.md "staging/$CLI_BIN/"
+          "staging/$CLI_BIN/$CLI_BIN" man -o "staging/$CLI_BIN/man"
           tar -C staging -czf "dist/$CLI_BIN-cli-${{ steps.detect.outputs.version }}-linux-x64.tar.gz" "$CLI_BIN"
 
       # ---- Desktop (Tauri) ------------------------------------------------------

@@ -53,10 +53,12 @@ Built as a modern, trustworthy alternative to predatory paywalled recovery apps 
 | `crates/fs-xfs` | Read-only XFS v4/v5 driver (AG superblock fallback, `BMA3` btrees, AGI unlinked & directory free-space recovery). |
 | `crates/fs-zfs` | Read-only ZFS driver (vdev label fallback, uberblock `txg` time-travel, snapshots, LZJB/LZ4/gzip/ZLE/zstd, destroyed datasets). |
 | `crates/bib-engine` | Progressive scan orchestrator, resumable SQLite `.bibscan` sessions, TRIM/content verification, cross-tier deduplication, and safe manifest-backed export. |
-| `crates/bib-cli` | Scriptable `bib` CLI (`devices`, `inspect`, `scan`, `list`, `recover`, `image`, `search`, `helper`) with `--json` output. |
+| `crates/bib-cli` | Scriptable `bib` CLI (`devices`, `inspect`, `partitions`, `unlock`, `scan`, `list`, `recover`, `image`, `search`, `raid`, `dedup`, `repair`, `sessions`, `completions`, `man`) with `--json` output. See [docs/cli.md](docs/cli.md). |
 | `apps/desktop` | Cross-platform Tauri v2 + React/TypeScript desktop app. |
 
 ## CLI Quick Start
+
+Full command reference, `--json` automation guide, man pages, and shell completions: **[docs/cli.md](docs/cli.md)**.
 
 ```sh
 bib devices --smart

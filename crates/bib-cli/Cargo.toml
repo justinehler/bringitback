@@ -21,6 +21,8 @@ bib-io.workspace = true
 bib-partitions.workspace = true
 bib-raid.workspace = true
 clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.5"
+clap_mangen = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 # Passphrases read from files or the terminal are wiped from memory on drop.

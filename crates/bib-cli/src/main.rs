@@ -39,7 +39,8 @@ use bib_engine::{
 use bib_fs::{EntryKind, EntrySource, RecoveryHealth};
 use bib_io::{read_smart_health, BusType, DeviceDescriptor, SmartHealth, SmartStatus};
 use bib_partitions::PartitionScheme;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use serde::Serialize;
 
 use crate::crypto::{ContainerReport, OpenedSource, Selection, UnlockArgs};
@@ -48,7 +49,9 @@ use crate::crypto::{ContainerReport, OpenedSource, Selection, UnlockArgs};
 #[command(
     name = "bib",
     version,
-    about = "BringItBack — read-only file and partition recovery",
+    about = "BringItBack — read-only file, partition, RAID, and disk recovery",
+    long_about = "BringItBack (bib) recovers deleted files, lost partitions, encrypted volumes, and software RAID arrays across APFS, HFS+, NTFS, exFAT, FAT, ext2/3/4, Btrfs, XFS, ZFS, ReFS, F2FS, UDF/ISO 9660, and UFS.\n\nEvery command opens source drives and disk images strictly read-only. Recovery refuses to write back onto the source drive unless explicitly overridden.",
+    after_long_help = "AUTOMATION & SCRIPTING:\n  --json              Emit machine-readable JSON on stdout (progress stays on stderr)\n  BIB_PASSWORD        Passphrase for FileVault, LUKS, BitLocker, or VeraCrypt (or use --password-file)\n  BIB_RECOVERY_KEY    Recovery key for FileVault or 48-digit BitLocker recovery password\n\nEXIT CODES:\n  0  Success\n  1  Error (invalid arguments, I/O error, bad credentials, same-device guard)\n  2  Partial or no-op outcome (e.g. scan cancelled, some files skipped/failed, or nothing to repair)\n\nEXAMPLES:\n  bib devices --smart --json\n  bib inspect /dev/disk4 --json\n  bib scan /dev/disk4 -m full -s drive.bibscan\n  bib list drive.bibscan --deleted-only --category photo --json\n  bib recover drive.bibscan --deleted-only --manifest -o /Volumes/Backup/Recovered\n  bib image /dev/disk4 /Volumes/Backup/failing.img --mapfile failing.map\n\nRun `bib <command> --help` for full options on any subcommand.",
     propagate_version = true
 )]
 struct Cli {
@@ -93,7 +96,20 @@ enum Cmd {
     /// Recent and resumable scan sessions
     #[command(subcommand)]
     Sessions(sessions::SessionsCmd),
+    /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
+    Completions {
+        /// Target shell
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+    /// Generate Unix man pages (bib.1 and one page per subcommand)
+    Man {
+        /// Write bib.1 and bib-<subcommand>.1 into this directory (default: print bib.1 to stdout)
+        #[arg(long, short = 'o')]
+        out_dir: Option<PathBuf>,
+    },
     /// Serve read-only device access over stdin/stdout (used by the desktop app)
+    #[command(hide = true)]
     Helper {
         /// Required: the helper only ever runs read-only
         #[arg(long, required = true)]
@@ -419,6 +435,8 @@ fn main() -> ExitCode {
         Cmd::Dedup(a) => dedup::dedup(a),
         Cmd::Repair(a) => repair::repair(a),
         Cmd::Sessions(c) => sessions::sessions(c),
+        Cmd::Completions { shell } => completions(shell),
+        Cmd::Man { out_dir } => generate_man(out_dir),
         Cmd::Helper {
             read_only,
             allow_files,
@@ -1363,6 +1381,43 @@ fn search_cmd(a: SearchArgs) -> CliResult {
             ""
         }
     );
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- completions / man
+
+fn completions(shell: Shell) -> CliResult {
+    let mut cmd = Cli::command();
+    let mut out = std::io::stdout().lock();
+    clap_complete::generate(shell, &mut cmd, "bib", &mut out);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn generate_man(out_dir: Option<PathBuf>) -> CliResult {
+    let cmd = Cli::command();
+    match out_dir {
+        None => {
+            let mut out = std::io::stdout().lock();
+            clap_mangen::Man::new(cmd).render(&mut out)?;
+        }
+        Some(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            let mut buf = Vec::new();
+            clap_mangen::Man::new(cmd.clone()).render(&mut buf)?;
+            std::fs::write(dir.join("bib.1"), &buf)?;
+            for sub in cmd.get_subcommands() {
+                if sub.is_hide_set() {
+                    continue;
+                }
+                let name = format!("bib-{}", sub.get_name());
+                let mut page = Vec::new();
+                clap_mangen::Man::new(sub.clone())
+                    .title(name.to_ascii_uppercase())
+                    .render(&mut page)?;
+                std::fs::write(dir.join(format!("{name}.1")), &page)?;
+            }
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 
