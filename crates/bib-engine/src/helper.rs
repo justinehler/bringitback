@@ -34,7 +34,9 @@ use std::sync::{Arc, Mutex};
 use bib_io::{BlockDevice, DeviceDescriptor};
 use serde::{Deserialize, Serialize};
 
-use crate::devices::{is_disk_device_path, list_devices, open_read_only, raw_device_size};
+use crate::devices::{
+    is_disk_device_path, list_devices, open_read_only, preferred_device_path, raw_device_size,
+};
 use crate::error::{EngineError, Result};
 
 /// Protocol version reported by `hello`.
@@ -335,10 +337,27 @@ pub fn serve(
                 } else if handles.len() >= MAX_HANDLES {
                     fail(id, "limit", "too many open devices")
                 } else {
-                    match open_read_only(p) {
-                        Ok(dev) => {
+                    let preferred = preferred_device_path(p);
+                    let opened = if preferred != p {
+                        match open_read_only(&preferred) {
+                            Ok(dev) => Ok((dev, preferred)),
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::NotFound
+                                ) =>
+                            {
+                                open_read_only(p).map(|dev| (dev, p.to_path_buf()))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        open_read_only(p).map(|dev| (dev, p.to_path_buf()))
+                    };
+                    match opened {
+                        Ok((dev, opened_path)) => {
                             let dev = if dev.len() == 0 {
-                                let sz = raw_device_size(p);
+                                let sz = raw_device_size(&opened_path);
                                 if sz > 0 {
                                     dev.with_len(sz)
                                 } else {

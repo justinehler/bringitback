@@ -31,7 +31,7 @@
 //! Hard links are reported once, at the inode's primary name.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bib_fs::{
     read_from_extents, score_extents, AllocationBitmap, BibFsError, BlockBitmap, EncryptionInfo,
@@ -42,7 +42,7 @@ use bib_fs::{
 use serde_json::{json, Value};
 
 use crate::btree::Walk;
-use crate::carve::{carve, CarveOptions, CarveResult};
+use crate::carve::{carve_with_skip, CarveOptions, CarveResult};
 use crate::checksum::verify_block_checksum;
 use crate::container::{ApfsContainer, OpenOptions};
 use crate::decmpfs::DecmpfsHeader;
@@ -156,6 +156,7 @@ impl FilesystemDriver for ApfsDriver {
             container,
             volumes,
             info,
+            cached_bitmap: Mutex::new(None),
         }))
     }
 }
@@ -337,6 +338,10 @@ struct ApfsMounted {
     container: ApfsContainer,
     volumes: Vec<VolumeDesc>,
     info: ProbeResult,
+    /// Space Manager allocation bitmap, built lazily via coalesced reads and reused
+    /// across `allocation_bitmap()` and `scan()` so multi-terabyte drives never build
+    /// or allocate it twice.
+    cached_bitmap: Mutex<Option<Arc<BlockBitmap>>>,
 }
 
 /// Inodes and extents of one volume's file-system tree at one point in time.
@@ -410,7 +415,12 @@ impl VolOut {
 }
 
 impl ApfsMounted {
-    fn bitmap(&self) -> Result<BlockBitmap, BibFsError> {
+    fn bitmap(&self) -> Result<Arc<BlockBitmap>, BibFsError> {
+        if let Ok(guard) = self.cached_bitmap.lock() {
+            if let Some(bm) = guard.as_ref() {
+                return Ok(Arc::clone(bm));
+            }
+        }
         let sm = self.container.spaceman()?;
         let mut bm = BlockBitmap::new(
             self.container.offset(),
@@ -418,15 +428,17 @@ impl ApfsMounted {
             self.container.block_count(),
             true,
         )?;
-        for (start, count) in sm.free_ranges()? {
-            bm.set_range(start, count, false);
-        }
+        sm.fill_bitmap(&mut bm)?;
         // Blocks freed by the last transactions wait in the free queues before the
         // bitmap is updated; their contents are still intact.
         if let Ok(queued) = sm.free_queue_ranges() {
             for (start, count) in queued {
                 bm.set_range(start, count, false);
             }
+        }
+        let bm = Arc::new(bm);
+        if let Ok(mut guard) = self.cached_bitmap.lock() {
+            *guard = Some(Arc::clone(&bm));
         }
         Ok(bm)
     }
@@ -606,6 +618,10 @@ impl ApfsMounted {
     }
 
     /// Scans the state at checkpoint `xid` (the live state when it is the mounted one).
+    ///
+    /// Live volume trees and checkpoint/snapshot history are walked and flushed FIRST so
+    /// the folder hierarchy and intact/historical files appear in the UI within seconds,
+    /// before any multi-terabyte orphaned-metadata block sweep begins.
     fn scan_checkpoint_state(
         &self,
         xid: u64,
@@ -615,34 +631,20 @@ impl ApfsMounted {
         let live_xid = self.container.xid();
         let at = self.container_at(xid)?;
         let deep = xid == live_xid && opts.mode != ScanMode::FastOnly;
-        // Only deleted entries are scored, so live-only scans skip the bitmap.
-        let bitmap = if xid != live_xid || deep {
-            match self.bitmap() {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    emitter.warn(format!(
-                        "space manager unreadable ({e}); recovery health is unknown"
-                    ));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let carved = if deep {
-            Some(self.carve_container(opts, emitter)?)
-        } else {
-            None
-        };
-        let recovered = match &carved {
-            Some(c) => self.open_recovered_volumes(c, emitter),
-            None => Vec::new(),
-        };
-        let mut pools = match &carved {
-            Some(c) => self.build_pools(c, &recovered, emitter),
-            None => HashMap::new(),
-        };
-        for vol in &self.volumes {
+        let bs = u64::from(self.container.block_size()).max(1);
+
+        // Phase 1: Walk every readable volume's live tree first and flush immediately so
+        // folders and live files show up right away (even during a Deep scan).
+        struct VolState {
+            vol_idx: usize,
+            live_vol: ApfsVolume,
+            live: TreeData,
+            vo: VolOut,
+        }
+        let mut live_states: Vec<VolState> = Vec::new();
+        let mut live_data_blocks: Vec<(u64, u64)> = Vec::new();
+
+        for (vol_idx, vol) in self.volumes.iter().enumerate() {
             opts.check_cancelled()?;
             let phase = format!("live tree: {}", vol.name);
             emitter.phase(&phase);
@@ -681,8 +683,63 @@ impl ApfsMounted {
                         );
                         vo.push(e);
                     }
+                    emitter.flush_volume(std::mem::take(&mut vo.out))?;
+                    emitter.progress(&phase, opts)?;
+                }
+                if deep {
+                    // Collect physical block ranges owned by live regular file data so
+                    // the orphaned-metadata sweep can jump straight over them.
+                    for ext_list in live.extents.values() {
+                        for ext in ext_list {
+                            if ext.phys_block_num != 0 && ext.len > 0 {
+                                let blocks = ext.len.div_ceil(bs);
+                                live_data_blocks.push((
+                                    ext.phys_block_num,
+                                    ext.phys_block_num.saturating_add(blocks),
+                                ));
+                            }
+                        }
+                    }
+                    live_states.push(VolState {
+                        vol_idx,
+                        live_vol,
+                        live,
+                        vo,
+                    });
                 }
             } else {
+                live_states.push(VolState {
+                    vol_idx,
+                    live_vol,
+                    live,
+                    vo,
+                });
+            }
+        }
+
+        if xid == live_xid && !deep {
+            return Ok(());
+        }
+
+        // Phase 2: Load the Space Manager bitmap once (coalesced & cached), then diff
+        // historical checkpoints and snapshots and flush those deleted entries right away.
+        let bitmap = match self.bitmap() {
+            Ok(b) => Some(b),
+            Err(e) => {
+                emitter.warn(format!(
+                    "space manager unreadable ({e}); recovery health is unknown"
+                ));
+                None
+            }
+        };
+
+        if xid != live_xid {
+            for mut st in live_states {
+                let Some(vol) = self.volumes.get(st.vol_idx) else {
+                    continue;
+                };
+                let phase = format!("checkpoint {xid}: {}", vol.name);
+                emitter.phase(&phase);
                 let hist_vol = at.volume(vol.index)?;
                 let old = self.collect_tree(&hist_vol, opts)?;
                 let origin = Origin {
@@ -691,41 +748,78 @@ impl ApfsMounted {
                     snapshot: false,
                     recovered_sb: None,
                 };
-                self.diff_into(vol, &old, &live, origin, opts, bitmap.as_ref(), &mut vo);
-            }
-            if deep {
-                self.scan_history(
+                self.diff_into(
                     vol,
-                    &live_vol,
-                    &live,
+                    &old,
+                    &st.live,
+                    origin,
                     opts,
-                    bitmap.as_ref(),
-                    &mut vo,
-                    emitter,
-                )?;
-                if let Some(pool) = pools.remove(&vol.index) {
-                    emitter.phase(&format!("orphaned metadata: {}", vol.name));
-                    self.place_orphans(vol, &pool, Some(&live), bitmap.as_ref(), &mut vo);
+                    bitmap.as_deref(),
+                    &mut st.vo,
+                );
+                drop(st.live);
+                emitter.flush_volume(st.vo.out)?;
+                emitter.progress(&phase, opts)?;
+            }
+            return Ok(());
+        }
+
+        for st in &mut live_states {
+            let Some(vol) = self.volumes.get(st.vol_idx) else {
+                continue;
+            };
+            self.scan_history(
+                vol,
+                &st.live_vol,
+                &st.live,
+                opts,
+                bitmap.as_deref(),
+                &mut st.vo,
+                emitter,
+            )?;
+            if !st.vo.out.is_empty() {
+                emitter.flush_volume(std::mem::take(&mut st.vo.out))?;
+                emitter.progress(&format!("history: {}", vol.name), opts)?;
+            }
+            // Free live file-extent lists before the container sweep (Placer only needs
+            // `live.inodes` to resolve live parent folders).
+            st.live.extents.clear();
+            st.live.extents.shrink_to_fit();
+        }
+
+        // Phase 3: Orphaned metadata sweep over non-live-file blocks, followed by orphan
+        // placement and recovered lost volumes.
+        let carved = self.carve_container(opts, &live_data_blocks, emitter)?;
+        let recovered = self.open_recovered_volumes(&carved, emitter);
+        let mut pools = self.build_pools(&carved, &recovered, emitter);
+
+        for mut st in live_states {
+            let Some(vol) = self.volumes.get(st.vol_idx) else {
+                continue;
+            };
+            if let Some(pool) = pools.remove(&vol.index) {
+                let phase = format!("orphaned metadata: {}", vol.name);
+                emitter.phase(&phase);
+                self.place_orphans(vol, &pool, Some(&st.live), bitmap.as_deref(), &mut st.vo);
+                if !st.vo.out.is_empty() {
+                    emitter.flush_volume(st.vo.out)?;
+                    emitter.progress(&phase, opts)?;
                 }
             }
-            // Free the raw B-tree inode/extent maps before emitting the assembled entries.
-            drop(live);
-            emitter.flush_volume(vo.out)?;
-            emitter.progress(&phase, opts)?;
+            drop(st.live);
         }
-        if carved.is_some() {
-            self.emit_recovered_volumes(&recovered, opts, bitmap.as_ref(), &mut pools, emitter)?;
-            // Orphans of volumes that could not be opened at all.
-            for vol in &self.volumes {
-                if vol.open_error.is_none() {
-                    continue;
-                }
-                if let Some(pool) = pools.remove(&vol.index) {
-                    emitter.phase(&format!("orphaned metadata: {}", vol.name));
-                    let mut vo = VolOut::new();
-                    self.place_orphans(vol, &pool, None, bitmap.as_ref(), &mut vo);
-                    emitter.flush_volume(vo.out)?;
-                }
+
+        self.emit_recovered_volumes(&recovered, opts, bitmap.as_deref(), &mut pools, emitter)?;
+        // Orphans of volumes that could not be opened at all.
+        for vol in &self.volumes {
+            if vol.open_error.is_none() {
+                continue;
+            }
+            if let Some(pool) = pools.remove(&vol.index) {
+                emitter.phase(&format!("orphaned metadata: {}", vol.name));
+                let mut vo = VolOut::new();
+                self.place_orphans(vol, &pool, None, bitmap.as_deref(), &mut vo);
+                emitter.flush_volume(vo.out)?;
             }
         }
         Ok(())
@@ -846,7 +940,7 @@ impl ApfsMounted {
             snapshot: true,
             recovered_sb: None,
         };
-        self.diff_into(vol, &old, &live, origin, opts, bitmap.as_ref(), &mut vo);
+        self.diff_into(vol, &old, &live, origin, opts, bitmap.as_deref(), &mut vo);
         emitter.flush_volume(vo.out)?;
         emitter.progress(&phase, opts)
     }
@@ -918,10 +1012,12 @@ impl ApfsMounted {
         }
     }
 
-    /// Scans every container block for orphaned metadata.
+    /// Scans container blocks for orphaned metadata, skipping known live file-data blocks
+    /// (while always keeping `live_nodes` in scope for stale free-space inode recovery).
     fn carve_container(
         &self,
         opts: &ScanOptions,
+        live_data_blocks: &[(u64, u64)],
         emitter: &mut Emitter<'_>,
     ) -> Result<CarveResult, BibFsError> {
         let phase = "orphaned metadata: scanning container blocks";
@@ -950,10 +1046,11 @@ impl ApfsMounted {
             }
             live_nodes.extend(newest.into_values().map(|(_, p)| p));
         }
+        let skip_blocks = build_skip_blocks(live_data_blocks, &live_nodes);
         let bs = u64::from(self.container.block_size());
         let stop = || opts.is_cancelled();
         let found = emitter.found;
-        let res = carve(
+        let res = carve_with_skip(
             self.container.device().as_ref(),
             self.container.block_size(),
             &CarveOptions {
@@ -963,6 +1060,7 @@ impl ApfsMounted {
                 live_nodes,
                 should_stop: &stop,
             },
+            &skip_blocks,
             &mut |done, total| {
                 (emitter.emit)(ScanEvent::Progress {
                     phase: phase.to_string(),
@@ -1372,6 +1470,53 @@ impl ApfsMounted {
             })
             .collect()
     }
+}
+
+/// Coalesces half-open `[start, end)` block ranges and subtracts any block in `keep`,
+/// returning sorted, disjoint ranges safe to skip during orphaned-metadata carving.
+fn build_skip_blocks(ranges: &[(u64, u64)], keep: &HashSet<u64>) -> Vec<(u64, u64)> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(u64, u64)> = ranges.iter().copied().filter(|&(s, e)| s < e).collect();
+    sorted.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(sorted.len());
+    for (s, e) in sorted {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    if keep.is_empty() {
+        return merged;
+    }
+    let mut keep_sorted: Vec<u64> = keep.iter().copied().collect();
+    keep_sorted.sort_unstable();
+    let mut out = Vec::with_capacity(merged.len());
+    let mut ki = 0usize;
+    for (mut s, e) in merged {
+        while let Some(&k) = keep_sorted.get(ki) {
+            if k < s {
+                ki += 1;
+            } else {
+                break;
+            }
+        }
+        while let Some(&k) = keep_sorted.get(ki) {
+            if k >= e {
+                break;
+            }
+            if k > s {
+                out.push((s, k));
+            }
+            s = k.saturating_add(1);
+            ki += 1;
+        }
+        if s < e {
+            out.push((s, e));
+        }
+    }
+    out
 }
 
 fn object_count(sb: &crate::types::ApfsSuperblock) -> u64 {

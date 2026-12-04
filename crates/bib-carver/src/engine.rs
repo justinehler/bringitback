@@ -2,6 +2,10 @@
 
 use std::fmt;
 use std::io;
+use std::time::{Duration, Instant};
+
+/// Emit mid-chunk progress when validators keep a single read chunk busy longer than this.
+const MID_CHUNK_PROGRESS: Duration = Duration::from_millis(500);
 
 use crate::config::CarveConfig;
 use crate::reader::{ReadAt, read_full_at};
@@ -159,7 +163,10 @@ impl Carver {
         let max_sizes: Vec<u64> = dets.iter().map(|d| d.max_size(config)).collect();
 
         let chunk_len = ((config.read_chunk_size as u64 / block).max(1) * block).min(1 << 30);
-        let mut buf = vec![0u8; chunk_len as usize + HEAD_LEN];
+        // Reserve one extra block so both aligned scans with a non-block-aligned `end_offset`
+        // and unaligned scans always read an exact multiple of `block` without unaligned copies.
+        let tail_extra = align_up(HEAD_LEN as u64, block) as usize;
+        let mut buf = vec![0u8; chunk_len as usize + tail_extra];
         let mut window = Window::new();
         let env = SrcEnv {
             reader: rd,
@@ -178,16 +185,43 @@ impl Carver {
             align_up(start, block)
         };
         let mut reported = false;
+        let mut last_progress = Instant::now();
+        let skip_extents = config.skip_extents.as_deref();
 
         'scan: while cand < end {
             if config.is_stop_requested() {
                 summary.cancelled = true;
                 break;
             }
+            if let Some((_, se)) = skip_extents.and_then(|s| s.containing_range(cand)) {
+                let jumped = if unaligned { se } else { align_up(se, block) };
+                cand = jumped.max(cand + step).min(end);
+                summary.bytes_scanned = cand.min(end) - start;
+                if last_progress.elapsed() >= MID_CHUNK_PROGRESS || cand >= end {
+                    on_progress(progress(&summary));
+                    last_progress = Instant::now();
+                    reported = true;
+                }
+                continue 'scan;
+            }
             let chunk_start = cand;
-            let chunk_end = chunk_start.saturating_add(chunk_len).min(end);
+            let mut chunk_end = chunk_start.saturating_add(chunk_len).min(end);
+            if let Some((ss, _)) = skip_extents
+                .and_then(|s| s.next_range_from(chunk_start))
+                .filter(|&(ss, _)| ss > chunk_start && ss < chunk_end)
+            {
+                let cut = if unaligned { ss } else { ss - (ss % block) };
+                if cut > chunk_start {
+                    chunk_end = cut;
+                }
+            }
             let main_len = (chunk_end - chunk_start) as usize;
-            let want = (main_len as u64 + HEAD_LEN as u64).min(dev_len - chunk_start) as usize;
+            let want = if unaligned {
+                align_up(main_len as u64 + HEAD_LEN as u64, block).min(dev_len - chunk_start)
+                    as usize
+            } else {
+                align_up(main_len as u64, block).min(dev_len - chunk_start) as usize
+            };
             let (filled, unreadable) =
                 read_chunk(rd, chunk_start, &mut buf[..want], main_len, block);
             summary.unreadable_bytes += unreadable;
@@ -195,6 +229,11 @@ impl Carver {
 
             let mut c = cand;
             while c < chunk_end {
+                if let Some((_, se)) = skip_extents.and_then(|s| s.containing_range(c)) {
+                    let jumped = if unaligned { se } else { align_up(se, block) };
+                    c = jumped.max(c + step);
+                    continue;
+                }
                 let rel = (c - chunk_start) as usize;
                 if rel >= data.len() {
                     c = chunk_end;
@@ -268,16 +307,25 @@ impl Carver {
                     on_hit(hit);
                     break;
                 }
-                if check_stop && config.is_stop_requested() {
-                    summary.cancelled = true;
-                    summary.bytes_scanned = c.min(end) - start;
-                    break 'scan;
+                if check_stop {
+                    if config.is_stop_requested() {
+                        summary.cancelled = true;
+                        summary.bytes_scanned = c.min(end) - start;
+                        break 'scan;
+                    }
+                    if last_progress.elapsed() >= MID_CHUNK_PROGRESS {
+                        summary.bytes_scanned = c.min(end) - start;
+                        on_progress(progress(&summary));
+                        last_progress = Instant::now();
+                        reported = true;
+                    }
                 }
                 c = next;
             }
             cand = c.max(chunk_end);
             summary.bytes_scanned = cand.min(end) - start;
             on_progress(progress(&summary));
+            last_progress = Instant::now();
             reported = true;
         }
         if !reported || summary.cancelled {

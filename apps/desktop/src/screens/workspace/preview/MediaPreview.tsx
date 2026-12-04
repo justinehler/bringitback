@@ -154,15 +154,15 @@ function Scrubber({ time, duration, damaged, onSeek, children }: { time: number;
   );
 }
 
-export function VideoPreview({ p }: { p: VideoPayload }) {
+export function VideoPreview({ p, fullViewport = false }: { p: VideoPayload; fullViewport?: boolean }) {
   const [el, setEl] = useState<HTMLVideoElement | null>(null);
   const { time, duration, playing, toggle, seek, muted, toggleMute, mediaError } = usePlayback(p.durationSec, el, !!p.url);
   const inDamage = p.damaged.some(([a, b]) => time >= a && time < b);
   const pct = duration > 0 ? Math.max(0, Math.min(100, (time / duration) * 100)) : 0;
 
   return (
-    <div className="overflow-hidden rounded-[9px] border border-line bg-black">
-      <div className="relative aspect-video overflow-hidden" onClick={toggle}>
+    <div className={cx("flex flex-col overflow-hidden rounded-[9px] border border-line bg-black", fullViewport && "min-h-0 flex-1")}>
+      <div className={cx("relative overflow-hidden", fullViewport ? "flex min-h-0 flex-1 items-center justify-center" : "aspect-video")} onClick={toggle}>
         {p.url ? (
           <video ref={setEl} src={p.url} poster={p.posterUrl} preload="metadata" className="size-full object-contain" playsInline />
         ) : (

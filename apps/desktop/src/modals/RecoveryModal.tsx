@@ -29,6 +29,8 @@ export function RecoveryModal() {
   const [progress, setProgress] = useState<RecoveryProgress | null>(null);
   const [starting, setStarting] = useState(false);
   const unsub = useRef<Unsubscribe | null>(null);
+  const submittedRef = useRef<Array<{ id: string; name: string }>>([]);
+  const deselectedJobRef = useRef<string | null>(null);
 
   const files = useMemo(() => {
     void rev;
@@ -100,7 +102,10 @@ export function RecoveryModal() {
     if (!session || !dest || blocked) return;
     setStarting(true);
     try {
-      const recoverIds = files.filter((f) => f.health !== "overwritten" && (includePartial || f.health !== "partial")).map((f) => f.id);
+      const recoverFiles = files.filter((f) => f.health !== "overwritten" && (includePartial || f.health !== "partial"));
+      const recoverIds = recoverFiles.map((f) => f.id);
+      submittedRef.current = recoverFiles.map((f) => ({ id: f.id, name: f.name }));
+      deselectedJobRef.current = null;
       const jobId = await bridge().startRecovery({
         sessionId: session.id,
         entryIds: recoverIds,
@@ -113,6 +118,14 @@ export function RecoveryModal() {
       });
       unsub.current?.();
       unsub.current = await bridge().onRecoveryProgress(jobId, (next) => {
+        if (next.state === "done" && deselectedJobRef.current !== next.jobId) {
+          deselectedJobRef.current = next.jobId;
+          const failedNames = new Set(next.failed.map((f) => f.name));
+          const toClear = submittedRef.current.filter((f) => !failedNames.has(f.name)).map((f) => f.id);
+          if (toClear.length > 0) {
+            useApp.getState().toggleSelect(toClear, false);
+          }
+        }
         setProgress((prev) => {
           if (prev && prev.jobId === next.jobId && prev.state !== "running" && next.state === "running") {
             return prev;

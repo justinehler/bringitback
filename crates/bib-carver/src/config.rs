@@ -67,6 +67,9 @@ pub struct CarveConfig {
     pub skip_carved_regions: bool,
     /// Extents already recovered from APFS metadata.
     pub known_extents: Option<Arc<ExtentIndex>>,
+    /// Byte ranges (e.g. live intact file data) to skip completely without reading from
+    /// disk or running signature detectors.
+    pub skip_extents: Option<Arc<ExtentIndex>>,
     /// What to do with hits overlapping [`Self::known_extents`].
     pub overlap_policy: OverlapPolicy,
     /// Size of each sequential read during the scan, in bytes. Rounded down to
@@ -94,8 +97,9 @@ impl Default for CarveConfig {
             end_offset: None,
             skip_carved_regions: true,
             known_extents: None,
+            skip_extents: None,
             overlap_policy: OverlapPolicy::Retain,
-            read_chunk_size: 4 << 20,
+            read_chunk_size: 8 << 20,
             custom_rules: Vec::new(),
         }
     }

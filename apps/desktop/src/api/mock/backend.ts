@@ -614,6 +614,15 @@ export function createMockBridge(): BibBridge {
       return () => r.listeners.delete(cb);
     },
 
+    async getEntry(sid, eid) {
+      return strip(entryOf(rec(sid), eid));
+    },
+
+    async openPreviewWindow(sid, eid) {
+      const url = `${window.location.pathname}?preview=1&session=${encodeURIComponent(sid)}&entry=${encodeURIComponent(eid)}`;
+      window.open(url, `bib-preview-${eid}`, "width=960,height=740");
+    },
+
     async getPreview(sid, eid) {
       const r = rec(sid);
       await wait(120);

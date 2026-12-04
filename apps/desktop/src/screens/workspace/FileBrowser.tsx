@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { ArrowDown, ArrowUp, ChevronRight, EyeOff, FilterX, Play, Search, Trash2 } from "lucide-react";
-import type { EntrySource, FsEntry } from "@/api/bridge";
+import { bridge, type EntrySource, type FsEntry } from "@/api/bridge";
 import { Button, Checkbox, HealthBadge, cx } from "@/components/ui";
 import { EntryIcon, Thumb } from "@/components/common";
 import { formatBytes, formatClock, formatCount, formatDate } from "@/lib/format";
@@ -318,7 +318,20 @@ function useRowInteractions(items: FsEntry[]) {
     [items, toggleSelect, filesOf, focus, selection],
   );
 
-  const onOpen = useCallback((e: FsEntry) => e.kind === "folder" && openFolder(e.id), [openFolder]);
+  const onOpen = useCallback(
+    (e: FsEntry) => {
+      if (e.kind === "folder") {
+        openFolder(e.id);
+        return;
+      }
+      const sid = useApp.getState().session?.id;
+      if (!sid) return;
+      void bridge()
+        .openPreviewWindow(sid, e.id, e.name)
+        .catch((err: unknown) => useApp.getState().toast(err instanceof Error ? err.message : String(err), "error"));
+    },
+    [openFolder],
+  );
 
   const onKeyDown = useCallback(
     (ev: ReactKeyboardEvent, columns = 1) => {

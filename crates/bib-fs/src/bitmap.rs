@@ -158,6 +158,64 @@ impl BlockBitmap {
         }
     }
 
+    /// Copies `count` blocks of LSB-first bitmap bytes (`bytes`, bit `i` of byte `i / 8`
+    /// is block `start + i`) into `[start, start + count)`, clamped to the bitmap. Blocks
+    /// beyond `bytes` are left unchanged.
+    pub fn copy_lsb_bytes(&mut self, start: u64, count: u64, bytes: &[u8]) {
+        let max_from_bytes = (bytes.len() as u64).saturating_mul(8);
+        let avail = count.min(max_from_bytes);
+        let end = start.saturating_add(avail).min(self.block_count);
+        if start >= end {
+            return;
+        }
+        let total = end - start;
+        if start & 63 == 0 {
+            let mut wi = (start / 64) as usize;
+            let full_words = (total / 64) as usize;
+            for idx in 0..full_words {
+                let off = idx * 8;
+                if let (Some(slot), Some(chunk)) = (self.words.get_mut(wi), bytes.get(off..off + 8))
+                {
+                    if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
+                        *slot = u64::from_le_bytes(arr);
+                    }
+                }
+                wi += 1;
+            }
+            let rem = total % 64;
+            if rem > 0 {
+                let off = full_words * 8;
+                let rem_bytes = rem.div_ceil(8) as usize;
+                let mut v = 0u64;
+                for b in 0..rem_bytes {
+                    if let Some(&byte) = bytes.get(off + b) {
+                        v |= u64::from(byte) << (8 * b);
+                    }
+                }
+                let mask = (1u64 << rem) - 1;
+                if let Some(slot) = self.words.get_mut(wi) {
+                    *slot = (*slot & !mask) | (v & mask);
+                }
+            }
+            return;
+        }
+        // General unaligned path: copy bit by bit (still word-local, no allocations).
+        for i in 0..total {
+            let byte = bytes.get((i / 8) as usize).copied().unwrap_or(0xFF);
+            let allocated = byte & (1 << (i % 8)) != 0;
+            let b = start + i;
+            let wi = (b / 64) as usize;
+            let bit = 1u64 << (b % 64);
+            if let Some(slot) = self.words.get_mut(wi) {
+                if allocated {
+                    *slot |= bit;
+                } else {
+                    *slot &= !bit;
+                }
+            }
+        }
+    }
+
     /// Number of allocated blocks in `[start, start + count)`, clamped to the bitmap.
     pub fn count_allocated(&self, start: u64, count: u64) -> u64 {
         let end = start.saturating_add(count).min(self.block_count);
@@ -199,6 +257,16 @@ impl AllocationBitmap for BlockBitmap {
         let total = last - first;
         let used = self.count_allocated(first, total);
         RecoveryHealth::from_ratio((total - used) as f64 / total as f64)
+    }
+}
+
+impl AllocationBitmap for std::sync::Arc<BlockBitmap> {
+    fn block_size(&self) -> u32 {
+        (**self).block_size()
+    }
+
+    fn is_range_allocated(&self, phys_offset: u64, len: u64) -> RecoveryHealth {
+        (**self).is_range_allocated(phys_offset, len)
     }
 }
 
@@ -262,5 +330,32 @@ mod tests {
         // Beyond the supplied bytes: allocated.
         assert!(bm.is_allocated(16) && bm.is_allocated(19));
         assert!(BlockBitmap::new(0, 4096, MAX_BITMAP_BLOCKS + 1, false).is_err());
+    }
+
+    #[test]
+    fn copy_lsb_bytes_aligned_and_unaligned() {
+        let mut bm = BlockBitmap::new(0, 4096, 200, true).unwrap();
+        // Aligned at block 64 (word boundary), 70 blocks: clear most, keep bits 0, 2, 65.
+        let mut bytes = [0u8; 9];
+        bytes[0] = 0b0000_0101;
+        bytes[8] = 0b0000_0010;
+        bm.copy_lsb_bytes(64, 70, &bytes);
+        assert!(bm.is_allocated(63)); // untouched before
+        assert!(bm.is_allocated(64));
+        assert!(!bm.is_allocated(65));
+        assert!(bm.is_allocated(66));
+        assert!(!bm.is_allocated(128));
+        assert!(bm.is_allocated(129));
+        assert!(!bm.is_allocated(133));
+        assert!(bm.is_allocated(134)); // untouched after
+
+        // Unaligned at block 3, 10 blocks.
+        bm.copy_lsb_bytes(3, 10, &[0b0101_0001, 0b0000_0010]);
+        assert!(bm.is_allocated(2));
+        assert!(bm.is_allocated(3));
+        assert!(!bm.is_allocated(4));
+        assert!(bm.is_allocated(7));
+        assert!(bm.is_allocated(12));
+        assert!(bm.is_allocated(13));
     }
 }

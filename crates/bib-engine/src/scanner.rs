@@ -141,6 +141,9 @@ pub struct ScanConfig {
     pub stop_flag: Arc<AtomicBool>,
     /// Also carve plain text (noisy; off by default).
     pub carve_text: bool,
+    /// Skip known live (non-deleted) file extents during raw signature carving.
+    /// Avoids reading and re-validating intact files that metadata already recovered.
+    pub skip_live_extents: bool,
     /// Optional user-defined carving rules (TOML) applied during carving passes.
     pub custom_rules: Vec<bib_carver::custom_rules::CompiledRule>,
 }
@@ -154,6 +157,7 @@ impl Default for ScanConfig {
             history_id: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
             carve_text: false,
+            skip_live_extents: false,
             custom_rules: Vec::new(),
         }
     }
@@ -267,6 +271,8 @@ enum Msg {
 
 /// Carved hits are written in batches of this size.
 const CARVE_BATCH: usize = 128;
+/// Maximum interval between flushing pending carved hits to SQLite.
+const HIT_FLUSH_EVERY: Duration = Duration::from_secs(1);
 /// Minimum interval between carving checkpoint writes.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(1);
 
@@ -275,8 +281,10 @@ struct RunState<'a> {
     emit: &'a mut dyn FnMut(EngineEvent),
     bitmap: Option<Box<dyn AllocationBitmap>>,
     track_extents: bool,
+    track_live_extents: bool,
     index: ExtentIndex,
     pending: Vec<ExtentRange>,
+    live_pending: Vec<ExtentRange>,
     hits: Vec<CarvedFile>,
     entries: u64,
     deleted: u64,
@@ -286,6 +294,7 @@ struct RunState<'a> {
     carve_total: u64,
     carve_scanned: u64,
     last_checkpoint: Instant,
+    last_hit_flush: Instant,
 }
 
 impl RunState<'_> {
@@ -318,6 +327,7 @@ impl RunState<'_> {
             })
             .collect();
         let stored = self.session.insert_carved(&batch)?;
+        self.last_hit_flush = Instant::now();
         self.carved += stored.iter().filter(|e| e.carved.is_some()).count() as u64;
         if !stored.is_empty() {
             (self.emit)(EngineEvent::CarvedBatch(stored));
@@ -346,6 +356,13 @@ impl RunState<'_> {
                     }
                     if self.track_extents {
                         self.pending.extend(
+                            e.extents
+                                .iter()
+                                .filter_map(|x| Some(ExtentRange::new(x.phys_offset?, x.len))),
+                        );
+                    }
+                    if self.track_live_extents && !e.deleted {
+                        self.live_pending.extend(
                             e.extents
                                 .iter()
                                 .filter_map(|x| Some(ExtentRange::new(x.phys_offset?, x.len))),
@@ -384,7 +401,12 @@ impl RunState<'_> {
                 }
             }
             Msg::Carve(p) => {
-                self.flush_hits()?;
+                if !self.hits.is_empty()
+                    && (self.hits.len() >= CARVE_BATCH
+                        || self.last_hit_flush.elapsed() >= HIT_FLUSH_EVERY)
+                {
+                    self.flush_hits()?;
+                }
                 self.carve_scanned = p.bytes_scanned;
                 let pos = self.carve_start.saturating_add(p.bytes_scanned);
                 if self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY {
@@ -600,8 +622,10 @@ impl Scanner {
             carve_from: want_carve.then_some(carve_start),
         }));
 
+        // APFS scores its own deleted entries from its lazily cached Space Manager bitmap
+        // AFTER flushing live trees; eagerly fetching it here would delay folder discovery.
         let bitmap = match fs.as_ref() {
-            Some(f) if run_metadata => {
+            Some(f) if run_metadata && f.info().kind != bib_fs::FilesystemKind::Apfs => {
                 match catch_unwind(AssertUnwindSafe(|| f.allocation_bitmap())) {
                     Ok(Ok(b)) => b,
                     Ok(Err(e)) => {
@@ -619,8 +643,10 @@ impl Scanner {
             emit,
             bitmap,
             track_extents: want_carve || resumed,
+            track_live_extents: want_carve && config.skip_live_extents,
             index: ExtentIndex::default(),
             pending: Vec::new(),
+            live_pending: Vec::new(),
             hits: Vec::new(),
             entries: 0,
             deleted: 0,
@@ -630,6 +656,7 @@ impl Scanner {
             carve_total: target.spec.len_bytes,
             carve_scanned: 0,
             last_checkpoint: Instant::now(),
+            last_hit_flush: Instant::now(),
         };
         for w in early_warnings {
             state.warn(w)?;
@@ -641,16 +668,25 @@ impl Scanner {
                 .session
                 .for_each_extent(&mut |o, l| ranges.push(ExtentRange::new(o, l)))?;
             state.index.extend(ranges);
+            if config.skip_live_extents {
+                state.session.for_each_live_extent(&mut |o, l| {
+                    state.live_pending.push(ExtentRange::new(o, l))
+                })?;
+            }
         }
 
         // Share the caller's stop flag directly so cancellation reaches workers immediately.
         let stop = Arc::clone(&config.stop_flag);
         let mut outcome = Outcome::default();
         let mut first_error: Option<EngineError> = None;
-        let (tx, rx) = sync_channel::<Msg>(256);
-        std::thread::scope(|s| {
-            if let (true, Some(f)) = (run_metadata, fs.as_deref()) {
-                let tx = tx.clone();
+
+        // Run metadata FIRST, then raw signature carving SECOND (never concurrently).
+        // Running two full-disk sweeps simultaneously thrashes spinning HDD heads and
+        // serializes every read behind the elevated helper socket, collapsing throughput
+        // by 10–30× and delaying folder discovery until the end of the scan.
+        if let (true, Some(f)) = (run_metadata, fs.as_deref()) {
+            let (tx, rx) = sync_channel::<Msg>(256);
+            std::thread::scope(|s| {
                 let opts = ScanOptions {
                     mode: config.mode.metadata_mode().unwrap_or_default(),
                     include_live: true,
@@ -668,15 +704,44 @@ impl Scanner {
                     });
                     let _ = tx.send(Msg::FsDone(r));
                 });
+                loop {
+                    if config.stop_flag.load(Ordering::Relaxed) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(msg) => {
+                            if first_error.is_none() {
+                                if let Err(e) = state.handle(msg, &mut outcome) {
+                                    stop.store(true, Ordering::Relaxed);
+                                    first_error = Some(e);
+                                }
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+            if first_error.is_none() {
+                if let Err(e) = state.session.resolve_parents() {
+                    first_error = Some(e);
+                }
             }
-            if want_carve {
-                let tx = tx.clone();
+        }
+
+        if want_carve && first_error.is_none() && !stop.load(Ordering::Relaxed) {
+            state.merge_pending(true);
+            let skip_extents = (config.skip_live_extents && !state.live_pending.is_empty())
+                .then(|| Arc::new(ExtentIndex::new(std::mem::take(&mut state.live_pending))));
+            let (tx, rx) = sync_channel::<Msg>(256);
+            std::thread::scope(|s| {
                 let dev = Arc::clone(&target.device);
                 let mut cc = CarveConfig {
                     block_size,
                     start_offset: carve_start,
                     stop_flag: Arc::clone(&stop),
                     custom_rules: config.custom_rules.clone(),
+                    skip_extents,
                     ..CarveConfig::default()
                 };
                 if config.carve_text {
@@ -703,26 +768,25 @@ impl Scanner {
                     };
                     let _ = tx.send(Msg::CarveDone(r));
                 });
-            }
-            drop(tx);
-            loop {
-                if config.stop_flag.load(Ordering::Relaxed) {
-                    stop.store(true, Ordering::Relaxed);
-                }
-                match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(msg) => {
-                        if first_error.is_none() {
-                            if let Err(e) = state.handle(msg, &mut outcome) {
-                                stop.store(true, Ordering::Relaxed);
-                                first_error = Some(e);
+                loop {
+                    if config.stop_flag.load(Ordering::Relaxed) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(msg) => {
+                            if first_error.is_none() {
+                                if let Err(e) = state.handle(msg, &mut outcome) {
+                                    stop.store(true, Ordering::Relaxed);
+                                    first_error = Some(e);
+                                }
                             }
                         }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
                 }
-            }
-        });
+            });
+        }
         if let Some(e) = first_error {
             meta.status = ScanStatus::Failed;
             meta.error = Some(e.to_string());

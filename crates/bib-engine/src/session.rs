@@ -1081,6 +1081,24 @@ impl ScanSession {
         Ok(())
     }
 
+    pub(crate) fn for_each_live_extent(&self, f: &mut dyn FnMut(u64, u64)) -> Result<()> {
+        let mut st = self.conn.prepare(
+            "SELECT extents FROM entries WHERE fs_id IS NOT NULL AND deleted = 0 AND extents != '[]'",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let s: String = r.get(0)?;
+            if let Ok(ext) = serde_json::from_str::<Vec<ExtentRun>>(&s) {
+                for e in ext {
+                    if let Some(p) = e.phys_offset {
+                        f(p, e.len);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ queries
 
     /// One page of entries matching `filter`.

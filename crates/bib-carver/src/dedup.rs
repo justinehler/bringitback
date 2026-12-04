@@ -85,6 +85,18 @@ impl ExtentIndex {
         self.ranges.get(i).is_some_and(|&(s, _)| s <= offset)
     }
 
+    /// Returns the coalesced `(start, end)` extent covering `offset`, if any.
+    pub fn containing_range(&self, offset: u64) -> Option<(u64, u64)> {
+        let i = self.ranges.partition_point(|&(_, e)| e <= offset);
+        self.ranges.get(i).copied().filter(|&(s, _)| s <= offset)
+    }
+
+    /// Returns the first coalesced `(start, end)` extent with `end > offset`, if any.
+    pub fn next_range_from(&self, offset: u64) -> Option<(u64, u64)> {
+        let i = self.ranges.partition_point(|&(_, e)| e <= offset);
+        self.ranges.get(i).copied()
+    }
+
     /// Number of bytes of `[offset, offset + len)` covered by known extents.
     pub fn overlap_bytes(&self, offset: u64, len: u64) -> u64 {
         let end = offset.saturating_add(len);

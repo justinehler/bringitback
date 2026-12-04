@@ -752,3 +752,64 @@ fn plain_sqlite(path: &Path) {
     page.resize(4096, 0);
     std::fs::write(path, page).unwrap();
 }
+
+#[test]
+fn deep_scan_emits_live_entries_before_carving_and_skips_live_extents() {
+    let CarveFixture {
+        image,
+        live_at,
+        png_at,
+        pdf_at,
+        ..
+    } = carve_fixture();
+    let tmp = tempfile::tempdir().unwrap();
+    let img = write_image(tmp.path(), "ordered.img", &image);
+    let source = Source::open(&img).unwrap();
+    let mut session = ScanSession::create(tmp.path().join("ordered.bibscan")).unwrap();
+    let mut config = cfg(ScanMode::FullWithCarve);
+    config.skip_live_extents = true;
+    let (summary, events) = scan(&source, &config, &mut session);
+    assert_eq!(summary.status, ScanStatus::Completed, "{:?}", summary.error);
+
+    let first_entries_idx = events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::EntriesBatch(b) if !b.is_empty()))
+        .expect("live entries must be emitted");
+    let first_orphan_sweep_idx = events.iter().position(|e| {
+        matches!(e, EngineEvent::PhaseChanged { phase } if phase.contains("scanning container blocks"))
+    });
+    let first_carve_idx = events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::Progress(p) if p.phase == "carving"))
+        .expect("carving progress must be emitted");
+
+    if let Some(sweep_idx) = first_orphan_sweep_idx {
+        assert!(
+            first_entries_idx < sweep_idx,
+            "live tree & folders must be emitted before container block carving begins"
+        );
+    }
+    assert!(
+        first_entries_idx < first_carve_idx,
+        "metadata phase must emit entries before signature carving begins"
+    );
+
+    let carved = session
+        .query_entries(&SessionFilter {
+            source: Some(EntrySource::RawCarved),
+            kind: Some(EntryKind::File),
+            ..SessionFilter::default()
+        })
+        .unwrap();
+    let offsets: Vec<u64> = carved
+        .entries
+        .iter()
+        .filter_map(|e| e.carved.as_ref().map(|c| c.offset))
+        .collect();
+    assert!(
+        !offsets.contains(&live_at),
+        "live file extent should be skipped during raw carving when skip_live_extents is true"
+    );
+    assert!(offsets.contains(&png_at), "lost PNG should still be carved");
+    assert!(offsets.contains(&pdf_at), "lost PDF should still be carved");
+}

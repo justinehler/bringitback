@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut } from "lucide-react";
+import { ChevronLeft, ChevronRight, Maximize2, ZoomIn, ZoomOut } from "lucide-react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import type { PreviewPayload } from "@/api/bridge";
-import { IconButton, Spinner } from "@/components/ui";
+import { IconButton, Spinner, cx } from "@/components/ui";
 
 type PdfPayload = Extract<PreviewPayload, { kind: "pdf" }>;
 
@@ -23,13 +23,35 @@ function loadPdfJs() {
 }
 
 /** Renders PDF pages with pdf.js (WebKit on macOS/Linux has no built-in PDF viewer inside a webview). */
-export function PdfPreview({ p }: { p: PdfPayload }) {
+export function PdfPreview({ p, fullViewport = false }: { p: PdfPayload; fullViewport?: boolean }) {
   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(1);
+  const [wrapWidth, setWrapWidth] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+
+  // Re-render crisply whenever the user resizes the preview pane or pop-out window.
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const sync = () => {
+      const w = Math.floor(el.clientWidth);
+      if (w > 0) setWrapWidth((prev) => (Math.abs(prev - w) >= 6 ? w : prev));
+    };
+    sync();
+    const ro = new ResizeObserver(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(sync, 70);
+    });
+    ro.observe(el);
+    return () => {
+      if (timer) clearTimeout(timer);
+      ro.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -85,7 +107,8 @@ export function PdfPreview({ p }: { p: PdfPayload }) {
         }
         const base = pg.getViewport({ scale: 1 });
         if (base.width <= 0 || base.height <= 0) return;
-        const width = Math.max(120, wrapRef.current.clientWidth - 24) * zoom;
+        const measured = wrapWidth > 0 ? wrapWidth : wrapRef.current.clientWidth;
+        const width = Math.max(120, measured - 24) * zoom;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         let scale = (width / base.width) * dpr;
         // Cap canvas backing store to ~16 MB so giant blueprints or zoomed pages never OOM.
@@ -114,13 +137,19 @@ export function PdfPreview({ p }: { p: PdfPayload }) {
       task?.cancel();
       activePage?.cleanup();
     };
-  }, [doc, page, zoom]);
+  }, [doc, page, zoom, wrapWidth]);
 
   const pages = doc?.numPages ?? p.pageCount ?? 0;
 
   return (
-    <div className="overflow-hidden rounded-[9px] border border-line">
-      <div ref={wrapRef} className="scroll-quiet flex max-h-[460px] min-h-[220px] justify-center overflow-auto bg-sunken p-3">
+    <div className={cx("flex flex-col overflow-hidden rounded-[9px] border border-line", fullViewport && "min-h-0 flex-1")}>
+      <div
+        ref={wrapRef}
+        className={cx(
+          "scroll-quiet flex items-start justify-center overflow-auto bg-sunken p-3",
+          fullViewport ? "min-h-0 flex-1" : "max-h-[65vh] min-h-[220px]",
+        )}
+      >
         {error ? (
           <div className="self-center px-4 text-center text-[12.5px] text-muted">This PDF couldn't be rendered. It may be damaged; recovering it is still worth trying. ({error})</div>
         ) : !doc ? (
@@ -130,7 +159,7 @@ export function PdfPreview({ p }: { p: PdfPayload }) {
         ) : null}
         <canvas ref={canvasRef} className={doc && !error ? "block shrink-0 rounded-[2px] bg-white shadow-[0_1px_4px_rgba(0,0,0,0.25)]" : "hidden"} />
       </div>
-      <div className="flex items-center gap-1 border-t border-line bg-sunken/60 px-1.5 py-1">
+      <div className="flex shrink-0 items-center gap-1 border-t border-line bg-sunken/60 px-1.5 py-1">
         <IconButton size="sm" label="Previous page" disabled={page <= 1} onClick={() => setPage(page - 1)}>
           <ChevronLeft size={14} />
         </IconButton>
@@ -138,12 +167,16 @@ export function PdfPreview({ p }: { p: PdfPayload }) {
         <IconButton size="sm" label="Next page" disabled={page >= pages} onClick={() => setPage(page + 1)}>
           <ChevronRight size={14} />
         </IconButton>
-        <span className="flex-1" />
-        <IconButton size="sm" label="Zoom out" disabled={zoom <= 1} onClick={() => setZoom(Math.max(1, zoom - 0.5))}>
+        <div className="flex-1" />
+        <span className="tnum w-10 text-right font-mono text-[11px] text-muted">{Math.round(zoom * 100)}%</span>
+        <IconButton size="sm" label="Zoom out" disabled={!doc || zoom <= 0.5} onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}>
           <ZoomOut size={14} />
         </IconButton>
-        <IconButton size="sm" label="Zoom in" disabled={zoom >= 3} onClick={() => setZoom(Math.min(3, zoom + 0.5))}>
+        <IconButton size="sm" label="Zoom in" disabled={!doc || zoom >= 3} onClick={() => setZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}>
           <ZoomIn size={14} />
+        </IconButton>
+        <IconButton size="sm" label="Fit to width" disabled={!doc || zoom === 1} onClick={() => setZoom(1)}>
+          <Maximize2 size={13} />
         </IconButton>
       </div>
     </div>

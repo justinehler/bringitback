@@ -666,3 +666,71 @@ fn unreadable_regions_are_skipped_not_fatal() {
     assert_eq!(summary.unreadable_bytes, 8192);
     assert!(summary.files_found as usize >= expected.len() - 2);
 }
+
+#[test]
+fn aligned_carve_issues_block_aligned_reads_and_skips_live_extents() {
+    use bib_carver::ReadAt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingReader {
+        data: Vec<u8>,
+        unaligned_reads: AtomicUsize,
+        skipped_region_reads: AtomicUsize,
+        skip_range: (u64, u64),
+    }
+    impl ReadAt for RecordingReader {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let end = offset + buf.len() as u64;
+            if offset & 4095 != 0 || (buf.len() & 4095 != 0 && end != self.len()) {
+                self.unaligned_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            if offset < self.skip_range.1 && end > self.skip_range.0 {
+                self.skipped_region_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            self.data.as_slice().read_at(offset, buf)
+        }
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
+    let (disk, expected) = build(23);
+    assert!(expected.len() >= 4);
+    // Mark the first 2 payloads' aligned block region as skipped (live file data).
+    let skip_start = expected[0].offset;
+    let skip_end = (expected[1].offset + expected[1].len).div_ceil(4096) * 4096;
+    let reader = RecordingReader {
+        data: disk,
+        unaligned_reads: AtomicUsize::new(0),
+        skipped_region_reads: AtomicUsize::new(0),
+        skip_range: (skip_start, skip_end),
+    };
+    let skip_idx = Arc::new(ExtentIndex::new([ExtentRange::new(
+        skip_start,
+        skip_end - skip_start,
+    )]));
+    let config = CarveConfig {
+        block_size: 4096,
+        read_chunk_size: 64 * 1024,
+        skip_extents: Some(skip_idx),
+        ..CarveConfig::default()
+    };
+    let found = Carver::new().carve(&reader, &config).unwrap();
+    assert_eq!(
+        reader.unaligned_reads.load(Ordering::Relaxed),
+        0,
+        "every block-aligned carver read must stay block-aligned"
+    );
+    assert_eq!(
+        reader.skipped_region_reads.load(Ordering::Relaxed),
+        0,
+        "skipped live extents must not be read from disk"
+    );
+    assert!(
+        found
+            .iter()
+            .all(|h| h.offset >= skip_end || h.offset < skip_start)
+    );
+    assert!(found.len() >= expected.len() - 2);
+}

@@ -13,9 +13,9 @@ use memchr::memmem;
 use crate::reader::{ReadAt, read_best_effort};
 
 /// Size of the read-ahead window and of scanning views.
-pub(crate) const WINDOW_SIZE: usize = 256 * 1024;
+pub(crate) const WINDOW_SIZE: usize = 1024 * 1024;
 /// Smallest window refill, so small structured reads still read ahead.
-const MIN_REFILL: usize = 64 * 1024;
+const MIN_REFILL: usize = 256 * 1024;
 /// A view served from the scan chunk must offer at least this many bytes (or
 /// the full request); shorter chunk tails are re-served from the window so
 /// scanning views do not become pathologically small.
@@ -133,16 +133,23 @@ impl<'a> Src<'a> {
     }
 
     fn refill(&mut self, abs: u64, want: usize) {
-        let size = want.clamp(MIN_REFILL, WINDOW_SIZE);
-        let size = (size as u64).min(self.dev_len.saturating_sub(abs)) as usize;
-        let mut got = read_best_effort(self.reader, abs, &mut self.win.buf[..size]);
+        // Align refill reads down to the device block boundary so raw devices (/dev/rdisk,
+        // Windows PhysicalDrive) never take the unaligned bounce-buffer path.
+        let align = self.block_size.clamp(1, 65_536);
+        let base = abs - (abs % align);
+        let lead = (abs - base) as usize;
+        let need = lead.saturating_add(want);
+        let size = need.clamp(MIN_REFILL, WINDOW_SIZE);
+        let size = ((size as u64).div_ceil(align) * align).min(WINDOW_SIZE as u64);
+        let size = size.min(self.dev_len.saturating_sub(base)) as usize;
+        let mut got = read_best_effort(self.reader, base, &mut self.win.buf[..size]);
         // A failed large read may hide readable data before a bad sector:
         // retry in small pieces up to the first failure.
         while got < size {
             let n = (size - got).min(4096);
             let g = read_best_effort(
                 self.reader,
-                abs + got as u64,
+                base + got as u64,
                 &mut self.win.buf[got..got + n],
             );
             got += g;
@@ -150,7 +157,7 @@ impl<'a> Src<'a> {
                 break;
             }
         }
-        self.win.base = abs;
+        self.win.base = base;
         self.win.len = got;
     }
 

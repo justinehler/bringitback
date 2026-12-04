@@ -48,6 +48,8 @@ pub fn run() {
             commands::get_entries,
             commands::get_entries_page,
             commands::set_checkpoint,
+            commands::get_entry,
+            commands::open_preview_window,
             commands::get_preview,
             commands::get_history,
             commands::get_extents,

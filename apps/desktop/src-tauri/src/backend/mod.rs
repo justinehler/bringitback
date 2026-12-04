@@ -13,10 +13,10 @@
 pub mod convert;
 pub mod media;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -109,10 +109,94 @@ struct OpenedImage {
     info: SourceInfo,
 }
 
+/// Sliding window length for smoothed scan throughput & ETA.
+const RATE_WINDOW: Duration = Duration::from_secs(15);
+/// Smallest interval between rate samples appended to the sliding window.
+const RATE_SAMPLE_STEP: Duration = Duration::from_millis(250);
+/// Files up to this size are cached in RAM when previewed so `bib-preview://` serves
+/// them instantly without going back to a busy disk a second time.
+const PREVIEW_CACHE_MAX_BYTES: u64 = 4 << 20;
+const PREVIEW_CACHE_MAX_ENTRIES: usize = 8;
+
+/// Cooperative priority gate so interactive disk I/O (previews, hex view, recovery)
+/// takes precedence over background scan sweeps instead of queuing behind multi-megabyte
+/// sequential reads on spinning drives or the single-mutex elevated helper socket.
+#[derive(Default)]
+struct IoPriority {
+    interactive: AtomicUsize,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl IoPriority {
+    fn enter(&self) -> InteractiveGuard<'_> {
+        self.interactive.fetch_add(1, Ordering::AcqRel);
+        InteractiveGuard { gate: self }
+    }
+
+    fn wait_if_interactive(&self) {
+        if self.interactive.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = lock(&self.mu);
+        while self.interactive.load(Ordering::Acquire) > 0 {
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, Duration::from_millis(50))
+                .unwrap_or_else(|p| p.into_inner());
+            g = next;
+        }
+    }
+}
+
+struct InteractiveGuard<'a> {
+    gate: &'a IoPriority,
+}
+
+impl Drop for InteractiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.gate.interactive.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = lock(&self.gate.mu);
+            self.gate.cv.notify_all();
+        }
+    }
+}
+
+/// Wraps a background scan's block device so it yields cleanly between read requests
+/// whenever an interactive preview or recovery operation is reading the drive.
+struct PacedBlockDevice {
+    inner: Arc<dyn BlockDevice>,
+    gate: Arc<IoPriority>,
+}
+
+impl PacedBlockDevice {
+    fn new(inner: Arc<dyn BlockDevice>, gate: Arc<IoPriority>) -> Self {
+        Self { inner, gate }
+    }
+}
+
+impl BlockDevice for PacedBlockDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.gate.wait_if_interactive();
+        self.inner.read_at(offset, buf)
+    }
+
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+}
+
 /// One browsable tree of a scan: the main (merged) results, or one history point.
 struct View {
     xid: Option<u64>,
     path: PathBuf,
+    /// Dedicated SQLite connection for fast metadata/page queries so they never block
+    /// behind a slow disk preview read.
+    session_conn: Mutex<Option<EngineSession>>,
     conn: Mutex<ViewConn>,
 }
 
@@ -120,8 +204,8 @@ enum ViewConn {
     Closed,
     /// Source reopened and filesystem mounted: previews, hex and export work.
     Ctx(Box<RecoveryContext>),
-    /// Only the session could be opened (source missing, nothing scanned yet...).
-    Session(Box<EngineSession>, String),
+    /// Source could not be opened (missing drive, nothing scanned yet...).
+    Unavailable(String),
 }
 
 impl View {
@@ -129,6 +213,7 @@ impl View {
         Self {
             xid,
             path,
+            session_conn: Mutex::new(None),
             conn: Mutex::new(ViewConn::Closed),
         }
     }
@@ -142,7 +227,7 @@ impl View {
     ) -> BridgeResult<()> {
         let retry = match conn {
             ViewConn::Closed => true,
-            ViewConn::Session(..) => want_ctx,
+            ViewConn::Unavailable(..) => want_ctx,
             ViewConn::Ctx(_) => false,
         };
         if !retry {
@@ -151,23 +236,24 @@ impl View {
         let session = EngineSession::open(&self.path)?;
         *conn = match open_recovery_ctx(b, session, creds) {
             Ok(ctx) => ViewConn::Ctx(Box::new(ctx)),
-            Err(e) => ViewConn::Session(Box::new(EngineSession::open(&self.path)?), e.to_string()),
+            Err(e) => ViewConn::Unavailable(e.to_string()),
         };
         Ok(())
     }
 
     fn with_session<T>(
         &self,
-        b: &Inner,
-        creds: Option<&UnlockCredentials>,
+        _b: &Inner,
+        _creds: Option<&UnlockCredentials>,
         f: impl FnOnce(&EngineSession) -> BridgeResult<T>,
     ) -> BridgeResult<T> {
-        let mut conn = lock(&self.conn);
-        self.open(b, creds, &mut conn, false)?;
-        match &*conn {
-            ViewConn::Ctx(ctx) => f(ctx.session()),
-            ViewConn::Session(s, _) => f(s),
-            ViewConn::Closed => Err(BridgeError::NotFound("The scan session is closed.".into())),
+        let mut guard = lock(&self.session_conn);
+        if guard.is_none() {
+            *guard = Some(EngineSession::open(&self.path)?);
+        }
+        match guard.as_ref() {
+            Some(s) => f(s),
+            None => Err(BridgeError::NotFound("The scan session is closed.".into())),
         }
     }
 
@@ -181,7 +267,7 @@ impl View {
         self.open(b, creds, &mut conn, true)?;
         match &*conn {
             ViewConn::Ctx(ctx) => f(ctx),
-            ViewConn::Session(_, why) => Err(BridgeError::Unsupported(format!(
+            ViewConn::Unavailable(why) => Err(BridgeError::Unsupported(format!(
                 "The scanned drive can't be read right now: {why}"
             ))),
             ViewConn::Closed => Err(BridgeError::NotFound("The scan session is closed.".into())),
@@ -190,6 +276,7 @@ impl View {
 
     /// Drops the connections so the next access reopens them (after an unlock).
     fn reset(&self) {
+        *lock(&self.session_conn) = None;
         *lock(&self.conn) = ViewConn::Closed;
     }
 }
@@ -204,7 +291,7 @@ struct Live {
     eta: Option<f64>,
     started_ms: i64,
     finished_ms: Option<i64>,
-    sample: Option<(Instant, u64)>,
+    rate_samples: VecDeque<(Instant, u64)>,
     last_emit: Option<Instant>,
     fs: FilesystemKind,
     vol: Option<VolumeCtx>,
@@ -233,7 +320,7 @@ impl Live {
             eta: None,
             started_ms: now_ms(),
             finished_ms: None,
-            sample: None,
+            rate_samples: VecDeque::new(),
             last_emit: None,
             fs,
             vol: None,
@@ -251,6 +338,14 @@ impl Live {
         }
     }
 
+    fn reset_rate(&mut self, bytes_done: u64) {
+        self.bytes_done = bytes_done;
+        self.throughput = 0.0;
+        self.eta = None;
+        self.rate_samples.clear();
+        self.rate_samples.push_back((Instant::now(), bytes_done));
+    }
+
     fn bucket(&self, target_offset: u64) -> Option<usize> {
         let total = self.bytes_total.max(1);
         let b =
@@ -261,22 +356,32 @@ impl Live {
     fn set_bytes(&mut self, done: u64) {
         let done = done.min(self.bytes_total.max(done));
         let now = Instant::now();
-        if let Some((t, b)) = self.sample {
-            let dt = now.duration_since(t).as_secs_f64();
-            if dt >= 0.5 {
-                let rate = done.saturating_sub(b) as f64 / dt;
-                self.throughput = if self.throughput > 0.0 {
-                    self.throughput * 0.7 + rate * 0.3
-                } else {
-                    rate
-                };
-                self.sample = Some((now, done));
+        let should_push = self
+            .rate_samples
+            .back()
+            .is_none_or(|(t, _)| now.duration_since(*t) >= RATE_SAMPLE_STEP);
+        if should_push {
+            self.rate_samples.push_back((now, done));
+        }
+        while self.rate_samples.len() > 2 {
+            let Some((oldest_t, _)) = self.rate_samples.front() else {
+                break;
+            };
+            if now.duration_since(*oldest_t) > RATE_WINDOW {
+                self.rate_samples.pop_front();
+            } else {
+                break;
             }
-        } else {
-            self.sample = Some((now, done));
+        }
+        if let Some(&(oldest_t, oldest_b)) = self.rate_samples.front() {
+            let dt = now.duration_since(oldest_t).as_secs_f64();
+            if dt >= 0.75 {
+                let db = done.saturating_sub(oldest_b);
+                self.throughput = db as f64 / dt;
+            }
         }
         self.bytes_done = done;
-        self.eta = (self.throughput > 1.0)
+        self.eta = (self.throughput > 1024.0)
             .then(|| self.bytes_total.saturating_sub(done) as f64 / self.throughput);
     }
 
@@ -484,6 +589,11 @@ struct Inner {
     /// Small LRU of extracted camera RAW embedded JPEG previews so `get_preview` +
     /// `bib-preview://` don't extract the same 16 MiB RAW file twice.
     raw_thumb_cache: Mutex<Vec<RawThumbEntry>>,
+    /// Small LRU of recently previewed small files (<= 4 MiB) so `bib-preview://`
+    /// serves them straight from RAM instead of re-reading a busy disk.
+    preview_bytes_cache: Mutex<Vec<RawThumbEntry>>,
+    /// Priority gate so interactive previews and recovery preempt background scan reads.
+    io_priority: Arc<IoPriority>,
     seq: AtomicU64,
     job_delay: Duration,
 }
@@ -720,6 +830,8 @@ impl Backend {
                 sessions: Mutex::new(HashMap::new()),
                 jobs: Mutex::new(HashMap::new()),
                 raw_thumb_cache: Mutex::new(Vec::new()),
+                preview_bytes_cache: Mutex::new(Vec::new()),
+                io_priority: Arc::new(IoPriority::default()),
                 seq: AtomicU64::new(1),
                 job_delay: Duration::from_millis(400),
             }),
@@ -751,6 +863,7 @@ impl Backend {
                 v.reset();
             }
             lock(&self.inner.raw_thumb_cache).retain(|((sid, _), _)| sid != session_id);
+            lock(&self.inner.preview_bytes_cache).retain(|((sid, _), _)| sid != session_id);
         }
         Ok(())
     }
@@ -1117,7 +1230,8 @@ impl Backend {
             let mut live = lock(&h.live);
             live.state = ScanState::Running;
             live.finished_ms = None;
-            live.sample = None;
+            let done = live.bytes_done;
+            live.reset_rate(done);
         }
         self.emit_progress(h, true);
         let result = self.scan_pass(h, &stop);
@@ -1145,15 +1259,24 @@ impl Backend {
 
     /// One run of the engine scanner over the main session.
     fn scan_pass(&self, h: &Arc<ScanHandle>, stop: &Arc<AtomicBool>) -> BridgeResult<ScanStatus> {
-        let source = self.open_source(&h.source_path)?;
+        // Wrap the background scan's block device so interactive previews and recovery
+        // preempt sequential scan sweeps cleanly instead of queuing behind them.
+        let gate = Arc::clone(&self.inner.io_priority);
+        let source = self
+            .open_source(&h.source_path)?
+            .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate)));
         // Discover history points (checkpoints/snapshots/journal) in the background so
         // clicking Scan returns immediately without blocking the UI thread.
         if lock(&h.live).history.is_empty() {
-            let part = match h.target {
-                TargetChoice::Partition(n) => Some(n),
-                TargetChoice::WholeDevice | TargetChoice::Auto => None,
+            let target = match h.target {
+                TargetChoice::Partition(n) => source.target(Some(n)).ok(),
+                TargetChoice::WholeDevice => source.target(None).ok(),
+                TargetChoice::Auto => source
+                    .auto_target(&self.inner.registry)
+                    .ok()
+                    .map(|(t, _)| t),
             };
-            if let Ok(target) = source.target(part) {
+            if let Some(target) = target {
                 let history: Vec<EngineHistory> = self
                     .inner
                     .registry
@@ -1186,6 +1309,7 @@ impl Backend {
             history_id: None,
             stop_flag: Arc::clone(stop),
             carve_text: false,
+            skip_live_extents: true,
             ..ScanConfig::default()
         };
         let scanner = Scanner::new(self.inner.registry.clone());
@@ -1238,28 +1362,39 @@ impl Backend {
             EngineEvent::PhaseChanged { phase } => {
                 {
                     let mut live = lock(&h.live);
-                    live.phase = phase_key(&phase);
+                    let next_key = phase_key(&phase);
+                    if next_key != live.phase {
+                        live.phase = next_key;
+                        // Reset byte/rate tracking when starting a new block-sweep phase
+                        // so elapsed time from an earlier phase does not skew MB/s or ETA.
+                        if matches!(next_key, PhaseKey::Carving | PhaseKey::Metadata)
+                            && phase.contains("scanning")
+                        {
+                            live.reset_rate(0);
+                        }
+                    }
                     live.phase_label = capitalize(&phase);
                 }
-                self.emit_progress(h, false);
+                self.emit_progress(h, true);
             }
             EngineEvent::Progress(p) => {
                 {
                     let mut live = lock(&h.live);
                     let carving = p.phase == "carving";
-                    if carving || !h.engine_mode.carves() {
-                        let done = if carving || p.bytes_total == 0 {
-                            p.bytes_done
-                        } else {
-                            let f = p.bytes_done as f64 / p.bytes_total as f64;
-                            (f.clamp(0.0, 1.0) * live.bytes_total as f64) as u64
-                        };
-                        let prev = live.bytes_done;
-                        live.set_bytes(done.max(prev));
-                    }
-                    if carving && live.phase != PhaseKey::Carving && h.engine_mode.carves() {
+                    if carving && live.phase != PhaseKey::Carving {
                         live.phase = PhaseKey::Carving;
                         live.phase_label = "Searching free space for files by signature".into();
+                        live.reset_rate(p.bytes_done);
+                    }
+                    if carving {
+                        let prev = live.bytes_done;
+                        live.set_bytes(p.bytes_done.max(prev));
+                    } else if p.bytes_total > 0 {
+                        // A byte-tracked metadata sweep (e.g. APFS orphaned metadata).
+                        let f = p.bytes_done as f64 / p.bytes_total as f64;
+                        let done = (f.clamp(0.0, 1.0) * live.bytes_total as f64) as u64;
+                        let prev = live.bytes_done;
+                        live.set_bytes(done.max(prev));
                     }
                 }
                 self.emit_progress(h, false);
@@ -1933,6 +2068,46 @@ impl Backend {
         Ok((h, view, id))
     }
 
+    /// Returns a single entry by id (used by pop-out preview windows).
+    pub fn get_entry(&self, session_id: &str, entry_id: &str) -> BridgeResult<FsEntry> {
+        let (h, view, id) = self.entry_view(session_id, entry_id)?;
+        let (e, d) = self.details(&h, &view, id)?;
+        let vol = self.view_vol(&h, &view);
+        let parent = e
+            .parent_id
+            .and_then(|p| lock(&h.live).inode_of.get(&p).copied())
+            .unwrap_or(0);
+        Ok(fs_entry(&e, &d, vol, view.xid, parent))
+    }
+
+    fn cached_preview_slice(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        offset: u64,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        let cache = lock(&self.inner.preview_bytes_cache);
+        let (_, bytes) = cache
+            .iter()
+            .find(|((s, e), _)| s == session_id && e == entry_id)?;
+        let start = usize::try_from(offset).ok()?;
+        if start >= bytes.len() {
+            return Some(Vec::new());
+        }
+        let end = start.saturating_add(len).min(bytes.len());
+        bytes.get(start..end).map(|s| s.to_vec())
+    }
+
+    fn cache_preview_bytes(&self, session_id: &str, entry_id: &str, bytes: Vec<u8>) {
+        let mut cache = lock(&self.inner.preview_bytes_cache);
+        cache.retain(|((s, e), _)| !(s == session_id && e == entry_id));
+        if cache.len() >= PREVIEW_CACHE_MAX_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(((session_id.to_string(), entry_id.to_string()), bytes));
+    }
+
     /// Reads up to `len` bytes of an entry at `offset` (previews, the preview protocol).
     pub fn read_entry(
         &self,
@@ -1941,6 +2116,10 @@ impl Backend {
         offset: u64,
         len: usize,
     ) -> BridgeResult<Vec<u8>> {
+        if let Some(hit) = self.cached_preview_slice(session_id, entry_id, offset, len) {
+            return Ok(hit);
+        }
+        let _io = self.inner.io_priority.enter();
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
         let creds = h.creds();
         view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
@@ -1990,6 +2169,7 @@ impl Backend {
                 return Ok(Some(bytes.clone()));
             }
         }
+        let _io = self.inner.io_priority.enter();
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
         let creds = h.creds();
         let extracted = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
@@ -2037,10 +2217,15 @@ impl Backend {
         let ext = entry.extension.clone();
         let kind = preview_kind(entry.kind, ext.as_deref());
         let is_running = lock(&h.live).state == ScanState::Running;
+        let _io = self.inner.io_priority.enter();
         let res = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
             let status = match ctx.session().content_status(id)? {
                 Some(s) => s,
-                None if !entry.deleted && is_running => EngineContentStatus::Verified,
+                // Live files and signature-carved hits already passed header checks; avoid
+                // an extra disk seek/read before reading the preview bytes.
+                None if (!entry.deleted && is_running) || entry.carved.is_some() => {
+                    EngineContentStatus::Verified
+                }
                 None => {
                     let s = verify_entry_content(ctx, &entry);
                     // Best-effort write: never block or fail a live preview if the
@@ -2129,7 +2314,17 @@ impl Backend {
                         ),
                     };
                 }
-                let h = head(256 * 1024);
+                // For small raster images (<= 4 MiB), read the whole file once and cache it
+                // in RAM so `bib-preview://` serves `<img>` in <1ms without re-reading the disk.
+                let h = if e.size <= PREVIEW_CACHE_MAX_BYTES {
+                    let full = head(e.size);
+                    if !full.is_empty() && full.len() as u64 == e.size {
+                        self.cache_preview_bytes(session_id, entry_id, full.clone());
+                    }
+                    full
+                } else {
+                    head(256 * 1024)
+                };
                 let parsed = media::image_info(&h);
                 // If the header failed verification AND we don't recognize any raster image
                 // signature in the first 256 KiB, fall back cleanly instead of sending
@@ -2490,6 +2685,7 @@ impl Backend {
                 .find(|x| offset >= x.logical_offset && offset < x.logical_end())
                 .and_then(|x| Some(x.phys_offset? + (offset - x.logical_offset))),
         };
+        let _io = self.inner.io_priority.enter();
         let creds = h.creds();
         let bytes = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
             match ctx.read_entry_range(id, offset, len) {
@@ -2596,10 +2792,15 @@ impl Backend {
             h.view_for(x)?;
             groups.entry(x).or_default().push(n);
         }
-        // Refuse the source disk before anything starts.
-        let source = self.open_source(&h.source_path)?;
-        bib_engine::check_destination(&source, &dest, false)?;
-        drop(source);
+        // Refuse the source disk before anything starts, and hand the already-opened
+        // source to the recovery worker so it starts copying immediately without
+        // re-opening the device or re-parsing the partition table.
+        let source = {
+            let _io = self.inner.io_priority.enter();
+            let s = self.open_source(&h.source_path)?;
+            bib_engine::check_destination(&s, &dest, false)?;
+            s
+        };
         let job = self.next_id("recovery");
         let stop = Arc::new(AtomicBool::new(false));
         lock(&self.inner.jobs).insert(job.clone(), Arc::clone(&stop));
@@ -2609,7 +2810,7 @@ impl Backend {
             .name(format!("bib-{job}"))
             .spawn(move || {
                 std::thread::sleep(me.inner.job_delay);
-                me.run_recovery(&job_id, &h, &plan, groups, &stop);
+                me.run_recovery(&job_id, &h, &plan, groups, source, &stop);
                 lock(&me.inner.jobs).remove(&job_id);
             })
             .map_err(BridgeError::Io)?;
@@ -2622,8 +2823,11 @@ impl Backend {
         h: &Arc<ScanHandle>,
         plan: &RecoveryPlan,
         groups: BTreeMap<Option<u64>, Vec<i64>>,
+        first_source: Source,
         stop: &Arc<AtomicBool>,
     ) {
+        let _io = self.inner.io_priority.enter();
+        let mut reuse_source = Some(first_source);
         let mut p = RecoveryProgress {
             job_id: job.to_string(),
             state: JobState::Running,
@@ -2658,8 +2862,15 @@ impl Backend {
             };
             let ctx = match EngineSession::open(&view.path)
                 .map_err(BridgeError::from)
-                .and_then(|s| open_recovery_ctx(&self.inner, s, creds.as_ref()))
-            {
+                .and_then(|s| match reuse_source.take() {
+                    Some(src) => Ok(RecoveryContext::with_source(
+                        &self.inner.registry,
+                        s,
+                        src,
+                        creds.as_ref(),
+                    )?),
+                    None => open_recovery_ctx(&self.inner, s, creds.as_ref()),
+                }) {
                 Ok(c) => c,
                 Err(e) => {
                     p.failed.push(FailedFile {

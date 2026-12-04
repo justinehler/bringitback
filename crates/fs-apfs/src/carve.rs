@@ -40,10 +40,10 @@ use crate::util::{u16_at, u32_at, u64_at};
 const MIN_TIME_NS: u64 = 946_684_800_000_000_000;
 /// Latest plausible APFS timestamp (2100-01-01).
 const MAX_TIME_NS: u64 = 4_102_444_800_000_000_000;
-/// Blocks read per device request.
-const CHUNK_BLOCKS: u64 = 256;
-/// Chunks between progress callbacks.
-const PROGRESS_EVERY: u64 = 16;
+/// Blocks read per device request (8 MiB at 4 KiB blocks).
+const CHUNK_BLOCKS: u64 = 2048;
+/// Chunks between progress callbacks (16 MiB at 4 KiB blocks).
+const PROGRESS_EVERY: u64 = 2;
 
 /// What to scan.
 pub struct CarveOptions<'a> {
@@ -174,43 +174,40 @@ pub fn carve(
     opts: &CarveOptions<'_>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<CarveResult> {
+    carve_with_skip(dev, block_size, opts, &[], progress)
+}
+
+/// Scans container blocks for orphaned metadata while skipping half-open `[start, end)`
+/// block ranges in `skip_blocks` (sorted and disjoint, e.g. live file data extents).
+/// Unreadable blocks are counted and skipped; the result is partial (with `cancelled`
+/// set) when `should_stop` fires.
+pub fn carve_with_skip(
+    dev: &dyn BlockDevice,
+    block_size: u32,
+    opts: &CarveOptions<'_>,
+    skip_blocks: &[(u64, u64)],
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<CarveResult> {
     let bs = block_size as usize;
     let bs64 = u64::from(block_size);
     let units_per_block = bs64 / XTS_UNIT as u64;
-    let total_blocks = opts
-        .block_count
-        .min(dev.len() / bs64.max(1))
-        .saturating_sub(opts.first_block.min(dev.len() / bs64.max(1)));
+    let dev_blocks = dev.len() / bs64.max(1);
+    let start_block = opts.first_block.min(dev_blocks);
+    let end_block = start_block.saturating_add(opts.block_count).min(dev_blocks);
+    let total_blocks = end_block.saturating_sub(start_block);
     let mut res = CarveResult::default();
-    let mut buf = vec![0u8; bs * CHUNK_BLOCKS as usize];
-    let mut done = 0u64;
-    while done < total_blocks {
-        if (opts.should_stop)() {
-            res.cancelled = true;
-            break;
-        }
-        let n = (total_blocks - done).min(CHUNK_BLOCKS);
-        let first = opts.first_block + done;
-        let chunk = buf.get_mut(..n as usize * bs).unwrap_or_default();
-        let ok = first
-            .checked_mul(bs64)
-            .is_some_and(|off| dev.read_exact_at(off, chunk).is_ok());
-        if !ok {
-            // Fall back to single blocks so one bad sector does not hide its neighbours.
-            for (i, b) in chunk.chunks_exact_mut(bs).enumerate() {
-                let off = (first + i as u64).saturating_mul(bs64);
-                if dev.read_exact_at(off, b).is_err() {
-                    b.fill(0);
-                    res.unreadable_blocks += 1;
-                }
-            }
-        }
+    if total_blocks == 0 {
+        progress(0, 0);
+        return Ok(res);
+    }
+
+    let process_chunk = |res: &mut CarveResult, first: u64, chunk: &[u8]| {
         for (i, block) in chunk.chunks_exact(bs).enumerate() {
             let paddr = first + i as u64;
             if let Some(kind) = classify(block) {
                 if verify_block_checksum(block) {
                     let live = opts.live_nodes.contains(&paddr);
-                    take(&mut res, kind, block.to_vec(), paddr, None, live);
+                    take(res, kind, block.to_vec(), paddr, None, live);
                     continue;
                 }
             }
@@ -240,18 +237,184 @@ pub fn carve(
                     && verify_block_checksum(&plain)
                 {
                     let live = opts.live_nodes.contains(&paddr);
-                    take(&mut res, Candidate::FsNode, plain, paddr, Some(ki), live);
+                    take(res, Candidate::FsNode, plain, paddr, Some(ki), live);
                     break;
                 }
             }
         }
-        done += n;
-        res.blocks_scanned = done;
-        if (done / CHUNK_BLOCKS).is_multiple_of(PROGRESS_EVERY) || done == total_blocks {
-            progress(done, total_blocks);
+    };
+
+    let read_blocks = |first: u64, n: u64, buf: &mut [u8]| -> u64 {
+        let mut unreadable = 0u64;
+        let ok = first
+            .checked_mul(bs64)
+            .is_some_and(|off| dev.read_exact_at(off, buf).is_ok());
+        if !ok {
+            // Fall back to single blocks so one bad sector does not hide its neighbours.
+            for (i, b) in buf.chunks_exact_mut(bs).enumerate() {
+                let off = (first + i as u64).saturating_mul(bs64);
+                if dev.read_exact_at(off, b).is_err() {
+                    b.fill(0);
+                    unreadable += 1;
+                }
+            }
         }
+        let _ = n;
+        unreadable
+    };
+
+    // Double-buffered read-ahead on multi-chunk containers keeps sequential disk throughput
+    // pinned near hardware line rate while the CPU classifies and checksums the previous chunk.
+    let use_readahead = total_blocks > CHUNK_BLOCKS * 2;
+    if !use_readahead {
+        let mut buf = vec![0u8; bs * CHUNK_BLOCKS as usize];
+        let mut cursor = start_block;
+        let mut skip_idx = 0usize;
+        let mut chunks_seen = 0u64;
+        while cursor < end_block {
+            if (opts.should_stop)() {
+                res.cancelled = true;
+                break;
+            }
+            let Some((first, n)) =
+                next_unskipped_run(cursor, end_block, skip_blocks, &mut skip_idx, CHUNK_BLOCKS)
+            else {
+                break;
+            };
+            let byte_len = n as usize * bs;
+            let chunk = buf.get_mut(..byte_len).unwrap_or_default();
+            res.unreadable_blocks += read_blocks(first, n, chunk);
+            process_chunk(&mut res, first, chunk);
+            cursor = first + n;
+            let done = cursor.saturating_sub(start_block);
+            res.blocks_scanned = done;
+            chunks_seen += 1;
+            if chunks_seen.is_multiple_of(PROGRESS_EVERY) || cursor >= end_block {
+                progress(done, total_blocks);
+            }
+        }
+        if res.blocks_scanned < total_blocks && !res.cancelled {
+            res.blocks_scanned = total_blocks;
+            progress(total_blocks, total_blocks);
+        }
+        return Ok(res);
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::sync_channel;
+
+    struct ReadChunk {
+        first: u64,
+        n: u64,
+        unreadable: u64,
+        buf: Vec<u8>,
+    }
+
+    let stop = AtomicBool::new(false);
+    let stop_ref = &stop;
+    let (data_tx, data_rx) = sync_channel::<ReadChunk>(1);
+    let (recycle_tx, recycle_rx) = sync_channel::<Vec<u8>>(2);
+    let _ = recycle_tx.send(vec![0u8; bs * CHUNK_BLOCKS as usize]);
+    let _ = recycle_tx.send(vec![0u8; bs * CHUNK_BLOCKS as usize]);
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut cursor = start_block;
+            let mut skip_idx = 0usize;
+            while cursor < end_block && !stop_ref.load(Ordering::Relaxed) {
+                let Some((first, n)) =
+                    next_unskipped_run(cursor, end_block, skip_blocks, &mut skip_idx, CHUNK_BLOCKS)
+                else {
+                    break;
+                };
+                let Ok(mut buf) = recycle_rx.recv() else {
+                    break;
+                };
+                if stop_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                let byte_len = n as usize * bs;
+                let chunk = buf.get_mut(..byte_len).unwrap_or_default();
+                let unreadable = read_blocks(first, n, chunk);
+                cursor = first + n;
+                if data_tx
+                    .send(ReadChunk {
+                        first,
+                        n,
+                        unreadable,
+                        buf,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut chunks_seen = 0u64;
+        for item in data_rx {
+            if (opts.should_stop)() {
+                stop.store(true, Ordering::Relaxed);
+                res.cancelled = true;
+                break;
+            }
+            let byte_len = item.n as usize * bs;
+            let chunk = item.buf.get(..byte_len).unwrap_or_default();
+            res.unreadable_blocks += item.unreadable;
+            process_chunk(&mut res, item.first, chunk);
+            let done = (item.first + item.n).saturating_sub(start_block);
+            res.blocks_scanned = done;
+            chunks_seen += 1;
+            if chunks_seen.is_multiple_of(PROGRESS_EVERY) || done >= total_blocks {
+                progress(done, total_blocks);
+            }
+            if (opts.should_stop)() {
+                stop.store(true, Ordering::Relaxed);
+                res.cancelled = true;
+                break;
+            }
+            let _ = recycle_tx.send(item.buf);
+        }
+        stop.store(true, Ordering::Relaxed);
+        drop(recycle_tx);
+    });
+
+    if res.blocks_scanned < total_blocks && !res.cancelled {
+        res.blocks_scanned = total_blocks;
+        progress(total_blocks, total_blocks);
     }
     Ok(res)
+}
+
+/// Returns the next contiguous `[start, start + count)` run of blocks in `[cursor, end)`
+/// that does not overlap any half-open range in `skip` (sorted, disjoint), capped to `max_run`.
+fn next_unskipped_run(
+    mut cursor: u64,
+    end: u64,
+    skip: &[(u64, u64)],
+    skip_idx: &mut usize,
+    max_run: u64,
+) -> Option<(u64, u64)> {
+    while cursor < end {
+        while let Some(&(_, se)) = skip.get(*skip_idx) {
+            if se <= cursor {
+                *skip_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(&(ss, se)) = skip.get(*skip_idx) {
+            if ss <= cursor {
+                cursor = se.min(end);
+                continue;
+            }
+            let run_end = cursor.saturating_add(max_run).min(ss).min(end);
+            return Some((cursor, run_end - cursor));
+        }
+        let run_end = cursor.saturating_add(max_run).min(end);
+        return Some((cursor, run_end - cursor));
+    }
+    None
 }
 
 fn take(

@@ -1,38 +1,112 @@
-import { useEffect, useState } from "react";
-import { ImageOff, Maximize2, ZoomIn, ZoomOut } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ImageOff, Maximize2, RotateCw, ZoomIn, ZoomOut } from "lucide-react";
 import type { PreviewPayload } from "@/api/bridge";
-import { IconButton, Spinner } from "@/components/ui";
+import { IconButton, Spinner, cx } from "@/components/ui";
 import { formatDateTime } from "@/lib/format";
 
 type ImagePayload = Extract<PreviewPayload, { kind: "image" }>;
-const STEPS = [1, 1.5, 2, 3, 4];
+const STEPS = [1, 1.5, 2, 3, 4, 6];
 
-export function ImagePreview({ p }: { p: ImagePayload }) {
+export function ImagePreview({ p, fullViewport = false }: { p: ImagePayload; fullViewport?: boolean }) {
   const [zoom, setZoom] = useState(0);
+  const [rotation, setRotation] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const [dims, setDims] = useState({ w: p.width, h: p.height });
+  const [dragging, setDragging] = useState(false);
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const dragOrigin = useRef({ x: 0, y: 0, left: 0, top: 0 });
 
   useEffect(() => {
     setZoom(0);
+    setRotation(0);
     setLoaded(false);
     setFailed(false);
     setDims({ w: p.width, h: p.height });
   }, [p.url, p.width, p.height]);
 
+  const zoomIn = useCallback(() => setZoom((z) => Math.min(STEPS.length - 1, z + 1)), []);
+  const zoomOut = useCallback(() => setZoom((z) => Math.max(0, z - 1)), []);
+  const resetFit = useCallback(() => setZoom(0), []);
+  const rotate = useCallback(() => setRotation((r) => (r + 90) % 360), []);
+
+  // Keyboard shortcuts when shown in a dedicated preview window.
+  useEffect(() => {
+    if (!fullViewport || failed) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        zoomIn();
+      } else if (e.key === "-") {
+        e.preventDefault();
+        zoomOut();
+      } else if (e.key === "0") {
+        e.preventDefault();
+        resetFit();
+      } else if (e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        rotate();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fullViewport, failed, zoomIn, zoomOut, resetFit, rotate]);
+
   const scale = STEPS[zoom]!;
   const hasDims = dims.w > 0 && dims.h > 0;
   const mp = hasDims ? ((dims.w * dims.h) / 1e6).toFixed(1) : null;
+  const rotated = rotation % 180 !== 0;
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (zoom === 0 || failed || e.button !== 0 || !scrollerRef.current) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragging(true);
+    dragOrigin.current = {
+      x: e.clientX,
+      y: e.clientY,
+      left: scrollerRef.current.scrollLeft,
+      top: scrollerRef.current.scrollTop,
+    };
+  };
+
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragging || !scrollerRef.current) return;
+    scrollerRef.current.scrollLeft = dragOrigin.current.left - (e.clientX - dragOrigin.current.x);
+    scrollerRef.current.scrollTop = dragOrigin.current.top - (e.clientY - dragOrigin.current.y);
+  };
+
+  const endDrag = () => setDragging(false);
+
+  const onWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (failed) return;
+    // Pinch/Ctrl+wheel zooms anywhere; plain wheel zooms inside pop-out windows when fit.
+    if (e.ctrlKey || e.metaKey || (fullViewport && zoom === 0)) {
+      e.preventDefault();
+      if (e.deltaY < 0) zoomIn();
+      else if (e.deltaY > 0) zoomOut();
+    }
+  };
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="overflow-hidden rounded-[9px] border border-line">
+    <div className={cx("flex flex-col gap-3", fullViewport && "min-h-0 flex-1")}>
+      <div className={cx("flex flex-col overflow-hidden rounded-[9px] border border-line", fullViewport && "min-h-0 flex-1")}>
         <div
-          className="checker scroll-quiet relative max-h-[360px] min-h-[140px] overflow-auto"
-          style={{ aspectRatio: zoom === 0 && hasDims && !failed ? `${dims.w} / ${dims.h}` : undefined }}
+          ref={scrollerRef}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          onWheel={onWheel}
+          className={cx(
+            "checker scroll-quiet relative overflow-auto",
+            fullViewport ? "flex min-h-0 flex-1" : "max-h-[65vh] min-h-[180px]",
+            fullViewport && zoom === 0 && "items-center justify-center",
+            zoom > 0 && (dragging ? "cursor-grabbing select-none" : "cursor-grab"),
+          )}
         >
           {failed ? (
-            <div className="flex min-h-[160px] flex-col items-center justify-center gap-2 bg-surface/95 px-5 py-7 text-center">
+            <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-2 bg-surface/95 px-5 py-7 text-center">
               <ImageOff size={22} className="text-subtle" />
               <div className="text-[12.5px] font-medium text-muted">Couldn't render image preview</div>
               <p className="max-w-[34ch] text-[12px] text-subtle">
@@ -40,9 +114,19 @@ export function ImagePreview({ p }: { p: ImagePayload }) {
               </p>
             </div>
           ) : (
-            <div className="relative" style={{ width: `${scale * 100}%` }}>
+            <div
+              className={cx(
+                "relative",
+                fullViewport && zoom === 0 ? "flex size-full items-center justify-center p-3" : "mx-auto",
+              )}
+              style={
+                fullViewport && zoom === 0
+                  ? undefined
+                  : { width: `${scale * 100}%` }
+              }
+            >
               {!loaded && (
-                <div className="absolute inset-0 flex min-h-[140px] items-center justify-center text-muted">
+                <div className="absolute inset-0 flex min-h-[160px] items-center justify-center text-muted">
                   <Spinner />
                 </div>
               )}
@@ -60,8 +144,18 @@ export function ImagePreview({ p }: { p: ImagePayload }) {
                 }}
                 onError={() => setFailed(true)}
                 onDoubleClick={() => setZoom(zoom === 0 ? 2 : 0)}
-                className="block w-full transition-opacity"
-                style={{ opacity: loaded ? 1 : 0 }}
+                className={cx(
+                  "block transition-opacity",
+                  fullViewport && zoom === 0
+                    ? "max-h-full max-w-full object-contain"
+                    : zoom === 0
+                      ? "h-auto max-h-[65vh] w-full object-contain"
+                      : "h-auto w-full",
+                )}
+                style={{
+                  opacity: loaded ? 1 : 0,
+                  transform: rotation ? `rotate(${rotation}deg)${rotated && fullViewport && zoom === 0 ? " scale(0.75)" : ""}` : undefined,
+                }}
               />
               {p.damagedFromRow !== undefined && loaded && (
                 <div className="pointer-events-none absolute inset-x-0 border-t border-dashed border-overwritten" style={{ top: `${p.damagedFromRow * 100}%` }}>
@@ -71,25 +165,28 @@ export function ImagePreview({ p }: { p: ImagePayload }) {
             </div>
           )}
         </div>
-        <div className="flex items-center gap-1 border-t border-line bg-sunken/60 px-1.5 py-1">
+        <div className="flex shrink-0 items-center gap-1 border-t border-line bg-sunken/60 px-1.5 py-1">
           <span className="ml-1 flex-1 truncate font-mono text-[11px] text-subtle">
             {hasDims ? `${dims.w.toLocaleString("en-US")} × ${dims.h.toLocaleString("en-US")}  ${mp} MP  ` : ""}
             {p.format}
           </span>
           <span className="tnum w-10 text-right font-mono text-[11px] text-muted">{zoom === 0 ? "Fit" : `${scale}×`}</span>
-          <IconButton size="sm" label="Zoom out" disabled={failed || zoom === 0} onClick={() => setZoom(Math.max(0, zoom - 1))}>
+          <IconButton size="sm" label="Rotate 90°" disabled={failed} onClick={rotate}>
+            <RotateCw size={13} />
+          </IconButton>
+          <IconButton size="sm" label="Zoom out" disabled={failed || zoom === 0} onClick={zoomOut}>
             <ZoomOut size={14} />
           </IconButton>
-          <IconButton size="sm" label="Zoom in" disabled={failed || zoom === STEPS.length - 1} onClick={() => setZoom(Math.min(STEPS.length - 1, zoom + 1))}>
+          <IconButton size="sm" label="Zoom in" disabled={failed || zoom === STEPS.length - 1} onClick={zoomIn}>
             <ZoomIn size={14} />
           </IconButton>
-          <IconButton size="sm" label="Fit to pane" disabled={failed || zoom === 0} onClick={() => setZoom(0)}>
+          <IconButton size="sm" label="Fit to view" disabled={failed || zoom === 0} onClick={resetFit}>
             <Maximize2 size={13} />
           </IconButton>
         </div>
       </div>
 
-      {p.exif && (
+      {p.exif && !fullViewport && (
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-[12px]">
           {(
             [

@@ -1,7 +1,8 @@
 //! IPC commands invoked from `src/api/bridge.ts`. Each one runs the matching
 //! [`Backend`] method on a blocking thread so slow drives never stall the UI.
 
-use tauri::{AppHandle, Emitter, State};
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::backend::{absolute, Backend, EventSink};
 use crate::error::{BridgeError, BridgeResult};
@@ -99,7 +100,17 @@ pub async fn cancel_scan(state: State<'_, Backend>, session_id: String) -> Bridg
 }
 
 #[tauri::command]
-pub async fn close_session(state: State<'_, Backend>, session_id: String) -> BridgeResult<()> {
+pub async fn close_session(
+    app: AppHandle,
+    state: State<'_, Backend>,
+    session_id: String,
+) -> BridgeResult<()> {
+    let prefix = format!("preview-{:x}-", fnv1a(&session_id));
+    for (label, win) in app.webview_windows() {
+        if label.starts_with(&prefix) {
+            let _ = win.close();
+        }
+    }
     blocking(&state, move |b| b.close_session(&session_id)).await
 }
 
@@ -148,6 +159,78 @@ pub async fn set_checkpoint(
 }
 
 /* ------------------------------ inspection ------------------------------ */
+
+#[tauri::command]
+pub async fn get_entry(
+    state: State<'_, Backend>,
+    session_id: String,
+    entry_id: String,
+) -> BridgeResult<FsEntry> {
+    blocking(&state, move |b| b.get_entry(&session_id, &entry_id)).await
+}
+
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn open_preview_window(
+    app: AppHandle,
+    session_id: String,
+    entry_id: String,
+    title: String,
+) -> BridgeResult<()> {
+    let label = format!("preview-{:x}-{:x}", fnv1a(&session_id), fnv1a(&entry_id));
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let open_previews = app
+        .webview_windows()
+        .keys()
+        .filter(|k| k.starts_with("preview-"))
+        .count();
+    let url = format!(
+        "index.html?preview=1&session={}&entry={}",
+        pct_encode(&session_id),
+        pct_encode(&entry_id)
+    );
+    let win_title = if title.trim().is_empty() {
+        "Preview — BringItBack".to_string()
+    } else {
+        format!("{title} — BringItBack")
+    };
+    let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(PathBuf::from(url)))
+        .title(&win_title)
+        .inner_size(960.0, 740.0)
+        .min_inner_size(520.0, 420.0)
+        .resizable(true);
+    if open_previews == 0 {
+        builder = builder.center();
+    } else {
+        let step = ((open_previews % 8) as f64) * 28.0;
+        builder = builder.position(120.0 + step, 90.0 + step);
+    }
+    builder
+        .build()
+        .map_err(|e| BridgeError::Engine(format!("Couldn't open preview window: {e}")))?;
+    Ok(())
+}
 
 #[tauri::command]
 pub async fn get_preview(

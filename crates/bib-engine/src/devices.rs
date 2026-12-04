@@ -285,7 +285,7 @@ pub(crate) fn open_read_only(path: &Path) -> std::io::Result<FileBlockDevice> {
 }
 
 /// On macOS, `/dev/diskN` is buffered and slow; use `/dev/rdiskN` when it exists.
-fn preferred_device_path(path: &Path) -> PathBuf {
+pub(crate) fn preferred_device_path(path: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         let s = path.to_string_lossy();
@@ -412,6 +412,18 @@ impl Source {
     /// Opens a disk image or raw device read-only and discovers its partition table.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_inner(path.as_ref(), None)
+    }
+
+    /// Wraps the underlying block device (e.g. for cooperative I/O pacing during
+    /// background scans) without re-opening the device or re-reading its partition table.
+    pub fn map_device(
+        mut self,
+        wrap: impl FnOnce(Arc<dyn BlockDevice>) -> Arc<dyn BlockDevice>,
+    ) -> Self {
+        let raw = wrap(self.raw);
+        self.tolerant = Arc::new(TolerantBlockDevice::new(Arc::clone(&raw)));
+        self.raw = raw;
+        self
     }
 
     /// Opens a disk image or raw device read-only using an already-known

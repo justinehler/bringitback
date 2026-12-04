@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { TopBar } from "@/components/TopBar";
 import { Toasts } from "@/components/Toasts";
 import { CommandPalette } from "@/modals/CommandPalette";
@@ -7,6 +7,7 @@ import { PermissionModal } from "@/modals/PermissionModal";
 import { RecoveryModal } from "@/modals/RecoveryModal";
 import { UnlockModal } from "@/modals/UnlockModal";
 import { Home } from "@/screens/home/Home";
+import { PreviewWindow } from "@/screens/preview/PreviewWindow";
 import { Workspace } from "@/screens/workspace/Workspace";
 import { applyTheme, useApp } from "@/state/store";
 import { modKey } from "@/lib/platform";
@@ -14,6 +15,15 @@ import { modKey } from "@/lib/platform";
 export function App() {
   const screen = useApp((s) => s.screen);
   const theme = useApp((s) => s.theme);
+
+  const previewTarget = useMemo(() => {
+    const q = new URLSearchParams(window.location.search);
+    if (q.get("preview") !== "1") return null;
+    const sessionId = q.get("session");
+    const entryId = q.get("entry");
+    if (!sessionId || !entryId) return null;
+    return { sessionId, entryId };
+  }, []);
 
   // Follow the OS appearance while the preference is "system".
   useEffect(() => {
@@ -26,6 +36,7 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
+    if (previewTarget) return;
     const onKey = (e: KeyboardEvent) => {
       const s = useApp.getState();
       if (modKey(e) && e.key.toLowerCase() === "k") {
@@ -38,7 +49,16 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [previewTarget]);
+
+  if (previewTarget) {
+    return (
+      <>
+        <PreviewWindow sessionId={previewTarget.sessionId} entryId={previewTarget.entryId} />
+        <Toasts />
+      </>
+    );
+  }
 
   return (
     <div className="flex h-full flex-col bg-canvas">

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, FileX2, MousePointerClick, ShieldAlert, X } from "lucide-react";
+import { AlertTriangle, ExternalLink, FileX2, MousePointerClick, ShieldAlert, X } from "lucide-react";
 import { bridge, type FsEntry, type PreviewPayload } from "@/api/bridge";
 import { Button, Callout, HealthBadge, IconButton, Segmented, Spinner } from "@/components/ui";
 import { EntryIcon } from "@/components/common";
@@ -13,7 +13,28 @@ import { AudioPreview, VideoPreview } from "./preview/MediaPreview";
 import { PdfPreview } from "./preview/PdfPreview";
 import { TextPreview } from "./preview/TextPreview";
 
+const DETAIL_WIDTH_KEY = "bib.detailWidth";
+const MIN_DETAIL_WIDTH = 300;
+
+function maxDetailWidth() {
+  if (typeof window === "undefined") return 900;
+  return Math.max(520, Math.min(1200, window.innerWidth - 360));
+}
+
+function initialDetailWidth() {
+  try {
+    const saved = Number(localStorage.getItem(DETAIL_WIDTH_KEY));
+    if (Number.isFinite(saved) && saved >= MIN_DETAIL_WIDTH) {
+      return Math.min(maxDetailWidth(), saved);
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+  return 380;
+}
+
 export function DetailPane() {
+  const session = useApp((s) => s.session);
   const focusedId = useApp((s) => s.focusedId);
   const entry = useApp((s) => (s.focusedId ? s.entries.get(s.focusedId) : undefined));
   const tab = useApp((s) => s.detailTab);
@@ -21,13 +42,25 @@ export function DetailPane() {
   const setDetailOpen = useApp((s) => s.setDetailOpen);
   const inspectorEnabled = useApp((s) => s.inspectorEnabled);
   const entries = useApp((s) => s.entries);
+  const toast = useApp((s) => s.toast);
 
-  const [width, setWidth] = useState(340);
+  const [width, setWidth] = useState(initialDetailWidth);
   const dragging = useRef(false);
   const cleanupResize = useRef<(() => void) | null>(null);
-  const targetWidth = inspectorEnabled && tab === "inspector" && entry ? Math.max(width, 460) : width;
+  const targetWidth = Math.min(
+    maxDetailWidth(),
+    inspectorEnabled && tab === "inspector" && entry ? Math.max(width, 460) : width,
+  );
 
   useEffect(() => () => cleanupResize.current?.(), []);
+
+  useEffect(() => {
+    const onWindowResize = () => {
+      setWidth((w) => Math.min(maxDetailWidth(), Math.max(MIN_DETAIL_WIDTH, w)));
+    };
+    window.addEventListener("resize", onWindowResize);
+    return () => window.removeEventListener("resize", onWindowResize);
+  }, []);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -35,20 +68,33 @@ export function DetailPane() {
     dragging.current = true;
     const startX = e.clientX;
     const startW = targetWidth;
+    let latest = startW;
     const onMove = (ev: MouseEvent) => {
       if (!dragging.current) return;
-      const next = Math.max(290, Math.min(680, startW + (startX - ev.clientX)));
-      setWidth(next);
+      latest = Math.max(MIN_DETAIL_WIDTH, Math.min(maxDetailWidth(), startW + (startX - ev.clientX)));
+      setWidth(latest);
     };
     const onUp = () => {
       dragging.current = false;
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
       cleanupResize.current = null;
+      try {
+        localStorage.setItem(DETAIL_WIDTH_KEY, String(Math.round(latest)));
+      } catch {
+        // Ignore storage failures.
+      }
     };
     cleanupResize.current = onUp;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+  };
+
+  const openPopout = () => {
+    if (!session || !entry || entry.kind === "folder") return;
+    void bridge()
+      .openPreviewWindow(session.id, entry.id, entry.name)
+      .catch((err: unknown) => toast(err instanceof Error ? err.message : String(err), "error"));
   };
 
   return (
@@ -92,9 +138,16 @@ export function DetailPane() {
                   {displayPath(entries, entry)}
                 </div>
               </div>
-              <IconButton size="sm" label="Close preview pane" onClick={() => setDetailOpen(false)}>
-                <X size={14} />
-              </IconButton>
+              <div className="flex shrink-0 items-center gap-0.5">
+                {entry.kind === "file" && (
+                  <IconButton size="sm" label="Open preview in new window" onClick={openPopout}>
+                    <ExternalLink size={14} />
+                  </IconButton>
+                )}
+                <IconButton size="sm" label="Close preview pane" onClick={() => setDetailOpen(false)}>
+                  <X size={14} />
+                </IconButton>
+              </div>
             </div>
             {inspectorEnabled && (
               <div className="mt-2.5">

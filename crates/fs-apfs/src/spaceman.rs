@@ -177,6 +177,78 @@ impl Spaceman {
         Ok(out)
     }
 
+    /// Populates `bm` directly from the Space Manager chunk bitmaps using coalesced
+    /// multi-block reads and word-aligned bitmap copies (avoiding per-block IPC round-trips
+    /// and huge intermediate range lists on multi-terabyte containers).
+    pub fn fill_bitmap(&self, bm: &mut bib_fs::BlockBitmap) -> Result<()> {
+        const MAX_RUN_BLOCKS: u64 = 256; // 1 MiB at 4 KiB blocks
+        const MAX_GAP_BLOCKS: u64 = 16;
+
+        let bs = usize::try_from(self.container.block_size()).unwrap_or(4096);
+        let bs64 = u64::from(self.container.block_size());
+
+        let mut to_read: Vec<(u64, u64, u64)> = Vec::new();
+        for c in &self.chunks {
+            if c.bitmap_addr == 0 {
+                bm.set_range(c.addr, u64::from(c.block_count), false);
+            } else {
+                to_read.push((c.bitmap_addr, c.addr, u64::from(c.block_count)));
+            }
+        }
+        to_read.sort_unstable_by_key(|&(bm_addr, _, _)| bm_addr);
+
+        let dev = self.container.device();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while let Some(&(run_start, _, _)) = to_read.get(i) {
+            let mut run_end = run_start.saturating_add(1);
+            let mut j = i + 1;
+            while let Some(&(next_addr, _, _)) = to_read.get(j) {
+                if next_addr >= run_end.saturating_add(MAX_GAP_BLOCKS) {
+                    break;
+                }
+                let candidate_end = next_addr.saturating_add(1).max(run_end);
+                if candidate_end.saturating_sub(run_start) > MAX_RUN_BLOCKS {
+                    break;
+                }
+                run_end = candidate_end;
+                j += 1;
+            }
+            let span = (run_end - run_start) as usize;
+            let byte_len = span.saturating_mul(bs);
+            if buf.len() < byte_len {
+                buf.resize(byte_len, 0);
+            }
+            let read_ok = run_start
+                .checked_mul(bs64)
+                .and_then(|off| {
+                    buf.get_mut(..byte_len)
+                        .map(|dst| dev.read_exact_at(off, dst))
+                })
+                .is_some_and(|r| r.is_ok());
+
+            let slice_entries = to_read.get(i..j).unwrap_or_default();
+            if read_ok {
+                for &(bm_addr, chunk_addr, block_count) in slice_entries {
+                    let rel = (bm_addr - run_start) as usize * bs;
+                    if let Some(slice) = buf.get(rel..rel + bs) {
+                        bm.copy_lsb_bytes(chunk_addr, block_count, slice);
+                    }
+                }
+            } else {
+                // Fall back to single-block reads so one bad bitmap block does not break
+                // its neighbours.
+                for &(bm_addr, chunk_addr, block_count) in slice_entries {
+                    if let Ok(block) = self.container.read_block(bm_addr) {
+                        bm.copy_lsb_bytes(chunk_addr, block_count, &block);
+                    }
+                }
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
     /// Returns every free block range `(start, count)` on the main device.
     pub fn free_ranges(&self) -> Result<Vec<(u64, u64)>> {
         let mut out: Vec<(u64, u64)> = Vec::new();

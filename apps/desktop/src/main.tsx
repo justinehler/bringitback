@@ -7,9 +7,13 @@ import { useApp } from "@/state/store";
 
 const root = createRoot(document.getElementById("root")!);
 
+const isPreviewWindow = new URLSearchParams(window.location.search).get("preview") === "1";
+
 loadBridge()
   .then((b) => {
-    useApp.getState().init(b.mode);
+    if (!isPreviewWindow) {
+      useApp.getState().init(b.mode);
+    }
     root.render(
       <StrictMode>
         <App />

@@ -5,27 +5,29 @@ import { IconButton, Spinner, cx } from "@/components/ui";
 import { formatBytes, formatCount, formatDateTime, hex } from "@/lib/format";
 import { useApp } from "@/state/store";
 
-export function Inspector({ entry }: { entry: FsEntry }) {
-  const session = useApp((s) => s.session)!;
+export function Inspector({ entry, sessionId }: { entry: FsEntry; sessionId?: string }) {
+  const storeSession = useApp((s) => s.session);
+  const sid = sessionId ?? storeSession?.id ?? "";
   const [extents, setExtents] = useState<ExtentRun[] | null>(null);
   const [history, setHistory] = useState<HistoryPoint[] | null>(null);
 
   useEffect(() => {
+    if (!sid) return;
     let live = true;
     setExtents(null);
     setHistory(null);
     void bridge()
-      .getExtents(session.id, entry.id)
+      .getExtents(sid, entry.id)
       .then((x) => live && setExtents(x))
       .catch(() => live && setExtents([]));
     void bridge()
-      .getHistory(session.id, entry.id)
+      .getHistory(sid, entry.id)
       .then((x) => live && setHistory(x))
       .catch(() => live && setHistory([]));
     return () => {
       live = false;
     };
-  }, [session.id, entry.id]);
+  }, [sid, entry.id]);
 
   return (
     <div className="flex flex-col gap-5">
@@ -61,12 +63,14 @@ export function Inspector({ entry }: { entry: FsEntry }) {
       )}
       {entry.kind === "file" && entry.size > 0 && (
         <Section title="Raw data">
-          <HexViewer entry={entry} runs={extents ?? []} />
+          <HexViewer entry={entry} runs={extents ?? []} sessionId={sid} />
         </Section>
       )}
-      <Section title="Disk map">
-        <DiskMap />
-      </Section>
+      {storeSession && (
+        <Section title="Disk map">
+          <DiskMap />
+        </Section>
+      )}
     </div>
   );
 }
@@ -300,8 +304,9 @@ function ExtentMap({ runs }: { runs: ExtentRun[] }) {
 
 const PAGE = 512;
 
-function HexViewer({ entry, runs }: { entry: FsEntry; runs: ExtentRun[] }) {
-  const session = useApp((s) => s.session)!;
+function HexViewer({ entry, runs, sessionId }: { entry: FsEntry; runs: ExtentRun[]; sessionId?: string }) {
+  const storeSession = useApp((s) => s.session);
+  const sid = sessionId ?? storeSession?.id ?? "";
   const [offset, setOffset] = useState(0);
   const [block, setBlock] = useState<HexBlock | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -310,17 +315,18 @@ function HexViewer({ entry, runs }: { entry: FsEntry; runs: ExtentRun[] }) {
 
   useEffect(() => setOffset(0), [entry.id]);
   useEffect(() => {
+    if (!sid) return;
     let live = true;
     setBlock(null);
     setError(null);
     void bridge()
-      .readHex(session.id, entry.id, offset, PAGE)
+      .readHex(sid, entry.id, offset, PAGE)
       .then((b) => live && setBlock(b))
       .catch((err: unknown) => live && setError(err instanceof Error ? err.message : String(err)));
     return () => {
       live = false;
     };
-  }, [session.id, entry.id, offset]);
+  }, [sid, entry.id, offset]);
 
   const overwrittenAt = useMemo(() => {
     const set: Array<[number, number]> = runs.filter((r) => r.state === "overwritten").map((r) => [r.logicalOffset, r.logicalOffset + r.length]);

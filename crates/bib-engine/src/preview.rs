@@ -85,9 +85,11 @@ impl RecoveryContext {
         }
         let mut fs = None;
         let mut fs_error = None;
-        if session.volume()?.is_some() {
-            match registry.best_match(target.device.as_ref()) {
-                Some(m) => match open_volume(&m, Arc::clone(&target.device)) {
+        if let Some(vol) = session.volume()? {
+            // Open the recorded driver directly instead of probing all 9 filesystem
+            // drivers from disk every time a preview or recovery context opens.
+            if let Some(drv) = registry.driver_for(vol.kind) {
+                match drv.open(Arc::clone(&target.device)) {
                     Ok(mut f) => {
                         if let Some(c) = credentials {
                             if f.info().encrypted {
@@ -96,9 +98,23 @@ impl RecoveryContext {
                         }
                         fs = Some(f);
                     }
-                    Err(e) => fs_error = Some(e),
-                },
-                None => fs_error = Some("the filesystem is no longer recognized".into()),
+                    Err(e) => fs_error = Some(e.to_string()),
+                }
+            } else {
+                match registry.best_match(target.device.as_ref()) {
+                    Some(m) => match open_volume(&m, Arc::clone(&target.device)) {
+                        Ok(mut f) => {
+                            if let Some(c) = credentials {
+                                if f.info().encrypted {
+                                    f.unlock(c)?;
+                                }
+                            }
+                            fs = Some(f);
+                        }
+                        Err(e) => fs_error = Some(e),
+                    },
+                    None => fs_error = Some("the filesystem is no longer recognized".into()),
+                }
             }
         }
         Ok(Self {

@@ -67,6 +67,8 @@ export interface BibBridge {
   onScanEvent(sessionId: string, cb: (e: ScanEvent) => void): Promise<Unsubscribe>;
 
   // Inspection
+  getEntry(sessionId: string, entryId: string): Promise<FsEntry>;
+  openPreviewWindow(sessionId: string, entryId: string, title: string): Promise<void>;
   getPreview(sessionId: string, entryId: string): Promise<PreviewPayload>;
   /** Small image for grid view (photos and video posters); null when the file has no visual thumbnail. */
   thumbnailUrl(sessionId: string, entryId: string, size: number): Promise<string | null>;
@@ -180,6 +182,8 @@ async function createTauriBridge(): Promise<BibBridge> {
     async onScanEvent(sessionId, cb) {
       return listen<ScanEvent>(`bib://scan/${sessionId}`, (e) => cb(e.payload));
     },
+    getEntry: (sessionId, entryId) => call("get_entry", { sessionId, entryId }),
+    openPreviewWindow: (sessionId, entryId, title) => call("open_preview_window", { sessionId, entryId, title }),
     async getPreview(sessionId, entryId) {
       const p = await call<PreviewPayload>("get_preview", { sessionId, entryId });
       if (p.kind === "image" || p.kind === "pdf") return { ...p, url: previewUrl(p.url) ?? p.url };

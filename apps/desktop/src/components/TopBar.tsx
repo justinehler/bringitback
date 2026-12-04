@@ -165,9 +165,18 @@ function InlineScanPill({ session: s }: { session: ScanSession }) {
           <span className="truncate font-medium text-fg">{s.phase.label}</span>
           {s.bytesScanned > 0 && s.bytesTotal > 0 ? (
             <>
-              <span className="tnum shrink-0 font-mono text-[11.5px] text-muted">{(frac * 100).toFixed(frac < 0.1 ? 1 : 0)}%</span>
-              <span className="hidden shrink-0 font-mono text-[11px] text-subtle xl:inline">
-                {running ? `${formatRate(s.throughput)} · ${formatDuration(s.etaSeconds)} left` : "Paused"}
+              <span className="tnum shrink-0 font-mono text-[11.5px] text-muted">
+                {frac < 0.01 ? `${(frac * 100).toFixed(2)}%` : frac < 0.1 ? `${(frac * 100).toFixed(1)}%` : `${Math.round(frac * 100)}%`}
+              </span>
+              <span className="tnum hidden shrink-0 font-mono text-[11px] text-subtle lg:inline">
+                {formatBytes(s.bytesScanned)} / {formatBytes(s.bytesTotal)}
+              </span>
+              <span className="tnum hidden shrink-0 font-mono text-[11px] text-subtle xl:inline">
+                {running
+                  ? s.throughput > 0
+                    ? `${formatRate(s.throughput)} · ${formatDuration(s.etaSeconds)} left`
+                    : "Estimating speed…"
+                  : "Paused"}
               </span>
             </>
           ) : (
