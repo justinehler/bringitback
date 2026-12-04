@@ -36,6 +36,30 @@ impl EventSink for TauriSink {
             .app
             .emit(&format!("bib://imaging/{}", progress.job_id), progress);
     }
+
+    fn partition_scan_progress(&self, progress: &PartitionScanProgress) {
+        let _ = self
+            .app
+            .emit(&format!("bib://partscan/{}", progress.job_id), progress);
+    }
+
+    fn raw_search_progress(&self, progress: &RawSearchProgress) {
+        let _ = self
+            .app
+            .emit(&format!("bib://search/{}", progress.job_id), progress);
+    }
+
+    fn video_rebuild_progress(&self, progress: &VideoRebuildProgress) {
+        let _ = self
+            .app
+            .emit(&format!("bib://videorebuild/{}", progress.job_id), progress);
+    }
+
+    fn duplicate_scan_progress(&self, progress: &DuplicateScanProgress) {
+        let _ = self
+            .app
+            .emit(&format!("bib://dedup/{}", progress.job_id), progress);
+    }
 }
 
 async fn blocking<T, F>(backend: &State<'_, Backend>, f: F) -> BridgeResult<T>
@@ -336,4 +360,199 @@ pub async fn create_disk_image(
 #[tauri::command]
 pub async fn cancel_imaging(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
     blocking(&state, move |b| b.cancel_imaging(&job_id)).await
+}
+
+/* --------------------------- lost partitions ---------------------------- */
+
+#[tauri::command]
+pub async fn start_partition_scan(
+    state: State<'_, Backend>,
+    device_id: String,
+    deep: bool,
+) -> BridgeResult<String> {
+    blocking(&state, move |b| b.start_partition_scan(&device_id, deep)).await
+}
+
+#[tauri::command]
+pub async fn cancel_partition_scan(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.cancel_partition_scan(&job_id)).await
+}
+
+#[tauri::command]
+pub async fn add_recovered_partition(
+    state: State<'_, Backend>,
+    device_id: String,
+    offset: u64,
+    length: u64,
+    label: Option<String>,
+    fs_hint: Option<String>,
+) -> BridgeResult<DeviceInfo> {
+    blocking(&state, move |b| {
+        b.add_recovered_partition(&device_id, offset, length, label, fs_hint)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_recovered_partition(
+    state: State<'_, Backend>,
+    partition_id: String,
+) -> BridgeResult<()> {
+    blocking(&state, move |b| b.remove_recovered_partition(&partition_id)).await
+}
+
+/* ------------------------------ RAID / LVM ------------------------------ */
+
+#[tauri::command]
+pub async fn probe_raid_members(
+    state: State<'_, Backend>,
+    device_ids: Vec<String>,
+) -> BridgeResult<Vec<RaidCandidateInfo>> {
+    blocking(&state, move |b| b.probe_raid_members(&device_ids)).await
+}
+
+#[tauri::command]
+pub async fn assemble_virtual_array(
+    state: State<'_, Backend>,
+    req: AssembleArrayRequest,
+) -> BridgeResult<Vec<DeviceInfo>> {
+    blocking(&state, move |b| b.assemble_virtual_array(req)).await
+}
+
+#[tauri::command]
+pub async fn remove_virtual_device(
+    state: State<'_, Backend>,
+    device_id: String,
+) -> BridgeResult<()> {
+    blocking(&state, move |b| b.remove_virtual_device(&device_id)).await
+}
+
+/* ------------------------------ raw search ------------------------------ */
+
+#[tauri::command]
+pub async fn start_raw_search(
+    state: State<'_, Backend>,
+    req: RawSearchRequest,
+) -> BridgeResult<String> {
+    blocking(&state, move |b| b.start_raw_search(req)).await
+}
+
+#[tauri::command]
+pub async fn cancel_raw_search(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.cancel_raw_search(&job_id)).await
+}
+
+/* ------------------------- camera video rebuild ------------------------- */
+
+#[tauri::command]
+pub async fn start_video_reassembly(
+    state: State<'_, Backend>,
+    req: VideoReassemblyRequest,
+) -> BridgeResult<String> {
+    blocking(&state, move |b| b.start_video_reassembly(req)).await
+}
+
+#[tauri::command]
+pub async fn cancel_video_reassembly(
+    state: State<'_, Backend>,
+    job_id: String,
+) -> BridgeResult<()> {
+    blocking(&state, move |b| b.cancel_video_reassembly(&job_id)).await
+}
+
+#[tauri::command]
+pub async fn export_reassembled_video(
+    state: State<'_, Backend>,
+    job_id: String,
+    clip_id: String,
+    dest_path: String,
+) -> BridgeResult<ExportedClipInfo> {
+    blocking(&state, move |b| {
+        b.export_reassembled_video(&job_id, &clip_id, &dest_path)
+    })
+    .await
+}
+
+/* ----------------------------- custom rules ----------------------------- */
+
+#[tauri::command]
+pub async fn get_custom_rules(state: State<'_, Backend>) -> BridgeResult<CustomRulesState> {
+    blocking(&state, |b| b.get_custom_rules()).await
+}
+
+#[tauri::command]
+pub async fn save_custom_rules(
+    state: State<'_, Backend>,
+    toml: String,
+) -> BridgeResult<CustomRulesState> {
+    blocking(&state, move |b| b.save_custom_rules(&toml)).await
+}
+
+/* ---------------------------- recent sessions --------------------------- */
+
+#[tauri::command]
+pub async fn list_recent_sessions(
+    state: State<'_, Backend>,
+) -> BridgeResult<Vec<RecentSessionInfo>> {
+    blocking(&state, |b| b.list_recent_sessions()).await
+}
+
+#[tauri::command]
+pub async fn remove_recent_session(
+    state: State<'_, Backend>,
+    path: String,
+    delete_file: Option<bool>,
+) -> BridgeResult<()> {
+    blocking(&state, move |b| {
+        b.remove_recent_session(&path, delete_file.unwrap_or(false))
+    })
+    .await
+}
+
+/* ---------------------- recovered marks, jobs, dedup --------------------- */
+
+#[tauri::command]
+pub async fn get_recovered_ids(
+    state: State<'_, Backend>,
+    session_id: String,
+) -> BridgeResult<Vec<String>> {
+    blocking(&state, move |b| b.get_recovered_ids(&session_id)).await
+}
+
+#[tauri::command]
+pub async fn list_jobs(
+    state: State<'_, Backend>,
+    kind: Option<JobKind>,
+) -> BridgeResult<Vec<JobInfo>> {
+    blocking(&state, move |b| Ok(b.list_jobs(kind))).await
+}
+
+#[tauri::command]
+pub async fn list_recovery_jobs(state: State<'_, Backend>) -> BridgeResult<Vec<JobInfo>> {
+    blocking(&state, |b| Ok(b.list_recovery_jobs())).await
+}
+
+#[tauri::command]
+pub async fn start_duplicate_scan(
+    state: State<'_, Backend>,
+    session_id: String,
+) -> BridgeResult<String> {
+    blocking(&state, move |b| b.start_duplicate_scan(&session_id)).await
+}
+
+#[tauri::command]
+pub async fn cancel_duplicate_scan(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.cancel_duplicate_scan(&job_id)).await
+}
+
+/* ------------------------- updates and diagnostics ------------------------ */
+
+#[tauri::command]
+pub async fn check_for_updates(state: State<'_, Backend>) -> BridgeResult<UpdateCheckResult> {
+    blocking(&state, |b| Ok(b.check_for_updates())).await
+}
+
+#[tauri::command]
+pub async fn export_diagnostics(state: State<'_, Backend>, path: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.export_diagnostics(&path)).await
 }

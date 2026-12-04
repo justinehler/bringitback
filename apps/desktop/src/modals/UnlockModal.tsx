@@ -67,7 +67,9 @@ export function UnlockModal() {
   };
 
   const encKind = partition?.encryption?.kind === "bitlocker" ? "bitlocker" : partition?.encryption?.kind === "luks" ? "luks" : "filevault";
-  const kind = encKind === "bitlocker" ? "BitLocker" : encKind === "luks" ? "LUKS" : "FileVault";
+  const kind =
+    partition?.encryption?.scheme ??
+    (partition?.encryption?.kind === "veracrypt" ? "VeraCrypt" : encKind === "bitlocker" ? "BitLocker" : encKind === "luks" ? "LUKS" : "FileVault");
   const keyLabel = encKind === "bitlocker" ? "BitLocker recovery key" : "Personal Recovery Key";
   const keyPlaceholder =
     encKind === "bitlocker" ? "000000-000000-000000-000000-000000-000000-000000-000000" : "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX";

@@ -153,8 +153,8 @@ pub struct ExportReport {
     pub errors: Vec<ExportIssue>,
     /// `true` when stopped through the stop flag.
     pub cancelled: bool,
-    /// Every file written, with its SHA-256 (only with
-    /// [`ExportOptions::write_manifest`]).
+    /// Every file written. `sha256` is filled in only with
+    /// [`ExportOptions::write_manifest`] (empty otherwise).
     pub files: Vec<RecoveredFile>,
     /// The manifest written, if any.
     pub manifest_path: Option<String>,
@@ -167,7 +167,7 @@ pub struct ExportReport {
 pub struct RecoveredFile {
     /// Path relative to the destination folder, `/`-separated.
     pub path: String,
-    /// Lowercase hex SHA-256 of the written bytes.
+    /// Lowercase hex SHA-256 of the written bytes (empty when no manifest was asked for).
     pub sha256: String,
     /// Bytes written.
     pub size: u64,
@@ -920,17 +920,17 @@ pub fn export_entries(
             if matches!(e.health, RecoveryHealth::Partial { .. }) {
                 report.partial_recovered += 1;
             }
-            if let Some(h) = hasher {
-                report.files.push(RecoveredFile {
-                    path: relative(&root, &path),
-                    sha256: hex(&h.finalize()),
-                    size: offset,
-                    entry_id: e.id,
-                    original_path: e.path.clone(),
-                    source: e.source,
-                    health: health_name(&e.health),
-                });
-            }
+            // Every written file is listed (callers mark them recovered or post-process
+            // them); the hash is only computed for the manifest.
+            report.files.push(RecoveredFile {
+                path: relative(&root, &path),
+                sha256: hasher.map(|h| hex(&h.finalize())).unwrap_or_default(),
+                size: offset,
+                entry_id: e.id,
+                original_path: e.path.clone(),
+                source: e.source,
+                health: health_name(&e.health),
+            });
         }
         prog.files_done += 1;
         progress(&prog);

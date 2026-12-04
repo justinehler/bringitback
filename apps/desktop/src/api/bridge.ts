@@ -8,17 +8,28 @@
  * never shipped inside the Tauri bundle's startup path.
  */
 import type {
+  AssembleArrayRequest,
+  CustomRulesState,
   DestinationCheck,
   DestinationInfo,
   DeviceInfo,
+  DuplicateScanProgress,
   EntriesPage,
+  ExportedClipInfo,
   ExtentRun,
   FsEntry,
   HexBlock,
   HistoryPoint,
   ImagingProgress,
   ImagingRequest,
+  JobInfo,
+  JobKind,
+  PartitionScanProgress,
   PreviewPayload,
+  RaidCandidateInfo,
+  RawSearchProgress,
+  RawSearchRequest,
+  RecentSessionInfo,
   RecoveryPlan,
   RecoveryProgress,
   ScanEvent,
@@ -26,6 +37,9 @@ import type {
   ScanSession,
   UnlockRequest,
   Unsubscribe,
+  UpdateCheckResult,
+  VideoReassemblyRequest,
+  VideoRebuildProgress,
 } from "./types";
 import { BridgeError } from "./types";
 
@@ -92,6 +106,58 @@ export interface BibBridge {
   createDiskImage(req: ImagingRequest): Promise<string>;
   cancelImaging(jobId: string): Promise<void>;
   onImagingProgress(jobId: string, cb: (p: ImagingProgress) => void): Promise<Unsubscribe>;
+
+  // Lost partitions
+  /** Scans a device for filesystems missing from its partition table (deep = every 512-byte boundary). */
+  startPartitionScan(deviceId: string, deep: boolean): Promise<string>;
+  cancelPartitionScan(jobId: string): Promise<void>;
+  onPartitionScanProgress(jobId: string, cb: (p: PartitionScanProgress) => void): Promise<Unsubscribe>;
+  /** Attaches a found range to the device's partition list; returns the updated device. */
+  addRecoveredPartition(deviceId: string, offset: number, length: number, label?: string | null, fsHint?: string | null): Promise<DeviceInfo>;
+  removeRecoveredPartition(partitionId: string): Promise<void>;
+
+  // RAID / LVM
+  /** Inspects devices or partitions for md, LVM, AppleRAID, Core Storage, LDM and Storage Spaces metadata. */
+  probeRaidMembers(deviceIds: string[]): Promise<RaidCandidateInfo[]>;
+  /** Assembles arrays (from metadata or manual parameters) and registers them as virtual devices. */
+  assembleVirtualArray(req: AssembleArrayRequest): Promise<DeviceInfo[]>;
+  /** Removes a virtual array, or locks a decrypted container again (pass the encrypted partition's id). */
+  removeVirtualDevice(deviceId: string): Promise<void>;
+
+  // Raw search
+  startRawSearch(req: RawSearchRequest): Promise<string>;
+  cancelRawSearch(jobId: string): Promise<void>;
+  onRawSearchProgress(jobId: string, cb: (p: RawSearchProgress) => void): Promise<Unsubscribe>;
+
+  // Camera video reassembly
+  startVideoReassembly(req: VideoReassemblyRequest): Promise<string>;
+  cancelVideoReassembly(jobId: string): Promise<void>;
+  onVideoRebuildProgress(jobId: string, cb: (p: VideoRebuildProgress) => void): Promise<Unsubscribe>;
+  /** Writes a reassembled clip. With no destination, shows a folder picker; resolves null when cancelled. */
+  exportReassembledVideo(jobId: string, clipId: string, destPath?: string): Promise<ExportedClipInfo | null>;
+
+  // Custom carving rules
+  getCustomRules(): Promise<CustomRulesState>;
+  /** Validates and saves the TOML rules (rejects with `invalidInput` and the offending line). */
+  saveCustomRules(toml: string): Promise<CustomRulesState>;
+
+  // Recent sessions
+  listRecentSessions(): Promise<RecentSessionInfo[]>;
+  removeRecentSession(path: string, deleteFile?: boolean): Promise<void>;
+
+  // Recovered marks, background jobs, duplicates
+  /** Entry ids of a scan already recovered (this run or earlier). */
+  getRecoveredIds(sessionId: string): Promise<string[]>;
+  listJobs(kind?: JobKind): Promise<JobInfo[]>;
+  listRecoveryJobs(): Promise<JobInfo[]>;
+  startDuplicateScan(sessionId: string): Promise<string>;
+  cancelDuplicateScan(jobId: string): Promise<void>;
+  onDuplicateScanProgress(jobId: string, cb: (p: DuplicateScanProgress) => void): Promise<Unsubscribe>;
+
+  // App
+  checkForUpdates(): Promise<UpdateCheckResult>;
+  /** Writes the sanitized diagnostics report. With no path, shows a save dialog; resolves the path or null. */
+  exportDiagnostics(path?: string): Promise<string | null>;
 }
 
 declare global {
@@ -144,7 +210,13 @@ async function createTauriBridge(): Promise<BibBridge> {
           title: "Open disk image",
           multiple: false,
           directory: false,
-          filters: [{ name: "Disk images", extensions: ["img", "dd", "raw", "dmg", "iso", "bin", "e01"] }],
+          filters: [
+            {
+              name: "Disk images",
+              extensions: ["img", "dd", "raw", "dmg", "iso", "bin", "e01", "E01", "qcow2", "vhd", "vhdx", "vmdk", "001", "hc", "tc"],
+            },
+            { name: "All files", extensions: ["*"] },
+          ],
         }));
       if (!chosen) return null;
       return call<DeviceInfo>("open_disk_image", { path: chosen });
@@ -227,6 +299,65 @@ async function createTauriBridge(): Promise<BibBridge> {
     cancelImaging: (jobId) => call("cancel_imaging", { jobId }),
     async onImagingProgress(jobId, cb) {
       return listen<ImagingProgress>(`bib://imaging/${jobId}`, (e) => cb(e.payload));
+    },
+
+    startPartitionScan: (deviceId, deep) => call("start_partition_scan", { deviceId, deep }),
+    cancelPartitionScan: (jobId) => call("cancel_partition_scan", { jobId }),
+    async onPartitionScanProgress(jobId, cb) {
+      return listen<PartitionScanProgress>(`bib://partscan/${jobId}`, (e) => cb(e.payload));
+    },
+    addRecoveredPartition: (deviceId, offset, length, label, fsHint) =>
+      call("add_recovered_partition", { deviceId, offset, length, label: label ?? null, fsHint: fsHint ?? null }),
+    removeRecoveredPartition: (partitionId) => call("remove_recovered_partition", { partitionId }),
+
+    probeRaidMembers: (deviceIds) => call("probe_raid_members", { deviceIds }),
+    assembleVirtualArray: (req) => call("assemble_virtual_array", { req }),
+    removeVirtualDevice: (deviceId) => call("remove_virtual_device", { deviceId }),
+
+    startRawSearch: (req) => call("start_raw_search", { req }),
+    cancelRawSearch: (jobId) => call("cancel_raw_search", { jobId }),
+    async onRawSearchProgress(jobId, cb) {
+      return listen<RawSearchProgress>(`bib://search/${jobId}`, (e) => cb(e.payload));
+    },
+
+    startVideoReassembly: (req) => call("start_video_reassembly", { req }),
+    cancelVideoReassembly: (jobId) => call("cancel_video_reassembly", { jobId }),
+    async onVideoRebuildProgress(jobId, cb) {
+      return listen<VideoRebuildProgress>(`bib://videorebuild/${jobId}`, (e) => cb(e.payload));
+    },
+    async exportReassembledVideo(jobId, clipId, destPath) {
+      const dest = destPath ?? (await dialog.open({ title: "Choose where to save the video", directory: true, multiple: false }));
+      if (!dest) return null;
+      return call<ExportedClipInfo>("export_reassembled_video", { jobId, clipId, destPath: dest });
+    },
+
+    getCustomRules: () => call("get_custom_rules"),
+    saveCustomRules: (toml) => call("save_custom_rules", { toml }),
+
+    listRecentSessions: () => call("list_recent_sessions"),
+    removeRecentSession: (path, deleteFile) => call("remove_recent_session", { path, deleteFile: deleteFile ?? false }),
+
+    getRecoveredIds: (sessionId) => call("get_recovered_ids", { sessionId }),
+    listJobs: (kind) => call("list_jobs", { kind: kind ?? null }),
+    listRecoveryJobs: () => call("list_recovery_jobs"),
+    startDuplicateScan: (sessionId) => call("start_duplicate_scan", { sessionId }),
+    cancelDuplicateScan: (jobId) => call("cancel_duplicate_scan", { jobId }),
+    async onDuplicateScanProgress(jobId, cb) {
+      return listen<DuplicateScanProgress>(`bib://dedup/${jobId}`, (e) => cb(e.payload));
+    },
+
+    checkForUpdates: () => call("check_for_updates"),
+    async exportDiagnostics(path) {
+      const dest =
+        path ??
+        (await dialog.save({
+          title: "Save diagnostics report",
+          defaultPath: "BringItBack diagnostics.json",
+          filters: [{ name: "JSON", extensions: ["json"] }],
+        }));
+      if (!dest) return null;
+      await call("export_diagnostics", { path: dest });
+      return dest;
     },
   };
 }

@@ -215,7 +215,16 @@ function PartitionRow({ device, partition: p, last }: { device: DeviceInfo; part
                     Locked
                   </Tag>
                 ) : (
-                  <Tag icon={<LockOpen size={10.5} />}>{p.encryption.kind === "filevault" ? "FileVault" : p.encryption.kind === "bitlocker" ? "BitLocker" : "LUKS"}</Tag>
+                  <Tag icon={<LockOpen size={10.5} />}>
+                    {p.encryption.scheme ??
+                      (p.encryption.kind === "filevault"
+                        ? "FileVault"
+                        : p.encryption.kind === "bitlocker"
+                          ? "BitLocker"
+                          : p.encryption.kind === "veracrypt"
+                            ? "VeraCrypt"
+                            : "LUKS")}
+                  </Tag>
                 ))}
               {p.role === "System" && <Tag>System</Tag>}
             </div>

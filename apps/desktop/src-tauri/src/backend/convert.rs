@@ -65,7 +65,68 @@ pub fn fs_kind(k: EngineFs) -> FilesystemKind {
         EngineFs::Btrfs => FilesystemKind::Btrfs,
         EngineFs::Xfs => FilesystemKind::Xfs,
         EngineFs::Zfs => FilesystemKind::Zfs,
+        EngineFs::ReFS => FilesystemKind::Refs,
+        EngineFs::F2fs => FilesystemKind::F2fs,
+        EngineFs::Udf => FilesystemKind::Udf,
+        EngineFs::Iso9660 => FilesystemKind::Iso9660,
+        EngineFs::Ufs => FilesystemKind::Ufs,
         _ => FilesystemKind::Unknown,
+    }
+}
+
+/// Display name of a wire filesystem kind (diagnostics, labels).
+pub fn fs_name(k: FilesystemKind) -> &'static str {
+    match k {
+        FilesystemKind::Apfs => "APFS",
+        FilesystemKind::Hfsplus => "HFS+",
+        FilesystemKind::Ntfs => "NTFS",
+        FilesystemKind::Exfat => "exFAT",
+        FilesystemKind::Fat32 => "FAT",
+        FilesystemKind::Ext4 => "ext4",
+        FilesystemKind::Btrfs => "Btrfs",
+        FilesystemKind::Xfs => "XFS",
+        FilesystemKind::Zfs => "ZFS",
+        FilesystemKind::Refs => "ReFS",
+        FilesystemKind::F2fs => "F2FS",
+        FilesystemKind::Udf => "UDF",
+        FilesystemKind::Iso9660 => "ISO 9660",
+        FilesystemKind::Ufs => "UFS",
+        FilesystemKind::Unknown => "Unknown",
+    }
+}
+
+/// Filesystem of a lost-partition scanner hit.
+pub fn recovered_fs_kind(k: bib_partitions::recover::RecoveredFsKind) -> FilesystemKind {
+    use bib_partitions::recover::RecoveredFsKind as R;
+    match k {
+        R::Apfs => FilesystemKind::Apfs,
+        R::HfsPlus => FilesystemKind::Hfsplus,
+        R::Ntfs => FilesystemKind::Ntfs,
+        R::ExFat => FilesystemKind::Exfat,
+        R::Fat12 | R::Fat16 | R::Fat32 => FilesystemKind::Fat32,
+        R::Ext2 | R::Ext3 | R::Ext4 => FilesystemKind::Ext4,
+        R::Btrfs => FilesystemKind::Btrfs,
+        R::Xfs => FilesystemKind::Xfs,
+        R::Zfs => FilesystemKind::Zfs,
+        R::ReFs => FilesystemKind::Refs,
+        R::F2fs => FilesystemKind::F2fs,
+        R::Iso9660 => FilesystemKind::Iso9660,
+        R::Udf => FilesystemKind::Udf,
+        R::Ufs1 | R::Ufs2 => FilesystemKind::Ufs,
+        _ => FilesystemKind::Unknown,
+    }
+}
+
+/// Parses a filesystem name typed or picked by the user (`fs_hint`).
+pub fn fs_from_hint(hint: &str) -> FilesystemKind {
+    let h = hint.trim().to_ascii_lowercase();
+    match h.as_str() {
+        "refs" => FilesystemKind::Refs,
+        "f2fs" => FilesystemKind::F2fs,
+        "udf" => FilesystemKind::Udf,
+        "iso9660" | "iso 9660" | "iso" => FilesystemKind::Iso9660,
+        "ufs" | "ufs1" | "ufs2" | "ffs" => FilesystemKind::Ufs,
+        _ => fs_from_os_name(&h),
     }
 }
 
@@ -90,6 +151,16 @@ pub fn fs_from_os_name(name: &str) -> FilesystemKind {
         FilesystemKind::Xfs
     } else if n.contains("zfs") {
         FilesystemKind::Zfs
+    } else if n.contains("refs") {
+        FilesystemKind::Refs
+    } else if n.contains("f2fs") {
+        FilesystemKind::F2fs
+    } else if n.contains("udf") {
+        FilesystemKind::Udf
+    } else if n.contains("iso9660") || n.contains("cd9660") {
+        FilesystemKind::Iso9660
+    } else if n == "ufs" || n.contains("ufs2") || n.contains("ffs") {
+        FilesystemKind::Ufs
     } else {
         FilesystemKind::Unknown
     }
@@ -123,12 +194,73 @@ pub fn encryption_info(p: &ProbeResult, unlocked: bool) -> Option<EncryptionInfo
     if info.is_none_or(|i| i.unlockable_with_recovery_key) {
         accepts.push(UnlockMethod::RecoveryKey);
     }
+    let kind = encryption_kind(p.kind, info.map(|i| i.scheme.as_str()).unwrap_or(""));
     Some(EncryptionInfo {
-        kind: encryption_kind(p.kind, info.map(|i| i.scheme.as_str()).unwrap_or("")),
-        locked: !unlocked,
         accepts,
         hint: info.and_then(|i| i.hardware_locked_reason.clone()),
+        scheme: Some(
+            match kind {
+                EncryptionKind::Filevault => "FileVault",
+                EncryptionKind::Bitlocker => "BitLocker",
+                EncryptionKind::Luks => "LUKS",
+                EncryptionKind::Veracrypt => "VeraCrypt",
+            }
+            .to_string(),
+        ),
+        ..EncryptionInfo::basic(kind, !unlocked)
     })
+}
+
+/// Wire name of an encrypted container format.
+pub fn container_scheme(k: bib_crypto::ContainerKind) -> &'static str {
+    match k {
+        bib_crypto::ContainerKind::Luks1 => "LUKS1",
+        bib_crypto::ContainerKind::Luks2 => "LUKS2",
+        bib_crypto::ContainerKind::BitLocker => "BitLocker",
+        _ => "VeraCrypt",
+    }
+}
+
+/// Encryption badge for a container found by `bib_crypto::probe_encrypted_container`.
+pub fn container_encryption(
+    info: &bib_crypto::EncryptedContainerInfo,
+    unlocked: bool,
+) -> EncryptionInfo {
+    use bib_crypto::ContainerKind as C;
+    let (kind, accepts) = match info.kind {
+        C::Luks1 | C::Luks2 => (EncryptionKind::Luks, vec![UnlockMethod::Password]),
+        C::BitLocker => (
+            EncryptionKind::Bitlocker,
+            vec![UnlockMethod::Password, UnlockMethod::RecoveryKey],
+        ),
+        _ => (EncryptionKind::Veracrypt, vec![UnlockMethod::Password]),
+    };
+    let veracrypt = kind == EncryptionKind::Veracrypt;
+    let hint = if veracrypt && !info.certain {
+        Some(
+            "No file system was found here and the data looks random: it may be a \
+             VeraCrypt or TrueCrypt volume."
+                .to_string(),
+        )
+    } else if info.unlocks_without_credentials && !unlocked {
+        Some(
+            "This BitLocker volume is suspended (clear key): unlock opens it without a password."
+                .to_string(),
+        )
+    } else {
+        info.label.clone().filter(|l| !l.trim().is_empty())
+    };
+    EncryptionInfo {
+        kind,
+        locked: !unlocked,
+        accepts,
+        hint,
+        scheme: Some(container_scheme(info.kind).to_string()),
+        cipher: info.cipher.clone(),
+        supports_pim: veracrypt,
+        supports_hidden: veracrypt,
+        uncertain: !info.certain,
+    }
 }
 
 /* --------------------------------- devices -------------------------------- */
@@ -243,11 +375,7 @@ pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> Dev
         .partitions
         .iter()
         .any(|p| p.mount_point.as_deref().is_some_and(is_system_mount));
-    let partitions = d
-        .partitions
-        .iter()
-        .map(|p| os_partition(d, p))
-        .collect();
+    let partitions = d.partitions.iter().map(|p| os_partition(d, p)).collect();
     let mut advisories = Vec::new();
     if let Some(h) = smart.filter(|h| h.recommend_image_first) {
         advisories.push(smart_advisory(h));
@@ -284,6 +412,7 @@ pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> Dev
         partitions,
         advisories,
         image_path: None,
+        virtual_info: None,
     }
 }
 
@@ -342,22 +471,20 @@ fn os_partition(d: &DeviceDescriptor, p: &DevicePartition) -> PartitionInfo {
             } else {
                 None
             };
-            kind.map(|kind| EncryptionInfo {
-                kind,
-                // Mounted encrypted volumes (e.g. macOS startup FileVault) stay scannable
-                // with a FileVault badge; unmounted encrypted volumes prompt to unlock first.
-                locked: p.mount_point.is_none(),
-                accepts: vec![UnlockMethod::Password, UnlockMethod::RecoveryKey],
-                hint: None,
+            // Mounted encrypted volumes (e.g. macOS startup FileVault) stay scannable with
+            // a FileVault badge; unmounted encrypted volumes prompt to unlock first.
+            kind.map(|kind| {
+                let mut e = EncryptionInfo::basic(kind, p.mount_point.is_none());
+                if kind == EncryptionKind::Luks {
+                    e.accepts = vec![UnlockMethod::Password];
+                    e.scheme = Some("LUKS".into());
+                }
+                e
             })
         })
         .or_else(|| {
-            p.is_encrypted.then(|| EncryptionInfo {
-                kind: EncryptionKind::Filevault,
-                locked: p.mount_point.is_none(),
-                accepts: vec![UnlockMethod::Password, UnlockMethod::RecoveryKey],
-                hint: None,
-            })
+            p.is_encrypted
+                .then(|| EncryptionInfo::basic(EncryptionKind::Filevault, p.mount_point.is_none()))
         });
     let role = is_hidden_system_partition(p).then(|| "System".to_string());
     PartitionInfo {
@@ -378,6 +505,7 @@ fn os_partition(d: &DeviceDescriptor, p: &DevicePartition) -> PartitionInfo {
         role,
         encryption,
         advisories: Vec::new(),
+        recovered: false,
     }
 }
 
@@ -397,6 +525,19 @@ pub fn split_partition_id(id: &str) -> Option<(&str, Option<u32>)> {
     }
     let n = part.strip_prefix('p')?.parse().ok()?;
     Some((dev, Some(n)))
+}
+
+/// `"<device>:r<offset>-<length>"` for a partition recovered by the lost-partition
+/// scanner and attached by the user.
+pub fn recovered_partition_id(device_id: &str, offset: u64, length: u64) -> String {
+    format!("{device_id}:r{offset}-{length}")
+}
+
+/// Splits a [`recovered_partition_id`] into the device id, offset and length.
+pub fn split_recovered_partition_id(id: &str) -> Option<(&str, u64, u64)> {
+    let (dev, part) = id.rsplit_once(':')?;
+    let (off, len) = part.strip_prefix('r')?.split_once('-')?;
+    Some((dev, off.parse().ok()?, len.parse().ok()?))
 }
 
 fn volume_name(v: &VolumeInfo) -> String {
@@ -419,7 +560,12 @@ fn volume_name(v: &VolumeInfo) -> String {
 }
 
 /// An opened disk image with every volume probed by the engine.
-pub fn image_device(id: &str, info: &SourceInfo, unlocked: &dyn Fn(&str) -> bool) -> DeviceInfo {
+pub fn image_device(
+    id: &str,
+    info: &SourceInfo,
+    unlocked: &dyn Fn(&str) -> bool,
+    crypto: &dyn Fn(Option<u32>) -> Option<bib_crypto::EncryptedContainerInfo>,
+) -> DeviceInfo {
     let name = std::path::Path::new(&info.path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -440,11 +586,19 @@ pub fn image_device(id: &str, info: &SourceInfo, unlocked: &dyn Fn(&str) -> bool
                 .and_then(|f| f.details.get("role"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let container = v
+                .filesystem
+                .is_none()
+                .then(|| crypto(v.partition))
+                .flatten();
             PartitionInfo {
-                encryption: v
-                    .filesystem
-                    .as_ref()
-                    .and_then(|f| encryption_info(f, unlocked(&pid))),
+                encryption: match &container {
+                    Some(c) => Some(container_encryption(c, unlocked(&pid))),
+                    None => v
+                        .filesystem
+                        .as_ref()
+                        .and_then(|f| encryption_info(f, unlocked(&pid))),
+                },
                 id: pid.clone(),
                 device_id: id.to_string(),
                 name: volume_name(v),
@@ -460,6 +614,7 @@ pub fn image_device(id: &str, info: &SourceInfo, unlocked: &dyn Fn(&str) -> bool
                 container_id: (fs == FilesystemKind::Apfs).then(|| pid.clone()),
                 role,
                 advisories: Vec::new(),
+                recovered: false,
             }
         })
         .collect();
@@ -489,6 +644,7 @@ pub fn image_device(id: &str, info: &SourceInfo, unlocked: &dyn Fn(&str) -> bool
         partitions,
         advisories: vec![image_advisory()],
         image_path: Some(info.path.clone()),
+        virtual_info: None,
     }
 }
 
@@ -560,14 +716,26 @@ pub fn preview_kind(kind: EntryKind, ext: Option<&str>) -> PreviewKind {
     match ext.unwrap_or_default() {
         "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "gif" | "webp" | "bmp" | "svg" | "ico"
         | "avif" => PreviewKind::Image,
-        #[cfg(target_os = "macos")]
-        "heic" | "heif" | "tif" | "tiff" => PreviewKind::Image,
+        // Decoded to PNG by the preview server (`needs_raster_transcode`).
+        "heic" | "heif" | "hif" | "tif" | "tiff" | "psd" | "psb" | "exr" | "hdr" => {
+            PreviewKind::Image
+        }
         "pdf" => PreviewKind::Pdf,
         "mp4" | "m4v" | "mov" | "webm" => PreviewKind::Video,
         "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "oga" | "opus" => PreviewKind::Audio,
         e if EntryCategory::from_extension(e) == EntryCategory::Text => PreviewKind::Text,
         _ => PreviewKind::None,
     }
+}
+
+/// Raster formats the preview server decodes to PNG (or extracts an embedded JPEG
+/// thumbnail from) so they preview the same in every webview (WebView2, WebKitGTK and
+/// WKWebView differ on TIFF, HEIC, WebP and AVIF; none render PSD, EXR or HDR).
+pub fn needs_raster_transcode(ext: Option<&str>) -> bool {
+    matches!(
+        ext.unwrap_or_default(),
+        "tif" | "tiff" | "psd" | "psb" | "exr" | "hdr" | "webp" | "heic" | "heif" | "hif" | "avif"
+    )
 }
 
 /// MIME type for the preview protocol.

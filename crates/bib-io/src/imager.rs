@@ -670,6 +670,10 @@ pub struct ImagingOptions {
     pub skip_size: u64,
     /// Allow replacing an existing destination file (default `false`).
     pub overwrite: bool,
+    /// Run the first copying pass backward from the end of the device (and the second
+    /// pass forward). Useful when the start of a failing drive is the damaged area, or to
+    /// read the end first after a forward run stalled (default `false`).
+    pub reverse: bool,
     /// Where to write the JSON [`ImagingReport`] (bad-range summary); `None` writes none.
     pub mapfile: Option<PathBuf>,
     /// Resumable rescue map ([`ImagingMap`]): checkpointed during the run, and resumed
@@ -695,6 +699,7 @@ impl Default for ImagingOptions {
             min_skip_size: 64 << 10,
             skip_size: 64 << 20,
             overwrite: false,
+            reverse: false,
             mapfile: None,
             mapfile_path: None,
             checkpoint_interval: Duration::from_secs(30),
@@ -1231,9 +1236,10 @@ impl Rescue<'_> {
             }
             let from = if pass == first_pass { first_pos } else { 0 };
             self.enter(ImagingPhase::Copying, pass, from)?;
-            let stopped = match pass {
-                1 => self.copy_forward(from, skipping)?,
-                2 => self.copy_backward(skipping)?,
+            let stopped = match (pass, self.opts.reverse) {
+                (1, false) => self.copy_forward(from, skipping)?,
+                (2, false) | (1, true) => self.copy_backward(skipping)?,
+                (2, true) => self.copy_forward(0, skipping)?,
                 _ => self.copy_forward(0, false)?,
             };
             if stopped {
@@ -1579,6 +1585,31 @@ mod tests {
             .rescue(dev, &mut out, &mut map, &mut |p| seen.push(*p))
             .unwrap();
         (out.into_inner(), map, report, seen)
+    }
+
+    #[test]
+    fn reverse_rescue_reads_the_end_first_and_matches_forward() {
+        let data = pattern(64 * 1024 + 700);
+        let dev = Faulty {
+            inner: MemoryBlockDevice::new(data.clone()),
+            bad: 9000..9100,
+        };
+        let forward = DiskImager::new(opts(4096));
+        let reverse = DiskImager::new(ImagingOptions {
+            reverse: true,
+            ..opts(4096)
+        });
+        let (fwd, _, fwd_report, _) = rescue_mem(&forward, &dev);
+        let (rev, map, rev_report, seen) = rescue_mem(&reverse, &dev);
+        assert_eq!(fwd, rev);
+        assert_eq!(fwd_report.bad_ranges, rev_report.bad_ranges);
+        assert_eq!(map.bytes(BlockStatus::NonTried), 0);
+        // The first read of the reverse copying pass is at the tail of the device.
+        let first = seen
+            .iter()
+            .find(|p| p.phase == ImagingPhase::Copying && p.rescued_bytes > 0)
+            .unwrap();
+        assert!(first.current_pos >= 60 * 1024, "{}", first.current_pos);
     }
 
     // ---------------------------------------------------------- legacy streaming

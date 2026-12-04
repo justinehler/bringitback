@@ -11,7 +11,10 @@
 //! SQLite connection while previews and queries read through others (WAL mode).
 
 pub mod convert;
+mod extras;
+mod jobs;
 pub mod media;
+mod virtual_dev;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -23,8 +26,8 @@ use std::time::{Duration, Instant};
 use bib_engine::{
     deduplicate, deduplicate_session, export_entries, verify_entry_content, ConflictPolicy,
     ContentStatus as EngineContentStatus, DriverRegistry, EngineEvent, EntryDetails, ExportOptions,
-    RecoveryContext, ScanConfig, ScanSession as EngineSession, ScanStatus, Scanner, SessionEntry,
-    Source, SourceInfo, TargetChoice, UnlockCredentials,
+    RecentSessions, RecoveryContext, ScanConfig, ScanSession as EngineSession, ScanStatus, Scanner,
+    SessionEntry, Source, SourceInfo, TargetChoice, UnlockCredentials,
 };
 use bib_fs::{EntryKind, FilesystemKind as EngineFs, HistoryKind, HistoryPoint as EngineHistory};
 use bib_io::{
@@ -34,10 +37,7 @@ use bib_io::{
 
 use crate::error::{BridgeError, BridgeResult};
 use crate::models::*;
-use convert::{
-    fs_entry, iso_ms, now_ms, parse_entry_id, partition_id, preview_kind, split_partition_id,
-    VolumeCtx,
-};
+use convert::{fs_entry, iso_ms, now_ms, parse_entry_id, partition_id, preview_kind, VolumeCtx};
 
 /// Largest hex-viewer read the UI may request in one call.
 pub const MAX_HEX_READ: u64 = 64 * 1024;
@@ -58,6 +58,14 @@ pub trait EventSink: Send + Sync {
     fn recovery_progress(&self, progress: &RecoveryProgress);
     /// Disk imaging progress.
     fn imaging_progress(&self, progress: &ImagingProgress);
+    /// Lost-partition scan progress (`bib://partscan/<job>`).
+    fn partition_scan_progress(&self, _progress: &PartitionScanProgress) {}
+    /// Raw search progress and hits (`bib://search/<job>`).
+    fn raw_search_progress(&self, _progress: &RawSearchProgress) {}
+    /// Camera video reassembly progress (`bib://videorebuild/<job>`).
+    fn video_rebuild_progress(&self, _progress: &VideoRebuildProgress) {}
+    /// Content-duplicate scan progress (`bib://dedup/<job>`).
+    fn duplicate_scan_progress(&self, _progress: &DuplicateScanProgress) {}
 }
 
 /// An [`EventSink`] that drops everything.
@@ -85,6 +93,24 @@ pub fn absolute(path: &str) -> BridgeResult<PathBuf> {
     Ok(p)
 }
 
+/// Writes `bytes` to `path` through a same-directory temporary file and a rename.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let result = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 fn display_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -107,6 +133,16 @@ struct OpenedImage {
     id: String,
     path: PathBuf,
     info: SourceInfo,
+    /// Encrypted containers (LUKS, BitLocker, VeraCrypt) on volumes without a filesystem.
+    crypto: HashMap<Option<u32>, bib_crypto::EncryptedContainerInfo>,
+}
+
+/// What a scan, search or image of a device / partition id reads.
+struct Resolved {
+    source_path: PathBuf,
+    part: Option<u32>,
+    target: TargetChoice,
+    is_image: bool,
 }
 
 /// Sliding window length for smoothed scan throughput & ETA.
@@ -293,6 +329,8 @@ struct Live {
     finished_ms: Option<i64>,
     rate_samples: VecDeque<(Instant, u64)>,
     last_emit: Option<Instant>,
+    /// Last auto-checkpoint of the recent-sessions registry.
+    last_recent: Option<Instant>,
     fs: FilesystemKind,
     vol: Option<VolumeCtx>,
     history: Vec<EngineHistory>,
@@ -322,6 +360,7 @@ impl Live {
             finished_ms: None,
             rate_samples: VecDeque::new(),
             last_emit: None,
+            last_recent: None,
             fs,
             vol: None,
             history: Vec::new(),
@@ -594,11 +633,40 @@ struct Inner {
     preview_bytes_cache: Mutex<Vec<RawThumbEntry>>,
     /// Priority gate so interactive previews and recovery preempt background scan reads.
     io_priority: Arc<IoPriority>,
+    /// Small LRU of raster previews decoded to PNG (TIFF, PSD, EXR, HEIC, ...):
+    /// `(mime, bytes, width, height)`.
+    transcode_cache: Mutex<Vec<TranscodeEntry>>,
+    /// Decrypted containers and assembled arrays, by virtual id.
+    virtuals: Mutex<HashMap<String, Arc<virtual_dev::VirtualDevice>>>,
+    /// Encrypted partition id -> virtual id of its decrypted plaintext.
+    containers: Mutex<HashMap<String, String>>,
+    /// Lost partitions the user attached (persisted next to the work folder).
+    attached: Mutex<Vec<virtual_dev::AttachedPartition>>,
+    /// Container probes of physical drives (`path#size` -> partition -> info).
+    crypto_cache: CryptoCache,
+    /// User carving rules (TOML) compiled for every carving pass.
+    custom_rules: Mutex<Vec<bib_carver::custom_rules::CompiledRule>>,
+    rules_path: PathBuf,
+    /// Registry of recent sessions in `work_dir` (auto-checkpointed).
+    recent: Option<RecentSessions>,
+    /// Latest progress of background jobs (`list_jobs`).
+    job_log: Mutex<Vec<jobs::JobRecord>>,
+    /// Camera video reassembly results, for export.
+    video_results: jobs::VideoResults,
     seq: AtomicU64,
     job_delay: Duration,
 }
 
+/// A decoded raster preview: `(mime, bytes, source width, source height)`.
+pub type TranscodedPreview = (&'static str, Vec<u8>, u32, u32);
+type TranscodeEntry = ((String, String), TranscodedPreview);
+type CryptoCache =
+    Mutex<HashMap<String, (Instant, HashMap<u32, bib_crypto::EncryptedContainerInfo>)>>;
+
 fn open_source_inner(inner: &Inner, path: &Path) -> BridgeResult<Source> {
+    if let Some(src) = virtual_dev::open_virtual(inner, path) {
+        return src;
+    }
     let raw_device = bib_engine::devices::is_raw_device_path(path);
     let cached_desc = if raw_device {
         let want = path.to_string_lossy();
@@ -669,7 +737,16 @@ pub struct StreamInfo {
     pub mime: &'static str,
     pub preview: PreviewKind,
     pub is_raw_image: bool,
+    /// Served decoded to PNG (or as an embedded JPEG) via
+    /// [`Backend::read_transcoded_preview`]; the original bytes when that fails.
+    pub transcode: bool,
 }
+
+/// Longest side of transcoded raster previews.
+pub const TRANSCODE_MAX_DIM: u32 = 2048;
+/// Largest source file decoded for a transcoded preview.
+pub const TRANSCODE_MAX_SOURCE: u64 = 256 << 20;
+const TRANSCODE_CACHE_ENTRIES: usize = 8;
 
 /// Adapts a single recovered entry to `bib_carver::ReadAt` so RAW thumbnail
 /// extraction, Archive Peek and SQLite deleted-record carving stream straight
@@ -815,7 +892,12 @@ impl Backend {
 
     fn build(work_dir: PathBuf, sink: Arc<dyn EventSink>, pull_mode: bool) -> Self {
         let _ = std::fs::create_dir_all(&work_dir);
-        purge_stale_sessions(&work_dir, Duration::from_secs(3 * 24 * 3600));
+        // Unsaved scans stay resumable from the recent list for two weeks.
+        purge_stale_sessions(&work_dir, Duration::from_secs(14 * 24 * 3600));
+        let recent = RecentSessions::new(&work_dir).ok();
+        let rules_path = extras::rules_path(&work_dir);
+        let custom_rules = extras::load_rules(&work_dir);
+        let attached = Self::load_attached(&work_dir);
         Self {
             inner: Arc::new(Inner {
                 registry: bib_engine::default_registry(),
@@ -832,6 +914,16 @@ impl Backend {
                 raw_thumb_cache: Mutex::new(Vec::new()),
                 preview_bytes_cache: Mutex::new(Vec::new()),
                 io_priority: Arc::new(IoPriority::default()),
+                transcode_cache: Mutex::new(Vec::new()),
+                virtuals: Mutex::new(HashMap::new()),
+                containers: Mutex::new(HashMap::new()),
+                attached: Mutex::new(attached),
+                crypto_cache: Mutex::new(HashMap::new()),
+                custom_rules: Mutex::new(custom_rules),
+                rules_path,
+                recent,
+                job_log: jobs::empty_job_log(),
+                video_results: jobs::empty_video_results(),
                 seq: AtomicU64::new(1),
                 job_delay: Duration::from_millis(400),
             }),
@@ -864,6 +956,7 @@ impl Backend {
             }
             lock(&self.inner.raw_thumb_cache).retain(|((sid, _), _)| sid != session_id);
             lock(&self.inner.preview_bytes_cache).retain(|((sid, _), _)| sid != session_id);
+            lock(&self.inner.transcode_cache).retain(|((sid, _), _)| sid != session_id);
         }
         Ok(())
     }
@@ -933,10 +1026,41 @@ impl Backend {
     fn image_devices(&self) -> Vec<DeviceInfo> {
         let unlocked = lock(&self.inner.unlocked).clone();
         let is_unlocked = |pid: &str| unlocked.contains_key(pid);
-        lock(&self.inner.images)
+        let mut out: Vec<DeviceInfo> = lock(&self.inner.images)
             .iter()
-            .map(|i| convert::image_device(&i.id, &i.info, &is_unlocked))
-            .collect()
+            .map(|i| {
+                convert::image_device(&i.id, &i.info, &is_unlocked, &|n| i.crypto.get(&n).cloned())
+            })
+            .collect();
+        for d in &mut out {
+            self.refresh_attached_probe(&d.id);
+            self.decorate_device(d);
+        }
+        out
+    }
+
+    /// A physical drive with container probes, attached partitions and unlock state.
+    fn physical_info(&self, d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> DeviceInfo {
+        let mut info = convert::physical_device(d, smart);
+        let unlocked = lock(&self.inner.unlocked).clone();
+        let crypto = self.physical_containers(d);
+        for p in &mut info.partitions {
+            let n = convert::split_partition_id(&p.id).and_then(|(_, n)| n);
+            if let Some(c) = n.and_then(|n| crypto.get(&n)) {
+                p.encryption = Some(convert::container_encryption(
+                    c,
+                    unlocked.contains_key(&p.id),
+                ));
+            }
+            if let Some(e) = p.encryption.as_mut() {
+                if unlocked.contains_key(&p.id) {
+                    e.locked = false;
+                }
+            }
+        }
+        self.refresh_attached_probe(&d.id);
+        self.decorate_device(&mut info);
+        info
     }
 
     fn smart_for_devices(&self, devices: &[DeviceDescriptor]) -> HashMap<String, SmartHealth> {
@@ -946,7 +1070,10 @@ impl Backend {
         {
             let cache = lock(&self.inner.smart_cache);
             for d in devices {
-                if matches!(d.bus_type, bib_io::BusType::Virtual | bib_io::BusType::Image) {
+                if matches!(
+                    d.bus_type,
+                    bib_io::BusType::Virtual | bib_io::BusType::Image
+                ) {
                     continue;
                 }
                 if let Some((at, health)) = cache.get(&d.path) {
@@ -978,31 +1105,32 @@ impl Backend {
 
     /// Physical drives (from the operating system) and every opened disk image.
     pub fn list_devices(&self) -> BridgeResult<Vec<DeviceInfo>> {
-        let unlocked = lock(&self.inner.unlocked).clone();
         let physical = self.refresh_physical();
         let smart = self.smart_for_devices(&physical);
         let mut out: Vec<DeviceInfo> = physical
             .iter()
-            .map(|d| convert::physical_device(d, smart.get(&d.path)))
+            .map(|d| self.physical_info(d, smart.get(&d.path)))
             .collect();
-        for d in &mut out {
-            for p in &mut d.partitions {
-                if let Some(e) = p.encryption.as_mut() {
-                    if unlocked.contains_key(&p.id) {
-                        e.locked = false;
-                    }
-                }
-            }
-        }
         out.extend(self.image_devices());
+        out.extend(self.virtual_devices());
         // External physical drives first (most common recovery target), then internal
-        // drives (startup disk last), then user-opened disk images, then OS virtual images.
-        out.sort_by_key(|d| match (d.media, d.image_path.is_some(), d.is_internal, d.is_system) {
-            (MediaKind::Image, true, _, _) => 3u8,
-            (MediaKind::Image, false, _, _) => 4u8,
-            (_, _, false, _) => 0u8,
-            (_, _, true, false) => 1u8,
-            (_, _, true, true) => 2u8,
+        // drives (startup disk last), then user-opened disk images, assembled arrays and
+        // OS virtual images.
+        out.sort_by_key(|d| {
+            match (
+                d.virtual_info.is_some(),
+                d.media,
+                d.image_path.is_some(),
+                d.is_internal,
+                d.is_system,
+            ) {
+                (true, ..) => 4u8,
+                (_, MediaKind::Image, true, _, _) => 3u8,
+                (_, MediaKind::Image, false, _, _) => 5u8,
+                (_, _, _, false, _) => 0u8,
+                (_, _, _, true, false) => 1u8,
+                (_, _, _, true, true) => 2u8,
+            }
         });
         Ok(out)
     }
@@ -1020,7 +1148,10 @@ impl Backend {
 
     fn register_image(&self, p: &Path) -> BridgeResult<DeviceInfo> {
         let canonical = std::fs::canonicalize(p)?;
-        let info = bib_engine::open_source_with(&canonical, &self.inner.registry)?;
+        let source = Source::open(&canonical)?;
+        let info = source.inspect(&self.inner.registry);
+        let crypto = Self::probe_containers(&source, &info);
+        drop(source);
         let id = format!("img-{:016x}", fnv64(&canonical.to_string_lossy()));
         {
             let mut images = lock(&self.inner.images);
@@ -1029,6 +1160,7 @@ impl Backend {
                 id: id.clone(),
                 path: canonical,
                 info,
+                crypto,
             });
         }
         self.image_devices()
@@ -1041,6 +1173,9 @@ impl Backend {
     fn device_path(&self, device_id: &str) -> BridgeResult<(PathBuf, bool)> {
         if let Some(i) = lock(&self.inner.images).iter().find(|i| i.id == device_id) {
             return Ok((i.path.clone(), true));
+        }
+        if lock(&self.inner.virtuals).contains_key(device_id) {
+            return Ok((virtual_dev::virtual_path(device_id), false));
         }
         let find = |list: &[DeviceDescriptor]| {
             list.iter()
@@ -1058,6 +1193,9 @@ impl Backend {
         if let Some(img) = self.image_devices().into_iter().find(|d| d.id == device_id) {
             return Some(img);
         }
+        if let Some(v) = lock(&self.inner.virtuals).get(device_id).cloned() {
+            return self.virtual_device_info(&v);
+        }
         let desc = self
             .physical_cached()
             .into_iter()
@@ -1065,27 +1203,48 @@ impl Backend {
         let smart = lock(&self.inner.smart_cache)
             .get(&desc.path)
             .map(|(_, h)| h.clone());
-        Some(convert::physical_device(&desc, smart.as_ref()))
+        Some(self.physical_info(&desc, smart.as_ref()))
     }
 
     /// Unlocks an encrypted volume with a password or recovery key. The secret is kept
     /// in memory for this run only, to scan and read the volume.
     pub fn unlock_volume(&self, req: UnlockRequest) -> BridgeResult<Vec<DeviceInfo>> {
-        let (device_id, part) = split_partition_id(&req.partition_id)
+        virtual_dev::pid_device(&req.partition_id)
             .ok_or_else(|| BridgeError::InvalidInput("Unknown volume.".into()))?;
-        let (path, _) = self.device_path(device_id)?;
-        let source = self.open_source(&path)?;
-        let target = source.target(part)?;
-        let (_, mut fs) = self
-            .inner
-            .registry
-            .open_best(Arc::clone(&target.device))
-            .map_err(|e| BridgeError::Unsupported(format!("This volume can't be opened: {e}")))?;
-        if !fs.info().encrypted {
-            return Err(BridgeError::InvalidInput(
-                "This volume isn't encrypted.".into(),
-            ));
+        if req.secret.len() > 4096 {
+            return Err(BridgeError::InvalidInput("That secret is too long.".into()));
         }
+        if self.container_for(&req.partition_id).is_some() {
+            // Already unlocked in this run.
+            return self.list_devices();
+        }
+        let block = self.open_block(&req.partition_id)?;
+        // LUKS and BitLocker carry signatures: unlock the container itself.
+        let probe = bib_crypto::probe_encrypted_container(block.device.as_ref());
+        if let Some(info) = probe.clone().filter(|c| c.certain) {
+            self.unlock_container(&req, block, info)?;
+            return self.list_devices();
+        }
+        // Filesystem-level encryption (APFS FileVault), else a VeraCrypt guess.
+        let mut fs = match self.inner.registry.open_best(Arc::clone(&block.device)) {
+            Ok((_, fs)) if fs.info().encrypted => fs,
+            Ok(_) => {
+                return Err(BridgeError::InvalidInput(
+                    "This volume isn't encrypted.".into(),
+                ))
+            }
+            Err(e) => {
+                return match probe {
+                    Some(info) => {
+                        self.unlock_container(&req, block, info)?;
+                        self.list_devices()
+                    }
+                    None => Err(BridgeError::Unsupported(format!(
+                        "This volume can't be opened: {e}"
+                    ))),
+                };
+            }
+        };
         let creds = match req.method {
             UnlockMethod::Password => UnlockCredentials {
                 password: Some(req.secret),
@@ -1129,21 +1288,15 @@ impl Backend {
             return Ok(existing.snapshot());
         }
 
-        let (path, is_image) = self.device_path(&req.device_id)?;
-        let part = match &req.partition_id {
-            Some(pid) => {
-                let (dev, n) = split_partition_id(pid)
-                    .filter(|(d, _)| *d == req.device_id)
-                    .ok_or_else(|| BridgeError::InvalidInput("Unknown partition.".into()))?;
-                debug_assert_eq!(dev, req.device_id);
-                n
-            }
-            None => None,
-        };
+        let resolved = self.resolve_target(&req.device_id, req.partition_id.as_deref())?;
+        let (path, is_image) = (resolved.source_path.clone(), resolved.is_image);
         // Fail fast on permissions or missing partition without running slow drive
         // enumeration or synchronous APFS checkpoint walks on the UI-blocking thread.
         let source = self.open_source(&path)?;
-        let target = source.target(part)?;
+        let target = match resolved.target {
+            TargetChoice::Auto => source.auto_target(&self.inner.registry)?.0,
+            _ => source.target(resolved.part)?,
+        };
         let target_len = target.spec.len_bytes;
         let device = self.device_info_cached(&req.device_id);
         let partition = device
@@ -1190,10 +1343,7 @@ impl Backend {
             device_id: req.device_id.clone(),
             partition_id: req.partition_id.clone(),
             source_path: path,
-            target: match part {
-                Some(n) => TargetChoice::Partition(n),
-                None => TargetChoice::WholeDevice,
-            },
+            target: resolved.target,
             source_label,
             mode: req.mode,
             engine_mode,
@@ -1239,6 +1389,7 @@ impl Backend {
             Ok(status) => match status {
                 ScanStatus::Cancelled if h.pause_requested.load(Ordering::Relaxed) => {
                     lock(&h.live).state = ScanState::Paused;
+                    self.checkpoint_recent(&h.main.path);
                     self.emit_progress(h, true);
                 }
                 ScanStatus::Cancelled => self.finalize(h, ScanState::Cancelled),
@@ -1252,6 +1403,7 @@ impl Backend {
                     live.error = Some(e.to_string());
                     live.finished_ms = Some(now_ms());
                 }
+                self.checkpoint_recent(&h.main.path);
                 self.emit_progress(h, true);
             }
         }
@@ -1310,7 +1462,7 @@ impl Backend {
             stop_flag: Arc::clone(stop),
             carve_text: false,
             skip_live_extents: true,
-            ..ScanConfig::default()
+            custom_rules: self.compiled_rules(),
         };
         let scanner = Scanner::new(self.inner.registry.clone());
         let summary = scanner.run(&source, &config, &mut session, &mut |ev| {
@@ -1332,6 +1484,20 @@ impl Backend {
             lock(&h.live).error = Some(e.clone());
         }
         Ok(summary.status)
+    }
+
+    /// Refreshes the recent-sessions record every few seconds while a scan runs, so a
+    /// crash leaves a resumable entry with current counts.
+    fn maybe_checkpoint_recent(&self, h: &ScanHandle, reader: &EngineSession) {
+        const EVERY: Duration = Duration::from_secs(5);
+        {
+            let mut live = lock(&h.live);
+            if live.last_recent.is_some_and(|t| t.elapsed() < EVERY) {
+                return;
+            }
+            live.last_recent = Some(Instant::now());
+        }
+        self.checkpoint_recent_with(reader);
     }
 
     fn on_engine_event(&self, h: &ScanHandle, reader: &EngineSession, ev: EngineEvent) {
@@ -1356,7 +1522,9 @@ impl Backend {
                     } else {
                         (PhaseKey::Carving, "Searching for files by signature".into())
                     };
+                    live.last_recent = Some(Instant::now());
                 }
+                self.checkpoint_recent_with(reader);
                 self.emit_progress(h, true);
             }
             EngineEvent::PhaseChanged { phase } => {
@@ -1400,6 +1568,7 @@ impl Backend {
                         live.set_bytes(done.max(prev));
                     }
                 }
+                self.maybe_checkpoint_recent(h, reader);
                 self.emit_progress(h, false);
             }
             EngineEvent::EntriesBatch(batch) | EngineEvent::CarvedBatch(batch) => {
@@ -1530,6 +1699,7 @@ impl Backend {
             live.eta = None;
             live.finished_ms = Some(now_ms());
         }
+        self.checkpoint_recent(&h.main.path);
         self.emit_progress(h, true);
         // A very short scan can finish before the UI subscribed: say it once more.
         let me = self.clone();
@@ -1675,11 +1845,20 @@ impl Backend {
         if lock(&h.live).state != ScanState::Paused {
             return Err(BridgeError::InvalidInput("This scan isn't paused.".into()));
         }
-        if !bib_engine::devices::is_raw_device_path(&h.source_path) && !h.source_path.exists() {
-            return Err(BridgeError::NotFound(format!(
-                "{} isn't available. Connect the drive or put the disk image back to continue.",
-                h.source_path.display()
-            )));
+        if !self.source_available(&h.source_path) {
+            return Err(BridgeError::NotFound(
+                if virtual_dev::is_virtual_path(&h.source_path) {
+                    "This drive isn't available: unlock the volume, assemble the array or \
+                     connect the drive again to continue."
+                        .to_string()
+                } else {
+                    format!(
+                        "{} isn't available. Connect the drive or put the disk image back to \
+                         continue.",
+                        h.source_path.display()
+                    )
+                },
+            ));
         }
         *lock(&h.stop) = Arc::new(AtomicBool::new(false));
         h.pause_requested.store(false, Ordering::Relaxed);
@@ -1704,6 +1883,7 @@ impl Backend {
                     live.state = ScanState::Cancelled;
                     live.finished_ms = Some(now_ms());
                 }
+                self.checkpoint_recent(&h.main.path);
                 self.emit_progress(&h, true);
             }
             _ => {}
@@ -1759,6 +1939,10 @@ impl Backend {
                 .with_session(&self.inner, creds.as_ref(), |s| Ok(s.save_copy(&dest)?))?;
         }
         lock(&h.live).saved_path = Some(dest.to_string_lossy().into_owned());
+        self.checkpoint_recent(&h.main.path);
+        if !same {
+            self.checkpoint_recent(&dest);
+        }
         self.emit_progress(&h, true);
         Ok(())
     }
@@ -1788,7 +1972,12 @@ impl Backend {
             (meta, s.volume()?)
         };
         let source_path = PathBuf::from(&meta.source_path);
-        let device_id = if source_path.is_file() {
+        let virtual_ids = virtual_dev::is_virtual_path(&source_path)
+            .then(|| self.ids_for_source_path(&meta.source_path))
+            .flatten();
+        let device_id = if let Some((d, _)) = &virtual_ids {
+            d.clone()
+        } else if source_path.is_file() {
             self.register_image(&source_path)
                 .map(|d| d.id)
                 .unwrap_or_else(|_| format!("missing:{}", meta.source_path))
@@ -1799,7 +1988,10 @@ impl Backend {
                 .map(|d| d.id.clone())
                 .unwrap_or_else(|| format!("missing:{}", meta.source_path))
         };
-        let pid = partition_id(&device_id, meta.target.partition);
+        let pid = match &virtual_ids {
+            Some((_, Some(p))) => p.clone(),
+            _ => partition_id(&device_id, meta.target.partition),
+        };
         let device = self.device_info_cached(&device_id);
         let partition = device
             .as_ref()
@@ -1840,7 +2032,11 @@ impl Backend {
         let h = Arc::new(ScanHandle {
             id: id.clone(),
             device_id,
-            partition_id: meta.target.partition.map(|_| pid.clone()),
+            partition_id: if matches!(&virtual_ids, Some((_, Some(_)))) {
+                Some(pid.clone())
+            } else {
+                meta.target.partition.map(|_| pid.clone())
+            },
             source_path,
             target: match meta.target.partition {
                 Some(n) => TargetChoice::Partition(n),
@@ -1867,6 +2063,7 @@ impl Backend {
         });
         self.refresh_from_db(&h);
         lock(&self.inner.sessions).insert(id, Arc::clone(&h));
+        self.checkpoint_recent(&h.main.path);
         Ok(h.snapshot())
     }
 
@@ -2153,7 +2350,66 @@ impl Backend {
             },
             preview: preview_kind(e.kind, e.extension.as_deref()),
             is_raw_image,
+            transcode: !is_raw_image && convert::needs_raster_transcode(e.extension.as_deref()),
         })
+    }
+
+    /// A display-ready PNG (or embedded JPEG) of a TIFF, PSD, EXR, HDR, WebP, HEIC or
+    /// AVIF entry, decoded once and cached: `(mime, bytes, width, height)`. `None` when
+    /// the format needs no transcoding or the data can't be decoded.
+    pub fn read_transcoded_preview(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+    ) -> BridgeResult<Option<TranscodedPreview>> {
+        {
+            let cache = lock(&self.inner.transcode_cache);
+            if let Some((_, hit)) = cache
+                .iter()
+                .find(|((s, e), _)| s == session_id && e == entry_id)
+            {
+                return Ok(Some(hit.clone()));
+            }
+        }
+        let _io = self.inner.io_priority.enter();
+        let (h, view, id) = self.entry_view(session_id, entry_id)?;
+        let creds = h.creds();
+        let decoded = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
+            let e = ctx
+                .session()
+                .get_entry(id)?
+                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))?;
+            let ext = e.extension.clone().unwrap_or_default();
+            if !convert::needs_raster_transcode(Some(&ext))
+                || e.size == 0
+                || e.size > TRANSCODE_MAX_SOURCE
+            {
+                return Ok(None);
+            }
+            let bytes = ctx.read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))?;
+            Ok(bib_carver::raster_preview::transcode_preview_to_png(
+                &ext,
+                &bytes,
+                TRANSCODE_MAX_DIM,
+            )
+            .map(|p| {
+                (
+                    p.mime,
+                    p.bytes,
+                    p.source_width.unwrap_or(p.width),
+                    p.source_height.unwrap_or(p.height),
+                )
+            }))
+        })?;
+        if let Some(d) = &decoded {
+            let mut cache = lock(&self.inner.transcode_cache);
+            cache.retain(|((s, e), _)| !(s == session_id && e == entry_id));
+            if cache.len() >= TRANSCODE_CACHE_ENTRIES {
+                cache.remove(0);
+            }
+            cache.push(((session_id.to_string(), entry_id.to_string()), d.clone()));
+        }
+        Ok(decoded)
     }
 
     /// Extracts the largest embedded JPEG preview from a camera RAW entry (cached so
@@ -2283,7 +2539,10 @@ impl Backend {
         // still attempt to preview if the bytes look decodable; the detail pane shows a
         // caution banner alongside the preview.
         if status == EngineContentStatus::HeaderMismatch
-            && !matches!(kind, PreviewKind::None | PreviewKind::Image | PreviewKind::Text)
+            && !matches!(
+                kind,
+                PreviewKind::None | PreviewKind::Image | PreviewKind::Text
+            )
         {
             return PreviewPayload::None {
                 reason: format!(
@@ -2316,6 +2575,53 @@ impl Backend {
                             ext.to_ascii_uppercase()
                         ),
                     };
+                }
+                if convert::needs_raster_transcode(Some(&ext)) && e.size <= TRANSCODE_MAX_SOURCE {
+                    let cached = lock(&self.inner.transcode_cache)
+                        .iter()
+                        .find(|((s, x), _)| s == session_id && x == entry_id)
+                        .map(|(_, v)| v.clone());
+                    let decoded = cached.or_else(|| {
+                        let bytes = read(0, usize::try_from(e.size).unwrap_or(0))?;
+                        let p = bib_carver::raster_preview::transcode_preview_to_png(
+                            &ext,
+                            &bytes,
+                            TRANSCODE_MAX_DIM,
+                        )?;
+                        let v = (
+                            p.mime,
+                            p.bytes,
+                            p.source_width.unwrap_or(p.width),
+                            p.source_height.unwrap_or(p.height),
+                        );
+                        let mut cache = lock(&self.inner.transcode_cache);
+                        if cache.len() >= TRANSCODE_CACHE_ENTRIES {
+                            cache.remove(0);
+                        }
+                        cache.push(((session_id.to_string(), entry_id.to_string()), v.clone()));
+                        Some(v)
+                    });
+                    if let Some((_, _, width, height)) = decoded {
+                        return PreviewPayload::Image {
+                            url: url("file"),
+                            width,
+                            height,
+                            format: ext.to_ascii_uppercase(),
+                            exif: None,
+                            damaged_from_row: None,
+                        };
+                    }
+                    if !matches!(
+                        ext.as_str(),
+                        "webp" | "avif" | "heic" | "heif" | "tif" | "tiff"
+                    ) {
+                        return PreviewPayload::None {
+                            reason: format!(
+                                "This .{ext} file couldn't be decoded for a preview; it may be \
+                                 damaged or use an unsupported variant. Recover it to open it."
+                            ),
+                        };
+                    }
                 }
                 // For small raster images (<= 4 MiB), read the whole file once and cache it
                 // in RAM so `bib-preview://` serves `<img>` in <1ms without re-reading the disk.
@@ -2484,7 +2790,11 @@ impl Backend {
                             fn len(&self) -> u64 {
                                 self.0.len().min(self.1)
                             }
-                            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                            fn read_at(
+                                &self,
+                                offset: u64,
+                                buf: &mut [u8],
+                            ) -> std::io::Result<usize> {
                                 let cap = self.len();
                                 if offset >= cap {
                                     return Ok(0);
@@ -2496,7 +2806,8 @@ impl Backend {
                             }
                         }
                         let bounded = BoundedReadAt(&reader, 16 << 20);
-                        let res = bib_carver::sqlite_carve::carve_sqlite_deleted(&bounded, None, 200);
+                        let res =
+                            bib_carver::sqlite_carve::carve_sqlite_deleted(&bounded, None, 200);
                         if res.page_size > 0 {
                             return PreviewPayload::Text {
                                 language: TextLanguage::Plain,
@@ -2760,15 +3071,15 @@ impl Backend {
     ) -> BridgeResult<DestinationCheck> {
         let dest = absolute(path)?;
         let h = self.handle(session_id)?;
-        let source = self.open_source(&h.source_path).map_err(|e| {
+        self.open_source(&h.source_path).map_err(|e| {
             BridgeError::NotFound(format!(
                 "The scanned drive isn't available ({e}), so the destination can't be checked."
             ))
         })?;
-        let same_device = match bib_engine::check_destination(&source, &dest, false) {
+        let same_device = match self.guard_destination(&h.source_path, &dest) {
             Ok(()) => false,
-            Err(bib_engine::EngineError::SameDevice(_)) => true,
-            Err(e) => return Err(e.into()),
+            Err(BridgeError::SameDevice(_)) => true,
+            Err(e) => return Err(e),
         };
         let info = self.describe_path(path)?;
         Ok(DestinationCheck {
@@ -2801,23 +3112,124 @@ impl Backend {
         let source = {
             let _io = self.inner.io_priority.enter();
             let s = self.open_source(&h.source_path)?;
-            bib_engine::check_destination(&s, &dest, false)?;
+            self.guard_destination(&h.source_path, &dest)?;
             s
         };
-        let job = self.next_id("recovery");
-        let stop = Arc::new(AtomicBool::new(false));
-        lock(&self.inner.jobs).insert(job.clone(), Arc::clone(&stop));
-        let me = self.clone();
-        let job_id = job.clone();
-        std::thread::Builder::new()
-            .name(format!("bib-{job}"))
-            .spawn(move || {
-                std::thread::sleep(me.inner.job_delay);
-                me.run_recovery(&job_id, &h, &plan, groups, source, &stop);
-                lock(&me.inner.jobs).remove(&job_id);
-            })
-            .map_err(BridgeError::Io)?;
-        Ok(job)
+        if let Some(r) = plan.reference_video_path.as_deref() {
+            let r = absolute(r)?;
+            if !r.is_file() {
+                return Err(BridgeError::InvalidInput(
+                    "The reference video doesn't exist.".into(),
+                ));
+            }
+        }
+        self.spawn_job("recovery", JobKind::Recovery, move |me, job, stop| {
+            me.run_recovery(job, &h, &plan, groups, source, stop);
+        })
+    }
+
+    fn emit_recovery(&self, p: &RecoveryProgress) {
+        self.record_job(&p.job_id, p.state, p);
+        self.inner.sink.recovery_progress(p);
+    }
+
+    fn emit_imaging(&self, p: &ImagingProgress) {
+        self.record_job(&p.job_id, p.state, p);
+        self.inner.sink.imaging_progress(p);
+    }
+
+    /// Repairs damaged JPEG and MP4/MOV files just recovered (`repair_media`): the
+    /// repaired copy is written next to the original as `name.repaired.ext`.
+    fn repair_recovered(
+        &self,
+        ctx: &RecoveryContext,
+        dest: &Path,
+        files: &[bib_engine::RecoveredFile],
+        reference: Option<&Path>,
+        stop: &AtomicBool,
+    ) -> (u64, Vec<FailedFile>) {
+        const MAX_REPAIR: u64 = 512 << 20;
+        let mut repaired = 0u64;
+        let mut failed = Vec::new();
+        let reference = reference.and_then(|p| std::fs::File::open(p).ok());
+        for f in files {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let ext = f
+                .path
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let video = matches!(ext.as_str(), "mp4" | "mov" | "m4v");
+            if !(video || matches!(ext.as_str(), "jpg" | "jpeg")) || f.size == 0 {
+                continue;
+            }
+            let damaged = f.health != "intact"
+                || f.source == bib_fs::EntrySource::RawCarved
+                || ctx
+                    .session()
+                    .content_status(f.entry_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s != EngineContentStatus::Verified);
+            if !damaged || f.size > MAX_REPAIR {
+                continue;
+            }
+            let written = dest.join(f.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let name = written
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let out_path = {
+                let stem = written
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                written.with_file_name(format!("{stem}.repaired.{ext}"))
+            };
+            let result: Result<bool, String> = (|| {
+                if video {
+                    let file = std::fs::File::open(&written).map_err(|e| e.to_string())?;
+                    let refr = reference.as_ref().map(|r| r as &dyn bib_carver::ReadAt);
+                    match bib_carver::repair::repair_mp4(&file, refr) {
+                        Ok(media) => {
+                            let mut out = std::io::BufWriter::new(
+                                std::fs::File::create(&out_path).map_err(|e| e.to_string())?,
+                            );
+                            media.write_to(&file, &mut out).map_err(|e| e.to_string())?;
+                            use std::io::Write;
+                            out.flush().map_err(|e| e.to_string())?;
+                            Ok(true)
+                        }
+                        Err(bib_carver::repair::RepairError::NotDamaged) => Ok(false),
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    let data = std::fs::read(&written).map_err(|e| e.to_string())?;
+                    match bib_carver::repair::repair_jpeg(&data) {
+                        Some(r) => {
+                            write_atomic(&out_path, &r.data).map_err(|e| e.to_string())?;
+                            Ok(true)
+                        }
+                        None => Ok(false),
+                    }
+                }
+            })();
+            match result {
+                Ok(true) => repaired += 1,
+                Ok(false) => {}
+                Err(reason) => {
+                    let _ = std::fs::remove_file(&out_path);
+                    failed.push(FailedFile {
+                        name,
+                        reason: format!("Couldn't repair it: {reason}"),
+                    });
+                }
+            }
+        }
+        (repaired, failed)
     }
 
     fn run_recovery(
@@ -2844,8 +3256,9 @@ impl Backend {
             skipped: 0,
             failed: Vec::new(),
             destination: plan.destination.clone(),
+            repaired: 0,
         };
-        self.inner.sink.recovery_progress(&p);
+        self.emit_recovery(&p);
         let creds = h.creds();
         let mut failed_hard = false;
         let (mut files_base, mut bytes_base) = (0u64, 0u64);
@@ -2912,7 +3325,6 @@ impl Backend {
                 write_manifest: plan.write_manifest,
             };
             let mut last = Instant::now();
-            let sink = &self.inner.sink;
             let mut progress = |x: &bib_engine::ExportProgress| {
                 p.files_total = files_base + x.files_total;
                 p.files_done = files_base + x.files_done;
@@ -2927,7 +3339,7 @@ impl Backend {
                 });
                 if last.elapsed() >= Duration::from_millis(100) {
                     last = Instant::now();
-                    sink.recovery_progress(&p);
+                    self.emit_recovery(&p);
                 }
             };
             match export_entries(
@@ -2948,6 +3360,26 @@ impl Backend {
                     }));
                     files_base = p.files_total;
                     bytes_base = p.bytes_total;
+                    // Remember what was recovered (shown as "already recovered" later,
+                    // also after the session is saved and reopened).
+                    let ids: Vec<i64> = report.files.iter().map(|f| f.entry_id).collect();
+                    let _ = ctx
+                        .session()
+                        .mark_recovered_to(&ids, Some(&plan.destination));
+                    if plan.repair_media && !stop.load(Ordering::Relaxed) {
+                        p.current_file = Some("Repairing damaged photos and videos".into());
+                        self.emit_recovery(&p);
+                        let reference = plan.reference_video_path.as_deref().map(Path::new);
+                        let (n, failed) = self.repair_recovered(
+                            &ctx,
+                            Path::new(&plan.destination),
+                            &report.files,
+                            reference,
+                            stop,
+                        );
+                        p.repaired += n;
+                        p.failed.extend(failed);
+                    }
                 }
                 Err(e) => {
                     p.failed.push(FailedFile {
@@ -2967,7 +3399,7 @@ impl Backend {
         } else {
             JobState::Done
         };
-        self.inner.sink.recovery_progress(&p);
+        self.emit_recovery(&p);
     }
 
     /// Stops a recovery after the file being written (which is removed).
@@ -2992,23 +3424,32 @@ impl Backend {
         }
     }
 
-    /// Checks where a disk image will be written: never onto the drive being imaged.
+    /// Checks where a disk image will be written: never onto the drive being imaged (nor
+    /// onto any member drive of an assembled array or decrypted volume).
     pub fn check_image_destination(
         &self,
         path: &str,
         device_id: &str,
     ) -> BridgeResult<DestinationCheck> {
         let dest = absolute(path)?;
-        let (src, is_image) = self.device_path(device_id)?;
+        let (src, _) = self.device_path(device_id)?;
         let info = self.describe_path(path)?;
         let dest_dir = dest.parent().map(Path::to_path_buf).unwrap_or(dest.clone());
         let dest_c = std::fs::canonicalize(&dest_dir).unwrap_or(dest_dir);
-        let same_device = if is_image {
-            std::fs::canonicalize(&src).ok() == std::fs::canonicalize(&dest).ok()
-        } else {
-            self.mount_owner(&dest_c)
-                .is_some_and(|(id, _)| id == device_id)
-        };
+        let dest_file = std::fs::canonicalize(&dest).ok();
+        let owner = self.mount_owner(&dest_c).map(|(id, _)| id);
+        let physical = self.physical_cached();
+        let same_device = self.source_roots(&src).iter().any(|root| {
+            if root.is_file() {
+                std::fs::canonicalize(root).ok() == dest_file
+            } else {
+                let root_s = root.to_string_lossy();
+                physical
+                    .iter()
+                    .find(|d| d.path == root_s)
+                    .is_some_and(|d| owner.as_deref() == Some(d.id.as_str()))
+            }
+        });
         let need = self.device_size(device_id, None);
         Ok(DestinationCheck {
             enough_space: info.free_bytes.zip(need).map(|(f, n)| f >= n),
@@ -3017,8 +3458,10 @@ impl Backend {
         })
     }
 
-    /// Images a drive or partition into a raw file (bad sectors zero-filled and listed
-    /// in `<image>.badsectors.json`); returns the job id.
+    /// Images a drive or partition into a raw file with the multi-pass `ddrescue`-style
+    /// rescue (copy, trim, split, retry). A rescue map (`<image>.map`) makes interrupted
+    /// or failing-drive jobs resumable; unreadable ranges are zero-filled and listed in
+    /// `<image>.badsectors.json`. Returns the job id.
     pub fn create_disk_image(&self, req: ImagingRequest) -> BridgeResult<String> {
         let dest = absolute(&req.destination)?;
         if dest.parent().is_none_or(|p| !p.is_dir()) {
@@ -3032,36 +3475,67 @@ impl Backend {
                 "Save the disk image on a different drive than the one being imaged.".into(),
             ));
         }
-        let (src, _) = self.device_path(&req.device_id)?;
-        let part = match &req.partition_id {
-            Some(pid) => {
-                split_partition_id(pid)
-                    .filter(|(d, _)| *d == req.device_id)
-                    .ok_or_else(|| BridgeError::InvalidInput("Unknown partition.".into()))?
-                    .1
-            }
-            None => None,
-        };
+        let resolved = self.resolve_target(&req.device_id, req.partition_id.as_deref())?;
         // Fail now on permissions or a missing partition.
-        let source = self.open_source(&src)?;
-        let spec = source.target(part)?.spec;
+        let source = self.open_source(&resolved.source_path)?;
+        let spec = match resolved.target {
+            TargetChoice::Auto => source.auto_target(&self.inner.registry)?.0.spec,
+            _ => source.target(resolved.part)?.spec,
+        };
         drop(source);
-        let job = self.next_id("imaging");
-        let stop = Arc::new(AtomicBool::new(false));
-        lock(&self.inner.jobs).insert(job.clone(), Arc::clone(&stop));
-        let me = self.clone();
-        let job_id = job.clone();
-        std::thread::Builder::new()
-            .name(format!("bib-{job}"))
-            .spawn(move || {
-                std::thread::sleep(me.inner.job_delay);
-                me.run_imaging(&job_id, &src, spec, &dest, &req, &stop);
-                lock(&me.inner.jobs).remove(&job_id);
-            })
-            .map_err(BridgeError::Io)?;
-        Ok(job)
+        let explicit_map = req.mapfile_path.as_deref().map(absolute).transpose()?;
+        let map_path = explicit_map.clone().unwrap_or_else(|| {
+            let mut m = dest.as_os_str().to_owned();
+            m.push(".map");
+            PathBuf::from(m)
+        });
+        if map_path == dest {
+            return Err(BridgeError::InvalidInput(
+                "The rescue map and the disk image need different names.".into(),
+            ));
+        }
+        let existing_map = if map_path.is_file() {
+            bib_io::ImagingMap::load(&map_path).ok()
+        } else {
+            None
+        };
+        let resume = match &existing_map {
+            Some(m) if dest.is_file() && m.size() == spec.len_bytes => !m.is_complete(),
+            Some(_) if explicit_map.is_some() && !dest.is_file() => {
+                return Err(BridgeError::InvalidInput(
+                    "That rescue map belongs to a disk image that no longer exists. Choose the \
+                     image it was made for, or a new map file."
+                        .into(),
+                ))
+            }
+            _ => false,
+        };
+        if !resume && map_path.exists() {
+            if explicit_map.is_some() && existing_map.is_none() {
+                return Err(BridgeError::InvalidInput(
+                    "The rescue map file exists but can't be read.".into(),
+                ));
+            }
+            // A finished map from an earlier run of the same image: start over.
+            std::fs::remove_file(&map_path)?;
+        }
+        let src = resolved.source_path;
+        self.spawn_job("imaging", JobKind::Imaging, move |me, job, stop| {
+            me.run_imaging(
+                job,
+                &src,
+                spec,
+                &dest,
+                &req,
+                &map_path,
+                resume,
+                explicit_map.is_some(),
+                stop,
+            );
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_imaging(
         &self,
         job: &str,
@@ -3069,6 +3543,9 @@ impl Backend {
         spec: bib_engine::TargetSpec,
         dest: &Path,
         req: &ImagingRequest,
+        map_path: &Path,
+        resume: bool,
+        keep_map: bool,
         stop: &Arc<AtomicBool>,
     ) {
         let mut p = ImagingProgress {
@@ -3080,12 +3557,26 @@ impl Backend {
             bad_sectors: 0,
             output_path: dest.to_string_lossy().into_owned(),
             error: None,
+            phase: ImagingPhase::Copying,
+            pass: 1,
+            rescued_bytes: 0,
+            non_tried_bytes: spec.len_bytes,
+            non_trimmed_bytes: 0,
+            non_split_bytes: 0,
+            bad_bytes: 0,
+            bad_areas: 0,
+            read_rate_bps: 0,
+            mapfile_path: Some(map_path.to_string_lossy().into_owned()),
         };
-        self.inner.sink.imaging_progress(&p);
+        self.emit_imaging(&p);
+        let mut sector = 512u64;
         let result = (|| -> BridgeResult<bib_io::ImagingReport> {
             let source = self.open_source(src)?;
             let raw = source.raw_device();
-            let dev: Arc<dyn BlockDevice> = if spec.partition.is_some() {
+            let dev: Arc<dyn BlockDevice> = if spec.partition.is_some()
+                || spec.offset_bytes > 0
+                || spec.len_bytes < raw.len()
+            {
                 Arc::new(SliceBlockDevice::new(
                     raw,
                     spec.offset_bytes,
@@ -3094,33 +3585,71 @@ impl Backend {
             } else {
                 raw
             };
+            sector = u64::from(dev.block_size().max(512));
+            let defaults = ImagingOptions::default();
             let imager = DiskImager::new(ImagingOptions {
-                retry_bad_sectors: !req.skip_bad_sectors && req.read_retries > 0,
+                retry_bad_sectors: !req.skip_bad_sectors,
+                max_retries: if req.skip_bad_sectors {
+                    0
+                } else {
+                    req.max_retries
+                        .unwrap_or(u32::from(req.read_retries))
+                        .min(16)
+                },
+                skip_size: req.skip_size.unwrap_or(defaults.skip_size),
+                reverse: req.reverse.unwrap_or(false),
                 overwrite: true,
+                mapfile_path: Some(map_path.to_path_buf()),
                 stop_flag: Arc::clone(stop),
-                ..ImagingOptions::default()
+                ..defaults
             });
-            let start = Instant::now();
+            let mut map = if resume {
+                bib_io::ImagingMap::load(map_path)?
+            } else {
+                bib_io::ImagingMap::new(dev.len())
+            };
+            let mut file = if resume {
+                std::fs::OpenOptions::new().write(true).open(dest)?
+            } else {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(dest)?
+            };
             let mut last = Instant::now();
-            let sector = u64::from(dev.block_size().max(512));
-            let sink = &self.inner.sink;
-            let report = imager.image_to_path(dev.as_ref(), dest, &mut |x| {
+            let report = imager.rescue(dev.as_ref(), &mut file, &mut map, &mut |x| {
                 p.bytes_done = x.bytes_done;
                 p.bytes_total = x.bytes_total;
                 p.bad_sectors = x.bad_bytes / sector;
-                let secs = start.elapsed().as_secs_f64();
-                if secs > 0.0 {
-                    p.throughput = x.bytes_done as f64 / secs;
-                }
+                p.throughput = x.read_rate_bps as f64;
+                p.phase = match x.phase {
+                    bib_io::ImagingPhase::Copying => ImagingPhase::Copying,
+                    bib_io::ImagingPhase::Trimming => ImagingPhase::Trimming,
+                    bib_io::ImagingPhase::Splitting => ImagingPhase::Splitting,
+                    bib_io::ImagingPhase::Retrying => ImagingPhase::Retrying,
+                    _ => ImagingPhase::Done,
+                };
+                p.pass = x.pass;
+                p.rescued_bytes = x.rescued_bytes;
+                p.non_tried_bytes = x.non_tried_bytes;
+                p.non_trimmed_bytes = x.non_trimmed_bytes;
+                p.non_split_bytes = x.non_split_bytes;
+                p.bad_bytes = x.bad_bytes;
+                p.bad_areas = x.bad_areas;
+                p.read_rate_bps = x.read_rate_bps;
                 if last.elapsed() >= Duration::from_millis(150) {
                     last = Instant::now();
-                    sink.imaging_progress(&p);
+                    self.emit_imaging(&p);
                 }
-            })?;
+            });
+            let flushed = file.sync_all();
+            let report = report?;
+            flushed?;
             if !report.bad_ranges.is_empty() {
-                let mut map = dest.as_os_str().to_owned();
-                map.push(".badsectors.json");
-                let _ = report.write_mapfile(Path::new(&map));
+                let mut bad = dest.as_os_str().to_owned();
+                bad.push(".badsectors.json");
+                let _ = report.write_mapfile(Path::new(&bad));
             }
             Ok(report)
         })();
@@ -3134,9 +3663,21 @@ impl Backend {
         };
         if let Ok(r) = &result {
             p.bytes_done = r.bytes_done;
+            p.rescued_bytes = r.rescued_bytes;
+            p.bad_bytes = r.bad_bytes;
             p.bad_sectors = r.bad_bytes / u64::from(r.sector_size.max(1));
+            p.bad_areas = r.bad_ranges.len() as u64;
+            if r.completed {
+                p.phase = ImagingPhase::Done;
+                p.non_tried_bytes = 0;
+                // A clean, complete image needs no rescue map unless one was asked for.
+                if r.bad_bytes == 0 && !keep_map {
+                    let _ = std::fs::remove_file(map_path);
+                    p.mapfile_path = None;
+                }
+            }
         }
-        self.inner.sink.imaging_progress(&p);
+        self.emit_imaging(&p);
     }
 
     /// Stops an imaging job after the current chunk.
