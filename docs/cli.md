@@ -16,8 +16,9 @@ It is designed for both interactive terminal use and automated workflows (shell 
 | Code | Meaning |
 | --- | --- |
 | `0` | Command completed cleanly. |
-| `1` | Fatal error (bad arguments, unreadable source, bad password, permission denied, same-device guard triggered). |
-| `2` | Partial or no-op completion (scan stopped early, some recovered files were skipped or failed, or `bib repair` found nothing to fix). |
+| `1` | Fatal error (unreadable source, bad password, permission denied, same-device guard triggered). |
+| `2` | Invalid command-line arguments (usage error). |
+| `3` | Partial or no-op completion (scan stopped early, some recovered files were skipped or failed, image has unreadable sectors, or `bib repair` found nothing to fix). |
 
 ---
 
@@ -137,7 +138,7 @@ bib repair broken.mp4 --reference healthy_from_same_camera.mp4 -o playable.mp4
 1. **Always pass `--json`** on `devices`, `inspect`, `partitions`, `scan`, `list`, `recover`, `image`, `search`, `raid`, `dedup`, `repair`, and `sessions`. Output on `stdout` is strictly valid JSON; status/progress never pollutes `stdout`.
 2. **Use non-interactive credentials:** set `BIB_PASSWORD` or `BIB_RECOVERY_KEY` in the environment, or pass `--password-file <path>`, so `bib` never blocks waiting for a TTY prompt.
 3. **Prefer session files (`-s`):** run `bib scan` once to produce a `.bibscan` SQLite session, then run as many `bib list --json`, `bib dedup --json`, and `bib recover --json` queries as needed without re-scanning the drive.
-4. **Check exit codes:** exit `0` = complete success, `1` = hard error, `2` = partial result (parse the JSON payload for exact `skipped` / `errors` / `cancelled` details).
+4. **Check exit codes:** `0` = complete success, `1` = hard error, `2` = usage error, `3` = partial result (parse the JSON payload for exact `skipped` / `errors` / `cancelled` details). With `--json`, errors are also printed on `stdout` as `{"error", "exitCode"}`.
 5. **Discover flags dynamically:** every subcommand supports `--help` with complete flag names, accepted enum values, and defaults.
 
 ---
