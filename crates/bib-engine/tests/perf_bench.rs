@@ -8,14 +8,12 @@
     clippy::panic
 )]
 
-use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use apfs_testgen::{BuilderOptions, ContainerBuilder, Layout, VolumeBuilder};
 use bib_carver::{CarveConfig, Carver};
-use bib_engine::helper::{serve, HelperClient, HelperPolicy};
 use bib_engine::{
     export_entries, DriverRegistry, ExportOptions, RecoveryContext, ScanConfig,
     ScanMode as EngineScanMode, ScanSession, Scanner, Source,
@@ -613,10 +611,14 @@ fn bench_apfs_snapshots_and_checkpoints() {
     assert!(del_cp + del_snap >= 8);
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "performance benchmark"]
 fn bench_helper_ipc() {
+    use std::io::Write;
     use std::os::unix::net::UnixStream;
+
+    use bib_engine::helper::{serve, HelperClient, HelperPolicy};
 
     let tmp = tempfile::tempdir().unwrap();
     let img_path = tmp.path().join("disk.img");
