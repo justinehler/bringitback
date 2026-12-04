@@ -5,6 +5,10 @@
 
 #![allow(dead_code)]
 
+mod formats;
+#[allow(unused_imports)]
+pub use formats::*;
+
 pub struct Rng(u64);
 
 impl Rng {

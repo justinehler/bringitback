@@ -15,12 +15,14 @@
 //! | QCOW2 v2/v3 (+ deflate/zstd) | [`Qcow2BlockDevice`]   |
 //! | VMDK (sparse, streamOptimized, flat descriptors) | [`VmdkBlockDevice`] |
 //! | UDIF `.dmg` (raw, zero, ADC, zlib, bzip2, LZFSE) | [`DmgBlockDevice`] |
+//! | EnCase / EWF `.E01` (single and multi-segment) | [`E01BlockDevice`] |
 //!
 //! [`open_image_auto`] picks the right reader from the file's magic numbers (and, for
 //! split images, its name).
 
 mod codec;
 pub mod dmg;
+pub mod e01;
 pub mod qcow2;
 pub mod raw_split;
 mod util;
@@ -39,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use crate::{BlockDevice, FileBlockDevice, Result};
 
 pub use dmg::{DmgBlockDevice, DmgChunkKind};
+pub use e01::{E01BlockDevice, E01Info};
 pub use qcow2::{Qcow2BlockDevice, Qcow2Compression};
 pub use raw_split::{ConcatBlockDevice, SplitRawBlockDevice};
 pub use vhd::{VhdBlockDevice, VhdDiskType};
@@ -63,6 +66,8 @@ pub enum ImageFormat {
     Vmdk,
     /// Apple UDIF disk image with a `koly` trailer.
     UdifDmg,
+    /// EnCase / Expert Witness Format forensic image (`.E01`, `.E02`, ...).
+    E01,
 }
 
 impl ImageFormat {
@@ -76,6 +81,7 @@ impl ImageFormat {
             ImageFormat::Qcow2 => "QCOW2",
             ImageFormat::Vmdk => "VMDK",
             ImageFormat::UdifDmg => "Apple disk image (UDIF)",
+            ImageFormat::E01 => "EnCase forensic image (E01)",
         }
     }
 }
@@ -85,6 +91,9 @@ impl ImageFormat {
 pub fn detect_format_from_bytes(head: &[u8], tail: &[u8], len: u64) -> ImageFormat {
     if head.starts_with(&qcow2::MAGIC) {
         return ImageFormat::Qcow2;
+    }
+    if head.starts_with(&e01::MAGIC) {
+        return ImageFormat::E01;
     }
     if head.starts_with(b"vhdxfile") {
         return ImageFormat::Vhdx;
@@ -128,6 +137,7 @@ pub fn open_image(path: &Path) -> Result<(Arc<dyn BlockDevice>, ImageFormat)> {
     let dev: Arc<dyn BlockDevice> = match format {
         ImageFormat::SplitRaw => Arc::new(SplitRawBlockDevice::open(path)?),
         ImageFormat::Vmdk => Arc::new(VmdkBlockDevice::open(path)?),
+        ImageFormat::E01 => Arc::new(E01BlockDevice::open(path)?),
         ImageFormat::Raw => {
             let file = FileBlockDevice::open(path)?;
             let head: [u8; 8] = util::read_head(&file, 0)?;
@@ -147,7 +157,8 @@ pub fn open_image_auto(path: &Path) -> Result<Arc<dyn BlockDevice>> {
 }
 
 /// Detects the format of an already-open device and wraps it with the matching reader.
-/// Split images and VMDK descriptors that reference other files need a path: use
+/// Split images, multi-segment E01 images and VMDK descriptors that reference other
+/// files need a path: use
 /// [`open_image`] for those.
 pub fn open_device_auto(dev: Arc<dyn BlockDevice>) -> Result<(Arc<dyn BlockDevice>, ImageFormat)> {
     let (head, tail) = head_and_tail(dev.as_ref())?;
@@ -163,6 +174,7 @@ fn open_device_as(dev: Arc<dyn BlockDevice>, format: ImageFormat) -> Result<Arc<
         ImageFormat::Qcow2 => Arc::new(Qcow2BlockDevice::new(dev)?),
         ImageFormat::Vmdk => Arc::new(VmdkBlockDevice::new(dev)?),
         ImageFormat::UdifDmg => Arc::new(DmgBlockDevice::new(dev)?),
+        ImageFormat::E01 => Arc::new(E01BlockDevice::new(dev)?),
     })
 }
 
@@ -221,6 +233,12 @@ mod tests {
                 "disk.dmg",
                 testgen::dmg(&data, 1024, &[DmgPart::Zlib, DmgPart::Raw], 2048),
                 ImageFormat::UdifDmg,
+                data.clone(),
+            ),
+            (
+                "evidence.E01",
+                testgen::e01(&data, 64, usize::MAX).remove(0),
+                ImageFormat::E01,
                 data.clone(),
             ),
         ];
@@ -290,6 +308,10 @@ mod tests {
         assert_eq!(
             detect_format_from_bytes(&z, b"koly", 1024),
             ImageFormat::UdifDmg
+        );
+        assert_eq!(
+            detect_format_from_bytes(b"EVF\x09\x0d\x0a\xff\x00\x01\x01\x00", &z, 1024),
+            ImageFormat::E01
         );
         // A `conectix` string with a bad checksum is not taken for a VHD.
         assert_eq!(

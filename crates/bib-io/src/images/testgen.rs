@@ -708,3 +708,113 @@ pub(crate) fn dmg(data: &[u8], spc: u64, parts: &[DmgPart], covered: u64) -> Vec
     img.extend_from_slice(&k);
     img
 }
+
+// ------------------------------------------------------------------------ E01 --
+
+fn e01_section(out: &mut Vec<u8>, typ: &str, data: &[u8], last: bool) {
+    let start = out.len() as u64;
+    let size = 76 + data.len() as u64;
+    let mut d = vec![0u8; 76];
+    d[..typ.len()].copy_from_slice(typ.as_bytes());
+    let next = if last { start } else { start + size };
+    d[16..24].copy_from_slice(&next.to_le_bytes());
+    d[24..32].copy_from_slice(&size.to_le_bytes());
+    let c = crate::images::e01::adler32(&d[..72]);
+    d[72..76].copy_from_slice(&c.to_le_bytes());
+    out.extend_from_slice(&d);
+    out.extend_from_slice(data);
+}
+
+/// EWF-E01 segment files holding `data` (a multiple of 512 bytes) in chunks of `spc`
+/// sectors, at most `chunks_per_segment` chunks per segment. Compressible chunks are
+/// stored zlib-compressed, the others raw with an Adler-32. Odd segments use absolute
+/// table offsets (base 0), even segments EnCase 6 style base-relative offsets; the
+/// first segment splits its chunks over two `sectors` + `table` pairs.
+pub(crate) fn e01(data: &[u8], spc: u32, chunks_per_segment: usize) -> Vec<Vec<u8>> {
+    assert_eq!(data.len() & 511, 0);
+    let chunk = spc as usize * 512;
+    let chunks: Vec<&[u8]> = data.chunks(chunk).collect();
+    let mut volume = vec![0u8; 1052];
+    volume[0] = 0x01;
+    volume[4..8].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+    volume[8..12].copy_from_slice(&spc.to_le_bytes());
+    volume[12..16].copy_from_slice(&512u32.to_le_bytes());
+    volume[16..24].copy_from_slice(&((data.len() / 512) as u64).to_le_bytes());
+    let c = crate::images::e01::adler32(&volume[..1048]);
+    volume[1048..1052].copy_from_slice(&c.to_le_bytes());
+
+    let groups: Vec<&[&[u8]]> = chunks.chunks(chunks_per_segment.max(1)).collect();
+    let mut out = Vec::new();
+    for (si, group) in groups.iter().enumerate() {
+        let number = si as u16 + 1;
+        let mut seg = MAGIC_E01.to_vec();
+        seg.push(1);
+        seg.extend_from_slice(&number.to_le_bytes());
+        seg.extend_from_slice(&[0, 0]);
+        if si == 0 {
+            let text =
+                b"1\nmain\nc\tn\ta\te\tt\nCASE-1\tEV-1\tBringItBack test\tExaminer\tnotes\n\n";
+            e01_section(
+                &mut seg,
+                "header",
+                &miniz_oxide::deflate::compress_to_vec_zlib(text, 6),
+                false,
+            );
+            e01_section(&mut seg, "volume", &volume, false);
+        } else {
+            e01_section(&mut seg, "data", &volume, false);
+        }
+        let halves: Vec<&[&[u8]]> = if si == 0 && group.len() > 1 {
+            let (a, b) = group.split_at(group.len() / 2);
+            vec![a, b]
+        } else {
+            vec![group]
+        };
+        for half in halves {
+            let sectors_at = seg.len() as u64;
+            let base = if si % 2 == 1 { sectors_at } else { 0 };
+            let mut stored = Vec::new();
+            let mut entries = Vec::new();
+            for (ci, c) in half.iter().enumerate() {
+                let at = sectors_at + 76 + stored.len() as u64 - base;
+                let z = miniz_oxide::deflate::compress_to_vec_zlib(c, 6);
+                // Every third chunk is stored raw regardless, to cover both paths.
+                if z.len() < c.len() && ci % 3 != 2 {
+                    entries.push(at as u32 | 0x8000_0000);
+                    stored.extend_from_slice(&z);
+                } else {
+                    entries.push(at as u32);
+                    stored.extend_from_slice(c);
+                    stored.extend_from_slice(&crate::images::e01::adler32(c).to_le_bytes());
+                }
+            }
+            e01_section(&mut seg, "sectors", &stored, false);
+            let mut table = vec![0u8; 24];
+            table[..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+            table[8..16].copy_from_slice(&base.to_le_bytes());
+            let c = crate::images::e01::adler32(&table[..20]);
+            table[20..24].copy_from_slice(&c.to_le_bytes());
+            let mut raw = Vec::new();
+            for e in &entries {
+                raw.extend_from_slice(&e.to_le_bytes());
+            }
+            table.extend_from_slice(&raw);
+            table.extend_from_slice(&crate::images::e01::adler32(&raw).to_le_bytes());
+            e01_section(&mut seg, "table", &table, false);
+            e01_section(&mut seg, "table2", &table, false);
+        }
+        let last = si + 1 == groups.len();
+        if last {
+            let mut hash = vec![0xABu8; 16];
+            hash.extend_from_slice(&[0; 16]);
+            let c = crate::images::e01::adler32(&hash);
+            hash.extend_from_slice(&c.to_le_bytes());
+            e01_section(&mut seg, "hash", &hash, false);
+        }
+        e01_section(&mut seg, if last { "done" } else { "next" }, &[], true);
+        out.push(seg);
+    }
+    out
+}
+
+const MAGIC_E01: [u8; 8] = *b"EVF\x09\x0d\x0a\xff\x00";

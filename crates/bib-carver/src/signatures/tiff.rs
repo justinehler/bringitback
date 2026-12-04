@@ -1,4 +1,8 @@
-//! TIFF and TIFF-based camera RAW (CR2, DNG, NEF, ARW, PEF).
+//! TIFF and TIFF-based camera RAW (CR2, DNG, NEF, ARW, PEF, ORF, RW2).
+//!
+//! Olympus ORF (`IIRO`, `IIRS`, `MMOR`) and Panasonic RW2 (`IIU\0`) use
+//! their own header magic but the same IFD structure. RW2 stores its embedded
+//! preview as the `JpgFromRaw` tag (0x002E) and its sensor size in tags 2/3.
 //!
 //! The file size is the furthest extent referenced by any IFD: the IFD tables
 //! themselves, out-of-line tag values, strip and tile data, embedded JPEG
@@ -16,6 +20,8 @@ const DNG: Format = Format::new(FileCategory::Photo, "dng", "image/x-adobe-dng")
 const NEF: Format = Format::new(FileCategory::Photo, "nef", "image/x-nikon-nef");
 const ARW: Format = Format::new(FileCategory::Photo, "arw", "image/x-sony-arw");
 const PEF: Format = Format::new(FileCategory::Photo, "pef", "image/x-pentax-pef");
+const ORF: Format = Format::new(FileCategory::Photo, "orf", "image/x-olympus-orf");
+const RW2: Format = Format::new(FileCategory::Photo, "rw2", "image/x-panasonic-rw2");
 
 const MAX_IFDS: usize = 128;
 const MAX_ARRAY: u64 = 1 << 20;
@@ -48,6 +54,7 @@ impl Endian {
 #[derive(Default)]
 struct State {
     extent: u64,
+    rw2: bool,
     has_dims: bool,
     has_image_data: bool,
     dng: bool,
@@ -78,9 +85,12 @@ impl Detector for Tiff {
         if head.len() < 16 {
             return None;
         }
-        let e = match &head[..4] {
-            b"II\x2A\x00" => Endian { little: true },
-            b"MM\x00\x2A" => Endian { little: false },
+        let (e, flavour) = match &head[..4] {
+            b"II\x2A\x00" => (Endian { little: true }, None),
+            b"MM\x00\x2A" => (Endian { little: false }, None),
+            b"IIRO" | b"IIRS" => (Endian { little: true }, Some(ORF)),
+            b"MMOR" => (Endian { little: false }, Some(ORF)),
+            b"IIU\x00" => (Endian { little: true }, Some(RW2)),
             _ => return None,
         };
         let ifd0 = u64::from(e.u32(&head[4..8]));
@@ -91,6 +101,7 @@ impl Detector for Tiff {
 
         let mut st = State {
             extent: 8,
+            rw2: flavour == Some(RW2),
             ..State::default()
         };
         let mut queue = vec![ifd0];
@@ -111,7 +122,9 @@ impl Detector for Tiff {
         if !st.has_dims && !st.has_image_data {
             return None;
         }
-        let format = if st.dng {
+        let format = if let Some(f) = flavour {
+            f
+        } else if st.dng {
             DNG
         } else if cr2 {
             CR2
@@ -183,6 +196,10 @@ fn parse_ifd(
         };
         match tag {
             256 | 257 => st.has_dims = true,
+            // RW2 SensorWidth / SensorHeight.
+            2 | 3 if st.rw2 => st.has_dims = true,
+            // RW2 JpgFromRaw: an embedded JPEG stored as UNDEFINED bytes.
+            46 if st.rw2 && data_len > 4 => st.has_image_data = true,
             271 if st.make == [0; 8] => {
                 let n = (cnt as usize).min(8);
                 if data_len <= 4 {

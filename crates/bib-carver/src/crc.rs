@@ -83,11 +83,17 @@ static CRC8_FLAC: [u8; 256] = msb_table8(0x07);
 
 /// CRC-32/ISO-HDLC as used by PNG and ZIP.
 pub(crate) fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
+    crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+}
+
+/// Raw reflected CRC-32 (polynomial 0xEDB88320) register update, without
+/// the initial or final inversion. `crc32` is `!crc32_update(!0, data)`;
+/// the Outlook PST header CRC is `crc32_update(0, data)`.
+pub(crate) fn crc32_update(mut c: u32, data: &[u8]) -> u32 {
     for &b in data {
         c = CRC32_IEEE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
     }
-    c ^ 0xFFFF_FFFF
+    c
 }
 
 /// CRC-32 used by Ogg pages (MSB-first, polynomial 0x04C11DB7, zero init).
@@ -140,6 +146,8 @@ mod tests {
     #[test]
     fn known_vectors() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let split = crc32_update(crc32_update(!0, b"1234"), b"56789");
+        assert_eq!(!split, 0xCBF4_3926);
         let mut ogg = OggCrc::default();
         ogg.update(b"123456789");
         assert_eq!(ogg.value(), 0x89A1_897F);

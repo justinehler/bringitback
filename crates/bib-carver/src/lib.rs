@@ -23,8 +23,12 @@
 //! [`raw_thumb`] (embedded RAW previews), [`archive_peek`] (ZIP/TAR
 //! listings), [`sqlite_carve`] (deleted SQLite rows, including `-wal`
 //! frames), [`search`] (raw text/hex search), [`custom_rules`] (user
-//! signatures plugged into [`CarveConfig::custom_rules`]) and
-//! [`camera_video`] (reassembly of fragmented, interleaved camera videos).
+//! signatures plugged into [`CarveConfig::custom_rules`]),
+//! [`camera_video`] (reassembly of fragmented, interleaved camera videos),
+//! [`repair`] (best-effort repair of truncated JPEGs and unfinalized MP4/MOV
+//! recordings on export) and [`raster_preview`] (pure-Rust PNG previews of
+//! TIFF, BMP, WebP, HDR, EXR and PSD files, and embedded HEIC/AVIF
+//! thumbnails, for webviews that cannot render them).
 //!
 //! Any [`bib_io::BlockDevice`] is a carving source: `dyn BlockDevice` implements
 //! [`ReadAt`] (so `&dyn BlockDevice` and `Arc<dyn BlockDevice>` can be passed
@@ -73,8 +77,10 @@ mod crc;
 pub mod custom_rules;
 mod dedup;
 mod engine;
+pub mod raster_preview;
 pub mod raw_thumb;
 mod reader;
+pub mod repair;
 pub mod search;
 mod signatures;
 mod source;
