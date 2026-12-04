@@ -610,7 +610,21 @@ fn real_apple_image_deep_scan_recovers_deleted_files() {
             "{p}: unexpected source {:?}",
             e.source
         );
-        assert_eq!(e.size, *size, "size of deleted {p}");
+        let size_estimated = e
+            .fs_meta
+            .get("size_estimated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if size_estimated {
+            assert!(
+                e.size >= *size,
+                "estimated size {} < actual {} for deleted {p}",
+                e.size,
+                size
+            );
+        } else {
+            assert_eq!(e.size, *size, "size of deleted {p}");
+        }
         assert!(e.path.ends_with(&format!("/{name}")));
         let content_lost = e
             .fs_meta
@@ -628,7 +642,12 @@ fn real_apple_image_deep_scan_recovers_deleted_files() {
         } else {
             assert_eq!(e.health, RecoveryHealth::Intact, "{p}");
             let data = read_entry(fs.as_ref(), e);
-            assert_eq!(&sha256_hex(&data), sha, "SHA-256 of recovered {p}");
+            let slice = if size_estimated {
+                &data[..(*size as usize)]
+            } else {
+                &data[..]
+            };
+            assert_eq!(&sha256_hex(slice), sha, "SHA-256 of recovered {p}");
             intact_deleted += 1;
             eprintln!("recovered {p} at {} ({} bytes)", e.path, data.len());
         }

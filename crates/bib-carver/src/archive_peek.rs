@@ -633,6 +633,10 @@ impl SeqSource for PlainSource<'_> {
     }
 }
 
+/// Cap on total decompressed bytes streamed when peeking a `.tar.gz` archive,
+/// preventing gzip bombs from stalling preview generation.
+const MAX_GZIP_DECOMPRESSED: u64 = 256 << 20;
+
 /// Streaming gzip decoder over a [`ReadAt`].
 struct GzSource<'a> {
     reader: &'a dyn ReadAt,
@@ -644,6 +648,7 @@ struct GzSource<'a> {
     out: Vec<u8>,
     out_start: usize,
     out_end: usize,
+    total_out: u64,
     done: bool,
 }
 
@@ -676,6 +681,7 @@ impl<'a> GzSource<'a> {
             out: vec![0; 64 * 1024],
             out_start: 0,
             out_end: 0,
+            total_out: 0,
             done: false,
         })
     }
@@ -683,7 +689,8 @@ impl<'a> GzSource<'a> {
     /// Makes decompressed bytes available; returns false at the end.
     fn fill(&mut self) -> io::Result<bool> {
         while self.out_start == self.out_end {
-            if self.done {
+            if self.done || self.total_out >= MAX_GZIP_DECOMPRESSED {
+                self.done = true;
                 return Ok(false);
             }
             if self.in_start == self.in_end {
@@ -703,6 +710,7 @@ impl<'a> GzSource<'a> {
             self.in_start += r.bytes_consumed;
             self.out_start = 0;
             self.out_end = r.bytes_written;
+            self.total_out = self.total_out.saturating_add(r.bytes_written as u64);
             match r.status {
                 Ok(MZStatus::StreamEnd) => self.done = true,
                 Ok(_) => {}
@@ -831,7 +839,7 @@ fn pax_records(data: &[u8]) -> Vec<(String, String)> {
         else {
             break;
         };
-        if len == 0 || p + len > data.len() {
+        if len <= sp + 1 || p.checked_add(len).is_none_or(|e| e > data.len()) {
             break;
         }
         let rec = &data[p + sp + 1..p + len];
@@ -874,7 +882,10 @@ fn peek_tar(src: &mut dyn SeqSource, max_entries: usize) -> Result<ArchiveSummar
             break;
         }
         let size = parse_octal(&header[124..136]).ok_or(PeekError::Corrupt("bad TAR size"))?;
-        let padded = size.div_ceil(512) * 512;
+        let padded = size
+            .div_ceil(512)
+            .checked_mul(512)
+            .ok_or(PeekError::Corrupt("TAR size overflow"))?;
         let typeflag = header[156];
         match typeflag {
             b'L' | b'x' | b'g' if size <= MAX_META => {
@@ -916,7 +927,10 @@ fn peek_tar(src: &mut dyn SeqSource, max_entries: usize) -> Result<ArchiveSummar
         }
         let real_size = pax_size.take().unwrap_or(size);
         let data_len = if real_size != size {
-            real_size.div_ceil(512) * 512
+            real_size
+                .div_ceil(512)
+                .checked_mul(512)
+                .ok_or(PeekError::Corrupt("TAR PAX size overflow"))?
         } else {
             padded
         };
@@ -1202,5 +1216,9 @@ pub(crate) mod tests {
             junk[..3].copy_from_slice(&[0x1f, 0x8b, 0x08]);
             let _ = peek_archive(&junk, 10);
         }
+        // Malformed PAX record whose declared length is shorter than its prefix must not panic.
+        assert!(pax_records(b"1 x\n").is_empty());
+        assert!(pax_records(b"2 a=b\n").is_empty());
+        assert!(pax_records(b"999999999999999999999 a=b\n").is_empty());
     }
 }

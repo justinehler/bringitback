@@ -1,6 +1,6 @@
 [package]
 name = "bringitback-desktop"
-version = "0.1.0"
+version = "0.0.1"
 description = "BringItBack: free, open-source file and partition recovery"
 authors = ["Justin Ehler"]
 license = "MIT"

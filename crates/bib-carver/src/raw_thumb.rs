@@ -181,7 +181,7 @@ fn scan_preview_boxes(data: &[u8], base: u64, out: &mut Cands) {
             let Some(size) = be32_at(data, start).map(|s| s as usize) else {
                 continue;
             };
-            if size < 24 || start + size > data.len() {
+            if size < 24 || start.checked_add(size).is_none_or(|e| e > data.len()) {
                 continue;
             }
             let payload = &data[start + 8..start + size];

@@ -115,6 +115,13 @@ fn parse_mish(m: &[u8], data_fork: u64, out: &mut Vec<Chunk>) -> Result<()> {
     let first_sector = be_u64(m, 8)?;
     let data_offset = be_u64(m, 24)?;
     let count = be_u32(m, 200)? as usize;
+    let table_end = count
+        .checked_mul(40)
+        .and_then(|n| n.checked_add(204))
+        .ok_or_else(|| corrupt("DMG chunk table length overflows"))?;
+    if table_end > m.len() {
+        return Err(corrupt("DMG chunk table truncated"));
+    }
     let base = add(data_fork, data_offset)?;
     for i in 0..count {
         let c = sub(m, 204 + i * 40, 40)?;
@@ -126,7 +133,9 @@ fn parse_mish(m: &[u8], data_fork: u64, out: &mut Vec<Chunk>) -> Result<()> {
         if sectors == 0 {
             continue;
         }
+        let start = mul(sector, SECTOR)?;
         let len = mul(sectors, SECTOR)?;
+        let _ = add(start, len)?;
         let compressed = !matches!(
             kind,
             DmgChunkKind::Zero | DmgChunkKind::Raw | DmgChunkKind::Ignored
@@ -138,7 +147,7 @@ fn parse_mish(m: &[u8], data_fork: u64, out: &mut Vec<Chunk>) -> Result<()> {
         }
         out.push(Chunk {
             kind,
-            start: mul(sector, SECTOR)?,
+            start,
             len,
             src: add(base, be_u64(c, 24)?)?,
             src_len: be_u64(c, 32)?,
@@ -311,7 +320,10 @@ impl BlockDevice for DmgBlockDevice {
                 .filter(|(_, c)| pos < c.start.saturating_add(c.len));
             let remaining = (n - done) as u64;
             let (take, chunk) = match covering {
-                Some((i, c)) => ((c.start + c.len - pos).min(remaining), Some((i, c))),
+                Some((i, c)) => (
+                    (c.start.saturating_add(c.len) - pos).min(remaining),
+                    Some((i, c)),
+                ),
                 None => {
                     // A gap: zeros up to the next chunk.
                     let next = self.chunks.get(idx).map_or(u64::MAX, |c| c.start);

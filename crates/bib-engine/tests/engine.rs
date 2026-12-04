@@ -590,10 +590,36 @@ fn carve_only_raw_image_and_resume() {
         .unwrap_err();
     assert!(err.to_string().contains("carve"), "{err}");
 
-    // Stop at the first hit, then resume from the checkpoint.
+    // Stop deterministically mid-image once carving passes 6 MiB, then resume from the checkpoint.
+    struct CancelAfter {
+        inner: Arc<dyn bib_io::BlockDevice>,
+        limit: u64,
+        stop: Arc<AtomicBool>,
+    }
+    impl bib_io::BlockDevice for CancelAfter {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
+            if offset >= self.limit {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+    }
+
     let path = tmp.path().join("raw.bibscan");
     let stop = Arc::new(AtomicBool::new(false));
     {
+        let cancel_source = Source::from_device(
+            "raw.dd",
+            Arc::new(CancelAfter {
+                inner: Arc::new(MemoryBlockDevice::new(image.clone())),
+                limit: 6 << 20,
+                stop: Arc::clone(&stop),
+            }),
+        )
+        .unwrap();
         let mut session = ScanSession::create(&path).unwrap();
         let config = ScanConfig {
             mode: ScanMode::CarveOnly,
@@ -602,19 +628,17 @@ fn carve_only_raw_image_and_resume() {
             ..ScanConfig::default()
         };
         let s = Scanner::with_default_drivers()
-            .run(&source, &config, &mut session, &mut |e| {
-                if matches!(e, EngineEvent::CarvedBatch(_)) {
-                    stop.store(true, Ordering::Relaxed);
-                }
-            })
+            .run(&cancel_source, &config, &mut session, &mut |_| {})
             .unwrap();
         assert_eq!(s.status, ScanStatus::Cancelled);
         let meta = session.scan_meta().unwrap().unwrap();
         assert!(!meta.carve_done);
         assert!(meta.carve_checkpoint < image.len() as u64);
     }
+    let resume_source =
+        Source::from_device("raw.dd", Arc::new(MemoryBlockDevice::new(image.clone()))).unwrap();
     let mut session = ScanSession::open(&path).unwrap();
-    let (resumed, _) = scan(&source, &cfg(ScanMode::CarveOnly), &mut session);
+    let (resumed, _) = scan(&resume_source, &cfg(ScanMode::CarveOnly), &mut session);
     assert!(resumed.resumed);
     assert_eq!(resumed.status, ScanStatus::Completed);
     let carved = session

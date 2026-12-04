@@ -637,8 +637,8 @@ impl Scanner {
             state.index.extend(ranges);
         }
 
-        // Internal stop flag: raised by the caller's flag or by a session write error.
-        let stop = Arc::new(AtomicBool::new(config.stop_flag.load(Ordering::Relaxed)));
+        // Share the caller's stop flag directly so cancellation reaches workers immediately.
+        let stop = Arc::clone(&config.stop_flag);
         let mut outcome = Outcome::default();
         let mut first_error: Option<EngineError> = None;
         let (tx, rx) = sync_channel::<Msg>(256);

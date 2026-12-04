@@ -203,7 +203,11 @@ pub fn lz4_block_decompress(src: &[u8], max_out: usize) -> Result<Vec<u8>, Strin
         let lits = src
             .get(i..i.checked_add(lit).ok_or("lz4: overflow")?)
             .ok_or("lz4: literals past end")?;
-        if out.len() + lits.len() > max_out {
+        if out
+            .len()
+            .checked_add(lits.len())
+            .is_none_or(|n| n > max_out)
+        {
             return Err("lz4: output overflow".into());
         }
         out.extend_from_slice(lits);
@@ -225,8 +229,8 @@ pub fn lz4_block_decompress(src: &[u8], max_out: usize) -> Result<Vec<u8>, Strin
                 }
             }
         }
-        mlen += 4;
-        if out.len() + mlen > max_out {
+        mlen = mlen.checked_add(4).ok_or("lz4: overflow")?;
+        if out.len().checked_add(mlen).is_none_or(|n| n > max_out) {
             return Err("lz4: output overflow".into());
         }
         let start = out.len() - off;

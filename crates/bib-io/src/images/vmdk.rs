@@ -386,7 +386,7 @@ impl VmdkBlockDevice {
         let dir = path.parent().unwrap_or_else(|| Path::new(""));
         Self::from_descriptor(&text, |name| {
             let rel = Path::new(name);
-            if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+            if name.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
                 return Err(unsupported(format!(
                     "VMDK extent `{name}` is not a plain relative path"
                 )));

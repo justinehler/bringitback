@@ -369,7 +369,7 @@ fn windows_query(disk: u32) -> String {
         "$ErrorActionPreference='Stop'; \
          $d = Get-PhysicalDisk | Where-Object {{ $_.DeviceId -eq '{disk}' }} | Select-Object -First 1; \
          if ($null -eq $d) {{ exit 3 }}; \
-         $r = $d | Get-StorageReliabilityCounter; \
+         $r = try {{ $d | Get-StorageReliabilityCounter -ErrorAction Stop }} catch {{ $null }}; \
          [pscustomobject]@{{ HealthStatus = [string]$d.HealthStatus; \
            OperationalStatus = [string]($d.OperationalStatus -join ','); \
            MediaType = [string]$d.MediaType; BusType = [string]$d.BusType; \

@@ -182,6 +182,10 @@ fn base_headers() -> Vec<(&'static str, String)> {
             "Content-Range, Accept-Ranges, Content-Length".into(),
         ),
         ("Cross-Origin-Resource-Policy", "cross-origin".into()),
+        (
+            "Content-Security-Policy",
+            "default-src 'none'; sandbox".into(),
+        ),
         ("X-Content-Type-Options", "nosniff".into()),
         ("Cache-Control", "no-store".into()),
     ]
