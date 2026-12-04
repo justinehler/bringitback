@@ -27,23 +27,36 @@
 
 ---
 
-**BringItBack** recovers deleted files, formatted partitions, and data from damaged or encrypted volumes across **APFS, HFS+/HFSX, NTFS, exFAT/FAT, ext2/3/4, Btrfs, XFS, and ZFS**—plus format-aware raw signature carving when filesystem metadata is gone.
+**BringItBack** recovers deleted files, lost partitions, and data from damaged, encrypted, or multi-disk volumes across **APFS, HFS+/HFSX, NTFS, exFAT/FAT, ext2/3/4, Btrfs, XFS, ZFS, F2FS, UDF/ISO 9660, UFS, and ReFS**—plus format-aware raw signature carving when filesystem metadata is gone.
 
 Built as a modern, trustworthy alternative to predatory paywalled recovery apps and terminal-only tools:
 
-* **Strictly read-only:** Source disks and disk images (raw/split, VHD, VHDX, QCOW2, VMDK, Apple `.dmg`) are never modified. Recovery export refuses to write onto the source drive and can emit a SHA-256 verification manifest.
+* **Strictly read-only:** Source disks and disk images (raw/split, VHD, VHDX, QCOW2, VMDK, Apple `.dmg`, forensic `.E01`) are never modified. Recovery export refuses to write onto the source drive and can emit a SHA-256 verification manifest.
 * **Memory-safe core:** Written in pure safe Rust (`#![forbid(unsafe_code)]`) with bounds-checked, panic-free parsers built for untrusted and corrupted disk images.
-* **Consumer-simple, power-user-deep:** Clean desktop UI with live progressive scanning, nested folder recovery, and in-app previews (photos, camera RAW embedded JPEGs, documents, archives, SQLite deleted rows, audio/video)—plus checkpoints/snapshots, SMART health warnings, extent maps, hex inspection, disk imaging, raw disk search, custom TOML carving rules, and a scriptable CLI (`bib`).
+* **Consumer-simple, power-user-deep:** Clean desktop UI with live progressive scanning, nested folder recovery, non-blocking background recovery, and in-app previews (photos, camera RAW embedded JPEGs, documents, archives, SQLite deleted rows, audio/video)—plus checkpoints/snapshots, SMART health warnings, multi-pass `ddrescue`-style disk imaging, lost partition scanning, LUKS/BitLocker/VeraCrypt unlock, software RAID/LVM assembly, raw disk search, fragmented camera video rebuild, custom TOML carving rules, and a scriptable CLI (`bib`).
 * **Honest about hardware limits:** Clearly flags TRIM-zeroed SSD files, failing SMART drives, and hardware-locked encryption instead of wasting hours on an unrecoverable scan.
+
+## Support & Test Coverage
+
+BringItBack is currently in **prerelease (`v0.0.x` → `v0.1`)**. Every driver is bounds-checked and unit-tested; the table below distinguishes formats verified against **real OS-formatted images in CI** from newer **experimental** drivers tested against synthetic fixtures so far:
+
+| Category | Verified against real OS images in CI | Experimental (synthetic fixtures) |
+| --- | --- | --- |
+| **Filesystems** | APFS (plain + FileVault), HFS+/HFSX, NTFS, FAT12/16/32, exFAT, ext2/3/4, Btrfs, XFS, F2FS, UDF, ISO 9660 (Joliet + Rock Ridge) | ZFS, UFS1/2, ReFS |
+| **Encryption** | Apple FileVault (APFS), LUKS1, LUKS2 (PBKDF2 + Argon2id) | BitLocker (passphrase + 48-digit recovery key), VeraCrypt / TrueCrypt |
+| **Multi-disk / RAID** | Linux `mdadm` RAID 5 (complete + degraded parity rebuild), Linux LVM2 | `mdadm` RAID 0/1/4/6/10, AppleRAID / Core Storage, Windows LDM / Storage Spaces |
+| **Disk images & partitions** | Raw / split, GPT (including deleted partition recovery), MBR, APM, QCOW2, VHD/VHDX, VMDK, Apple `.dmg`, forensic `.E01` | — |
 
 ## Architecture
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/bib-io` | Read-only `BlockDevice` layer (raw devices, partition slices, split images, VHD/VHDX/QCOW2/VMDK/DMG), resilient `DiskImager` with bad-sector maps, and cross-platform SMART health. |
-| `crates/bib-partitions` | Partition table discovery for GPT (primary + backup), MBR/EBR chains, and Apple Partition Map (APM). |
+| `crates/bib-io` | Read-only `BlockDevice` layer (raw devices, partition slices, split images, VHD/VHDX/QCOW2/VMDK/DMG/E01), multi-pass `ddrescue`-style `DiskImager` with resumable mapfiles, and cross-platform SMART health. |
+| `crates/bib-partitions` | Partition table discovery (GPT primary + backup, MBR/EBR, APM) and signature-based lost partition recovery. |
+| `crates/bib-crypto` | Read-only container decryption for LUKS1/2, BitLocker, and VeraCrypt/TrueCrypt. |
+| `crates/bib-raid` | Read-only software RAID and volume assembly (Linux `mdadm` 0/1/4/5/6/10 with degraded parity rebuilds, LVM2, AppleRAID/Core Storage, Windows LDM/Storage Spaces). |
 | `crates/bib-fs` | Unified `FilesystemDriver` and `MountedFs` contract, serializable `FsEntry` / `ScanEvent` types, allocation bitmaps, recovery health scoring, and driver conformance tests. |
-| `crates/bib-carver` | Single-pass format-aware signature carver (39+ formats + custom TOML rules), camera RAW previews, archive peek, SQLite deleted-record carving, raw text/hex search, and fragmented camera video reassembly. |
+| `crates/bib-carver` | Single-pass format-aware signature carver (55+ formats + custom TOML rules), JPEG/MP4 repair, cross-platform raster previews, camera RAW previews, archive peek, SQLite deleted-record carving, raw text/hex search, and fragmented camera video reassembly. |
 | `crates/fs-apfs` | Read-only APFS driver (checkpoints, snapshots, object maps, B-trees, Space Manager, `decmpfs`, and FileVault password/PRK unlock). |
 | `crates/fs-hfsplus` | Read-only HFS+ / HFSX driver (alternate headers, HFS wrappers, catalog/extents/attributes B-trees, journal mining, `decmpfs`). |
 | `crates/fs-ntfs` | Read-only NTFS driver (MFT, resident/non-resident runs, LZNT1, `$UsnJrnl` / `$LogFile` mining, orphan/format recovery). |
@@ -52,7 +65,11 @@ Built as a modern, trustworthy alternative to predatory paywalled recovery apps 
 | `crates/fs-btrfs` | Read-only Btrfs driver (backup roots, subvolumes/snapshots, zlib/LZO/zstd decompression, CoW generation mining). |
 | `crates/fs-xfs` | Read-only XFS v4/v5 driver (AG superblock fallback, `BMA3` btrees, AGI unlinked & directory free-space recovery). |
 | `crates/fs-zfs` | Read-only ZFS driver (vdev label fallback, uberblock `txg` time-travel, snapshots, LZJB/LZ4/gzip/ZLE/zstd, destroyed datasets). |
-| `crates/bib-engine` | Progressive scan orchestrator, resumable SQLite `.bibscan` sessions, TRIM/content verification, cross-tier deduplication, and safe manifest-backed export. |
+| `crates/fs-f2fs` | Read-only F2FS driver (dual superblocks, checkpoint packs, NAT/SIT journals, inline data & dentries). |
+| `crates/fs-udf` | Read-only UDF (1.02–2.60) and ISO 9660 (Joliet + Rock Ridge) optical/removable media driver. |
+| `crates/fs-ufs` | Read-only BSD UFS1/UFS2 driver (superblock fallback, direct/indirect blocks, cylinder groups). |
+| `crates/fs-refs` | Experimental read-only Windows ReFS (v1/v3) driver (VBR, checkpoints, Object Table & B+ tree traversal). |
+| `crates/bib-engine` | Progressive scan orchestrator, resumable SQLite `.bibscan` sessions, recent-session registry, TRIM/content verification, content-hash duplicate folding, and safe manifest-backed export. |
 | `crates/bib-cli` | Scriptable `bib` CLI (`devices`, `inspect`, `partitions`, `unlock`, `scan`, `list`, `recover`, `image`, `search`, `raid`, `dedup`, `repair`, `sessions`, `completions`, `man`) with `--json` output. See [docs/cli.md](docs/cli.md). |
 | `apps/desktop` | Cross-platform Tauri v2 + React/TypeScript desktop app. |
 
