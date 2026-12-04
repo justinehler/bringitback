@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Boxes,
   ChevronDown,
@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { bridge, type DeviceInfo, type PartitionInfo, type RecentSessionInfo } from "@/api/bridge";
-import { Button, Callout, FsPill, IconButton, Modal, Spinner, Tag, cx } from "@/components/ui";
+import { Button, Callout, FsPill, IconButton, Spinner, Tag, cx } from "@/components/ui";
 import { DeviceIcon } from "@/components/common";
 import { formatBytes, formatCount, formatDate } from "@/lib/format";
 import { PartitionScanModal } from "@/modals/PartitionScanModal";
@@ -43,13 +43,6 @@ type DeepScanRequest = (device: DeviceInfo, partitionId: string | null) => void;
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-/** A drive whose own health report says it's wearing out; a long scan can push it over the edge. */
-function smartRisk(d: DeviceInfo): boolean {
-  if (d.media === "image" || d.virtualInfo) return false;
-  const s = d.smart;
-  return !!s && (s.status === "warning" || s.status === "failing" || s.recommendImageFirst) ? true : d.advisories.some((a) => a.code === "smartWarning");
-}
-
 export function Home() {
   const devices = useApp((s) => s.devices);
   const loading = useApp((s) => s.devicesLoading);
@@ -57,13 +50,11 @@ export function Home() {
   const refresh = useApp((s) => s.refreshDevices);
   const setImagerOpen = useApp((s) => s.setImagerOpen);
   const startScan = useApp((s) => s.startScan);
+  const requestSmartGuard = useApp((s) => s.requestSmartGuard);
   const [showSystemImages, setShowSystemImages] = useState(false);
 
   const [raidOpen, setRaidOpen] = useState(false);
   const [partScan, setPartScan] = useState<{ deviceId: string | null } | null>(null);
-  const [smartPrompt, setSmartPrompt] = useState<{ device: DeviceInfo; partitionId: string | null } | null>(null);
-  /** Drives the user chose to deep-scan despite the warning (asked once per visit). */
-  const acknowledged = useRef(new Set<string>());
 
   useEffect(() => {
     const onOpenTool = (e: Event) => {
@@ -78,10 +69,9 @@ export function Home() {
 
   const requestDeepScan = useCallback<DeepScanRequest>(
     (device, partitionId) => {
-      if (smartRisk(device) && !acknowledged.current.has(device.id)) setSmartPrompt({ device, partitionId });
-      else void startScan(device.id, partitionId, "deep");
+      requestSmartGuard(device.id, () => void startScan(device.id, partitionId, "deep"));
     },
-    [startScan],
+    [requestSmartGuard, startScan],
   );
   const findPartitions = useCallback((deviceId: string) => setPartScan({ deviceId }), []);
 
@@ -165,19 +155,6 @@ export function Home() {
         </p>
       </div>
 
-      <SmartPreflight
-        prompt={smartPrompt}
-        onClose={() => setSmartPrompt(null)}
-        onImageFirst={(device) => {
-          setSmartPrompt(null);
-          setImagerOpen(true, device.id);
-        }}
-        onScanAnyway={(device, partitionId) => {
-          acknowledged.current.add(device.id);
-          setSmartPrompt(null);
-          void startScan(device.id, partitionId, "deep");
-        }}
-      />
       <RaidModal open={raidOpen} onClose={() => setRaidOpen(false)} />
       <PartitionScanModal open={partScan !== null} deviceId={partScan?.deviceId ?? null} onClose={() => setPartScan(null)} />
     </div>
@@ -213,8 +190,14 @@ function useRecentSessions() {
       if (!s) return;
       await openSession(s);
       if (resume && s.state === "paused") {
-        await bridge().resumeScan(s.id);
-        toast("Scan resumed where it left off", "success");
+        const doResume = () => {
+          void bridge()
+            .resumeScan(s.id)
+            .then(() => toast("Scan resumed where it left off", "success"))
+            .catch((err) => useApp.getState().handleActionError(err, doResume));
+        };
+        if (s.mode === "deep") useApp.getState().requestSmartGuard(s.deviceId, doResume);
+        else doResume();
       } else if (resume && s.state !== "running" && s.state !== "done") {
         toast("This scan can't continue, but everything it found is here.", "neutral");
       }
@@ -350,64 +333,6 @@ function RecentScans({ items, opening, open, remove }: ReturnType<typeof useRece
         )}
       </div>
     </section>
-  );
-}
-
-/* --------------------------- S.M.A.R.T. preflight -------------------------- */
-
-function SmartPreflight({
-  prompt,
-  onClose,
-  onImageFirst,
-  onScanAnyway,
-}: {
-  prompt: { device: DeviceInfo; partitionId: string | null } | null;
-  onClose: () => void;
-  onImageFirst: (device: DeviceInfo) => void;
-  onScanAnyway: (device: DeviceInfo, partitionId: string | null) => void;
-}) {
-  const device = prompt?.device;
-  const smart = device?.smart;
-  const failing = smart?.status === "failing";
-  const facts = [smart?.temperatureC != null ? `${smart.temperatureC} °C` : null, smart?.powerOnHours != null ? `${formatCount(smart.powerOnHours)} hours powered on` : null].filter(Boolean);
-  return (
-    <Modal
-      open={!!prompt}
-      onClose={onClose}
-      width={500}
-      icon={<ShieldAlert size={16} className={failing ? "text-overwritten" : "text-partial"} />}
-      title="Protect this drive first"
-      footer={
-        device && (
-          <>
-            <Button variant="ghost" onClick={() => onScanAnyway(device, prompt.partitionId)}>
-              Scan drive anyway
-            </Button>
-            <Button variant="primary" data-autofocus icon={<HardDriveDownload size={14} />} onClick={() => onImageFirst(device)}>
-              Create disk image first (Recommended)
-            </Button>
-          </>
-        )
-      }
-    >
-      {device && (
-        <div className="flex flex-col gap-3.5">
-          <Callout tone={failing ? "danger" : "caution"} icon={<ShieldAlert size={15} />} title={failing ? `${device.name} is failing` : `${device.name} is showing wear`}>
-            This drive is reporting hardware wear or failing sectors. Running a long Deep Scan directly can stress it further — we recommend creating a resilient disk image first.
-          </Callout>
-          <p className="text-[12.5px] leading-[1.55] text-muted">
-            A disk image copies the readable data once, skipping bad spots and coming back to them later. You can then scan the copy as often as you like without touching the drive again.
-          </p>
-          {smart && (
-            <div className="rounded-[9px] border border-line bg-sunken/50 px-3 py-2.5 text-[12px]">
-              <div className="text-subtle">Drive health report (S.M.A.R.T.)</div>
-              <div className="mt-0.5 text-fg">{smart.summary}</div>
-              {facts.length > 0 && <div className="mt-0.5 font-mono text-[11px] text-subtle">{facts.join(" · ")}</div>}
-            </div>
-          )}
-        </div>
-      )}
-    </Modal>
   );
 }
 

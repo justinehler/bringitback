@@ -238,6 +238,60 @@ export const filtersActive = (f: Filters) =>
   f.ext !== "all" ||
   f.text.trim() !== "";
 
+/**
+ * Descendant file ids of `folderId` that satisfy the active filters and duplicate-folding
+ * rules, so folder checkboxes and Select-All only pick what the user is actually looking at.
+ */
+export function matchingDescendantFiles(
+  children: Children,
+  entries: Entries,
+  entryMeta: Map<string, EntryMeta>,
+  folderId: string,
+  filters: Filters,
+  hideDup: Set<string> | null,
+): string[] {
+  const active = filtersActive(filters);
+  if (!active && !hideDup) return descendantFiles(children, entries, folderId);
+  const text = filters.text.trim().toLowerCase();
+  const nowMs = Date.now();
+  const cutoffMs =
+    filters.dateRange === "all"
+      ? 0
+      : filters.dateRange === "24h"
+        ? nowMs - DAY_MS
+        : filters.dateRange === "7d"
+          ? nowMs - 7 * DAY_MS
+          : filters.dateRange === "30d"
+            ? nowMs - 30 * DAY_MS
+            : nowMs - 365 * DAY_MS;
+  const ctx: MatchCtx = { f: filters, text, cutoffMs, isSystem: filters.hideSystemFiles ? makeSystemTester(entries, entryMeta) : null };
+
+  const out: string[] = [];
+  const seen = new Set<string>([folderId]);
+  const stack: string[] = [folderId];
+  while (stack.length) {
+    const id = stack.pop()!;
+    const kids = children.get(id);
+    if (!kids) continue;
+    for (const cid of kids) {
+      const e = entries.get(cid);
+      if (!e) continue;
+      if (e.kind === "folder") {
+        if (ctx.isSystem && ctx.isSystem(e)) continue;
+        if (!seen.has(cid)) {
+          seen.add(cid);
+          stack.push(cid);
+        }
+      } else {
+        if (hideDup && hideDup.has(cid)) continue;
+        if (active && !matches(e, entryMeta.get(cid), ctx)) continue;
+        out.push(cid);
+      }
+    }
+  }
+  return out;
+}
+
 /* ------------------------------ duplicates ------------------------------- */
 
 export interface DuplicateIndex {

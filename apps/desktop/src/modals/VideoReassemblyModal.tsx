@@ -54,6 +54,8 @@ export function VideoReassemblyModal() {
   const unsub = useRef<Unsubscribe | null>(null);
   const jobRef = useRef<string | null>(null);
   const runningRef = useRef(false);
+  const openRef = useRef(open);
+  openRef.current = open;
 
   useEffect(() => {
     if (!open) return;
@@ -89,6 +91,10 @@ export function VideoReassemblyModal() {
     unsub.current = null;
     try {
       const jobId = await bridge().startVideoReassembly({ sessionId: session.id });
+      if (!openRef.current) {
+        void bridge().cancelVideoReassembly(jobId).catch(() => undefined);
+        return;
+      }
       jobRef.current = jobId;
       unsub.current = await bridge().onVideoRebuildProgress(jobId, (p) => {
         if (p.jobId !== jobRef.current) return;

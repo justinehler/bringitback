@@ -248,8 +248,25 @@ export function Spinner({ size = 14 }: { size?: number }) {
 
 /* ---------------------------------- Modal -------------------------------- */
 
-/** Tracks stacked open modals so Escape only dismisses the top-most one. */
+/** Tracks stacked open modals so Escape and global shortcuts respect the active dialog. */
 const modalStack: string[] = [];
+
+export function hasOpenModal(): boolean {
+  return modalStack.length > 0;
+}
+
+export function pushModal(id: string): void {
+  modalStack.push(id);
+}
+
+export function popModal(id: string): void {
+  const idx = modalStack.lastIndexOf(id);
+  if (idx >= 0) modalStack.splice(idx, 1);
+}
+
+export function isTopModal(id: string): boolean {
+  return modalStack[modalStack.length - 1] === id;
+}
 
 export function Modal({
   open,

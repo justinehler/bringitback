@@ -85,6 +85,18 @@ export interface FullDiskAccessPrompt {
   retry: (() => void) | null;
 }
 
+export interface SmartPreflightPrompt {
+  device: DeviceInfo;
+  onProceed: () => void;
+}
+
+/** True when a physical drive reports hardware wear/failure that warrants imaging before deep reads. */
+export function hasSmartRisk(d: DeviceInfo | undefined): boolean {
+  if (!d || d.media === "image" || d.virtualInfo) return false;
+  const s = d.smart;
+  return (!!s && (s.status === "warning" || s.status === "failing" || s.recommendImageFirst)) || d.advisories.some((a) => a.code === "smartWarning");
+}
+
 function emptyCounts(): ViewCounts {
   return {
     all: 0,
@@ -165,6 +177,7 @@ interface State {
   imagerDeviceId: string | null;
   paletteOpen: boolean;
   fullDiskAccessPrompt: FullDiskAccessPrompt | null;
+  smartPrompt: SmartPreflightPrompt | null;
   toasts: Toast[];
 
   /** Saved custom filter presets (persisted under `bib.filterPresets`). */
@@ -210,6 +223,9 @@ interface Actions {
   setPaletteOpen(v: boolean): void;
   handleActionError(err: unknown, retry?: () => void): void;
   dismissFullDiskAccessPrompt(): void;
+  requestSmartGuard(deviceId: string | null | undefined, onProceed: () => void): void;
+  dismissSmartPrompt(): void;
+  proceedSmartPrompt(): void;
   toast(text: string, tone?: Toast["tone"]): void;
   dismissToast(id: number): void;
 
@@ -343,6 +359,7 @@ let lastRevAt = 0;
 let dupJobId: string | null = null;
 let dupUnsub: Unsubscribe | null = null;
 let dupEpoch = 0;
+const smartAcknowledged = new Set<string>();
 
 export const useApp = create<State & Actions>((set, get) => {
   const clearTimers = () => {
@@ -677,6 +694,7 @@ export const useApp = create<State & Actions>((set, get) => {
     imagerDeviceId: null,
     paletteOpen: false,
     fullDiskAccessPrompt: null,
+    smartPrompt: null,
     toasts: [],
     filterPresets: readPresets(),
     recoveredIds: new Set(),
@@ -732,6 +750,14 @@ export const useApp = create<State & Actions>((set, get) => {
     },
 
     async openSession(s) {
+      const prev = get().session;
+      if (prev && prev.id !== s.id) {
+        void bridge()
+          .closeSession(prev.id)
+          .catch(() => {
+            /* previous session already closed */
+          });
+      }
       const epoch = ++sessionEpoch;
       unsubscribeScan?.();
       unsubscribeScan = null;
@@ -753,6 +779,7 @@ export const useApp = create<State & Actions>((set, get) => {
         selection: new Set(),
         detailOpen: false,
         detailTab: "preview",
+        advancedOpen: true,
         recoveryOpen: false,
         recoveryIds: null,
         ...resetSessionTools(),
@@ -895,6 +922,27 @@ export const useApp = create<State & Actions>((set, get) => {
     handleActionError,
     dismissFullDiskAccessPrompt() {
       set({ fullDiskAccessPrompt: null });
+    },
+
+    requestSmartGuard(deviceId, onProceed) {
+      const device = deviceId ? get().devices.find((d) => d.id === deviceId) : undefined;
+      if (device && hasSmartRisk(device) && !smartAcknowledged.has(device.id)) {
+        set({ smartPrompt: { device, onProceed } });
+      } else {
+        onProceed();
+      }
+    },
+
+    dismissSmartPrompt() {
+      set({ smartPrompt: null });
+    },
+
+    proceedSmartPrompt() {
+      const p = get().smartPrompt;
+      if (!p) return;
+      smartAcknowledged.add(p.device.id);
+      set({ smartPrompt: null });
+      p.onProceed();
     },
     toast(text, tone = "neutral") {
       const id = ++toastSeq;

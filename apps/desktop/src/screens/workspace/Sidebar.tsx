@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Archive, ChevronRight, Clapperboard, Copy, FileCode2, FileText, Files, Film, FolderSearch, History, Image as ImageIcon, Layers, Music2, ScanSearch, Trash2 } from "lucide-react";
 import { Checkbox, Spinner, cx } from "@/components/ui";
 import { EntryIcon } from "@/components/common";
@@ -69,7 +69,7 @@ export function Sidebar() {
           <span className="flex-1">Advanced</span>
           {!advancedOpen && counts.carved + counts.checkpoints + counts.lost > 0 && (
             <span className="tnum font-mono text-[10.5px] font-normal text-subtle/80">
-              {formatCount(counts.carved + counts.lost)}
+              {formatCount(counts.carved + counts.checkpoints + counts.lost)}
             </span>
           )}
         </button>
@@ -246,19 +246,33 @@ function FolderTree() {
   const { root } = roots(entries, children);
   const { totals, selected } = useFolderSelection();
 
-  // Compute the active folder's ancestor chain once per navigation instead of per TreeNode.
+  // Keep the Set reference stable across rev bumps when the active ancestor chain didn't change,
+  // so memoized TreeNode subtrees aren't invalidated every 450–900ms during live scans.
+  const prevAncestors = useRef<Set<string>>(new Set());
   const activeAncestors = useMemo(() => {
     void rev;
-    const set = new Set<string>();
+    const next = new Set<string>();
     let cur = folderId ? entries.get(folderId)?.parentId ?? null : null;
     let guard = 0;
     while (cur && guard < MAX_TREE_DEPTH) {
-      if (set.has(cur)) break;
-      set.add(cur);
+      if (next.has(cur)) break;
+      next.add(cur);
       cur = entries.get(cur)?.parentId ?? null;
       guard++;
     }
-    return set;
+    const prev = prevAncestors.current;
+    if (prev.size === next.size) {
+      let same = true;
+      for (const id of next) {
+        if (!prev.has(id)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev;
+    }
+    prevAncestors.current = next;
+    return next;
   }, [folderId, entries, rev]);
 
   if (!root) return <div className="px-2 py-1.5 text-[12px] text-subtle">Scanning folders…</div>;

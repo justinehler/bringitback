@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, EyeOff, FilterX, Play, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { bridge, type EntrySource, type FsEntry } from "@/api/bridge";
-import { Button, Checkbox, HealthBadge, ProgressBar, Spinner, Switch, cx } from "@/components/ui";
+import { Button, Checkbox, HealthBadge, ProgressBar, Spinner, Switch, cx, hasOpenModal } from "@/components/ui";
 import { EntryIcon, Thumb } from "@/components/common";
 import { formatBytes, formatClock, formatCount, formatDate } from "@/lib/format";
 import { modKey } from "@/lib/platform";
 import {
-  descendantFiles,
   displayPath,
   filtersActive,
+  matchingDescendantFiles,
   pathOf,
   roots,
   useAvailableExtensions,
@@ -127,6 +127,7 @@ function UnifiedBrowserBar() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (modKey(e) && e.key.toLowerCase() === "f") {
+        if (hasOpenModal()) return;
         e.preventDefault();
         inputRef.current?.focus();
         inputRef.current?.select();
@@ -186,6 +187,9 @@ function UnifiedBrowserBar() {
           options={[
             { value: "all", label: "All formats" },
             ...exts.map((x) => ({ value: x.ext, label: `.${x.ext.toUpperCase()} (${x.count})` })),
+            ...(filters.ext !== "all" && !exts.some((x) => x.ext === filters.ext)
+              ? [{ value: filters.ext, label: `.${filters.ext.toUpperCase()}` }]
+              : []),
           ]}
         />
 
@@ -586,9 +590,17 @@ function useRowInteractions(items: FsEntry[]) {
   const selection = useApp((s) => s.selection);
   const children = useApp((s) => s.children);
   const entries = useApp((s) => s.entries);
+  const entryMeta = useApp((s) => s.entryMeta);
+  const filters = useApp((s) => s.filters);
+  const foldDuplicates = useApp((s) => s.foldDuplicates);
+  const dupIndex = useDuplicateIndex();
   const anchor = useRef<string | null>(null);
 
-  const filesOf = useCallback((e: FsEntry) => (e.kind === "folder" ? descendantFiles(children, entries, e.id) : [e.id]), [children, entries]);
+  const hideDup = foldDuplicates && dupIndex.hidden.size > 0 ? dupIndex.hidden : null;
+  const filesOf = useCallback(
+    (e: FsEntry) => (e.kind === "folder" ? matchingDescendantFiles(children, entries, entryMeta, e.id, filters, hideDup) : [e.id]),
+    [children, entries, entryMeta, filters, hideDup],
+  );
 
   const onClick = useCallback(
     (e: FsEntry, ev: ReactMouseEvent) => {
@@ -1061,7 +1073,11 @@ function EmptyState({ listing }: { listing: ListingResult }) {
   } else if (view?.kind === "carved" && session.mode === "quick") {
     title = "Raw carving requires a deep scan";
     body = (
-      <Button size="sm" variant="primary" onClick={() => void startScan(session.deviceId, session.partitionId, "deep")}>
+      <Button
+        size="sm"
+        variant="primary"
+        onClick={() => useApp.getState().requestSmartGuard(session.deviceId, () => void startScan(session.deviceId, session.partitionId, "deep"))}
+      >
         Start deep scan
       </Button>
     );

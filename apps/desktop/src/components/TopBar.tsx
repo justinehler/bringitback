@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, ChevronLeft, CirclePause, CircleStop, LayoutGrid, List, Monitor, Moon, PanelRight, PanelRightOpen, Pause, Play, Save, Search, Settings, Square, Sun } from "lucide-react";
 import { bridge, type ScanSession } from "@/api/bridge";
 import { useApp, type ThemePref } from "@/state/store";
@@ -7,7 +8,7 @@ import { MOD } from "@/lib/platform";
 import { formatBytes, formatCount, formatDuration, formatRate } from "@/lib/format";
 import { LogoMarkAdaptive } from "./common";
 import { RecoveryTrayPill } from "./RecoveryTray";
-import { Button, FsPill, IconButton, Kbd, Segmented, Spinner, Tag, cx } from "./ui";
+import { Button, FsPill, IconButton, Kbd, Modal, Segmented, Spinner, Tag, cx } from "./ui";
 
 const NEXT_THEME: Record<ThemePref, ThemePref> = { system: "light", light: "dark", dark: "system" };
 const THEME_LABEL: Record<ThemePref, string> = { system: "Theme: system", light: "Theme: light", dark: "Theme: dark" };
@@ -34,6 +35,22 @@ export function TopBar() {
   const inWorkspace = screen === "workspace" && session !== null;
   const live = inWorkspace && (session.state === "running" || session.state === "paused");
   const frac = inWorkspace && session.bytesTotal ? Math.min(1, session.bytesScanned / session.bytesTotal) : 0;
+  const [confirmLeave, setConfirmLeave] = useState(false);
+
+  useEffect(() => {
+    const onConfirm = () => setConfirmLeave(true);
+    window.addEventListener("bib:confirm-close-scan", onConfirm);
+    return () => window.removeEventListener("bib:confirm-close-scan", onConfirm);
+  }, []);
+
+  useEffect(() => {
+    if (!live) setConfirmLeave(false);
+  }, [live]);
+
+  const handleBack = () => {
+    if (live) setConfirmLeave(true);
+    else void closeSession();
+  };
 
   return (
     <header data-tauri-drag-region className="relative z-20 flex h-[54px] shrink-0 items-center gap-2 border-b border-line bg-canvas pr-3.5 pl-4">
@@ -47,7 +64,7 @@ export function TopBar() {
           </span>
         ) : (
           <div className="flex min-w-0 items-center gap-1.5">
-            <Button variant="ghost" size="sm" icon={<ChevronLeft size={15} />} onClick={() => void closeSession()} className="pl-1">
+            <Button variant="ghost" size="sm" icon={<ChevronLeft size={15} />} onClick={handleBack} className="pl-1">
               Drives
             </Button>
             <div className="h-4 w-px bg-line-strong" />
@@ -141,6 +158,34 @@ export function TopBar() {
           )}
         </div>
       )}
+
+      <Modal
+        open={confirmLeave}
+        onClose={() => setConfirmLeave(false)}
+        width={420}
+        title="Stop this scan?"
+        icon={<AlertTriangle size={16} className="text-partial" />}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setConfirmLeave(false)} data-autofocus>
+              Keep scanning
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => {
+                setConfirmLeave(false);
+                void closeSession();
+              }}
+            >
+              Stop & go to Drives
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] leading-relaxed text-muted">
+          Leaving this screen stops the active scan on <span className="font-medium text-fg">{partition ?? device}</span>. Anything already found stays saved in Recent scans, so you can reopen or resume it later.
+        </p>
+      </Modal>
     </header>
   );
 }
@@ -190,7 +235,9 @@ function InlineScanPill({ session: s }: { session: ScanSession }) {
               <span className="tnum hidden shrink-0 font-mono text-[11px] text-subtle xl:inline">
                 {running
                   ? s.throughput > 0
-                    ? `${formatRate(s.throughput)} · ${formatDuration(s.etaSeconds)} left`
+                    ? s.etaSeconds != null && Number.isFinite(s.etaSeconds)
+                      ? `${formatRate(s.throughput)} · ${formatDuration(s.etaSeconds)} left`
+                      : formatRate(s.throughput)
                     : "Estimating speed…"
                   : "Paused"}
               </span>

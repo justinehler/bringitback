@@ -81,12 +81,31 @@ function applyProgress(jobId: string, next: RecoveryProgress) {
 
   if (next.state === "done" && !deselected) {
     deselected = true;
-    const failedNames = new Set(next.failed.map((f) => f.name));
-    const recoveredIds = job.submittedFiles.filter((f) => !failedNames.has(f.name)).map((f) => f.id);
-    const app = useApp.getState();
-    // Selection belongs to the open scan; ids from another scan could collide.
-    if (recoveredIds.length > 0 && app.session?.id === job.sessionId) app.toggleSelect(recoveredIds, false);
-    window.dispatchEvent(new CustomEvent("bib:recovered", { detail: { sessionId: job.sessionId, ids: recoveredIds } }));
+    const submittedIds = new Set(job.submittedFiles.map((f) => f.id));
+    const fallbackIds = (() => {
+      const failedNames = new Set(next.failed.map((f) => f.name));
+      return job.submittedFiles.filter((f) => !failedNames.has(f.name)).map((f) => f.id);
+    })();
+    // Query the backend's authoritative recovered-id set so skipped files or failed
+    // checkpoint groups are never falsely marked "Recovered" or deselected.
+    void bridge()
+      .getRecoveredIds(job.sessionId)
+      .then((backendIds) => {
+        const actuallyRecovered = backendIds.filter((id) => submittedIds.has(id));
+        const app = useApp.getState();
+        if (actuallyRecovered.length > 0 && app.session?.id === job.sessionId) {
+          app.toggleSelect(actuallyRecovered, false);
+        }
+        window.dispatchEvent(new CustomEvent("bib:recovered", { detail: { sessionId: job.sessionId, ids: backendIds } }));
+      })
+      .catch(() => {
+        if (next.skipped > 0) return;
+        const app = useApp.getState();
+        if (fallbackIds.length > 0 && app.session?.id === job.sessionId) {
+          app.toggleSelect(fallbackIds, false);
+        }
+        window.dispatchEvent(new CustomEvent("bib:recovered", { detail: { sessionId: job.sessionId, ids: fallbackIds } }));
+      });
   }
 
   if (next.state !== "running" && !notified) {

@@ -30,19 +30,30 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
   /** Found range key -> partition id it was attached as. */
   const [added, setAdded] = useState<Map<string, string>>(new Map());
   const unsub = useRef<Unsubscribe | null>(null);
+  const wasOpen = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    setDeviceId(initialDeviceId);
-    setDepth("smart");
-    setProgress(null);
-    setAdding(null);
-    setAdded(new Map());
-    return () => {
+    if (!open) {
+      wasOpen.current = false;
       unsub.current?.();
       unsub.current = null;
-    };
+      return;
+    }
+    // Reset only on closed -> open transition, never while a search is already in flight.
+    if (!wasOpen.current) {
+      wasOpen.current = true;
+      setDeviceId(initialDeviceId);
+      setDepth("smart");
+      setProgress(null);
+      setAdding(null);
+      setAdded(new Map());
+    }
   }, [open, initialDeviceId]);
+
+  useEffect(() => () => {
+    unsub.current?.();
+    unsub.current = null;
+  }, []);
 
   // Physical drives and opened images; system disk images rarely hide lost partitions.
   const candidates = devices.filter((d) => d.media !== "image" || d.imagePath != null || d.virtualInfo);
@@ -50,7 +61,7 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
   const running = progress?.state === "running";
   const finished = !!progress && !running;
 
-  const start = async () => {
+  const startConfirmed = async () => {
     if (!device || starting) return;
     setStarting(true);
     setAdded(new Map());
@@ -65,10 +76,16 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
           prev ?? { jobId, deviceId: device.id, deep: depth === "deep", state: "running", bytesDone: 0, bytesTotal: device.size, hits: 0, found: [], unreadableBytes: 0 },
       );
     } catch (err) {
-      useApp.getState().handleActionError(err, () => void start());
+      useApp.getState().handleActionError(err, () => void startConfirmed());
     } finally {
       setStarting(false);
     }
+  };
+
+  const start = () => {
+    if (!device || starting) return;
+    if (depth === "deep") useApp.getState().requestSmartGuard(device.id, () => void startConfirmed());
+    else void startConfirmed();
   };
 
   const cancel = () => {
@@ -108,8 +125,8 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
   return (
     <Modal
       open={open}
-      onClose={() => !running && onClose()}
-      dismissable={!running}
+      onClose={() => !running && !starting && onClose()}
+      dismissable={!running && !starting}
       width={600}
       icon={<SearchCheck size={16} className="text-accent" />}
       title={running ? "Looking for lost partitions…" : finished ? (found.length ? `Found ${found.length} ${found.length === 1 ? "partition" : "partitions"}` : "Partition search finished") : "Find lost partitions"}

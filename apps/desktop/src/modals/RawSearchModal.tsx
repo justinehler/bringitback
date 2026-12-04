@@ -37,6 +37,8 @@ export function RawSearchModal() {
   const [copied, setCopied] = useState<number | null>(null);
   const unsub = useRef<Unsubscribe | null>(null);
   const jobRef = useRef<string | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
 
   const stopListening = () => {
     unsub.current?.();
@@ -84,6 +86,10 @@ export function RawSearchModal() {
         caseSensitive: mode === "hex" ? true : caseSensitive,
         maxHits: Number(maxHits),
       });
+      if (!openRef.current) {
+        void bridge().cancelRawSearch(jobId).catch(() => undefined);
+        return;
+      }
       jobRef.current = jobId;
       unsub.current = await bridge().onRawSearchProgress(jobId, (p) => {
         if (p.jobId !== jobRef.current) return;

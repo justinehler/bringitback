@@ -2,12 +2,14 @@ import { useEffect, useMemo } from "react";
 import { TopBar } from "@/components/TopBar";
 import { RecoveryTray } from "@/components/RecoveryTray";
 import { Toasts } from "@/components/Toasts";
+import { hasOpenModal } from "@/components/ui";
 import { CommandPalette } from "@/modals/CommandPalette";
 import { CustomRulesModal } from "@/modals/CustomRulesModal";
 import { ImagerModal } from "@/modals/ImagerModal";
 import { PermissionModal } from "@/modals/PermissionModal";
 import { RecoveryModal } from "@/modals/RecoveryModal";
 import { SettingsModal } from "@/modals/SettingsModal";
+import { SmartPreflightModal } from "@/modals/SmartPreflightModal";
 import { UnlockModal } from "@/modals/UnlockModal";
 import { Home } from "@/screens/home/Home";
 import { PreviewWindow } from "@/screens/preview/PreviewWindow";
@@ -43,9 +45,12 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       const s = useApp.getState();
       if (modKey(e) && e.key.toLowerCase() === "k") {
+        // Never open the palette over another open modal (could reset a running imager/partition modal).
+        if (!s.paletteOpen && hasOpenModal()) return;
         e.preventDefault();
         s.setPaletteOpen(!s.paletteOpen);
       } else if (modKey(e) && e.key.toLowerCase() === "i" && s.screen === "workspace") {
+        if (hasOpenModal()) return;
         e.preventDefault();
         s.toggleInspector();
       }
@@ -82,6 +87,7 @@ export function App() {
       <RecoveryModal />
       <ImagerModal />
       <PermissionModal />
+      <SmartPreflightModal />
       <SettingsModal />
       <CustomRulesModal />
       <CommandPalette />

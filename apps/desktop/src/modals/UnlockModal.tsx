@@ -91,6 +91,16 @@ export function UnlockModal() {
     // Reset only when a different volume is opened.
   }, [pid]);
 
+  // If the drive disconnects while this dialog is open, scrub typed secrets and clear unlockPartitionId.
+  useEffect(() => {
+    if (pid && !partition) {
+      setSecret("");
+      setPim("");
+      setHidden(false);
+      openUnlock(null);
+    }
+  }, [pid, partition, openUnlock]);
+
   const close = () => {
     setSecret("");
     setPim("");

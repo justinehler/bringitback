@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, Binary, Clapperboard, Copy, Disc3, FileCode2, FileDown, Files, FolderOpen, Layers, LayoutGrid, ListRestart, Monitor, Moon, PanelRightOpen, RefreshCw, RotateCcw, Save, ScanSearch, Search, Settings, Sun, Trash2 } from "lucide-react";
 import { DeviceIcon, EntryIcon } from "@/components/common";
 import { useRecoveryJobs } from "@/components/RecoveryTray";
-import { HealthBadge, Kbd, cx } from "@/components/ui";
+import { HealthBadge, Kbd, cx, isTopModal, popModal, pushModal } from "@/components/ui";
 import { openSettings } from "@/modals/SettingsModal";
-import { FS_LABEL, formatBytes } from "@/lib/format";
+import { FS_LABEL, formatBytes, formatCount } from "@/lib/format";
 import { displayPath } from "@/state/derived";
 import { loadSavedScan, openDiskImage, saveCurrentSession } from "@/state/actions";
 import { useApp } from "@/state/store";
@@ -29,6 +29,8 @@ export function CommandPalette() {
 
 function Palette() {
   const setOpen = useApp((s) => s.setPaletteOpen);
+  const close = useCallback(() => setOpen(false), [setOpen]);
+  const modalId = useId();
   const [q, setQ] = useState("");
   const [debouncedQ, setDebouncedQ] = useState("");
   const [idx, setIdx] = useState(0);
@@ -42,13 +44,24 @@ function Palette() {
   }, [q]);
 
   useEffect(() => {
+    pushModal(modalId);
     prevFocus.current = document.activeElement as HTMLElement | null;
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && isTopModal(modalId)) {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }
+    };
+    window.addEventListener("keydown", onEscape, true);
     return () => {
+      window.removeEventListener("keydown", onEscape, true);
+      popModal(modalId);
       prevFocus.current?.focus?.();
     };
-  }, []);
+  }, [modalId, close]);
 
-  const items = usePaletteItems(debouncedQ, () => setOpen(false));
+  const items = usePaletteItems(debouncedQ, close);
 
   useEffect(() => setIdx(0), [debouncedQ]);
   useEffect(() => {
@@ -76,10 +89,14 @@ function Palette() {
                 setIdx((i) => Math.max(0, i - 1));
               } else if (e.key === "Enter") {
                 e.preventDefault();
+                if (q !== debouncedQ) {
+                  setDebouncedQ(q);
+                  return;
+                }
                 items[idx]?.run();
               } else if (e.key === "Escape") {
                 e.preventDefault();
-                setOpen(false);
+                close();
               }
             }}
             placeholder="Search files, drives and actions"
@@ -148,12 +165,32 @@ function usePaletteItems(q: string, close: () => void): Item[] {
     const ws = screen === "workspace" && hasSession;
 
     if (ws) {
-      actions.push({ id: "back", group: "Actions", label: "Back to drives", icon: <ArrowLeft size={15} />, run: run(() => void st.closeSession()) });
+      actions.push({
+        id: "back",
+        group: "Actions",
+        label: "Back to drives",
+        icon: <ArrowLeft size={15} />,
+        run: run(() => {
+          const cur = useApp.getState().session;
+          if (cur && (cur.state === "running" || cur.state === "paused")) {
+            window.dispatchEvent(new CustomEvent("bib:confirm-close-scan"));
+          } else {
+            void st.closeSession();
+          }
+        }),
+      });
       actions.push({ id: "deleted", group: "Actions", label: "Show deleted files only", icon: <Trash2 size={15} />, run: run(() => st.setView({ kind: "deleted" })) });
       actions.push({ id: "layout", group: "Actions", label: layout === "list" ? "Switch to thumbnails" : "Switch to list", icon: <LayoutGrid size={15} />, run: run(() => st.setLayout(layout === "list" ? "grid" : "list")) });
       actions.push({ id: "inspector", group: "Actions", label: inspectorEnabled ? "Hide inspector" : "Show inspector", icon: <PanelRightOpen size={15} />, run: run(st.toggleInspector) });
       actions.push({ id: "save", group: "Actions", label: "Save scan session", icon: <Save size={15} />, run: run(() => void saveCurrentSession()) });
-      if (selectionSize > 0) actions.push({ id: "recover", group: "Actions", label: `Recover ${selectionSize} selected files`, icon: <RotateCcw size={15} />, run: run(() => st.setRecoveryOpen(true)) });
+      if (selectionSize > 0)
+        actions.push({
+          id: "recover",
+          group: "Actions",
+          label: `Recover ${formatCount(selectionSize)} selected ${selectionSize === 1 ? "file" : "files"}`,
+          icon: <RotateCcw size={15} />,
+          run: run(() => st.setRecoveryOpen(true)),
+        });
     }
     actions.push({ id: "image", group: "Actions", label: "Open disk image", icon: <Disc3 size={15} />, run: run(() => void openDiskImage()) });
     actions.push({ id: "load", group: "Actions", label: "Load saved scan", icon: <FolderOpen size={15} />, run: run(() => void loadSavedScan()) });

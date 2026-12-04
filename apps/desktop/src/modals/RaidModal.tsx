@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowDown, ArrowUp, Boxes, CheckCircle2, HardDrive, Info, OctagonAlert, Plus, SearchCheck, X } from "lucide-react";
 import { bridge, type DeviceInfo, type RaidCandidateInfo, type RaidLevel, type VirtualKind } from "@/api/bridge";
 import { Button, Callout, Checkbox, FsPill, IconButton, Modal, Segmented, Spinner, Tag, cx } from "@/components/ui";
@@ -105,8 +105,10 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
   const [layout, setLayout] = useState<string | null>(defaultLayout("raid5"));
   const [members, setMembers] = useState<Array<string | null>>([]);
   const [name, setName] = useState("");
+  const openSeq = useRef(0);
 
   useEffect(() => {
+    openSeq.current++;
     if (!open) return;
     setTab("auto");
     setBusy(null);
@@ -134,16 +136,19 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
 
   const probe = async () => {
     if (picked.size === 0 || busy) return;
+    const seq = openSeq.current;
     setBusy("probe");
     setError(null);
     try {
       const found = await bridge().probeRaidMembers([...picked]);
+      if (seq !== openSeq.current) return;
       setCandidates(found);
       setChosen(new Set(found.filter((c) => c.available && !c.deviceId).map((c) => c.id)));
     } catch (err) {
+      if (seq !== openSeq.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(null);
+      if (seq === openSeq.current) setBusy(null);
     }
   };
 

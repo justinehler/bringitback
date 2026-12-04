@@ -64,19 +64,30 @@ export function ImagerModal() {
   const [busy, setBusy] = useState(false);
   const [openingImage, setOpeningImage] = useState(false);
   const unsub = useRef<Unsubscribe | null>(null);
+  const wasOpen = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    setDeviceId(preset ?? null);
-    setDest(null);
-    setProgress(null);
-    setOpeningImage(false);
-    setMapfile("");
-    return () => {
+    if (!open) {
+      wasOpen.current = false;
       unsub.current?.();
       unsub.current = null;
-    };
+      return;
+    }
+    // Reset only on closed -> open transition so an open modal with an active rescue is never orphaned.
+    if (!wasOpen.current) {
+      wasOpen.current = true;
+      setDeviceId(preset ?? null);
+      setDest(null);
+      setProgress(null);
+      setOpeningImage(false);
+      setMapfile("");
+    }
   }, [open, preset]);
+
+  useEffect(() => () => {
+    unsub.current?.();
+    unsub.current = null;
+  }, []);
 
   const device = devices.find((d) => d.id === deviceId);
   const ext = format === "dmg" ? "dmg" : "img";
@@ -170,8 +181,8 @@ export function ImagerModal() {
   return (
     <Modal
       open={open}
-      onClose={() => !running && setOpen(false)}
-      dismissable={!running}
+      onClose={() => !running && !busy && setOpen(false)}
+      dismissable={!running && !busy}
       width={560}
       title={done ? "Disk image saved" : failed ? "Disk image failed" : cancelled ? "Disk image stopped" : running ? "Rescuing drive to an image…" : "Create disk image"}
       icon={done ? <CheckCircle2 size={16} className="text-intact" /> : failed ? <OctagonAlert size={16} className="text-overwritten" /> : undefined}

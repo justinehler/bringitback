@@ -30,8 +30,17 @@ function saveLastDest(path: string) {
 const usable = (d: DestinationCheck) => d.writable && !d.sameDevice;
 const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
 
+const MAX_FAILURES_SHOWN = 200;
+
 export function RecoveryModal() {
   const open = useApp((s) => s.recoveryOpen);
+  // Mount the inner modal only while open: skips 500k-file selection memos when closed
+  // and guarantees fresh per-open state (no carryover between sessions, no stale checkDestination).
+  return open ? <RecoveryModalInner /> : null;
+}
+
+function RecoveryModalInner() {
+  const open = true;
   const setOpen = useApp((s) => s.setRecoveryOpen);
   const ids = useApp((s) => s.recoveryIds);
   const selection = useApp((s) => s.selection);
@@ -56,13 +65,13 @@ export function RecoveryModal() {
   const [referencePath, setReferencePath] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
-  const job = useRecoveryJobs((s) => (jobId ? (s.jobs.find((j) => j.jobId === jobId) ?? null) : null));
+  const allJobs = useRecoveryJobs((s) => s.jobs);
+  const job = useMemo(() => (jobId ? (allJobs.find((j) => j.jobId === jobId) ?? null) : null), [allJobs, jobId]);
   const progress = job?.progress ?? null;
 
-  // Refs so the close handler always sees the job this modal is showing.
+  // Refs so unmount cleanup and async callbacks always know whether this modal instance is still mounted.
   const jobRef = useRef<string | null>(null);
-  const openRef = useRef(open);
-  openRef.current = open;
+  const mountedRef = useRef(true);
   // Bumped whenever the user picks a folder, so a slow "last used" check can't override it.
   const pickSeq = useRef(0);
 
@@ -113,15 +122,13 @@ export function RecoveryModal() {
   const hasVideo = useMemo(() => files.some((f) => f.health !== "overwritten" && VIDEO_RE.test(f.name)), [files]);
 
   useEffect(() => {
-    if (!open) return;
-    let live = true;
+    mountedRef.current = true;
     const pending = takePendingModalJob();
     jobRef.current = pending;
     setJobId(pending);
-    setDest(null);
     void bridge()
       .suggestedDestinations()
-      .then((d) => live && setSuggested(d))
+      .then((d) => mountedRef.current && setSuggested(d))
       .catch(() => undefined);
 
     // Pre-select the folder used last time, when it's still a safe place to write.
@@ -134,20 +141,20 @@ export function RecoveryModal() {
       void bridge()
         .checkDestination(last, sessionId)
         .then((c) => {
-          if (live && seq === pickSeq.current && usable(c)) setDest(c);
+          if (mountedRef.current && seq === pickSeq.current && usable(c)) setDest(c);
         })
         .catch(() => undefined)
-        .finally(() => live && seq === pickSeq.current && setChecking(false));
+        .finally(() => mountedRef.current && seq === pickSeq.current && setChecking(false));
     }
 
     return () => {
-      live = false;
+      mountedRef.current = false;
       // Closing never stops a recovery: a running job moves to the tray, a finished one is cleared.
       const id = jobRef.current;
       jobRef.current = null;
       if (id) releaseRecoveryJob(id);
     };
-  }, [open]);
+  }, []);
 
   const sourceDevice = devices.find((d) => d.id === session?.deviceId);
 
@@ -157,16 +164,16 @@ export function RecoveryModal() {
     setChecking(true);
     try {
       const c = await bridge().checkDestination(d.path, session.id);
-      if (seq !== pickSeq.current) return;
+      if (!mountedRef.current || seq !== pickSeq.current) return;
       setDest(c);
       if (usable(c)) {
         saveLastDest(c.path);
         setLastDest(c.path);
       }
     } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error");
+      if (mountedRef.current) toast(err instanceof Error ? err.message : String(err), "error");
     } finally {
-      if (seq === pickSeq.current) setChecking(false);
+      if (mountedRef.current && seq === pickSeq.current) setChecking(false);
     }
   };
 
@@ -198,7 +205,37 @@ export function RecoveryModal() {
     }
   };
 
-  const noSpace = dest?.freeBytes != null && dest.freeBytes < stats.bytes;
+  // Account for bytes still being written by active background recovery jobs targeting the same folder.
+  const pendingDestBytes = useMemo(() => {
+    if (!dest) return 0;
+    let sum = 0;
+    for (const j of allJobs) {
+      if (j.progress.state !== "running") continue;
+      if (j.progress.destination === dest.path) {
+        sum += Math.max(0, j.progress.bytesTotal - j.progress.bytesDone);
+      }
+    }
+    return sum;
+  }, [allJobs, dest]);
+
+  const overlappingActive = useMemo(() => {
+    if (!session) return 0;
+    const activeIds = new Set<string>();
+    for (const j of allJobs) {
+      if (j.progress.state === "running" && j.sessionId === session.id) {
+        for (const f of j.submittedFiles) activeIds.add(f.id);
+      }
+    }
+    if (activeIds.size === 0) return 0;
+    let n = 0;
+    for (const f of files) {
+      if (activeIds.has(f.id)) n++;
+    }
+    return n;
+  }, [allJobs, session, files]);
+
+  const effectiveFree = dest?.freeBytes != null ? Math.max(0, dest.freeBytes - pendingDestBytes) : null;
+  const noSpace = effectiveFree != null && effectiveFree < stats.bytes;
   const blocked = !dest || dest.sameDevice || !dest.writable || noSpace || stats.recoverable === 0;
 
   const start = async () => {
@@ -226,7 +263,7 @@ export function RecoveryModal() {
         label: `${formatCount(recoverFiles.length)} ${recoverFiles.length === 1 ? "file" : "files"}, ${formatBytes(stats.bytes)}`,
         destinationLabel: dest.label && dest.label !== dest.path ? dest.label : baseName(dest.path),
       });
-      if (openRef.current) {
+      if (mountedRef.current) {
         jobRef.current = id;
         setJobId(id);
       } else {
@@ -236,7 +273,7 @@ export function RecoveryModal() {
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     } finally {
-      setStarting(false);
+      if (mountedRef.current) setStarting(false);
     }
   };
 
@@ -256,7 +293,7 @@ export function RecoveryModal() {
         : "Recovery stopped"
     : running
       ? "Recovering files…"
-      : `Recover ${formatCount(files.length)} ${files.length === 1 ? "file" : "files"}, ${formatBytes(stats.bytes)}`;
+      : `Recover ${formatCount(stats.recoverable)} ${stats.recoverable === 1 ? "file" : "files"}, ${formatBytes(stats.bytes)}`;
 
   const showPath = dest && !suggested.some((s) => s.path === dest.path);
 
@@ -315,7 +352,12 @@ export function RecoveryModal() {
             <Stat label="Partial" value={stats.partial} tone="partial" />
             <Stat label="Overwritten" value={stats.overwritten} tone="overwritten" />
           </div>
-          {stats.overwritten > 0 && <p className="-mt-3 text-[12px] text-muted">{formatCount(stats.overwritten)} overwritten files will be skipped.</p>}
+          {stats.overwritten > 0 && <p className="-mt-3 text-[12px] text-muted">{formatCount(stats.overwritten)} overwritten {stats.overwritten === 1 ? "file" : "files"} will be skipped.</p>}
+          {overlappingActive > 0 && (
+            <Callout tone="caution" icon={<AlertTriangle size={15} />} title="Already recovering in the background">
+              {formatCount(overlappingActive)} of these {overlappingActive === 1 ? "file is" : "files are"} currently being recovered by an active background job.
+            </Callout>
+          )}
 
           <section className="flex flex-col gap-2">
             <h3 className="text-[12.5px] font-semibold">Save recovered files to</h3>
@@ -373,7 +415,8 @@ export function RecoveryModal() {
             )}
             {dest && !dest.sameDevice && noSpace && (
               <Callout tone="caution" icon={<AlertTriangle size={16} />} title="Not enough free space">
-                Needs {formatBytes(stats.bytes)} · {formatBytes(dest.freeBytes ?? 0)} available.
+                Needs {formatBytes(stats.bytes)} · {formatBytes(effectiveFree ?? 0)} available
+                {pendingDestBytes > 0 ? ` (${formatBytes(pendingDestBytes)} reserved by running recovery)` : ""}.
               </Callout>
             )}
             {dest && !dest.writable && (
@@ -479,12 +522,17 @@ function ProgressView({ p }: { p: RecoveryProgress }) {
         )}
         {p.failed.length > 0 && (
           <div className="scroll-quiet max-h-32 overflow-y-auto rounded-[8px] border border-line">
-            {p.failed.map((f, i) => (
+            {p.failed.slice(0, MAX_FAILURES_SHOWN).map((f, i) => (
               <div key={i} className="flex justify-between gap-3 border-b border-line px-3 py-1.5 text-[12px] last:border-b-0">
                 <span className="truncate">{f.name}</span>
                 <span className="shrink-0 text-muted">{f.reason}</span>
               </div>
             ))}
+            {p.failed.length > MAX_FAILURES_SHOWN && (
+              <div className="bg-sunken/50 px-3 py-1.5 text-[11.5px] text-subtle">
+                …and {formatCount(p.failed.length - MAX_FAILURES_SHOWN)} more failures (see recovery-report.json in the destination folder).
+              </div>
+            )}
           </div>
         )}
       </div>
