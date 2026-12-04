@@ -8,8 +8,9 @@
 //!   (zero-fills and records unreadable sectors instead of failing).
 //! - [`DeviceDescriptor`]: serializable, cross-platform metadata about a physical disk,
 //!   partition or image file, as shown to the user before a scan.
-//! - [`DiskImager`]: copies any [`BlockDevice`] to a raw image file with bad-sector
-//!   skipping, progress, cancellation and a JSON bad-sector map.
+//! - [`DiskImager`]: copies any [`BlockDevice`] to a raw image file with a multi-pass,
+//!   `ddrescue`-style rescue (copy with skip-ahead, trim, split, retry), progress,
+//!   cancellation and a resumable [`ImagingMap`] (GNU `ddrescue` mapfile or JSON).
 //! - [`images`]: read-only virtual, backup and forensic image formats (split raw, VHD,
 //!   VHDX, QCOW2, VMDK, UDIF `.dmg`) and [`open_image_auto`].
 //! - [`smart`]: cross-platform SMART health ([`read_smart_health`]), so a failing drive
@@ -39,7 +40,10 @@ pub use descriptor::{BusType, DeviceDescriptor, DevicePartition};
 pub use device::{
     BlockDevice, FileBlockDevice, MemoryBlockDevice, SliceBlockDevice, TolerantBlockDevice,
 };
-pub use imager::{BadRange, DiskImager, ImagingOptions, ImagingProgress, ImagingReport};
+pub use imager::{
+    BadRange, BlockStatus, DiskImager, ImageSink, ImagingMap, ImagingOptions, ImagingPhase,
+    ImagingProgress, ImagingReport, MapBlock,
+};
 pub use images::{detect_image_format, open_device_auto, open_image, open_image_auto, ImageFormat};
 pub use smart::{read_smart_health, SmartHealth, SmartStatus};
 

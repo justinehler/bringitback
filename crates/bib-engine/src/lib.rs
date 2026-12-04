@@ -11,13 +11,16 @@
 //!   hits are checked against the extents recovered from metadata so duplicates can be
 //!   hidden.
 //! - [`session`]: the SQLite scan session store (`.bibscan`): saved, reopened, queried,
-//!   resumed.
+//!   resumed, with "already recovered" marks.
 //! - [`preview`]: byte-range reads of recovered entries and raw hex blocks.
 //! - [`export`]: safe recursive recovery to a destination folder, with a hard guard
 //!   against writing onto the source disk.
 //! - [`verify`]: content verification (TRIM-zeroed blocks, header/extension checks).
 //! - [`dedup`]: cross-tier deduplication of live, checkpoint, snapshot, orphan and carved
-//!   copies of the same file.
+//!   copies of the same file, and content-hash duplicate folding
+//!   ([`find_content_duplicates`]).
+//! - [`recent`]: the registry of recent scan sessions ([`RecentSessions`]), with
+//!   detection of scans interrupted by a crash.
 //! - [`helper`]: the framed read-only block-reader protocol used to read raw devices
 //!   through an elevated `bib helper --read-only` process.
 //!
@@ -41,6 +44,7 @@ pub mod error;
 pub mod export;
 pub mod helper;
 pub mod preview;
+pub mod recent;
 pub mod scanner;
 pub mod session;
 mod util;
@@ -52,7 +56,10 @@ use std::sync::Arc;
 
 pub use bib_fs::{DriverRegistry, UnlockCredentials};
 pub use category::EntryCategory;
-pub use dedup::{deduplicate, deduplicate_session, DedupReport};
+pub use dedup::{
+    deduplicate, deduplicate_session, find_content_duplicates, group_content_duplicates,
+    ContentCandidate, DedupReport, DuplicateGroup,
+};
 pub use devices::{
     list_devices, open_source, open_source_with, Source, SourceInfo, SourceOrigin, Target,
     TargetSpec, VolumeInfo,
@@ -63,6 +70,7 @@ pub use export::{
     ExportReport, RecoveredFile, MANIFEST_NAME, REPORT_NAME,
 };
 pub use preview::{EntryReader, RecoveryContext};
+pub use recent::{RecentSession, RecentSessions};
 pub use scanner::{
     EngineEvent, ScanConfig, ScanMode, ScanProgress, ScanStatus, ScanSummary, Scanner, TargetChoice,
 };

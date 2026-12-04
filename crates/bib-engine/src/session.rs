@@ -11,7 +11,7 @@
 //! Entry ids are session ids (SQLite row ids), stable for the life of the session. The
 //! driver's own id is kept internally to read content back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use bib_carver::{CarvedFile, Confidence};
@@ -130,6 +130,11 @@ CREATE TABLE IF NOT EXISTS duplicates (
     group_key TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_duplicates_canonical ON duplicates(canonical_id);
+CREATE TABLE IF NOT EXISTS recovered_entries (
+    entry_id INTEGER PRIMARY KEY,
+    destination TEXT,
+    recovered_at INTEGER
+);
 ";
 
 const ENTRY_COLS: &str = "id, parent_id, name, path, kind, category, extension, size, created, \
@@ -1415,6 +1420,77 @@ impl ScanSession {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Records that entries `ids` were recovered (exported), so the UI can badge them as
+    /// "already recovered" across reloads. Re-marking an entry updates its time.
+    pub fn mark_recovered(&self, ids: &[i64]) -> Result<()> {
+        self.mark_recovered_to(ids, None)
+    }
+
+    /// Like [`ScanSession::mark_recovered`], also recording the destination folder.
+    pub fn mark_recovered_to(&self, ids: &[i64], destination: Option<&str>) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT OR REPLACE INTO recovered_entries (entry_id, destination, recovered_at) \
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            let now = now_ms();
+            for id in ids {
+                st.execute(params![id, destination, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Session ids of every entry recorded as recovered.
+    pub fn recovered_entry_ids(&self) -> Result<HashSet<i64>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT entry_id FROM recovered_entries")?;
+        let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Where and when (ms since the Unix epoch) entry `id` was recovered, if it was.
+    pub fn recovered_info(&self, id: i64) -> Result<Option<(Option<String>, Option<i64>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT destination, recovered_at FROM recovered_entries WHERE entry_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Forgets the recovered marks of `ids`.
+    pub fn clear_recovered(&self, ids: &[i64]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare_cached("DELETE FROM recovered_entries WHERE entry_id = ?1")?;
+            for id in ids {
+                st.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Files recovered from metadata (directories and carved hits excluded) and carved
+    /// hits, for session summaries.
+    pub fn found_counts(&self) -> Result<(u64, u64)> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(kind != 'directory' AND carved_offset IS NULL), 0), \
+             COALESCE(SUM(carved_offset IS NOT NULL), 0) FROM entries",
+            [],
+            |r| Ok((db_to_size(r.get(0)?), db_to_size(r.get(1)?))),
+        )?)
+    }
+
     /// Files that are candidates for cross-tier deduplication.
     pub(crate) fn dedup_candidates(&self) -> Result<Vec<DedupCandidate>> {
         let mut st = self.conn.prepare(
@@ -1684,5 +1760,60 @@ impl ScanSession {
                 .query_row("SELECT COUNT(*) FROM warnings", [], |r| r.get(0))?,
         );
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovered_marks_persist_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.bibscan");
+        {
+            let s = ScanSession::create(&path).unwrap();
+            assert!(s.recovered_entry_ids().unwrap().is_empty());
+            s.mark_recovered(&[3, 7]).unwrap();
+            s.mark_recovered_to(&[7, 9], Some("/Volumes/Rescue"))
+                .unwrap();
+            s.mark_recovered(&[]).unwrap();
+        }
+        let s = ScanSession::open(&path).unwrap();
+        let ids = s.recovered_entry_ids().unwrap();
+        assert_eq!(ids, HashSet::from([3, 7, 9]));
+        let (dest, at) = s.recovered_info(7).unwrap().unwrap();
+        assert_eq!(dest.as_deref(), Some("/Volumes/Rescue"));
+        assert!(at.unwrap() > 0);
+        assert_eq!(s.recovered_info(3).unwrap().unwrap().0, None);
+        assert!(s.recovered_info(4).unwrap().is_none());
+        s.clear_recovered(&[3]).unwrap();
+        assert_eq!(s.recovered_entry_ids().unwrap(), HashSet::from([7, 9]));
+    }
+
+    #[test]
+    fn older_sessions_gain_the_recovered_table_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.bibscan");
+        drop(ScanSession::create(&path).unwrap());
+        {
+            // Simulate a session written before the table existed.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TABLE recovered_entries;").unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'recovered_entries'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0);
+        }
+        let s = ScanSession::open(&path).unwrap();
+        assert!(s.recovered_entry_ids().unwrap().is_empty());
+        s.mark_recovered(&[1]).unwrap();
+        assert_eq!(s.recovered_entry_ids().unwrap(), HashSet::from([1]));
+        assert_eq!(s.found_counts().unwrap(), (0, 0));
     }
 }

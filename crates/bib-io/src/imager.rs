@@ -1,24 +1,52 @@
-//! Read-only disk imaging with bad-sector skipping.
+//! Read-only disk imaging with multi-pass, `ddrescue`-style bad-sector recovery.
 //!
-//! [`DiskImager`] copies any [`BlockDevice`] to a raw image file, sequentially. Reads that
-//! fail are retried one sector at a time; sectors that still fail are written as zeros
-//! and recorded, so the image keeps the exact geometry of the source and recovery can
-//! continue on the copy instead of a failing drive. A JSON map of the bad ranges is
-//! written next to the image when requested.
+//! [`DiskImager`] copies any [`BlockDevice`] to a raw image. The image always keeps the
+//! exact geometry of the source: unreadable bytes stay zero, so recovery can continue on
+//! the copy instead of a failing drive.
 //!
-//! The source is only ever read. The destination is created with `create_new` unless
+//! # Rescue strategy
+//!
+//! [`DiskImager::rescue`] (used by [`DiskImager::image_to_path`]) follows the strategy of
+//! GNU `ddrescue`, tracking every byte of the source in an [`ImagingMap`]:
+//!
+//! 1. **Copying** ([`ImagingPhase::Copying`]): large reads ([`ImagingOptions::chunk_size`]).
+//!    A failing chunk is marked [`BlockStatus::NonTrimmed`] and the imager *skips ahead*
+//!    (doubling from [`ImagingOptions::min_skip_size`] up to
+//!    [`ImagingOptions::skip_size`]), so the healthy parts of a dying disk are rescued
+//!    before it gets worse. Pass 1 runs forward, pass 2 backward over the skipped areas
+//!    (still skipping), pass 3 forward without skipping.
+//! 2. **Trimming** ([`ImagingPhase::Trimming`]): each non-trimmed area is read sector by
+//!    sector from its leading edge forward and from its trailing edge backward until a
+//!    sector fails. The failing edge sectors become [`BlockStatus::BadSector`] and the
+//!    untouched interior [`BlockStatus::NonSplit`].
+//! 3. **Splitting** ([`ImagingPhase::Splitting`]): non-split areas are read in halves,
+//!    recursively, down to single sectors, so every readable sector between bad spots is
+//!    rescued with few reads; single unreadable sectors become bad sectors.
+//! 4. **Retrying** ([`ImagingPhase::Retrying`]): up to [`ImagingOptions::max_retries`]
+//!    passes over the bad sectors, alternating direction.
+//!
+//! When [`ImagingOptions::mapfile_path`] is set, the map is checkpointed periodically
+//! (after syncing the image) and at the end, and an existing map there resumes the job
+//! where it stopped, even after a crash. Maps are written as GNU `ddrescue` mapfiles
+//! (interoperable with `ddrescue` itself) or as JSON when the path ends in `.json`.
+//!
+//! [`DiskImager::image_to_writer`] keeps the older single-pass streaming mode for
+//! destinations that cannot seek.
+//!
+//! The source is only ever read. A fresh destination is created with `create_new` unless
 //! [`ImagingOptions::overwrite`] is set, so an existing file (or device node) is never
-//! clobbered by accident.
+//! clobbered by accident; resuming reopens the existing image without truncating it.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::device::BlockDevice;
+use crate::device::{is_fatal_device_error, BlockDevice};
 use crate::{invalid_input, Result};
 
 /// A run of unreadable bytes on the source device.
@@ -30,21 +58,628 @@ pub struct BadRange {
     pub len: u64,
 }
 
+// ------------------------------------------------------------------ map
+
+/// State of a range of the source in an [`ImagingMap`] (the GNU `ddrescue` block
+/// statuses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockStatus {
+    /// Not read yet (`?`).
+    NonTried,
+    /// A large read failed; the edges have not been trimmed yet (`*`).
+    NonTrimmed,
+    /// Edges trimmed; the interior has not been split yet (`/`).
+    NonSplit,
+    /// A single sector that could not be read (`-`).
+    BadSector,
+    /// Read and written to the image (`+`).
+    Finished,
+}
+
+impl BlockStatus {
+    /// Every status, in `ddrescue` order.
+    pub const ALL: [BlockStatus; 5] = [
+        BlockStatus::NonTried,
+        BlockStatus::NonTrimmed,
+        BlockStatus::NonSplit,
+        BlockStatus::BadSector,
+        BlockStatus::Finished,
+    ];
+
+    /// The status character of a `ddrescue` mapfile.
+    pub fn ddrescue_char(self) -> char {
+        match self {
+            BlockStatus::NonTried => '?',
+            BlockStatus::NonTrimmed => '*',
+            BlockStatus::NonSplit => '/',
+            BlockStatus::BadSector => '-',
+            BlockStatus::Finished => '+',
+        }
+    }
+
+    /// Parses a `ddrescue` mapfile status character.
+    pub fn from_ddrescue_char(c: char) -> Option<Self> {
+        Some(match c {
+            '?' => BlockStatus::NonTried,
+            '*' => BlockStatus::NonTrimmed,
+            '/' => BlockStatus::NonSplit,
+            '-' => BlockStatus::BadSector,
+            '+' => BlockStatus::Finished,
+            _ => return None,
+        })
+    }
+
+    /// `true` for bytes that were tried and could not be read (yet).
+    pub fn is_unreadable(self) -> bool {
+        matches!(
+            self,
+            BlockStatus::NonTrimmed | BlockStatus::NonSplit | BlockStatus::BadSector
+        )
+    }
+
+    fn index(self) -> usize {
+        match self {
+            BlockStatus::NonTried => 0,
+            BlockStatus::NonTrimmed => 1,
+            BlockStatus::NonSplit => 2,
+            BlockStatus::BadSector => 3,
+            BlockStatus::Finished => 4,
+        }
+    }
+}
+
+/// Phase of a rescue run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImagingPhase {
+    /// Large forward/backward reads with skip-ahead.
+    #[default]
+    Copying,
+    /// Sector-by-sector reads of the edges of failed areas.
+    Trimming,
+    /// Binary splitting of the interior of failed areas.
+    Splitting,
+    /// Retry passes over bad sectors.
+    Retrying,
+    /// Every phase has run.
+    Finished,
+}
+
+impl ImagingPhase {
+    /// The `current_status` character of a `ddrescue` mapfile.
+    pub fn ddrescue_char(self) -> char {
+        match self {
+            ImagingPhase::Copying => '?',
+            ImagingPhase::Trimming => '*',
+            ImagingPhase::Splitting => '/',
+            ImagingPhase::Retrying => '-',
+            ImagingPhase::Finished => '+',
+        }
+    }
+
+    /// Parses a `ddrescue` `current_status` character. `ddrescue`'s fill (`F`) and
+    /// generate (`G`) modes resume as [`ImagingPhase::Copying`].
+    pub fn from_ddrescue_char(c: char) -> Option<Self> {
+        Some(match c {
+            '?' | 'F' | 'G' => ImagingPhase::Copying,
+            '*' => ImagingPhase::Trimming,
+            '/' => ImagingPhase::Splitting,
+            '-' => ImagingPhase::Retrying,
+            '+' => ImagingPhase::Finished,
+            _ => return None,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ImagingPhase::Copying => "Copying non-tried blocks",
+            ImagingPhase::Trimming => "Trimming non-trimmed blocks",
+            ImagingPhase::Splitting => "Splitting non-split blocks",
+            ImagingPhase::Retrying => "Retrying bad sectors",
+            ImagingPhase::Finished => "Finished",
+        }
+    }
+}
+
+/// One contiguous range of an [`ImagingMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapBlock {
+    /// Byte offset on the source.
+    pub pos: u64,
+    /// Length in bytes.
+    pub size: u64,
+    /// State of the range.
+    pub status: BlockStatus,
+}
+
+impl MapBlock {
+    /// One past the last byte.
+    pub fn end(&self) -> u64 {
+        self.pos.saturating_add(self.size)
+    }
+}
+
+/// Serialized form of an [`ImagingMap`] (validated on load).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MapJson {
+    format: String,
+    size: u64,
+    #[serde(default)]
+    current_pos: u64,
+    #[serde(default)]
+    phase: ImagingPhase,
+    #[serde(default)]
+    pass: u32,
+    blocks: Vec<MapBlock>,
+}
+
+const MAP_JSON_FORMAT: &str = "bringitback-imaging-map/1";
+
+/// Which byte of the source is in which state: the resumable mapfile of a rescue.
+///
+/// Blocks are kept sorted, contiguous from `0` to [`ImagingMap::size`], and merged
+/// (no two neighbors share a status).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "MapJson", into = "MapJson")]
+pub struct ImagingMap {
+    size: u64,
+    current_pos: u64,
+    phase: ImagingPhase,
+    pass: u32,
+    blocks: Vec<MapBlock>,
+    totals: [u64; 5],
+}
+
+impl From<ImagingMap> for MapJson {
+    fn from(m: ImagingMap) -> Self {
+        MapJson {
+            format: MAP_JSON_FORMAT.into(),
+            size: m.size,
+            current_pos: m.current_pos,
+            phase: m.phase,
+            pass: m.pass,
+            blocks: m.blocks,
+        }
+    }
+}
+
+impl TryFrom<MapJson> for ImagingMap {
+    type Error = std::io::Error;
+    fn try_from(j: MapJson) -> Result<Self> {
+        if j.format != MAP_JSON_FORMAT {
+            return Err(invalid_input(format!(
+                "unsupported imaging map format {:?}",
+                j.format
+            )));
+        }
+        let mut m = ImagingMap::from_blocks(j.size, j.blocks)?;
+        m.set_current(j.current_pos.min(j.size), j.phase, j.pass);
+        Ok(m)
+    }
+}
+
+impl ImagingMap {
+    /// A map of `size` bytes, all [`BlockStatus::NonTried`].
+    pub fn new(size: u64) -> Self {
+        let mut m = Self {
+            size,
+            current_pos: 0,
+            phase: ImagingPhase::Copying,
+            pass: 1,
+            blocks: Vec::new(),
+            totals: [0; 5],
+        };
+        if size > 0 {
+            m.blocks.push(MapBlock {
+                pos: 0,
+                size,
+                status: BlockStatus::NonTried,
+            });
+            m.totals[0] = size;
+        }
+        m
+    }
+
+    /// A map of `size` bytes from ascending, non-overlapping blocks; gaps are
+    /// [`BlockStatus::NonTried`].
+    pub fn from_blocks(size: u64, blocks: impl IntoIterator<Item = MapBlock>) -> Result<Self> {
+        let mut m = Self::new(size);
+        let mut prev_end = 0u64;
+        for b in blocks {
+            let end = b
+                .pos
+                .checked_add(b.size)
+                .ok_or_else(|| invalid_input("map block overflows"))?;
+            if b.pos < prev_end {
+                return Err(invalid_input(format!(
+                    "map blocks overlap or are out of order at 0x{:X}",
+                    b.pos
+                )));
+            }
+            if end > size {
+                return Err(invalid_input(format!(
+                    "map block 0x{:X}+0x{:X} ends past the map size 0x{size:X}",
+                    b.pos, b.size
+                )));
+            }
+            m.set_range(b.pos, b.size, b.status);
+            prev_end = end;
+        }
+        Ok(m)
+    }
+
+    /// Size of the source in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Position of the last operation.
+    pub fn current_pos(&self) -> u64 {
+        self.current_pos
+    }
+
+    /// Phase of the last operation.
+    pub fn phase(&self) -> ImagingPhase {
+        self.phase
+    }
+
+    /// Pass number (1-based) within [`ImagingMap::phase`].
+    pub fn pass(&self) -> u32 {
+        self.pass
+    }
+
+    /// Records where the rescue is.
+    pub fn set_current(&mut self, pos: u64, phase: ImagingPhase, pass: u32) {
+        self.current_pos = pos;
+        self.phase = phase;
+        self.pass = pass.max(1);
+    }
+
+    /// The blocks, ascending and merged.
+    pub fn blocks(&self) -> &[MapBlock] {
+        &self.blocks
+    }
+
+    /// Total bytes in `status`.
+    pub fn bytes(&self, status: BlockStatus) -> u64 {
+        self.totals.get(status.index()).copied().unwrap_or(0)
+    }
+
+    /// Number of distinct areas in `status`.
+    pub fn areas(&self, status: BlockStatus) -> u64 {
+        self.blocks.iter().filter(|b| b.status == status).count() as u64
+    }
+
+    /// The blocks in `status`, as `(pos, end)`.
+    pub fn ranges(&self, status: BlockStatus) -> Vec<(u64, u64)> {
+        self.ranges_where(|s| s == status)
+    }
+
+    fn ranges_where(&self, pred: impl Fn(BlockStatus) -> bool) -> Vec<(u64, u64)> {
+        self.blocks
+            .iter()
+            .filter(|b| pred(b.status))
+            .map(|b| (b.pos, b.end()))
+            .collect()
+    }
+
+    /// Status of byte `pos`, or `None` past the end.
+    pub fn status_at(&self, pos: u64) -> Option<BlockStatus> {
+        let i = self.blocks.partition_point(|b| b.end() <= pos);
+        self.blocks
+            .get(i)
+            .filter(|b| b.pos <= pos && pos < b.end())
+            .map(|b| b.status)
+    }
+
+    /// `true` when every byte was rescued.
+    pub fn is_complete(&self) -> bool {
+        self.bytes(BlockStatus::Finished) == self.size
+    }
+
+    /// Merged unreadable ranges (non-trimmed, non-split and bad sectors).
+    pub fn unreadable_ranges(&self) -> Vec<BadRange> {
+        let mut out: Vec<BadRange> = Vec::new();
+        for (pos, end) in self.ranges_where(BlockStatus::is_unreadable) {
+            match out.last_mut() {
+                Some(last) if last.offset.saturating_add(last.len) == pos => {
+                    last.len = last.len.saturating_add(end - pos);
+                }
+                _ => out.push(BadRange {
+                    offset: pos,
+                    len: end - pos,
+                }),
+            }
+        }
+        out
+    }
+
+    /// Sets `[pos, pos + len)` (clamped to the map) to `status`.
+    pub fn set_range(&mut self, pos: u64, len: u64, status: BlockStatus) {
+        let end = pos.saturating_add(len).min(self.size);
+        if pos >= end {
+            return;
+        }
+        let first = self.blocks.partition_point(|b| b.end() <= pos);
+        let mut last = first;
+        let mut replacement: Vec<MapBlock> = Vec::with_capacity(3);
+        while let Some(b) = self.blocks.get(last).copied() {
+            if b.pos >= end {
+                break;
+            }
+            let ov_start = b.pos.max(pos);
+            let ov_end = b.end().min(end);
+            if let Some(t) = self.totals.get_mut(b.status.index()) {
+                *t = t.saturating_sub(ov_end - ov_start);
+            }
+            if b.pos < pos {
+                replacement.push(MapBlock {
+                    pos: b.pos,
+                    size: pos - b.pos,
+                    status: b.status,
+                });
+            }
+            if replacement.last().is_none_or(|r| r.end() <= pos) {
+                replacement.push(MapBlock {
+                    pos,
+                    size: end - pos,
+                    status,
+                });
+            }
+            if b.end() > end {
+                replacement.push(MapBlock {
+                    pos: end,
+                    size: b.end() - end,
+                    status: b.status,
+                });
+            }
+            last += 1;
+        }
+        if let Some(t) = self.totals.get_mut(status.index()) {
+            *t = t.saturating_add(end - pos);
+        }
+        let inserted = replacement.len();
+        self.blocks.splice(first..last, replacement);
+        // Merge with equal neighbors around the replaced window.
+        let lo = first.saturating_sub(1);
+        let mut hi = (first + inserted).min(self.blocks.len().saturating_sub(1));
+        let mut i = lo;
+        while i < hi {
+            let (Some(a), Some(b)) = (self.blocks.get(i).copied(), self.blocks.get(i + 1).copied())
+            else {
+                break;
+            };
+            if a.status == b.status {
+                if let Some(x) = self.blocks.get_mut(i) {
+                    x.size = x.size.saturating_add(b.size);
+                }
+                self.blocks.remove(i + 1);
+                hi = hi.saturating_sub(1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Makes the map cover exactly `len` bytes: a shorter map (for example a `ddrescue`
+    /// mapfile of an interrupted first pass) is extended with non-tried bytes; a longer
+    /// one is an error (it belongs to another source).
+    pub fn fit_to(&mut self, len: u64) -> Result<()> {
+        if self.size == len {
+            return Ok(());
+        }
+        if self.size > len {
+            return Err(invalid_input(format!(
+                "the imaging map covers {} bytes but the source has {len}",
+                self.size
+            )));
+        }
+        let old = self.size;
+        self.size = len;
+        match self.blocks.last_mut() {
+            Some(b) if b.status == BlockStatus::NonTried => b.size += len - old,
+            _ => self.blocks.push(MapBlock {
+                pos: old,
+                size: len - old,
+                status: BlockStatus::NonTried,
+            }),
+        }
+        self.totals[0] = self.totals[0].saturating_add(len - old);
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- ddrescue format
+
+    /// The map as a GNU `ddrescue` mapfile.
+    pub fn to_ddrescue(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(160 + self.blocks.len() * 32);
+        let _ = writeln!(
+            s,
+            "# Mapfile. Created by BringItBack {}",
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = writeln!(s, "# Command line: bringitback image");
+        let _ = writeln!(s, "# {}", self.phase.label());
+        let _ = writeln!(s, "# current_pos  current_status  current_pass");
+        let _ = writeln!(
+            s,
+            "0x{:08X}     {}               {}",
+            self.current_pos,
+            self.phase.ddrescue_char(),
+            self.pass.max(1)
+        );
+        let _ = writeln!(s, "#      pos        size  status");
+        for b in &self.blocks {
+            let _ = writeln!(
+                s,
+                "0x{:08X}  0x{:08X}  {}",
+                b.pos,
+                b.size,
+                b.status.ddrescue_char()
+            );
+        }
+        s
+    }
+
+    /// Parses a GNU `ddrescue` mapfile. The map covers up to the end of its last block;
+    /// use [`ImagingMap::fit_to`] to match it to the source.
+    pub fn parse_ddrescue(text: &str) -> Result<Self> {
+        let mut header: Option<(u64, ImagingPhase, u32)> = None;
+        let mut blocks = Vec::new();
+        let mut size = 0u64;
+        for (n, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let bad = || invalid_input(format!("ddrescue mapfile line {}: {line:?}", n + 1));
+            let tok: Vec<&str> = line.split_whitespace().collect();
+            if header.is_none() {
+                let (pos, st, pass) = match tok.as_slice() {
+                    [p, s] => (*p, *s, None),
+                    [p, s, pass] => (*p, *s, Some(*pass)),
+                    _ => return Err(bad()),
+                };
+                let pos = parse_num(pos).ok_or_else(bad)?;
+                let phase = single_char(st)
+                    .and_then(ImagingPhase::from_ddrescue_char)
+                    .ok_or_else(bad)?;
+                let pass = match pass {
+                    Some(p) => u32::try_from(parse_num(p).ok_or_else(bad)?).map_err(|_| bad())?,
+                    None => 1,
+                };
+                header = Some((pos, phase, pass));
+                continue;
+            }
+            let [pos, len, st] = tok.as_slice() else {
+                return Err(bad());
+            };
+            let pos = parse_num(pos).ok_or_else(bad)?;
+            let len = parse_num(len).ok_or_else(bad)?;
+            let status = single_char(st)
+                .and_then(BlockStatus::from_ddrescue_char)
+                .ok_or_else(bad)?;
+            let end = pos.checked_add(len).ok_or_else(bad)?;
+            size = size.max(end);
+            if len > 0 {
+                blocks.push(MapBlock {
+                    pos,
+                    size: len,
+                    status,
+                });
+            }
+        }
+        let (pos, phase, pass) =
+            header.ok_or_else(|| invalid_input("ddrescue mapfile has no status line"))?;
+        let mut m = Self::from_blocks(size, blocks)?;
+        m.set_current(pos.min(size), phase, pass);
+        Ok(m)
+    }
+
+    /// The map as pretty JSON.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self).map_err(std::io::Error::other)
+    }
+
+    /// Parses a JSON map.
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes).map_err(|e| invalid_input(e.to_string()))
+    }
+
+    /// Saves the map atomically: JSON when `path` ends in `.json`, otherwise a GNU
+    /// `ddrescue` mapfile.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let is_json = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let bytes = if is_json {
+            self.to_json()?
+        } else {
+            self.to_ddrescue().into_bytes()
+        };
+        write_atomic(path, &bytes)
+    }
+
+    /// Loads a map saved by [`ImagingMap::save`] (or by `ddrescue`), detecting the
+    /// format from the content.
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+            Self::from_json(&bytes)
+        } else {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| invalid_input("the mapfile is not valid UTF-8"))?;
+            Self::parse_ddrescue(text)
+        }
+    }
+}
+
+fn single_char(s: &str) -> Option<char> {
+    let mut it = s.chars();
+    let c = it.next()?;
+    it.next().is_none().then_some(c)
+}
+
+/// `ddrescue` numbers: `0x` hexadecimal or decimal.
+fn parse_num(s: &str) -> Option<u64> {
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
+}
+
+/// Writes `bytes` to `path` through a synced temporary file and a rename.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+// ------------------------------------------------------------------ options & reports
+
 /// Options for [`DiskImager`].
 #[derive(Debug, Clone)]
 pub struct ImagingOptions {
-    /// Bytes read per I/O (default 1 MiB). Rounded up to a whole number of sectors.
+    /// Bytes read per I/O in the copying phase (default 1 MiB). Rounded up to a whole
+    /// number of sectors.
     pub chunk_size: usize,
     /// Retry and bad-sector granularity in bytes; `0` uses the device block size.
     pub sector_size: u32,
-    /// Retry a failed chunk sector by sector (default `true`). When `false`, the whole
-    /// chunk is zero-filled and recorded as bad, which is much faster on dying media.
+    /// Trim, split and retry failed areas (default `true`). When `false`, only the
+    /// copying phase runs: failed chunks stay zero-filled and are reported as bad, which
+    /// is much faster on dying media.
     pub retry_bad_sectors: bool,
+    /// Run the trimming phase (default `true`).
+    pub trim: bool,
+    /// Run the splitting phase (default `true`).
+    pub split: bool,
+    /// Retry passes over bad sectors after splitting (default `0`).
+    pub max_retries: u32,
+    /// First skip after a read error in the copying phase (default 64 KiB).
+    pub min_skip_size: u64,
+    /// Largest skip after consecutive read errors (default 64 MiB); `0` disables
+    /// skipping.
+    pub skip_size: u64,
     /// Allow replacing an existing destination file (default `false`).
     pub overwrite: bool,
-    /// Where to write the JSON bad-sector map; `None` writes no map.
+    /// Where to write the JSON [`ImagingReport`] (bad-range summary); `None` writes none.
     pub mapfile: Option<PathBuf>,
-    /// Cooperative cancellation: set to `true` to stop after the current chunk.
+    /// Resumable rescue map ([`ImagingMap`]): checkpointed during the run, and resumed
+    /// from when it already exists. JSON when it ends in `.json`, otherwise a GNU
+    /// `ddrescue` mapfile.
+    pub mapfile_path: Option<PathBuf>,
+    /// How often the rescue map is checkpointed (default 30 s; also at every phase
+    /// change, on cancellation and at the end).
+    pub checkpoint_interval: Duration,
+    /// Cooperative cancellation: set to `true` to stop after the current read.
     pub stop_flag: Arc<AtomicBool>,
 }
 
@@ -54,27 +689,54 @@ impl Default for ImagingOptions {
             chunk_size: 1 << 20,
             sector_size: 0,
             retry_bad_sectors: true,
+            trim: true,
+            split: true,
+            max_retries: 0,
+            min_skip_size: 64 << 10,
+            skip_size: 64 << 20,
             overwrite: false,
             mapfile: None,
+            mapfile_path: None,
+            checkpoint_interval: Duration::from_secs(30),
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
-/// Progress of an imaging run, reported after every chunk.
+/// Progress of an imaging run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ImagingProgress {
-    /// Bytes processed (copied or zero-filled) so far.
+    /// Bytes processed (tried at least once) so far.
     pub bytes_done: u64,
     /// Total bytes to process.
     pub bytes_total: u64,
-    /// Unreadable bytes so far.
+    /// Bytes in bad sectors (single unreadable sectors) so far. The streaming
+    /// [`DiskImager::image_to_writer`] counts every zero-filled byte here.
     pub bad_bytes: u64,
-    /// Number of distinct bad ranges so far.
+    /// Number of distinct bad areas so far (same as [`ImagingProgress::bad_areas`]).
     pub bad_ranges: u64,
+    /// Current phase.
+    pub phase: ImagingPhase,
+    /// Pass within the phase (1-based).
+    pub pass: u32,
+    /// Position of the last read.
+    pub current_pos: u64,
+    /// Bytes read and written to the image.
+    pub rescued_bytes: u64,
+    /// Bytes not read yet.
+    pub non_tried_bytes: u64,
+    /// Bytes of failed areas whose edges are not trimmed yet.
+    pub non_trimmed_bytes: u64,
+    /// Bytes of failed areas not split yet.
+    pub non_split_bytes: u64,
+    /// Number of distinct bad-sector areas.
+    pub bad_areas: u64,
+    /// Average rescue rate of this run, in bytes per second.
+    pub read_rate_bps: u64,
 }
 
-/// Outcome of an imaging run; also the content of the JSON map file.
+/// Outcome of an imaging run; also the content of the JSON report file.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ImagingReport {
     /// Size of the source device in bytes.
@@ -91,18 +753,15 @@ pub struct ImagingReport {
     pub completed: bool,
     /// `true` when the run stopped because the stop flag was set.
     pub cancelled: bool,
+    /// Bytes read successfully.
+    #[serde(default)]
+    pub rescued_bytes: u64,
+    /// Phase the run ended in.
+    #[serde(default)]
+    pub phase: ImagingPhase,
 }
 
 impl ImagingReport {
-    fn progress(&self) -> ImagingProgress {
-        ImagingProgress {
-            bytes_done: self.bytes_done,
-            bytes_total: self.source_len,
-            bad_bytes: self.bad_bytes,
-            bad_ranges: self.bad_ranges.len() as u64,
-        }
-    }
-
     fn record_bad(&mut self, offset: u64, len: u64) {
         self.bad_bytes = self.bad_bytes.saturating_add(len);
         if let Some(last) = self.bad_ranges.last_mut() {
@@ -114,22 +773,63 @@ impl ImagingReport {
         self.bad_ranges.push(BadRange { offset, len });
     }
 
+    fn from_map(map: &ImagingMap, sector: u32, completed: bool, cancelled: bool) -> Self {
+        let bad_ranges = map.unreadable_ranges();
+        Self {
+            source_len: map.size(),
+            sector_size: sector,
+            bytes_done: map.size() - map.bytes(BlockStatus::NonTried),
+            bad_bytes: bad_ranges.iter().map(|r| r.len).sum(),
+            bad_ranges,
+            completed,
+            cancelled,
+            rescued_bytes: map.bytes(BlockStatus::Finished),
+            phase: map.phase(),
+        }
+    }
+
     /// Writes this report as pretty JSON, atomically (temporary file + rename).
     pub fn write_mapfile(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)
+        write_atomic(path, &json)
     }
 }
 
-/// Copies a [`BlockDevice`] to a raw image, skipping unreadable sectors.
+/// A seekable image destination for [`DiskImager::rescue`].
+pub trait ImageSink: Write + Seek {
+    /// Makes written data durable before a map checkpoint claims it (files `fsync`).
+    fn sync_image(&mut self) -> Result<()> {
+        self.flush()
+    }
+}
+
+impl ImageSink for File {
+    fn sync_image(&mut self) -> Result<()> {
+        self.flush()?;
+        self.sync_data()
+    }
+}
+
+impl<T: AsRef<[u8]>> ImageSink for Cursor<T> where Cursor<T>: Write {}
+
+/// Extends `out` to at least `len` bytes (sparse zeros where the platform allows).
+fn ensure_len(out: &mut dyn ImageSink, len: u64) -> Result<()> {
+    let cur = out.seek(SeekFrom::End(0))?;
+    if cur < len {
+        out.seek(SeekFrom::Start(len - 1))?;
+        out.write_all(&[0])?;
+    }
+    Ok(())
+}
+
+fn align_down(x: u64, a: u64) -> u64 {
+    x - x % a
+}
+
+// ------------------------------------------------------------------ imager
+
+/// Copies a [`BlockDevice`] to a raw image, rescuing as much as possible around bad
+/// sectors.
 #[derive(Debug, Clone, Default)]
 pub struct DiskImager {
     opts: ImagingOptions,
@@ -146,39 +846,7 @@ impl DiskImager {
         &self.opts
     }
 
-    /// Images `dev` into a new file at `dest`, then writes the map file if configured.
-    pub fn image_to_path(
-        &self,
-        dev: &dyn BlockDevice,
-        dest: &Path,
-        progress: &mut dyn FnMut(&ImagingProgress),
-    ) -> Result<ImagingReport> {
-        let mut oo = std::fs::OpenOptions::new();
-        oo.write(true);
-        if self.opts.overwrite {
-            oo.create(true).truncate(true);
-        } else {
-            oo.create_new(true);
-        }
-        let mut file = oo.open(dest)?;
-        let result = self.image_to_writer(dev, &mut file, progress);
-        let flushed = file.sync_all();
-        let report = result?;
-        flushed?;
-        if let Some(map) = &self.opts.mapfile {
-            report.write_mapfile(map)?;
-        }
-        Ok(report)
-    }
-
-    /// Images `dev` sequentially into `out` (every byte of the source is written, bad
-    /// sectors as zeros). Does not write the map file.
-    pub fn image_to_writer(
-        &self,
-        dev: &dyn BlockDevice,
-        out: &mut dyn Write,
-        progress: &mut dyn FnMut(&ImagingProgress),
-    ) -> Result<ImagingReport> {
+    fn geometry(&self, dev: &dyn BlockDevice) -> Result<(u64, u64)> {
         let sector = match self.opts.sector_size {
             0 => dev.block_size().max(1),
             s => s,
@@ -188,16 +856,142 @@ impl DiskImager {
             .div_ceil(sector64)
             .checked_mul(sector64)
             .ok_or_else(|| invalid_input("chunk size overflows"))?;
+        usize::try_from(chunk).map_err(|_| invalid_input("chunk size too large"))?;
+        Ok((sector64, chunk))
+    }
+
+    /// Images `dev` into the file at `dest` with the multi-pass rescue, then writes the
+    /// JSON report if [`ImagingOptions::mapfile`] is set.
+    ///
+    /// When [`ImagingOptions::mapfile_path`] names an existing map, the job resumes:
+    /// `dest` must exist and is updated in place. Otherwise a new image is created.
+    pub fn image_to_path(
+        &self,
+        dev: &dyn BlockDevice,
+        dest: &Path,
+        progress: &mut dyn FnMut(&ImagingProgress),
+    ) -> Result<ImagingReport> {
+        let resume = match &self.opts.mapfile_path {
+            Some(p) if p.exists() => Some(ImagingMap::load(p)?),
+            _ => None,
+        };
+        let mut oo = std::fs::OpenOptions::new();
+        oo.write(true);
+        if resume.is_some() {
+            if !dest.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "cannot resume: the rescue map exists but the image {} does not",
+                        dest.display()
+                    ),
+                ));
+            }
+        } else if self.opts.overwrite {
+            oo.create(true).truncate(true);
+        } else {
+            oo.create_new(true);
+        }
+        let mut file = oo.open(dest)?;
+        let mut map = resume.unwrap_or_else(|| ImagingMap::new(dev.len()));
+        let result = self.rescue(dev, &mut file, &mut map, progress);
+        let flushed = file.sync_all();
+        let report = result?;
+        flushed?;
+        if let Some(path) = &self.opts.mapfile {
+            report.write_mapfile(path)?;
+        }
+        Ok(report)
+    }
+
+    /// Runs (or resumes) the multi-pass rescue of `dev` into `out`, driven by `map`
+    /// (start with [`ImagingMap::new`], or a loaded map to resume). Only the bytes the
+    /// map does not mark finished are read. `out` is extended to the device size; bytes
+    /// never rescued are left as they are (zeros in a new image).
+    pub fn rescue(
+        &self,
+        dev: &dyn BlockDevice,
+        out: &mut dyn ImageSink,
+        map: &mut ImagingMap,
+        progress: &mut dyn FnMut(&ImagingProgress),
+    ) -> Result<ImagingReport> {
+        let (sector, chunk) = self.geometry(dev)?;
+        map.fit_to(dev.len())?;
+        ensure_len(out, dev.len())?;
+        let now = Instant::now();
+        let mut run = Rescue {
+            opts: &self.opts,
+            dev,
+            out,
+            rescued_at_start: map.bytes(BlockStatus::Finished),
+            map,
+            progress,
+            sector,
+            chunk,
+            buf: vec![0u8; usize::try_from(chunk).unwrap_or(0)],
+            started: now,
+            last_save: now,
+            last_report: now,
+        };
+        let sector32 = u32::try_from(sector).unwrap_or(u32::MAX);
+        match run.run() {
+            Ok(cancelled) => {
+                run.out.flush()?;
+                run.checkpoint(true)?;
+                run.report(true);
+                Ok(ImagingReport::from_map(
+                    run.map, sector32, !cancelled, cancelled,
+                ))
+            }
+            Err(e) => {
+                // Keep what was rescued resumable, then surface the error.
+                let _ = run.checkpoint(true);
+                Err(e)
+            }
+        }
+    }
+
+    /// Images `dev` sequentially into `out` in a single streaming pass (every byte of
+    /// the source is written, bad sectors as zeros): a failed chunk is retried sector by
+    /// sector at once. For destinations that cannot seek; prefer
+    /// [`DiskImager::rescue`] / [`DiskImager::image_to_path`] for failing media. Does not
+    /// write the map file.
+    pub fn image_to_writer(
+        &self,
+        dev: &dyn BlockDevice,
+        out: &mut dyn Write,
+        progress: &mut dyn FnMut(&ImagingProgress),
+    ) -> Result<ImagingReport> {
+        let (sector64, chunk) = self.geometry(dev)?;
         let chunk = usize::try_from(chunk).map_err(|_| invalid_input("chunk size too large"))?;
         let total = dev.len();
         let mut report = ImagingReport {
             source_len: total,
-            sector_size: sector,
+            sector_size: u32::try_from(sector64).unwrap_or(u32::MAX),
             ..ImagingReport::default()
+        };
+        let started = Instant::now();
+        let emit = |r: &ImagingReport| {
+            let rescued = r.bytes_done.saturating_sub(r.bad_bytes);
+            ImagingProgress {
+                bytes_done: r.bytes_done,
+                bytes_total: r.source_len,
+                bad_bytes: r.bad_bytes,
+                bad_ranges: r.bad_ranges.len() as u64,
+                phase: ImagingPhase::Copying,
+                pass: 1,
+                current_pos: r.bytes_done,
+                rescued_bytes: rescued,
+                non_tried_bytes: r.source_len.saturating_sub(r.bytes_done),
+                non_trimmed_bytes: 0,
+                non_split_bytes: 0,
+                bad_areas: r.bad_ranges.len() as u64,
+                read_rate_bps: rate(rescued, started),
+            }
         };
         let mut buf = vec![0u8; chunk];
         let mut pos = 0u64;
-        progress(&report.progress());
+        progress(&emit(&report));
         while pos < total {
             if self.opts.stop_flag.load(Ordering::Relaxed) {
                 let _ = out.flush();
@@ -209,7 +1003,7 @@ impl DiskImager {
                 break;
             };
             if let Err(e) = dev.read_exact_at(pos, b) {
-                if crate::device::is_fatal_device_error(&e) {
+                if is_fatal_device_error(&e) {
                     let _ = out.flush();
                     return Err(e);
                 }
@@ -222,10 +1016,12 @@ impl DiskImager {
             out.write_all(b)?;
             pos += want as u64;
             report.bytes_done = pos;
-            progress(&report.progress());
+            report.rescued_bytes = pos.saturating_sub(report.bad_bytes);
+            progress(&emit(&report));
         }
         out.flush()?;
         report.completed = true;
+        report.phase = ImagingPhase::Finished;
         Ok(report)
     }
 
@@ -252,7 +1048,7 @@ impl DiskImager {
             }
             // Sectors are aligned to the device, not to the chunk.
             let abs = pos + off;
-            let next = (abs - abs % sector + sector).min(pos + len);
+            let next = (align_down(abs, sector) + sector).min(pos + len);
             let n = next - abs;
             let (Ok(s), Ok(e)) = (usize::try_from(off), usize::try_from(off + n)) else {
                 break;
@@ -261,7 +1057,7 @@ impl DiskImager {
                 break;
             };
             if let Err(err) = dev.read_exact_at(abs, dst) {
-                if crate::device::is_fatal_device_error(&err) {
+                if is_fatal_device_error(&err) {
                     return Err(err);
                 }
                 dst.fill(0);
@@ -273,11 +1069,396 @@ impl DiskImager {
     }
 }
 
+fn rate(bytes: u64, since: Instant) -> u64 {
+    let secs = since.elapsed().as_secs_f64();
+    if secs > 0.0 {
+        (bytes as f64 / secs) as u64
+    } else {
+        0
+    }
+}
+
+/// Progress reports in the sector-level phases are throttled to this interval.
+const REPORT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// One multi-pass rescue run.
+struct Rescue<'a> {
+    opts: &'a ImagingOptions,
+    dev: &'a dyn BlockDevice,
+    out: &'a mut dyn ImageSink,
+    map: &'a mut ImagingMap,
+    progress: &'a mut dyn FnMut(&ImagingProgress),
+    sector: u64,
+    chunk: u64,
+    buf: Vec<u8>,
+    rescued_at_start: u64,
+    started: Instant,
+    last_save: Instant,
+    last_report: Instant,
+}
+
+impl Rescue<'_> {
+    /// Runs every phase. `Ok(true)` when cancelled.
+    fn run(&mut self) -> Result<bool> {
+        self.report(true);
+        let (resume_phase, resume_pass, resume_pos) =
+            (self.map.phase(), self.map.pass(), self.map.current_pos());
+        let deep = self.opts.retry_bad_sectors;
+        if self.copy_phase(resume_phase, resume_pass, resume_pos)? {
+            return Ok(true);
+        }
+        if deep && self.opts.trim && self.trim_phase()? {
+            return Ok(true);
+        }
+        if deep && self.opts.split && self.split_phase()? {
+            return Ok(true);
+        }
+        if deep && self.opts.max_retries > 0 {
+            let first = if resume_phase == ImagingPhase::Retrying {
+                resume_pass.max(1)
+            } else {
+                1
+            };
+            if self.retry_phase(first)? {
+                return Ok(true);
+            }
+        }
+        self.map.set_current(0, ImagingPhase::Finished, 1);
+        Ok(false)
+    }
+
+    fn stopped(&self) -> bool {
+        self.opts.stop_flag.load(Ordering::Relaxed)
+    }
+
+    /// Reads `[pos, pos + len)` and writes it to the image. `Ok(false)` on a media error.
+    fn read(&mut self, pos: u64, len: u64) -> Result<bool> {
+        let n = usize::try_from(len).map_err(|_| invalid_input("read too large"))?;
+        let Some(b) = self.buf.get_mut(..n) else {
+            return Err(invalid_input("read larger than the chunk buffer"));
+        };
+        match self.dev.read_exact_at(pos, b) {
+            Ok(()) => {
+                self.out.seek(SeekFrom::Start(pos))?;
+                self.out.write_all(b)?;
+                Ok(true)
+            }
+            Err(e) if is_fatal_device_error(&e) => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Reads one range and marks it finished, or `fail` on a media error.
+    fn attempt(&mut self, pos: u64, len: u64, fail: BlockStatus) -> Result<bool> {
+        self.map.current_pos = pos;
+        let ok = self.read(pos, len)?;
+        let status = if ok { BlockStatus::Finished } else { fail };
+        self.map.set_range(pos, len, status);
+        Ok(ok)
+    }
+
+    fn progress_snapshot(&self) -> ImagingProgress {
+        let m = &*self.map;
+        let bad_areas = m.areas(BlockStatus::BadSector);
+        let rescued = m.bytes(BlockStatus::Finished);
+        ImagingProgress {
+            bytes_done: m.size() - m.bytes(BlockStatus::NonTried),
+            bytes_total: m.size(),
+            bad_bytes: m.bytes(BlockStatus::BadSector),
+            bad_ranges: bad_areas,
+            phase: m.phase(),
+            pass: m.pass(),
+            current_pos: m.current_pos(),
+            rescued_bytes: rescued,
+            non_tried_bytes: m.bytes(BlockStatus::NonTried),
+            non_trimmed_bytes: m.bytes(BlockStatus::NonTrimmed),
+            non_split_bytes: m.bytes(BlockStatus::NonSplit),
+            bad_areas,
+            read_rate_bps: rate(rescued.saturating_sub(self.rescued_at_start), self.started),
+        }
+    }
+
+    fn report(&mut self, force: bool) {
+        if force || self.last_report.elapsed() >= REPORT_INTERVAL {
+            self.last_report = Instant::now();
+            let p = self.progress_snapshot();
+            (self.progress)(&p);
+        }
+    }
+
+    /// Saves the map (after syncing the image) when due, or always with `force`.
+    fn checkpoint(&mut self, force: bool) -> Result<()> {
+        let Some(path) = &self.opts.mapfile_path else {
+            return Ok(());
+        };
+        if force || self.last_save.elapsed() >= self.opts.checkpoint_interval {
+            self.out.sync_image()?;
+            self.map.save(path)?;
+            self.last_save = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self, force_report: bool) -> Result<()> {
+        self.report(force_report);
+        self.checkpoint(false)
+    }
+
+    fn enter(&mut self, phase: ImagingPhase, pass: u32, pos: u64) -> Result<()> {
+        self.map.set_current(pos, phase, pass);
+        self.checkpoint(true)?;
+        self.report(true);
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- copying
+
+    fn copy_phase(
+        &mut self,
+        resume_phase: ImagingPhase,
+        resume_pass: u32,
+        resume_pos: u64,
+    ) -> Result<bool> {
+        let (first_pass, first_pos) = if resume_phase == ImagingPhase::Copying {
+            (resume_pass.clamp(1, 3), resume_pos)
+        } else {
+            (1, 0)
+        };
+        let skipping = self.opts.skip_size > 0;
+        for pass in first_pass..=3 {
+            if self.map.bytes(BlockStatus::NonTried) == 0 {
+                break;
+            }
+            let from = if pass == first_pass { first_pos } else { 0 };
+            self.enter(ImagingPhase::Copying, pass, from)?;
+            let stopped = match pass {
+                1 => self.copy_forward(from, skipping)?,
+                2 => self.copy_backward(skipping)?,
+                _ => self.copy_forward(0, false)?,
+            };
+            if stopped {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn skip_bounds(&self) -> (u64, u64) {
+        let round = |v: u64| v.div_ceil(self.sector).saturating_mul(self.sector);
+        let max = round(self.opts.skip_size.max(1));
+        let min = round(self.opts.min_skip_size.max(1)).min(max);
+        (min, max)
+    }
+
+    /// Forward copy over the non-tried areas from `from`, skipping ahead after errors.
+    fn copy_forward(&mut self, from: u64, skipping: bool) -> Result<bool> {
+        let (min_skip, max_skip) = self.skip_bounds();
+        let mut skip = min_skip;
+        for (s, e) in self.map.ranges(BlockStatus::NonTried) {
+            if e <= from {
+                continue;
+            }
+            let mut pos = s.max(from);
+            while pos < e {
+                if self.stopped() {
+                    return Ok(true);
+                }
+                // Reads end on chunk boundaries so later passes stay aligned.
+                let next = (align_down(pos, self.chunk) + self.chunk).min(e);
+                let len = next - pos;
+                if self.attempt(pos, len, BlockStatus::NonTrimmed)? {
+                    skip = min_skip;
+                    pos = next;
+                } else {
+                    pos = next;
+                    if skipping {
+                        pos = pos.saturating_add(skip).min(e);
+                        skip = skip.saturating_mul(2).min(max_skip);
+                    }
+                }
+                self.tick(true)?;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Backward copy over the non-tried areas, skipping back after errors.
+    fn copy_backward(&mut self, skipping: bool) -> Result<bool> {
+        let (min_skip, max_skip) = self.skip_bounds();
+        let mut skip = min_skip;
+        for (s, e) in self.map.ranges(BlockStatus::NonTried).into_iter().rev() {
+            let mut end = e;
+            while end > s {
+                if self.stopped() {
+                    return Ok(true);
+                }
+                let pos = align_down(end - 1, self.chunk).max(s);
+                if self.attempt(pos, end - pos, BlockStatus::NonTrimmed)? {
+                    skip = min_skip;
+                    end = pos;
+                } else {
+                    end = pos;
+                    if skipping {
+                        end = end.saturating_sub(skip).max(s);
+                        skip = skip.saturating_mul(2).min(max_skip);
+                    }
+                }
+                self.tick(true)?;
+            }
+        }
+        Ok(false)
+    }
+
+    // -------------------------------------------------------------- trimming
+
+    fn trim_phase(&mut self) -> Result<bool> {
+        let ranges = self.map.ranges(BlockStatus::NonTrimmed);
+        if ranges.is_empty() {
+            return Ok(false);
+        }
+        self.enter(ImagingPhase::Trimming, 1, ranges.first().map_or(0, |r| r.0))?;
+        for (s, e) in ranges {
+            // Leading edge, forward.
+            let mut lo = s;
+            while lo < e {
+                if self.stopped() {
+                    return Ok(true);
+                }
+                let next = (align_down(lo, self.sector) + self.sector).min(e);
+                let ok = self.attempt(lo, next - lo, BlockStatus::BadSector)?;
+                lo = next;
+                self.tick(false)?;
+                if !ok {
+                    break;
+                }
+            }
+            // Trailing edge, backward.
+            let mut hi = e;
+            while hi > lo {
+                if self.stopped() {
+                    // Keep the untouched interior resumable as non-trimmed.
+                    return Ok(true);
+                }
+                let start = align_down(hi - 1, self.sector).max(lo);
+                let ok = self.attempt(start, hi - start, BlockStatus::BadSector)?;
+                hi = start;
+                self.tick(false)?;
+                if !ok {
+                    break;
+                }
+            }
+            if lo < hi {
+                self.map.set_range(lo, hi - lo, BlockStatus::NonSplit);
+            }
+        }
+        Ok(false)
+    }
+
+    // -------------------------------------------------------------- splitting
+
+    fn split_phase(&mut self) -> Result<bool> {
+        let trimmed = self.opts.trim;
+        let ranges = self.map.ranges_where(|st| {
+            st == BlockStatus::NonSplit || (!trimmed && st == BlockStatus::NonTrimmed)
+        });
+        if ranges.is_empty() {
+            return Ok(false);
+        }
+        self.enter(
+            ImagingPhase::Splitting,
+            1,
+            ranges.first().map_or(0, |r| r.0),
+        )?;
+        for (s, e) in ranges {
+            let mut stack = vec![(s, e)];
+            while let Some((a, b)) = stack.pop() {
+                if self.stopped() {
+                    return Ok(true);
+                }
+                let single = align_down(a, self.sector) == align_down(b - 1, self.sector);
+                if b - a > self.chunk {
+                    // Too large to read at once: split without reading.
+                    let mid = self.split_point(a, b);
+                    stack.push((mid, b));
+                    stack.push((a, mid));
+                    continue;
+                }
+                let fail = if single {
+                    BlockStatus::BadSector
+                } else {
+                    // Keep the range resumable until its halves are tried.
+                    BlockStatus::NonSplit
+                };
+                let ok = self.attempt(a, b - a, fail)?;
+                if !ok && !single {
+                    let mid = self.split_point(a, b);
+                    stack.push((mid, b));
+                    stack.push((a, mid));
+                }
+                self.tick(false)?;
+            }
+        }
+        Ok(false)
+    }
+
+    /// A sector boundary strictly inside `[a, b)` (which spans at least two sectors).
+    fn split_point(&self, a: u64, b: u64) -> u64 {
+        let mid = align_down(a + (b - a) / 2, self.sector);
+        if mid > a {
+            mid
+        } else {
+            (align_down(a, self.sector) + self.sector).min(b - 1)
+        }
+    }
+
+    // -------------------------------------------------------------- retrying
+
+    fn retry_phase(&mut self, first_pass: u32) -> Result<bool> {
+        for pass in first_pass..=self.opts.max_retries {
+            let mut ranges = self.map.ranges(BlockStatus::BadSector);
+            if ranges.is_empty() {
+                break;
+            }
+            let backward = pass % 2 == 0;
+            if backward {
+                ranges.reverse();
+            }
+            self.enter(
+                ImagingPhase::Retrying,
+                pass,
+                ranges.first().map_or(0, |r| r.0),
+            )?;
+            for (s, e) in ranges {
+                let mut sectors = Vec::new();
+                let mut p = s;
+                while p < e {
+                    let next = (align_down(p, self.sector) + self.sector).min(e);
+                    sectors.push((p, next));
+                    p = next;
+                }
+                if backward {
+                    sectors.reverse();
+                }
+                for (a, b) in sectors {
+                    if self.stopped() {
+                        return Ok(true);
+                    }
+                    self.attempt(a, b - a, BlockStatus::BadSector)?;
+                    self.tick(false)?;
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::device::MemoryBlockDevice;
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::Mutex;
 
     struct Faulty {
         inner: MemoryBlockDevice,
@@ -296,9 +1477,111 @@ mod tests {
         }
     }
 
+    /// A simulated failing disk: permanently bad sectors, intermittent sectors that
+    /// fail a number of times before reading, and a log of every read.
+    struct SimDisk {
+        data: Vec<u8>,
+        sector: u64,
+        bad: BTreeSet<u64>,
+        flaky: Mutex<HashMap<u64, u32>>,
+        log: Mutex<Vec<(u64, u64, bool)>>,
+    }
+
+    impl SimDisk {
+        fn new(data: Vec<u8>, bad: impl IntoIterator<Item = u64>) -> Self {
+            Self {
+                data,
+                sector: 512,
+                bad: bad.into_iter().collect(),
+                flaky: Mutex::new(HashMap::new()),
+                log: Mutex::new(Vec::new()),
+            }
+        }
+        fn with_flaky(self, sector: u64, failures: u32) -> Self {
+            self.flaky.lock().unwrap().insert(sector, failures);
+            self
+        }
+        fn log(&self) -> Vec<(u64, u64, bool)> {
+            self.log.lock().unwrap().clone()
+        }
+        /// The image a perfect rescue produces: data with bad sectors zeroed.
+        fn expected(&self) -> Vec<u8> {
+            let mut out = self.data.clone();
+            for &s in &self.bad {
+                let a = (s * self.sector) as usize;
+                let b = (a + self.sector as usize).min(out.len());
+                out[a..b].fill(0);
+            }
+            out
+        }
+    }
+
+    impl BlockDevice for SimDisk {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            let end = (offset + buf.len() as u64).min(self.data.len() as u64);
+            if offset >= end {
+                return Ok(0);
+            }
+            let first = offset / self.sector;
+            let last = (end - 1) / self.sector;
+            let mut fail = self.bad.range(first..=last).next().is_some();
+            {
+                let mut flaky = self.flaky.lock().unwrap();
+                for s in first..=last {
+                    if let Some(n) = flaky.get_mut(&s) {
+                        if *n > 0 {
+                            *n -= 1;
+                            fail = true;
+                        }
+                    }
+                }
+            }
+            self.log.lock().unwrap().push((offset, end - offset, !fail));
+            if fail {
+                return Err(std::io::Error::other("injected media error"));
+            }
+            let n = (end - offset) as usize;
+            buf[..n].copy_from_slice(&self.data[offset as usize..end as usize]);
+            Ok(n)
+        }
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
     fn pattern(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i % 251) as u8 + 1).collect()
     }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bib-io-imager-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn opts(chunk: usize) -> ImagingOptions {
+        ImagingOptions {
+            chunk_size: chunk,
+            sector_size: 512,
+            ..ImagingOptions::default()
+        }
+    }
+
+    fn rescue_mem(
+        imager: &DiskImager,
+        dev: &dyn BlockDevice,
+    ) -> (Vec<u8>, ImagingMap, ImagingReport, Vec<ImagingProgress>) {
+        let mut out = Cursor::new(Vec::new());
+        let mut map = ImagingMap::new(dev.len());
+        let mut seen = Vec::new();
+        let report = imager
+            .rescue(dev, &mut out, &mut map, &mut |p| seen.push(*p))
+            .unwrap();
+        (out.into_inner(), map, report, seen)
+    }
+
+    // ---------------------------------------------------------- legacy streaming
 
     #[test]
     fn copies_and_maps_bad_sectors() {
@@ -357,11 +1640,9 @@ mod tests {
 
     #[test]
     fn image_to_path_writes_json_map_and_refuses_overwrite() {
-        let dir = std::env::temp_dir().join(format!("bib-io-imager-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("json");
         let img = dir.join("out.img");
         let map = dir.join("out.map.json");
-        let _ = std::fs::remove_file(&img);
         let data = pattern(5000);
         let dev = Faulty {
             inner: MemoryBlockDevice::new(data),
@@ -372,6 +1653,7 @@ mod tests {
             ..ImagingOptions::default()
         });
         let report = imager.image_to_path(&dev, &img, &mut |_| {}).unwrap();
+        assert!(report.completed);
         assert_eq!(std::fs::metadata(&img).unwrap().len(), 5000);
         let parsed: ImagingReport = serde_json::from_slice(&std::fs::read(&map).unwrap()).unwrap();
         assert_eq!(parsed, report);
@@ -384,6 +1666,361 @@ mod tests {
         );
         // A second run must not clobber the existing image.
         assert!(imager.image_to_path(&dev, &img, &mut |_| {}).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---------------------------------------------------------- map
+
+    #[test]
+    fn map_splits_merges_and_counts() {
+        let mut m = ImagingMap::new(10_000);
+        m.set_range(1000, 500, BlockStatus::Finished);
+        m.set_range(1500, 500, BlockStatus::Finished);
+        m.set_range(4000, 100, BlockStatus::BadSector);
+        assert_eq!(
+            m.blocks()
+                .iter()
+                .map(|b| (b.pos, b.size, b.status))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 1000, BlockStatus::NonTried),
+                (1000, 1000, BlockStatus::Finished),
+                (2000, 2000, BlockStatus::NonTried),
+                (4000, 100, BlockStatus::BadSector),
+                (4100, 5900, BlockStatus::NonTried),
+            ]
+        );
+        assert_eq!(m.bytes(BlockStatus::Finished), 1000);
+        assert_eq!(m.bytes(BlockStatus::NonTried), 8900);
+        // Overwrite across several blocks, then merge everything back.
+        m.set_range(500, 9000, BlockStatus::Finished);
+        m.set_range(0, 500, BlockStatus::Finished);
+        m.set_range(9500, 1_000_000, BlockStatus::Finished);
+        assert_eq!(m.blocks().len(), 1);
+        assert!(m.is_complete());
+        assert_eq!(m.status_at(9999), Some(BlockStatus::Finished));
+        assert_eq!(m.status_at(10_000), None);
+        let total: u64 = BlockStatus::ALL.iter().map(|s| m.bytes(*s)).sum();
+        assert_eq!(total, 10_000);
+    }
+
+    #[test]
+    fn ddrescue_mapfile_round_trips_and_parses_gnu_output() {
+        let mut m = ImagingMap::new(0x10_0000);
+        m.set_range(0, 0x8000, BlockStatus::Finished);
+        m.set_range(0x8000, 0x200, BlockStatus::BadSector);
+        m.set_range(0x8200, 0x1000, BlockStatus::NonSplit);
+        m.set_range(0x9200, 0x10000, BlockStatus::NonTrimmed);
+        m.set_current(0x9200, ImagingPhase::Trimming, 1);
+        let text = m.to_ddrescue();
+        assert!(text.starts_with("# Mapfile."));
+        assert!(text.contains("0x00008000  0x00000200  -"));
+        assert_eq!(ImagingMap::parse_ddrescue(&text).unwrap(), m);
+
+        // As written by GNU ddrescue 1.27 (interrupted first pass: map shorter than
+        // the device), with a decimal field thrown in.
+        let gnu = "# Mapfile. Created by GNU ddrescue version 1.27\n\
+                   # Command line: ddrescue /dev/sdb disk.img disk.map\n\
+                   # Start time:   2026-11-01 10:00:00\n\
+                   # Current time: 2026-11-01 10:05:00\n\
+                   # Copying non-tried blocks... Pass 1 (forwards)\n\
+                   # current_pos  current_status  current_pass\n\
+                   0x00020000     ?               1\n\
+                   #      pos        size  status\n\
+                   0x00000000  0x00010000  +\n\
+                   0x00010000  0x00000400  *\n\
+                   0x00010400  64512  +\n";
+        let mut g = ImagingMap::parse_ddrescue(gnu).unwrap();
+        assert_eq!(g.size(), 0x20000);
+        assert_eq!(g.current_pos(), 0x20000);
+        assert_eq!(g.phase(), ImagingPhase::Copying);
+        assert_eq!(g.bytes(BlockStatus::NonTrimmed), 0x400);
+        g.fit_to(0x40000).unwrap();
+        assert_eq!(g.bytes(BlockStatus::NonTried), 0x20000);
+        assert!(g.fit_to(0x100).is_err());
+
+        assert!(ImagingMap::parse_ddrescue("0x0 ?\n0x0 0x10 +\n0x8 0x10 +\n").is_err());
+        assert!(ImagingMap::parse_ddrescue("0x0 ?\n0x0 0x10 X\n").is_err());
+        assert!(ImagingMap::parse_ddrescue("# only comments\n").is_err());
+    }
+
+    #[test]
+    fn json_map_round_trips_and_load_sniffs_format() {
+        let dir = temp_dir("mapfmt");
+        let mut m = ImagingMap::new(4096);
+        m.set_range(512, 512, BlockStatus::BadSector);
+        m.set_current(512, ImagingPhase::Retrying, 2);
+        let json = dir.join("job.json");
+        let text = dir.join("job.map");
+        m.save(&json).unwrap();
+        m.save(&text).unwrap();
+        assert!(std::fs::read_to_string(&json)
+            .unwrap()
+            .contains(MAP_JSON_FORMAT));
+        assert!(std::fs::read_to_string(&text).unwrap().starts_with('#'));
+        assert_eq!(ImagingMap::load(&json).unwrap(), m);
+        assert_eq!(ImagingMap::load(&text).unwrap(), m);
+        // Overlapping blocks are rejected on load.
+        let bad = br#"{"format":"bringitback-imaging-map/1","size":100,
+            "blocks":[{"pos":0,"size":60,"status":"finished"},
+                      {"pos":50,"size":50,"status":"bad_sector"}]}"#;
+        assert!(ImagingMap::from_json(bad).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---------------------------------------------------------- rescue
+
+    #[test]
+    fn skip_ahead_rescues_healthy_regions_first() {
+        const MIB: u64 = 1 << 20;
+        // 8 MiB disk with a dead 2 MiB zone at 1..3 MiB.
+        let dev = SimDisk::new(pattern(8 << 20), (MIB / 512)..(3 * MIB / 512));
+        let imager = DiskImager::new(ImagingOptions {
+            min_skip_size: 64 << 10,
+            skip_size: 1 << 20,
+            ..opts(64 << 10)
+        });
+        let mut rescued_when_trimming = None;
+        let mut out = Cursor::new(Vec::new());
+        let mut map = ImagingMap::new(dev.len());
+        let report = imager
+            .rescue(&dev, &mut out, &mut map, &mut |p| {
+                if p.phase == ImagingPhase::Trimming && rescued_when_trimming.is_none() {
+                    rescued_when_trimming = Some(p.rescued_bytes);
+                }
+            })
+            .unwrap();
+        assert!(report.completed);
+        let log = dev.log();
+        let first_good_past_zone = log
+            .iter()
+            .position(|&(off, _, ok)| ok && off >= 3 * MIB)
+            .unwrap();
+        let failures_before = log[..first_good_past_zone].iter().filter(|r| !r.2).count();
+        // The zone spans 32 chunks; exponential skipping crosses it in a handful.
+        assert!(
+            failures_before <= 6,
+            "{failures_before} failed reads before rescuing past the bad zone"
+        );
+        // Every healthy byte was rescued by the copying passes, before any sector work.
+        assert_eq!(rescued_when_trimming, Some(6 * MIB));
+        assert_eq!(out.into_inner(), dev.expected());
+        assert_eq!(
+            report.bad_ranges,
+            vec![BadRange {
+                offset: MIB,
+                len: 2 * MIB
+            }]
+        );
+        assert_eq!(map.ranges(BlockStatus::BadSector), vec![(MIB, 3 * MIB)]);
+    }
+
+    #[test]
+    fn trimming_and_splitting_isolate_exact_bad_sectors() {
+        // 1 MiB disk (2048 sectors) with scattered bad sectors, including the last one.
+        let bad = [5u64, 6, 300, 1024, 1025, 1026, 2047];
+        let dev = SimDisk::new(pattern(1 << 20), bad);
+        let imager = DiskImager::new(opts(64 << 10));
+        let (image, map, report, seen) = rescue_mem(&imager, &dev);
+        assert!(report.completed && !report.cancelled);
+        assert_eq!(report.phase, ImagingPhase::Finished);
+        assert_eq!(image, dev.expected());
+        assert_eq!(
+            map.ranges(BlockStatus::BadSector),
+            vec![
+                (5 * 512, 7 * 512),
+                (300 * 512, 301 * 512),
+                (1024 * 512, 1027 * 512),
+                (2047 * 512, 2048 * 512)
+            ]
+        );
+        assert_eq!(map.bytes(BlockStatus::NonTrimmed), 0);
+        assert_eq!(map.bytes(BlockStatus::NonSplit), 0);
+        assert_eq!(map.bytes(BlockStatus::NonTried), 0);
+        assert_eq!(report.bad_bytes, 7 * 512);
+        assert_eq!(report.rescued_bytes, (1 << 20) - 7 * 512);
+        let phases: BTreeSet<_> = seen.iter().map(|p| p.phase as u8).collect();
+        assert!(phases.contains(&(ImagingPhase::Trimming as u8)));
+        let last = seen.last().unwrap();
+        assert_eq!(last.bad_areas, 4);
+        assert_eq!(last.bad_bytes, 7 * 512);
+        assert_eq!(last.non_tried_bytes, 0);
+        // Edges are trimmed sector by sector, but healthy chunks and split halves are
+        // read whole: far fewer reads than one per sector.
+        assert!(dev.log().len() < 1024, "{} reads", dev.log().len());
+    }
+
+    #[test]
+    fn splitting_runs_on_wide_interiors() {
+        // Bad sectors at both edges of a chunk, healthy middle: trimming stops at the
+        // edges at once, splitting rescues the interior.
+        let dev = SimDisk::new(pattern(256 << 10), [128u64, 255, 200]);
+        let imager = DiskImager::new(opts(64 << 10));
+        let mut phases = Vec::new();
+        let mut out = Cursor::new(Vec::new());
+        let mut map = ImagingMap::new(dev.len());
+        imager
+            .rescue(&dev, &mut out, &mut map, &mut |p| {
+                if phases.last() != Some(&p.phase) {
+                    phases.push(p.phase);
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            phases,
+            vec![
+                ImagingPhase::Copying,
+                ImagingPhase::Trimming,
+                ImagingPhase::Splitting,
+                ImagingPhase::Finished
+            ]
+        );
+        assert_eq!(out.into_inner(), dev.expected());
+        assert_eq!(map.areas(BlockStatus::BadSector), 3);
+    }
+
+    #[test]
+    fn retries_recover_intermittent_sectors() {
+        let make = || SimDisk::new(pattern(128 << 10), []).with_flaky(100, 3);
+        // Without retries the sector stays bad.
+        let dev = make();
+        let (_, map, report, _) = rescue_mem(&DiskImager::new(opts(64 << 10)), &dev);
+        assert_eq!(map.ranges(BlockStatus::BadSector), vec![(51_200, 51_712)]);
+        assert_eq!(report.bad_bytes, 512);
+        // Copy, trim and one retry fail; the second retry reads it.
+        let dev = make();
+        let imager = DiskImager::new(ImagingOptions {
+            max_retries: 3,
+            ..opts(64 << 10)
+        });
+        let (image, map, report, seen) = rescue_mem(&imager, &dev);
+        assert!(map.is_complete());
+        assert_eq!(report.bad_bytes, 0);
+        assert_eq!(image, dev.data);
+        assert!(seen
+            .iter()
+            .any(|p| p.phase == ImagingPhase::Retrying && p.pass == 2));
+    }
+
+    #[test]
+    fn no_retry_mode_only_copies() {
+        let dev = SimDisk::new(pattern(128 << 10), [10u64]);
+        let imager = DiskImager::new(ImagingOptions {
+            retry_bad_sectors: false,
+            ..opts(64 << 10)
+        });
+        let (_, map, report, _) = rescue_mem(&imager, &dev);
+        assert!(report.completed);
+        assert_eq!(map.ranges(BlockStatus::NonTrimmed), vec![(0, 64 << 10)]);
+        assert_eq!(report.bad_bytes, 64 << 10);
+    }
+
+    #[test]
+    fn cancel_and_resume_produce_identical_image() {
+        const MIB: u64 = 1 << 20;
+        let bad: Vec<u64> = (600u64..700).chain([5, 2000, 3001, 4095]).collect();
+        let make = || SimDisk::new(pattern(2 << 20), bad.clone());
+        // Reference: one uninterrupted run.
+        let reference_dev = make();
+        let (reference, reference_map, _, _) =
+            rescue_mem(&DiskImager::new(opts(64 << 10)), &reference_dev);
+        assert_eq!(reference, reference_dev.expected());
+
+        let dir = temp_dir("resume");
+        let img = dir.join("disk.img");
+        let mapfile = dir.join("disk.map");
+        let dev = make();
+        let stop = Arc::new(AtomicBool::new(false));
+        let imager = DiskImager::new(ImagingOptions {
+            mapfile_path: Some(mapfile.clone()),
+            stop_flag: Arc::clone(&stop),
+            ..opts(64 << 10)
+        });
+
+        // Run 1: cancelled during the copying phase.
+        let r1 = imager
+            .image_to_path(&dev, &img, &mut |p| {
+                if p.phase == ImagingPhase::Copying && p.rescued_bytes >= MIB / 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            })
+            .unwrap();
+        assert!(r1.cancelled && !r1.completed);
+        assert_eq!(std::fs::metadata(&img).unwrap().len(), 2 * MIB);
+        let m1 = ImagingMap::load(&mapfile).unwrap();
+        assert!(m1.bytes(BlockStatus::NonTried) > 0);
+        assert_eq!(m1.bytes(BlockStatus::Finished), r1.rescued_bytes);
+        assert!(std::fs::read_to_string(&mapfile)
+            .unwrap()
+            .starts_with("# Mapfile."));
+
+        // Run 2: resumes, cancelled once trimming starts.
+        stop.store(false, Ordering::Relaxed);
+        let reads_before = dev.log().len();
+        let r2 = imager
+            .image_to_path(&dev, &img, &mut |p| {
+                if p.phase == ImagingPhase::Trimming {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            })
+            .unwrap();
+        assert!(r2.cancelled);
+        // Nothing finished in run 1 was read again.
+        for &(off, len, _) in &dev.log()[reads_before..] {
+            for (s, e) in m1.ranges(BlockStatus::Finished) {
+                assert!(off + len <= s || off >= e, "re-read {off}+{len}");
+            }
+        }
+        let m2 = ImagingMap::load(&mapfile).unwrap();
+        assert_eq!(m2.bytes(BlockStatus::NonTried), 0);
+        assert_eq!(m2.phase(), ImagingPhase::Trimming);
+
+        // Run 3: completes.
+        stop.store(false, Ordering::Relaxed);
+        let r3 = imager.image_to_path(&dev, &img, &mut |_| {}).unwrap();
+        assert!(r3.completed && !r3.cancelled);
+        assert_eq!(std::fs::read(&img).unwrap(), reference);
+        let m3 = ImagingMap::load(&mapfile).unwrap();
+        assert_eq!(m3.blocks(), reference_map.blocks());
+        assert_eq!(m3.phase(), ImagingPhase::Finished);
+
+        // A map without its image cannot be resumed.
+        std::fs::remove_file(&img).unwrap();
+        assert!(imager.image_to_path(&dev, &img, &mut |_| {}).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resume_from_json_map_and_mismatched_size_fails() {
+        let dir = temp_dir("jsonresume");
+        let img = dir.join("disk.img");
+        let mapfile = dir.join("disk.json");
+        let dev = SimDisk::new(pattern(256 << 10), [7u64]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let imager = DiskImager::new(ImagingOptions {
+            mapfile_path: Some(mapfile.clone()),
+            stop_flag: Arc::clone(&stop),
+            ..opts(32 << 10)
+        });
+        let r = imager
+            .image_to_path(&dev, &img, &mut |p| {
+                if p.rescued_bytes >= 64 << 10 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            })
+            .unwrap();
+        assert!(r.cancelled);
+        assert!(std::fs::read_to_string(&mapfile)
+            .unwrap()
+            .trim_start()
+            .starts_with('{'));
+        stop.store(false, Ordering::Relaxed);
+        let r = imager.image_to_path(&dev, &img, &mut |_| {}).unwrap();
+        assert!(r.completed);
+        assert_eq!(std::fs::read(&img).unwrap(), dev.expected());
+        // The same map against a smaller source is refused.
+        let smaller = SimDisk::new(pattern(128 << 10), []);
+        assert!(imager.image_to_path(&smaller, &img, &mut |_| {}).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
