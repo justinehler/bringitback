@@ -743,7 +743,7 @@ fn repair_fixes_jpegs_and_explains_videos() {
     // A complete JPEG needs nothing (exit 2).
     let ok = image(tmp.path(), "fine.jpg", &data);
     let none = run(&["repair", s(&ok), "-o", s(&out.join("x.jpg"))]);
-    assert_eq!(none.status.code(), Some(2));
+    assert_eq!(none.status.code(), Some(3));
     assert!(!out.join("x.jpg").exists());
 
     // A video without its index needs a reference recording.

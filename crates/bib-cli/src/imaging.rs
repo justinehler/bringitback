@@ -400,6 +400,6 @@ pub fn image(a: ImageArgs) -> CliResult {
     Ok(if report.completed {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(3)
+        crate::partial_exit()
     })
 }

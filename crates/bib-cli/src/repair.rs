@@ -111,14 +111,14 @@ fn create_output(path: &Path, overwrite: bool) -> CliResult<File> {
     })
 }
 
-/// Exit code 2: the file needs no repair (or cannot be helped).
+/// Exit code 3 ([`crate::EXIT_PARTIAL`]): the file needs no repair (or cannot be helped).
 fn nothing(json: bool, why: &str) -> CliResult {
     if json {
         print_json(&serde_json::json!({ "repaired": false, "reason": why }))?;
     } else {
         println!("Nothing repaired: {why}.");
     }
-    Ok(ExitCode::from(2))
+    Ok(crate::partial_exit())
 }
 
 pub fn repair(a: RepairArgs) -> CliResult {

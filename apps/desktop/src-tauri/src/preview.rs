@@ -206,8 +206,27 @@ fn text(status: u16, body: &str) -> PreviewResponse {
 
 const VIDEO_POSTER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#1f2328"/><circle cx="80" cy="45" r="20" fill="#ffffff" fill-opacity="0.18"/><path d="M73 34 L93 45 L73 56 Z" fill="#ffffff" fill-opacity="0.85"/></svg>"##;
 
-/// Answers one protocol request.
+/// Runs `f`, turning a panic (a decoder or parser bug on corrupt recovered data) into
+/// a 500 response, so the webview always gets an answer instead of waiting forever.
+fn guarded(f: impl FnOnce() -> PreviewResponse) -> PreviewResponse {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| text(500, "This file couldn't be previewed (internal error)."))
+}
+
+/// `true` when a grid thumbnail of this entry would read too much: images are scaled
+/// by the webview from the original, and transcoded formats (TIFF, PSD, EXR, HEIC, ...)
+/// are decoded from the whole file, so both are capped at [`MAX_THUMB`]. Camera RAW
+/// files stream only their embedded preview, and videos get a poster, so neither is.
+pub fn thumb_too_large(info: &crate::backend::StreamInfo) -> bool {
+    !info.is_raw_image && info.preview != PreviewKind::Video && info.size > MAX_THUMB
+}
+
+/// Answers one protocol request (a panic while answering becomes a 500).
 pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
+    guarded(|| serve_unguarded(backend, req))
+}
+
+fn serve_unguarded(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
     if req.method.eq_ignore_ascii_case("OPTIONS") {
         let mut headers = base_headers();
         headers.push(("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into()));
@@ -234,6 +253,12 @@ pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
         Ok(i) => i,
         Err(e) => return text(404, &e.to_string()),
     };
+    // Check the thumbnail budget before anything is read or decoded: a grid of large
+    // TIFF / PSD / EXR / HEIC files must never pull up to TRANSCODE_MAX_SOURCE each
+    // into memory just to draw small tiles.
+    if thumb && thumb_too_large(&info) {
+        return text(404, "Too large for a thumbnail");
+    }
     if info.is_raw_image {
         return match backend.read_raw_preview_jpeg(session, entry) {
             Ok(Some(jpeg)) => {
@@ -280,9 +305,9 @@ pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
     }
     if thumb {
         match info.preview {
-            // The webview scales the original; cap size so giant uncompressed images
-            // never exhaust webview memory when scrolling a photo grid.
-            PreviewKind::Image if info.size <= MAX_THUMB => {}
+            // The webview scales the original (size capped above, so giant uncompressed
+            // images never exhaust webview memory when scrolling a photo grid).
+            PreviewKind::Image => {}
             PreviewKind::Video => {
                 let mut headers = base_headers();
                 if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
@@ -362,40 +387,69 @@ pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
     }
 }
 
-#[cfg(feature = "desktop")]
-static PREVIEW_SLOTS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
-    std::sync::OnceLock::new();
+/// Preview requests served at once. Engine reads can be slow on failing drives, so
+/// they never run on the protocol thread; a burst of grid thumbnails queues for these
+/// workers instead of spawning (and parking) one OS thread per request.
+pub const MAX_CONCURRENT_PREVIEWS: usize = 6;
 
-#[cfg(feature = "desktop")]
-const MAX_CONCURRENT_PREVIEWS: usize = 6;
+type PoolJob = Box<dyn FnOnce() + Send + 'static>;
 
-#[cfg(feature = "desktop")]
-struct PreviewPermit;
+/// A fixed set of worker threads fed by one FIFO queue. A panicking job never takes
+/// its worker down.
+pub struct WorkerPool {
+    tx: std::sync::Mutex<std::sync::mpsc::Sender<PoolJob>>,
+    workers: usize,
+}
 
-#[cfg(feature = "desktop")]
-impl PreviewPermit {
-    fn acquire() -> Self {
-        let (mu, cv) =
-            PREVIEW_SLOTS.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
-        let mut active = mu.lock().unwrap_or_else(|p| p.into_inner());
-        while *active >= MAX_CONCURRENT_PREVIEWS {
-            active = cv.wait(active).unwrap_or_else(|p| p.into_inner());
+impl WorkerPool {
+    /// Starts up to `workers` threads named `<name>-<n>`.
+    pub fn new(workers: usize, name: &str) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<PoolJob>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let mut started = 0;
+        for i in 0..workers.max(1) {
+            let rx = std::sync::Arc::clone(&rx);
+            let spawned = std::thread::Builder::new()
+                .name(format!("{name}-{i}"))
+                .spawn(move || loop {
+                    let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                    match next {
+                        Ok(job) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        }
+                        // The pool was dropped.
+                        Err(_) => return,
+                    }
+                });
+            if spawned.is_ok() {
+                started += 1;
+            }
         }
-        *active += 1;
-        Self
+        Self {
+            tx: std::sync::Mutex::new(tx),
+            workers: started,
+        }
+    }
+
+    /// Queues `job` (or runs it right here when no worker thread could be started).
+    pub fn execute(&self, job: impl FnOnce() + Send + 'static) {
+        if self.workers == 0 {
+            job();
+            return;
+        }
+        let sent = self
+            .tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .send(Box::new(job));
+        if let Err(std::sync::mpsc::SendError(job)) = sent {
+            job();
+        }
     }
 }
 
 #[cfg(feature = "desktop")]
-impl Drop for PreviewPermit {
-    fn drop(&mut self) {
-        if let Some((mu, cv)) = PREVIEW_SLOTS.get() {
-            let mut active = mu.lock().unwrap_or_else(|p| p.into_inner());
-            *active = active.saturating_sub(1);
-            cv.notify_one();
-        }
-    }
-}
+static PREVIEW_POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
 
 #[cfg(feature = "desktop")]
 pub fn handle<R: tauri::Runtime>(
@@ -428,8 +482,8 @@ pub fn handle<R: tauri::Runtime>(
         .map(str::to_string);
     // Engine reads can be slow on failing drives; never block the protocol thread, and
     // cap concurrent workers so a burst of grid thumbnails doesn't thrash the disk.
-    std::thread::spawn(move || {
-        let _permit = PreviewPermit::acquire();
+    let pool = PREVIEW_POOL.get_or_init(|| WorkerPool::new(MAX_CONCURRENT_PREVIEWS, "bib-preview"));
+    pool.execute(move || {
         let r = serve(
             &backend,
             PreviewRequest {
@@ -487,6 +541,78 @@ mod tests {
         assert_eq!(route("/file/s/e/extra", None), None);
         assert_eq!(route("/other/s/e", None), None);
         assert_eq!(route("/file/s/e%ZZ", None), None);
+    }
+
+    #[test]
+    fn a_panic_while_serving_becomes_a_500() {
+        let r = guarded(|| panic!("decoder bug"));
+        assert_eq!(r.status, 500);
+        assert_eq!(guarded(|| text(204, "")).status, 204);
+    }
+
+    #[test]
+    fn thumbnails_are_capped_before_transcoding() {
+        let info = |size, preview, is_raw_image, transcode| crate::backend::StreamInfo {
+            size,
+            mime: "image/tiff",
+            preview,
+            is_raw_image,
+            transcode,
+        };
+        let big = MAX_THUMB + 1;
+        assert!(thumb_too_large(&info(big, PreviewKind::Image, false, true)));
+        assert!(thumb_too_large(&info(
+            big,
+            PreviewKind::Image,
+            false,
+            false
+        )));
+        assert!(!thumb_too_large(&info(
+            MAX_THUMB,
+            PreviewKind::Image,
+            false,
+            true
+        )));
+        // RAW files stream only their embedded JPEG; videos get a poster.
+        assert!(!thumb_too_large(&info(
+            big,
+            PreviewKind::Image,
+            true,
+            false
+        )));
+        assert!(!thumb_too_large(&info(
+            big,
+            PreviewKind::Video,
+            false,
+            false
+        )));
+    }
+
+    #[test]
+    fn worker_pool_bounds_concurrency_and_survives_panics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        let pool = WorkerPool::new(3, "test-pool");
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = mpsc::channel();
+        pool.execute(|| panic!("job bug"));
+        for _ in 0..24 {
+            let (active, peak, done) = (Arc::clone(&active), Arc::clone(&peak), done_tx.clone());
+            pool.execute(move || {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                active.fetch_sub(1, Ordering::SeqCst);
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..24 {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("every queued job runs, even after a panicking one");
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 3);
     }
 
     #[test]

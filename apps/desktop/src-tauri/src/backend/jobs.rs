@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use super::convert::{self, entry_wire_id, iso_ms, now_ms};
 use super::virtual_dev::parse_slice_path;
-use super::{absolute, lock, open_recovery_ctx, Backend, IoPriority, PacedBlockDevice};
+use super::{absolute, lock, open_recovery_ctx, Backend, DeviceGate, PacedBlockDevice};
 use crate::error::{BridgeError, BridgeResult};
 use crate::models::*;
 
@@ -41,6 +41,22 @@ pub(super) struct JobRecord {
     pub last: serde_json::Value,
 }
 
+/// A job that is still running: its cancel flag and the source it reads (so removing a
+/// virtual device or re-locking a container can stop the jobs reading it).
+pub(super) struct RunningJob {
+    pub stop: Arc<AtomicBool>,
+    pub source: Option<PathBuf>,
+}
+
+/// The message of a caught panic payload.
+pub(super) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unexpected internal error".into())
+}
+
 /// Reassembled videos of one `start_video_reassembly` job.
 pub(super) struct VideoJob {
     source_path: PathBuf,
@@ -59,18 +75,19 @@ struct JobTarget {
     base_offset: u64,
 }
 
-/// Reads a block device for the carver, yielding to interactive reads and tracking how
-/// far the job has read.
+/// Reads a block device for the carver, yielding to interactive reads of the same drive
+/// (until the job is cancelled) and tracking how far the job has read.
 struct JobReader<'a> {
     dev: &'a dyn BlockDevice,
-    gate: &'a IoPriority,
+    gate: Arc<DeviceGate>,
+    stop: &'a AtomicBool,
     high_water: AtomicU64,
     on_read: &'a (dyn Fn(u64) + Sync),
 }
 
 impl bib_carver::ReadAt for JobReader<'_> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.gate.wait_if_interactive();
+        self.gate.wait_if_interactive(self.stop);
         let n = self.dev.read_at(offset, buf)?;
         let end = offset.saturating_add(n as u64);
         let prev = self.high_water.fetch_max(end, Ordering::Relaxed);
@@ -85,11 +102,13 @@ impl bib_carver::ReadAt for JobReader<'_> {
     }
 }
 
-/// A plain block device as a carver reader (exports).
-struct DevReader<'a>(&'a dyn BlockDevice);
+/// A plain block device as a carver reader (exports), claiming the drive's priority
+/// gate for each read only.
+struct DevReader<'a>(&'a dyn BlockDevice, Arc<DeviceGate>);
 
 impl bib_carver::ReadAt for DevReader<'_> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let _io = self.1.enter();
         self.0.read_at(offset, buf)
     }
 
@@ -156,13 +175,27 @@ impl Backend {
     /* ------------------------------ registry -------------------------------- */
 
     /// Starts a cancellable job thread (after the subscribe delay) and records it.
-    pub(super) fn spawn_job<F>(&self, prefix: &str, kind: JobKind, run: F) -> BridgeResult<String>
+    /// `source` is the source path the job reads, if any. A panic inside `run` marks the
+    /// job failed (with a final progress event) instead of leaving it running forever.
+    pub(super) fn spawn_job<F>(
+        &self,
+        prefix: &str,
+        kind: JobKind,
+        source: Option<PathBuf>,
+        run: F,
+    ) -> BridgeResult<String>
     where
         F: FnOnce(&Backend, &str, &Arc<AtomicBool>) + Send + 'static,
     {
         let job = self.next_id(prefix);
         let stop = Arc::new(AtomicBool::new(false));
-        lock(&self.inner.jobs).insert(job.clone(), Arc::clone(&stop));
+        lock(&self.inner.jobs).insert(
+            job.clone(),
+            RunningJob {
+                stop: Arc::clone(&stop),
+                source,
+            },
+        );
         {
             let mut log = lock(&self.inner.job_log);
             log.push(JobRecord {
@@ -186,8 +219,12 @@ impl Backend {
             .name(format!("bib-{job}"))
             .spawn(move || {
                 std::thread::sleep(me.inner.job_delay);
-                run(&me, &id, &stop);
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&me, &id, &stop)));
                 lock(&me.inner.jobs).remove(&id);
+                if let Err(payload) = outcome {
+                    me.fail_panicked_job(&id, kind, &panic_message(payload.as_ref()));
+                }
             });
         if let Err(e) = spawned {
             lock(&self.inner.jobs).remove(&job);
@@ -195,6 +232,52 @@ impl Backend {
             return Err(BridgeError::Io(e));
         }
         Ok(job)
+    }
+
+    /// Marks a job whose thread panicked as failed: its last progress is sent again in
+    /// the `failed` state with the reason, so the UI stops showing it as running.
+    fn fail_panicked_job(&self, job_id: &str, kind: JobKind, why: &str) {
+        let reason = format!("The job stopped because of an internal error: {why}");
+        let last = lock(&self.inner.job_log)
+            .iter()
+            .find(|r| r.job_id == job_id)
+            .map(|r| r.last.clone())
+            .unwrap_or(serde_json::Value::Null);
+        let mut v = last;
+        if let Some(o) = v.as_object_mut() {
+            o.insert("state".into(), serde_json::json!("failed"));
+            if kind == JobKind::Recovery {
+                o.insert("currentFile".into(), serde_json::Value::Null);
+                if let Some(failed) = o.get_mut("failed").and_then(|f| f.as_array_mut()) {
+                    failed.push(serde_json::json!({ "name": "BringItBack", "reason": reason }));
+                }
+            } else {
+                o.insert("error".into(), serde_json::json!(reason));
+            }
+        }
+        fn parse<T: serde::de::DeserializeOwned>(v: &serde_json::Value) -> Option<T> {
+            serde_json::from_value(v.clone()).ok()
+        }
+        let emitted = match kind {
+            JobKind::Recovery => parse::<RecoveryProgress>(&v).map(|p| self.emit_recovery(&p)),
+            JobKind::Imaging => parse::<ImagingProgress>(&v).map(|p| self.emit_imaging(&p)),
+            JobKind::PartitionScan => {
+                parse::<PartitionScanProgress>(&v).map(|p| self.emit_partscan(&p))
+            }
+            JobKind::RawSearch => parse::<RawSearchProgress>(&v).map(|p| self.emit_search(&p)),
+            JobKind::VideoRebuild => parse::<VideoRebuildProgress>(&v).map(|p| self.emit_video(&p)),
+            JobKind::DuplicateScan => {
+                parse::<DuplicateScanProgress>(&v).map(|p| self.emit_dedup(&p))
+            }
+        };
+        if emitted.is_none() {
+            // It panicked before reporting any progress: record the failure only.
+            self.record_job(
+                job_id,
+                JobState::Failed,
+                &serde_json::json!({ "error": reason }),
+            );
+        }
     }
 
     /// Records the latest progress of a job.
@@ -236,9 +319,10 @@ impl Backend {
 
     /// Cancels any background job by id (scans have their own commands).
     pub fn cancel_background_job(&self, job_id: &str) -> BridgeResult<()> {
-        if let Some(f) = lock(&self.inner.jobs).get(job_id) {
-            f.store(true, Ordering::Relaxed);
+        if let Some(j) = lock(&self.inner.jobs).get(job_id) {
+            j.stop.store(true, Ordering::Relaxed);
         }
+        self.inner.io_priority.wake_all();
         Ok(())
     }
 
@@ -275,90 +359,97 @@ impl Backend {
         let total = source.len();
         drop(source);
         let device_id = device_id.to_string();
-        self.spawn_job("partscan", JobKind::PartitionScan, move |me, job, stop| {
-            let mut p = PartitionScanProgress {
-                job_id: job.to_string(),
-                device_id: device_id.clone(),
-                deep,
-                state: JobState::Running,
-                bytes_done: 0,
-                bytes_total: total,
-                hits: 0,
-                found: Vec::new(),
-                unreadable_bytes: 0,
-                error: None,
-            };
-            me.emit_partscan(&p);
-            let result = (|| -> BridgeResult<bib_partitions::recover::LostPartitionScan> {
-                let gate = Arc::clone(&me.inner.io_priority);
-                let source = me
-                    .open_source(&path)?
-                    .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate)));
-                let dev = source.raw_device();
-                let mut opts = if deep {
-                    PartitionScanOptions::deep(512)
-                } else {
-                    PartitionScanOptions::default()
+        let job_source = Some(path.clone());
+        self.spawn_job(
+            "partscan",
+            JobKind::PartitionScan,
+            job_source,
+            move |me, job, stop| {
+                let mut p = PartitionScanProgress {
+                    job_id: job.to_string(),
+                    device_id: device_id.clone(),
+                    deep,
+                    state: JobState::Running,
+                    bytes_done: 0,
+                    bytes_total: total,
+                    hits: 0,
+                    found: Vec::new(),
+                    unreadable_bytes: 0,
+                    error: None,
                 };
-                opts.max_results = 256;
-                opts.stop_flag = Some(Arc::clone(stop));
-                let mut throttle = Throttle(None);
-                scan_lost_partitions(dev.as_ref(), &opts, |x| {
-                    p.bytes_done = x.bytes_done;
-                    p.bytes_total = x.bytes_total;
-                    p.hits = x.hits as u64;
-                    if throttle.ready() {
-                        me.emit_partscan(&p);
-                    }
-                })
-                .map_err(|e| BridgeError::Engine(e.to_string()))
-            })();
-            match result {
-                Ok(report) => {
-                    let attached: Vec<(u64, u64)> = lock(&me.inner.attached)
-                        .iter()
-                        .filter(|a| a.device_id == device_id)
-                        .map(|a| (a.offset, a.length))
-                        .collect();
-                    p.found = report
-                        .partitions
-                        .iter()
-                        .map(|r| {
-                            use bib_partitions::recover::RecoveredFsKind as R;
-                            RecoveredPartition {
-                                offset: r.offset_bytes,
-                                length: r.len_bytes,
-                                length_exact: r.len_exact,
-                                fs: convert::recovered_fs_kind(r.kind),
-                                kind_label: r.kind.name().to_string(),
-                                label: r.label.clone(),
-                                uuid: r.uuid.clone(),
-                                block_size: r.block_size,
-                                confidence: r.confidence,
-                                evidence: r.evidence.clone(),
-                                in_live_table: r.in_live_table,
-                                nested_in: r.nested_in,
-                                encrypted: matches!(r.kind, R::Luks1 | R::Luks2 | R::BitLocker),
-                                attached: attached.contains(&(r.offset_bytes, r.len_bytes)),
-                            }
-                        })
-                        .collect();
-                    p.bytes_done = report.bytes_scanned.max(p.bytes_done);
-                    p.unreadable_bytes = report.unreadable_bytes;
-                    p.state = if report.cancelled {
-                        JobState::Cancelled
+                me.emit_partscan(&p);
+                let result = (|| -> BridgeResult<bib_partitions::recover::LostPartitionScan> {
+                    let gate = me.inner.io_priority.gate(&path);
+                    let stop_reads = Arc::clone(stop);
+                    let source = me
+                        .open_source(&path)?
+                        .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop_reads)));
+                    let dev = source.raw_device();
+                    let mut opts = if deep {
+                        PartitionScanOptions::deep(512)
                     } else {
-                        p.bytes_done = p.bytes_total;
-                        JobState::Done
+                        PartitionScanOptions::default()
                     };
+                    opts.max_results = 256;
+                    opts.stop_flag = Some(Arc::clone(stop));
+                    let mut throttle = Throttle(None);
+                    scan_lost_partitions(dev.as_ref(), &opts, |x| {
+                        p.bytes_done = x.bytes_done;
+                        p.bytes_total = x.bytes_total;
+                        p.hits = x.hits as u64;
+                        if throttle.ready() {
+                            me.emit_partscan(&p);
+                        }
+                    })
+                    .map_err(|e| BridgeError::Engine(e.to_string()))
+                })();
+                match result {
+                    Ok(report) => {
+                        let attached: Vec<(u64, u64)> = lock(&me.inner.attached)
+                            .iter()
+                            .filter(|a| a.device_id == device_id)
+                            .map(|a| (a.offset, a.length))
+                            .collect();
+                        p.found = report
+                            .partitions
+                            .iter()
+                            .map(|r| {
+                                use bib_partitions::recover::RecoveredFsKind as R;
+                                RecoveredPartition {
+                                    offset: r.offset_bytes,
+                                    length: r.len_bytes,
+                                    length_exact: r.len_exact,
+                                    fs: convert::recovered_fs_kind(r.kind),
+                                    kind_label: r.kind.name().to_string(),
+                                    label: r.label.clone(),
+                                    uuid: r.uuid.clone(),
+                                    block_size: r.block_size,
+                                    confidence: r.confidence,
+                                    evidence: r.evidence.clone(),
+                                    in_live_table: r.in_live_table,
+                                    nested_in: r.nested_in,
+                                    encrypted: matches!(r.kind, R::Luks1 | R::Luks2 | R::BitLocker),
+                                    attached: attached.contains(&(r.offset_bytes, r.len_bytes)),
+                                }
+                            })
+                            .collect();
+                        p.bytes_done = report.bytes_scanned.max(p.bytes_done);
+                        p.unreadable_bytes = report.unreadable_bytes;
+                        p.state = if report.cancelled {
+                            JobState::Cancelled
+                        } else {
+                            p.bytes_done = p.bytes_total;
+                            JobState::Done
+                        };
+                    }
+                    Err(e) => {
+                        p.state = JobState::Failed;
+                        p.error = Some(e.to_string());
+                    }
                 }
-                Err(e) => {
-                    p.state = JobState::Failed;
-                    p.error = Some(e.to_string());
-                }
-            }
-            me.emit_partscan(&p);
-        })
+                me.emit_partscan(&p);
+            },
+        )
     }
 
     /// Stops a lost-partition scan (what it found so far is reported).
@@ -438,92 +529,99 @@ impl Backend {
         let t = self.open_job_target(&source_path, target)?;
         let max_hits = u64::from(req.max_hits.unwrap_or(1000).clamp(1, 100_000));
         let mode = req.mode;
-        self.spawn_job("search", JobKind::RawSearch, move |me, job, stop| {
-            let total = t.device.len();
-            let state = Mutex::new((
-                RawSearchProgress {
-                    job_id: job.to_string(),
-                    state: JobState::Running,
-                    bytes_done: 0,
-                    bytes_total: total,
-                    hits: Vec::new(),
-                    total_hits: 0,
-                    hit_limit_reached: false,
-                    unreadable_bytes: 0,
-                    error: None,
-                },
-                Throttle(None),
-            ));
-            me.emit_search(&lock(&state).0);
-            let flush = |force: bool| {
-                let mut g = lock(&state);
-                let (p, throttle) = &mut *g;
-                if force || throttle.ready() {
-                    me.emit_search(p);
-                    p.hits.clear();
-                }
-            };
-            let on_read = |end: u64| {
-                lock(&state).0.bytes_done = end.min(total);
-                flush(false);
-            };
-            let reader = JobReader {
-                dev: t.device.as_ref(),
-                gate: &me.inner.io_priority,
-                high_water: AtomicU64::new(0),
-                on_read: &on_read,
-            };
-            let opts = SearchOptions {
-                max_hits,
-                stop_flag: Some(Arc::clone(stop)),
-                ..SearchOptions::default()
-            };
-            let base = t.base_offset;
-            let result = search::search_raw(&reader, &query, &opts, |h: SearchHit| {
-                let matched = h.matched();
-                let matched_text = match mode {
-                    SearchMode::Utf8 => String::from_utf8_lossy(matched).into_owned(),
-                    SearchMode::Utf16 => utf16le(matched),
-                    SearchMode::Hex => hex_bytes(matched),
+        let job_source = Some(source_path.clone());
+        self.spawn_job(
+            "search",
+            JobKind::RawSearch,
+            job_source,
+            move |me, job, stop| {
+                let total = t.device.len();
+                let state = Mutex::new((
+                    RawSearchProgress {
+                        job_id: job.to_string(),
+                        state: JobState::Running,
+                        bytes_done: 0,
+                        bytes_total: total,
+                        hits: Vec::new(),
+                        total_hits: 0,
+                        hit_limit_reached: false,
+                        unreadable_bytes: 0,
+                        error: None,
+                    },
+                    Throttle(None),
+                ));
+                me.emit_search(&lock(&state).0);
+                let flush = |force: bool| {
+                    let mut g = lock(&state);
+                    let (p, throttle) = &mut *g;
+                    if force || throttle.ready() {
+                        me.emit_search(p);
+                        p.hits.clear();
+                    }
                 };
-                let hit = RawSearchHit {
-                    offset: h.offset,
-                    device_offset: base.saturating_add(h.offset),
-                    length: h.length as u64,
-                    matched_text,
-                    context_offset: h.context_offset,
-                    context_hex: hex_bytes(&h.context),
-                    context_ascii: ascii(&h.context),
+                let on_read = |end: u64| {
+                    lock(&state).0.bytes_done = end.min(total);
+                    flush(false);
                 };
+                let reader = JobReader {
+                    dev: t.device.as_ref(),
+                    gate: me.inner.io_priority.gate(&t.source_path),
+                    stop,
+                    high_water: AtomicU64::new(0),
+                    on_read: &on_read,
+                };
+                let opts = SearchOptions {
+                    max_hits,
+                    stop_flag: Some(Arc::clone(stop)),
+                    ..SearchOptions::default()
+                };
+                let base = t.base_offset;
+                let result = search::search_raw(&reader, &query, &opts, |h: SearchHit| {
+                    let matched = h.matched();
+                    let matched_text = match mode {
+                        SearchMode::Utf8 => String::from_utf8_lossy(matched).into_owned(),
+                        SearchMode::Utf16 => utf16le(matched),
+                        SearchMode::Hex => hex_bytes(matched),
+                    };
+                    let hit = RawSearchHit {
+                        offset: h.offset,
+                        device_offset: base.saturating_add(h.offset),
+                        length: h.length as u64,
+                        matched_text,
+                        context_offset: h.context_offset,
+                        context_hex: hex_bytes(&h.context),
+                        context_ascii: ascii(&h.context),
+                    };
+                    {
+                        let mut g = lock(&state);
+                        g.0.total_hits += 1;
+                        g.0.hits.push(hit);
+                    }
+                    flush(false);
+                });
                 {
                     let mut g = lock(&state);
-                    g.0.total_hits += 1;
-                    g.0.hits.push(hit);
-                }
-                flush(false);
-            });
-            {
-                let mut g = lock(&state);
-                let p = &mut g.0;
-                match result {
-                    Ok(summary) => {
-                        p.unreadable_bytes = summary.unreadable_bytes;
-                        p.hit_limit_reached = summary.hit_limit_reached;
-                        p.state = if summary.cancelled {
-                            JobState::Cancelled
-                        } else {
-                            p.bytes_done = total;
-                            JobState::Done
-                        };
-                    }
-                    Err(e) => {
-                        p.state = JobState::Failed;
-                        p.error = Some(e.to_string());
+                    let p = &mut g.0;
+                    match result {
+                        Ok(summary) => {
+                            p.unreadable_bytes = summary.unreadable_bytes;
+                            p.hit_limit_reached = summary.hit_limit_reached;
+                            p.state = if summary.cancelled {
+                                JobState::Cancelled
+                            } else {
+                                p.bytes_done = total;
+                                JobState::Done
+                            };
+                        }
+                        Err(e) => {
+                            p.state = JobState::Failed;
+                            p.error = Some(e.to_string());
+                        }
                     }
                 }
-            }
-            flush(true);
-        })
+                flush(true);
+            },
+        )
     }
 
     /// Stops a raw search.
@@ -547,6 +645,7 @@ impl Backend {
         self.spawn_job(
             "videorebuild",
             JobKind::VideoRebuild,
+            Some(source_path.clone()),
             move |me, job, stop| {
                 let total = t.device.len();
                 let state = Mutex::new((
@@ -571,7 +670,8 @@ impl Backend {
                 };
                 let reader = JobReader {
                     dev: t.device.as_ref(),
-                    gate: &me.inner.io_priority,
+                    gate: me.inner.io_priority.gate(&t.source_path),
+                    stop,
                     high_water: AtomicU64::new(0),
                     on_read: &on_read,
                 };
@@ -690,7 +790,7 @@ impl Backend {
             .to_path_buf();
         self.guard_destination(&source_path, &dir)?;
         let t = self.open_job_target(&source_path, target)?;
-        let _io = self.inner.io_priority.enter();
+        let gate = self.inner.io_priority.gate(&source_path);
         let mut part = file.as_os_str().to_owned();
         part.push(".part");
         let part = PathBuf::from(part);
@@ -701,8 +801,11 @@ impl Backend {
                     .create_new(true)
                     .open(&part)?,
             );
-            let n =
-                camera_video::export_reassembled(&DevReader(t.device.as_ref()), &video, &mut out)?;
+            let n = camera_video::export_reassembled(
+                &DevReader(t.device.as_ref(), Arc::clone(&gate)),
+                &video,
+                &mut out,
+            )?;
             use std::io::Write;
             out.flush()?;
             out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
@@ -732,85 +835,92 @@ impl Backend {
     pub fn start_duplicate_scan(&self, session_id: &str) -> BridgeResult<String> {
         let h = self.handle(session_id)?;
         let session_id = session_id.to_string();
-        self.spawn_job("dedup", JobKind::DuplicateScan, move |me, job, stop| {
-            let mut p = DuplicateScanProgress {
-                job_id: job.to_string(),
-                session_id: session_id.clone(),
-                state: JobState::Running,
-                files_done: 0,
-                files_total: 0,
-                groups: Vec::new(),
-                redundant_bytes: 0,
-                error: None,
-            };
-            me.emit_dedup(&p);
-            let creds = h.creds();
-            let result = (|| -> BridgeResult<Vec<bib_engine::DuplicateGroup>> {
-                let session = EngineSession::open(&h.main.path)?;
-                let ctx: RecoveryContext = open_recovery_ctx(&me.inner, session, creds.as_ref())?;
-                let mut ids = Vec::new();
-                let mut after = 0i64;
-                loop {
-                    let page = ctx.session().entries_after(after, 5000)?;
-                    let Some(last) = page.last() else {
-                        break;
-                    };
-                    after = last.0.id;
-                    ids.extend(
-                        page.iter()
-                            .filter(|(e, d)| {
-                                e.kind == EntryKind::File
-                                    && e.size > 0
-                                    && !convert::is_hidden_duplicate(e, d)
+        let job_source = Some(h.source_path.clone());
+        self.spawn_job(
+            "dedup",
+            JobKind::DuplicateScan,
+            job_source,
+            move |me, job, stop| {
+                let mut p = DuplicateScanProgress {
+                    job_id: job.to_string(),
+                    session_id: session_id.clone(),
+                    state: JobState::Running,
+                    files_done: 0,
+                    files_total: 0,
+                    groups: Vec::new(),
+                    redundant_bytes: 0,
+                    error: None,
+                };
+                me.emit_dedup(&p);
+                let creds = h.creds();
+                let result = (|| -> BridgeResult<Vec<bib_engine::DuplicateGroup>> {
+                    let session = EngineSession::open(&h.main.path)?;
+                    let ctx: RecoveryContext =
+                        open_recovery_ctx(&me.inner, session, creds.as_ref())?;
+                    let mut ids = Vec::new();
+                    let mut after = 0i64;
+                    loop {
+                        let page = ctx.session().entries_after(after, 5000)?;
+                        let Some(last) = page.last() else {
+                            break;
+                        };
+                        after = last.0.id;
+                        ids.extend(
+                            page.iter()
+                                .filter(|(e, d)| {
+                                    e.kind == EntryKind::File
+                                        && e.size > 0
+                                        && !convert::is_hidden_duplicate(e, d)
+                                })
+                                .map(|(e, _)| e.id),
+                        );
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(BridgeError::Engine("cancelled".into()));
+                        }
+                    }
+                    let mut throttle = Throttle(None);
+                    Ok(bib_engine::find_content_duplicates(
+                        &ctx,
+                        &ids,
+                        stop,
+                        &mut |done, total| {
+                            p.files_done = done;
+                            p.files_total = total;
+                            if throttle.ready() {
+                                me.emit_dedup(&p);
+                            }
+                        },
+                    )?)
+                })();
+                match result {
+                    Ok(groups) => {
+                        p.groups = groups
+                            .iter()
+                            .map(|g| DuplicateGroupInfo {
+                                sha256: g.sha256.clone(),
+                                size: g.size,
+                                canonical_id: entry_wire_id(None, g.canonical_id),
+                                duplicate_ids: g
+                                    .duplicate_ids
+                                    .iter()
+                                    .map(|&i| entry_wire_id(None, i))
+                                    .collect(),
+                                redundant_bytes: g.redundant_bytes(),
                             })
-                            .map(|(e, _)| e.id),
-                    );
-                    if stop.load(Ordering::Relaxed) {
-                        return Err(BridgeError::Engine("cancelled".into()));
+                            .collect();
+                        p.redundant_bytes = p.groups.iter().map(|g| g.redundant_bytes).sum();
+                        p.files_done = p.files_total;
+                        p.state = JobState::Done;
+                    }
+                    Err(_) if stop.load(Ordering::Relaxed) => p.state = JobState::Cancelled,
+                    Err(e) => {
+                        p.state = JobState::Failed;
+                        p.error = Some(e.to_string());
                     }
                 }
-                let mut throttle = Throttle(None);
-                Ok(bib_engine::find_content_duplicates(
-                    &ctx,
-                    &ids,
-                    stop,
-                    &mut |done, total| {
-                        p.files_done = done;
-                        p.files_total = total;
-                        if throttle.ready() {
-                            me.emit_dedup(&p);
-                        }
-                    },
-                )?)
-            })();
-            match result {
-                Ok(groups) => {
-                    p.groups = groups
-                        .iter()
-                        .map(|g| DuplicateGroupInfo {
-                            sha256: g.sha256.clone(),
-                            size: g.size,
-                            canonical_id: entry_wire_id(None, g.canonical_id),
-                            duplicate_ids: g
-                                .duplicate_ids
-                                .iter()
-                                .map(|&i| entry_wire_id(None, i))
-                                .collect(),
-                            redundant_bytes: g.redundant_bytes(),
-                        })
-                        .collect();
-                    p.redundant_bytes = p.groups.iter().map(|g| g.redundant_bytes).sum();
-                    p.files_done = p.files_total;
-                    p.state = JobState::Done;
-                }
-                Err(_) if stop.load(Ordering::Relaxed) => p.state = JobState::Cancelled,
-                Err(e) => {
-                    p.state = JobState::Failed;
-                    p.error = Some(e.to_string());
-                }
-            }
-            me.emit_dedup(&p);
-        })
+                me.emit_dedup(&p);
+            },
+        )
     }
 
     /// Stops a duplicate scan.

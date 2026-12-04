@@ -111,6 +111,86 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Creates `<stem>.repaired.<ext>` next to `original` (or `<stem>.repaired (2).<ext>`,
+/// ... when taken) with `create_new`, so an existing file is never truncated and a
+/// symlink planted at the name is never followed.
+fn create_repaired_sidecar(
+    original: &Path,
+    stem: &str,
+    ext: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    for n in 1u32..=999 {
+        let name = if n == 1 {
+            format!("{stem}.repaired.{ext}")
+        } else {
+            format!("{stem}.repaired ({n}).{ext}")
+        };
+        let path = original.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many repaired copies already exist",
+    ))
+}
+
+/// Hashes everything written through it (SHA-256), for the recovery manifest.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: sha2::Sha256,
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.write(buf)?;
+        self.hasher.update(buf.get(..n).unwrap_or_default());
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A repaired copy written next to a recovered file, with its SHA-256 (lowercase hex).
+struct RepairedCopy {
+    path: PathBuf,
+    sha256: String,
+}
+
+/// Appends repaired copies to the export's manifest (`<hex>  <path relative to dest>`,
+/// the `sha256sum -c` format the export writes), so it verifies them too.
+fn append_manifest(manifest: &Path, dest: &Path, files: &[RepairedCopy]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut lines = String::new();
+    for f in files {
+        let rel = f
+            .path
+            .strip_prefix(dest)
+            .unwrap_or(&f.path)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        lines.push_str(&f.sha256);
+        lines.push_str("  ");
+        lines.push_str(&rel);
+        lines.push('\n');
+    }
+    let mut m = std::fs::OpenOptions::new().append(true).open(manifest)?;
+    m.write_all(lines.as_bytes())?;
+    m.sync_all()
+}
+
 fn display_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -154,66 +234,153 @@ const RATE_SAMPLE_STEP: Duration = Duration::from_millis(250);
 const PREVIEW_CACHE_MAX_BYTES: u64 = 4 << 20;
 const PREVIEW_CACHE_MAX_ENTRIES: usize = 8;
 
-/// Cooperative priority gate so interactive disk I/O (previews, hex view, recovery)
-/// takes precedence over background scan sweeps instead of queuing behind multi-megabyte
-/// sequential reads on spinning drives or the single-mutex elevated helper socket.
+/// How long background readers of a drive keep yielding after its last interactive read
+/// ended, so back-to-back preview / recovery reads aren't interleaved with multi-megabyte
+/// scan reads (which would make a spinning disk seek between them on every request).
+const INTERACTIVE_LINGER: Duration = Duration::from_millis(20);
+/// Longest a parked background reader sleeps before re-checking its stop flag.
+const GATE_POLL: Duration = Duration::from_millis(50);
+
+/// The drive a source path reads from, for the priority gate: recovered-partition
+/// slices share their parent's gate; virtual devices (decrypted containers, assembled
+/// arrays) and ordinary devices / images each have their own.
+fn io_key(path: &Path) -> String {
+    let mut s = path.to_string_lossy().into_owned();
+    while let Some((_, _, parent)) = virtual_dev::parse_slice_path(&s) {
+        s = parent.to_string();
+    }
+    s
+}
+
+/// Cooperative priority gates, one per drive, so interactive disk I/O (previews, hex
+/// view, recovery) takes precedence over background scan sweeps of the *same* drive
+/// instead of queuing behind multi-megabyte sequential reads on spinning drives or the
+/// single-mutex elevated helper socket. Scans of other drives are never held up.
 #[derive(Default)]
 struct IoPriority {
-    interactive: AtomicUsize,
-    mu: Mutex<()>,
-    cv: Condvar,
+    gates: Mutex<HashMap<String, Arc<DeviceGate>>>,
 }
 
 impl IoPriority {
-    fn enter(&self) -> InteractiveGuard<'_> {
+    /// The gate of the drive `source` reads from.
+    fn gate(&self, source: &Path) -> Arc<DeviceGate> {
+        Arc::clone(lock(&self.gates).entry(io_key(source)).or_default())
+    }
+
+    /// Marks an interactive read of `source`'s drive until the guard drops. Hold it
+    /// only around the reads themselves (or one short request), never for a whole job.
+    fn enter(&self, source: &Path) -> InteractiveGuard {
+        self.gate(source).enter()
+    }
+
+    /// Wakes every parked background reader so it re-checks its stop flag at once
+    /// (after a cancel, pause or shutdown).
+    fn wake_all(&self) {
+        let gates: Vec<Arc<DeviceGate>> = lock(&self.gates).values().cloned().collect();
+        for g in gates {
+            let _st = lock(&g.last_exit);
+            g.cv.notify_all();
+        }
+    }
+}
+
+#[derive(Default)]
+struct DeviceGate {
+    interactive: AtomicUsize,
+    /// When the last interactive read of this drive ended (guarded by `cv`).
+    last_exit: Mutex<Option<Instant>>,
+    cv: Condvar,
+}
+
+impl DeviceGate {
+    fn enter(self: &Arc<Self>) -> InteractiveGuard {
         self.interactive.fetch_add(1, Ordering::AcqRel);
-        InteractiveGuard { gate: self }
+        InteractiveGuard {
+            gate: Arc::clone(self),
+        }
     }
 
-    fn wait_if_interactive(&self) {
-        if self.interactive.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let mut g = lock(&self.mu);
-        while self.interactive.load(Ordering::Acquire) > 0 {
-            let (next, _) = self
+    /// Parks a background reader while an interactive read of the drive is in flight
+    /// (or ended less than [`INTERACTIVE_LINGER`] ago). Returns at once when `stop` is
+    /// set, so Cancel and Pause always respond immediately.
+    fn wait_if_interactive(&self, stop: &AtomicBool) {
+        let mut last = lock(&self.last_exit);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let wait = if self.interactive.load(Ordering::Acquire) > 0 {
+                GATE_POLL
+            } else {
+                match *last {
+                    Some(t) if t.elapsed() < INTERACTIVE_LINGER => {
+                        INTERACTIVE_LINGER.saturating_sub(t.elapsed())
+                    }
+                    _ => return,
+                }
+            };
+            last = self
                 .cv
-                .wait_timeout(g, Duration::from_millis(50))
-                .unwrap_or_else(|p| p.into_inner());
-            g = next;
+                .wait_timeout(last, wait.min(GATE_POLL))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
     }
 }
 
-struct InteractiveGuard<'a> {
-    gate: &'a IoPriority,
+struct InteractiveGuard {
+    gate: Arc<DeviceGate>,
 }
 
-impl Drop for InteractiveGuard<'_> {
+impl Drop for InteractiveGuard {
     fn drop(&mut self) {
         if self.gate.interactive.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _g = lock(&self.gate.mu);
+            *lock(&self.gate.last_exit) = Some(Instant::now());
             self.gate.cv.notify_all();
         }
     }
 }
 
 /// Wraps a background scan's block device so it yields cleanly between read requests
-/// whenever an interactive preview or recovery operation is reading the drive.
+/// whenever an interactive preview or recovery operation is reading the same drive.
 struct PacedBlockDevice {
     inner: Arc<dyn BlockDevice>,
-    gate: Arc<IoPriority>,
+    gate: Arc<DeviceGate>,
+    stop: Arc<AtomicBool>,
 }
 
 impl PacedBlockDevice {
-    fn new(inner: Arc<dyn BlockDevice>, gate: Arc<IoPriority>) -> Self {
-        Self { inner, gate }
+    fn new(inner: Arc<dyn BlockDevice>, gate: Arc<DeviceGate>, stop: Arc<AtomicBool>) -> Self {
+        Self { inner, gate, stop }
     }
 }
 
 impl BlockDevice for PacedBlockDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.gate.wait_if_interactive();
+        self.gate.wait_if_interactive(&self.stop);
+        self.inner.read_at(offset, buf)
+    }
+
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+}
+
+/// Wraps an interactive job's block device (recovery) so it claims its drive's
+/// priority gate for each read only, instead of for the whole job: background scans of
+/// the same drive pause while it reads, and resume as soon as it stops reading.
+struct InteractiveBlockDevice {
+    inner: Arc<dyn BlockDevice>,
+    gate: Arc<DeviceGate>,
+}
+
+impl BlockDevice for InteractiveBlockDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let _io = self.gate.enter();
         self.inner.read_at(offset, buf)
     }
 
@@ -627,7 +794,7 @@ struct Inner {
     smart_cache: Mutex<HashMap<String, (Instant, SmartHealth)>>,
     unlocked: Mutex<HashMap<String, UnlockCredentials>>,
     sessions: Mutex<HashMap<String, Arc<ScanHandle>>>,
-    jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    jobs: Mutex<HashMap<String, jobs::RunningJob>>,
     /// Small LRU of extracted camera RAW embedded JPEG previews so `get_preview` +
     /// `bib-preview://` don't extract the same 16 MiB RAW file twice.
     raw_thumb_cache: Mutex<Vec<RawThumbEntry>>,
@@ -940,28 +1107,47 @@ impl Backend {
             h.cancel_requested.store(true, Ordering::Relaxed);
             lock(&h.stop).store(true, Ordering::Relaxed);
         }
-        for flag in lock(&self.inner.jobs).values() {
-            flag.store(true, Ordering::Relaxed);
+        for j in lock(&self.inner.jobs).values() {
+            j.stop.store(true, Ordering::Relaxed);
         }
+        self.inner.io_priority.wake_all();
         self.inner.helper.shutdown();
     }
 
     /// Closes a scan session in the backend (cancelling if still running) so SQLite
     /// connections, cached entries, and raw-device handles are freed promptly.
     pub fn close_session(&self, session_id: &str) -> BridgeResult<()> {
-        if let Some(h) = lock(&self.inner.sessions).remove(session_id) {
+        // Take the handle out and release the sessions lock before resetting views:
+        // a reset waits for any in-flight preview read on that view, and holding the
+        // global sessions lock meanwhile would stall every other command.
+        let removed = lock(&self.inner.sessions).remove(session_id);
+        if let Some(h) = removed {
             h.cancel_requested.store(true, Ordering::Relaxed);
             h.pause_requested.store(false, Ordering::Relaxed);
             lock(&h.stop).store(true, Ordering::Relaxed);
-            h.main.reset();
-            for v in lock(&h.views).values() {
-                v.reset();
-            }
-            lock(&self.inner.raw_thumb_cache).retain(|((sid, _), _)| sid != session_id);
-            lock(&self.inner.preview_bytes_cache).retain(|((sid, _), _)| sid != session_id);
-            lock(&self.inner.transcode_cache).retain(|((sid, _), _)| sid != session_id);
+            self.inner.io_priority.wake_all();
+            Self::reset_views(&h);
+            self.purge_preview_caches(session_id);
         }
         Ok(())
+    }
+
+    /// Drops every open connection of a scan (main view and history points) so the next
+    /// access reopens them. Never call it while holding the `sessions` lock.
+    fn reset_views(h: &ScanHandle) {
+        h.main.reset();
+        let views: Vec<Arc<View>> = lock(&h.views).values().cloned().collect();
+        for v in views {
+            v.reset();
+        }
+    }
+
+    /// Forgets the cached preview bytes, RAW thumbnails and transcoded previews of a
+    /// scan (decrypted content must not linger in memory once its source is locked).
+    fn purge_preview_caches(&self, session_id: &str) {
+        lock(&self.inner.raw_thumb_cache).retain(|((sid, _), _)| sid != session_id);
+        lock(&self.inner.preview_bytes_cache).retain(|((sid, _), _)| sid != session_id);
+        lock(&self.inner.transcode_cache).retain(|((sid, _), _)| sid != session_id);
     }
 
     fn open_source(&self, path: &Path) -> BridgeResult<Source> {
@@ -1260,15 +1446,16 @@ impl Backend {
         };
         fs.unlock(&creds).map_err(bib_engine::EngineError::from)?;
         lock(&self.inner.unlocked).insert(req.partition_id.clone(), creds.clone());
-        // Scans of this volume can now read contents too.
-        for h in lock(&self.inner.sessions).values() {
-            if h.partition_id.as_deref() == Some(req.partition_id.as_str()) {
-                *lock(&h.creds) = Some(creds.clone());
-                h.main.reset();
-                for v in lock(&h.views).values() {
-                    v.reset();
-                }
-            }
+        // Scans of this volume can now read contents too. Collect them first and reset
+        // their views with the sessions lock released (a reset waits for in-flight reads).
+        let affected: Vec<Arc<ScanHandle>> = lock(&self.inner.sessions)
+            .values()
+            .filter(|h| h.partition_id.as_deref() == Some(req.partition_id.as_str()))
+            .cloned()
+            .collect();
+        for h in affected {
+            *lock(&h.creds) = Some(creds.clone());
+            Self::reset_views(&h);
         }
         self.list_devices()
     }
@@ -1361,23 +1548,47 @@ impl Backend {
             worker: Mutex::new(None),
         });
         drop(source);
-        lock(&self.inner.sessions).insert(id, Arc::clone(&h));
-        self.spawn_worker(&h);
+        lock(&self.inner.sessions).insert(id.clone(), Arc::clone(&h));
+        if let Err(e) = self.spawn_worker(&h) {
+            lock(&self.inner.sessions).remove(&id);
+            return Err(e);
+        }
         Ok(h.snapshot())
     }
 
-    fn spawn_worker(&self, h: &Arc<ScanHandle>) {
+    fn spawn_worker(&self, h: &Arc<ScanHandle>) -> BridgeResult<()> {
         let me = self.clone();
         let handle = Arc::clone(h);
         let t = std::thread::Builder::new()
             .name(format!("bib-scan-{}", h.id))
-            .spawn(move || me.run_scan(&handle));
-        if let Ok(t) = t {
-            *lock(&h.worker) = Some(t);
-        }
+            .spawn(move || me.run_scan(&handle))?;
+        *lock(&h.worker) = Some(t);
+        Ok(())
     }
 
     fn run_scan(&self, h: &Arc<ScanHandle>) {
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_scan_inner(h)));
+        if let Err(payload) = outcome {
+            // A bug or a corrupt structure the engine didn't catch: never leave the scan
+            // stuck in `Running`; what it found so far stays browsable.
+            {
+                let mut live = lock(&h.live);
+                live.state = ScanState::Failed;
+                live.phase_label = "Scan stopped by an error".into();
+                live.eta = None;
+                live.error = Some(format!(
+                    "The scan stopped because of an internal error: {}",
+                    jobs::panic_message(payload.as_ref())
+                ));
+                live.finished_ms = Some(now_ms());
+            }
+            self.checkpoint_recent(&h.main.path);
+            self.emit_progress(h, true);
+        }
+    }
+
+    fn run_scan_inner(&self, h: &Arc<ScanHandle>) {
         let stop = Arc::clone(&lock(&h.stop));
         {
             let mut live = lock(&h.live);
@@ -1416,10 +1627,11 @@ impl Backend {
     fn scan_pass(&self, h: &Arc<ScanHandle>, stop: &Arc<AtomicBool>) -> BridgeResult<ScanStatus> {
         // Wrap the background scan's block device so interactive previews and recovery
         // preempt sequential scan sweeps cleanly instead of queuing behind them.
-        let gate = Arc::clone(&self.inner.io_priority);
+        let gate = self.inner.io_priority.gate(&h.source_path);
+        let stop_reads = Arc::clone(stop);
         let source = self
             .open_source(&h.source_path)?
-            .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate)));
+            .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop_reads)));
         // Discover history points (checkpoints/snapshots/journal) in the background so
         // clicking Scan returns immediately without blocking the UI thread.
         if lock(&h.live).history.is_empty() {
@@ -1857,20 +2069,46 @@ impl Backend {
         }
         h.pause_requested.store(true, Ordering::Relaxed);
         lock(&h.stop).store(true, Ordering::Relaxed);
+        self.inner.io_priority.wake_all();
         Ok(())
     }
 
     /// Continues a paused scan where it stopped.
     pub fn resume_scan(&self, session_id: &str) -> BridgeResult<()> {
         let h = self.handle(session_id)?;
-        if let Some(t) = lock(&h.worker).take() {
+        // Claim the scan atomically (Paused -> Running under the `live` lock), so a
+        // double click or two windows can never start two workers on one session. The
+        // fresh stop flag is installed before the claim is visible, so a Cancel that
+        // sees `Running` always reaches the new worker.
+        {
+            let mut live = lock(&h.live);
+            if live.state != ScanState::Paused {
+                return Err(BridgeError::InvalidInput("This scan isn't paused.".into()));
+            }
+            *lock(&h.stop) = Arc::new(AtomicBool::new(false));
+            h.pause_requested.store(false, Ordering::Relaxed);
+            h.cancel_requested.store(false, Ordering::Relaxed);
+            live.state = ScanState::Running;
+        }
+        // The previous worker already reported `Paused`; let it finish its last event.
+        let previous = lock(&h.worker).take();
+        if let Some(t) = previous {
             let _ = t.join();
         }
-        if lock(&h.live).state != ScanState::Paused {
-            return Err(BridgeError::InvalidInput("This scan isn't paused.".into()));
-        }
+        let unclaim = |err: BridgeError| {
+            let mut live = lock(&h.live);
+            live.state = if h.cancel_requested.load(Ordering::Relaxed) {
+                live.finished_ms = Some(now_ms());
+                ScanState::Cancelled
+            } else {
+                ScanState::Paused
+            };
+            drop(live);
+            self.emit_progress(&h, true);
+            Err(err)
+        };
         if !self.source_available(&h.source_path) {
-            return Err(BridgeError::NotFound(
+            return unclaim(BridgeError::NotFound(
                 if virtual_dev::is_virtual_path(&h.source_path) {
                     "This drive isn't available: unlock the volume, assemble the array or \
                      connect the drive again to continue."
@@ -1884,11 +2122,23 @@ impl Backend {
                 },
             ));
         }
-        *lock(&h.stop) = Arc::new(AtomicBool::new(false));
-        h.pause_requested.store(false, Ordering::Relaxed);
-        h.cancel_requested.store(false, Ordering::Relaxed);
-        self.spawn_worker(&h);
-        Ok(())
+        // Spawn only while the session is still open (holding the sessions lock, so a
+        // concurrent `close_session` either sees the new worker's stop flag or runs
+        // first and leaves nothing to resume).
+        let sessions = lock(&self.inner.sessions);
+        if !sessions
+            .get(session_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &h))
+        {
+            drop(sessions);
+            return unclaim(BridgeError::NotFound("That scan is no longer open.".into()));
+        }
+        let spawned = self.spawn_worker(&h);
+        drop(sessions);
+        match spawned {
+            Ok(()) => Ok(()),
+            Err(e) => unclaim(e),
+        }
     }
 
     /// Stops a scan for good; what it found stays browsable.
@@ -1900,6 +2150,7 @@ impl Backend {
                 h.cancel_requested.store(true, Ordering::Relaxed);
                 h.pause_requested.store(false, Ordering::Relaxed);
                 lock(&h.stop).store(true, Ordering::Relaxed);
+                self.inner.io_priority.wake_all();
             }
             ScanState::Paused => {
                 {
@@ -2351,8 +2602,8 @@ impl Backend {
         if let Some(hit) = self.cached_preview_slice(session_id, entry_id, offset, len) {
             return Ok(hit);
         }
-        let _io = self.inner.io_priority.enter();
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
+        let _io = self.inner.io_priority.enter(&h.source_path);
         let creds = h.creds();
         view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
             Ok(ctx.read_entry_range(id, offset, len)?)
@@ -2403,8 +2654,8 @@ impl Backend {
                 return Ok(Some(hit.clone()));
             }
         }
-        let _io = self.inner.io_priority.enter();
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
+        let _io = self.inner.io_priority.enter(&h.source_path);
         let creds = h.creds();
         let decoded = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
             let e = ctx
@@ -2460,8 +2711,8 @@ impl Backend {
                 return Ok(Some(bytes.clone()));
             }
         }
-        let _io = self.inner.io_priority.enter();
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
+        let _io = self.inner.io_priority.enter(&h.source_path);
         let creds = h.creds();
         let extracted = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
             let e = ctx
@@ -2508,7 +2759,7 @@ impl Backend {
         let ext = entry.extension.clone();
         let kind = preview_kind(entry.kind, ext.as_deref());
         let is_running = lock(&h.live).state == ScanState::Running;
-        let _io = self.inner.io_priority.enter();
+        let _io = self.inner.io_priority.enter(&h.source_path);
         let res = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
             let status = match ctx.session().content_status(id)? {
                 Some(s) => s,
@@ -3031,7 +3282,7 @@ impl Backend {
                 .find(|x| offset >= x.logical_offset && offset < x.logical_end())
                 .and_then(|x| Some(x.phys_offset? + (offset - x.logical_offset))),
         };
-        let _io = self.inner.io_priority.enter();
+        let _io = self.inner.io_priority.enter(&h.source_path);
         let creds = h.creds();
         let bytes = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
             match ctx.read_entry_range(id, offset, len) {
@@ -3142,7 +3393,7 @@ impl Backend {
         // source to the recovery worker so it starts copying immediately without
         // re-opening the device or re-parsing the partition table.
         let source = {
-            let _io = self.inner.io_priority.enter();
+            let _io = self.inner.io_priority.enter(&h.source_path);
             let s = self.open_source(&h.source_path)?;
             self.guard_destination(&h.source_path, &dest)?;
             s
@@ -3155,9 +3406,15 @@ impl Backend {
                 ));
             }
         }
-        self.spawn_job("recovery", JobKind::Recovery, move |me, job, stop| {
-            me.run_recovery(job, &h, &plan, groups, source, stop);
-        })
+        let job_source = Some(h.source_path.clone());
+        self.spawn_job(
+            "recovery",
+            JobKind::Recovery,
+            job_source,
+            move |me, job, stop| {
+                me.run_recovery(job, &h, &plan, groups, source, stop);
+            },
+        )
     }
 
     fn emit_recovery(&self, p: &RecoveryProgress) {
@@ -3171,7 +3428,10 @@ impl Backend {
     }
 
     /// Repairs damaged JPEG and MP4/MOV files just recovered (`repair_media`): the
-    /// repaired copy is written next to the original as `name.repaired.ext`.
+    /// repaired copy is written next to the original as `name.repaired.ext` (or
+    /// `name.repaired (2).ext`, ... when that exists: nothing is ever replaced, and
+    /// symlinks planted at the name are never followed). Returns the repaired copies
+    /// written, and the files that couldn't be repaired.
     fn repair_recovered(
         &self,
         ctx: &RecoveryContext,
@@ -3179,9 +3439,9 @@ impl Backend {
         files: &[bib_engine::RecoveredFile],
         reference: Option<&Path>,
         stop: &AtomicBool,
-    ) -> (u64, Vec<FailedFile>) {
+    ) -> (Vec<RepairedCopy>, Vec<FailedFile>) {
         const MAX_REPAIR: u64 = 512 << 20;
-        let mut repaired = 0u64;
+        let mut repaired = Vec::new();
         let mut failed = Vec::new();
         let reference = reference.and_then(|p| std::fs::File::open(p).ok());
         for f in files {
@@ -3214,25 +3474,43 @@ impl Backend {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let out_path = {
-                let stem = written
-                    .file_stem()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                written.with_file_name(format!("{stem}.repaired.{ext}"))
-            };
+            let stem = written
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut out_path: Option<PathBuf> = None;
+            let mut digest = String::new();
             let result: Result<bool, String> = (|| {
+                let mut write = |data: &dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()>| {
+                    use sha2::Digest;
+                    use std::io::Write;
+                    let (path, file) = create_repaired_sidecar(&written, &stem, &ext)
+                        .map_err(|e| e.to_string())?;
+                    out_path = Some(path);
+                    let mut out = HashingWriter {
+                        inner: std::io::BufWriter::new(file),
+                        hasher: sha2::Sha256::new(),
+                    };
+                    data(&mut out).map_err(|e| e.to_string())?;
+                    out.flush().map_err(|e| e.to_string())?;
+                    digest = out
+                        .hasher
+                        .finalize()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    out.inner
+                        .into_inner()
+                        .map_err(|e| e.error().to_string())?
+                        .sync_all()
+                        .map_err(|e| e.to_string())
+                };
                 if video {
                     let file = std::fs::File::open(&written).map_err(|e| e.to_string())?;
                     let refr = reference.as_ref().map(|r| r as &dyn bib_carver::ReadAt);
                     match bib_carver::repair::repair_mp4(&file, refr) {
                         Ok(media) => {
-                            let mut out = std::io::BufWriter::new(
-                                std::fs::File::create(&out_path).map_err(|e| e.to_string())?,
-                            );
-                            media.write_to(&file, &mut out).map_err(|e| e.to_string())?;
-                            use std::io::Write;
-                            out.flush().map_err(|e| e.to_string())?;
+                            write(&|out| media.write_to(&file, out).map(|_| ()))?;
                             Ok(true)
                         }
                         Err(bib_carver::repair::RepairError::NotDamaged) => Ok(false),
@@ -3242,18 +3520,24 @@ impl Backend {
                     let data = std::fs::read(&written).map_err(|e| e.to_string())?;
                     match bib_carver::repair::repair_jpeg(&data) {
                         Some(r) => {
-                            write_atomic(&out_path, &r.data).map_err(|e| e.to_string())?;
+                            write(&|out| out.write_all(&r.data))?;
                             Ok(true)
                         }
                         None => Ok(false),
                     }
                 }
             })();
-            match result {
-                Ok(true) => repaired += 1,
-                Ok(false) => {}
-                Err(reason) => {
-                    let _ = std::fs::remove_file(&out_path);
+            match (result, out_path) {
+                (Ok(true), Some(path)) => repaired.push(RepairedCopy {
+                    path,
+                    sha256: digest,
+                }),
+                (Ok(_), _) => {}
+                (Err(reason), path) => {
+                    // Only ever remove the file this run created.
+                    if let Some(path) = path {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     failed.push(FailedFile {
                         name,
                         reason: format!("Couldn't repair it: {reason}"),
@@ -3273,7 +3557,19 @@ impl Backend {
         first_source: Source,
         stop: &Arc<AtomicBool>,
     ) {
-        let _io = self.inner.io_priority.enter();
+        // Recovery reads claim the drive's priority gate one read at a time (never for
+        // the whole job), so scans of the same drive pause only while it is reading and
+        // scans of other drives are never held up.
+        let gate = self.inner.io_priority.gate(&h.source_path);
+        let interactive = |src: Source| {
+            let gate = Arc::clone(&gate);
+            src.map_device(move |d| {
+                Arc::new(InteractiveBlockDevice {
+                    inner: d,
+                    gate: Arc::clone(&gate),
+                })
+            })
+        };
         let mut reuse_source = Some(first_source);
         let mut p = RecoveryProgress {
             job_id: job.to_string(),
@@ -3310,14 +3606,24 @@ impl Backend {
             };
             let ctx = match EngineSession::open(&view.path)
                 .map_err(BridgeError::from)
-                .and_then(|s| match reuse_source.take() {
-                    Some(src) => Ok(RecoveryContext::with_source(
+                .and_then(|s| {
+                    let src = match reuse_source.take() {
+                        Some(src) => src,
+                        None => {
+                            let meta = s.scan_meta()?.ok_or_else(|| {
+                                BridgeError::InvalidInput(
+                                    "The scan session has no scan yet.".into(),
+                                )
+                            })?;
+                            self.open_source(Path::new(&meta.source_path))?
+                        }
+                    };
+                    Ok(RecoveryContext::with_source(
                         &self.inner.registry,
                         s,
-                        src,
+                        interactive(src),
                         creds.as_ref(),
-                    )?),
-                    None => open_recovery_ctx(&self.inner, s, creds.as_ref()),
+                    )?)
                 }) {
                 Ok(c) => c,
                 Err(e) => {
@@ -3402,15 +3708,33 @@ impl Backend {
                         p.current_file = Some("Repairing damaged photos and videos".into());
                         self.emit_recovery(&p);
                         let reference = plan.reference_video_path.as_deref().map(Path::new);
-                        let (n, failed) = self.repair_recovered(
+                        let (repaired, failed) = self.repair_recovered(
                             &ctx,
                             Path::new(&plan.destination),
                             &report.files,
                             reference,
                             stop,
                         );
-                        p.repaired += n;
+                        p.repaired += repaired.len() as u64;
                         p.failed.extend(failed);
+                        if let Some(manifest) = report
+                            .manifest_path
+                            .as_deref()
+                            .filter(|_| plan.write_manifest && !repaired.is_empty())
+                        {
+                            if let Err(e) = append_manifest(
+                                Path::new(manifest),
+                                Path::new(&plan.destination),
+                                &repaired,
+                            ) {
+                                p.failed.push(FailedFile {
+                                    name: display_name(Path::new(manifest)),
+                                    reason: format!(
+                                        "Couldn't add the repaired copies to the manifest: {e}"
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
                 Err(e) => {
@@ -3440,10 +3764,7 @@ impl Backend {
     }
 
     fn cancel_job(&self, job_id: &str) -> BridgeResult<()> {
-        if let Some(f) = lock(&self.inner.jobs).get(job_id) {
-            f.store(true, Ordering::Relaxed);
-        }
-        Ok(())
+        self.cancel_background_job(job_id)
     }
 
     /* -------------------------------- imaging ------------------------------ */
@@ -3552,19 +3873,24 @@ impl Backend {
             std::fs::remove_file(&map_path)?;
         }
         let src = resolved.source_path;
-        self.spawn_job("imaging", JobKind::Imaging, move |me, job, stop| {
-            me.run_imaging(
-                job,
-                &src,
-                spec,
-                &dest,
-                &req,
-                &map_path,
-                resume,
-                explicit_map.is_some(),
-                stop,
-            );
-        })
+        self.spawn_job(
+            "imaging",
+            JobKind::Imaging,
+            Some(src.clone()),
+            move |me, job, stop| {
+                me.run_imaging(
+                    job,
+                    &src,
+                    spec,
+                    &dest,
+                    &req,
+                    &map_path,
+                    resume,
+                    explicit_map.is_some(),
+                    stop,
+                );
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3760,5 +4086,158 @@ mod tests {
     fn relative_paths_are_rejected() {
         assert!(absolute("relative/x").is_err());
         assert!(absolute(&std::env::temp_dir().to_string_lossy()).is_ok());
+    }
+
+    #[test]
+    fn slices_share_their_drive_gate() {
+        let disk = Path::new("/dev/disk4");
+        let slice = virtual_dev::slice_path(disk, 4096, 1 << 20);
+        let nested = virtual_dev::slice_path(&slice, 512, 4096);
+        assert_eq!(io_key(&slice), "/dev/disk4");
+        assert_eq!(io_key(&nested), "/dev/disk4");
+        assert!(virtual_dev::reads_from(&nested, disk));
+        assert!(virtual_dev::reads_from(&slice, &slice));
+        assert!(!virtual_dev::reads_from(Path::new("/dev/disk5"), disk));
+        let v = virtual_dev::virtual_path("vdev-1");
+        assert!(virtual_dev::reads_from(
+            &virtual_dev::slice_path(&v, 0, 512),
+            &v
+        ));
+    }
+
+    #[test]
+    fn interactive_reads_only_hold_up_scans_of_the_same_drive() {
+        let io = IoPriority::default();
+        let stop = AtomicBool::new(false);
+        let busy = io.enter(Path::new("/dev/disk4"));
+        // Another drive is never held up.
+        let t = Instant::now();
+        io.gate(Path::new("/dev/disk5")).wait_if_interactive(&stop);
+        assert!(t.elapsed() < Duration::from_millis(500));
+        // The same drive waits until the interactive read ends (plus the linger).
+        let gate = io.gate(Path::new("/dev/disk4"));
+        let waiter = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                gate.wait_if_interactive(&AtomicBool::new(false));
+                t.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        drop(busy);
+        let waited = waiter.join().unwrap();
+        assert!(waited >= Duration::from_millis(140), "{waited:?}");
+    }
+
+    #[test]
+    fn a_parked_scan_reader_stops_waiting_on_cancel() {
+        let io = Arc::new(IoPriority::default());
+        let _busy = io.enter(Path::new("/dev/disk4"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (gate, stop) = (io.gate(Path::new("/dev/disk4")), Arc::clone(&stop));
+            std::thread::spawn(move || gate.wait_if_interactive(&stop))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        io.wake_all();
+        waiter.join().unwrap();
+        // Released by the cancel, not by the (never ending) interactive read.
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_panicking_job_is_marked_failed_and_unregistered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = Backend::new(tmp.path().join("work"), Arc::new(NullSink))
+            .with_job_delay(Duration::ZERO);
+        let job = b
+            .spawn_job("t", JobKind::RawSearch, None, |_, _, _| {
+                panic!("simulated engine bug")
+            })
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            let state = b
+                .list_jobs(None)
+                .into_iter()
+                .find(|j| j.job_id == job)
+                .map(|j| (j.state, j.last_progress));
+            if let Some((JobState::Failed, last)) = state {
+                assert!(last.to_string().contains("simulated engine bug"), "{last}");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{state:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!lock(&b.inner.jobs).contains_key(&job));
+    }
+
+    #[test]
+    fn repaired_copies_never_replace_or_follow_existing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("photo.jpg");
+        std::fs::write(&original, b"recovered").unwrap();
+        let taken = tmp.path().join("photo.repaired.jpg");
+        std::fs::write(&taken, b"user data").unwrap();
+        #[cfg(unix)]
+        let victim = {
+            let victim = tmp.path().join("victim.txt");
+            std::fs::write(&victim, b"keep me").unwrap();
+            std::os::unix::fs::symlink(&victim, tmp.path().join("photo.repaired (2).jpg")).unwrap();
+            victim
+        };
+        let (path, _f) = create_repaired_sidecar(&original, "photo", "jpg").unwrap();
+        assert_eq!(std::fs::read(&taken).unwrap(), b"user data");
+        #[cfg(unix)]
+        {
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+            assert_eq!(path, tmp.path().join("photo.repaired (3).jpg"));
+        }
+        #[cfg(not(unix))]
+        assert_eq!(path, tmp.path().join("photo.repaired (2).jpg"));
+    }
+
+    #[test]
+    fn repaired_copies_are_appended_to_the_manifest() {
+        use sha2::Digest;
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        std::fs::create_dir_all(dest.join("DCIM")).unwrap();
+        let manifest = dest.join("recovery-manifest.sha256");
+        std::fs::write(&manifest, "00  DCIM/a.jpg\n").unwrap();
+        let copy = dest.join("DCIM").join("a.repaired.jpg");
+        let mut w = HashingWriter {
+            inner: Vec::new(),
+            hasher: sha2::Sha256::new(),
+        };
+        w.write_all(b"fixed jpeg").unwrap();
+        let digest: String = w
+            .hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let want: String = sha2::Sha256::digest(b"fixed jpeg")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(digest, want);
+        append_manifest(
+            &manifest,
+            dest,
+            &[RepairedCopy {
+                path: copy,
+                sha256: digest.clone(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&manifest).unwrap(),
+            format!("00  DCIM/a.jpg\n{digest}  DCIM/a.repaired.jpg\n")
+        );
     }
 }

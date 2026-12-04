@@ -13,9 +13,12 @@
 //!   over a loopback TCP socket (`127.0.0.1`) authenticated with a 256-bit one-time token.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use std::time::Duration;
 #[cfg(any(target_os = "macos", windows))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bib_engine::helper::{self, HelperClient, HelperPolicy};
 use bib_engine::EngineError;
@@ -108,9 +111,17 @@ pub fn maybe_run_helper() -> bool {
 }
 
 /// Manages a single on-demand elevated read-only helper for the lifetime of the app.
+///
+/// Two locks, never nested: `client` guards the cached connection and is only ever held
+/// for a few instructions; `spawning` serializes elevation prompts. Starting the helper
+/// blocks for as long as the Touch ID / pkexec / UAC prompt is open, so it runs with
+/// only `spawning` held: [`HelperManager::active`] (device listing, diagnostics) and
+/// [`HelperManager::shutdown`] never wait for a prompt.
 #[derive(Default)]
 pub struct HelperManager {
     client: Mutex<Option<Arc<HelperClient>>>,
+    spawning: Mutex<()>,
+    shut_down: AtomicBool,
 }
 
 impl HelperManager {
@@ -118,49 +129,101 @@ impl HelperManager {
         Self::default()
     }
 
-    /// Returns the active helper client if one has already been started and is still alive.
+    /// Returns the active helper client if one has already been started and is still
+    /// alive. Never blocks (a momentarily busy slot reads as "no helper").
     pub fn active(&self) -> Option<Arc<HelperClient>> {
-        self.client
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .filter(|c| !c.is_dead())
-            .cloned()
+        let guard = match self.client.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        guard.as_ref().filter(|c| !c.is_dead()).cloned()
+    }
+
+    /// The cached client if alive (a dead one is dropped).
+    fn current(&self) -> Option<Arc<HelperClient>> {
+        let mut guard = self.client.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.as_ref().is_some_and(|c| c.is_dead()) {
+            *guard = None;
+        }
+        guard.clone()
+    }
+
+    /// Forgets `client` if it is still the cached one.
+    fn forget(&self, client: &Arc<HelperClient>) {
+        let mut guard = self.client.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
+            *guard = None;
+        }
+    }
+
+    /// Opens `path` through `client`; `None` when the connection broke (start anew).
+    fn open_with(
+        &self,
+        client: &Arc<HelperClient>,
+        path: &str,
+    ) -> Option<BridgeResult<Arc<dyn BlockDevice>>> {
+        match client.open_device(path) {
+            Ok(dev) => Some(Ok(Arc::new(dev))),
+            Err(e) if client.is_dead() || is_transport_failure(&e) => {
+                self.forget(client);
+                None
+            }
+            Err(e) => Some(Err(classify_helper_open_error(e, path))),
+        }
     }
 
     /// Opens a raw disk device through the elevated read-only helper, prompting for
     /// administrator credentials once per session if the helper is not running yet.
     pub fn open_device(&self, path: &Path) -> BridgeResult<Arc<dyn BlockDevice>> {
         let path_str = path.to_string_lossy().into_owned();
-        let mut guard = self.client.lock().unwrap_or_else(|p| p.into_inner());
-
-        if let Some(client) = guard.as_ref() {
-            if client.is_dead() {
-                *guard = None;
-            } else {
-                match client.open_device(&path_str) {
-                    Ok(dev) => return Ok(Arc::new(dev)),
-                    Err(e) if client.is_dead() || is_transport_failure(&e) => {
-                        *guard = None;
-                    }
-                    Err(e) => return Err(classify_helper_open_error(e, &path_str)),
-                }
+        if let Some(client) = self.current() {
+            if let Some(result) = self.open_with(&client, &path_str) {
+                return result;
             }
         }
-
+        // One elevation prompt at a time; whoever waited here reuses the helper the
+        // previous prompt started.
+        let _spawning = self.spawning.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(client) = self.current() {
+            if let Some(result) = self.open_with(&client, &path_str) {
+                return result;
+            }
+        }
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(BridgeError::Unsupported(
+                "BringItBack is shutting down.".into(),
+            ));
+        }
         let client = Arc::new(spawn_elevated_helper()?);
-        let dev = client
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(BridgeError::Unsupported(
+                "BringItBack is shutting down.".into(),
+            ));
+        }
+        let opened = client
             .open_device(&path_str)
-            .map_err(|e| classify_helper_open_error(e, &path_str))?;
-        *guard = Some(client);
-        Ok(Arc::new(dev))
+            .map(|dev| Arc::new(dev) as Arc<dyn BlockDevice>)
+            .map_err(|e| classify_helper_open_error(e, &path_str));
+        // Keep a live helper even when this device failed (busy, missing...), so the
+        // next attempt doesn't prompt again.
+        if !client.is_dead() {
+            *self.client.lock().unwrap_or_else(|p| p.into_inner()) = Some(client);
+        }
+        opened
     }
 
     /// Drops the cached helper connection (if any), asking the helper to exit cleanly.
+    /// Never waits for an elevation prompt: one still open is discarded when it ends.
     pub fn shutdown(&self) {
-        if let Ok(mut g) = self.client.lock() {
-            *g = None;
-        }
+        self.shut_down.store(true, Ordering::Release);
+        let taken = match self.client.try_lock() {
+            Ok(mut g) => g.take(),
+            Err(TryLockError::Poisoned(p)) => p.into_inner().take(),
+            // Held for a few instructions at most: the flag above covers the race.
+            Err(TryLockError::WouldBlock) => None,
+        };
+        drop(taken);
     }
 }
 
@@ -331,26 +394,142 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
     }
 }
 
+/// How long the pkexec authentication dialog may stay open before giving up.
+#[cfg(target_os = "linux")]
+const PKEXEC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[cfg(target_os = "linux")]
 fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
     let exe = std::env::current_exe().map_err(BridgeError::Io)?;
-    let exe_str = exe.to_string_lossy().into_owned();
-    let mut cmd = std::process::Command::new("pkexec");
-    cmd.arg(&exe_str).arg("--bib-helper").arg("--read-only");
-    match HelperClient::spawn(cmd) {
-        Ok(client) => Ok(client),
-        Err(EngineError::Io(ref io))
-            if matches!(
-                io.kind(),
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
-            ) =>
-        {
-            Err(BridgeError::ElevationCancelled)
+    let mut child = Command::new("pkexec")
+        .arg(&exe)
+        .arg("--bib-helper")
+        .arg("--read-only")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                BridgeError::Unsupported(
+                    "pkexec (polkit) isn't installed, so BringItBack can't ask for read-only \
+                     disk access. Install polkit, or open a disk image instead."
+                        .into(),
+                )
+            } else {
+                BridgeError::Io(e)
+            }
+        })?;
+    let (Some(stdin), Some(stdout), Some(mut stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(BridgeError::Engine(
+            "The disk helper's pipes are unavailable.".into(),
+        ));
+    };
+    // pkexec explains refusals on stderr ("Not authorized", "No authentication agent
+    // found"); keep the start of it and drain the rest so the helper never blocks.
+    let stderr_reader = std::thread::spawn(move || {
+        let mut head = Vec::new();
+        let _ = (&mut stderr).take(8 << 10).read_to_end(&mut head);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        String::from_utf8_lossy(&head).into_owned()
+    });
+    // The handshake blocks until the user answers the dialog: run it on its own thread
+    // so it can time out.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(HelperClient::new(stdout, stdin));
+    });
+    let reap = |mut child: std::process::Child| {
+        // Never block on a process we may not be allowed to kill (it runs as root once
+        // authorized); it exits when its pipes close.
+        let _ = std::thread::Builder::new()
+            .name("bib-helper-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    };
+    match rx.recv_timeout(PKEXEC_HANDSHAKE_TIMEOUT) {
+        Ok(Ok(client)) => {
+            reap(child);
+            Ok(client)
         }
-        Err(e) => Err(BridgeError::Engine(format!(
-            "Couldn't start the read-only disk helper via pkexec: {e}"
-        ))),
+        Ok(Err(e)) => {
+            // pkexec exits right after a refusal; give it a moment to report why.
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => break None,
+                }
+            };
+            let stderr_text = if status.is_some() {
+                stderr_reader.join().unwrap_or_default()
+            } else {
+                let _ = child.kill();
+                String::new()
+            };
+            reap(child);
+            Err(classify_pkexec_failure(
+                status.and_then(|s| s.code()),
+                &stderr_text,
+                &e.to_string(),
+            ))
+        }
+        Err(_) => {
+            let _ = child.kill();
+            reap(child);
+            Err(BridgeError::Engine(
+                "Timed out waiting for administrator authorization. Try again and answer \
+                 the authentication dialog."
+                    .into(),
+            ))
+        }
     }
+}
+
+/// Turns a failed pkexec launch into a clear error: a dismissed dialog (exit 126) is a
+/// cancellation; "not authorized" (exit 127) is either a missing polkit authentication
+/// agent (nothing could ask for the password) or a refusal by policy.
+#[cfg(any(target_os = "linux", test))]
+fn classify_pkexec_failure(code: Option<i32>, stderr: &str, handshake: &str) -> BridgeError {
+    let low = stderr.to_ascii_lowercase();
+    match code {
+        Some(126) => BridgeError::ElevationCancelled,
+        _ if low.contains("no authentication agent") => BridgeError::Unsupported(
+            "No polkit authentication agent is running, so BringItBack can't ask for your \
+             password. Log in to a desktop session with a polkit agent, or run the `bib` \
+             command-line tool with sudo."
+                .into(),
+        ),
+        Some(127) | None if low.contains("not authorized") => BridgeError::Engine(
+            "You aren't authorized to read raw drives (polkit refused). Ask an administrator, \
+             or open a disk image instead."
+                .into(),
+        ),
+        Some(127) => BridgeError::Engine(format!(
+            "pkexec couldn't start the read-only disk helper: {}",
+            first_line(stderr).unwrap_or("authorization failed")
+        )),
+        _ => BridgeError::Engine(format!(
+            "Couldn't start the read-only disk helper via pkexec: {}",
+            first_line(stderr).unwrap_or(handshake)
+        )),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn first_line(s: &str) -> Option<&str> {
+    s.lines().map(str::trim).find(|l| !l.is_empty())
 }
 
 #[cfg(windows)]
@@ -384,7 +563,6 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
     listener.set_nonblocking(true).map_err(BridgeError::Io)?;
 
     // Quote arguments containing spaces for Windows Start-Process -ArgumentList.
-    let ps_quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let win_arg = |s: &str| {
         let escaped = s.replace('"', "\\\"");
         ps_quote(&format!("\"{escaped}\""))
@@ -449,6 +627,23 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
     }
 }
 
+/// A PowerShell single-quoted string literal. PowerShell treats the typographic single
+/// quotes U+2018..U+201B like `'`, so each of them is doubled too (a path holding one
+/// would otherwise end the literal and inject the rest as script).
+#[cfg(any(windows, test))]
+fn ps_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
     Err(BridgeError::Unsupported(
@@ -477,5 +672,67 @@ pub fn open_full_disk_access_settings() -> BridgeResult<()> {
         Err(BridgeError::Unsupported(
             "Full Disk Access settings are only on macOS.".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powershell_quotes_escape_typographic_single_quotes() {
+        assert_eq!(
+            ps_quote(r"C:\Program Files\bib.exe"),
+            r"'C:\Program Files\bib.exe'"
+        );
+        assert_eq!(ps_quote("it's"), "'it''s'");
+        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let quoted = ps_quote(&format!("a{q}; calc; {q}b"));
+            assert_eq!(quoted, format!("'a{q}{q}; calc; {q}{q}b'"));
+        }
+    }
+
+    #[test]
+    fn pkexec_failures_are_told_apart() {
+        assert!(matches!(
+            classify_pkexec_failure(Some(126), "", "eof"),
+            BridgeError::ElevationCancelled
+        ));
+        assert!(matches!(
+            classify_pkexec_failure(
+                Some(127),
+                "Error executing command as another user: No authentication agent found.",
+                "eof"
+            ),
+            BridgeError::Unsupported(_)
+        ));
+        assert!(matches!(
+            classify_pkexec_failure(
+                Some(127),
+                "Error executing command as another user: Not authorized",
+                "eof"
+            ),
+            BridgeError::Engine(m) if m.contains("aren't authorized")
+        ));
+        assert!(matches!(
+            classify_pkexec_failure(Some(1), "", "unexpected end of file"),
+            BridgeError::Engine(m) if m.contains("unexpected end of file")
+        ));
+    }
+
+    #[test]
+    fn active_and_shutdown_never_block_on_a_busy_slot() {
+        let m = HelperManager::new();
+        assert!(m.active().is_none());
+        let held = m.client.lock().unwrap();
+        // Another thread holding the slot (or an open prompt) never blocks these.
+        assert!(m.active().is_none());
+        m.shutdown();
+        drop(held);
+        assert!(m.shut_down.load(Ordering::Acquire));
+        // An open elevation prompt (the spawning lock) doesn't block them either.
+        let _prompt = m.spawning.lock().unwrap();
+        assert!(m.active().is_none());
+        m.shutdown();
     }
 }
