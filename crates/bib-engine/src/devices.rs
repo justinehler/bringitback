@@ -696,15 +696,50 @@ impl Source {
         }
     }
 
-    /// Picks what to scan when no partition is given: the first partition holding a
-    /// recognized filesystem, else the whole device (superfloppy, bare volume image, or
-    /// raw carving).
+    /// Picks what to scan when no partition is given: prefers the largest non-system data
+    /// partition holding a recognized filesystem (so an empty 200 MiB FAT32 EFI System
+    /// Partition at partition 1 never shadows the real APFS / HFS+ / NTFS / ext4 volume
+    /// at partition 2), falling back to auxiliary partitions and then the whole device
+    /// (superfloppy, bare volume image, or raw carving).
     pub fn auto_target(&self, registry: &DriverRegistry) -> Result<(Target, Option<ProbeMatch>)> {
+        let is_auxiliary = |hint: bib_partitions::PartitionTypeHint| {
+            matches!(
+                hint,
+                bib_partitions::PartitionTypeHint::EfiSystem
+                    | bib_partitions::PartitionTypeHint::MicrosoftReserved
+                    | bib_partitions::PartitionTypeHint::WindowsRecovery
+                    | bib_partitions::PartitionTypeHint::AppleBoot
+                    | bib_partitions::PartitionTypeHint::AppleDriver
+                    | bib_partitions::PartitionTypeHint::PartitionMap
+                    | bib_partitions::PartitionTypeHint::BiosBoot
+                    | bib_partitions::PartitionTypeHint::LinuxSwap
+                    | bib_partitions::PartitionTypeHint::Extended
+                    | bib_partitions::PartitionTypeHint::ProtectiveMbr
+            )
+        };
+        let mut best_data: Option<(u64, Target, ProbeMatch)> = None;
+        let mut first_aux: Option<(Target, ProbeMatch)> = None;
         for p in &self.table.partitions {
             let t = self.target(Some(p.index))?;
-            if let Some(m) = registry.best_match(t.device.as_ref()) {
-                return Ok((t, Some(m)));
+            let Some(m) = registry.best_match(t.device.as_ref()) else {
+                continue;
+            };
+            if is_auxiliary(p.type_hint) {
+                if first_aux.is_none() {
+                    first_aux = Some((t, m));
+                }
+            } else if best_data
+                .as_ref()
+                .is_none_or(|(best_len, _, _)| p.len_bytes > *best_len)
+            {
+                best_data = Some((p.len_bytes, t, m));
             }
+        }
+        if let Some((_, t, m)) = best_data {
+            return Ok((t, Some(m)));
+        }
+        if let Some((t, m)) = first_aux {
+            return Ok((t, Some(m)));
         }
         let t = self.target(None)?;
         let m = registry.best_match(t.device.as_ref());

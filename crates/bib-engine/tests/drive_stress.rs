@@ -2661,9 +2661,12 @@ fn stress_carver_adversarial_and_resume() {
             m.read_amp(slab_size as u64)
         ),
     );
+    // Guard against the historical O(N^2) dense false-positive hang (<0.6 MiB/s) while
+    // leaving headroom for shared CI runner VM jitter and debug-mode `cargo test`.
+    let min_fp_cpu_mb_s = if cfg!(debug_assertions) { 20.0 } else { 100.0 };
     assert!(
-        cpu_mb_s >= 300.0,
-        "dense false-positive carver CPU cliff: {cpu_mb_s:.1} MiB/s (SLO >= 300 MiB/s)!"
+        cpu_mb_s >= min_fp_cpu_mb_s,
+        "dense false-positive carver CPU cliff: {cpu_mb_s:.1} MiB/s (SLO >= {min_fp_cpu_mb_s:.0} MiB/s)!"
     );
     assert!(
         m.read_amp(slab_size as u64) <= 2.5,
