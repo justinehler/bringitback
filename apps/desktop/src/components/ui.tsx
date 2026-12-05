@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { Check, Minus, X } from "lucide-react";
 import type { ContentStatus, FilesystemKind, RecoveryHealth } from "@/api/bridge";
+import i18n from "@/i18n";
 import { FS_LABEL } from "@/lib/format";
 
 export function cx(...c: Array<string | false | null | undefined>) {
@@ -128,7 +129,7 @@ export function Switch({ checked, onChange, label, description }: { checked: boo
         onClick={() => onChange(!checked)}
         className={cx("relative mt-0.5 h-[18px] w-[30px] shrink-0 rounded-full transition-colors", checked ? "bg-accent" : "bg-line-strong")}
       >
-        <span className={cx("absolute top-[2px] size-[14px] rounded-full bg-white shadow transition-transform", checked ? "translate-x-[14px]" : "translate-x-[2px]")} />
+        <span className={cx("absolute top-[2px] start-[2px] size-[14px] rounded-full bg-white shadow transition-transform", checked ? "translate-x-[12px] rtl:-translate-x-[12px]" : "translate-x-0")} />
       </button>
     </div>
   );
@@ -174,16 +175,20 @@ export function Segmented<T extends string>({
 
 /* --------------------------------- Badges -------------------------------- */
 
-const HEALTH: Record<RecoveryHealth, { label: string; dot: string; text: string; bg: string }> = {
-  intact: { label: "Intact", dot: "bg-intact", text: "text-intact", bg: "bg-intact-soft" },
-  partial: { label: "Partial", dot: "bg-partial", text: "text-partial", bg: "bg-partial-soft" },
-  overwritten: { label: "Overwritten", dot: "bg-overwritten", text: "text-overwritten", bg: "bg-overwritten-soft" },
-  unknown: { label: "Unknown", dot: "bg-subtle", text: "text-muted", bg: "bg-hover" },
+const HEALTH_STYLE: Record<RecoveryHealth, { dot: string; text: string; bg: string }> = {
+  intact: { dot: "bg-intact", text: "text-intact", bg: "bg-intact-soft" },
+  partial: { dot: "bg-partial", text: "text-partial", bg: "bg-partial-soft" },
+  overwritten: { dot: "bg-overwritten", text: "text-overwritten", bg: "bg-overwritten-soft" },
+  unknown: { dot: "bg-subtle", text: "text-muted", bg: "bg-hover" },
 };
 
+export function healthLabel(h: RecoveryHealth): string {
+  return i18n.t(`health.${h}`);
+}
+
 export function HealthBadge({ health, contentStatus, compact }: { health: RecoveryHealth; contentStatus?: ContentStatus; compact?: boolean }) {
-  const h = HEALTH[health];
-  const label = contentStatus === "zeroedTrim" ? "Zeroed (TRIM)" : h.label;
+  const h = HEALTH_STYLE[health];
+  const label = contentStatus === "zeroedTrim" ? i18n.t("health.zeroedTrim") : healthLabel(health);
   if (compact) return <span className={cx("inline-block size-2 rounded-full", h.dot)} title={label} />;
   return (
     <span className={cx("inline-flex h-5 items-center gap-1.5 rounded-full px-2 text-[11.5px] font-medium", h.bg, h.text)}>
@@ -193,10 +198,8 @@ export function HealthBadge({ health, contentStatus, compact }: { health: Recove
   );
 }
 
-export const healthLabel = (h: RecoveryHealth) => HEALTH[h].label;
-
 export function FsPill({ fs }: { fs: FilesystemKind }) {
-  return <span className="inline-flex h-5 items-center rounded-[5px] border border-line-strong px-1.5 font-mono text-[10.5px] font-medium tracking-tight text-muted">{FS_LABEL[fs]}</span>;
+  return <span className="inline-flex h-5 items-center rounded-[5px] border border-line-strong px-1.5 font-mono text-[10.5px] font-medium tracking-tight text-muted" dir="ltr">{FS_LABEL[fs] ?? i18n.t("common.unknown")}</span>;
 }
 
 export function Tag({ children, tone = "neutral", icon }: { children: ReactNode; tone?: "neutral" | "accent" | "caution" | "active"; icon?: ReactNode }) {
@@ -355,7 +358,7 @@ export function Modal({
             {title}
           </h2>
           {dismissable && (
-            <IconButton label="Close" size="sm" onClick={onClose}>
+            <IconButton label={i18n.t("common.close")} size="sm" onClick={onClose}>
               <X size={15} />
             </IconButton>
           )}

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight, Maximize2, ZoomIn, ZoomOut } from "lucide-react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import type { PreviewPayload } from "@/api/bridge";
@@ -24,6 +25,7 @@ function loadPdfJs() {
 
 /** Renders PDF pages with pdf.js (WebKit on macOS/Linux has no built-in PDF viewer inside a webview). */
 export function PdfPreview({ p, fullViewport = false }: { p: PdfPayload; fullViewport?: boolean }) {
+  const { t } = useTranslation();
   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [page, setPage] = useState(1);
@@ -151,7 +153,7 @@ export function PdfPreview({ p, fullViewport = false }: { p: PdfPayload; fullVie
         )}
       >
         {error ? (
-          <div className="self-center px-4 text-center text-[12.5px] text-muted">This PDF couldn't be rendered. It may be damaged; recovering it is still worth trying. ({error})</div>
+          <div className="self-center px-4 text-center text-[12.5px] text-muted">{t("detail.pdfRenderError", { error })}</div>
         ) : !doc ? (
           <div className="self-center text-muted">
             <Spinner />
@@ -160,22 +162,26 @@ export function PdfPreview({ p, fullViewport = false }: { p: PdfPayload; fullVie
         <canvas ref={canvasRef} className={doc && !error ? "block shrink-0 rounded-[2px] bg-white shadow-[0_1px_4px_rgba(0,0,0,0.25)]" : "hidden"} />
       </div>
       <div className="flex shrink-0 items-center gap-1 border-t border-line bg-sunken/60 px-1.5 py-1">
-        <IconButton size="sm" label="Previous page" disabled={page <= 1} onClick={() => setPage(page - 1)}>
-          <ChevronLeft size={14} />
+        <IconButton size="sm" label={t("detail.previousPage")} disabled={page <= 1} onClick={() => setPage(page - 1)}>
+          <ChevronLeft size={14} className="rtl:rotate-180" />
         </IconButton>
-        <span className="tnum font-mono text-[11px] text-muted">{pages ? `${page} / ${pages}` : "—"}</span>
-        <IconButton size="sm" label="Next page" disabled={page >= pages} onClick={() => setPage(page + 1)}>
-          <ChevronRight size={14} />
+        <span className="tnum font-mono text-[11px] text-muted" dir="ltr">
+          {pages ? `${page} / ${pages}` : "—"}
+        </span>
+        <IconButton size="sm" label={t("detail.nextPage")} disabled={page >= pages} onClick={() => setPage(page + 1)}>
+          <ChevronRight size={14} className="rtl:rotate-180" />
         </IconButton>
         <div className="flex-1" />
-        <span className="tnum w-10 text-right font-mono text-[11px] text-muted">{Math.round(zoom * 100)}%</span>
-        <IconButton size="sm" label="Zoom out" disabled={!doc || zoom <= 0.5} onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}>
+        <span className="tnum w-10 text-end font-mono text-[11px] text-muted" dir="ltr">
+          {Math.round(zoom * 100)}%
+        </span>
+        <IconButton size="sm" label={t("detail.zoomOut")} disabled={!doc || zoom <= 0.5} onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}>
           <ZoomOut size={14} />
         </IconButton>
-        <IconButton size="sm" label="Zoom in" disabled={!doc || zoom >= 3} onClick={() => setZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}>
+        <IconButton size="sm" label={t("detail.zoomIn")} disabled={!doc || zoom >= 3} onClick={() => setZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}>
           <ZoomIn size={14} />
         </IconButton>
-        <IconButton size="sm" label="Fit to width" disabled={!doc || zoom === 1} onClick={() => setZoom(1)}>
+        <IconButton size="sm" label={t("detail.fitToWidth")} disabled={!doc || zoom === 1} onClick={() => setZoom(1)}>
           <Maximize2 size={13} />
         </IconButton>
       </div>

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Pause, Play, Volume2, VolumeX } from "lucide-react";
 import type { PreviewPayload } from "@/api/bridge";
 import { IconButton, cx } from "@/components/ui";
+import i18n from "@/i18n";
 import { formatClock } from "@/lib/format";
 
 type VideoPayload = Extract<PreviewPayload, { kind: "video" }>;
@@ -59,7 +61,7 @@ function usePlayback(initialDuration: number, el: HTMLMediaElement | null, hasUr
     const onPlay = () => setPlaying(true);
     const onErr = () => {
       setPlaying(false);
-      setMediaError("This media file couldn't be played in preview. It may be damaged or use a codec your system doesn't play inline.");
+      setMediaError(i18n.t("detail.mediaPlayError"));
     };
     el.addEventListener("loadedmetadata", syncDuration);
     el.addEventListener("durationchange", syncDuration);
@@ -93,7 +95,7 @@ function usePlayback(initialDuration: number, el: HTMLMediaElement | null, hasUr
       if (next) {
         el.play().catch(() => {
           setPlaying(false);
-          setMediaError("Playback couldn't start — the file may be damaged or use an unsupported codec.");
+          setMediaError(i18n.t("detail.mediaStartError"));
         });
       } else {
         el.pause();
@@ -115,6 +117,7 @@ function usePlayback(initialDuration: number, el: HTMLMediaElement | null, hasUr
 }
 
 function Scrubber({ time, duration, damaged, onSeek, children }: { time: number; duration: number; damaged: Array<[number, number]>; onSeek: (t: number) => void; children?: React.ReactNode }) {
+  const { t } = useTranslation();
   const ref = useRef<HTMLDivElement>(null);
   const pct = duration > 0 ? Math.max(0, Math.min(100, (time / duration) * 100)) : 0;
   const seekFrom = (clientX: number) => {
@@ -128,7 +131,7 @@ function Scrubber({ time, duration, damaged, onSeek, children }: { time: number;
       ref={ref}
       role="slider"
       tabIndex={0}
-      aria-label="Seek"
+      aria-label={t("detail.seek")}
       aria-valuemin={0}
       aria-valuemax={Math.round(duration)}
       aria-valuenow={Math.round(time)}
@@ -143,11 +146,12 @@ function Scrubber({ time, duration, damaged, onSeek, children }: { time: number;
       }}
       onPointerMove={(e) => e.buttons === 1 && seekFrom(e.clientX)}
       className="relative h-full flex-1 cursor-pointer"
+      dir="ltr"
     >
       {children}
       {duration > 0 &&
         damaged.map(([a, b], i) => (
-          <div key={i} title="Overwritten" className="hatch-overwritten absolute inset-y-0 opacity-70" style={{ left: `${(a / duration) * 100}%`, width: `${((b - a) / duration) * 100}%` }} />
+          <div key={i} title={t("health.overwritten")} className="hatch-overwritten absolute inset-y-0 opacity-70" style={{ left: `${(a / duration) * 100}%`, width: `${((b - a) / duration) * 100}%` }} />
         ))}
       <div className="pointer-events-none absolute inset-y-0 w-0.5 -translate-x-1/2 rounded bg-accent" style={{ left: `${pct}%` }} />
     </div>
@@ -155,6 +159,7 @@ function Scrubber({ time, duration, damaged, onSeek, children }: { time: number;
 }
 
 export function VideoPreview({ p, fullViewport = false }: { p: VideoPayload; fullViewport?: boolean }) {
+  const { t } = useTranslation();
   const [el, setEl] = useState<HTMLVideoElement | null>(null);
   const { time, duration, playing, toggle, seek, muted, toggleMute, mediaError } = usePlayback(p.durationSec, el, !!p.url);
   const inDamage = p.damaged.some(([a, b]) => time >= a && time < b);
@@ -183,7 +188,7 @@ export function VideoPreview({ p, fullViewport = false }: { p: VideoPayload; ful
         )}
         {!mediaError && inDamage && (
           <div className="absolute inset-0 flex items-center justify-center bg-[repeating-linear-gradient(0deg,rgba(255,255,255,0.05)_0_2px,transparent_2px_6px)]">
-            <span className="rounded-[6px] bg-black/75 px-2.5 py-1 text-[12px] font-medium text-white">Overwritten segment</span>
+            <span className="rounded-[6px] bg-black/75 px-2.5 py-1 text-[12px] font-medium text-white">{t("detail.overwrittenSegment")}</span>
           </div>
         )}
         {!mediaError && !playing && !inDamage && (
@@ -194,8 +199,8 @@ export function VideoPreview({ p, fullViewport = false }: { p: VideoPayload; ful
           </div>
         )}
       </div>
-      <div className="flex h-9 items-center gap-2 bg-[#141518] px-2 text-white">
-        <IconButton size="sm" label={playing ? "Pause" : "Play"} disabled={!!mediaError} onClick={toggle} className="text-white/85 hover:bg-white/10 hover:text-white">
+      <div className="flex h-9 items-center gap-2 bg-[#141518] px-2 text-white" dir="ltr">
+        <IconButton size="sm" label={playing ? t("detail.pause") : t("detail.play")} disabled={!!mediaError} onClick={toggle} className="text-white/85 hover:bg-white/10 hover:text-white">
           {playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
         </IconButton>
         <span className="tnum w-[84px] font-mono text-[11px] text-white/75">
@@ -207,16 +212,19 @@ export function VideoPreview({ p, fullViewport = false }: { p: VideoPayload; ful
             <div className="absolute top-1/2 left-0 h-1 -translate-y-1/2 rounded-full bg-white/70" style={{ width: `${pct}%` }} />
           </Scrubber>
         </div>
-        <IconButton size="sm" label={muted ? "Unmute" : "Mute"} onClick={toggleMute} className="text-white/85 hover:bg-white/10 hover:text-white">
+        <IconButton size="sm" label={muted ? t("detail.unmute") : t("detail.mute")} onClick={toggleMute} className="text-white/85 hover:bg-white/10 hover:text-white">
           {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
         </IconButton>
       </div>
-      <div className="border-t border-white/10 bg-[#141518] px-3 py-1.5 font-mono text-[10.5px] text-white/55">{p.codec}</div>
+      <div className="border-t border-white/10 bg-[#141518] px-3 py-1.5 font-mono text-[10.5px] text-white/55" dir="ltr">
+        {p.codec}
+      </div>
     </div>
   );
 }
 
 export function AudioPreview({ p }: { p: AudioPayload }) {
+  const { t } = useTranslation();
   const [el, setEl] = useState<HTMLAudioElement | null>(null);
   const { time, duration, playing, toggle, seek, mediaError } = usePlayback(p.durationSec, el, !!p.url);
   const progress = duration > 0 ? Math.max(0, Math.min(1, time / duration)) : 0;
@@ -237,8 +245,8 @@ export function AudioPreview({ p }: { p: AudioPayload }) {
       {mediaError ? (
         <div className="bg-sunken/60 px-4 py-4 text-center text-[12px] text-muted">{mediaError}</div>
       ) : (
-        <div className="flex items-center gap-3 bg-sunken/60 px-3 py-3">
-          <button type="button" onClick={toggle} aria-label={playing ? "Pause" : "Play"} className="flex size-9 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg hover:bg-accent-hover">
+        <div className="flex items-center gap-3 bg-sunken/60 px-3 py-3" dir="ltr">
+          <button type="button" onClick={toggle} aria-label={playing ? t("detail.pause") : t("detail.play")} className="flex size-9 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg hover:bg-accent-hover">
             {playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" className="ml-0.5" />}
           </button>
           <div className="relative h-14 flex-1">
@@ -261,7 +269,7 @@ export function AudioPreview({ p }: { p: AudioPayload }) {
           </div>
         </div>
       )}
-      <div className="flex items-center justify-between border-t border-line px-3 py-1.5 font-mono text-[10.5px] text-subtle">
+      <div className="flex items-center justify-between border-t border-line px-3 py-1.5 font-mono text-[10.5px] text-subtle" dir="ltr">
         <span>{p.codec}</span>
         <span className="tnum">
           {formatClock(time)} / {duration > 0 ? formatClock(duration) : "—"}

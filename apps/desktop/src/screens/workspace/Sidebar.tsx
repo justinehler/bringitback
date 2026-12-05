@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 import { Archive, ChevronRight, Clapperboard, Copy, FileCode2, FileText, Files, Film, FolderSearch, History, Image as ImageIcon, Layers, Music2, ScanSearch, Trash2 } from "lucide-react";
 import { Checkbox, Spinner, cx } from "@/components/ui";
 import { EntryIcon } from "@/components/common";
@@ -14,6 +15,7 @@ const sameView = (a: SmartView | null, b: SmartView) => {
 };
 
 export function Sidebar() {
+  const { t } = useTranslation();
   const view = useApp((s) => s.view);
   const setView = useApp((s) => s.setView);
   const session = useApp((s) => s.session)!;
@@ -23,7 +25,7 @@ export function Sidebar() {
   const [carvedOpen, setCarvedOpen] = useState(false);
 
   const showCarved = session.mode === "deep" || counts.carved > 0;
-  const showCheckpoints = session.fs === "apfs" || session.fs === "btrfs" || counts.checkpoints > 0;
+  const showCheckpoints = session.fs === "apfs" || session.fs === "btrfs" || session.fs === "zfs" || counts.checkpoints > 0;
 
   // Automatically reveal Advanced if user navigates into an advanced view
   useEffect(() => {
@@ -37,24 +39,24 @@ export function Sidebar() {
   );
 
   return (
-    <aside className="flex w-[240px] shrink-0 flex-col border-r border-line bg-canvas max-[1200px]:w-[216px]">
+    <aside className="flex w-[240px] shrink-0 flex-col border-e border-line bg-canvas max-[1200px]:w-[216px]">
       <div className="scroll-quiet min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
-        <SectionLabel>Files</SectionLabel>
-        <nav className="flex flex-col gap-px" aria-label="Files">
-          {item({ kind: "deleted" }, <Trash2 size={15} />, "Deleted", counts.deleted)}
-          {item({ kind: "all" }, <Files size={15} />, "All files", counts.all)}
+        <SectionLabel>{t("sidebar.files")}</SectionLabel>
+        <nav className="flex flex-col gap-px" aria-label={t("sidebar.files")}>
+          {item({ kind: "deleted" }, <Trash2 size={15} />, t("sidebar.deleted"), counts.deleted)}
+          {item({ kind: "all" }, <Files size={15} />, t("sidebar.allFiles"), counts.all)}
         </nav>
 
-        <SectionLabel className="mt-3.5">By type</SectionLabel>
-        <nav className="flex flex-col gap-px" aria-label="By type">
-          {item({ kind: "category", category: "photo" }, <ImageIcon size={14} />, "Photos", counts.byCategory.photo)}
-          {item({ kind: "category", category: "video" }, <Film size={14} />, "Videos", counts.byCategory.video)}
-          {item({ kind: "category", category: "document" }, <FileText size={14} />, "Documents", counts.byCategory.document)}
-          {item({ kind: "category", category: "audio" }, <Music2 size={14} />, "Audio", counts.byCategory.audio)}
-          {counts.byCategory.archive > 0 && item({ kind: "category", category: "archive" }, <Archive size={14} />, "Archives", counts.byCategory.archive)}
+        <SectionLabel className="mt-3.5">{t("sidebar.byType")}</SectionLabel>
+        <nav className="flex flex-col gap-px" aria-label={t("sidebar.byType")}>
+          {item({ kind: "category", category: "photo" }, <ImageIcon size={14} />, t("sidebar.photos"), counts.byCategory.photo)}
+          {item({ kind: "category", category: "video" }, <Film size={14} />, t("sidebar.videos"), counts.byCategory.video)}
+          {item({ kind: "category", category: "document" }, <FileText size={14} />, t("sidebar.documents"), counts.byCategory.document)}
+          {item({ kind: "category", category: "audio" }, <Music2 size={14} />, t("sidebar.audio"), counts.byCategory.audio)}
+          {counts.byCategory.archive > 0 && item({ kind: "category", category: "archive" }, <Archive size={14} />, t("sidebar.archives"), counts.byCategory.archive)}
         </nav>
 
-        <SectionLabel className="mt-3.5">Folders</SectionLabel>
+        <SectionLabel className="mt-3.5">{t("sidebar.folders")}</SectionLabel>
         <FolderTree />
       </div>
 
@@ -62,11 +64,11 @@ export function Sidebar() {
         <button
           type="button"
           onClick={() => setAdvancedOpen(!advancedOpen)}
-          className="flex h-7 w-full items-center gap-1.5 rounded-[7px] px-2 text-left text-[11.5px] font-semibold text-subtle transition-colors hover:bg-hover hover:text-muted"
+          className="flex h-7 w-full items-center gap-1.5 rounded-[7px] px-2 text-start text-[11.5px] font-semibold text-subtle transition-colors hover:bg-hover hover:text-muted"
           aria-expanded={advancedOpen}
         >
-          <ChevronRight size={12} className={cx("transition-transform", advancedOpen && "rotate-90")} />
-          <span className="flex-1">Advanced</span>
+          <ChevronRight size={12} className={cx("transition-transform", advancedOpen ? "rotate-90" : "rtl:rotate-180")} />
+          <span className="flex-1">{t("sidebar.advanced")}</span>
           {!advancedOpen && counts.carved + counts.checkpoints + counts.lost > 0 && (
             <span className="tnum font-mono text-[10.5px] font-normal text-subtle/80">
               {formatCount(counts.carved + counts.checkpoints + counts.lost)}
@@ -75,45 +77,45 @@ export function Sidebar() {
         </button>
 
         {advancedOpen && (
-          <nav className="scroll-quiet mt-1 flex max-h-[45vh] flex-col gap-px overflow-y-auto" aria-label="Advanced views">
+          <nav className="scroll-quiet mt-1 flex max-h-[45vh] flex-col gap-px overflow-y-auto" aria-label={t("sidebar.advancedViews")}>
             {showCarved && (
               <>
                 <NavItem
                   active={sameView(view, { kind: "carved", category: null })}
                   onClick={() => setView({ kind: "carved", category: null })}
                   icon={<Layers size={14} />}
-                  label="Raw carved"
+                  label={t("sidebar.rawCarved")}
                   count={counts.carved}
                   trailing={
                     counts.carved > 0 ? (
                       <span
                         role="button"
                         tabIndex={-1}
-                        aria-label={carvedOpen ? "Collapse" : "Expand"}
+                        aria-label={carvedOpen ? t("sidebar.collapse") : t("sidebar.expand")}
                         onClick={(e) => {
                           e.stopPropagation();
                           setCarvedOpen(!carvedOpen);
                         }}
-                        className="-mr-1 ml-0.5 rounded p-0.5 text-subtle hover:bg-hover hover:text-fg"
+                        className="-me-1 ms-0.5 rounded p-0.5 text-subtle hover:bg-hover hover:text-fg"
                       >
-                        <ChevronRight size={12} className={cx("transition-transform", carvedOpen && "rotate-90")} />
+                        <ChevronRight size={12} className={cx("transition-transform", carvedOpen ? "rotate-90" : "rtl:rotate-180")} />
                       </span>
                     ) : undefined
                   }
                 />
                 {carvedOpen && (
                   <>
-                    {item({ kind: "carved", category: "photo" }, <ImageIcon size={13} />, "Photos", counts.carvedBy.photo, true)}
-                    {item({ kind: "carved", category: "video" }, <Film size={13} />, "Videos", counts.carvedBy.video, true)}
-                    {item({ kind: "carved", category: "document" }, <FileText size={13} />, "Documents", counts.carvedBy.document, true)}
-                    {item({ kind: "carved", category: "archive" }, <Archive size={13} />, "Archives", counts.carvedBy.archive, true)}
-                    {item({ kind: "carved", category: "audio" }, <Music2 size={13} />, "Audio", counts.carvedBy.audio, true)}
+                    {item({ kind: "carved", category: "photo" }, <ImageIcon size={13} />, t("sidebar.photos"), counts.carvedBy.photo, true)}
+                    {item({ kind: "carved", category: "video" }, <Film size={13} />, t("sidebar.videos"), counts.carvedBy.video, true)}
+                    {item({ kind: "carved", category: "document" }, <FileText size={13} />, t("sidebar.documents"), counts.carvedBy.document, true)}
+                    {item({ kind: "carved", category: "archive" }, <Archive size={13} />, t("sidebar.archives"), counts.carvedBy.archive, true)}
+                    {item({ kind: "carved", category: "audio" }, <Music2 size={13} />, t("sidebar.audio"), counts.carvedBy.audio, true)}
                   </>
                 )}
               </>
             )}
-            {showCheckpoints && item({ kind: "checkpoints" }, <History size={14} />, "Checkpoints", counts.checkpoints)}
-            {item({ kind: "lost" }, <FolderSearch size={14} />, "Lost folders", counts.lost)}
+            {showCheckpoints && item({ kind: "checkpoints" }, <History size={14} />, t("sidebar.checkpoints"), counts.checkpoints)}
+            {item({ kind: "lost" }, <FolderSearch size={14} />, t("sidebar.lostFolders"), counts.lost)}
             <div className="mx-2 my-1.5 h-px bg-line" role="separator" />
             <PowerTools />
           </nav>
@@ -125,6 +127,7 @@ export function Sidebar() {
 
 /** Compact links to the workspace power tools (duplicates, raw search, video rebuild, custom rules). */
 function PowerTools() {
+  const { t } = useTranslation();
   const groups = useApp((s) => s.duplicateGroups);
   const scanning = useApp((s) => s.duplicateScanning);
   const progress = useApp((s) => s.duplicateProgress);
@@ -136,19 +139,19 @@ function PowerTools() {
   const scanned = groups.length > 0;
 
   const dupTitle = scanning
-    ? "Looking for identical files…"
+    ? t("sidebar.duplicatesLooking")
     : scanned
       ? fold
-        ? `${formatCount(dup.extraCount)} extra copies hidden. Click to show them again.`
-        : `${formatCount(dup.extraCount)} extra copies found. Click to fold them so only the best copy shows.`
-      : "Find files that are exact copies of each other";
+        ? t("sidebar.duplicatesHiddenTooltip", { count: formatCount(dup.extraCount) })
+        : t("sidebar.duplicatesFoundTooltip", { count: formatCount(dup.extraCount) })
+      : t("sidebar.duplicatesScanTooltip");
   const pct = progress && progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : null;
 
   return (
     <>
       <ToolLink
         icon={<Copy size={14} />}
-        label={fold && scanned ? "Duplicates folded" : "Duplicates"}
+        label={fold && scanned ? t("sidebar.duplicatesFolded") : t("sidebar.duplicates")}
         title={dupTitle}
         active={fold && scanned}
         disabled={scanning}
@@ -160,17 +163,17 @@ function PowerTools() {
               <Spinner size={11} />
             </span>
           ) : scanned ? (
-            <span className="tnum font-mono text-[11px] text-subtle" title={`${formatCount(groups.length)} groups of identical files`}>
+            <span className="tnum font-mono text-[11px] text-subtle" title={t("sidebar.duplicateGroupsTooltip", { count: formatCount(groups.length) })}>
               {formatCount(groups.length)}
             </span>
           ) : (
-            <span className="text-[10.5px] text-subtle/80">Scan</span>
+            <span className="text-[10.5px] text-subtle/80">{t("sidebar.scanAction")}</span>
           )
         }
       />
-      <ToolLink icon={<ScanSearch size={14} />} label="Raw search" title="Search the drive's raw bytes for text or a hex pattern" onClick={() => openTool("raw-search")} />
-      <ToolLink icon={<Clapperboard size={14} />} label="Video rebuild" title="Rebuild fragmented camera videos (GoPro, Sony, DJI, Canon)" onClick={() => openTool("video-rebuild")} />
-      <ToolLink icon={<FileCode2 size={14} />} label="Custom rules" title="Teach the deep scan file formats it doesn't know" onClick={() => openTool("custom-rules")} />
+      <ToolLink icon={<ScanSearch size={14} />} label={t("sidebar.rawSearch")} title={t("sidebar.rawSearchTooltip")} onClick={() => openTool("raw-search")} />
+      <ToolLink icon={<Clapperboard size={14} />} label={t("sidebar.videoRebuild")} title={t("sidebar.videoRebuildTooltip")} onClick={() => openTool("video-rebuild")} />
+      <ToolLink icon={<FileCode2 size={14} />} label={t("sidebar.customRules")} title={t("sidebar.customRulesTooltip")} onClick={() => openTool("custom-rules")} />
     </>
   );
 }
@@ -200,7 +203,7 @@ function ToolLink({
       disabled={disabled}
       aria-pressed={active}
       className={cx(
-        "flex h-[26px] w-full items-center gap-2 rounded-[7px] pr-2 pl-2 text-left text-[12.5px] transition-colors disabled:cursor-default",
+        "flex h-[26px] w-full items-center gap-2 rounded-[7px] px-2 text-start text-[12.5px] transition-colors disabled:cursor-default",
         active ? "bg-accent-soft text-fg" : "text-muted hover:bg-hover hover:text-fg disabled:hover:bg-transparent",
       )}
     >
@@ -222,8 +225,8 @@ function NavItem({ active, onClick, icon, label, count, indent, trailing }: { ac
       onClick={onClick}
       aria-current={active ? "page" : undefined}
       className={cx(
-        "flex h-7 w-full items-center gap-2 rounded-[7px] pr-2 text-left text-[13px] transition-colors",
-        indent ? "pl-7" : "pl-2",
+        "flex h-7 w-full items-center gap-2 rounded-[7px] pe-2 text-start text-[13px] transition-colors",
+        indent ? "ps-7" : "ps-2",
         active ? "bg-accent-soft font-medium text-fg" : "text-muted hover:bg-hover hover:text-fg",
       )}
     >
@@ -239,6 +242,7 @@ const MAX_TREE_DEPTH = 64;
 const SUBFOLDER_PAGE_SIZE = 200;
 
 function FolderTree() {
+  const { t } = useTranslation();
   const entries = useApp((s) => s.entries);
   const children = useApp((s) => s.children);
   const folderId = useApp((s) => s.folderId);
@@ -275,10 +279,10 @@ function FolderTree() {
     return next;
   }, [folderId, entries, rev]);
 
-  if (!root) return <div className="px-2 py-1.5 text-[12px] text-subtle">Scanning folders…</div>;
+  if (!root) return <div className="px-2 py-1.5 text-[12px] text-subtle">{t("sidebar.scanningFolders")}</div>;
   return (
-    <div role="tree" aria-label="Folders" className="flex flex-col gap-px">
-      <TreeNode id={root.id} depth={0} totals={totals} selected={selected} activeAncestors={activeAncestors} label="Root" defaultOpen />
+    <div role="tree" aria-label={t("sidebar.folders")} className="flex flex-col gap-px">
+      <TreeNode id={root.id} depth={0} totals={totals} selected={selected} activeAncestors={activeAncestors} label={t("sidebar.root")} defaultOpen />
     </div>
   );
 }
@@ -300,6 +304,7 @@ const TreeNode = memo(function TreeNode({
   label?: string;
   defaultOpen?: boolean;
 }) {
+  const { t } = useTranslation();
   const entry = useApp((s) => s.entries.get(id));
   const children = useApp((s) => s.children);
   const entries = useApp((s) => s.entries);
@@ -337,30 +342,30 @@ const TreeNode = memo(function TreeNode({
     <div role="treeitem" aria-expanded={subfolders.length ? open : undefined} aria-selected={active}>
       <div
         onClick={() => openFolder(id)}
-        className={cx("group flex h-7 cursor-default items-center gap-1.5 rounded-[7px] pr-2 text-[13px] transition-colors", active ? "bg-accent-soft text-fg" : "text-muted hover:bg-hover hover:text-fg")}
-        style={{ paddingLeft: 4 + Math.min(depth, 16) * 14 }}
+        className={cx("group flex h-7 cursor-default items-center gap-1.5 rounded-[7px] pe-2 text-[13px] transition-colors", active ? "bg-accent-soft text-fg" : "text-muted hover:bg-hover hover:text-fg")}
+        style={{ paddingInlineStart: 4 + Math.min(depth, 16) * 14 }}
       >
         <button
           type="button"
           tabIndex={-1}
-          aria-label={open ? "Collapse folder" : "Expand folder"}
+          aria-label={open ? t("sidebar.collapseFolder") : t("sidebar.expandFolder")}
           onClick={(e) => {
             e.stopPropagation();
             setOpen(!open);
           }}
           className={cx("flex size-4 shrink-0 items-center justify-center rounded text-subtle hover:text-fg", !subfolders.length && "invisible")}
         >
-          <ChevronRight size={12} className={cx("transition-transform", open && "rotate-90")} />
+          <ChevronRight size={12} className={cx("transition-transform", open ? "rotate-90" : "rtl:rotate-180")} />
         </button>
         <Checkbox
-          label={`Select everything in ${label ?? entry.name}`}
+          label={t("sidebar.selectEverythingIn", { name: label ?? entry.name })}
           checked={total > 0 && sel === total}
           indeterminate={sel > 0 && sel < total}
           disabled={total === 0}
           onChange={(v) => toggleSelect(descendantFiles(children, entries, id), v)}
         />
         <EntryIcon entry={entry} size={14} open={active} />
-        <span className={cx("min-w-0 flex-1 truncate", entry.deleted && "text-muted italic")} title={entry.deleted ? `${entry.name} (deleted)` : entry.name}>
+        <span className={cx("min-w-0 flex-1 truncate", entry.deleted && "text-muted italic")} dir="auto" title={entry.deleted ? t("sidebar.deletedSuffix", { name: entry.name }) : entry.name}>
           {label ?? entry.name}
         </span>
         <span className="tnum font-mono text-[10.5px] text-subtle">{total > 0 ? formatCount(total) : ""}</span>
@@ -373,10 +378,10 @@ const TreeNode = memo(function TreeNode({
         <button
           type="button"
           onClick={() => setVisibleLimit((l) => l + SUBFOLDER_PAGE_SIZE)}
-          className="flex h-6 w-full items-center rounded-[6px] text-left text-[11.5px] text-subtle hover:bg-hover hover:text-fg"
-          style={{ paddingLeft: 26 + Math.min(depth + 1, 16) * 14 }}
+          className="flex h-6 w-full items-center rounded-[6px] text-start text-[11.5px] text-subtle hover:bg-hover hover:text-fg"
+          style={{ paddingInlineStart: 26 + Math.min(depth + 1, 16) * 14 }}
         >
-          Show {formatCount(Math.min(hiddenCount, SUBFOLDER_PAGE_SIZE))} more ({formatCount(hiddenCount)} remaining)
+          {t("common.showMoreRemaining", { shown: formatCount(Math.min(hiddenCount, SUBFOLDER_PAGE_SIZE)), remaining: formatCount(hiddenCount) })}
         </button>
       )}
     </div>

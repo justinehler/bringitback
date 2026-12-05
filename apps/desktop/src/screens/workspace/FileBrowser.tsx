@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { useTranslation } from "react-i18next";
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, EyeOff, FilterX, Pause, Play, RefreshCw, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { bridge, type EntrySource, type FsEntry } from "@/api/bridge";
 import { Button, Checkbox, HealthBadge, ProgressBar, Spinner, Switch, cx, hasOpenModal } from "@/components/ui";
 import { EntryIcon, Thumb } from "@/components/common";
+import i18n from "@/i18n";
 import { formatBytes, formatClock, formatCount, formatDate } from "@/lib/format";
 import { modKey } from "@/lib/platform";
 import {
@@ -33,51 +35,51 @@ import { CheckpointBar } from "./CheckpointBar";
 export function sourceLabel(s: EntrySource): string {
   switch (s.tier) {
     case "live":
-      return "File system";
+      return i18n.t("source.live");
     case "deletedRecord":
-      return "Deleted record";
+      return i18n.t("source.deletedRecord");
     case "checkpoint":
-      return `Checkpoint ${s.xid.toLocaleString("en-US")}`;
+      return i18n.t("source.checkpoint", { xid: formatCount(s.xid) });
     case "snapshot":
-      return "Snapshot";
+      return i18n.t("source.snapshot");
     case "orphan":
-      return "Lost folder";
+      return i18n.t("source.orphan");
     case "carved":
-      return `Carved (${s.confidence})`;
+      return i18n.t("source.carved", { confidence: s.confidence });
   }
 }
 
-const VIEW_TITLE: Record<string, string> = {
-  all: "All files",
-  deleted: "Deleted files",
-  checkpoints: "Checkpoints & snapshots",
-  lost: "Lost folders",
+const VIEW_TITLE_KEY: Record<string, string> = {
+  all: "browser.viewAll",
+  deleted: "browser.viewDeleted",
+  checkpoints: "browser.viewCheckpoints",
+  lost: "browser.viewLost",
 };
-const CATEGORY_TITLE: Record<string, string> = {
-  photo: "Photos",
-  video: "Videos",
-  document: "Documents",
-  audio: "Audio",
-  archive: "Archives",
+const CATEGORY_TITLE_KEY: Record<string, string> = {
+  photo: "sidebar.photos",
+  video: "sidebar.videos",
+  document: "sidebar.documents",
+  audio: "sidebar.audio",
+  archive: "sidebar.archives",
 };
-const CARVED_TITLE: Record<string, string> = {
-  photo: "Raw carved · Photos",
-  video: "Raw carved · Videos",
-  document: "Raw carved · Documents",
-  archive: "Raw carved · Archives",
-  audio: "Raw carved · Audio",
+const CARVED_TITLE_KEY: Record<string, string> = {
+  photo: "browser.carvedPhotos",
+  video: "browser.carvedVideos",
+  document: "browser.carvedDocuments",
+  archive: "browser.carvedArchives",
+  audio: "browser.carvedAudio",
 };
 
-const DATE_OPTIONS: Array<{ value: DateRangeFilter; label: string }> = [
-  { value: "all", label: "Any date" },
-  { value: "24h", label: "Last 24 hours" },
-  { value: "7d", label: "Last 7 days" },
-  { value: "30d", label: "Last 30 days" },
-  { value: "1y", label: "Last year" },
+const DATE_OPTION_KEYS: Array<{ value: DateRangeFilter; key: string }> = [
+  { value: "all", key: "browser.anyDate" },
+  { value: "24h", key: "browser.last24h" },
+  { value: "7d", key: "browser.last7d" },
+  { value: "30d", key: "browser.last30d" },
+  { value: "1y", key: "browser.last1y" },
 ];
 
 const SIZE_OPTIONS: Array<{ value: SizeFilter; label: string }> = [
-  { value: "all", label: "Any size" },
+  { value: "all", label: "all" },
   { value: "lt1m", label: "< 1 MB" },
   { value: "gt1m", label: "> 1 MB" },
   { value: "gt10m", label: "> 10 MB" },
@@ -86,14 +88,22 @@ const SIZE_OPTIONS: Array<{ value: SizeFilter; label: string }> = [
   { value: "gt1g", label: "> 1 GB" },
 ];
 
-const TYPE_LABEL: Record<Exclude<TypeFilter, "all">, string> = {
-  photo: "Photos",
-  video: "Videos",
-  audio: "Audio",
-  docs: "Documents & archives",
+const TYPE_LABEL_KEY: Record<Exclude<TypeFilter, "all">, string> = {
+  photo: "sidebar.photos",
+  video: "sidebar.videos",
+  audio: "sidebar.audio",
+  docs: "browser.typeDocs",
+};
+
+const BUILTIN_PRESET_I18N: Record<string, { name: string; desc: string }> = {
+  "builtin:deleted-photos": { name: "browser.presetDeletedPhotos", desc: "browser.presetDeletedPhotosDesc" },
+  "builtin:recent-deleted": { name: "browser.presetRecentDeleted", desc: "browser.presetRecentDeletedDesc" },
+  "builtin:large-videos": { name: "browser.presetLargeVideos", desc: "browser.presetLargeVideosDesc" },
+  "builtin:docs-archives": { name: "browser.presetDocsArchives", desc: "browser.presetDocsArchivesDesc" },
 };
 
 export function FileBrowser() {
+  const { t } = useTranslation();
   const { listing, frozen, pendingNewCount } = useFrozenListing();
   const layout = useApp((s) => s.layout);
   const view = useApp((s) => s.view);
@@ -101,7 +111,7 @@ export function FileBrowser() {
   const showCheckpointBar = session.checkpoints.length > 0 && (view?.kind === "checkpoints" || session.activeCheckpoint !== null);
 
   return (
-    <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label="Files">
+    <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label={t("sidebar.files")}>
       <UnifiedBrowserBar frozen={frozen} pendingNewCount={pendingNewCount} />
       <DuplicateBanner />
       {showCheckpointBar && <CheckpointBar />}
@@ -112,6 +122,7 @@ export function FileBrowser() {
 }
 
 function ScanFreezeControls({ frozen, pendingNewCount }: { frozen: boolean; pendingNewCount: number }) {
+  const { t } = useTranslation();
   const pauseListing = useApp((s) => s.pauseListing);
   const resumeListing = useApp((s) => s.resumeListing);
   const refreshFrozenListing = useApp((s) => s.refreshFrozenListing);
@@ -121,12 +132,12 @@ function ScanFreezeControls({ frozen, pendingNewCount }: { frozen: boolean; pend
       <button
         type="button"
         onClick={pauseListing}
-        title="List is updating live — click to pause updates while browsing"
-        aria-label="Pause live list updates"
+        title={t("browser.liveTooltip")}
+        aria-label={t("browser.liveTooltip")}
         className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border border-line bg-sunken px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-line-strong hover:text-fg"
       >
         <span className="anim-pulse size-1.5 shrink-0 rounded-full bg-intact" aria-hidden />
-        <span>Live</span>
+        <span>{t("browser.live")}</span>
         <Pause size={10} className="text-subtle" />
       </button>
     );
@@ -136,29 +147,27 @@ function ScanFreezeControls({ frozen, pendingNewCount }: { frozen: boolean; pend
     return (
       <div
         role="group"
-        aria-label="List updates paused"
+        aria-label={t("browser.listPaused")}
         className="inline-flex h-7 shrink-0 items-center overflow-hidden rounded-[7px] border border-accent/45 bg-accent-soft text-[11.5px]"
       >
         <button
           type="button"
           onClick={refreshFrozenListing}
-          title="Load newly discovered files into the list while keeping your scroll position"
+          title={t("browser.newFilesRefreshTooltip", { count: pendingNewCount })}
           className="inline-flex h-full items-center gap-1.5 px-2 font-medium text-fg transition-colors hover:bg-accent/15"
         >
           <RefreshCw size={11} className="shrink-0 text-accent" />
-          <span className="tnum">+{formatCount(pendingNewCount)} new</span>
-          <span className="text-subtle">·</span>
-          <span className="text-accent">Refresh</span>
+          <span className="tnum">{t("browser.newFilesRefresh", { count: pendingNewCount })}</span>
         </button>
         <div className="h-3.5 w-px bg-accent/25" />
         <button
           type="button"
           onClick={resumeListing}
-          title="Resume live list updates"
+          title={t("browser.resumeLiveTooltip")}
           className="inline-flex h-full items-center gap-1 px-2 text-muted transition-colors hover:bg-accent/15 hover:text-fg"
         >
           <Play size={10} fill="currentColor" />
-          <span>Live</span>
+          <span>{t("browser.live")}</span>
         </button>
       </div>
     );
@@ -167,27 +176,28 @@ function ScanFreezeControls({ frozen, pendingNewCount }: { frozen: boolean; pend
   return (
     <div
       role="group"
-      aria-label="List updates paused"
+      aria-label={t("browser.listPaused")}
       className="inline-flex h-7 shrink-0 items-center overflow-hidden rounded-[7px] border border-line-strong bg-sunken text-[11.5px]"
     >
       <span className="inline-flex items-center gap-1.5 px-2 text-muted">
         <Pause size={10} className="shrink-0 text-subtle" />
-        <span>List paused</span>
+        <span>{t("browser.listPaused")}</span>
       </span>
       <div className="h-3.5 w-px bg-line" />
       <button
         type="button"
         onClick={resumeListing}
-        title="Resume live list updates"
+        title={t("browser.resumeLiveTooltip")}
         className="inline-flex h-full items-center gap-1 px-2 font-medium text-accent transition-colors hover:bg-hover"
       >
-        <span>Resume live</span>
+        <span>{t("browser.resumeLive")}</span>
       </button>
     </div>
   );
 }
 
 function UnifiedBrowserBar({ frozen, pendingNewCount }: { frozen: boolean; pendingNewCount: number }) {
+  const { t } = useTranslation();
   const filters = useApp((s) => s.filters);
   const setFilters = useApp((s) => s.setFilters);
   const autoFreezeListing = useApp((s) => s.autoFreezeListing);
@@ -207,8 +217,8 @@ function UnifiedBrowserBar({ frozen, pendingNewCount }: { frozen: boolean; pendi
   // Debounce search typing so filtering 500k+ entries doesn't run on every keystroke.
   useEffect(() => {
     if (draftText === filters.text) return;
-    const t = setTimeout(() => setFilters({ text: draftText }), 180);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setFilters({ text: draftText }), 180);
+    return () => clearTimeout(timer);
   }, [draftText, filters.text, setFilters]);
 
   useEffect(() => {
@@ -230,9 +240,21 @@ function UnifiedBrowserBar({ frozen, pendingNewCount }: { frozen: boolean; pendi
   };
   const deletedBasis = filters.dateBasis === "deleted";
 
+  const dateOptions = DATE_OPTION_KEYS.map((o) => {
+    const label = t(o.key);
+    return {
+      value: o.value,
+      label: deletedBasis && o.value !== "all" ? t("browser.deletedPrefix", { label }) : label,
+    };
+  });
+  const sizeOptions = SIZE_OPTIONS.map((o) => ({
+    value: o.value,
+    label: o.value === "all" ? t("browser.anySize") : o.label,
+  }));
+
   return (
     <div className="flex min-h-[42px] shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line px-3 py-1.5">
-      <div className="mr-auto flex min-w-[110px] items-center gap-2">
+      <div className="me-auto flex min-w-[110px] items-center gap-2">
         <Breadcrumb />
         {sessionState === "running" && <ScanFreezeControls frozen={frozen} pendingNewCount={pendingNewCount} />}
       </div>
@@ -248,36 +270,36 @@ function UnifiedBrowserBar({ frozen, pendingNewCount }: { frozen: boolean; pendi
               if (e.target.value.trim()) autoFreezeListing();
             }}
             onKeyDown={(e) => e.key === "Escape" && (setDraftText(""), setFilters({ text: "" }), e.currentTarget.blur())}
-            placeholder="Search files…"
-            aria-label="Search files"
+            placeholder={t("browser.searchPlaceholder")}
+            aria-label={t("browser.searchAria")}
             className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:text-subtle"
           />
         </label>
 
         <FilterSelect
-          ariaLabel={deletedBasis ? "Deleted date" : "Modified date"}
+          ariaLabel={deletedBasis ? t("browser.deletedDate") : t("browser.modifiedDate")}
           value={filters.dateRange}
           active={filters.dateRange !== "all"}
           onChange={(v) => setFilters({ dateRange: v as DateRangeFilter, dateBasis: v === "all" ? "modified" : filters.dateBasis })}
-          options={deletedBasis ? DATE_OPTIONS.map((o) => (o.value === "all" ? o : { ...o, label: `Deleted · ${o.label.replace("Last", "last")}` })) : DATE_OPTIONS}
+          options={dateOptions}
         />
 
         <FilterSelect
-          ariaLabel="File size"
+          ariaLabel={t("browser.fileSize")}
           value={filters.sizeRange}
           active={filters.sizeRange !== "all"}
           onChange={(v) => setFilters({ sizeRange: v as SizeFilter })}
-          options={SIZE_OPTIONS}
+          options={sizeOptions}
         />
 
         <FilterSelect
-          ariaLabel="File extension"
+          ariaLabel={t("browser.fileExtension")}
           value={filters.ext}
           active={filters.ext !== "all"}
           onChange={(v) => setFilters({ ext: v })}
           options={[
-            { value: "all", label: "All formats" },
-            ...exts.map((x) => ({ value: x.ext, label: `.${x.ext.toUpperCase()} (${x.count})` })),
+            { value: "all", label: t("browser.allFormats") },
+            ...exts.map((x) => ({ value: x.ext, label: `.${x.ext.toUpperCase()} (${formatCount(x.count)})` })),
             ...(filters.ext !== "all" && !exts.some((x) => x.ext === filters.ext)
               ? [{ value: filters.ext, label: `.${filters.ext.toUpperCase()}` }]
               : []),
@@ -287,19 +309,19 @@ function UnifiedBrowserBar({ frozen, pendingNewCount }: { frozen: boolean; pendi
         {!inDeletedView && (
           <Chip active={filters.deletedOnly} onClick={() => setFilters({ deletedOnly: !filters.deletedOnly })}>
             <Trash2 size={12} />
-            Deleted
+            {t("browser.deletedChip")}
           </Chip>
         )}
 
-        <Chip active={filters.hideOverwritten} onClick={() => setFilters({ hideOverwritten: !filters.hideOverwritten })} title="Hide overwritten files">
+        <Chip active={filters.hideOverwritten} onClick={() => setFilters({ hideOverwritten: !filters.hideOverwritten })} title={t("browser.hideDeadTooltip")}>
           <EyeOff size={12} />
-          Hide dead
+          {t("browser.hideDeadChip")}
         </Chip>
 
         {filters.typeFilter !== "all" && (
-          <Chip active onClick={() => setFilters({ typeFilter: "all" })} title="Show every file type">
-            {TYPE_LABEL[filters.typeFilter]}
-            <X size={11} className="-mr-0.5 text-subtle" />
+          <Chip active onClick={() => setFilters({ typeFilter: "all" })} title={t("browser.showEveryTypeTooltip")}>
+            {t(TYPE_LABEL_KEY[filters.typeFilter])}
+            <X size={11} className="-me-0.5 text-subtle" />
           </Chip>
         )}
 
@@ -307,7 +329,7 @@ function UnifiedBrowserBar({ frozen, pendingNewCount }: { frozen: boolean; pendi
 
         {active && (
           <Button size="sm" variant="ghost" icon={<FilterX size={13} />} onClick={clearAll}>
-            Clear
+            {t("common.clear")}
           </Button>
         )}
       </div>
@@ -348,6 +370,7 @@ function FilterSelect({
 }
 
 function Breadcrumb() {
+  const { t } = useTranslation();
   const folderId = useApp((s) => s.folderId);
   const view = useApp((s) => s.view);
   const entries = useApp((s) => s.entries);
@@ -360,23 +383,23 @@ function Breadcrumb() {
     const title =
       view?.kind === "carved"
         ? view.category
-          ? CARVED_TITLE[view.category]
-          : "Raw carved"
+          ? t(CARVED_TITLE_KEY[view.category]!)
+          : t("sidebar.rawCarved")
         : view?.kind === "category"
-          ? CATEGORY_TITLE[view.category]
-          : VIEW_TITLE[view?.kind ?? "all"];
+          ? t(CATEGORY_TITLE_KEY[view.category]!)
+          : t(VIEW_TITLE_KEY[view?.kind ?? "all"]!);
     return <h2 className="truncate text-[13.5px] font-semibold">{title}</h2>;
   }
   const { lost } = roots(entries, children);
   const crumbs = pathOf(entries, folderId);
   return (
-    <nav aria-label="Folder path" className="flex min-w-0 items-center gap-0.5 text-[13px]">
+    <nav aria-label={t("browser.folderPathAria")} className="flex min-w-0 items-center gap-0.5 text-[13px]">
       {crumbs.map((c, i) => {
         const last = i === crumbs.length - 1;
-        const name = c.parentId === null ? (c.id === lost?.id ? "Lost folders" : "Root") : c.name;
+        const name = c.parentId === null ? (c.id === lost?.id ? t("sidebar.lostFolders") : t("sidebar.root")) : c.name;
         return (
           <span key={c.id} className="flex min-w-0 items-center gap-0.5">
-            {i > 0 && <ChevronRight size={13} className="shrink-0 text-subtle" />}
+            {i > 0 && <ChevronRight size={13} className="shrink-0 text-subtle rtl:rotate-180" />}
             <button
               type="button"
               disabled={last}
@@ -412,6 +435,7 @@ function Chip({ active, onClick, title, children }: { active: boolean; onClick: 
 /* -------------------------------- presets -------------------------------- */
 
 function PresetsMenu() {
+  const { t } = useTranslation();
   const filters = useApp((s) => s.filters);
   const setFilters = useApp((s) => s.setFilters);
   const custom = useApp((s) => s.filterPresets);
@@ -425,6 +449,15 @@ function PresetsMenu() {
   const rootRef = useRef<HTMLDivElement>(null);
 
   const activePreset = useMemo(() => [...BUILTIN_PRESETS, ...custom].find((p) => filtersActive(filters) && presetMatches(p, filters)) ?? null, [custom, filters]);
+
+  const presetLabel = (p: FilterPreset) => {
+    const keys = BUILTIN_PRESET_I18N[p.id];
+    return keys ? t(keys.name) : p.name;
+  };
+  const presetDesc = (p: FilterPreset) => {
+    const keys = BUILTIN_PRESET_I18N[p.id];
+    return keys ? t(keys.desc) : p.description;
+  };
 
   useEffect(() => {
     if (!open) {
@@ -458,7 +491,7 @@ function PresetsMenu() {
   const save = () => {
     const p = savePreset(name);
     if (!p) return;
-    toast(`Saved “${p.name}”`, "success");
+    toast(t("browser.savedPresetToast", { name: p.name }), "success");
     setNaming(false);
     setName("");
   };
@@ -472,33 +505,33 @@ function PresetsMenu() {
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
-        title="One-click filter presets"
+        title={t("browser.presetsTooltip")}
         className={cx(
           "inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-[7px] border px-2 text-[12px] transition-colors",
           activePreset || filters.hideSystemFiles ? "border-accent/50 bg-accent-soft text-fg" : "border-line text-muted hover:border-line-strong hover:text-fg",
         )}
       >
         <SlidersHorizontal size={12} className="shrink-0" />
-        <span className="truncate">{activePreset ? activePreset.name : "Presets"}</span>
-        {filters.hideSystemFiles && !activePreset && <span className="size-1.5 shrink-0 rounded-full bg-accent" aria-label="System files hidden" />}
+        <span className="truncate">{activePreset ? presetLabel(activePreset) : t("browser.presets")}</span>
+        {filters.hideSystemFiles && !activePreset && <span className="size-1.5 shrink-0 rounded-full bg-accent" aria-label={t("browser.systemFilesHiddenAria")} />}
         <ChevronDown size={11} className="shrink-0 text-subtle" />
       </button>
 
       {open && (
-        <div role="dialog" aria-label="Filter presets" className="anim-pop absolute top-[calc(100%+6px)] right-0 z-40 w-[290px] overflow-hidden rounded-[10px] border border-line-strong bg-raised shadow-pop">
-          <div className="px-3 pt-2.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-subtle">Quick presets</div>
+        <div role="dialog" aria-label={t("browser.presetsDialogAria")} className="anim-pop absolute top-[calc(100%+6px)] end-0 z-40 w-[290px] overflow-hidden rounded-[10px] border border-line-strong bg-raised shadow-pop">
+          <div className="px-3 pt-2.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-subtle">{t("browser.quickPresets")}</div>
           <div className="flex flex-col px-1.5 pb-1.5">
             {BUILTIN_PRESETS.map((p) => (
-              <PresetRow key={p.id} preset={p} active={activePreset?.id === p.id} onChoose={() => choose(p)} />
+              <PresetRow key={p.id} name={presetLabel(p)} description={presetDesc(p)} active={activePreset?.id === p.id} onChoose={() => choose(p)} />
             ))}
           </div>
 
           {custom.length > 0 && (
             <>
-              <div className="border-t border-line px-3 pt-2.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-subtle">Saved</div>
+              <div className="border-t border-line px-3 pt-2.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-subtle">{t("browser.savedPresets")}</div>
               <div className="scroll-quiet flex max-h-[160px] flex-col overflow-y-auto px-1.5 pb-1.5">
                 {custom.map((p) => (
-                  <PresetRow key={p.id} preset={p} active={activePreset?.id === p.id} onChoose={() => choose(p)} onDelete={() => deletePreset(p.id)} />
+                  <PresetRow key={p.id} name={presetLabel(p)} description={presetDesc(p)} active={activePreset?.id === p.id} onChoose={() => choose(p)} onDelete={() => deletePreset(p.id)} />
                 ))}
               </div>
             </>
@@ -508,8 +541,8 @@ function PresetsMenu() {
             <Switch
               checked={filters.hideSystemFiles}
               onChange={(v) => setFilters({ hideSystemFiles: v })}
-              label="Hide system & cache files"
-              description="Skips .DS_Store, Spotlight, Trash, Recycle Bin, caches and node_modules."
+              label={t("browser.hideSystemFiles")}
+              description={t("browser.hideSystemFilesDesc")}
             />
           </div>
 
@@ -527,12 +560,12 @@ function PresetsMenu() {
                   value={name}
                   maxLength={80}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Preset name"
-                  aria-label="Preset name"
+                  placeholder={t("browser.presetNamePlaceholder")}
+                  aria-label={t("browser.presetNamePlaceholder")}
                   className="h-7 min-w-0 flex-1 rounded-[7px] border border-line bg-surface px-2 text-[12px] outline-none placeholder:text-subtle focus:border-accent"
                 />
                 <Button size="sm" variant="primary" type="submit" disabled={!name.trim()}>
-                  Save
+                  {t("common.save")}
                 </Button>
               </form>
             ) : (
@@ -541,14 +574,14 @@ function PresetsMenu() {
                   type="button"
                   disabled={!canSave}
                   onClick={() => setNaming(true)}
-                  title={canSave ? "Save the current filters as a preset" : "Set some filters first"}
+                  title={canSave ? t("browser.saveCurrentFiltersTooltip") : t("browser.setFiltersFirstTooltip")}
                   className="text-[12px] font-medium text-accent hover:underline disabled:text-subtle disabled:no-underline"
                 >
-                  Save current filters…
+                  {t("browser.saveCurrentFilters")}
                 </button>
                 {activePreset && (
                   <button type="button" onClick={() => choose(activePreset)} className="text-[12px] text-muted hover:text-fg">
-                    Clear preset
+                    {t("browser.clearPreset")}
                   </button>
                 )}
               </div>
@@ -560,25 +593,26 @@ function PresetsMenu() {
   );
 }
 
-function PresetRow({ preset, active, onChoose, onDelete }: { preset: FilterPreset; active: boolean; onChoose: () => void; onDelete?: () => void }) {
+function PresetRow({ name, description, active, onChoose, onDelete }: { name: string; description?: string; active: boolean; onChoose: () => void; onDelete?: () => void }) {
+  const { t } = useTranslation();
   return (
     <div className={cx("group flex items-center rounded-[7px] transition-colors", active ? "bg-accent-soft" : "hover:bg-hover")}>
-      <button type="button" aria-pressed={active} onClick={onChoose} className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left">
+      <button type="button" aria-pressed={active} onClick={onChoose} className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-start">
         <span className={cx("flex size-3.5 shrink-0 items-center justify-center", active ? "text-accent" : "text-transparent")}>
           <Check size={12} strokeWidth={2.5} />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-[12.5px] text-fg">{preset.name}</span>
-          {preset.description && <span className="block truncate text-[11px] text-subtle">{preset.description}</span>}
+          <span className="block truncate text-[12.5px] text-fg">{name}</span>
+          {description && <span className="block truncate text-[11px] text-subtle">{description}</span>}
         </span>
       </button>
       {onDelete && (
         <button
           type="button"
-          aria-label={`Delete preset ${preset.name}`}
-          title="Delete preset"
+          aria-label={t("browser.deletePresetAria", { name })}
+          title={t("browser.deletePresetTooltip")}
           onClick={onDelete}
-          className="mr-1 rounded p-1 text-subtle opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-fg focus-visible:opacity-100"
+          className="me-1 rounded p-1 text-subtle opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-fg focus-visible:opacity-100"
         >
           <X size={12} />
         </button>
@@ -590,6 +624,7 @@ function PresetRow({ preset, active, onChoose, onDelete }: { preset: FilterPrese
 /* ------------------------------- duplicates ------------------------------ */
 
 function DuplicateBanner() {
+  const { t } = useTranslation();
   const groups = useApp((s) => s.duplicateGroups);
   const scanning = useApp((s) => s.duplicateScanning);
   const progress = useApp((s) => s.duplicateProgress);
@@ -606,15 +641,15 @@ function DuplicateBanner() {
     return (
       <div className="flex h-9 shrink-0 items-center gap-3 border-b border-line bg-canvas/60 px-3 text-[12px] text-muted">
         <Spinner size={12} />
-        <span className="shrink-0">Looking for identical files…</span>
+        <span className="shrink-0">{t("browser.lookingForDuplicates")}</span>
         <ProgressBar value={frac} className="max-w-[220px] flex-1" />
         {progress && progress.total > 0 && (
-          <span className="tnum shrink-0 font-mono text-[11px] text-subtle">
+          <span className="tnum shrink-0 font-mono text-[11px] text-subtle" dir="ltr">
             {formatCount(progress.done)} / {formatCount(progress.total)}
           </span>
         )}
-        <Button size="sm" variant="ghost" className="ml-auto" onClick={cancel}>
-          Cancel
+        <Button size="sm" variant="ghost" className="ms-auto" onClick={cancel}>
+          {t("common.cancel")}
         </Button>
       </div>
     );
@@ -625,19 +660,20 @@ function DuplicateBanner() {
     <div className="flex h-9 shrink-0 items-center gap-2.5 border-b border-line bg-canvas/60 px-3 text-[12px] text-muted">
       <Copy size={13} className={fold ? "text-accent" : "text-subtle"} />
       <span className="min-w-0 truncate">
-        <span className="tnum font-medium text-fg">
-          {formatCount(copies)} duplicate {copies === 1 ? "copy" : "copies"}
+        <span className="tnum font-medium text-fg">{t("common.copyCount", { count: copies })}</span>{" "}
+        <span className="tnum font-mono text-[11px]" dir="ltr">
+          ({formatBytes(dup.redundantBytes)})
         </span>{" "}
-        <span className="tnum font-mono text-[11px]">({formatBytes(dup.redundantBytes)})</span> {fold ? "folded — best copy shown" : `found in ${formatCount(groups.length)} ${groups.length === 1 ? "group" : "groups"}`}
+        {fold ? t("browser.duplicatesFoldedSummary") : t("browser.duplicatesFoundSummary", { groups: t("common.groupCount", { count: groups.length }) })}
       </span>
-      <div className="ml-auto flex shrink-0 items-center gap-1">
+      <div className="ms-auto flex shrink-0 items-center gap-1">
         {!fold && (
-          <Button size="sm" variant="ghost" onClick={() => void runScan()} title="Scan again">
-            Rescan
+          <Button size="sm" variant="ghost" onClick={() => void runScan()} title={t("browser.rescanTooltip")}>
+            {t("browser.rescan")}
           </Button>
         )}
         <Button size="sm" variant={fold ? "ghost" : "secondary"} onClick={() => setFold(!fold)}>
-          {fold ? "Show all" : "Fold duplicates"}
+          {fold ? t("browser.showAll") : t("browser.foldDuplicates")}
         </Button>
       </div>
     </div>
@@ -645,9 +681,11 @@ function DuplicateBanner() {
 }
 
 function CopiesPill({ count }: { count: number }) {
+  const { t } = useTranslation();
   return (
     <span
-      title={`${count} identical copies found — best copy shown`}
+      title={t("browser.identicalCopiesTooltip", { count })}
+      dir="ltr"
       className="tnum inline-flex h-[17px] shrink-0 items-center rounded-full bg-hover px-1.5 font-mono text-[10.5px] font-medium text-muted"
     >
       ×{count}
@@ -656,17 +694,18 @@ function CopiesPill({ count }: { count: number }) {
 }
 
 function RecoveredBadge({ compact }: { compact?: boolean }) {
+  const { t } = useTranslation();
   return (
     <span
-      title="Already recovered"
-      aria-label="Recovered"
+      title={t("browser.alreadyRecoveredTooltip")}
+      aria-label={t("browser.recoveredBadge")}
       className={cx(
         "inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded-full bg-intact-soft text-[10.5px] font-medium text-intact",
         compact ? "w-[17px] justify-center" : "px-1.5",
       )}
     >
       <Check size={10} strokeWidth={3} />
-      {!compact && <span className="hidden @[640px]:inline">Recovered</span>}
+      {!compact && <span className="hidden @[640px]:inline">{t("browser.recoveredBadge")}</span>}
     </span>
   );
 }
@@ -818,6 +857,7 @@ function useProgrammaticScrollGuard() {
 }
 
 function ListView({ listing }: { listing: ListingResult }) {
+  const { t } = useTranslation();
   const { items } = listing;
   const sort = useApp((s) => s.sort);
   const setSort = useApp((s) => s.setSort);
@@ -962,27 +1002,27 @@ function ListView({ listing }: { listing: ListingResult }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className={cx("grid h-8 shrink-0 items-center border-b border-line pr-3 pl-2", COLS)} role="row">
+      <div className={cx("grid h-8 shrink-0 items-center border-b border-line pe-3 ps-2", COLS)} role="row">
         <div className="flex justify-center">
           <Checkbox
-            label="Select all in this list"
+            label={t("browser.selectAllInList")}
             checked={allSelected}
             indeterminate={someSelected}
             onChange={(v) => toggleSelect(items.flatMap(filesOf), v)}
           />
         </div>
-        {header("name", "Name")}
-        {header("health", "Status")}
-        {header("size", "Size", "right")}
-        <div className="hidden h-full @[580px]:block">{header("modified", "Modified")}</div>
-        <div className="hidden h-full @[840px]:block">{header("source", "Source")}</div>
+        {header("name", t("browser.colName"))}
+        {header("health", t("browser.colStatus"))}
+        {header("size", t("browser.colSize"), "right")}
+        <div className="hidden h-full @[580px]:block">{header("modified", t("browser.colModified"))}</div>
+        <div className="hidden h-full @[840px]:block">{header("source", t("browser.colSource"))}</div>
       </div>
       <div
         ref={scrollRef}
         onScroll={onScroll}
         tabIndex={0}
         role="grid"
-        aria-label="Files"
+        aria-label={t("sidebar.files")}
         aria-rowcount={items.length}
         onKeyDown={(e) => onKeyDown(e)}
         className="scroll-quiet min-h-0 flex-1 overflow-y-auto outline-none focus-visible:outline-none"
@@ -1002,7 +1042,7 @@ function ListView({ listing }: { listing: ListingResult }) {
                 onClick={(ev) => onClick(e, ev)}
                 onDoubleClick={() => onOpen(e)}
                 className={cx(
-                  "absolute inset-x-0 grid items-center pr-3 pl-2 text-[13px]",
+                  "absolute inset-x-0 grid items-center pe-3 ps-2 text-[13px]",
                   COLS,
                   focused ? "bg-accent-soft" : sel > 0 && sel === total ? "bg-selection" : idx % 2 === 1 ? "bg-hover/35" : "",
                   !focused && "hover:bg-hover",
@@ -1010,20 +1050,24 @@ function ListView({ listing }: { listing: ListingResult }) {
                 style={{ top: idx * ROW_H + range.offset, height: ROW_H }}
               >
                 <div className="flex justify-center">
-                  <Checkbox label={`Select ${e.name}`} checked={total > 0 && sel === total} indeterminate={sel > 0 && sel < total} disabled={total === 0} onChange={(v) => toggleSelect(filesOf(e), v)} />
+                  <Checkbox label={t("browser.selectEntry", { name: e.name })} checked={total > 0 && sel === total} indeterminate={sel > 0 && sel < total} disabled={total === 0} onChange={(v) => toggleSelect(filesOf(e), v)} />
                 </div>
                 <div className="flex min-w-0 items-center gap-2 px-2">
                   <EntryIcon entry={e} size={15} />
-                  <span className={cx("max-w-full flex-none truncate", isFolder && "font-medium", showPath && "max-w-[65%]")} title={e.name}>
+                  <span className={cx("max-w-full flex-none truncate", isFolder && "font-medium", showPath && "max-w-[65%]")} title={e.name} dir="ltr">
                     {e.name}
                   </span>
-                  {e.deleted && <Trash2 size={11} className="shrink-0 text-subtle" aria-label="Deleted" />}
+                  {e.deleted && <Trash2 size={11} className="shrink-0 text-subtle" aria-label={t("browser.deletedChip")} />}
                   {copiesOf?.has(e.id) && <CopiesPill count={copiesOf.get(e.id)!} />}
                   {!isFolder && recoveredIds.has(e.id) && <RecoveredBadge />}
-                  {showPath && <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-subtle @[520px]:inline">{displayPath(entries, e)}</span>}
+                  {showPath && (
+                    <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-subtle @[520px]:inline" dir="ltr">
+                      {displayPath(entries, e)}
+                    </span>
+                  )}
                 </div>
-                <div className="px-2">{isFolder ? <span className="font-mono text-[11.5px] text-subtle">{formatCount(total)} files</span> : <HealthBadge health={e.health} contentStatus={e.contentStatus} />}</div>
-                <div className="tnum px-2 text-right font-mono text-[12px] text-muted">
+                <div className="px-2">{isFolder ? <span className="font-mono text-[11.5px] text-subtle">{t("common.fileCount", { count: total })}</span> : <HealthBadge health={e.health} contentStatus={e.contentStatus} />}</div>
+                <div className="tnum px-2 text-end font-mono text-[12px] text-muted" dir="ltr">
                   {isFolder ? (
                     total > 0 ? <span className="text-subtle">{formatBytes(folderBytes.get(e.id) ?? 0)}</span> : ""
                   ) : (
@@ -1060,6 +1104,7 @@ function computeGridMetrics(clientWidth: number, itemCount: number) {
 }
 
 function GridView({ listing }: { listing: ListingResult }) {
+  const { t } = useTranslation();
   const { items } = listing;
   const session = useApp((s) => s.session)!;
   const view = useApp((s) => s.view);
@@ -1187,7 +1232,7 @@ function GridView({ listing }: { listing: ListingResult }) {
       onScroll={onScroll}
       className="scroll-quiet min-h-0 flex-1 overflow-y-auto p-3 outline-none"
       role="grid"
-      aria-label="Files"
+      aria-label={t("sidebar.files")}
     >
       <div style={{ height: canvasH, position: "relative" }}>
         {visibleRows.map((rowIdx) => {
@@ -1225,36 +1270,36 @@ function GridView({ listing }: { listing: ListingResult }) {
                       ) : (
                         <Thumb sessionId={session.id} entry={e} size={300} className="absolute inset-0" />
                       )}
-                      <div className={cx("absolute top-1.5 left-1.5 transition-opacity", checked || sel > 0 ? "opacity-100" : "opacity-0 group-hover:opacity-100")}>
-                        <Checkbox label={`Select ${e.name}`} checked={checked} indeterminate={sel > 0 && sel < total} onChange={(v) => toggleSelect(filesOf(e), v)} className="shadow-sm" />
+                      <div className={cx("absolute top-1.5 start-1.5 transition-opacity", checked || sel > 0 ? "opacity-100" : "opacity-0 group-hover:opacity-100")}>
+                        <Checkbox label={t("browser.selectEntry", { name: e.name })} checked={checked} indeterminate={sel > 0 && sel < total} onChange={(v) => toggleSelect(filesOf(e), v)} className="shadow-sm" />
                       </div>
                       {!isFolder && (
-                        <div className="absolute top-1.5 right-1.5 rounded-full bg-black/45 p-[3px] backdrop-blur-sm">
+                        <div className="absolute top-1.5 end-1.5 rounded-full bg-black/45 p-[3px] backdrop-blur-sm">
                           <HealthBadge health={e.health} contentStatus={e.contentStatus} compact />
                         </div>
                       )}
                       {!isFolder && (recoveredIds.has(e.id) || copiesOf?.has(e.id)) && (
-                        <div className="absolute bottom-1.5 left-1.5 flex items-center gap-1">
+                        <div className="absolute bottom-1.5 start-1.5 flex items-center gap-1">
                           {recoveredIds.has(e.id) && <RecoveredBadge compact />}
                           {copiesOf?.has(e.id) && <CopiesPill count={copiesOf.get(e.id)!} />}
                         </div>
                       )}
                       {e.preview === "video" && e.durationSec !== undefined && (
-                        <div className="absolute right-1.5 bottom-1.5 flex items-center gap-1 rounded-[4px] bg-black/65 px-1.5 py-0.5 font-mono text-[10.5px] text-white backdrop-blur-[2px]">
+                        <div className="absolute end-1.5 bottom-1.5 flex items-center gap-1 rounded-[4px] bg-black/65 px-1.5 py-0.5 font-mono text-[10.5px] text-white backdrop-blur-[2px]" dir="ltr">
                           <Play size={9} fill="currentColor" />
                           {formatClock(e.durationSec)}
                         </div>
                       )}
                     </div>
                     <div className="border-t border-line px-2 py-1.5">
-                      <div className="truncate text-[12px] font-medium" title={e.name}>
+                      <div className="truncate text-[12px] font-medium" title={e.name} dir="ltr">
                         {e.name}
                       </div>
                       <div className="truncate font-mono text-[10.5px] text-subtle">
                         {isFolder
                           ? total > 0
-                            ? `${formatCount(total)} files · ${formatBytes(folderBytes.get(e.id) ?? 0)}`
-                            : "0 files"
+                            ? `${t("common.fileCount", { count: total })} · ${formatBytes(folderBytes.get(e.id) ?? 0)}`
+                            : t("common.fileCount", { count: 0 })
                           : formatBytes(e.size)}
                       </div>
                     </div>
@@ -1272,6 +1317,7 @@ function GridView({ listing }: { listing: ListingResult }) {
 /* ------------------------------ empty / status ----------------------------- */
 
 function EmptyState({ listing }: { listing: ListingResult }) {
+  const { t } = useTranslation();
   const session = useApp((s) => s.session)!;
   const filters = useApp((s) => s.filters);
   const setFilters = useApp((s) => s.setFilters);
@@ -1280,37 +1326,37 @@ function EmptyState({ listing }: { listing: ListingResult }) {
   const scanning = session.state === "running";
   void listing;
 
-  let title = "No files";
+  let title = t("browser.emptyNoFiles");
   let body: React.ReactNode = null;
   if (filtersActive(filters)) {
-    title = "No matching files";
+    title = t("browser.emptyNoMatches");
     body = (
       <Button size="sm" onClick={() => setFilters(DEFAULT_FILTERS)}>
-        Clear filters
+        {t("browser.clearFilters")}
       </Button>
     );
   } else if (scanning) {
-    title = "Scanning…";
+    title = t("browser.emptyScanning");
   } else if (session.state === "failed") {
-    title = "Scan stopped by an error";
-    body = <p className="text-[12.5px] text-subtle">{session.error || "The drive couldn't be read."}</p>;
+    title = t("browser.emptyFailed");
+    body = <p className="text-[12.5px] text-subtle">{session.error || t("browser.emptyFailedFallback")}</p>;
   } else if (session.state === "cancelled") {
-    title = "Scan stopped before any files were found in this view";
+    title = t("browser.emptyCancelled");
   } else if (view?.kind === "carved" && session.mode === "quick") {
-    title = "Raw carving requires a deep scan";
+    title = t("browser.emptyCarvedNeedsDeep");
     body = (
       <Button
         size="sm"
         variant="primary"
         onClick={() => useApp.getState().requestSmartGuard(session.deviceId, () => void startScan(session.deviceId, session.partitionId, "deep"))}
       >
-        Start deep scan
+        {t("browser.startDeepScan")}
       </Button>
     );
   } else if (view?.kind === "lost") {
-    title = "No lost folders";
+    title = t("browser.emptyNoLostFolders");
   } else if (view?.kind === "checkpoints") {
-    title = "No older checkpoints found";
+    title = t("browser.emptyNoCheckpoints");
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
@@ -1321,24 +1367,28 @@ function EmptyState({ listing }: { listing: ListingResult }) {
 }
 
 function StatusBar({ listing }: { listing: ListingResult }) {
+  const { t } = useTranslation();
   const sel = useSelectionSummary();
   const clear = useApp((s) => s.clearSelection);
   const folders = listing.items.length - listing.fileCount;
   return (
     <div className="flex h-8 shrink-0 items-center gap-3 border-t border-line bg-canvas/60 px-3 text-[12px] text-muted">
       <span className="tnum">
-        {formatCount(listing.fileCount)} {listing.fileCount === 1 ? "file" : "files"}
-        {folders > 0 && ` · ${formatCount(folders)} ${folders === 1 ? "folder" : "folders"}`}
+        {t("common.fileCount", { count: listing.fileCount })}
+        {folders > 0 && ` · ${t("common.folderCount", { count: folders })}`}
       </span>
       {sel.count > 0 && (
         <>
           <div className="h-3.5 w-px bg-line-strong" />
           <span className="tnum font-medium text-fg">
-            {formatCount(sel.count)} selected <span className="font-mono font-normal text-muted">({formatBytes(sel.bytes)})</span>
+            {t("browser.selectedSummary", { count: sel.count })}{" "}
+            <span className="font-mono font-normal text-muted" dir="ltr">
+              ({formatBytes(sel.bytes)})
+            </span>
           </span>
-          {sel.overwritten > 0 && <span className="text-overwritten">{formatCount(sel.overwritten)} overwritten</span>}
-          <Button size="sm" variant="ghost" onClick={clear} className="ml-auto">
-            Clear selection
+          {sel.overwritten > 0 && <span className="text-overwritten">{t("browser.overwrittenCount", { count: sel.overwritten })}</span>}
+          <Button size="sm" variant="ghost" onClick={clear} className="ms-auto">
+            {t("browser.clearSelection")}
           </Button>
         </>
       )}

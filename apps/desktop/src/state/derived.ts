@@ -1,5 +1,7 @@
 import { useMemo, useRef } from "react";
 import type { DuplicateGroupInfo, FsEntry, ScanSession } from "@/api/bridge";
+import i18n from "@/i18n";
+import { getNameCollator } from "@/lib/format";
 import { useApp, type EntryMeta, type Filters, type ListingFreezeMode, type SmartView, type SortKey, type ViewCounts } from "./store";
 
 export type { ViewCounts };
@@ -7,7 +9,9 @@ export type { ViewCounts };
 type Children = Map<string | null, string[]>;
 type Entries = Map<string, FsEntry>;
 
-export const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+export const NAME_COLLATOR = {
+  compare: (a: string, b: string) => getNameCollator().compare(a, b),
+};
 const NATURAL_SORT_LIMIT = 5_000;
 const EMPTY_SELECTION_MAP = new Map<string, number>();
 
@@ -74,7 +78,7 @@ export function pathOf(entries: Entries, id: string | null): FsEntry[] {
 }
 
 export function displayPath(entries: Entries, e: FsEntry): string {
-  if (e.source.tier === "carved") return `Raw scan · 0x${e.source.offset.toString(16)}`;
+  if (e.source.tier === "carved") return i18n.t("browser.rawScanOffset", { offset: `0x${e.source.offset.toString(16)}` });
   const parts = pathOf(entries, e.parentId).filter((p) => p.parentId !== null || p.source.tier === "orphan");
   return "/" + parts.map((p) => p.name).join("/");
 }

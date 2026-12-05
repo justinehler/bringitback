@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { CheckCircle2, Film, FolderOpen, HardDrive, Minimize2, OctagonAlert, ShieldAlert, AlertTriangle, X } from "lucide-react";
 import { bridge, type ConflictStrategy, type DestinationCheck, type DestinationInfo, type RecoveryProgress } from "@/api/bridge";
 import { cancelRecoveryJob, enqueueRecoveryJob, minimizeRecoveryJob, releaseRecoveryJob, takePendingModalJob, useRecoveryJobs } from "@/components/RecoveryTray";
 import { Button, Callout, IconButton, Modal, ProgressBar, Segmented, Spinner, Switch, Tag, cx } from "@/components/ui";
 import { formatBytes, formatCount } from "@/lib/format";
-import { revealLabel } from "@/lib/platform";
+import { getRevealLabel } from "@/lib/platform";
 import { descendantFiles } from "@/state/derived";
 import { useApp } from "@/state/store";
 
@@ -40,6 +41,7 @@ export function RecoveryModal() {
 }
 
 function RecoveryModalInner() {
+  const { t } = useTranslation();
   const open = true;
   const setOpen = useApp((s) => s.setRecoveryOpen);
   const ids = useApp((s) => s.recoveryIds);
@@ -260,7 +262,7 @@ function RecoveryModalInner() {
         },
         files: recoverFiles.map((f) => ({ id: f.id, name: f.name })),
         bytesTotal: stats.bytes,
-        label: `${formatCount(recoverFiles.length)} ${recoverFiles.length === 1 ? "file" : "files"}, ${formatBytes(stats.bytes)}`,
+        label: `${t("common.fileCount", { count: recoverFiles.length })}, ${formatBytes(stats.bytes)}`,
         destinationLabel: dest.label && dest.label !== dest.path ? dest.label : baseName(dest.path),
       });
       if (mountedRef.current) {
@@ -285,15 +287,16 @@ function RecoveryModalInner() {
     setOpen(false);
   };
 
+  const recoverSummary = t("recovery.recoverSummary", { files: t("common.fileCount", { count: stats.recoverable }), size: formatBytes(stats.bytes) });
   const title = done
     ? progress.state === "done"
-      ? "Recovery complete"
+      ? t("recovery.complete")
       : progress.state === "failed"
-        ? "Recovery failed"
-        : "Recovery stopped"
+        ? t("recovery.failed")
+        : t("recovery.stopped")
     : running
-      ? "Recovering files…"
-      : `Recover ${formatCount(stats.recoverable)} ${stats.recoverable === 1 ? "file" : "files"}, ${formatBytes(stats.bytes)}`;
+      ? t("recovery.recoveringFiles")
+      : recoverSummary;
 
   const showPath = dest && !suggested.some((s) => s.path === dest.path);
 
@@ -316,28 +319,28 @@ function RecoveryModalInner() {
               }
               icon={<FolderOpen size={14} />}
             >
-              {revealLabel}
+              {getRevealLabel()}
             </Button>
             <Button variant="primary" onClick={close}>
-              Done
+              {t("common.done")}
             </Button>
           </>
         ) : running ? (
           <>
             <Button variant="ghost" onClick={() => jobId && void cancelRecoveryJob(jobId)}>
-              Stop recovery
+              {t("recovery.stopRecovery")}
             </Button>
             <Button variant="primary" icon={<Minimize2 size={14} />} onClick={runInBackground} data-autofocus>
-              Run in background
+              {t("recovery.runInBackground")}
             </Button>
           </>
         ) : (
           <>
             <Button variant="ghost" onClick={close} disabled={starting}>
-              Cancel
+              {t("common.cancel")}
             </Button>
             <Button variant="primary" className="!bg-brand hover:!bg-brand-hover disabled:!bg-line-strong" disabled={blocked || starting} onClick={() => void start()} icon={starting ? <Spinner size={13} /> : undefined}>
-              Recover {formatCount(stats.recoverable)} {stats.recoverable === 1 ? "file" : "files"}, {formatBytes(stats.bytes)}
+              {recoverSummary}
             </Button>
           </>
         )
@@ -348,21 +351,21 @@ function RecoveryModalInner() {
       ) : (
         <div className="flex flex-col gap-5">
           <div className="grid grid-cols-3 gap-2">
-            <Stat label="Intact" value={stats.intact} tone="intact" />
-            <Stat label="Partial" value={stats.partial} tone="partial" />
-            <Stat label="Overwritten" value={stats.overwritten} tone="overwritten" />
+            <Stat label={t("health.intact")} value={stats.intact} tone="intact" />
+            <Stat label={t("health.partial")} value={stats.partial} tone="partial" />
+            <Stat label={t("health.overwritten")} value={stats.overwritten} tone="overwritten" />
           </div>
-          {stats.overwritten > 0 && <p className="-mt-3 text-[12px] text-muted">{formatCount(stats.overwritten)} overwritten {stats.overwritten === 1 ? "file" : "files"} will be skipped.</p>}
+          {stats.overwritten > 0 && <p className="-mt-3 text-[12px] text-muted">{t("recovery.overwrittenSkipped", { files: t("common.fileCount", { count: stats.overwritten }) })}</p>}
           {overlappingActive > 0 && (
-            <Callout tone="caution" icon={<AlertTriangle size={15} />} title="Already recovering in the background">
-              {formatCount(overlappingActive)} of these {overlappingActive === 1 ? "file is" : "files are"} currently being recovered by an active background job.
+            <Callout tone="caution" icon={<AlertTriangle size={15} />} title={t("recovery.alreadyInBackgroundTitle")}>
+              {t("recovery.alreadyInBackgroundBody", { count: overlappingActive })}
             </Callout>
           )}
 
           <section className="flex flex-col gap-2">
-            <h3 className="text-[12.5px] font-semibold">Save recovered files to</h3>
+            <h3 className="text-[12.5px] font-semibold">{t("recovery.saveRecoveredTo")}</h3>
             {mode === "mock" && suggested.length > 0 && (
-              <div className="flex flex-col overflow-hidden rounded-[9px] border border-line" role="radiogroup" aria-label="Destination">
+              <div className="flex flex-col overflow-hidden rounded-[9px] border border-line" role="radiogroup" aria-label={t("recovery.destinationAria")}>
                 {suggested.map((d) => {
                   const same = d.deviceId === session?.deviceId;
                   const sel = dest?.path === d.path;
@@ -373,21 +376,21 @@ function RecoveryModalInner() {
                       role="radio"
                       aria-checked={sel}
                       onClick={() => void choose(d)}
-                      className={cx("flex items-center gap-3 border-b border-line px-3 py-2 text-left last:border-b-0", sel ? "bg-accent-soft" : "hover:bg-hover")}
+                      className={cx("flex items-center gap-3 border-b border-line px-3 py-2 text-start last:border-b-0", sel ? "bg-accent-soft" : "hover:bg-hover")}
                     >
                       <span className={cx("flex size-4 items-center justify-center rounded-full border", sel ? "border-accent" : "border-line-strong")}>{sel && <span className="size-2 rounded-full bg-accent" />}</span>
                       <HardDrive size={15} className="text-subtle" />
                       <span className="min-w-0 flex-1">
                         <span className="flex items-center gap-1.5">
                           <span className="truncate text-[12.5px]">{d.label}</span>
-                          {d.path === lastDest && <Tag tone="accent">Last used</Tag>}
+                          {d.path === lastDest && <Tag tone="accent">{t("recovery.lastUsed")}</Tag>}
                         </span>
                         <span className="block truncate text-[11px] text-subtle">
                           {d.deviceName}
-                          {same && <span className="ml-1.5 text-overwritten">same drive as the scan</span>}
+                          {same && <span className="ms-1.5 text-overwritten">{t("recovery.sameDriveAsScan")}</span>}
                         </span>
                       </span>
-                      <span className="font-mono text-[11px] text-subtle">{d.freeBytes != null ? `${formatBytes(d.freeBytes)} free` : ""}</span>
+                      <span className="font-mono text-[11px] text-subtle">{d.freeBytes != null ? t("recovery.freeBytes", { size: formatBytes(d.freeBytes) }) : ""}</span>
                     </button>
                   );
                 })}
@@ -395,81 +398,76 @@ function RecoveryModalInner() {
             )}
             <div className="flex min-w-0 items-center gap-2">
               <Button icon={<FolderOpen size={14} />} onClick={() => void pick()}>
-                {showPath ? "Change folder…" : "Choose folder…"}
+                {showPath ? t("recovery.changeFolder") : t("recovery.chooseFolder")}
               </Button>
               {checking && <Spinner size={13} />}
               {showPath && (
                 <>
-                  <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={dest.path}>
+                  <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={dest.path} dir="ltr">
                     {dest.path}
                   </span>
-                  {dest.path === lastDest && <Tag tone="accent">Last used</Tag>}
+                  {dest.path === lastDest && <Tag tone="accent">{t("recovery.lastUsed")}</Tag>}
                 </>
               )}
             </div>
 
             {dest?.sameDevice && (
-              <Callout tone="danger" icon={<OctagonAlert size={16} />} title={`Same drive as scan (${dest.deviceName ?? sourceDevice?.name ?? "source"})`}>
-                Choose a folder on a different drive so recovered files don't overwrite lost data.
+              <Callout tone="danger" icon={<OctagonAlert size={16} />} title={t("recovery.sameDriveTitle", { device: dest.deviceName ?? sourceDevice?.name ?? "" })}>
+                {t("recovery.sameDriveBody")}
               </Callout>
             )}
             {dest && !dest.sameDevice && noSpace && (
-              <Callout tone="caution" icon={<AlertTriangle size={16} />} title="Not enough free space">
-                Needs {formatBytes(stats.bytes)} · {formatBytes(effectiveFree ?? 0)} available
-                {pendingDestBytes > 0 ? ` (${formatBytes(pendingDestBytes)} reserved by running recovery)` : ""}.
+              <Callout tone="caution" icon={<AlertTriangle size={16} />} title={t("recovery.notEnoughSpaceTitle")}>
+                {t("recovery.notEnoughSpaceBody", { needed: formatBytes(stats.bytes), available: formatBytes(effectiveFree ?? 0) })}
+                {pendingDestBytes > 0 ? ` ${t("recovery.reservedByRunning", { reserved: formatBytes(pendingDestBytes) })}` : ""}.
               </Callout>
             )}
             {dest && !dest.writable && (
-              <Callout tone="danger" icon={<ShieldAlert size={16} />} title="Folder isn't writable">
-                Choose another folder or check permissions.
+              <Callout tone="danger" icon={<ShieldAlert size={16} />} title={t("recovery.notWritableTitle")}>
+                {t("recovery.notWritableBody")}
               </Callout>
             )}
           </section>
 
           <section className="flex flex-col gap-2">
-            <h3 className="text-[12.5px] font-semibold">Existing files</h3>
+            <h3 className="text-[12.5px] font-semibold">{t("recovery.existingFiles")}</h3>
             <Segmented
-              label="Existing files"
+              label={t("recovery.existingFiles")}
               value={conflict}
               onChange={setConflict}
               options={[
-                { value: "keepBoth", label: "Keep both" },
-                { value: "skip", label: "Skip" },
-                { value: "overwrite", label: "Replace" },
+                { value: "keepBoth", label: t("recovery.keepBoth") },
+                { value: "skip", label: t("recovery.skip") },
+                { value: "overwrite", label: t("recovery.replace") },
               ]}
             />
           </section>
 
           <section className="flex flex-col gap-2.5 border-t border-line pt-4">
-            <Switch checked={hierarchy} onChange={setHierarchy} label="Keep folder structure" />
-            <Switch checked={timestamps} onChange={setTimestamps} label="Keep original dates" />
-            <Switch checked={includePartial} onChange={setIncludePartial} label="Include partial files" />
-            <Switch checked={writeManifest} onChange={setWriteManifest} label="Write SHA-256 manifest" description="Saves checksums and a recovery report in the output folder." />
-            <Switch
-              checked={repairMedia}
-              onChange={setRepairMedia}
-              label="Attempt best-effort repair on damaged photos & videos"
-              description="Damaged JPEGs and camera videos get a fixed copy saved next to them (name.repaired.ext); the recovered original is never changed."
-            />
+            <Switch checked={hierarchy} onChange={setHierarchy} label={t("recovery.keepHierarchy")} />
+            <Switch checked={timestamps} onChange={setTimestamps} label={t("recovery.keepTimestamps")} />
+            <Switch checked={includePartial} onChange={setIncludePartial} label={t("recovery.includePartial")} />
+            <Switch checked={writeManifest} onChange={setWriteManifest} label={t("recovery.writeManifest")} description={t("recovery.writeManifestDesc")} />
+            <Switch checked={repairMedia} onChange={setRepairMedia} label={t("recovery.repairMedia")} description={t("recovery.repairMediaDesc")} />
             {repairMedia && hasVideo && (
               <div className="flex flex-col gap-2 rounded-[9px] border border-line bg-sunken/60 px-3 py-2.5">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="text-[12.5px] text-fg">
-                      Reference clip from same camera <span className="text-subtle">(optional)</span>
+                      {t("recovery.referenceClip")} <span className="text-subtle">({t("common.optional")})</span>
                     </div>
-                    <div className="mt-0.5 text-[11.5px] leading-snug text-muted">A healthy video shot on the same camera helps rebuild truncated MP4s.</div>
+                    <div className="mt-0.5 text-[11.5px] leading-snug text-muted">{t("recovery.referenceClipDesc")}</div>
                   </div>
                   <Button size="sm" icon={<Film size={13} />} onClick={() => void pickReference()}>
-                    {referencePath ? "Change…" : "Choose…"}
+                    {referencePath ? t("recovery.changeEllipsis") : t("recovery.chooseEllipsis")}
                   </Button>
                 </div>
                 {referencePath && (
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted" title={referencePath}>
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted" title={referencePath} dir="ltr">
                       {referencePath}
                     </span>
-                    <IconButton size="sm" label="Remove reference clip" onClick={() => setReferencePath(null)}>
+                    <IconButton size="sm" label={t("recovery.removeReferenceClip")} onClick={() => setReferencePath(null)}>
                       <X size={13} />
                     </IconButton>
                   </div>
@@ -496,41 +494,40 @@ function Stat({ label, value, tone }: { label: string; value: number; tone: "int
 }
 
 function ProgressView({ p }: { p: RecoveryProgress }) {
+  const { t } = useTranslation();
   const frac = p.bytesTotal ? p.bytesDone / p.bytesTotal : p.filesTotal ? p.filesDone / p.filesTotal : 1;
   if (p.state !== "running") {
     return (
       <div className="flex flex-col gap-4">
         <p className="text-[13px]">
-          {p.state === "done" ? "Saved to " : "Stopped. Files recovered so far are in "}
-          <span className="font-mono text-[12px]" data-selectable>
+          {p.state === "done" ? `${t("recovery.savedTo")} ` : `${t("recovery.stoppedFilesIn")} `}
+          <span className="font-mono text-[12px]" data-selectable dir="ltr">
             {p.destination}
           </span>
         </p>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <Stat label="Recovered" value={p.recovered} tone="intact" />
-          <Stat label="Partial" value={p.partial} tone="partial" />
+          <Stat label={t("recovery.recoveredStat")} value={p.recovered} tone="intact" />
+          <Stat label={t("health.partial")} value={p.partial} tone="partial" />
           <div className="rounded-[9px] border border-line px-3 py-2">
-            <div className="text-[11.5px] text-muted">Skipped</div>
+            <div className="text-[11.5px] text-muted">{t("recovery.skippedStat")}</div>
             <div className="tnum mt-0.5 font-mono text-[17px] font-medium">{formatCount(p.skipped)}</div>
           </div>
-          <Stat label="Failed" value={p.failed.length} tone="overwritten" />
+          <Stat label={t("recovery.failedStat")} value={p.failed.length} tone="overwritten" />
         </div>
-        {p.repaired > 0 && (
-          <p className="-mt-1 text-[12px] text-muted">
-            Repaired {formatCount(p.repaired)} damaged {p.repaired === 1 ? "photo or video" : "photos and videos"}. Look for files ending in <span className="font-mono text-[11.5px]">.repaired</span>.
-          </p>
-        )}
+        {p.repaired > 0 && <p className="-mt-1 text-[12px] text-muted">{t("recovery.repairedSummary", { count: p.repaired })}</p>}
         {p.failed.length > 0 && (
           <div className="scroll-quiet max-h-32 overflow-y-auto rounded-[8px] border border-line">
             {p.failed.slice(0, MAX_FAILURES_SHOWN).map((f, i) => (
               <div key={i} className="flex justify-between gap-3 border-b border-line px-3 py-1.5 text-[12px] last:border-b-0">
-                <span className="truncate">{f.name}</span>
+                <span className="truncate" dir="ltr">
+                  {f.name}
+                </span>
                 <span className="shrink-0 text-muted">{f.reason}</span>
               </div>
             ))}
             {p.failed.length > MAX_FAILURES_SHOWN && (
               <div className="bg-sunken/50 px-3 py-1.5 text-[11.5px] text-subtle">
-                …and {formatCount(p.failed.length - MAX_FAILURES_SHOWN)} more failures (see recovery-report.json in the destination folder).
+                {t("recovery.moreFailures", { count: formatCount(p.failed.length - MAX_FAILURES_SHOWN) })}
               </div>
             )}
           </div>
@@ -542,15 +539,13 @@ function ProgressView({ p }: { p: RecoveryProgress }) {
     <div className="flex flex-col gap-3 py-2">
       <ProgressBar value={frac} />
       <div className="flex justify-between font-mono text-[11.5px] text-muted">
-        <span>
-          {formatCount(p.filesDone)} of {formatCount(p.filesTotal)} files
-        </span>
-        <span>
-          {formatBytes(p.bytesDone)} of {formatBytes(p.bytesTotal)}
-        </span>
+        <span>{t("recovery.filesProgress", { done: formatCount(p.filesDone), total: formatCount(p.filesTotal) })}</span>
+        <span dir="ltr">{t("recovery.bytesProgress", { done: formatBytes(p.bytesDone), total: formatBytes(p.bytesTotal) })}</span>
       </div>
-      <div className="truncate text-[12px] text-subtle">{p.currentFile ?? "Preparing…"}</div>
-      <p className="mt-1 text-[12px] leading-snug text-muted">You can keep browsing while this runs. Choose Run in background and progress moves to the corner of the window.</p>
+      <div className="truncate text-[12px] text-subtle" dir="ltr">
+        {p.currentFile ?? t("common.preparing")}
+      </div>
+      <p className="mt-1 text-[12px] leading-snug text-muted">{t("recovery.backgroundHint")}</p>
     </div>
   );
 }

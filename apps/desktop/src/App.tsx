@@ -40,6 +40,15 @@ export function App() {
     return () => mq.removeEventListener("change", on);
   }, [theme]);
 
+  // Quiet passive check for GitHub Releases at most once per 24h when enabled.
+  useEffect(() => {
+    if (previewTarget) return;
+    const t = setTimeout(() => {
+      void useApp.getState().runPassiveUpdateCheck();
+    }, 3500);
+    return () => clearTimeout(t);
+  }, [previewTarget]);
+
   useEffect(() => {
     if (previewTarget) return;
     const onKey = (e: KeyboardEvent) => {

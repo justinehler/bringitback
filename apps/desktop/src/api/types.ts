@@ -9,6 +9,7 @@
 export type FilesystemKind =
   | "apfs"
   | "hfsplus"
+  | "hfs"
   | "ntfs"
   | "exfat"
   | "fat32"
@@ -18,6 +19,9 @@ export type FilesystemKind =
   | "zfs"
   | "refs"
   | "f2fs"
+  | "bcachefs"
+  | "reiserfs"
+  | "jfs"
   | "udf"
   | "iso9660"
   | "ufs"

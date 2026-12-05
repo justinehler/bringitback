@@ -1,9 +1,54 @@
+import { currentLocale, onLocaleChange } from "@/i18n";
+
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
+
+let cachedLocale = "";
+let numFmt = new Intl.NumberFormat("en");
+let dateFmt = new Intl.DateTimeFormat("en", { year: "numeric", month: "short", day: "numeric" });
+let dateTimeFmt = new Intl.DateTimeFormat("en", {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+});
+let nameCollator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
+let relTimeFmt = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+
+function ensureFormatters(): string {
+  const loc = currentLocale();
+  if (loc !== cachedLocale) {
+    cachedLocale = loc;
+    numFmt = new Intl.NumberFormat(loc);
+    dateFmt = new Intl.DateTimeFormat(loc, { year: "numeric", month: "short", day: "numeric" });
+    dateTimeFmt = new Intl.DateTimeFormat(loc, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    nameCollator = new Intl.Collator(loc, { numeric: true, sensitivity: "base" });
+    relTimeFmt = new Intl.RelativeTimeFormat(loc, { numeric: "auto" });
+  }
+  return loc;
+}
+
+onLocaleChange(() => {
+  cachedLocale = "";
+  ensureFormatters();
+});
+
+export function getNameCollator(): Intl.Collator {
+  ensureFormatters();
+  return nameCollator;
+}
 
 /** Decimal (SI) sizes, matching what Finder, Explorer and drive labels show. */
 export function formatBytes(bytes: number, digits = 1): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "—";
-  if (bytes < 1000) return `${bytes} B`;
+  const loc = ensureFormatters();
+  if (bytes < 1000) return `${numFmt.format(Math.round(bytes))} B`;
   let v = bytes;
   let u = 0;
   while (v >= 1000 && u < UNITS.length - 1) {
@@ -11,7 +56,11 @@ export function formatBytes(bytes: number, digits = 1): string {
     u++;
   }
   const d = v >= 100 ? 0 : digits;
-  return `${v.toFixed(d)} ${UNITS[u]}`;
+  const formatted = new Intl.NumberFormat(loc, {
+    minimumFractionDigits: d,
+    maximumFractionDigits: d,
+  }).format(v);
+  return `${formatted} ${UNITS[u]}`;
 }
 
 export function formatRate(bytesPerSec: number): string {
@@ -19,7 +68,8 @@ export function formatRate(bytesPerSec: number): string {
 }
 
 export function formatCount(n: number): string {
-  return n.toLocaleString("en-US");
+  ensureFormatters();
+  return numFmt.format(n);
 }
 
 export function formatDuration(sec: number | null): string {
@@ -41,25 +91,33 @@ export function formatClock(sec: number): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${m}:${ss}`;
 }
 
-const dateFmt = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "short", day: "numeric" });
-const dateTimeFmt = new Intl.DateTimeFormat("en-US", {
-  year: "numeric",
-  month: "short",
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-});
-
 export function formatDate(iso: string | null): string {
   if (!iso) return "—";
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "—" : dateFmt.format(d);
+  if (Number.isNaN(d.getTime())) return "—";
+  ensureFormatters();
+  return dateFmt.format(d);
 }
 
 export function formatDateTime(iso: string | null): string {
   if (!iso) return "—";
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "—" : dateTimeFmt.format(d);
+  if (Number.isNaN(d.getTime())) return "—";
+  ensureFormatters();
+  return dateTimeFmt.format(d);
+}
+
+export function formatRelativeTime(iso: string): string {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return "";
+  ensureFormatters();
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 60) return relTimeFmt.format(0, "second");
+  if (s < 3600) return relTimeFmt.format(-Math.floor(s / 60), "minute");
+  if (s < 86_400) return relTimeFmt.format(-Math.floor(s / 3600), "hour");
+  const d = Math.floor(s / 86_400);
+  if (d < 7) return relTimeFmt.format(-d, "day");
+  return dateFmt.format(new Date(t));
 }
 
 export function hex(n: number, width = 0): string {
@@ -74,6 +132,7 @@ export function extOf(name: string): string {
 export const FS_LABEL: Record<string, string> = {
   apfs: "APFS",
   hfsplus: "HFS+",
+  hfs: "HFS",
   ntfs: "NTFS",
   exfat: "exFAT",
   fat32: "FAT32",
@@ -83,6 +142,9 @@ export const FS_LABEL: Record<string, string> = {
   zfs: "ZFS",
   refs: "ReFS",
   f2fs: "F2FS",
+  bcachefs: "bcachefs",
+  reiserfs: "ReiserFS",
+  jfs: "JFS",
   udf: "UDF",
   iso9660: "ISO 9660",
   ufs: "UFS",

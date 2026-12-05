@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { CheckCircle2, CircleArrowUp, ExternalLink, FileCode2, FileDown, FolderOpen, Monitor, Moon, RefreshCw, ShieldCheck, Sun, WifiOff } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import { Check, CheckCircle2, ChevronDown, CircleArrowUp, ExternalLink, FileCode2, FileDown, FolderOpen, Globe, Monitor, Moon, RefreshCw, Search, ShieldCheck, Sun, WifiOff } from "lucide-react";
 import { bridge, type UpdateCheckResult } from "@/api/bridge";
-import { Button, Callout, Modal, Segmented, Spinner } from "@/components/ui";
-import { revealLabel } from "@/lib/platform";
+import { Button, Callout, Modal, Segmented, Spinner, Switch, cx } from "@/components/ui";
+import { detectSystemLocale, getLocaleInfo, SUPPORTED_LOCALES, type LanguagePref } from "@/i18n";
+import { getRevealLabel } from "@/lib/platform";
 import { useApp } from "@/state/store";
+import pkg from "../../package.json";
 
 export type SettingsAction = "check-updates" | "export-diagnostics";
 
@@ -12,12 +15,20 @@ export function openSettings(action?: SettingsAction) {
   window.dispatchEvent(new CustomEvent("bib:open-settings", { detail: action ? { action } : undefined }));
 }
 
+const APP_VERSION = pkg.version;
 const ver = (v: string) => `v${v.replace(/^v/i, "")}`;
 const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export function SettingsModal() {
+  const { t } = useTranslation();
   const theme = useApp((s) => s.theme);
   const setTheme = useApp((s) => s.setTheme);
+  const language = useApp((s) => s.language);
+  const setLanguage = useApp((s) => s.setLanguage);
+  const autoCheckUpdates = useApp((s) => s.autoCheckUpdates);
+  const setAutoCheckUpdates = useApp((s) => s.setAutoCheckUpdates);
+  const availableUpdate = useApp((s) => s.availableUpdate);
+  const setAvailableUpdate = useApp((s) => s.setAvailableUpdate);
   const toast = useApp((s) => s.toast);
 
   const [open, setOpen] = useState(false);
@@ -27,14 +38,18 @@ export function SettingsModal() {
   const [exported, setExported] = useState<string | null>(null);
   const busy = useRef({ checking: false, exporting: false });
 
+  const shownUpdate = update ?? availableUpdate;
+
   const checkUpdates = async () => {
     if (busy.current.checking) return;
     busy.current.checking = true;
     setChecking(true);
     try {
-      setUpdate(await bridge().checkForUpdates());
+      const res = await bridge().checkForUpdates();
+      setUpdate(res);
+      setAvailableUpdate(res.updateAvailable ? res : null);
     } catch (err) {
-      setUpdate({ currentVersion: "", updateAvailable: false, error: errMsg(err) });
+      setUpdate({ currentVersion: APP_VERSION, updateAvailable: false, error: errMsg(err) });
     } finally {
       busy.current.checking = false;
       setChecking(false);
@@ -49,10 +64,10 @@ export function SettingsModal() {
       const path = await bridge().exportDiagnostics();
       if (path) {
         setExported(path);
-        toast("Diagnostic report saved", "success");
+        toast(t("settings.diagnosticSavedToast"), "success");
       }
     } catch (err) {
-      toast(`Couldn't save the report: ${errMsg(err)}`, "error");
+      toast(t("settings.diagnosticSaveError", { message: errMsg(err) }), "error");
     } finally {
       busy.current.exporting = false;
       setExporting(false);
@@ -89,69 +104,87 @@ export function SettingsModal() {
     }
     try {
       await navigator.clipboard.writeText(url);
-      toast("Release link copied. Paste it into your browser to download.", "neutral");
+      toast(t("settings.releaseLinkCopied"), "neutral");
     } catch {
       toast(url, "neutral");
     }
   };
 
+  const currentVersionLabel = ver(shownUpdate?.currentVersion || APP_VERSION);
+
   return (
     <Modal
       open={open}
       onClose={() => setOpen(false)}
-      width={520}
-      title="Settings"
+      width={540}
+      title={t("settings.title")}
       footer={
         <Button variant="primary" onClick={() => setOpen(false)}>
-          Done
+          {t("common.done")}
         </Button>
       }
     >
       <div className="flex flex-col gap-5">
-        <Section title="Appearance">
-          <Row label="Theme" description="Match your computer, or always use light or dark.">
+        <Section title={t("settings.appearance")}>
+          <Row label={t("settings.theme")} description={t("settings.themeDesc")}>
             <Segmented
-              label="Theme"
+              label={t("settings.theme")}
               value={theme}
               onChange={setTheme}
               options={[
-                { value: "system", label: <><Monitor size={13} />System</> },
-                { value: "light", label: <><Sun size={13} />Light</> },
-                { value: "dark", label: <><Moon size={13} />Dark</> },
+                { value: "system", label: <><Monitor size={13} />{t("settings.themeSystem")}</> },
+                { value: "light", label: <><Sun size={13} />{t("settings.themeLight")}</> },
+                { value: "dark", label: <><Moon size={13} />{t("settings.themeDark")}</> },
               ]}
             />
           </Row>
+
+          <Row label={t("settings.language")} description={t("settings.languageDesc")}>
+            <LanguagePicker value={language} onChange={(l) => void setLanguage(l)} />
+          </Row>
         </Section>
 
-        <Section title="Advanced tools">
-          <Row label="Custom carving rules" description="Teach deep scans to recognize file types BringItBack doesn't know yet.">
+        <Section title={t("settings.advancedTools")}>
+          <Row label={t("settings.customRules")} description={t("settings.customRulesDesc")}>
             <Button size="sm" icon={<FileCode2 size={13} />} onClick={openCustomRules}>
-              Open…
+              {t("settings.openEllipsis")}
             </Button>
           </Row>
         </Section>
 
-        <Section title="Updates & diagnostics">
-          <Row label="Updates" description="Compares this copy with the latest release on GitHub.">
-            <Button size="sm" icon={checking ? <Spinner size={12} /> : <RefreshCw size={13} />} disabled={checking} onClick={() => void checkUpdates()}>
-              {checking ? "Checking…" : "Check for updates"}
-            </Button>
+        <Section title={t("settings.updatesAndDiagnostics")}>
+          <Row label={t("settings.updates")} description={t("settings.updatesDesc")}>
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-[11.5px] text-subtle" dir="ltr" title={t("settings.currentVersion", { version: currentVersionLabel })}>
+                {currentVersionLabel}
+              </span>
+              <Button size="sm" icon={checking ? <Spinner size={12} /> : <RefreshCw size={13} />} disabled={checking} onClick={() => void checkUpdates()}>
+                {checking ? t("common.checking") : t("settings.checkForUpdates")}
+              </Button>
+            </div>
           </Row>
-          {update && !checking && <UpdateResult result={update} onOpenRelease={(u) => void openRelease(u)} onRetry={() => void checkUpdates()} />}
+          {shownUpdate && !checking && <UpdateResult result={shownUpdate} onOpenRelease={(u) => void openRelease(u)} onRetry={() => void checkUpdates()} />}
 
-          <Row label="Diagnostic report" description="Helpful when filing a bug report on GitHub.">
+          <Switch
+            checked={autoCheckUpdates}
+            onChange={setAutoCheckUpdates}
+            label={t("settings.autoCheckUpdates")}
+            description={t("settings.autoCheckUpdatesDesc")}
+          />
+
+          <Row label={t("settings.diagnosticReport")} description={t("settings.diagnosticReportDesc")}>
             <Button size="sm" icon={exporting ? <Spinner size={12} /> : <FileDown size={13} />} disabled={exporting} onClick={() => void exportReport()}>
-              {exporting ? "Saving…" : "Export…"}
+              {exporting ? t("common.saving") : t("settings.exportEllipsis")}
             </Button>
           </Row>
           <p className="-mt-1 flex items-start gap-1.5 text-[11.5px] leading-snug text-subtle">
             <ShieldCheck size={13} className="mt-px shrink-0 text-intact" />
-            Includes OS, driver list, S.M.A.R.T. status, and error counts — never filenames, paths, or passwords.
+            {t("settings.diagnosticPrivacyNote")}
           </p>
           {exported && (
-            <div className="flex min-w-0 items-center gap-2 rounded-[8px] border border-line bg-sunken/60 py-1.5 pr-1.5 pl-2.5">
+            <div className="flex min-w-0 items-center gap-2 rounded-[8px] border border-line bg-sunken/60 py-1.5 pe-1.5 ps-2.5">
               <CheckCircle2 size={13} className="shrink-0 text-intact" />
-              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted" title={exported}>
+              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted" dir="ltr" title={exported}>
                 {exported}
               </span>
               <Button
@@ -160,13 +193,144 @@ export function SettingsModal() {
                 icon={<FolderOpen size={13} />}
                 onClick={() => void bridge().revealPath(exported).catch((err) => toast(errMsg(err), "error"))}
               >
-                {revealLabel}
+                {getRevealLabel()}
               </Button>
             </div>
           )}
         </Section>
       </div>
     </Modal>
+  );
+}
+
+function LanguagePicker({ value, onChange }: { value: LanguagePref; onChange: (l: LanguagePref) => void }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  const detectedInfo = getLocaleInfo(detectSystemLocale());
+  const currentLabel = value === "system" ? t("settings.languageSystem", { detected: detectedInfo.nativeName }) : getLocaleInfo(value).nativeName;
+
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+      return;
+    }
+    const onDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [open]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return SUPPORTED_LOCALES;
+    return SUPPORTED_LOCALES.filter(
+      (l) => l.nativeName.toLowerCase().includes(q) || l.englishName.toLowerCase().includes(q) || l.code.toLowerCase().includes(q),
+    );
+  }, [query]);
+
+  const pick = (next: LanguagePref) => {
+    onChange(next);
+    setOpen(false);
+  };
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-[7px] border border-line-strong bg-raised px-2.5 text-[12px] font-medium text-fg shadow-[0_1px_0_rgba(0,0,0,0.04)] transition-colors hover:bg-hover"
+      >
+        <Globe size={13} className="shrink-0 text-muted" />
+        <span className="truncate">{currentLabel}</span>
+        <ChevronDown size={12} className="shrink-0 text-subtle" />
+      </button>
+
+      {open && (
+        <div
+          role="dialog"
+          aria-label={t("settings.language")}
+          className="anim-pop absolute end-0 top-[calc(100%+6px)] z-50 w-[264px] overflow-hidden rounded-[10px] border border-line-strong bg-raised shadow-pop"
+        >
+          <div className="flex items-center gap-1.5 border-b border-line px-2.5 py-2">
+            <Search size={13} className="shrink-0 text-subtle" />
+            <input
+              autoFocus
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t("settings.languageSearchPlaceholder")}
+              className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:text-subtle"
+            />
+          </div>
+          <div role="listbox" className="scroll-quiet max-h-[240px] overflow-y-auto p-1">
+            {!query.trim() && (
+              <button
+                type="button"
+                role="option"
+                aria-selected={value === "system"}
+                onClick={() => pick("system")}
+                className={cx(
+                  "flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-start text-[12.5px] transition-colors",
+                  value === "system" ? "bg-accent-soft text-fg" : "text-fg hover:bg-hover",
+                )}
+              >
+                <span className={cx("flex size-3.5 shrink-0 items-center justify-center", value === "system" ? "text-accent" : "text-transparent")}>
+                  <Check size={12} strokeWidth={2.5} />
+                </span>
+                <span className="min-w-0 flex-1 truncate">{t("settings.languageSystem", { detected: detectedInfo.nativeName })}</span>
+              </button>
+            )}
+            {filtered.map((l) => {
+              const selected = value === l.code;
+              return (
+                <button
+                  key={l.code}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  onClick={() => pick(l.code)}
+                  className={cx(
+                    "flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-start text-[12.5px] transition-colors",
+                    selected ? "bg-accent-soft text-fg" : "text-fg hover:bg-hover",
+                  )}
+                >
+                  <span className={cx("flex size-3.5 shrink-0 items-center justify-center", selected ? "text-accent" : "text-transparent")}>
+                    <Check size={12} strokeWidth={2.5} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-medium" dir={l.dir}>
+                      {l.nativeName}
+                    </span>
+                    {l.englishName !== l.nativeName && <span className="block truncate text-[11px] text-subtle">{l.englishName}</span>}
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] text-subtle" dir="ltr">
+                    {l.code}
+                  </span>
+                </button>
+              );
+            })}
+            {filtered.length === 0 && (
+              <div className="px-2 py-4 text-center text-[12px] text-muted">{t("settings.noLanguageMatches", { query })}</div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -192,19 +356,20 @@ function Row({ label, description, children }: { label: string; description?: st
 }
 
 function UpdateResult({ result: r, onOpenRelease, onRetry }: { result: UpdateCheckResult; onOpenRelease: (url: string) => void; onRetry: () => void }) {
+  const { t } = useTranslation();
   if (r.error) {
     return (
       <Callout
         tone="caution"
         icon={<WifiOff size={15} />}
-        title="Couldn't check for updates"
+        title={t("settings.couldNotCheckUpdates")}
         action={
           <Button size="sm" variant="ghost" onClick={onRetry}>
-            Try again
+            {t("common.tryAgain")}
           </Button>
         }
       >
-        <span title={r.error}>You might be offline, or GitHub isn't reachable right now. Everything else keeps working.</span>
+        <span title={r.error}>{t("settings.offlineNote")}</span>
       </Callout>
     );
   }
@@ -216,16 +381,16 @@ function UpdateResult({ result: r, onOpenRelease, onRetry }: { result: UpdateChe
         <Callout
           tone="info"
           icon={<CircleArrowUp size={15} />}
-          title={`Update available: ${ver(r.latestVersion)}`}
+          title={t("settings.updateAvailable", { version: ver(r.latestVersion) })}
           action={
             r.releaseUrl ? (
               <Button size="sm" icon={<ExternalLink size={13} />} onClick={() => onOpenRelease(r.releaseUrl!)} title={r.releaseUrl}>
-                View release
+                {t("settings.viewRelease")}
               </Button>
             ) : undefined
           }
         >
-          You have {ver(r.currentVersion)}.
+          {t("settings.youHaveVersion", { version: ver(r.currentVersion || APP_VERSION) })}
         </Callout>
         {notes && (
           <div className="scroll-quiet max-h-36 overflow-y-auto rounded-[8px] border border-line bg-sunken/60 px-3 py-2 text-[12px] leading-relaxed whitespace-pre-wrap text-muted" data-selectable>
@@ -237,8 +402,8 @@ function UpdateResult({ result: r, onOpenRelease, onRetry }: { result: UpdateChe
   }
 
   return (
-    <Callout tone="success" icon={<CheckCircle2 size={15} />} title="You're up to date">
-      BringItBack {ver(r.currentVersion)} is the latest release.
+    <Callout tone="success" icon={<CheckCircle2 size={15} />} title={t("settings.upToDate")}>
+      {t("settings.latestReleaseNote", { version: ver(r.currentVersion || APP_VERSION) })}
     </Callout>
   );
 }

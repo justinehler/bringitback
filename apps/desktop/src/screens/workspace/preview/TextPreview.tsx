@@ -1,14 +1,16 @@
 import { useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Check, Copy, Search, WrapText, X } from "lucide-react";
 import type { PreviewPayload } from "@/api/bridge";
 import { Button, IconButton, cx } from "@/components/ui";
+import { formatCount } from "@/lib/format";
 import { highlight, TOK_CLASS } from "@/lib/highlight";
 
 type TextPayload = Extract<PreviewPayload, { kind: "text" }>;
-const LANG_LABEL = { markdown: "Markdown", json: "JSON", typescript: "TypeScript", rust: "Rust", plain: "Plain text", csv: "CSV" } as const;
 const INITIAL_LINES = 800;
 
 export function TextPreview({ p, partial, fullViewport = false }: { p: TextPayload; partial?: boolean; fullViewport?: boolean }) {
+  const { t } = useTranslation();
   const [wrap, setWrap] = useState(true);
   const [lineLimit, setLineLimit] = useState(INITIAL_LINES);
   const [copied, setCopied] = useState(false);
@@ -16,6 +18,19 @@ export function TextPreview({ p, partial, fullViewport = false }: { p: TextPaylo
   const [query, setQuery] = useState("");
   const lines = useMemo(() => highlight(p.text, p.language), [p.text, p.language]);
   const rawLines = useMemo(() => p.text.split("\n"), [p.text]);
+
+  const langLabel =
+    p.language === "markdown"
+      ? "Markdown"
+      : p.language === "json"
+        ? "JSON"
+        : p.language === "typescript"
+          ? "TypeScript"
+          : p.language === "rust"
+            ? "Rust"
+            : p.language === "csv"
+              ? "CSV"
+              : t("detail.plainText");
 
   const q = query.trim().toLowerCase();
   const filteredIndices = useMemo(() => {
@@ -44,21 +59,21 @@ export function TextPreview({ p, partial, fullViewport = false }: { p: TextPaylo
 
   return (
     <div className={cx("flex flex-col overflow-hidden rounded-[9px] border border-line", fullViewport && "min-h-0 flex-1")}>
-      <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-line bg-sunken/60 pr-1 pl-3">
+      <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-line bg-sunken/60 pe-1 ps-3">
         <span className="flex-1 truncate text-[11.5px] text-muted">
-          {LANG_LABEL[p.language]}
-          <span className="ml-2 font-mono text-subtle">
-            {filteredIndices ? `${filteredIndices.length.toLocaleString("en-US")} / ` : ""}
-            {lines.length.toLocaleString("en-US")} lines
+          {langLabel}
+          <span className="ms-2 font-mono text-subtle">
+            {filteredIndices ? `${formatCount(filteredIndices.length)} / ` : ""}
+            {t("common.lineCount", { count: lines.length })}
           </span>
         </span>
-        <IconButton size="sm" label={searchOpen ? "Hide search" : "Find in file"} active={searchOpen} onClick={() => setSearchOpen((v) => !v)}>
+        <IconButton size="sm" label={searchOpen ? t("detail.hideSearch") : t("detail.findInFile")} active={searchOpen} onClick={() => setSearchOpen((v) => !v)}>
           <Search size={13} />
         </IconButton>
-        <IconButton size="sm" label={copied ? "Copied" : "Copy preview text"} onClick={() => void copyAll()}>
+        <IconButton size="sm" label={copied ? t("common.copied") : t("detail.copyPreviewText")} onClick={() => void copyAll()}>
           {copied ? <Check size={13} className="text-intact" /> : <Copy size={13} />}
         </IconButton>
-        <IconButton size="sm" label={wrap ? "Don't wrap lines" : "Wrap lines"} active={wrap} onClick={() => setWrap(!wrap)}>
+        <IconButton size="sm" label={wrap ? t("detail.dontWrapLines") : t("detail.wrapLines")} active={wrap} onClick={() => setWrap(!wrap)}>
           <WrapText size={14} />
         </IconButton>
       </div>
@@ -73,17 +88,18 @@ export function TextPreview({ p, partial, fullViewport = false }: { p: TextPaylo
               setQuery(e.target.value);
               setLineLimit(INITIAL_LINES);
             }}
-            placeholder="Filter matching lines…"
+            placeholder={t("detail.filterLinesPlaceholder")}
             className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-subtle"
           />
           {query && (
-            <button type="button" onClick={() => setQuery("")} className="text-subtle hover:text-fg" aria-label="Clear filter">
+            <button type="button" onClick={() => setQuery("")} className="text-subtle hover:text-fg" aria-label={t("detail.clearFilter")}>
               <X size={12} />
             </button>
           )}
         </div>
       )}
       <pre
+        dir="ltr"
         className={cx(
           "scroll-quiet overflow-auto bg-surface py-2 font-mono text-[11.5px] leading-[1.6]",
           fullViewport ? "min-h-0 flex-1" : "max-h-[62vh]",
@@ -112,12 +128,12 @@ export function TextPreview({ p, partial, fullViewport = false }: { p: TextPaylo
           );
         })}
         {filteredIndices && filteredIndices.length === 0 && (
-          <div className="px-4 py-6 text-center font-sans text-[12px] text-subtle">No lines match “{query}”.</div>
+          <div className="px-4 py-6 text-center font-sans text-[12px] text-subtle">{t("detail.noLinesMatch", { query })}</div>
         )}
         {remaining > 0 && (
           <div className="mx-3 mt-2 border-t border-line pt-2 font-sans">
             <Button size="sm" variant="ghost" onClick={() => setLineLimit((n) => n + INITIAL_LINES)}>
-              Show {Math.min(remaining, INITIAL_LINES).toLocaleString("en-US")} more lines ({remaining.toLocaleString("en-US")} remaining)
+              {t("detail.showMoreLines", { shown: formatCount(Math.min(remaining, INITIAL_LINES)), remaining: formatCount(remaining) })}
             </Button>
           </div>
         )}
@@ -128,7 +144,7 @@ export function TextPreview({ p, partial, fullViewport = false }: { p: TextPaylo
               partial ? "border-overwritten text-overwritten" : "border-line-strong text-muted",
             )}
           >
-            {partial ? "The rest of this file may be damaged or overwritten." : "Preview limited to the first 256 KB — recover the file to view all of it."}
+            {partial ? t("detail.truncatedPartialNote") : t("detail.truncatedPreviewNote")}
           </div>
         )}
       </pre>

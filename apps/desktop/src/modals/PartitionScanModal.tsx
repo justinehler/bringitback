@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Check, Lock, OctagonAlert, Plus, ScanSearch, SearchCheck } from "lucide-react";
 import { bridge, type DeviceInfo, type PartitionScanProgress, type RecoveredPartition, type Unsubscribe } from "@/api/bridge";
 import { DeviceIcon } from "@/components/common";
@@ -17,6 +18,7 @@ const keyOf = (f: RecoveredPartition) => `${f.offset}:${f.length}`;
  * can be scanned like any other partition.
  */
 export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }: { open: boolean; deviceId: string | null; onClose: () => void }) {
+  const { t } = useTranslation();
   const devices = useApp((s) => s.devices);
   const refreshDevices = useApp((s) => s.refreshDevices);
   const startScan = useApp((s) => s.startScan);
@@ -105,7 +107,7 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
       const part = updated.partitions.find((p) => p.recovered && p.offset === f.offset) ?? updated.partitions.find((p) => p.offset === f.offset);
       setAdded((m) => new Map(m).set(key, part?.id ?? ""));
       await refreshDevices();
-      toast(`Added “${part?.name ?? f.label ?? f.kindLabel}” to ${device.name}`, "success");
+      toast(t("partitions.addedToast", { name: part?.name ?? f.label ?? f.kindLabel, device: device.name }), "success");
     } catch (err) {
       useApp.getState().handleActionError(err, () => void attach(f));
     } finally {
@@ -129,26 +131,34 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
       dismissable={!running && !starting}
       width={600}
       icon={<SearchCheck size={16} className="text-accent" />}
-      title={running ? "Looking for lost partitions…" : finished ? (found.length ? `Found ${found.length} ${found.length === 1 ? "partition" : "partitions"}` : "Partition search finished") : "Find lost partitions"}
+      title={
+        running
+          ? t("partitions.running")
+          : finished
+            ? found.length
+              ? t("partitions.foundTitle", { partitions: t("common.partitionCount", { count: found.length }) })
+              : t("partitions.finishedTitle")
+            : t("partitions.title")
+      }
       footer={
         running ? (
-          <Button onClick={cancel}>Cancel</Button>
+          <Button onClick={cancel}>{t("common.cancel")}</Button>
         ) : finished ? (
           <>
             <Button variant="ghost" onClick={() => setProgress(null)}>
-              Search again
+              {t("partitions.searchAgain")}
             </Button>
             <Button variant="primary" onClick={onClose}>
-              Done
+              {t("common.done")}
             </Button>
           </>
         ) : (
           <>
             <Button variant="ghost" onClick={onClose}>
-              Cancel
+              {t("common.cancel")}
             </Button>
             <Button variant="primary" disabled={!device || starting} onClick={() => void start()} icon={starting ? <Spinner size={13} /> : <ScanSearch size={14} />}>
-              Start search
+              {t("partitions.startSearch")}
             </Button>
           </>
         )
@@ -156,29 +166,23 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
     >
       {!progress ? (
         <div className="flex flex-col gap-5">
-          <p className="text-[12.5px] text-muted">
-            Searches the whole drive for volumes that were deleted, lost after re-partitioning, or hidden by a damaged partition table. Nothing on the drive is changed.
-          </p>
+          <p className="text-[12.5px] text-muted">{t("partitions.intro")}</p>
           <section className="flex flex-col gap-2">
-            <h3 className="text-[12.5px] font-semibold">Drive to search</h3>
+            <h3 className="text-[12.5px] font-semibold">{t("partitions.driveToSearch")}</h3>
             <DevicePicker devices={candidates} value={deviceId} onChange={setDeviceId} />
           </section>
           <section className="flex flex-col gap-2">
-            <h3 className="text-[12.5px] font-semibold">Search depth</h3>
+            <h3 className="text-[12.5px] font-semibold">{t("partitions.searchDepth")}</h3>
             <Segmented
-              label="Search depth"
+              label={t("partitions.searchDepth")}
               value={depth}
               onChange={setDepth}
               options={[
-                { value: "smart", label: "Smart scan" },
-                { value: "deep", label: "Deep scan" },
+                { value: "smart", label: t("partitions.smartScan") },
+                { value: "deep", label: t("partitions.deepScan") },
               ]}
             />
-            <p className="text-[11.5px] leading-snug text-subtle">
-              {depth === "smart"
-                ? "Fast. Checks where partitions normally start, and right after each one it finds. Finds nearly every partition made by a normal disk tool."
-                : "Thorough. Checks every sector, and can find a volume from its backup copies even when its start was wiped. Takes much longer on big drives."}
-            </p>
+            <p className="text-[11.5px] leading-snug text-subtle">{depth === "smart" ? t("partitions.smartDesc") : t("partitions.deepDesc")}</p>
           </section>
         </div>
       ) : (
@@ -186,34 +190,32 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
           <div className="flex flex-col gap-2">
             <ProgressBar value={fraction} tone={progress.state === "done" ? "intact" : progress.state === "failed" ? "overwritten" : "accent"} />
             <div className="flex flex-wrap justify-between gap-2 font-mono text-[11.5px] text-muted">
+              <span dir="ltr">{t("recovery.bytesProgress", { done: formatBytes(progress.bytesDone), total: formatBytes(progress.bytesTotal) })}</span>
               <span>
-                {formatBytes(progress.bytesDone)} of {formatBytes(progress.bytesTotal)}
-              </span>
-              <span>
-                {progress.deep ? "Deep scan" : "Smart scan"} · {formatCount(progress.hits)} {progress.hits === 1 ? "candidate" : "candidates"}
+                {progress.deep ? t("partitions.deepScan") : t("partitions.smartScan")} · {t("common.candidateCount", { count: progress.hits })}
               </span>
             </div>
-            {progress.unreadableBytes > 0 && <span className="text-[11.5px] text-partial">{formatBytes(progress.unreadableBytes)} couldn't be read and was skipped.</span>}
+            {progress.unreadableBytes > 0 && <span className="text-[11.5px] text-partial">{t("partitions.unreadableSkipped", { size: formatBytes(progress.unreadableBytes) })}</span>}
           </div>
 
           {progress.state === "failed" && (
-            <Callout tone="danger" icon={<OctagonAlert size={16} />} title="The search stopped">
-              {progress.error || "The drive stopped responding."}
+            <Callout tone="danger" icon={<OctagonAlert size={16} />} title={t("partitions.searchStopped")}>
+              {progress.error || t("partitions.driveStoppedResponding")}
             </Callout>
           )}
-          {progress.state === "cancelled" && <p className="text-[12.5px] text-muted">Search cancelled. Anything found so far is listed below.</p>}
+          {progress.state === "cancelled" && <p className="text-[12.5px] text-muted">{t("partitions.searchCancelled")}</p>}
 
           {running && found.length === 0 && (
             <p className="flex items-center gap-2 text-[12.5px] text-muted">
-              <Spinner size={13} /> Reading {device?.name ?? "the drive"}… results appear when the search finishes.
+              <Spinner size={13} /> {t("partitions.readingDrive", { name: device?.name ?? "" })}
             </p>
           )}
 
           {finished && found.length === 0 && progress.state === "done" && (
             <div className="rounded-[10px] border border-dashed border-line-strong px-5 py-8 text-center">
-              <div className="text-[13.5px] font-medium">No lost partitions found</div>
+              <div className="text-[13.5px] font-medium">{t("partitions.noLostPartitions")}</div>
               <p className="mx-auto mt-1 max-w-[380px] text-[12.5px] text-muted">
-                {progress.deep ? "The partition table already lists everything we could find." : "Try a Deep scan, which checks every sector boundary."}
+                {progress.deep ? t("partitions.noLostDeepHint") : t("partitions.noLostSmartHint")}
               </p>
             </div>
           )}
@@ -245,12 +247,6 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
   );
 }
 
-function confidenceOf(c: number): { label: string; cls: string } {
-  if (c >= 90) return { label: "High confidence", cls: "bg-intact-soft text-intact" };
-  if (c >= 60) return { label: "Medium confidence", cls: "bg-partial-soft text-partial" };
-  return { label: "Low confidence", cls: "bg-overwritten-soft text-overwritten" };
-}
-
 function FoundRow({
   f,
   adding,
@@ -267,54 +263,60 @@ function FoundRow({
   onAdd: () => void;
   onScan: (partitionId: string) => void;
 }) {
-  const conf = confidenceOf(f.confidence);
+  const { t } = useTranslation();
+  const conf =
+    f.confidence >= 90
+      ? { label: t("partitions.highConfidence"), cls: "bg-intact-soft text-intact" }
+      : f.confidence >= 60
+        ? { label: t("partitions.mediumConfidence"), cls: "bg-partial-soft text-partial" }
+        : { label: t("partitions.lowConfidence"), cls: "bg-overwritten-soft text-overwritten" };
   return (
     <div className="grid grid-cols-1 items-center gap-x-4 gap-y-2 border-b border-line px-3.5 py-3 last:border-b-0 sm:grid-cols-[minmax(0,1fr)_auto]">
       <div className="flex min-w-0 items-start gap-3">
         <div className="w-[56px] shrink-0 pt-px">{f.fs !== "unknown" ? <FsPill fs={f.fs} /> : <Tag>{f.kindLabel}</Tag>}</div>
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="truncate text-[13.5px] font-medium">{f.label || `${f.kindLabel} volume`}</span>
-            <span className="font-mono text-[11.5px] text-muted">
+            <span className="truncate text-[13.5px] font-medium">{f.label || t("partitions.volumeFallback", { kind: f.kindLabel })}</span>
+            <span className="font-mono text-[11.5px] text-muted" dir="ltr">
               {f.lengthExact ? "" : "≈ "}
               {formatBytes(f.length)}
             </span>
-            <span className={cx("inline-flex h-5 items-center rounded-full px-2 text-[11px] font-medium", conf.cls)} title={`${f.confidence}% confident`}>
+            <span className={cx("inline-flex h-5 items-center rounded-full px-2 text-[11px] font-medium", conf.cls)} title={`${f.confidence}%`}>
               {conf.label}
             </span>
             {f.encrypted && (
               <Tag tone="caution" icon={<Lock size={10.5} />}>
-                Encrypted
+                {t("partitions.encrypted")}
               </Tag>
             )}
           </div>
           <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] text-subtle">
-            <span className="font-mono" data-selectable title={`${formatCount(f.offset)} bytes from the start of the drive`}>
-              at {hex(f.offset)} · {formatCount(f.offset)} B
+            <span className="font-mono" data-selectable dir="ltr">
+              {hex(f.offset)} · {formatCount(f.offset)} B
             </span>
-            <span>{f.inLiveTable ? "Already in the partition table" : "Missing from the partition table"}</span>
-            {!f.lengthExact && <span title="This filesystem doesn't record its size, so it's assumed to run to the next partition or the end of the drive.">size estimated</span>}
+            <span>{f.inLiveTable ? t("partitions.alreadyInTable") : t("partitions.missingFromTable")}</span>
+            {!f.lengthExact && <span>{t("partitions.sizeEstimated")}</span>}
           </div>
-          {f.evidence.length > 0 && <div className="mt-0.5 truncate text-[11px] text-subtle">Found by: {f.evidence.join(", ")}</div>}
+          {f.evidence.length > 0 && <div className="mt-0.5 truncate text-[11px] text-subtle">{t("partitions.foundBy", { evidence: f.evidence.join(", ") })}</div>}
         </div>
       </div>
       <div className="flex items-center gap-1.5 sm:justify-end">
         {f.inLiveTable ? (
-          <span className="text-[12px] text-subtle">Listed already</span>
+          <span className="text-[12px] text-subtle">{t("partitions.listedAlready")}</span>
         ) : attachedId !== undefined ? (
           <>
             <span className="inline-flex items-center gap-1 text-[12px] text-intact">
-              <Check size={13} /> Added
+              <Check size={13} /> {t("partitions.added")}
             </span>
             {attachedId && (
               <Button size="sm" variant="secondary" icon={<ScanSearch size={13} />} onClick={() => onScan(attachedId)}>
-                Scan now
+                {t("partitions.scanNow")}
               </Button>
             )}
           </>
         ) : (
           <Button size="sm" variant="secondary" disabled={disabled} icon={adding ? <Spinner size={13} /> : <Plus size={13} />} onClick={onAdd}>
-            Add to drive
+            {t("partitions.addToDrive")}
           </Button>
         )}
       </div>
@@ -323,9 +325,10 @@ function FoundRow({
 }
 
 export function DevicePicker({ devices, value, onChange }: { devices: DeviceInfo[]; value: string | null; onChange: (id: string) => void }) {
-  if (devices.length === 0) return <p className="text-[12.5px] text-muted">No drives connected.</p>;
+  const { t } = useTranslation();
+  if (devices.length === 0) return <p className="text-[12.5px] text-muted">{t("partitions.noDrivesConnected")}</p>;
   return (
-    <div className="flex max-h-[220px] flex-col overflow-y-auto rounded-[9px] border border-line scroll-quiet" role="radiogroup" aria-label="Drive">
+    <div className="flex max-h-[220px] flex-col overflow-y-auto rounded-[9px] border border-line scroll-quiet" role="radiogroup" aria-label={t("partitions.driveToSearch")}>
       {devices.map((d) => {
         const sel = d.id === value;
         return (
@@ -335,15 +338,19 @@ export function DevicePicker({ devices, value, onChange }: { devices: DeviceInfo
             role="radio"
             aria-checked={sel}
             onClick={() => onChange(d.id)}
-            className={cx("flex items-center gap-3 border-b border-line px-3 py-2 text-left last:border-b-0", sel ? "bg-accent-soft" : "hover:bg-hover")}
+            className={cx("flex items-center gap-3 border-b border-line px-3 py-2 text-start last:border-b-0", sel ? "bg-accent-soft" : "hover:bg-hover")}
           >
             <span className={cx("flex size-4 shrink-0 items-center justify-center rounded-full border", sel ? "border-accent" : "border-line-strong")}>{sel && <span className="size-2 rounded-full bg-accent" />}</span>
             <span className="text-subtle">
               <DeviceIcon device={d} size={16} />
             </span>
             <span className="min-w-0 flex-1 truncate text-[12.5px]">{d.name}</span>
-            <span className="hidden font-mono text-[11px] text-subtle sm:inline">{d.media === "image" ? (d.virtualInfo ? "array" : "image") : d.node}</span>
-            <span className="font-mono text-[11px] text-subtle">{formatBytes(d.size)}</span>
+            <span className="hidden font-mono text-[11px] text-subtle sm:inline" dir="ltr">
+              {d.media === "image" ? (d.virtualInfo ? "array" : "image") : d.node}
+            </span>
+            <span className="font-mono text-[11px] text-subtle" dir="ltr">
+              {formatBytes(d.size)}
+            </span>
           </button>
         );
       })}

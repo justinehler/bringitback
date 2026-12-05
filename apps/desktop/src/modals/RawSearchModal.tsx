@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Check, Copy, ScanSearch, Search } from "lucide-react";
 import { bridge, type RawSearchHit, type RawSearchProgress, type SearchMode, type Unsubscribe } from "@/api/bridge";
 import { Button, Callout, Modal, ProgressBar, Segmented, Spinner, Switch, cx } from "@/components/ui";
@@ -7,12 +8,8 @@ import { useApp } from "@/state/store";
 
 /** Hits kept in the list; the engine can report up to 100 000. */
 const DISPLAY_CAP = 2_000;
-const MAX_HIT_OPTIONS = [
-  { value: "100", label: "100" },
-  { value: "1000", label: "1,000" },
-  { value: "10000", label: "10,000" },
-] as const;
-type MaxHits = (typeof MAX_HIT_OPTIONS)[number]["value"];
+const MAX_HIT_VALUES = ["100", "1000", "10000"] as const;
+type MaxHits = (typeof MAX_HIT_VALUES)[number];
 
 const HEX_RE = /^(0x)?[0-9a-fA-F]{2}([\s:-]*[0-9a-fA-F]{2})*$/;
 
@@ -20,6 +17,7 @@ const offsetHex = (n: number) => `0x${n.toString(16).toUpperCase()}`;
 
 /** Searches the raw sectors of the open scan's drive or partition for text or a byte pattern. */
 export function RawSearchModal() {
+  const { t } = useTranslation();
   const open = useApp((s) => s.rawSearchOpen);
   const setOpen = useApp((s) => s.setRawSearchOpen);
   const session = useApp((s) => s.session);
@@ -98,7 +96,7 @@ export function RawSearchModal() {
         setProgress((prev) => (prev && prev.state !== "running" && p.state === "running" ? prev : p));
         if (p.state !== "running") {
           jobRef.current = null;
-          if (p.state === "failed") setError(p.error || "The search couldn't finish.");
+          if (p.state === "failed") setError(p.error || t("rawSearch.searchFailedFallback"));
         }
       });
       setProgress((prev) => prev ?? { jobId, state: "running", bytesDone: 0, bytesTotal: session.bytesTotal, hits: [], totalHits: 0, hitLimitReached: false, unreadableBytes: 0 });
@@ -125,7 +123,7 @@ export function RawSearchModal() {
       setCopied(hit.offset);
       setTimeout(() => setCopied((c) => (c === hit.offset ? null : c)), 1400);
     } catch {
-      toast("Couldn't copy to the clipboard.", "error");
+      toast(t("rawSearch.copyFailed"), "error");
     }
   };
 
@@ -134,12 +132,9 @@ export function RawSearchModal() {
   const finished = !!progress && progress.state !== "running";
 
   return (
-    <Modal open={open} onClose={() => setOpen(false)} width={720} title="Raw search" icon={<ScanSearch size={16} className="text-accent" />}>
+    <Modal open={open} onClose={() => setOpen(false)} width={720} title={t("rawSearch.title")} icon={<ScanSearch size={16} className="text-accent" />}>
       <div className="flex flex-col gap-3.5">
-        <p className="text-[12.5px] leading-relaxed text-muted">
-          Look for words or bytes anywhere on <span className="font-medium text-fg">{session?.sourceLabel ?? "this drive"}</span>, including space no file
-          owns anymore. Handy for finding a lost note, an email address, or a known file header.
-        </p>
+        <p className="text-[12.5px] leading-relaxed text-muted">{t("rawSearch.intro", { source: session?.sourceLabel ?? t("rawSearch.thisDrive") })}</p>
 
         <form
           className="flex flex-col gap-2.5"
@@ -155,58 +150,59 @@ export function RawSearchModal() {
                 data-autofocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder={mode === "hex" ? "e.g. FF D8 FF E0" : "Text to find…"}
-                aria-label="Search for"
+                dir={mode === "hex" ? "ltr" : undefined}
+                placeholder={mode === "hex" ? t("rawSearch.hexPlaceholder") : t("rawSearch.textPlaceholder")}
+                aria-label={t("common.search")}
                 spellCheck={false}
                 className={cx("min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle", mode === "hex" && "font-mono")}
               />
             </label>
             {running ? (
               <Button onClick={cancel} disabled={starting}>
-                Cancel
+                {t("common.cancel")}
               </Button>
             ) : (
               <Button variant="primary" type="submit" disabled={!canSearch}>
-                Search
+                {t("common.search")}
               </Button>
             )}
           </div>
-          {hexInvalid && <div className="text-[11.5px] text-overwritten">Use pairs of hex digits, like “FF D8 FF” or “0x504B0304”.</div>}
+          {hexInvalid && <div className="text-[11.5px] text-overwritten">{t("rawSearch.hexInvalid")}</div>}
 
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
             <Segmented<SearchMode>
-              label="Search as"
+              label={t("rawSearch.searchAs")}
               size="sm"
               value={mode}
               onChange={setMode}
               options={[
-                { value: "utf8", label: "Text (UTF-8)", title: "Plain text, most files and web pages" },
-                { value: "utf16", label: "UTF-16", title: "Windows and Office text" },
-                { value: "hex", label: "Hex bytes", title: "An exact byte pattern" },
+                { value: "utf8", label: t("rawSearch.utf8") },
+                { value: "utf16", label: t("rawSearch.utf16") },
+                { value: "hex", label: t("rawSearch.hexBytes") },
               ]}
             />
             <div className={cx("w-[150px]", mode === "hex" && "pointer-events-none opacity-50")}>
-              <Switch checked={mode === "hex" ? true : caseSensitive} onChange={setCaseSensitive} label="Match case" />
+              <Switch checked={mode === "hex" ? true : caseSensitive} onChange={setCaseSensitive} label={t("rawSearch.matchCase")} />
             </div>
-            <label className="ml-auto flex items-center gap-1.5 text-[12px] text-muted">
-              Stop after
+            <label className="ms-auto flex items-center gap-1.5 text-[12px] text-muted">
+              {t("rawSearch.stopAfter")}
               <select
                 value={maxHits}
                 onChange={(e) => setMaxHits(e.target.value as MaxHits)}
                 className="h-7 rounded-[7px] border border-line bg-sunken px-2 text-[12px] text-fg outline-none focus:border-accent"
               >
-                {MAX_HIT_OPTIONS.map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
+                {MAX_HIT_VALUES.map((v) => (
+                  <option key={v} value={v}>
+                    {formatCount(Number(v))}
                   </option>
                 ))}
               </select>
-              hits
+              {t("rawSearch.hitsLabel")}
             </label>
           </div>
         </form>
 
-        {error && <Callout tone="danger" icon={<ScanSearch size={15} />} title="Search stopped">{error}</Callout>}
+        {error && <Callout tone="danger" icon={<ScanSearch size={15} />} title={t("rawSearch.searchStopped")}>{error}</Callout>}
 
         {progress && (
           <div className="flex flex-col gap-1.5">
@@ -214,21 +210,21 @@ export function RawSearchModal() {
               <span className="flex items-center gap-1.5">
                 {progress.state === "running" && <Spinner size={12} />}
                 {progress.state === "running"
-                  ? "Searching…"
+                  ? t("rawSearch.searching")
                   : progress.state === "done"
                     ? progress.hitLimitReached
-                      ? "Stopped at the hit limit"
-                      : "Search complete"
+                      ? t("rawSearch.stoppedAtLimit")
+                      : t("rawSearch.searchComplete")
                     : progress.state === "cancelled"
-                      ? "Search cancelled"
-                      : "Search failed"}
+                      ? t("rawSearch.searchCancelled")
+                      : t("rawSearch.searchFailed")}
               </span>
               <span className="tnum font-mono text-[11px]">
-                {formatBytes(progress.bytesDone)} of {formatBytes(progress.bytesTotal)} · {formatCount(total)} {total === 1 ? "hit" : "hits"}
+                {t("recovery.bytesProgress", { done: formatBytes(progress.bytesDone), total: formatBytes(progress.bytesTotal) })} · {t("common.hitCount", { count: total })}
               </span>
             </div>
             <ProgressBar value={progress.state === "done" ? 1 : frac} tone={progress.state === "done" ? "intact" : "accent"} />
-            {progress.unreadableBytes > 0 && <div className="text-[11.5px] text-partial">{formatBytes(progress.unreadableBytes)} couldn't be read and was skipped.</div>}
+            {progress.unreadableBytes > 0 && <div className="text-[11.5px] text-partial">{t("partitions.unreadableSkipped", { size: formatBytes(progress.unreadableBytes) })}</div>}
           </div>
         )}
 
@@ -236,39 +232,39 @@ export function RawSearchModal() {
           <div className="flex flex-col overflow-hidden rounded-[9px] border border-line">
             <div className="flex h-8 items-center justify-between border-b border-line bg-sunken/60 px-3 text-[11.5px] text-subtle">
               <span>
-                {total > hits.length ? `Showing the first ${formatCount(hits.length)} of ${formatCount(total)} hits` : `${formatCount(hits.length)} ${hits.length === 1 ? "hit" : "hits"}`}
+                {total > hits.length
+                  ? t("rawSearch.showingFirstHits", { shown: formatCount(hits.length), total: formatCount(total) })
+                  : t("common.hitCount", { count: hits.length })}
               </span>
               <Segmented<"ascii" | "hex">
-                label="Context view"
+                label={t("rawSearch.contextView")}
                 size="sm"
                 value={showHex ? "hex" : "ascii"}
                 onChange={(v) => setShowHex(v === "hex")}
                 options={[
-                  { value: "ascii", label: "Text" },
-                  { value: "hex", label: "Hex" },
+                  { value: "ascii", label: t("rawSearch.text") },
+                  { value: "hex", label: t("rawSearch.hex") },
                 ]}
               />
             </div>
-            <ul className="scroll-quiet max-h-[320px] divide-y divide-line overflow-y-auto" aria-label="Search hits">
+            <ul className="scroll-quiet max-h-[320px] divide-y divide-line overflow-y-auto" aria-label={t("rawSearch.hitsLabel")}>
               {hits.map((h, i) => (
                 <li key={`${h.offset}:${i}`} className="group flex items-start gap-3 px-3 py-2 hover:bg-hover/50">
-                  <div className="w-[118px] shrink-0">
+                  <div className="w-[118px] shrink-0" dir="ltr">
                     <div className="tnum font-mono text-[12px] text-fg">{offsetHex(h.offset)}</div>
-                    <div className="tnum font-mono text-[10.5px] text-subtle" title="Offset on the whole drive">
-                      dev {offsetHex(h.deviceOffset)}
-                    </div>
+                    <div className="tnum font-mono text-[10.5px] text-subtle">dev {offsetHex(h.deviceOffset)}</div>
                   </div>
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1" dir="ltr">
                     <div className="truncate text-[12.5px] font-medium text-fg" title={h.matchedText}>
-                      {h.matchedText || <span className="text-subtle">{formatCount(h.length)} bytes</span>}
+                      {h.matchedText || <span className="text-subtle">{t("common.byteCount", { count: h.length })}</span>}
                     </div>
                     <div className="mt-0.5 font-mono text-[11px] leading-snug break-all text-subtle">{showHex ? h.contextHex : h.contextAscii}</div>
                   </div>
                   <button
                     type="button"
                     onClick={() => void copyOffset(h)}
-                    title="Copy offset"
-                    aria-label={`Copy offset ${offsetHex(h.offset)}`}
+                    title={t("rawSearch.copyOffset")}
+                    aria-label={`${t("rawSearch.copyOffset")} ${offsetHex(h.offset)}`}
                     className="mt-0.5 shrink-0 rounded-[6px] p-1 text-subtle opacity-60 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-fg focus-visible:opacity-100"
                   >
                     {copied === h.offset ? <Check size={13} className="text-intact" /> : <Copy size={13} />}
@@ -280,9 +276,7 @@ export function RawSearchModal() {
         )}
 
         {finished && hits.length === 0 && progress.state === "done" && (
-          <div className="rounded-[9px] border border-dashed border-line px-4 py-6 text-center text-[12.5px] text-muted">
-            No matches. Try a shorter phrase, turn off “Match case”, or switch to UTF-16 for Windows documents.
-          </div>
+          <div className="rounded-[9px] border border-dashed border-line px-4 py-6 text-center text-[12.5px] text-muted">{t("rawSearch.noMatches")}</div>
         )}
       </div>
     </Modal>

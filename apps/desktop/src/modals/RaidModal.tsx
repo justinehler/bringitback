@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { AlertTriangle, ArrowDown, ArrowUp, Boxes, CheckCircle2, HardDrive, Info, OctagonAlert, Plus, SearchCheck, X } from "lucide-react";
 import { bridge, type DeviceInfo, type RaidCandidateInfo, type RaidLevel, type VirtualKind } from "@/api/bridge";
 import { Button, Callout, Checkbox, FsPill, IconButton, Modal, Segmented, Spinner, Tag, cx } from "@/components/ui";
@@ -84,6 +85,7 @@ function sourcesOf(devices: DeviceInfo[]): Source[] {
  * read-only, so the combined volume can be scanned like a normal drive.
  */
 export function RaidModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { t } = useTranslation();
   const devices = useApp((s) => s.devices);
   const refreshDevices = useApp((s) => s.refreshDevices);
   const toast = useApp((s) => s.toast);
@@ -155,7 +157,7 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
   const finish = async (created: DeviceInfo[]) => {
     await refreshDevices();
     const names = created.map((d) => `“${d.name}”`).join(", ");
-    toast(created.length ? `Assembled ${names}. It's listed with your drives, ready to scan.` : "Nothing new to assemble", created.length ? "success" : "neutral");
+    toast(created.length ? t("raid.assembledToast", { names }) : t("raid.nothingToAssemble"), created.length ? "success" : "neutral");
     onClose();
   };
 
@@ -178,11 +180,11 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
   const allowsMissing = level !== "raid0";
   const manualProblem =
     members.length < levelInfo.min
-      ? `${levelInfo.label} needs at least ${levelInfo.min} disks (including missing ones).`
+      ? t("raid.levelNeedMin", { level: levelInfo.label, min: levelInfo.min })
       : missing > maxMissing
-        ? `${levelInfo.label} can rebuild at most ${maxMissing} missing ${maxMissing === 1 ? "disk" : "disks"} here.`
+        ? t("raid.levelMaxMissing", { level: levelInfo.label, disks: t("common.diskCount", { count: maxMissing }) })
         : missing === members.length
-          ? "Add at least one real disk."
+          ? t("raid.addAtLeastOneDisk")
           : null;
 
   const assembleManual = async () => {
@@ -220,49 +222,47 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
       dismissable={busy !== "assemble"}
       width={620}
       icon={<Boxes size={16} className="text-accent" />}
-      title="RAID & LVM"
+      title={t("raid.title")}
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={busy === "assemble"}>
-            Cancel
+            {t("common.cancel")}
           </Button>
           {tab === "auto" ? (
             candidates && candidates.length > 0 ? (
               <Button variant="primary" disabled={chosen.size === 0 || !!busy} onClick={() => void assembleAuto()} icon={busy === "assemble" ? <Spinner size={13} /> : undefined}>
-                Assemble & mount
+                {t("raid.assembleAndMount")}
               </Button>
             ) : (
               <Button variant="primary" disabled={picked.size === 0 || !!busy} onClick={() => void probe()} icon={busy === "probe" ? <Spinner size={13} /> : <SearchCheck size={14} />}>
-                Probe members
+                {t("raid.probeMembers")}
               </Button>
             )
           ) : (
             <Button variant="primary" disabled={!!manualProblem || !!busy} onClick={() => void assembleManual()} icon={busy === "assemble" ? <Spinner size={13} /> : undefined}>
-              Assemble virtual array
+              {t("raid.assembleVirtualArray")}
             </Button>
           )}
         </>
       }
     >
       <div className="flex flex-col gap-4">
-        <p className="text-[12.5px] text-muted">
-          Some volumes are spread across several drives, like a NAS or a Linux server. Pick the drives that belong together and BringItBack will combine them, read-only, into one drive you can scan.
-        </p>
+        <p className="text-[12.5px] text-muted">{t("raid.intro")}</p>
         <Segmented
-          label="Assembly mode"
+          label={t("raid.assemblyMode")}
           value={tab}
-          onChange={(t) => {
-            setTab(t);
+          onChange={(nextTab) => {
+            setTab(nextTab);
             setError(null);
           }}
           options={[
-            { value: "auto", label: "Auto-detect" },
-            { value: "manual", label: "Manual RAID", title: "For arrays whose RAID information is missing or damaged" },
+            { value: "auto", label: t("raid.autoDetect") },
+            { value: "manual", label: t("raid.manualRaid"), title: t("raid.manualTooltip") },
           ]}
         />
 
         {error && (
-          <Callout tone="danger" icon={<OctagonAlert size={16} />} title="Couldn't assemble">
+          <Callout tone="danger" icon={<OctagonAlert size={16} />} title={t("raid.couldNotAssemble")}>
             {error}
           </Callout>
         )}
@@ -271,38 +271,41 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
           <>
             <section className="flex flex-col gap-2">
               <div className="flex items-baseline justify-between gap-2">
-                <h3 className="text-[12.5px] font-semibold">Member drives</h3>
-                <span className="text-[11.5px] text-subtle">{picked.size ? `${picked.size} selected` : "Pick every drive or partition from the array"}</span>
+                <h3 className="text-[12.5px] font-semibold">{t("raid.memberDrives")}</h3>
+                <span className="text-[11.5px] text-subtle">{picked.size ? t("raid.selectedCount", { count: picked.size }) : t("raid.pickEveryDrive")}</span>
               </div>
               <div className="scroll-quiet flex max-h-[240px] flex-col overflow-y-auto rounded-[9px] border border-line">
-                {sources.length === 0 && <p className="px-3 py-3 text-[12.5px] text-muted">No drives connected.</p>}
+                {sources.length === 0 && <p className="px-3 py-3 text-[12.5px] text-muted">{t("partitions.noDrivesConnected")}</p>}
                 {sources.map((s) => (
-                  <label key={s.id} className={cx("flex cursor-default items-center gap-3 border-b border-line py-2 pr-3 last:border-b-0 hover:bg-hover", s.nested ? "pl-9" : "pl-3", picked.has(s.id) && "bg-accent-soft/60")}>
+                  <label key={s.id} className={cx("flex cursor-default items-center gap-3 border-b border-line py-2 pe-3 last:border-b-0 hover:bg-hover", s.nested ? "ps-9" : "ps-3", picked.has(s.id) && "bg-accent-soft/60")}>
                     <Checkbox checked={picked.has(s.id)} onChange={(v) => togglePick(s.id, v)} label={s.label} />
                     {!s.nested && <HardDrive size={14} className="shrink-0 text-subtle" />}
                     <span className="min-w-0 flex-1">
                       <span className={cx("block truncate text-[12.5px]", !s.nested && "font-medium")}>{s.label}</span>
-                      <span className="block truncate font-mono text-[10.5px] text-subtle">{s.sub}</span>
+                      <span className="block truncate font-mono text-[10.5px] text-subtle" dir="ltr">
+                        {s.sub}
+                      </span>
                     </span>
-                    <span className="font-mono text-[11px] text-subtle">{formatBytes(s.size)}</span>
+                    <span className="font-mono text-[11px] text-subtle" dir="ltr">
+                      {formatBytes(s.size)}
+                    </span>
                   </label>
                 ))}
               </div>
             </section>
 
             {candidates && candidates.length === 0 && (
-              <Callout tone="info" icon={<Info size={15} />} title="No RAID or LVM information found">
-                These drives don't carry RAID or LVM information we can read. If you know how the array was set up, try{" "}
+              <Callout tone="info" icon={<Info size={15} />} title={t("raid.noInfoTitle")}>
+                {t("raid.noInfoBody")}{" "}
                 <button type="button" className="font-medium text-accent hover:underline" onClick={() => setTab("manual")}>
-                  Manual RAID
+                  {t("raid.manualRaid")}
                 </button>
-                .
               </Callout>
             )}
 
             {candidates && candidates.length > 0 && (
               <section className="flex flex-col gap-2">
-                <h3 className="text-[12.5px] font-semibold">Found</h3>
+                <h3 className="text-[12.5px] font-semibold">{t("raid.found")}</h3>
                 <div className="flex flex-col overflow-hidden rounded-[9px] border border-line">
                   {candidates.map((c) => (
                     <CandidateRow
@@ -326,10 +329,10 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
         ) : (
           <>
             <section className="flex flex-col gap-2">
-              <h3 className="text-[12.5px] font-semibold">RAID level</h3>
+              <h3 className="text-[12.5px] font-semibold">{t("raid.raidLevel")}</h3>
               <div className="overflow-x-auto">
                 <Segmented
-                  label="RAID level"
+                  label={t("raid.raidLevel")}
                   size="sm"
                   value={level}
                   onChange={(l) => {
@@ -346,28 +349,27 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {level !== "raid1" && (
                 <section className="flex flex-col gap-2">
-                  <h3 className="text-[12.5px] font-semibold">Chunk size</h3>
+                  <h3 className="text-[12.5px] font-semibold">{t("raid.chunkSize")}</h3>
                   <select
-                    aria-label="Chunk size"
+                    aria-label={t("raid.chunkSize")}
                     value={chunk}
                     onChange={(e) => setChunk(e.target.value as Chunk)}
                     className="h-8 rounded-[7px] border border-line-strong bg-surface px-2 text-[12.5px] outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
                   >
                     {CHUNKS.map((c) => (
                       <option key={c.value} value={c.value}>
-                        {c.label}
-                        {c.value === "512" ? " (Linux default)" : ""}
+                        {c.value === "512" ? t("raid.linuxDefault", { label: c.label }) : c.label}
                       </option>
                     ))}
                   </select>
-                  <p className="text-[11.5px] leading-snug text-subtle">How much data goes on one disk before moving to the next.</p>
+                  <p className="text-[11.5px] leading-snug text-subtle">{t("raid.chunkSizeDesc")}</p>
                 </section>
               )}
               {layoutsFor(level).length > 0 && (
                 <section className="flex flex-col gap-2">
-                  <h3 className="text-[12.5px] font-semibold">{level === "raid10" ? "Mirror layout" : "Parity layout"}</h3>
+                  <h3 className="text-[12.5px] font-semibold">{level === "raid10" ? t("raid.mirrorLayout") : t("raid.parityLayout")}</h3>
                   <select
-                    aria-label={level === "raid10" ? "Mirror layout" : "Parity layout"}
+                    aria-label={level === "raid10" ? t("raid.mirrorLayout") : t("raid.parityLayout")}
                     value={layout ?? ""}
                     onChange={(e) => setLayout(e.target.value)}
                     className="h-8 rounded-[7px] border border-line-strong bg-surface px-2 text-[12.5px] outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
@@ -378,17 +380,17 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
                       </option>
                     ))}
                   </select>
-                  <p className="text-[11.5px] leading-snug text-subtle">{level === "raid10" ? "How the copies are arranged across disks." : "How parity rotates across the disks."}</p>
+                  <p className="text-[11.5px] leading-snug text-subtle">{level === "raid10" ? t("raid.mirrorLayoutDesc") : t("raid.parityLayoutDesc")}</p>
                 </section>
               )}
             </div>
 
             <section className="flex flex-col gap-2">
               <div className="flex items-baseline justify-between gap-2">
-                <h3 className="text-[12.5px] font-semibold">Disks, in order</h3>
+                <h3 className="text-[12.5px] font-semibold">{t("raid.disksInOrder")}</h3>
                 <span className="text-[11.5px] text-subtle">
-                  {members.length} {members.length === 1 ? "disk" : "disks"}
-                  {missing > 0 && ` · ${missing} missing`}
+                  {t("common.diskCount", { count: members.length })}
+                  {missing > 0 && ` · ${t("raid.missingCount", { count: missing })}`}
                 </span>
               </div>
               {members.length > 0 && (
@@ -396,24 +398,32 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
                   {members.map((id, i) => {
                     const s = id ? byId.get(id) : null;
                     return (
-                      <li key={`${id ?? "missing"}-${i}`} className="flex items-center gap-2.5 border-b border-line py-1.5 pr-1.5 pl-3 last:border-b-0">
-                        <span className="w-12 shrink-0 text-[11.5px] font-medium text-subtle">Disk {i + 1}</span>
+                      <li key={`${id ?? "missing"}-${i}`} className="flex items-center gap-2.5 border-b border-line py-1.5 pe-1.5 ps-3 last:border-b-0">
+                        <span className="w-12 shrink-0 text-[11.5px] font-medium text-subtle">{t("raid.diskSlot", { index: i + 1 })}</span>
                         {id === null ? (
-                          <span className="min-w-0 flex-1 truncate rounded-[6px] border border-dashed border-line-strong px-2 py-1 text-[12px] text-muted">Missing disk (rebuilt from parity)</span>
+                          <span className="min-w-0 flex-1 truncate rounded-[6px] border border-dashed border-line-strong px-2 py-1 text-[12px] text-muted">{t("raid.missingDiskLabel")}</span>
                         ) : (
                           <span className="min-w-0 flex-1">
                             <span className="block truncate text-[12.5px]">{s?.label ?? id}</span>
-                            {s && <span className="block truncate font-mono text-[10.5px] text-subtle">{s.sub}</span>}
+                            {s && (
+                              <span className="block truncate font-mono text-[10.5px] text-subtle" dir="ltr">
+                                {s.sub}
+                              </span>
+                            )}
                           </span>
                         )}
-                        {s && <span className="hidden font-mono text-[11px] text-subtle sm:inline">{formatBytes(s.size)}</span>}
-                        <IconButton label="Move up" size="sm" disabled={i === 0} onClick={() => move(i, -1)}>
+                        {s && (
+                          <span className="hidden font-mono text-[11px] text-subtle sm:inline" dir="ltr">
+                            {formatBytes(s.size)}
+                          </span>
+                        )}
+                        <IconButton label={t("raid.moveUp")} size="sm" disabled={i === 0} onClick={() => move(i, -1)}>
                           <ArrowUp size={13} />
                         </IconButton>
-                        <IconButton label="Move down" size="sm" disabled={i === members.length - 1} onClick={() => move(i, 1)}>
+                        <IconButton label={t("raid.moveDown")} size="sm" disabled={i === members.length - 1} onClick={() => move(i, 1)}>
                           <ArrowDown size={13} />
                         </IconButton>
-                        <IconButton label="Remove" size="sm" onClick={() => setMembers((m) => m.filter((_, j) => j !== i))}>
+                        <IconButton label={t("common.remove")} size="sm" onClick={() => setMembers((m) => m.filter((_, j) => j !== i))}>
                           <X size={13} />
                         </IconButton>
                       </li>
@@ -423,13 +433,13 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
               )}
               <div className="flex flex-wrap items-center gap-2">
                 <select
-                  aria-label="Add a disk"
+                  aria-label={t("raid.addDisk")}
                   value=""
                   disabled={unused.length === 0}
                   onChange={(e) => e.target.value && setMembers((m) => [...m, e.target.value])}
                   className="h-8 min-w-0 max-w-full flex-1 rounded-[7px] border border-line-strong bg-surface px-2 text-[12.5px] text-muted outline-none focus:border-accent focus:ring-2 focus:ring-accent/20 disabled:opacity-50 sm:max-w-[320px]"
                 >
-                  <option value="">Add a disk…</option>
+                  <option value="">{t("raid.addDisk")}</option>
                   {unused.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.nested ? "  " : ""}
@@ -439,23 +449,21 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
                 </select>
                 {allowsMissing && (
                   <Button size="sm" variant="ghost" icon={<Plus size={13} />} onClick={() => setMembers((m) => [...m, null])}>
-                    Missing disk
+                    {t("raid.missingDiskBtn")}
                   </Button>
                 )}
               </div>
-              <p className="text-[11.5px] leading-snug text-subtle">
-                Order matters: put the disks in their original slot order. If the scan shows scrambled files, try another order or chunk size; nothing on the disks is changed.
-              </p>
+              <p className="text-[11.5px] leading-snug text-subtle">{t("raid.orderHint")}</p>
               {members.length > 0 && manualProblem && <p className="text-[12px] text-partial">{manualProblem}</p>}
             </section>
 
             <label className="flex flex-col gap-1.5">
-              <span className="text-[12.5px] font-semibold">Name (optional)</span>
+              <span className="text-[12.5px] font-semibold">{t("raid.nameOptional")}</span>
               <input
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder={`${levelInfo.label} array`}
+                placeholder={t("raid.arrayPlaceholder", { level: levelInfo.label })}
                 className="h-8 rounded-[7px] border border-line-strong bg-surface px-2.5 text-[12.5px] outline-none placeholder:text-subtle focus:border-accent focus:ring-2 focus:ring-accent/20"
               />
             </label>
@@ -467,6 +475,7 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
 }
 
 function CandidateRow({ c, checked, onChange }: { c: RaidCandidateInfo; checked: boolean; onChange: (v: boolean) => void }) {
+  const { t } = useTranslation();
   const info = VIRTUAL_KIND[c.kind];
   const degraded = c.warnings.some((w) => /missing|degraded|absent/i.test(w));
   const ready = c.available && !c.deviceId;
@@ -479,29 +488,33 @@ function CandidateRow({ c, checked, onChange }: { c: RaidCandidateInfo; checked:
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="truncate text-[13px] font-medium">{c.name}</span>
           {c.fs !== "unknown" && <FsPill fs={c.fs} />}
-          {c.size != null && <span className="font-mono text-[11.5px] text-muted">{formatBytes(c.size)}</span>}
+          {c.size != null && (
+            <span className="font-mono text-[11.5px] text-muted" dir="ltr">
+              {formatBytes(c.size)}
+            </span>
+          )}
           {c.deviceId ? (
-            <Tag tone="accent">Already assembled</Tag>
+            <Tag tone="accent">{t("raid.alreadyAssembled")}</Tag>
           ) : !c.available ? (
-            <Tag tone="caution">Can't assemble</Tag>
+            <Tag tone="caution">{t("raid.cannotAssemble")}</Tag>
           ) : degraded ? (
             <Tag tone="caution" icon={<AlertTriangle size={10.5} />}>
-              Degraded
+              {t("raid.degraded")}
             </Tag>
           ) : (
             <span className="inline-flex h-5 items-center gap-1 rounded-[5px] bg-intact-soft px-1.5 text-[11px] font-medium text-intact">
-              <CheckCircle2 size={10.5} /> Complete
+              <CheckCircle2 size={10.5} /> {t("raid.complete")}
             </span>
           )}
         </div>
         <div className="mt-0.5 text-[11.5px] text-muted">
-          {info.label} · {c.members.length} {c.members.length === 1 ? "member" : "members"} found
+          {info.label} · {t("raid.membersFound", { members: t("common.memberCount", { count: c.members.length }) })}
         </div>
         <div className="text-[11.5px] text-subtle">{info.about}</div>
         {c.members.length > 0 && (
           <ul className="mt-1.5 flex flex-col gap-0.5">
             {c.members.map((m) => (
-              <li key={m.id} className="truncate font-mono text-[10.5px] text-subtle">
+              <li key={m.id} className="truncate font-mono text-[10.5px] text-subtle" dir="ltr">
                 {m.label} · {formatBytes(m.size)}
                 {m.detail ? ` · ${m.detail}` : ""}
               </li>

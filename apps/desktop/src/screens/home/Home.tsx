@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import {
   Boxes,
   ChevronDown,
@@ -22,7 +23,7 @@ import {
 import { bridge, type DeviceInfo, type PartitionInfo, type RecentSessionInfo } from "@/api/bridge";
 import { Button, Callout, FsPill, IconButton, Spinner, Tag, cx } from "@/components/ui";
 import { DeviceIcon } from "@/components/common";
-import { formatBytes, formatCount, formatDate } from "@/lib/format";
+import { formatBytes, formatCount, formatRelativeTime } from "@/lib/format";
 import { PartitionScanModal } from "@/modals/PartitionScanModal";
 import { RaidModal, VIRTUAL_KIND } from "@/modals/RaidModal";
 import { loadSavedScan, openDiskImage } from "@/state/actions";
@@ -44,6 +45,7 @@ type DeepScanRequest = (device: DeviceInfo, partitionId: string | null) => void;
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export function Home() {
+  const { t } = useTranslation();
   const devices = useApp((s) => s.devices);
   const loading = useApp((s) => s.devicesLoading);
   const error = useApp((s) => s.devicesError);
@@ -89,21 +91,21 @@ export function Home() {
     <div className="scroll-quiet min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-[1000px] px-4 pt-6 pb-14 sm:px-8">
         <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
-          <h1 className="text-[20px] font-semibold tracking-[-0.02em]">Drives</h1>
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em]">{t("home.title")}</h1>
           <div className="flex flex-wrap items-center gap-2">
             <Button icon={<Disc3 size={14} />} onClick={() => void openDiskImage()}>
-              Open disk image
+              {t("home.openDiskImage")}
             </Button>
             <Button icon={<FolderOpen size={14} />} onClick={() => void loadSavedScan()}>
-              Load scan
+              {t("home.loadScan")}
             </Button>
             <Button icon={<Copy size={14} />} onClick={() => setImagerOpen(true)}>
-              Create image
+              {t("home.createImage")}
             </Button>
-            <Button variant="ghost" icon={<Boxes size={14} />} title="Combine drives from a NAS, RAID set or LVM volume group" onClick={() => setRaidOpen(true)}>
-              RAID / LVM
+            <Button variant="ghost" icon={<Boxes size={14} />} title={t("home.raidLvmTooltip")} onClick={() => setRaidOpen(true)}>
+              {t("home.raidLvm")}
             </Button>
-            <IconButton label="Refresh drives" onClick={() => void refresh()}>
+            <IconButton label={t("home.refreshDrives")} onClick={() => void refresh()}>
               <RefreshCw size={15} className={cx(loading && "animate-spin")} />
             </IconButton>
           </div>
@@ -113,18 +115,18 @@ export function Home() {
 
         <div className="mt-5 flex flex-col gap-3.5">
           {error && (
-            <Callout tone="danger" icon={<ShieldAlert size={16} />} title="Couldn't list drives">
+            <Callout tone="danger" icon={<ShieldAlert size={16} />} title={t("home.couldNotListDrives")}>
               {error}{" "}
               <button type="button" className="font-medium text-accent hover:underline" onClick={() => void refresh()}>
-                Retry
+                {t("common.retry")}
               </button>
             </Callout>
           )}
           {loading && devices.length === 0 && [0, 1, 2].map((i) => <div key={i} className="h-[120px] animate-pulse rounded-[12px] border border-line bg-surface" />)}
           {physical.map(card)}
-          {arrays.length > 0 && <h2 className="mt-3 text-[12.5px] font-semibold text-muted">RAID & LVM arrays</h2>}
+          {arrays.length > 0 && <h2 className="mt-3 text-[12.5px] font-semibold text-muted">{t("home.raidLvmArrays")}</h2>}
           {arrays.map(card)}
-          {openedImages.length > 0 && <h2 className="mt-3 text-[12.5px] font-semibold text-muted">Disk images</h2>}
+          {openedImages.length > 0 && <h2 className="mt-3 text-[12.5px] font-semibold text-muted">{t("home.diskImages")}</h2>}
           {openedImages.map(card)}
           {systemImages.length > 0 && (
             <div className="mt-1 flex flex-col gap-3">
@@ -133,16 +135,16 @@ export function Home() {
                 onClick={() => setShowSystemImages((v) => !v)}
                 className="flex w-fit items-center gap-1.5 rounded-[7px] px-2 py-1 text-[12px] text-subtle transition-colors hover:bg-hover hover:text-muted"
               >
-                <ChevronDown size={13} className={cx("transition-transform", !showSystemImages && "-rotate-90")} />
-                {showSystemImages ? "Hide system disk images" : `Show ${systemImages.length} system disk ${systemImages.length === 1 ? "image" : "images"}`}
+                <ChevronDown size={13} className={cx("transition-transform", !showSystemImages && "-rotate-90 rtl:rotate-90")} />
+                {showSystemImages ? t("home.hideSystemDiskImages") : t("home.showSystemDiskImages", { count: systemImages.length })}
               </button>
               {showSystemImages && systemImages.map(card)}
             </div>
           )}
           {!loading && !error && devices.length === 0 && (
             <div className="rounded-[12px] border border-dashed border-line-strong px-6 py-12 text-center">
-              <div className="text-[14px] font-medium">No drives detected</div>
-              <p className="mx-auto mt-1 text-[13px] text-muted">Connect a drive or open a disk image.</p>
+              <div className="text-[14px] font-medium">{t("home.noDrivesDetected")}</div>
+              <p className="mx-auto mt-1 text-[13px] text-muted">{t("home.noDrivesSubtitle")}</p>
             </div>
           )}
         </div>
@@ -151,7 +153,7 @@ export function Home() {
 
         <p className="mt-7 flex items-center gap-2 text-[12px] text-subtle">
           <ShieldCheck size={14} className="shrink-0 text-intact" />
-          Read-only scanning. Recovered files always save to another drive.
+          {t("home.readOnlyNote")}
         </p>
       </div>
 
@@ -164,6 +166,7 @@ export function Home() {
 /* ------------------------------ Recent scans ------------------------------ */
 
 function useRecentSessions() {
+  const { t } = useTranslation();
   const openSession = useApp((s) => s.openSession);
   const toast = useApp((s) => s.toast);
   const [items, setItems] = useState<RecentSessionInfo[]>([]);
@@ -193,13 +196,13 @@ function useRecentSessions() {
         const doResume = () => {
           void bridge()
             .resumeScan(s.id)
-            .then(() => toast("Scan resumed where it left off", "success"))
+            .then(() => toast(t("home.scanResumed"), "success"))
             .catch((err) => useApp.getState().handleActionError(err, doResume));
         };
         if (s.mode === "deep") useApp.getState().requestSmartGuard(s.deviceId, doResume);
         else doResume();
       } else if (resume && s.state !== "running" && s.state !== "done") {
-        toast("This scan can't continue, but everything it found is here.", "neutral");
+        toast(t("home.scanCannotContinue"), "neutral");
       }
     } catch (err) {
       useApp.getState().handleActionError(err, () => void open(item, resume));
@@ -220,46 +223,32 @@ function useRecentSessions() {
   return { items, opening, open, remove };
 }
 
-function relativeTime(iso: string): string {
-  const t = Date.parse(iso);
-  if (Number.isNaN(t)) return "";
-  const s = Math.max(0, (Date.now() - t) / 1000);
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  if (s < 86_400) {
-    const h = Math.floor(s / 3600);
-    return `${h} ${h === 1 ? "hour" : "hours"} ago`;
-  }
-  const d = Math.floor(s / 86_400);
-  if (d === 1) return "yesterday";
-  if (d < 7) return `${d} days ago`;
-  return formatDate(iso);
-}
-
 function RecentStatus({ item }: { item: RecentSessionInfo }) {
+  const { t } = useTranslation();
   const [label, cls] =
     item.status === "interrupted"
-      ? [item.resumable ? "Interrupted — resumable" : "Interrupted", "bg-partial-soft text-partial"]
+      ? [item.resumable ? t("home.statusInterruptedResumable") : t("home.statusInterrupted"), "bg-partial-soft text-partial"]
       : item.status === "paused"
-        ? ["Paused", "bg-partial-soft text-partial"]
+        ? [t("home.statusPaused"), "bg-partial-soft text-partial"]
         : item.status === "running"
-          ? ["Running", "bg-active-soft text-active"]
+          ? [t("home.statusRunning"), "bg-active-soft text-active"]
           : item.status === "done"
-            ? ["Completed", "bg-intact-soft text-intact"]
-            : ["Failed", "bg-overwritten-soft text-overwritten"];
+            ? [t("home.statusCompleted"), "bg-intact-soft text-intact"]
+            : [t("home.statusFailed"), "bg-overwritten-soft text-overwritten"];
   return <span className={cx("inline-flex h-5 shrink-0 items-center rounded-full px-2 text-[11px] font-medium whitespace-nowrap", cls)}>{label}</span>;
 }
 
 const RECENT_COLLAPSED = 3;
 
 function RecentScans({ items, opening, open, remove }: ReturnType<typeof useRecentSessions>) {
+  const { t } = useTranslation();
   const [showAll, setShowAll] = useState(false);
   const shown = showAll ? items : items.slice(0, RECENT_COLLAPSED);
   return (
-    <section aria-label="Recent scans">
+    <section aria-label={t("home.recentScans")}>
       <h2 className="mb-2 flex items-center gap-1.5 text-[12.5px] font-semibold text-muted">
         <History size={13} />
-        Recent scans
+        {t("home.recentScans")}
       </h2>
       <div className="overflow-hidden rounded-[12px] border border-line bg-surface shadow-[0_1px_2px_rgba(0,0,0,0.04)]">
         {shown.map((r) => {
@@ -267,10 +256,10 @@ function RecentScans({ items, opening, open, remove }: ReturnType<typeof useRece
           const pct = r.status !== "done" && r.bytesScanned > 0 && r.bytesTotal > 0 ? Math.min(99, Math.floor((r.bytesScanned / r.bytesTotal) * 100)) : null;
           const busyHere = opening === r.path;
           const details = [
-            `${formatCount(r.entriesFound)} ${r.entriesFound === 1 ? "file" : "files"}`,
-            r.carvedFound > 0 ? `${formatCount(r.carvedFound)} carved` : null,
-            pct !== null ? `${pct}% scanned` : null,
-            relativeTime(r.updatedAt),
+            t("common.fileCount", { count: r.entriesFound }),
+            r.carvedFound > 0 ? t("home.carvedDetail", { count: formatCount(r.carvedFound) }) : null,
+            pct !== null ? t("home.scannedPercent", { percent: pct }) : null,
+            formatRelativeTime(r.updatedAt),
           ].filter(Boolean);
           return (
             <div key={r.path} className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2.5 last:border-b-0">
@@ -280,15 +269,15 @@ function RecentScans({ items, opening, open, remove }: ReturnType<typeof useRece
                 </div>
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="truncate text-[13px] font-medium" title={r.path}>
+                    <span className="truncate text-[13px] font-medium" dir="auto" title={r.path}>
                       {r.sourceLabel}
                     </span>
-                    <span className="text-[11.5px] text-subtle">{r.mode === "deep" ? "Deep scan" : "Quick scan"}</span>
+                    <span className="text-[11.5px] text-subtle">{r.mode === "deep" ? t("home.deepScan") : t("home.quickScan")}</span>
                     <RecentStatus item={r} />
                   </div>
                   <div className="mt-0.5 truncate text-[11.5px] text-muted">
                     {details.join(" · ")}
-                    {!r.sourceAvailable && canResume && <span className="text-subtle"> · reconnect the drive to continue</span>}
+                    {!r.sourceAvailable && canResume && <span className="text-subtle"> · {t("home.reconnectToContinue")}</span>}
                   </div>
                 </div>
               </div>
@@ -296,25 +285,25 @@ function RecentScans({ items, opening, open, remove }: ReturnType<typeof useRece
                 {canResume ? (
                   <>
                     <Button size="sm" variant="ghost" disabled={!!opening} onClick={() => void open(r, false)}>
-                      Open
+                      {t("common.open")}
                     </Button>
                     <Button
                       size="sm"
                       variant="secondary"
                       disabled={!!opening || !r.sourceAvailable}
-                      title={r.sourceAvailable ? "Continue scanning from where it stopped" : "Connect the drive (or put the disk image back) to resume"}
+                      title={r.sourceAvailable ? t("home.resumeTooltip") : t("home.reconnectTooltip")}
                       icon={busyHere ? <Spinner size={13} /> : <Play size={12} />}
                       onClick={() => void open(r, true)}
                     >
-                      Resume
+                      {t("home.resume")}
                     </Button>
                   </>
                 ) : (
                   <Button size="sm" variant="secondary" disabled={!!opening} icon={busyHere ? <Spinner size={13} /> : undefined} onClick={() => void open(r, false)}>
-                    Open
+                    {t("common.open")}
                   </Button>
                 )}
-                <IconButton label="Remove from recent scans" size="sm" className="text-subtle" onClick={() => void remove(r)}>
+                <IconButton label={t("home.removeRecent")} size="sm" className="text-subtle" onClick={() => void remove(r)}>
                   <X size={14} />
                 </IconButton>
               </div>
@@ -325,10 +314,10 @@ function RecentScans({ items, opening, open, remove }: ReturnType<typeof useRece
           <button
             type="button"
             onClick={() => setShowAll((v) => !v)}
-            className="flex w-full items-center gap-1.5 bg-sunken/40 px-4 py-1.5 text-left text-[11.5px] text-subtle transition-colors hover:bg-hover hover:text-muted"
+            className="flex w-full items-center gap-1.5 bg-sunken/40 px-4 py-1.5 text-start text-[11.5px] text-subtle transition-colors hover:bg-hover hover:text-muted"
           >
-            <ChevronDown size={13} className={cx("transition-transform", !showAll && "-rotate-90")} />
-            {showAll ? "Show fewer" : `Show ${items.length - RECENT_COLLAPSED} more`}
+            <ChevronDown size={13} className={cx("transition-transform", !showAll && "-rotate-90 rtl:rotate-90")} />
+            {showAll ? t("common.showFewer") : t("common.showMore", { count: items.length - RECENT_COLLAPSED })}
           </button>
         )}
       </div>
@@ -339,6 +328,7 @@ function RecentScans({ items, opening, open, remove }: ReturnType<typeof useRece
 /* --------------------------------- Drives --------------------------------- */
 
 function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceInfo; onDeepScan: DeepScanRequest; onFindPartitions: (deviceId: string) => void }) {
+  const { t } = useTranslation();
   const startingTarget = useApp((s) => s.startingScanTarget);
   const setImagerOpen = useApp((s) => s.setImagerOpen);
   const refresh = useApp((s) => s.refreshDevices);
@@ -350,12 +340,19 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
   const visiblePartitions = device.partitions.filter((p) => p.role !== "System");
   const systemPartitions = device.partitions.filter((p) => p.role === "System");
   const shown = showSystem ? device.partitions : visiblePartitions.length > 0 ? visiblePartitions : device.partitions;
-  const mediaLabel = device.media === "image" ? "Disk image" : device.media === "ssd" ? "SSD" : device.media === "hdd" ? "Hard drive" : "Flash card";
+  const mediaLabel =
+    device.media === "image"
+      ? t("home.mediaDiskImage")
+      : device.media === "ssd"
+        ? t("home.mediaSsd")
+        : device.media === "hdd"
+          ? t("home.mediaHdd")
+          : t("home.mediaFlash");
   const subtitle = virtual
-    ? `${virtual.detail} · ${formatBytes(device.size)} · read-only`
+    ? `${virtual.detail} · ${formatBytes(device.size)} · ${t("home.readOnly")}`
     : device.media === "image"
-      ? (device.imagePath ?? `Virtual disk image · ${formatBytes(device.size)}`)
-      : `${device.isInternal ? "Internal" : "External"} · ${mediaLabel} · ${formatBytes(device.size)}`;
+      ? (device.imagePath ?? t("home.virtualDiskImage", { size: formatBytes(device.size) }))
+      : `${device.isInternal ? t("home.internal") : t("home.external")} · ${mediaLabel} · ${formatBytes(device.size)}`;
   const busy = startingTarget !== null;
   const startingWhole = startingTarget === `${device.id}:whole`;
 
@@ -364,7 +361,7 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
     try {
       await bridge().removeVirtualDevice(device.id);
       await refresh();
-      toast(`Removed “${device.name}”. Its member drives weren't changed.`, "success");
+      toast(t("home.removedArrayToast", { name: device.name }), "success");
     } catch (err) {
       toast(errText(err), "error");
       setRemoving(false);
@@ -379,21 +376,21 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="truncate text-[14px] font-semibold tracking-[-0.01em]">{device.name}</h3>
+            <h3 className="truncate text-[14px] font-semibold tracking-[-0.01em]" dir="auto">{device.name}</h3>
             {virtual && (
-              <span title={`${VIRTUAL_KIND[virtual.kind].about} Assembled read-only from ${virtual.memberIds.length} ${virtual.memberIds.length === 1 ? "member" : "members"}.`}>
+              <span title={t("home.assembledTooltip", { about: VIRTUAL_KIND[virtual.kind].about, members: t("common.memberCount", { count: virtual.memberIds.length }) })}>
                 <Tag tone="active" icon={<Boxes size={10.5} />}>
                   {VIRTUAL_KIND[virtual.kind].label}
                 </Tag>
               </span>
             )}
-            {device.smart?.recommendImageFirst && <Tag tone="caution">{device.smart.status === "failing" ? "Drive failing" : "SMART warning"}</Tag>}
-            {device.trim.enabled && <Tag tone="caution">TRIM on</Tag>}
+            {device.smart?.recommendImageFirst && <Tag tone="caution">{device.smart.status === "failing" ? t("home.driveFailing") : t("home.smartWarning")}</Tag>}
+            {device.trim.enabled && <Tag tone="caution">{t("home.trimOn")}</Tag>}
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[12px] text-muted">
-            <span className="truncate">{subtitle}</span>
+            <span className="truncate" dir={device.media === "image" && device.imagePath ? "ltr" : "auto"}>{subtitle}</span>
             {device.media !== "image" && (
-              <span className="hidden font-mono text-[11px] text-subtle sm:inline" data-selectable>
+              <span className="hidden font-mono text-[11px] text-subtle sm:inline" dir="ltr" data-selectable>
                 {device.node}
               </span>
             )}
@@ -401,13 +398,13 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
         </div>
         <div className="flex items-center gap-1">
           {virtual ? (
-            <Button size="sm" variant="ghost" disabled={busy || removing} icon={removing ? <Spinner size={13} /> : <X size={14} />} title="Close this virtual array (member drives aren't changed)" onClick={() => void removeArray()}>
-              Remove
+            <Button size="sm" variant="ghost" disabled={busy || removing} icon={removing ? <Spinner size={13} /> : <X size={14} />} title={t("home.removeArrayTooltip")} onClick={() => void removeArray()}>
+              {t("common.remove")}
             </Button>
           ) : (
             device.media !== "image" && (
-              <Button size="sm" variant="ghost" disabled={busy} icon={<HardDriveDownload size={14} />} title="Copy this drive to an image file first; safest for failing drives" onClick={() => setImagerOpen(true, device.id)}>
-                Image
+              <Button size="sm" variant="ghost" disabled={busy} icon={<HardDriveDownload size={14} />} title={t("home.imageTooltip")} onClick={() => setImagerOpen(true, device.id)}>
+                {t("home.image")}
               </Button>
             )
           )}
@@ -416,21 +413,21 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
             variant="ghost"
             disabled={busy}
             icon={<SearchCheck size={14} />}
-            aria-label="Find lost partitions"
-            title="Search for deleted or missing partitions on this drive"
+            aria-label={t("home.findLostPartitions")}
+            title={t("home.findLostPartitionsTooltip")}
             onClick={() => onFindPartitions(device.id)}
           >
-            <span className="hidden md:inline">Find lost partitions</span>
+            <span className="hidden md:inline">{t("home.findLostPartitions")}</span>
           </Button>
           <Button
             size="sm"
             variant="ghost"
             disabled={busy}
             icon={startingWhole ? <Spinner size={13} /> : <Layers size={14} />}
-            title="Deep-scan the entire disk for files across unallocated space"
+            title={t("home.scanWholeDiskTooltip")}
             onClick={() => onDeepScan(device, null)}
           >
-            {startingWhole ? "Opening…" : "Scan whole disk"}
+            {startingWhole ? t("common.opening") : t("home.scanWholeDisk")}
           </Button>
         </div>
       </div>
@@ -438,7 +435,7 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
       {(device.advisories.length > 0 || (virtual && virtual.warnings.length > 0)) && (
         <div className="flex flex-col gap-2 px-4 pb-3">
           {virtual?.warnings.map((w) => (
-            <Callout key={w} tone="caution" icon={<ShieldAlert size={15} />} title="Array is incomplete">
+            <Callout key={w} tone="caution" icon={<ShieldAlert size={15} />} title={t("home.arrayIncomplete")}>
               {w}
             </Callout>
           ))}
@@ -451,7 +448,7 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
               action={
                 a.code === "smartWarning" && device.media !== "image" ? (
                   <Button size="sm" variant="secondary" disabled={busy} icon={<HardDriveDownload size={13} />} onClick={() => setImagerOpen(true, device.id)}>
-                    Image first
+                    {t("home.imageFirst")}
                   </Button>
                 ) : undefined
               }
@@ -470,12 +467,12 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
           <button
             type="button"
             onClick={() => setShowSystem(!showSystem)}
-            className="flex w-full items-center gap-1.5 bg-sunken/40 px-4 py-1.5 text-left text-[11.5px] text-subtle transition-colors hover:bg-hover hover:text-muted"
+            className="flex w-full items-center gap-1.5 bg-sunken/40 px-4 py-1.5 text-start text-[11.5px] text-subtle transition-colors hover:bg-hover hover:text-muted"
           >
-            <ChevronDown size={13} className={cx("transition-transform", !showSystem && "-rotate-90")} />
+            <ChevronDown size={13} className={cx("transition-transform", !showSystem && "-rotate-90 rtl:rotate-90")} />
             {showSystem
-              ? `Hide system ${systemPartitions.length === 1 ? "partition" : "partitions"}`
-              : `${systemPartitions.length} system ${systemPartitions.length === 1 ? "partition" : "partitions"} hidden`}
+              ? t("home.hideSystemPartitions", { count: systemPartitions.length })
+              : t("home.hiddenSystemPartitions", { count: systemPartitions.length })}
           </button>
         )}
       </div>
@@ -484,6 +481,7 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
 }
 
 function PartitionRow({ device, partition: p, last, onDeepScan }: { device: DeviceInfo; partition: PartitionInfo; last: boolean; onDeepScan: DeepScanRequest }) {
+  const { t } = useTranslation();
   const startScan = useApp((s) => s.startScan);
   const startingTarget = useApp((s) => s.startingScanTarget);
   const openUnlock = useApp((s) => s.openUnlock);
@@ -513,11 +511,11 @@ function PartitionRow({ device, partition: p, last, onDeepScan }: { device: Devi
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className="truncate text-[13.5px] font-medium">{p.name}</span>
+              <span className="truncate text-[13.5px] font-medium" dir="auto">{p.name}</span>
               {p.encryption &&
                 (locked ? (
                   <Tag tone="caution" icon={<Lock size={10.5} />}>
-                    Locked
+                    {t("home.locked")}
                   </Tag>
                 ) : (
                   <Tag icon={<LockOpen size={10.5} />}>
@@ -526,13 +524,13 @@ function PartitionRow({ device, partition: p, last, onDeepScan }: { device: Devi
                   </Tag>
                 ))}
               {p.recovered && (
-                <span title="Found by the lost partition search. It isn't in the drive's partition table, and the drive wasn't changed.">
-                  <Tag tone="accent">Recovered</Tag>
+                <span title={t("home.recoveredTooltip")}>
+                  <Tag tone="accent">{t("home.recovered")}</Tag>
                 </span>
               )}
-              {p.role === "System" && <Tag>System</Tag>}
+              {p.role === "System" && <Tag>{t("home.system")}</Tag>}
             </div>
-            <div className="mt-0.5 truncate font-mono text-[11px] text-subtle" data-selectable>
+            <div className="mt-0.5 truncate font-mono text-[11px] text-subtle" dir="ltr" data-selectable>
               {p.mountPoint ?? p.node}
             </div>
           </div>
@@ -542,32 +540,32 @@ function PartitionRow({ device, partition: p, last, onDeepScan }: { device: Devi
           <div className="h-1.5 overflow-hidden rounded-full bg-line">
             <div className={cx("h-full rounded-full", locked ? "bg-subtle/50" : "bg-muted/70")} style={{ width: `${Math.max(2, Math.min(100, usedFrac * 100))}%` }} />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-subtle">{p.used !== null ? `${formatBytes(p.used)} / ${formatBytes(p.size)}` : formatBytes(p.size)}</div>
+          <div className="mt-1 font-mono text-[11px] text-subtle" dir="ltr">{p.used !== null ? `${formatBytes(p.used)} / ${formatBytes(p.size)}` : formatBytes(p.size)}</div>
         </div>
 
         <div className="flex items-center gap-1.5 md:justify-end">
           {p.recovered && (
-            <IconButton label="Remove this recovered partition from the list" size="sm" className="text-subtle" disabled={busy} onClick={() => void detach()}>
+            <IconButton label={t("home.detachPartition")} size="sm" className="text-subtle" disabled={busy} onClick={() => void detach()}>
               <X size={14} />
             </IconButton>
           )}
           {locked ? (
             <Button size="sm" disabled={busy} icon={<Lock size={13} />} onClick={() => openUnlock(p.id)}>
-              Unlock
+              {t("home.unlock")}
             </Button>
           ) : recommendDeep ? (
             <>
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => void startScan(device.id, p.id, "quick")}>
-                Quick
+                {t("home.quick")}
               </Button>
               <Button size="sm" variant="primary" disabled={busy} icon={startingThis ? <Spinner size={13} /> : <Layers size={13} />} onClick={() => onDeepScan(device, p.id)}>
-                {startingThis ? "Opening…" : "Deep scan"}
+                {startingThis ? t("common.opening") : t("home.deepScan")}
               </Button>
             </>
           ) : (
             <>
-              <Button size="sm" variant="ghost" disabled={busy} title="Deep scan including raw file carving" onClick={() => onDeepScan(device, p.id)}>
-                Deep
+              <Button size="sm" variant="ghost" disabled={busy} title={t("home.deepTooltip")} onClick={() => onDeepScan(device, p.id)}>
+                {t("home.deep")}
               </Button>
               <Button
                 size="sm"
@@ -576,7 +574,7 @@ function PartitionRow({ device, partition: p, last, onDeepScan }: { device: Devi
                 icon={startingThis ? <Spinner size={13} /> : <ScanSearch size={13} />}
                 onClick={() => void startScan(device.id, p.id, "quick")}
               >
-                {startingThis ? "Opening…" : "Scan"}
+                {startingThis ? t("common.opening") : t("home.scan")}
               </Button>
             </>
           )}
@@ -584,7 +582,7 @@ function PartitionRow({ device, partition: p, last, onDeepScan }: { device: Devi
       </div>
 
       {p.advisories.length > 0 && (
-        <div className="mt-2.5 flex flex-col gap-2 md:ml-[64px]">
+        <div className="mt-2.5 flex flex-col gap-2 md:ms-[64px]">
           {p.advisories.map((a) => (
             <Callout key={a.code} tone={a.level === "caution" ? "caution" : "info"} icon={<Info size={15} />} title={a.title}>
               {a.body}

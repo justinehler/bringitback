@@ -10,7 +10,9 @@ import {
   type ScanMode,
   type ScanSession,
   type Unsubscribe,
+  type UpdateCheckResult,
 } from "@/api/bridge";
+import { applyLanguagePref, readLanguagePref, type LanguagePref } from "@/i18n";
 import { clearVideoThumbCache } from "@/lib/videoThumb";
 
 export type ThemePref = "system" | "light" | "dark";
@@ -139,6 +141,9 @@ function applyCountsDelta(c: ViewCounts, extCounts: Map<string, number>, e: FsEn
 interface State {
   mode: "tauri" | "mock";
   theme: ThemePref;
+  language: LanguagePref;
+  autoCheckUpdates: boolean;
+  availableUpdate: UpdateCheckResult | null;
   screen: "home" | "workspace";
 
   devices: DeviceInfo[];
@@ -205,6 +210,10 @@ interface State {
 interface Actions {
   init(mode: "tauri" | "mock"): void;
   setTheme(t: ThemePref): void;
+  setLanguage(l: LanguagePref): Promise<void>;
+  setAutoCheckUpdates(v: boolean): void;
+  setAvailableUpdate(u: UpdateCheckResult | null): void;
+  runPassiveUpdateCheck(): Promise<void>;
   refreshDevices(): Promise<void>;
   setDevices(d: DeviceInfo[]): void;
   startScan(deviceId: string, partitionId: string | null, mode: ScanMode): Promise<void>;
@@ -353,6 +362,18 @@ const readTheme = (): ThemePref => {
     return t === "light" || t === "dark" || t === "system" ? t : "system";
   } catch {
     return "system";
+  }
+};
+
+const AUTO_UPDATE_KEY = "bib.autoCheckUpdates";
+const LAST_UPDATE_CHECK_KEY = "bib.lastUpdateCheckMs";
+const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+const readAutoCheckUpdates = (): boolean => {
+  try {
+    return localStorage.getItem(AUTO_UPDATE_KEY) !== "false";
+  } catch {
+    return true;
   }
 };
 
@@ -685,6 +706,9 @@ export const useApp = create<State & Actions>((set, get) => {
   return {
     mode: "mock",
     theme: readTheme(),
+    language: readLanguagePref(),
+    autoCheckUpdates: readAutoCheckUpdates(),
+    availableUpdate: null,
     screen: "home",
     devices: [],
     devicesLoading: true,
@@ -747,6 +771,47 @@ export const useApp = create<State & Actions>((set, get) => {
       }
       applyTheme(t);
       set({ theme: t });
+    },
+
+    async setLanguage(l) {
+      set({ language: l });
+      await applyLanguagePref(l);
+    },
+
+    setAutoCheckUpdates(v) {
+      try {
+        localStorage.setItem(AUTO_UPDATE_KEY, String(v));
+      } catch {
+        /* storage unavailable */
+      }
+      set({ autoCheckUpdates: v });
+    },
+
+    setAvailableUpdate(u) {
+      set({ availableUpdate: u });
+    },
+
+    async runPassiveUpdateCheck() {
+      if (!get().autoCheckUpdates || get().mode !== "tauri") return;
+      try {
+        const last = Number(localStorage.getItem(LAST_UPDATE_CHECK_KEY) ?? "0");
+        if (Number.isFinite(last) && Date.now() - last < UPDATE_CHECK_INTERVAL_MS) return;
+      } catch {
+        /* proceed if storage unreadable */
+      }
+      try {
+        const res = await bridge().checkForUpdates();
+        try {
+          localStorage.setItem(LAST_UPDATE_CHECK_KEY, String(Date.now()));
+        } catch {
+          /* ignore */
+        }
+        if (res.updateAvailable) {
+          set({ availableUpdate: res });
+        }
+      } catch {
+        /* passive check stays silent offline */
+      }
     },
 
     async refreshDevices() {

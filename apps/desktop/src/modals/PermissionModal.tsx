@@ -1,9 +1,11 @@
+import { useTranslation } from "react-i18next";
 import { ExternalLink, RefreshCw, ShieldAlert } from "lucide-react";
 import { bridge } from "@/api/bridge";
 import { Button, Modal } from "@/components/ui";
 import { useApp } from "@/state/store";
 
 export function PermissionModal() {
+  const { t } = useTranslation();
   const prompt = useApp((s) => s.fullDiskAccessPrompt);
   const dismiss = useApp((s) => s.dismissFullDiskAccessPrompt);
   const toast = useApp((s) => s.toast);
@@ -27,20 +29,20 @@ export function PermissionModal() {
       open={prompt !== null}
       onClose={dismiss}
       width={480}
-      title="Full Disk Access required"
+      title={t("permission.title")}
       icon={<ShieldAlert size={16} className="text-partial" />}
       footer={
         <>
           <Button variant="ghost" onClick={dismiss}>
-            Cancel
+            {t("common.cancel")}
           </Button>
           {prompt?.retry && (
             <Button variant="secondary" icon={<RefreshCw size={13} />} onClick={retry}>
-              Try again
+              {t("common.tryAgain")}
             </Button>
           )}
           <Button variant="primary" icon={<ExternalLink size={13} />} onClick={() => void openSettings()}>
-            Open Full Disk Access
+            {t("permission.openFullDiskAccess")}
           </Button>
         </>
       }
@@ -49,18 +51,16 @@ export function PermissionModal() {
         <p>{prompt?.message}</p>
         <ol className="flex flex-col gap-2 rounded-[10px] border border-line bg-sunken px-3.5 py-3 text-[12.5px] text-fg">
           <li>
-            <span className="font-semibold">1.</span> Click <span className="font-medium">Open Full Disk Access</span> below.
+            <span className="font-semibold">1.</span> {t("permission.step1")}
           </li>
           <li>
-            <span className="font-semibold">2.</span> Toggle <span className="font-medium">BringItBack</span> on (or click <span className="font-medium">+</span> to add BringItBack from Applications).
+            <span className="font-semibold">2.</span> {t("permission.step2")}
           </li>
           <li>
-            <span className="font-semibold">3.</span> Return here and click <span className="font-medium">Try again</span>.
+            <span className="font-semibold">3.</span> {t("permission.step3")}
           </li>
         </ol>
-        <p className="text-[12px] text-subtle">
-          BringItBack always opens drives strictly read-only — it never writes to the drive being scanned.
-        </p>
+        <p className="text-[12px] text-subtle">{t("permission.readOnlyNote")}</p>
       </div>
     </Modal>
   );

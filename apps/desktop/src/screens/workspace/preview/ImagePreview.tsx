@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { ImageOff, Maximize2, RotateCw, ZoomIn, ZoomOut } from "lucide-react";
 import type { PreviewPayload } from "@/api/bridge";
 import { IconButton, Spinner, cx } from "@/components/ui";
-import { formatDateTime } from "@/lib/format";
+import { formatCount, formatDateTime } from "@/lib/format";
 
 type ImagePayload = Extract<PreviewPayload, { kind: "image" }>;
 const STEPS = [1, 1.5, 2, 3, 4, 6];
 
 export function ImagePreview({ p, fullViewport = false }: { p: ImagePayload; fullViewport?: boolean }) {
+  const { t } = useTranslation();
   const [zoom, setZoom] = useState(0);
   const [rotation, setRotation] = useState(0);
   const [loaded, setLoaded] = useState(false);
@@ -108,10 +110,8 @@ export function ImagePreview({ p, fullViewport = false }: { p: ImagePayload; ful
           {failed ? (
             <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-2 bg-surface/95 px-5 py-7 text-center">
               <ImageOff size={22} className="text-subtle" />
-              <div className="text-[12.5px] font-medium text-muted">Couldn't render image preview</div>
-              <p className="max-w-[34ch] text-[12px] text-subtle">
-                The image may be partially damaged or use an unsupported codec. Recovering it or checking Inspector may still help.
-              </p>
+              <div className="text-[12.5px] font-medium text-muted">{t("detail.imageRenderErrorTitle")}</div>
+              <p className="max-w-[34ch] text-[12px] text-subtle">{t("detail.imageRenderErrorBody")}</p>
             </div>
           ) : (
             <div
@@ -159,28 +159,30 @@ export function ImagePreview({ p, fullViewport = false }: { p: ImagePayload; ful
               />
               {p.damagedFromRow !== undefined && loaded && (
                 <div className="pointer-events-none absolute inset-x-0 border-t border-dashed border-overwritten" style={{ top: `${p.damagedFromRow * 100}%` }}>
-                  <span className="absolute top-1 right-1 rounded-[4px] bg-overwritten px-1.5 py-0.5 text-[10.5px] font-medium text-white">Overwritten below this line</span>
+                  <span className="absolute top-1 end-1 rounded-[4px] bg-overwritten px-1.5 py-0.5 text-[10.5px] font-medium text-white">
+                    {t("detail.overwrittenBelowLine")}
+                  </span>
                 </div>
               )}
             </div>
           )}
         </div>
         <div className="flex shrink-0 items-center gap-1 border-t border-line bg-sunken/60 px-1.5 py-1">
-          <span className="ml-1 flex-1 truncate font-mono text-[11px] text-subtle">
-            {hasDims ? `${dims.w.toLocaleString("en-US")} × ${dims.h.toLocaleString("en-US")}  ${mp} MP  ` : ""}
+          <span className="ms-1 flex-1 truncate font-mono text-[11px] text-subtle" dir="ltr">
+            {hasDims ? `${formatCount(dims.w)} × ${formatCount(dims.h)}  ${mp} MP  ` : ""}
             {p.format}
           </span>
-          <span className="tnum w-10 text-right font-mono text-[11px] text-muted">{zoom === 0 ? "Fit" : `${scale}×`}</span>
-          <IconButton size="sm" label="Rotate 90°" disabled={failed} onClick={rotate}>
+          <span className="tnum w-10 text-end font-mono text-[11px] text-muted">{zoom === 0 ? t("detail.fit") : `${scale}×`}</span>
+          <IconButton size="sm" label={t("detail.rotate90")} disabled={failed} onClick={rotate}>
             <RotateCw size={13} />
           </IconButton>
-          <IconButton size="sm" label="Zoom out" disabled={failed || zoom === 0} onClick={zoomOut}>
+          <IconButton size="sm" label={t("detail.zoomOut")} disabled={failed || zoom === 0} onClick={zoomOut}>
             <ZoomOut size={14} />
           </IconButton>
-          <IconButton size="sm" label="Zoom in" disabled={failed || zoom === STEPS.length - 1} onClick={zoomIn}>
+          <IconButton size="sm" label={t("detail.zoomIn")} disabled={failed || zoom === STEPS.length - 1} onClick={zoomIn}>
             <ZoomIn size={14} />
           </IconButton>
-          <IconButton size="sm" label="Fit to view" disabled={failed || zoom === 0} onClick={resetFit}>
+          <IconButton size="sm" label={t("detail.fitToView")} disabled={failed || zoom === 0} onClick={resetFit}>
             <Maximize2 size={13} />
           </IconButton>
         </div>
@@ -190,20 +192,26 @@ export function ImagePreview({ p, fullViewport = false }: { p: ImagePayload; ful
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-[12px]">
           {(
             [
-              ["Camera", p.exif.camera],
-              ["Lens", p.exif.lens],
-              ["Exposure", [p.exif.shutter, p.exif.aperture, p.exif.iso ? `ISO ${p.exif.iso}` : undefined, p.exif.focalLength].filter(Boolean).join("   ")],
-              ["Taken", p.exif.taken ? formatDateTime(p.exif.taken) : undefined],
-              ["Location", p.exif.gps],
-              ["Color", p.exif.colorSpace],
-            ] as Array<[string, string | undefined]>
+              ["camera", t("detail.exifCamera"), p.exif.camera],
+              ["lens", t("detail.exifLens"), p.exif.lens],
+              ["exposure", t("detail.exifExposure"), [p.exif.shutter, p.exif.aperture, p.exif.iso ? `ISO ${p.exif.iso}` : undefined, p.exif.focalLength].filter(Boolean).join("   ")],
+              ["taken", t("detail.exifTaken"), p.exif.taken ? formatDateTime(p.exif.taken) : undefined],
+              ["location", t("detail.exifLocation"), p.exif.gps],
+              ["color", t("detail.exifColor"), p.exif.colorSpace],
+            ] as Array<[string, string, string | undefined]>
           )
-            .filter(([, v]) => v)
-            .map(([k, v]) => (
-              <div key={k} className="contents">
+            .filter(([, , v]) => v)
+            .map(([id, k, v]) => (
+              <div key={id} className="contents">
                 <dt className="text-subtle">{k}</dt>
                 <dd className="truncate text-fg" data-selectable>
-                  {k === "Exposure" || k === "Location" ? <span className="font-mono text-[11.5px]">{v}</span> : v}
+                  {id === "exposure" || id === "location" ? (
+                    <span className="font-mono text-[11.5px]" dir="ltr">
+                      {v}
+                    </span>
+                  ) : (
+                    v
+                  )}
                 </dd>
               </div>
             ))}

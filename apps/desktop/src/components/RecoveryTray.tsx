@@ -7,10 +7,12 @@
  * job it started while open, and hands it to the tray when it closes.
  */
 import { create } from "zustand";
+import { useTranslation } from "react-i18next";
 import { AlertTriangle, CheckCircle2, ChevronDown, CircleStop, FolderOpen, X } from "lucide-react";
 import { bridge, type RecoveryPlan, type RecoveryProgress, type Unsubscribe } from "@/api/bridge";
+import i18n from "@/i18n";
 import { formatBytes, formatCount } from "@/lib/format";
-import { revealLabel } from "@/lib/platform";
+import { getRevealLabel } from "@/lib/platform";
 import { useApp } from "@/state/store";
 import { Button, IconButton, ProgressBar, Spinner, cx } from "./ui";
 
@@ -53,7 +55,6 @@ const subs = new Map<string, Unsubscribe>();
 const settled = new Set<string>();
 
 const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
-const plural = (n: number, one: string, many = `${one}s`) => `${formatCount(n)} ${n === 1 ? one : many}`;
 
 function getJob(jobId: string): RecoveryJob | undefined {
   return useRecoveryJobs.getState().jobs.find((j) => j.jobId === jobId);
@@ -114,10 +115,17 @@ function applyProgress(jobId: string, next: RecoveryProgress) {
     if (job.minimized) {
       const toast = useApp.getState().toast;
       if (next.state === "done") {
-        const extra = next.failed.length > 0 ? ` · ${plural(next.failed.length, "file")} couldn't be saved` : "";
-        toast(`Recovered ${plural(next.recovered + next.partial, "file")} to ${job.destinationLabel}${extra}`, next.failed.length > 0 ? "neutral" : "success");
+        const base = i18n.t("recovery.trayRecoveredToast", {
+          files: i18n.t("common.fileCount", { count: next.recovered + next.partial }),
+          destination: job.destinationLabel,
+        });
+        const extra =
+          next.failed.length > 0
+            ? ` · ${i18n.t("recovery.trayFailedSuffix", { files: i18n.t("common.fileCount", { count: next.failed.length }) })}`
+            : "";
+        toast(`${base}${extra}`, next.failed.length > 0 ? "neutral" : "success");
       } else if (next.state === "failed") {
-        toast(`Recovery to ${job.destinationLabel} stopped with an error. Files saved so far are still there.`, "error");
+        toast(i18n.t("recovery.trayFailedToast", { destination: job.destinationLabel }), "error");
       }
     }
   }
@@ -178,7 +186,7 @@ export async function enqueueRecoveryJob(input: EnqueueRecoveryInput): Promise<s
     if (settled.has(jobId) || !getJob(jobId)) un();
     else subs.set(jobId, un);
   } catch (err) {
-    useApp.getState().toast(`Couldn't follow recovery progress: ${errMsg(err)}`, "error");
+    useApp.getState().toast(i18n.t("recovery.trayFollowError", { message: errMsg(err) }), "error");
   }
 
   // Catch a finish that happened before the listener was attached (very small jobs).
@@ -253,8 +261,9 @@ function useTrayJobs() {
   return jobs.filter((j) => j.minimized);
 }
 
-/** Floating bottom-right panel listing background recovery jobs. */
+/** Floating bottom-end panel listing background recovery jobs. */
 export function RecoveryTray() {
+  const { t } = useTranslation();
   const jobs = useTrayJobs();
   const collapsed = useRecoveryJobs((s) => s.collapsed);
   const setCollapsed = useRecoveryJobs((s) => s.setCollapsed);
@@ -265,10 +274,10 @@ export function RecoveryTray() {
 
   return (
     <section
-      aria-label="Background recovery"
-      className="anim-pop fixed right-4 bottom-4 z-40 flex max-h-[min(420px,60vh)] w-[340px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-raised shadow-pop"
+      aria-label={t("recovery.trayAria")}
+      className="anim-pop fixed end-4 bottom-4 z-40 flex max-h-[min(420px,60vh)] w-[340px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-raised shadow-pop"
     >
-      <header className="flex items-center gap-2 border-b border-line py-2 pr-1.5 pl-3.5">
+      <header className="flex items-center gap-2 border-b border-line py-2 pe-1.5 ps-3.5">
         {running > 0 ? (
           <span className="flex text-active">
             <Spinner size={13} />
@@ -277,14 +286,18 @@ export function RecoveryTray() {
           <CheckCircle2 size={14} className="text-intact" />
         )}
         <h2 className="min-w-0 flex-1 truncate text-[12.5px] font-semibold">
-          {running > 0 ? `Recovering in the background${running > 1 ? ` (${running})` : ""}` : "Recovery finished"}
+          {running > 0
+            ? running > 1
+              ? t("recovery.recoveringInBackgroundCount", { count: running })
+              : t("recovery.recoveringInBackground")
+            : t("recovery.recoveryFinished")}
         </h2>
         {running === 0 && finished > 1 && (
           <Button size="sm" variant="ghost" onClick={() => jobs.forEach((j) => dismissRecoveryJob(j.jobId))}>
-            Clear all
+            {t("recovery.clearAll")}
           </Button>
         )}
-        <IconButton size="sm" label="Minimize" onClick={() => setCollapsed(true)}>
+        <IconButton size="sm" label={t("recovery.minimize")} onClick={() => setCollapsed(true)}>
           <ChevronDown size={15} />
         </IconButton>
       </header>
@@ -301,6 +314,7 @@ export function RecoveryTray() {
 }
 
 function JobRow({ job }: { job: RecoveryJob }) {
+  const { t } = useTranslation();
   const p = job.progress;
   const running = p.state === "running";
   const frac = fracOf(p);
@@ -325,15 +339,15 @@ function JobRow({ job }: { job: RecoveryJob }) {
         <div className="min-w-0 flex-1">
           <div className="truncate text-[12.5px] font-medium">{job.label}</div>
           <div className="truncate text-[11px] text-subtle" title={p.destination}>
-            to {job.destinationLabel}
+            {t("recovery.toDestination", { destination: job.destinationLabel })}
           </div>
         </div>
         {running ? (
-          <span className="tnum shrink-0 font-mono text-[11px] text-muted">
+          <span className="tnum shrink-0 font-mono text-[11px] text-muted" dir="ltr">
             {formatCount(p.filesDone)} / {formatCount(p.filesTotal)}
           </span>
         ) : (
-          <IconButton size="sm" label="Dismiss" className="-mt-1 -mr-1.5" onClick={() => dismissRecoveryJob(job.jobId)}>
+          <IconButton size="sm" label={t("recovery.dismiss")} className="-mt-1 -me-1.5" onClick={() => dismissRecoveryJob(job.jobId)}>
             <X size={14} />
           </IconButton>
         )}
@@ -343,12 +357,12 @@ function JobRow({ job }: { job: RecoveryJob }) {
         <>
           <ProgressBar value={frac} />
           <div className="flex items-center gap-2">
-            <span className="min-w-0 flex-1 truncate text-[11.5px] text-subtle" title={p.currentFile ?? undefined}>
-              {p.currentFile ?? "Preparing…"}
+            <span className="min-w-0 flex-1 truncate text-[11.5px] text-subtle" dir="auto" title={p.currentFile ?? undefined}>
+              {p.currentFile ?? t("common.preparing")}
             </span>
-            <span className="tnum hidden shrink-0 font-mono text-[10.5px] text-subtle sm:inline">{formatBytes(p.bytesDone)}</span>
-            <Button size="sm" variant="ghost" className="-mr-1.5" onClick={() => void cancelRecoveryJob(job.jobId)}>
-              Cancel
+            <span className="tnum hidden shrink-0 font-mono text-[10.5px] text-subtle sm:inline" dir="ltr">{formatBytes(p.bytesDone)}</span>
+            <Button size="sm" variant="ghost" className="-me-1.5" onClick={() => void cancelRecoveryJob(job.jobId)}>
+              {t("common.cancel")}
             </Button>
           </div>
         </>
@@ -357,10 +371,10 @@ function JobRow({ job }: { job: RecoveryJob }) {
           <p className={cx("text-[11.5px]", p.state === "failed" ? "text-overwritten" : "text-muted")}>{summaryLine(p)}</p>
           <div className="flex items-center gap-1.5">
             <Button size="sm" icon={<FolderOpen size={13} />} onClick={reveal}>
-              {revealLabel}
+              {getRevealLabel()}
             </Button>
             <Button size="sm" variant="ghost" onClick={() => openRecoveryJobDetails(job.jobId)}>
-              Details
+              {t("recovery.details")}
             </Button>
           </div>
         </>
@@ -370,17 +384,18 @@ function JobRow({ job }: { job: RecoveryJob }) {
 }
 
 function summaryLine(p: RecoveryProgress): string {
-  if (p.state === "failed") return "Something went wrong. Files saved so far are in the folder.";
-  const parts = [`${formatCount(p.recovered)} recovered`];
-  if (p.partial > 0) parts.push(`${formatCount(p.partial)} partial`);
-  if (p.repaired > 0) parts.push(`${formatCount(p.repaired)} repaired`);
-  if (p.failed.length > 0) parts.push(`${formatCount(p.failed.length)} failed`);
-  if (p.state === "cancelled") parts.unshift("Stopped");
+  if (p.state === "failed") return i18n.t("recovery.trayErrorSummary");
+  const parts = [i18n.t("recovery.summaryRecovered", { count: formatCount(p.recovered) })];
+  if (p.partial > 0) parts.push(i18n.t("recovery.summaryPartial", { count: formatCount(p.partial) }));
+  if (p.repaired > 0) parts.push(i18n.t("recovery.summaryRepaired", { count: formatCount(p.repaired) }));
+  if (p.failed.length > 0) parts.push(i18n.t("recovery.summaryFailed", { count: formatCount(p.failed.length) }));
+  if (p.state === "cancelled") parts.unshift(i18n.t("imager.stop"));
   return parts.join(" · ");
 }
 
 /** Tiny TopBar pill shown while the tray is minimized, so background jobs stay one click away. */
 export function RecoveryTrayPill() {
+  const { t } = useTranslation();
   const jobs = useTrayJobs();
   const collapsed = useRecoveryJobs((s) => s.collapsed);
   const setCollapsed = useRecoveryJobs((s) => s.setCollapsed);
@@ -393,7 +408,10 @@ export function RecoveryTrayPill() {
     done += j.progress.filesDone;
     total += j.progress.filesTotal;
   }
-  const label = running.length > 0 ? `Recovering ${formatCount(done)} of ${formatCount(total)} files — show progress` : "Recovery finished — show details";
+  const label =
+    running.length > 0
+      ? t("recovery.trayPillRunning", { done: formatCount(done), total: formatCount(total) })
+      : t("recovery.trayPillDone");
 
   return (
     <button
@@ -408,7 +426,7 @@ export function RecoveryTrayPill() {
           <span className="flex text-active">
             <Spinner size={12} />
           </span>
-          <span className="tnum font-mono">
+          <span className="tnum font-mono" dir="ltr">
             {formatCount(done)}/{formatCount(total)}
           </span>
           <span className="hidden h-1 w-10 overflow-hidden rounded-full bg-line md:block">
@@ -418,7 +436,7 @@ export function RecoveryTrayPill() {
       ) : (
         <>
           <CheckCircle2 size={13} className="text-intact" />
-          <span>Recovered</span>
+          <span>{t("recovery.recoveredStat")}</span>
         </>
       )}
     </button>

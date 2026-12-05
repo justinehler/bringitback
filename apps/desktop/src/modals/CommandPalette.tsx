@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 import { ArrowLeft, Binary, Clapperboard, Copy, Disc3, FileCode2, FileDown, Files, FolderOpen, Layers, LayoutGrid, ListRestart, Monitor, Moon, PanelRightOpen, RefreshCw, RotateCcw, Save, ScanSearch, Search, Settings, Sun, Trash2 } from "lucide-react";
 import { DeviceIcon, EntryIcon } from "@/components/common";
 import { useRecoveryJobs } from "@/components/RecoveryTray";
 import { HealthBadge, Kbd, cx, isTopModal, popModal, pushModal } from "@/components/ui";
 import { openSettings } from "@/modals/SettingsModal";
-import { FS_LABEL, formatBytes, formatCount } from "@/lib/format";
+import { FS_LABEL, formatBytes } from "@/lib/format";
 import { displayPath } from "@/state/derived";
 import { loadSavedScan, openDiskImage, saveCurrentSession } from "@/state/actions";
 import { useApp } from "@/state/store";
@@ -28,6 +29,7 @@ export function CommandPalette() {
 }
 
 function Palette() {
+  const { t } = useTranslation();
   const setOpen = useApp((s) => s.setPaletteOpen);
   const close = useCallback(() => setOpen(false), [setOpen]);
   const modalId = useId();
@@ -39,8 +41,8 @@ function Palette() {
   const prevFocus = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedQ(q), 100);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setDebouncedQ(q), 100);
+    return () => clearTimeout(timer);
   }, [q]);
 
   useEffect(() => {
@@ -61,7 +63,7 @@ function Palette() {
     };
   }, [modalId, close]);
 
-  const items = usePaletteItems(debouncedQ, close);
+  const items = usePaletteItems(debouncedQ, close, () => inputRef.current?.focus());
 
   useEffect(() => setIdx(0), [debouncedQ]);
   useEffect(() => {
@@ -72,7 +74,7 @@ function Palette() {
 
   return (
     <div className="anim-fade fixed inset-0 z-50 flex justify-center bg-black/30 px-4 pt-[12vh]" onMouseDown={(e) => e.target === e.currentTarget && setOpen(false)}>
-      <div role="dialog" aria-modal="true" aria-label="Search" className="anim-pop flex h-fit max-h-[min(520px,70vh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-raised shadow-pop">
+      <div role="dialog" aria-modal="true" aria-label={t("common.search")} className="anim-pop flex h-fit max-h-[min(520px,70vh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-raised shadow-pop">
         <div className="flex items-center gap-2.5 border-b border-line px-4">
           <Search size={16} className="text-subtle" />
           <input
@@ -99,8 +101,8 @@ function Palette() {
                 close();
               }
             }}
-            placeholder="Search files, drives and actions"
-            aria-label="Search"
+            placeholder={t("palette.placeholder")}
+            aria-label={t("common.search")}
             role="combobox"
             aria-expanded
             aria-controls="palette-list"
@@ -110,7 +112,7 @@ function Palette() {
           <Kbd>esc</Kbd>
         </div>
         <div ref={listRef} id="palette-list" role="listbox" className="scroll-quiet min-h-0 flex-1 overflow-y-auto p-1.5">
-          {items.length === 0 && <div className="px-3 py-6 text-center text-[13px] text-muted">No matches for “{q}”</div>}
+          {items.length === 0 && <div className="px-3 py-6 text-center text-[13px] text-muted">{t("palette.noMatches", { query: q })}</div>}
           {items.map((it, i) => {
             const header = it.group !== lastGroup ? it.group : null;
             lastGroup = it.group;
@@ -139,7 +141,8 @@ function Palette() {
   );
 }
 
-function usePaletteItems(q: string, close: () => void): Item[] {
+function usePaletteItems(q: string, close: () => void, focusInput: () => void): Item[] {
+  const { t } = useTranslation();
   const screen = useApp((s) => s.screen);
   const hasSession = useApp((s) => s.session !== null);
   const layout = useApp((s) => s.layout);
@@ -156,20 +159,23 @@ function usePaletteItems(q: string, close: () => void): Item[] {
     void rev;
     const st = useApp.getState();
     const query = q.trim().toLowerCase();
-    const has = (t: string) => !query || t.toLowerCase().includes(query);
+    const has = (str: string) => !query || str.toLowerCase().includes(query);
     const run = (fn: () => void) => () => {
       close();
       fn();
     };
     const actions: Item[] = [];
     const ws = screen === "workspace" && hasSession;
+    const gActions = t("palette.groupActions");
+    const gTools = t("palette.groupTools");
+    const gApp = t("palette.groupApp");
 
     if (ws) {
       actions.push({
         id: "back",
-        group: "Actions",
-        label: "Back to drives",
-        icon: <ArrowLeft size={15} />,
+        group: gActions,
+        label: t("palette.backToDrives"),
+        icon: <ArrowLeft size={15} className="rtl:rotate-180" />,
         run: run(() => {
           const cur = useApp.getState().session;
           if (cur && (cur.state === "running" || cur.state === "paused")) {
@@ -179,46 +185,46 @@ function usePaletteItems(q: string, close: () => void): Item[] {
           }
         }),
       });
-      actions.push({ id: "deleted", group: "Actions", label: "Show deleted files only", icon: <Trash2 size={15} />, run: run(() => st.setView({ kind: "deleted" })) });
-      actions.push({ id: "layout", group: "Actions", label: layout === "list" ? "Switch to thumbnails" : "Switch to list", icon: <LayoutGrid size={15} />, run: run(() => st.setLayout(layout === "list" ? "grid" : "list")) });
-      actions.push({ id: "inspector", group: "Actions", label: inspectorEnabled ? "Hide inspector" : "Show inspector", icon: <PanelRightOpen size={15} />, run: run(st.toggleInspector) });
-      actions.push({ id: "save", group: "Actions", label: "Save scan session", icon: <Save size={15} />, run: run(() => void saveCurrentSession()) });
+      actions.push({ id: "deleted", group: gActions, label: t("palette.showDeletedOnly"), icon: <Trash2 size={15} />, run: run(() => st.setView({ kind: "deleted" })) });
+      actions.push({ id: "layout", group: gActions, label: layout === "list" ? t("palette.switchToGrid") : t("palette.switchToList"), icon: <LayoutGrid size={15} />, run: run(() => st.setLayout(layout === "list" ? "grid" : "list")) });
+      actions.push({ id: "inspector", group: gActions, label: inspectorEnabled ? t("palette.hideInspector") : t("palette.showInspector"), icon: <PanelRightOpen size={15} />, run: run(st.toggleInspector) });
+      actions.push({ id: "save", group: gActions, label: t("palette.saveScanSession"), icon: <Save size={15} />, run: run(() => void saveCurrentSession()) });
       if (selectionSize > 0)
         actions.push({
           id: "recover",
-          group: "Actions",
-          label: `Recover ${formatCount(selectionSize)} selected ${selectionSize === 1 ? "file" : "files"}`,
+          group: gActions,
+          label: t("palette.recoverSelected", { files: t("common.fileCount", { count: selectionSize }) }),
           icon: <RotateCcw size={15} />,
           run: run(() => st.setRecoveryOpen(true)),
         });
     }
-    actions.push({ id: "image", group: "Actions", label: "Open disk image", icon: <Disc3 size={15} />, run: run(() => void openDiskImage()) });
-    actions.push({ id: "load", group: "Actions", label: "Load saved scan", icon: <FolderOpen size={15} />, run: run(() => void loadSavedScan()) });
-    actions.push({ id: "imager", group: "Actions", label: "Create disk image", icon: <Copy size={15} />, run: run(() => st.setImagerOpen(true)) });
+    actions.push({ id: "image", group: gActions, label: t("palette.openDiskImage"), icon: <Disc3 size={15} />, run: run(() => void openDiskImage()) });
+    actions.push({ id: "load", group: gActions, label: t("palette.loadSavedScan"), icon: <FolderOpen size={15} />, run: run(() => void loadSavedScan()) });
+    actions.push({ id: "imager", group: gActions, label: t("palette.createDiskImage"), icon: <Copy size={15} />, run: run(() => st.setImagerOpen(true)) });
     if (trayJobs > 0)
-      actions.push({ id: "recovery-tray", group: "Actions", label: "Show background recovery", icon: <RotateCcw size={15} />, run: run(() => useRecoveryJobs.getState().setCollapsed(false)) });
+      actions.push({ id: "recovery-tray", group: gActions, label: t("palette.showBackgroundRecovery"), icon: <RotateCcw size={15} />, run: run(() => useRecoveryJobs.getState().setCollapsed(false)) });
 
     if (ws) {
-      actions.push({ id: "tool-raw-search", group: "Tools", label: "Search raw disk bytes…", icon: <Binary size={15} />, run: run(() => openTool("raw-search")) });
-      actions.push({ id: "tool-video-rebuild", group: "Tools", label: "Rebuild fragmented camera videos…", icon: <Clapperboard size={15} />, run: run(() => openTool("video-rebuild")) });
-      actions.push({ id: "tool-duplicates", group: "Tools", label: "Find duplicate files…", icon: <Files size={15} />, run: run(() => openTool("duplicates")) });
+      actions.push({ id: "tool-raw-search", group: gTools, label: t("palette.searchRawBytes"), icon: <Binary size={15} />, run: run(() => openTool("raw-search")) });
+      actions.push({ id: "tool-video-rebuild", group: gTools, label: t("palette.rebuildVideos"), icon: <Clapperboard size={15} />, run: run(() => openTool("video-rebuild")) });
+      actions.push({ id: "tool-duplicates", group: gTools, label: t("palette.findDuplicates"), icon: <Files size={15} />, run: run(() => openTool("duplicates")) });
     } else {
-      actions.push({ id: "tool-partitions", group: "Tools", label: "Find lost partitions…", icon: <ListRestart size={15} />, run: run(() => openTool("partitions")) });
-      actions.push({ id: "tool-raid", group: "Tools", label: "Assemble software RAID / LVM…", icon: <Layers size={15} />, run: run(() => openTool("raid")) });
+      actions.push({ id: "tool-partitions", group: gTools, label: t("palette.findLostPartitions"), icon: <ListRestart size={15} />, run: run(() => openTool("partitions")) });
+      actions.push({ id: "tool-raid", group: gTools, label: t("palette.assembleRaid"), icon: <Layers size={15} />, run: run(() => openTool("raid")) });
     }
-    actions.push({ id: "tool-custom-rules", group: "Tools", label: "Edit custom carving rules…", icon: <FileCode2 size={15} />, run: run(() => openTool("custom-rules")) });
+    actions.push({ id: "tool-custom-rules", group: gTools, label: t("palette.editCustomRules"), icon: <FileCode2 size={15} />, run: run(() => openTool("custom-rules")) });
 
-    actions.push({ id: "settings", group: "App", label: "Settings & Updates", icon: <Settings size={15} />, run: run(() => openSettings()) });
-    actions.push({ id: "check-updates", group: "App", label: "Check for updates", icon: <RefreshCw size={15} />, run: run(() => openSettings("check-updates")) });
-    actions.push({ id: "diagnostics", group: "App", label: "Export diagnostic report", icon: <FileDown size={15} />, run: run(() => openSettings("export-diagnostics")) });
-    for (const t of ["system", "light", "dark"] as const) {
-      if (t !== theme)
+    actions.push({ id: "settings", group: gApp, label: t("palette.settingsAndUpdates"), icon: <Settings size={15} />, run: run(() => openSettings()) });
+    actions.push({ id: "check-updates", group: gApp, label: t("palette.checkForUpdates"), icon: <RefreshCw size={15} />, run: run(() => openSettings("check-updates")) });
+    actions.push({ id: "diagnostics", group: gApp, label: t("palette.exportDiagnostics"), icon: <FileDown size={15} />, run: run(() => openSettings("export-diagnostics")) });
+    for (const th of ["system", "light", "dark"] as const) {
+      if (th !== theme)
         actions.push({
-          id: `theme-${t}`,
-          group: "App",
-          label: t === "system" ? "Theme: match system" : t === "light" ? "Theme: light" : "Theme: dark",
-          icon: t === "system" ? <Monitor size={15} /> : t === "light" ? <Sun size={15} /> : <Moon size={15} />,
-          run: run(() => st.setTheme(t)),
+          id: `theme-${th}`,
+          group: gApp,
+          label: th === "system" ? t("palette.themeSystem") : th === "light" ? t("palette.themeLight") : t("palette.themeDark"),
+          icon: th === "system" ? <Monitor size={15} /> : th === "light" ? <Sun size={15} /> : <Moon size={15} />,
+          run: run(() => st.setTheme(th)),
         });
     }
 
@@ -230,12 +236,14 @@ function usePaletteItems(q: string, close: () => void): Item[] {
           if (!has(`${d.name} ${p.name} ${FS_LABEL[p.fs]}`) || !query) continue;
           out.push({
             id: `p-${p.id}`,
-            group: "Scan a drive",
+            group: t("palette.groupScanDrive"),
             label: `${p.name}`,
             hint: (
               <>
                 <span>{d.name}</span>
-                <span className="font-mono">{FS_LABEL[p.fs]}</span>
+                <span className="font-mono" dir="ltr">
+                  {FS_LABEL[p.fs]}
+                </span>
               </>
             ),
             icon: <DeviceIcon device={d} size={15} />,
@@ -250,17 +258,24 @@ function usePaletteItems(q: string, close: () => void): Item[] {
         if (!nameKey.includes(query)) continue;
         out.push({
           id: `f-${e.id}`,
-          group: "Found files",
+          group: t("palette.groupFoundFiles"),
           label: e.name,
-          hint: e.kind === "file" ? (
-            <>
-              <span className="truncate font-mono">{displayPath(entries, e)}</span>
-              <span className="font-mono">{formatBytes(e.size)}</span>
-              <HealthBadge health={e.health} contentStatus={e.contentStatus} compact />
-            </>
-          ) : (
-            <span className="truncate font-mono">{displayPath(entries, e)}</span>
-          ),
+          hint:
+            e.kind === "file" ? (
+              <>
+                <span className="truncate font-mono" dir="ltr">
+                  {displayPath(entries, e)}
+                </span>
+                <span className="font-mono" dir="ltr">
+                  {formatBytes(e.size)}
+                </span>
+                <HealthBadge health={e.health} contentStatus={e.contentStatus} compact />
+              </>
+            ) : (
+              <span className="truncate font-mono" dir="ltr">
+                {displayPath(entries, e)}
+              </span>
+            ),
           icon: <EntryIcon entry={e} size={15} />,
           run: run(() => {
             if (e.kind === "folder") st.openFolder(e.id);
@@ -275,12 +290,8 @@ function usePaletteItems(q: string, close: () => void): Item[] {
       }
     }
     if (!ws && !query) {
-      out.push({ id: "hint", group: "Scan a drive", label: "Type a drive or volume name", icon: <ScanSearch size={15} />, run: () => inputFocus() });
+      out.push({ id: "hint", group: t("palette.groupScanDrive"), label: t("palette.typeDriveHint"), icon: <ScanSearch size={15} />, run: focusInput });
     }
     return out;
-  }, [q, screen, hasSession, layout, inspectorEnabled, selectionSize, theme, devices, entries, entryMeta, rev, close, trayJobs]);
-}
-
-function inputFocus() {
-  document.querySelector<HTMLInputElement>('[aria-label="Search"]')?.focus();
+  }, [t, q, screen, hasSession, layout, inspectorEnabled, selectionSize, theme, devices, entries, entryMeta, rev, close, focusInput, trayJobs]);
 }

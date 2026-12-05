@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { ChevronDown, Eye, EyeOff, Info, KeyRound, Lock } from "lucide-react";
 import { bridge, type EncryptionInfo } from "@/api/bridge";
 import { Button, Callout, Modal, Segmented, Spinner, Switch, cx } from "@/components/ui";
@@ -18,42 +19,43 @@ function formatRecoveryKey(v: string, kind: Kind) {
 }
 
 /** Human name, a one-line explanation, and the wording for each secret, per encryption kind. */
-const KIND_COPY: Record<Kind, { name: string; about: string; password: string; key: string; keyPlaceholder: string; keyHint: string }> = {
+const KIND_META: Record<Kind, { name: string; aboutKey: string; passwordKey: string; keyLabelKey: string; keyPlaceholder: string; keyHintKey: string }> = {
   filevault: {
     name: "FileVault",
-    about: "FileVault is the built-in encryption on Mac drives.",
-    password: "Password",
-    key: "Personal Recovery Key",
+    aboutKey: "unlock.filevaultAbout",
+    passwordKey: "unlock.password",
+    keyLabelKey: "unlock.personalRecoveryKey",
     keyPlaceholder: "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX",
-    keyHint: "The 24-character key shown when FileVault was turned on, in six groups of four.",
+    keyHintKey: "unlock.filevaultKeyHint",
   },
   bitlocker: {
     name: "BitLocker",
-    about: "BitLocker is the built-in drive encryption on Windows.",
-    password: "Password",
-    key: "Recovery password",
+    aboutKey: "unlock.bitlockerAbout",
+    passwordKey: "unlock.password",
+    keyLabelKey: "unlock.recoveryPassword",
     keyPlaceholder: "XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX",
-    keyHint: "48 digits in eight groups of six. It's often saved in your Microsoft account (aka.ms/myrecoverykey) or printed when BitLocker was set up.",
+    keyHintKey: "unlock.bitlockerKeyHint",
   },
   luks: {
     name: "LUKS",
-    about: "LUKS is the standard encryption for Linux drives.",
-    password: "Passphrase",
-    key: "Recovery key",
+    aboutKey: "unlock.luksAbout",
+    passwordKey: "unlock.passphrase",
+    keyLabelKey: "unlock.recoveryKey",
     keyPlaceholder: "",
-    keyHint: "",
+    keyHintKey: "",
   },
   veracrypt: {
     name: "VeraCrypt",
-    about: "VeraCrypt and TrueCrypt create password-protected encrypted volumes.",
-    password: "Password",
-    key: "Recovery key",
+    aboutKey: "unlock.veracryptAbout",
+    passwordKey: "unlock.password",
+    keyLabelKey: "unlock.recoveryKey",
     keyPlaceholder: "",
-    keyHint: "",
+    keyHintKey: "",
   },
 };
 
 export function UnlockModal() {
+  const { t } = useTranslation();
   const pid = useApp((s) => s.unlockPartitionId);
   const openUnlock = useApp((s) => s.openUnlock);
   const devices = useApp((s) => s.devices);
@@ -63,7 +65,7 @@ export function UnlockModal() {
   const partition = devices.flatMap((d) => d.partitions).find((p) => p.id === pid);
   const enc = partition?.encryption ?? null;
   const kind: Kind = enc?.kind ?? "filevault";
-  const copy = KIND_COPY[kind];
+  const meta = KIND_META[kind];
   // LUKS and VeraCrypt only take a passphrase, whatever the header claims.
   const accepts: Method[] = kind === "luks" || kind === "veracrypt" ? ["password"] : enc?.accepts.length ? enc.accepts : ["password"];
   const isVeraCrypt = kind === "veracrypt";
@@ -125,7 +127,7 @@ export function UnlockModal() {
         hidden: showHidden && hidden ? true : null,
       });
       setDevices(next);
-      toast(`“${partition.name}” unlocked${hidden ? " (hidden volume)" : ""}`, "success");
+      toast(hidden ? t("unlock.unlockedHiddenToast", { name: partition.name }) : t("unlock.unlockedToast", { name: partition.name }), "success");
       close();
     } catch (err) {
       if (err instanceof Error && "code" in err && (err.code === "fullDiskAccess" || err.code === "elevationCancelled")) {
@@ -141,24 +143,24 @@ export function UnlockModal() {
     }
   };
 
-  const schemeLabel = enc?.scheme ?? copy.name;
-  const fieldLabel = method === "password" ? copy.password : copy.key;
+  const schemeLabel = enc?.scheme ?? meta.name;
+  const fieldLabel = method === "password" ? t(meta.passwordKey) : t(meta.keyLabelKey);
 
   return (
     <Modal
       open={!!partition}
       onClose={close}
-      title={`Unlock “${partition?.name ?? ""}”`}
+      title={t("unlock.title", { name: partition?.name ?? "" })}
       icon={<Lock size={16} className="text-partial" />}
       width={460}
       dismissable={!busy}
       footer={
         <>
           <Button variant="ghost" onClick={close} disabled={busy}>
-            Cancel
+            {t("common.cancel")}
           </Button>
           <Button variant="primary" onClick={() => void submit()} disabled={!canSubmit} icon={busy ? <Spinner size={13} /> : undefined}>
-            {busy ? "Unlocking…" : "Unlock"}
+            {busy ? t("unlock.unlocking") : t("unlock.unlock")}
           </Button>
         </>
       }
@@ -172,35 +174,41 @@ export function UnlockModal() {
       >
         <div className="flex flex-col gap-1">
           <p className="text-[12.5px] text-fg">
-            <span className="font-medium">{schemeLabel}</span> <span className="text-muted">encrypted · read-only unlock</span>
-            {enc?.cipher && <span className="ml-1.5 font-mono text-[11px] text-subtle">{enc.cipher}</span>}
+            <span className="font-medium">{schemeLabel}</span> <span className="text-muted">{t("unlock.encryptedReadOnly")}</span>
+            {enc?.cipher && (
+              <span className="ms-1.5 font-mono text-[11px] text-subtle" dir="ltr">
+                {enc.cipher}
+              </span>
+            )}
           </p>
-          <p className="text-[12px] text-muted">{copy.about} Your password is only used to read the drive and is never saved.</p>
+          <p className="text-[12px] text-muted">
+            {t(meta.aboutKey)} {t("unlock.passwordNotSaved")}
+          </p>
         </div>
 
         {enc?.uncertain && (
-          <Callout tone="info" icon={<Info size={15} />} title="This might be an encrypted volume">
-            {isVeraCrypt ? "VeraCrypt volumes look like random data, so we can only confirm it once the password works." : "We couldn't confirm the encryption type until it's unlocked."}
+          <Callout tone="info" icon={<Info size={15} />} title={t("unlock.uncertainTitle")}>
+            {isVeraCrypt ? t("unlock.uncertainVeraCrypt") : t("unlock.uncertainGeneric")}
           </Callout>
         )}
 
         {accepts.length > 1 && (
           <Segmented
-            label="Unlock with"
+            label={t("unlock.unlockWith")}
             value={method}
             onChange={(m) => {
               setMethod(m);
               setSecret("");
               setError(null);
             }}
-            options={accepts.map((m) => ({ value: m, label: m === "password" ? copy.password : copy.key }))}
+            options={accepts.map((m) => ({ value: m, label: m === "password" ? t(meta.passwordKey) : t(meta.keyLabelKey) }))}
           />
         )}
 
         <label className="flex flex-col gap-1.5">
           <span className="flex items-baseline justify-between gap-2 text-[12px] font-medium">
             {fieldLabel}
-            {keyDigits !== null && <span className={cx("font-mono text-[11px] font-normal", keyDigits === 48 ? "text-intact" : "text-subtle")}>{keyDigits} / 48 digits</span>}
+            {keyDigits !== null && <span className={cx("font-mono text-[11px] font-normal", keyDigits === 48 ? "text-intact" : "text-subtle")}>{t("unlock.digitsProgress", { count: keyDigits })}</span>}
           </span>
           <div className="flex h-9 items-center gap-1 rounded-[8px] border border-line-strong bg-surface px-2.5 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
             {method === "recoveryKey" && <KeyRound size={14} className="shrink-0 text-subtle" />}
@@ -209,13 +217,14 @@ export function UnlockModal() {
               data-autofocus
               type={method === "password" && !show ? "password" : "text"}
               inputMode={method === "recoveryKey" && kind === "bitlocker" ? "numeric" : undefined}
+              dir="ltr"
               autoComplete="off"
               autoCorrect="off"
               autoCapitalize="off"
               spellCheck={false}
               value={secret}
               onChange={(e) => setSecret(method === "recoveryKey" ? formatRecoveryKey(e.target.value, kind) : e.target.value)}
-              placeholder={method === "recoveryKey" ? copy.keyPlaceholder : ""}
+              placeholder={method === "recoveryKey" ? meta.keyPlaceholder : ""}
               className={
                 method === "recoveryKey"
                   ? "min-w-0 flex-1 bg-transparent font-mono text-[12px] tracking-wide outline-none placeholder:text-subtle"
@@ -224,13 +233,13 @@ export function UnlockModal() {
               aria-invalid={!!error}
             />
             {method === "password" && (
-              <button type="button" onClick={() => setShow(!show)} aria-label={show ? "Hide password" : "Show password"} className="rounded p-1 text-subtle hover:text-fg">
+              <button type="button" onClick={() => setShow(!show)} aria-label={show ? t("unlock.hidePassword") : t("unlock.showPassword")} className="rounded p-1 text-subtle hover:text-fg">
                 {show ? <EyeOff size={14} /> : <Eye size={14} />}
               </button>
             )}
           </div>
-          {method === "recoveryKey" && copy.keyHint && <span className="text-[11.5px] leading-snug text-subtle">{copy.keyHint}</span>}
-          {enc?.hint && method === "password" && <span className="text-[11.5px] text-subtle">Hint: {enc.hint}</span>}
+          {method === "recoveryKey" && meta.keyHintKey && <span className="text-[11.5px] leading-snug text-subtle">{t(meta.keyHintKey)}</span>}
+          {enc?.hint && method === "password" && <span className="text-[11.5px] text-subtle">{t("unlock.hint", { hint: enc.hint })}</span>}
           {error && (
             <span role="alert" className="text-[12px] text-overwritten">
               {error}
@@ -244,36 +253,37 @@ export function UnlockModal() {
               type="button"
               onClick={() => setAdvancedOpen((v) => !v)}
               aria-expanded={advancedOpen}
-              className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] font-medium text-muted transition-colors hover:text-fg"
+              className="flex w-full items-center gap-1.5 px-3 py-2 text-start text-[12px] font-medium text-muted transition-colors hover:text-fg"
             >
-              <ChevronDown size={13} className={cx("transition-transform", !advancedOpen && "-rotate-90")} />
-              VeraCrypt options
-              {!advancedOpen && (pimValue || hidden) ? <span className="ml-auto text-[11px] font-normal text-accent">{[pimValue ? `PIM ${pimValue}` : "", hidden ? "hidden volume" : ""].filter(Boolean).join(" · ")}</span> : null}
+              <ChevronDown size={13} className={cx("transition-transform", !advancedOpen && "-rotate-90 rtl:rotate-90")} />
+              {t("unlock.veracryptOptions")}
+              {!advancedOpen && (pimValue || hidden) ? <span className="ms-auto text-[11px] font-normal text-accent">{[pimValue ? `PIM ${pimValue}` : "", hidden ? t("unlock.hiddenVolumeTag") : ""].filter(Boolean).join(" · ")}</span> : null}
             </button>
             {advancedOpen && (
               <div className="flex flex-col gap-3.5 border-t border-line px-3 py-3">
                 {showPim && (
                   <label className="flex flex-col gap-1.5">
-                    <span className="text-[12px] font-medium">PIM (optional)</span>
+                    <span className="text-[12px] font-medium">{t("unlock.pimLabel")}</span>
                     <input
                       type="text"
                       inputMode="numeric"
+                      dir="ltr"
                       autoComplete="off"
                       value={pim}
                       onChange={(e) => setPim(e.target.value.replace(/\D/g, "").slice(0, 10))}
-                      placeholder="Default"
+                      placeholder={t("common.default")}
                       className="h-8 w-36 rounded-[7px] border border-line-strong bg-surface px-2.5 font-mono text-[12.5px] outline-none placeholder:font-sans placeholder:text-subtle focus:border-accent focus:ring-2 focus:ring-accent/20"
                       aria-invalid={pimInvalid}
                     />
-                    <span className="text-[11.5px] leading-snug text-subtle">Only needed if you picked a custom PIM (Personal Iterations Multiplier) when creating the volume.</span>
+                    <span className="text-[11.5px] leading-snug text-subtle">{t("unlock.pimHint")}</span>
                   </label>
                 )}
                 {showHidden && (
                   <Switch
                     checked={hidden}
                     onChange={setHidden}
-                    label="Open the hidden volume"
-                    description="Use the hidden volume's password to open the volume tucked inside this one, instead of the outer volume."
+                    label={t("unlock.hiddenVolumeLabel")}
+                    description={t("unlock.hiddenVolumeDesc")}
                   />
                 )}
               </div>
@@ -283,7 +293,7 @@ export function UnlockModal() {
 
         {mode === "mock" && (
           <p className="rounded-[7px] bg-active-soft px-2.5 py-1.5 text-[11.5px] text-active">
-            Demo: enter any 4+ characters to unlock{kind === "bitlocker" ? ", or any 48-digit recovery password" : ""}.
+            {kind === "bitlocker" ? t("unlock.demoHintBitlocker") : t("unlock.demoHint")}
           </p>
         )}
       </form>

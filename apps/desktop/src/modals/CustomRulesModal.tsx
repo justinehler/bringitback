@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { AlertTriangle, CheckCircle2, FileCode2, Plus } from "lucide-react";
 import { bridge, type CustomRuleSummary } from "@/api/bridge";
 import { Button, Callout, Modal, Spinner, Tag, cx } from "@/components/ui";
@@ -129,6 +130,7 @@ function lintRules(toml: string): Lint {
 
 /** Editor for the user's custom carving signatures (TOML), used by deep scans. */
 export function CustomRulesModal() {
+  const { t } = useTranslation();
   const open = useApp((s) => s.customRulesOpen);
   const setOpen = useApp((s) => s.setCustomRulesOpen);
   const toast = useApp((s) => s.toast);
@@ -196,7 +198,12 @@ export function CustomRulesModal() {
       setSaved(st.toml);
       setToml(st.toml);
       setSavedCount(st.parsedCount);
-      toast(st.parsedCount === 0 ? "Custom rules cleared." : `Saved ${st.parsedCount} custom ${st.parsedCount === 1 ? "rule" : "rules"}. They apply to the next deep scan.`, "success");
+      toast(
+        st.parsedCount === 0
+          ? t("customRules.clearedToast")
+          : t("customRules.savedToast", { rules: t("common.ruleCount", { count: st.parsedCount }) }),
+        "success",
+      );
     } catch (err) {
       setServerError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -219,39 +226,34 @@ export function CustomRulesModal() {
       open={open}
       onClose={() => setOpen(false)}
       width={720}
-      title="Custom carving rules"
+      title={t("customRules.title")}
       icon={<FileCode2 size={16} className="text-accent" />}
       footer={
         <>
-          <span className="mr-auto text-[11.5px] text-subtle">{dirty ? "Unsaved changes" : savedCount > 0 ? "Saved · used by the next deep scan" : ""}</span>
-          <Button onClick={() => setOpen(false)}>{dirty ? "Discard" : "Close"}</Button>
+          <span className="me-auto text-[11.5px] text-subtle">{dirty ? t("customRules.unsavedChanges") : savedCount > 0 ? t("customRules.savedStatus") : ""}</span>
+          <Button onClick={() => setOpen(false)}>{dirty ? t("customRules.discard") : t("common.close")}</Button>
           <Button variant="primary" disabled={!dirty || saving || loading} onClick={() => void save()} icon={saving ? <Spinner size={13} /> : undefined}>
-            Save rules
+            {t("customRules.saveRules")}
           </Button>
         </>
       }
     >
       <div className="flex flex-col gap-3">
-        <p className="text-[12.5px] leading-relaxed text-muted">
-          Teach the deep scan a file type it doesn't know yet, like a project file from a niche app. Each rule says how the file starts (its header bytes)
-          and, if known, how it ends. Most people never need this.
-        </p>
+        <p className="text-[12.5px] leading-relaxed text-muted">{t("customRules.intro")}</p>
 
         <div className="flex items-center gap-2">
-          <Tag tone={draftLint.rules.length > 0 ? "accent" : "neutral"}>
-            {draftLint.rules.length} {draftLint.rules.length === 1 ? "rule" : "rules"}
-          </Tag>
+          <Tag tone={draftLint.rules.length > 0 ? "accent" : "neutral"}>{t("common.ruleCount", { count: draftLint.rules.length })}</Tag>
           {draftLint.rules.length > 0 && (
-            <span className="min-w-0 flex-1 truncate text-[11.5px] text-subtle">
+            <span className="min-w-0 flex-1 truncate text-[11.5px] text-subtle" dir="ltr">
               {draftLint.rules.map((r) => (r.extension ? `.${r.extension}` : r.name)).join(", ")}
             </span>
           )}
-          <Button size="sm" variant="ghost" icon={<Plus size={13} />} className="ml-auto" onClick={insertExample} disabled={loading}>
-            Insert example rule
+          <Button size="sm" variant="ghost" icon={<Plus size={13} />} className="ms-auto" onClick={insertExample} disabled={loading}>
+            {t("customRules.insertExample")}
           </Button>
         </div>
 
-        <div className={cx("flex overflow-hidden rounded-[9px] border bg-sunken", error ? "border-overwritten/50" : "border-line focus-within:border-accent")}>
+        <div dir="ltr" className={cx("flex overflow-hidden rounded-[9px] border bg-sunken", error ? "border-overwritten/50" : "border-line focus-within:border-accent")}>
           <div ref={gutterRef} aria-hidden className="pointer-events-none h-[300px] shrink-0 overflow-hidden border-r border-line px-2 py-2.5 text-right font-mono text-[12px] leading-[1.6] text-subtle/70 select-none">
             {Array.from({ length: lineCount }, (_, i) => (
               <div key={i} className={cx(error?.line === i + 1 && "text-overwritten")}>
@@ -281,8 +283,8 @@ export function CustomRulesModal() {
               spellCheck={false}
               autoCapitalize="off"
               autoCorrect="off"
-              aria-label="Custom rules (TOML)"
-              placeholder={"# No custom rules yet.\n# Click “Insert example rule” to start from a template."}
+              aria-label={t("customRules.title")}
+              placeholder={t("customRules.placeholder")}
               wrap="off"
               className="scroll-quiet h-[300px] min-w-0 flex-1 resize-none bg-transparent px-3 py-2.5 font-mono text-[12px] leading-[1.6] text-fg outline-none placeholder:text-subtle"
             />
@@ -293,17 +295,17 @@ export function CustomRulesModal() {
           <Callout
             tone="danger"
             icon={<AlertTriangle size={15} />}
-            title={`Line ${error.line}`}
+            title={t("customRules.lineTitle", { line: error.line })}
             action={
               <Button size="sm" variant="ghost" onClick={() => jumpToLine(error.line)}>
-                Go to line
+                {t("customRules.goToLine")}
               </Button>
             }
           >
             {error.message}
           </Callout>
         ) : serverError ? (
-          <Callout tone="danger" icon={<AlertTriangle size={15} />} title="The rules couldn't be saved">
+          <Callout tone="danger" icon={<AlertTriangle size={15} />} title={t("customRules.saveFailed")}>
             {serverError}
           </Callout>
         ) : (
@@ -311,7 +313,7 @@ export function CustomRulesModal() {
           draftLint.rules.length > 0 && (
             <div className="flex items-center gap-1.5 text-[11.5px] text-intact">
               <CheckCircle2 size={13} />
-              Looks good{dirty ? " — save to use these rules" : ""}
+              {dirty ? t("customRules.looksGoodDirty") : t("customRules.looksGood")}
             </div>
           )
         )}

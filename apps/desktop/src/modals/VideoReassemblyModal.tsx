@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Clapperboard, FolderOpen, OctagonAlert } from "lucide-react";
 import { bridge, type ExportedClipInfo, type ReassembledClip, type Unsubscribe, type VideoRebuildProgress } from "@/api/bridge";
 import { Button, Callout, Modal, ProgressBar, Spinner, Tag, cx } from "@/components/ui";
 import { formatBytes, formatClock, formatCount } from "@/lib/format";
-import { revealLabel } from "@/lib/platform";
+import { getRevealLabel } from "@/lib/platform";
 import { useApp } from "@/state/store";
 
 const CODEC_LABEL: Record<string, string> = {
@@ -42,6 +43,7 @@ type ExportState = { busy: true } | { busy: false; info: ExportedClipInfo };
 
 /** Finds fragmented / interleaved camera clips (GoPro, Sony, DJI, Canon) and rebuilds them into playable files. */
 export function VideoReassemblyModal() {
+  const { t } = useTranslation();
   const open = useApp((s) => s.videoRebuildOpen);
   const setOpen = useApp((s) => s.setVideoRebuildOpen);
   const session = useApp((s) => s.session);
@@ -99,7 +101,7 @@ export function VideoReassemblyModal() {
       unsub.current = await bridge().onVideoRebuildProgress(jobId, (p) => {
         if (p.jobId !== jobRef.current) return;
         setProgress((prev) => (prev && prev.state !== "running" && p.state === "running" ? prev : p));
-        if (p.state === "failed") setError(p.error || "The video scan couldn't finish.");
+        if (p.state === "failed") setError(p.error || t("videoRebuild.scanFailedFallback"));
       });
       setProgress((prev) => prev ?? { jobId, state: "running", bytesDone: 0, bytesTotal: session.bytesTotal, clips: [] });
     } catch (err) {
@@ -126,15 +128,15 @@ export function VideoReassemblyModal() {
       // Never write recovered data back onto the drive being recovered.
       const check = await bridge().checkDestination(dest.path, session.id);
       if (check.sameDevice) {
-        toast("Choose a folder on a different drive — saving to the drive you're recovering from can overwrite lost data.", "error");
+        toast(t("videoRebuild.sameDriveError"), "error");
         return;
       }
       if (!check.writable) {
-        toast("That folder can't be written to. Choose another one.", "error");
+        toast(t("videoRebuild.notWritableError"), "error");
         return;
       }
       if (check.freeBytes != null && check.freeBytes < clip.size) {
-        toast(`Not enough free space there (needs ${formatBytes(clip.size)}).`, "error");
+        toast(t("videoRebuild.noSpaceError", { size: formatBytes(clip.size) }), "error");
         return;
       }
       setExports((m) => ({ ...m, [clip.id]: { busy: true } }));
@@ -144,7 +146,12 @@ export function VideoReassemblyModal() {
         return;
       }
       setExports((m) => ({ ...m, [clip.id]: { busy: false, info } }));
-      toast(info.complete ? `Saved ${fileName(info.path)} (${formatBytes(info.bytesWritten)})` : `Saved ${fileName(info.path)} — some parts were missing`, info.complete ? "success" : "neutral");
+      toast(
+        info.complete
+          ? t("videoRebuild.savedClipToast", { name: fileName(info.path), size: formatBytes(info.bytesWritten) })
+          : t("videoRebuild.savedPartialClipToast", { name: fileName(info.path) }),
+        info.complete ? "success" : "neutral",
+      );
     } catch (err) {
       setExports(({ [clip.id]: _drop, ...rest }) => rest);
       useApp.getState().handleActionError(err);
@@ -166,31 +173,28 @@ export function VideoReassemblyModal() {
       open={open}
       onClose={() => setOpen(false)}
       width={780}
-      title="Camera video rebuild"
+      title={t("videoRebuild.title")}
       icon={<Clapperboard size={16} className="text-accent" />}
       footer={
         <>
-          <Button onClick={() => setOpen(false)}>Close</Button>
+          <Button onClick={() => setOpen(false)}>{t("common.close")}</Button>
           {running ? (
             <Button onClick={cancel} disabled={starting}>
-              Cancel scan
+              {t("videoRebuild.cancelScan")}
             </Button>
           ) : (
             <Button variant="primary" onClick={() => void start()} disabled={!session} icon={starting ? <Spinner size={13} /> : undefined}>
-              {progress ? "Scan again" : "Find videos"}
+              {progress ? t("videoRebuild.scanAgain") : t("videoRebuild.findVideos")}
             </Button>
           )}
         </>
       }
     >
       <div className="flex flex-col gap-3.5">
-        <p className="text-[12.5px] leading-relaxed text-muted">
-          Action cameras and camcorders (GoPro, Sony, DJI, Canon) write video in scattered pieces. Normal carving finds them broken; this tool follows the
-          video's own frame index to stitch each clip back together from <span className="font-medium text-fg">{session?.sourceLabel ?? "this drive"}</span>.
-        </p>
+        <p className="text-[12.5px] leading-relaxed text-muted">{t("videoRebuild.intro", { source: session?.sourceLabel ?? t("rawSearch.thisDrive") })}</p>
 
         {error && (
-          <Callout tone="danger" icon={<OctagonAlert size={15} />} title="Video scan stopped">
+          <Callout tone="danger" icon={<OctagonAlert size={15} />} title={t("videoRebuild.stoppedTitle")}>
             {error}
           </Callout>
         )}
@@ -200,11 +204,17 @@ export function VideoReassemblyModal() {
             <div className="flex items-center justify-between text-[12px] text-muted">
               <span className="flex items-center gap-1.5">
                 {progress.state === "running" && <Spinner size={12} />}
-                {progress.state === "running" ? "Looking for camera video…" : done ? "Scan complete" : progress.state === "cancelled" ? "Scan cancelled" : "Scan failed"}
+                {progress.state === "running"
+                  ? t("videoRebuild.looking")
+                  : done
+                    ? t("videoRebuild.complete")
+                    : progress.state === "cancelled"
+                      ? t("videoRebuild.cancelled")
+                      : t("videoRebuild.failed")}
               </span>
               <span className="tnum font-mono text-[11px]">
-                {formatBytes(progress.bytesDone)} of {formatBytes(progress.bytesTotal)}
-                {clips.length > 0 && ` · ${formatCount(clips.length)} ${clips.length === 1 ? "clip" : "clips"}`}
+                {t("recovery.bytesProgress", { done: formatBytes(progress.bytesDone), total: formatBytes(progress.bytesTotal) })}
+                {clips.length > 0 && ` · ${t("common.clipCount", { count: clips.length })}`}
               </span>
             </div>
             <ProgressBar value={done ? 1 : frac} tone={done ? "intact" : "accent"} />
@@ -214,11 +224,11 @@ export function VideoReassemblyModal() {
         {clips.length > 0 && (
           <div className="overflow-hidden rounded-[9px] border border-line">
             <div className="grid h-8 grid-cols-[minmax(0,1.3fr)_80px_92px_84px_92px_120px] items-center gap-2 border-b border-line bg-sunken/60 px-3 text-[11.5px] font-medium text-subtle">
-              <span>Clip</span>
-              <span>Codec</span>
-              <span>Video</span>
-              <span className="text-right">Size</span>
-              <span>Confidence</span>
+              <span>{t("videoRebuild.colClip")}</span>
+              <span>{t("videoRebuild.colCodec")}</span>
+              <span>{t("videoRebuild.colVideo")}</span>
+              <span className="text-end">{t("videoRebuild.colSize")}</span>
+              <span>{t("videoRebuild.colConfidence")}</span>
               <span />
             </div>
             <ul className="scroll-quiet max-h-[340px] divide-y divide-line overflow-y-auto">
@@ -229,26 +239,30 @@ export function VideoReassemblyModal() {
                   <li key={c.id} className="grid grid-cols-[minmax(0,1.3fr)_80px_92px_84px_92px_120px] items-center gap-2 px-3 py-2 text-[12.5px]">
                     <div className="min-w-0">
                       <div className="truncate font-medium text-fg">{profileOf(c)}</div>
-                      <div className="truncate font-mono text-[10.5px] text-subtle" title={`${formatCount(c.fragments)} fragments · ${formatBytes(c.clusterSize)} clusters`}>
-                        0x{c.offset.toString(16).toUpperCase()} · {formatCount(c.fragments)} pieces
+                      <div className="truncate font-mono text-[10.5px] text-subtle" dir="ltr">
+                        0x{c.offset.toString(16).toUpperCase()} · {t("videoRebuild.pieces", { count: formatCount(c.fragments) })}
                       </div>
                     </div>
-                    <span className="truncate text-muted">{c.codec ? (CODEC_LABEL[c.codec] ?? c.codec) : "—"}</span>
-                    <span className="truncate text-muted">
+                    <span className="truncate text-muted" dir="ltr">
+                      {c.codec ? (CODEC_LABEL[c.codec] ?? c.codec) : "—"}
+                    </span>
+                    <span className="truncate text-muted" dir="ltr">
                       {[res, c.durationSec !== undefined ? formatClock(c.durationSec) : null].filter(Boolean).join(" · ") || "—"}
                     </span>
-                    <span className="tnum text-right font-mono text-[12px] text-muted">{formatBytes(c.size)}</span>
-                    <span title={`${formatCount(c.verifiedSamples)} of ${formatCount(c.totalSamples)} frames verified`}>
+                    <span className="tnum text-end font-mono text-[12px] text-muted" dir="ltr">
+                      {formatBytes(c.size)}
+                    </span>
+                    <span>
                       <ConfidenceTag clip={c} />
                     </span>
                     <div className="flex justify-end">
                       {ex && !ex.busy ? (
-                        <Button size="sm" variant="ghost" icon={<FolderOpen size={13} />} title={revealLabel} onClick={() => reveal(ex.info.path)}>
-                          Reveal
+                        <Button size="sm" variant="ghost" icon={<FolderOpen size={13} />} title={getRevealLabel()} onClick={() => reveal(ex.info.path)}>
+                          {t("videoRebuild.reveal")}
                         </Button>
                       ) : (
                         <Button size="sm" disabled={!!ex?.busy || !done} onClick={() => void exportClip(c)} icon={ex?.busy ? <Spinner size={12} /> : undefined}>
-                          {ex?.busy ? "Saving…" : "Export…"}
+                          {ex?.busy ? t("common.saving") : t("videoRebuild.exportEllipsis")}
                         </Button>
                       )}
                     </div>
@@ -260,15 +274,11 @@ export function VideoReassemblyModal() {
         )}
 
         {!progress && !error && (
-          <div className="rounded-[9px] border border-dashed border-line px-4 py-6 text-center text-[12.5px] text-muted">
-            Click <span className="font-medium text-fg">Find videos</span> to scan this drive. It reads the whole drive, so it can take a while on large cards.
-          </div>
+          <div className="rounded-[9px] border border-dashed border-line px-4 py-6 text-center text-[12.5px] text-muted">{t("videoRebuild.emptyPrompt")}</div>
         )}
 
         {done && clips.length === 0 && (
-          <div className="rounded-[9px] border border-dashed border-line px-4 py-6 text-center text-[12.5px] text-muted">
-            No fragmented camera clips found. Videos that were stored in one piece show up under Videos and Raw carved.
-          </div>
+          <div className="rounded-[9px] border border-dashed border-line px-4 py-6 text-center text-[12.5px] text-muted">{t("videoRebuild.noClips")}</div>
         )}
       </div>
     </Modal>
@@ -276,12 +286,13 @@ export function VideoReassemblyModal() {
 }
 
 function ConfidenceTag({ clip }: { clip: ReassembledClip }) {
+  const { t } = useTranslation();
   const pct = clip.totalSamples > 0 ? Math.round((clip.verifiedSamples / clip.totalSamples) * 100) : null;
-  const label = clip.confidence === "high" ? "High" : clip.confidence === "medium" ? "Medium" : "Low";
+  const label = clip.confidence === "high" ? t("videoRebuild.high") : clip.confidence === "medium" ? t("videoRebuild.medium") : t("videoRebuild.low");
   return (
     <span className={cx("inline-flex flex-col leading-tight")}>
       <Tag tone={clip.confidence === "high" ? "accent" : clip.confidence === "medium" ? "caution" : "neutral"}>{label}</Tag>
-      {!clip.complete && pct !== null && <span className="mt-0.5 text-[10.5px] text-subtle">{pct}% of frames</span>}
+      {!clip.complete && pct !== null && <span className="mt-0.5 text-[10.5px] text-subtle">{t("videoRebuild.percentFrames", { percent: pct })}</span>}
     </span>
   );
 }

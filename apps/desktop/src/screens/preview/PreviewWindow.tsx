@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { AlertTriangle, CheckCircle2, Download, FileX2, FolderOpen, ShieldAlert } from "lucide-react";
 import { bridge, type FsEntry, type PreviewPayload, type RecoveryProgress, type Unsubscribe } from "@/api/bridge";
 import { EntryIcon } from "@/components/common";
 import { Button, Callout, HealthBadge, Segmented, Spinner } from "@/components/ui";
 import { formatBytes, formatDateTime } from "@/lib/format";
-import { revealLabel } from "@/lib/platform";
+import { getRevealLabel } from "@/lib/platform";
 import { useApp } from "@/state/store";
 import { sourceLabel } from "@/screens/workspace/FileBrowser";
 import { Inspector } from "@/screens/workspace/inspector/Inspector";
@@ -14,6 +15,7 @@ import { PdfPreview } from "@/screens/workspace/preview/PdfPreview";
 import { TextPreview } from "@/screens/workspace/preview/TextPreview";
 
 export function PreviewWindow({ sessionId, entryId }: { sessionId: string; entryId: string }) {
+  const { t } = useTranslation();
   const toast = useApp((s) => s.toast);
   const [entry, setEntry] = useState<FsEntry | null>(null);
   const [payload, setPayload] = useState<PreviewPayload | null>(null);
@@ -49,11 +51,11 @@ export function PreviewWindow({ sessionId, entryId }: { sessionId: string; entry
       if (!dest) return;
       const checked = await bridge().checkDestination(dest.path, sessionId);
       if (checked.sameDevice) {
-        toast("Choose a different drive than the one being recovered.", "error");
+        toast(t("detail.chooseDifferentDrive"), "error");
         return;
       }
       if (!checked.writable) {
-        toast("That folder isn't writable.", "error");
+        toast(t("detail.folderNotWritable"), "error");
         return;
       }
       setRecovering(true);
@@ -75,9 +77,9 @@ export function PreviewWindow({ sessionId, entryId }: { sessionId: string; entry
           unsub?.();
           if (p.state === "done" && p.failed.length === 0) {
             setRecoveredTo(p.destination);
-            toast(`Recovered “${entry.name}”`, "success");
+            toast(t("detail.recoveredSingleToast", { name: entry.name }), "success");
           } else {
-            const why = p.failed[0]?.reason ?? "Recovery did not complete.";
+            const why = p.failed[0]?.reason ?? t("detail.recoveryDidNotComplete");
             toast(why, "error");
           }
         }
@@ -92,7 +94,7 @@ export function PreviewWindow({ sessionId, entryId }: { sessionId: string; entry
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 bg-canvas p-8 text-center">
         <FileX2 size={24} className="text-subtle" />
-        <div className="text-[13.5px] font-semibold">Couldn't open preview</div>
+        <div className="text-[13.5px] font-semibold">{t("detail.couldNotOpenPreview")}</div>
         <p className="max-w-[44ch] text-[12.5px] text-muted">{error}</p>
       </div>
     );
@@ -114,7 +116,7 @@ export function PreviewWindow({ sessionId, entryId }: { sessionId: string; entry
         <EntryIcon entry={entry} size={20} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <h1 className="truncate text-[14px] font-semibold" data-selectable>
+            <h1 className="truncate text-[14px] font-semibold" data-selectable dir="ltr">
               {entry.name}
             </h1>
             <HealthBadge health={entry.health} contentStatus={entry.contentStatus} />
@@ -122,7 +124,9 @@ export function PreviewWindow({ sessionId, entryId }: { sessionId: string; entry
           <div className="mt-0.5 flex items-center gap-2 text-[11.5px] text-subtle">
             <span className="truncate">{sourceLabel(entry.source)}</span>
             <span>·</span>
-            <span className="tnum shrink-0">{formatBytes(entry.size)}</span>
+            <span className="tnum shrink-0" dir="ltr">
+              {formatBytes(entry.size)}
+            </span>
             {entry.modified && (
               <>
                 <span>·</span>
@@ -132,13 +136,13 @@ export function PreviewWindow({ sessionId, entryId }: { sessionId: string; entry
           </div>
         </div>
         <Segmented
-          label="Preview view"
+          label={t("detail.previewViewAria")}
           size="sm"
           value={tab}
           onChange={setTab}
           options={[
-            { value: "preview", label: "Preview" },
-            { value: "inspector", label: "Inspector" },
+            { value: "preview", label: t("detail.preview") },
+            { value: "inspector", label: t("detail.inspector") },
           ]}
         />
         {recoveredTo ? (
@@ -151,7 +155,7 @@ export function PreviewWindow({ sessionId, entryId }: { sessionId: string; entry
                 .catch((err: unknown) => toast(err instanceof Error ? err.message : String(err), "error"))
             }
           >
-            {revealLabel}
+            {getRevealLabel()}
           </Button>
         ) : null}
         <Button
@@ -162,30 +166,30 @@ export function PreviewWindow({ sessionId, entryId }: { sessionId: string; entry
           icon={recovering ? <Spinner size={12} /> : recoveredTo ? <CheckCircle2 size={13} /> : <Download size={13} />}
           onClick={() => void recoverSingle()}
         >
-          {recovering ? "Recovering…" : "Recover"}
+          {recovering ? t("detail.recovering") : t("topBar.recover")}
         </Button>
       </header>
 
       <main className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4">
         {entry.health === "partial" && (
-          <Callout tone="caution" icon={<AlertTriangle size={15} />} title={`Partially overwritten (${pct}% intact)`} />
+          <Callout tone="caution" icon={<AlertTriangle size={15} />} title={t("detail.partiallyOverwritten", { percent: pct })} />
         )}
         {entry.contentStatus === "zeroedTrim" ? (
-          <Callout tone="danger" icon={<ShieldAlert size={15} />} title="Zeroed by TRIM">
-            The SSD erased this file's blocks after deletion. Its data reads back as zeros and can't be recovered.
+          <Callout tone="danger" icon={<ShieldAlert size={15} />} title={t("detail.zeroedByTrimTitle")}>
+            {t("detail.zeroedByTrimBody")}
           </Callout>
         ) : entry.health === "overwritten" ? (
-          <Callout tone="danger" icon={<ShieldAlert size={15} />} title="Overwritten">
-            File data has been replaced.
+          <Callout tone="danger" icon={<ShieldAlert size={15} />} title={t("detail.overwrittenTitle")}>
+            {t("detail.overwrittenBody")}
           </Callout>
         ) : entry.contentStatus === "headerMismatch" ? (
-          <Callout tone="caution" icon={<AlertTriangle size={15} />} title="Header doesn't match file type">
-            Starting bytes don't match this format. Blocks may have been reused.
+          <Callout tone="caution" icon={<AlertTriangle size={15} />} title={t("detail.headerMismatchTitle")}>
+            {t("detail.headerMismatchBody")}
           </Callout>
         ) : null}
 
         {tab === "inspector" ? (
-          <div className="scroll-quiet min-h-0 flex-1 overflow-y-auto pr-1">
+          <div className="scroll-quiet min-h-0 flex-1 overflow-y-auto pe-1">
             <Inspector entry={entry} sessionId={sessionId} />
           </div>
         ) : !payload ? (

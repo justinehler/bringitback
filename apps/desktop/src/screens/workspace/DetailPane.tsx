@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { AlertTriangle, ExternalLink, FileX2, MousePointerClick, ShieldAlert, X } from "lucide-react";
 import { bridge, type FsEntry, type PreviewPayload } from "@/api/bridge";
 import { Button, Callout, HealthBadge, IconButton, Segmented, Spinner } from "@/components/ui";
@@ -34,6 +35,7 @@ function initialDetailWidth() {
 }
 
 export function DetailPane() {
+  const { t } = useTranslation();
   const session = useApp((s) => s.session);
   const focusedId = useApp((s) => s.focusedId);
   const entry = useApp((s) => (s.focusedId ? s.entries.get(s.focusedId) : undefined));
@@ -68,10 +70,12 @@ export function DetailPane() {
     dragging.current = true;
     const startX = e.clientX;
     const startW = targetWidth;
+    const rtl = typeof document !== "undefined" && document.documentElement.dir === "rtl";
     let latest = startW;
     const onMove = (ev: MouseEvent) => {
       if (!dragging.current) return;
-      latest = Math.max(MIN_DETAIL_WIDTH, Math.min(maxDetailWidth(), startW + (startX - ev.clientX)));
+      const delta = rtl ? ev.clientX - startX : startX - ev.clientX;
+      latest = Math.max(MIN_DETAIL_WIDTH, Math.min(maxDetailWidth(), startW + delta));
       setWidth(latest);
     };
     const onUp = () => {
@@ -100,27 +104,27 @@ export function DetailPane() {
   return (
     <aside
       style={{ width: targetWidth }}
-      className="relative flex shrink-0 flex-col border-l border-line bg-canvas"
-      aria-label="File details"
+      className="relative flex shrink-0 flex-col border-s border-line bg-canvas"
+      aria-label={t("detail.fileDetailsAria")}
     >
       <div
         role="separator"
         aria-orientation="vertical"
-        aria-label="Resize preview pane"
+        aria-label={t("detail.resizePaneAria")}
         onMouseDown={startResize}
-        className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-accent/25"
+        className="absolute inset-y-0 -start-1 z-10 w-2 cursor-col-resize hover:bg-accent/25"
       />
       {!entry ? (
         <>
           <div className="flex h-[42px] shrink-0 items-center justify-between border-b border-line px-3.5">
-            <span className="text-[12.5px] font-medium text-muted">Preview</span>
-            <IconButton size="sm" label="Close preview pane" onClick={() => setDetailOpen(false)}>
+            <span className="text-[12.5px] font-medium text-muted">{t("detail.preview")}</span>
+            <IconButton size="sm" label={t("detail.closePane")} onClick={() => setDetailOpen(false)}>
               <X size={14} />
             </IconButton>
           </div>
           <div className="flex flex-1 flex-col items-center justify-center gap-2 px-8 text-center">
             <MousePointerClick size={20} className="text-subtle" />
-            <div className="text-[13px] font-medium text-muted">{focusedId ? "File not in current view" : "No file selected"}</div>
+            <div className="text-[13px] font-medium text-muted">{focusedId ? t("detail.fileNotInView") : t("detail.noFileSelected")}</div>
           </div>
         </>
       ) : (
@@ -131,20 +135,20 @@ export function DetailPane() {
                 <EntryIcon entry={entry} size={18} />
               </div>
               <div className="min-w-0 flex-1">
-                <h2 className="text-[13.5px] leading-snug font-semibold break-words" data-selectable>
+                <h2 className="text-[13.5px] leading-snug font-semibold break-words" dir="auto" data-selectable>
                   {entry.name}
                 </h2>
-                <div className="mt-0.5 truncate font-mono text-[11px] text-subtle" title={displayPath(entries, entry)} data-selectable>
+                <div className="mt-0.5 truncate font-mono text-[11px] text-subtle" dir="ltr" title={displayPath(entries, entry)} data-selectable>
                   {displayPath(entries, entry)}
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-0.5">
                 {entry.kind === "file" && (
-                  <IconButton size="sm" label="Open preview in new window" onClick={openPopout}>
+                  <IconButton size="sm" label={t("detail.openInNewWindow")} onClick={openPopout}>
                     <ExternalLink size={14} />
                   </IconButton>
                 )}
-                <IconButton size="sm" label="Close preview pane" onClick={() => setDetailOpen(false)}>
+                <IconButton size="sm" label={t("detail.closePane")} onClick={() => setDetailOpen(false)}>
                   <X size={14} />
                 </IconButton>
               </div>
@@ -152,13 +156,13 @@ export function DetailPane() {
             {inspectorEnabled && (
               <div className="mt-2.5">
                 <Segmented
-                  label="Detail view"
+                  label={t("detail.detailViewAria")}
                   size="sm"
                   value={tab}
                   onChange={setTab}
                   options={[
-                    { value: "preview", label: "Preview" },
-                    { value: "inspector", label: "Inspector" },
+                    { value: "preview", label: t("detail.preview") },
+                    { value: "inspector", label: t("detail.inspector") },
                   ]}
                 />
               </div>
@@ -180,6 +184,7 @@ export function DetailPane() {
 }
 
 function FolderSummary({ entry }: { entry: FsEntry }) {
+  const { t } = useTranslation();
   const children = useApp((s) => s.children);
   const entries = useApp((s) => s.entries);
   const rev = useApp((s) => s.rev);
@@ -205,17 +210,17 @@ function FolderSummary({ entry }: { entry: FsEntry }) {
     <div className="flex flex-col gap-4">
       <Facts
         rows={[
-          ["Contains", `${formatCount(total)} files`],
-          ["Total size", formatBytes(bytes)],
-          ["Deleted files", formatCount(deleted)],
-          ["Modified", formatDateTime(entry.modified)],
-          ["Found via", sourceLabel(entry.source)],
+          [t("detail.contains"), t("common.fileCount", { count: total })],
+          [t("detail.totalSize"), formatBytes(bytes)],
+          [t("detail.deletedFiles"), formatCount(deleted)],
+          [t("detail.modified"), formatDateTime(entry.modified)],
+          [t("detail.foundVia"), sourceLabel(entry.source)],
         ]}
       />
       <div className="flex gap-2">
-        <Button onClick={() => openFolder(entry.id)}>Open folder</Button>
+        <Button onClick={() => openFolder(entry.id)}>{t("detail.openFolder")}</Button>
         <Button variant={sel === total ? "secondary" : "primary"} disabled={total === 0} onClick={() => toggleSelect(files, sel !== total)}>
-          {sel === total && total > 0 ? "Deselect all" : `Select all ${formatCount(total)}`}
+          {sel === total && total > 0 ? t("detail.deselectAll") : t("detail.selectAllCount", { count: formatCount(total) })}
         </Button>
       </div>
     </div>
@@ -223,6 +228,7 @@ function FolderSummary({ entry }: { entry: FsEntry }) {
 }
 
 function FilePreview({ entry }: { entry: FsEntry }) {
+  const { t } = useTranslation();
   const session = useApp((s) => s.session)!;
   const setRecoveryOpen = useApp((s) => s.setRecoveryOpen);
   const selected = useApp((s) => s.selection.has(entry.id));
@@ -248,19 +254,19 @@ function FilePreview({ entry }: { entry: FsEntry }) {
   return (
     <div className="flex flex-col gap-4">
       {entry.health === "partial" && (
-        <Callout tone="caution" icon={<AlertTriangle size={15} />} title={`Partially overwritten (${pct}% intact)`} />
+        <Callout tone="caution" icon={<AlertTriangle size={15} />} title={t("detail.partiallyOverwritten", { percent: pct })} />
       )}
       {entry.contentStatus === "zeroedTrim" ? (
-        <Callout tone="danger" icon={<ShieldAlert size={15} />} title="Zeroed by TRIM">
-          The SSD erased this file's blocks after deletion. Its data reads back as zeros and can't be recovered.
+        <Callout tone="danger" icon={<ShieldAlert size={15} />} title={t("detail.zeroedByTrimTitle")}>
+          {t("detail.zeroedByTrimBody")}
         </Callout>
       ) : entry.health === "overwritten" ? (
-        <Callout tone="danger" icon={<ShieldAlert size={15} />} title="Overwritten">
-          File data has been replaced.
+        <Callout tone="danger" icon={<ShieldAlert size={15} />} title={t("detail.overwrittenTitle")}>
+          {t("detail.overwrittenBody")}
         </Callout>
       ) : entry.contentStatus === "headerMismatch" ? (
-        <Callout tone="caution" icon={<AlertTriangle size={15} />} title="Header doesn't match file type">
-          Starting bytes don't match this format. Blocks may have been reused.
+        <Callout tone="caution" icon={<AlertTriangle size={15} />} title={t("detail.headerMismatchTitle")}>
+          {t("detail.headerMismatchBody")}
         </Callout>
       ) : null}
 
@@ -289,12 +295,12 @@ function FilePreview({ entry }: { entry: FsEntry }) {
 
       <Facts
         rows={[
-          ["Status", <HealthBadge key="h" health={entry.health} contentStatus={entry.contentStatus} />],
-          ["Size", formatBytes(entry.size)],
-          ["Modified", formatDateTime(entry.modified)],
-          ...(entry.created && entry.created !== entry.modified ? ([["Created", formatDateTime(entry.created)]] as Array<[string, React.ReactNode]>) : []),
-          ...(entry.deletedAt && entry.source.tier !== "carved" ? ([["Deleted", formatDateTime(entry.deletedAt)]] as Array<[string, React.ReactNode]>) : []),
-          ["Found via", sourceLabel(entry.source)],
+          [t("detail.status"), <HealthBadge key="h" health={entry.health} contentStatus={entry.contentStatus} />],
+          [t("detail.size"), formatBytes(entry.size)],
+          [t("detail.modified"), formatDateTime(entry.modified)],
+          ...(entry.created && entry.created !== entry.modified ? ([[t("detail.created"), formatDateTime(entry.created)]] as Array<[string, React.ReactNode]>) : []),
+          ...(entry.deletedAt && entry.source.tier !== "carved" ? ([[t("detail.deleted"), formatDateTime(entry.deletedAt)]] as Array<[string, React.ReactNode]>) : []),
+          [t("detail.foundVia"), sourceLabel(entry.source)],
         ]}
       />
 
@@ -305,9 +311,9 @@ function FilePreview({ entry }: { entry: FsEntry }) {
           disabled={entry.health === "overwritten"}
           onClick={() => setRecoveryOpen(true, [entry.id])}
         >
-          Recover
+          {t("topBar.recover")}
         </Button>
-        <Button onClick={() => toggleSelect([entry.id], !selected)}>{selected ? "Deselect" : "Select"}</Button>
+        <Button onClick={() => toggleSelect([entry.id], !selected)}>{selected ? t("detail.deselect") : t("detail.select")}</Button>
       </div>
     </div>
   );

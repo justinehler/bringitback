@@ -1,3 +1,4 @@
+import { useTranslation } from "react-i18next";
 import { Camera, History } from "lucide-react";
 import { Spinner, cx } from "@/components/ui";
 import { formatCount, formatDateTime } from "@/lib/format";
@@ -9,6 +10,7 @@ import { useApp } from "@/state/store";
  * appear intact there. Picking one swaps the tree to that moment.
  */
 export function CheckpointBar() {
+  const { t } = useTranslation();
   const session = useApp((s) => s.session)!;
   const setCheckpoint = useApp((s) => s.setCheckpoint);
   const switching = useApp((s) => s.switchingCheckpoint);
@@ -20,12 +22,12 @@ export function CheckpointBar() {
     <div className="shrink-0 border-b border-line bg-sunken/60 px-3 py-2.5">
       <div className="flex items-center gap-2 text-[12px]">
         <History size={14} className="text-active" />
-        <span className="font-medium">{active === null ? "Latest (merged checkpoints)" : `Transaction ${active.toLocaleString("en-US")}`}</span>
+        <span className="font-medium">{active === null ? t("checkpoints.latestMerged") : t("checkpoints.transaction", { xid: formatCount(active) })}</span>
         {switching && <Spinner size={12} />}
-        {scanning && <span className="text-subtle">Available after scan finishes</span>}
+        {scanning && <span className="text-subtle">{t("checkpoints.availableAfterScan")}</span>}
       </div>
-      <div className="scroll-quiet mt-2 flex gap-1.5 overflow-x-auto pb-0.5" role="radiogroup" aria-label="Checkpoint">
-        <CpButton selected={active === null} disabled={scanning || switching} onClick={() => void setCheckpoint(null)} title="Latest" sub="Merged view" />
+      <div className="scroll-quiet mt-2 flex gap-1.5 overflow-x-auto pb-0.5" role="radiogroup" aria-label={t("checkpoints.checkpointAria")}>
+        <CpButton selected={active === null} disabled={scanning || switching} onClick={() => void setCheckpoint(null)} title={t("checkpoints.latest")} sub={t("checkpoints.mergedView")} />
         {cps.map((c) => (
           <CpButton
             key={c.xid}
@@ -33,8 +35,8 @@ export function CheckpointBar() {
             disabled={scanning || switching || !c.valid}
             onClick={() => void setCheckpoint(c.xid)}
             title={formatDateTime(c.timestamp)}
-            sub={c.kind === "snapshot" ? "Snapshot" : `xid ${c.xid.toLocaleString("en-US")}`}
-            badge={c.recoverableCount > 0 ? `${formatCount(c.recoverableCount)} recoverable` : undefined}
+            sub={c.kind === "snapshot" ? t("checkpoints.snapshot") : `xid ${formatCount(c.xid)}`}
+            badge={c.recoverableCount > 0 ? t("checkpoints.recoverableCount", { count: formatCount(c.recoverableCount) }) : undefined}
             snapshot={c.kind === "snapshot"}
             tooltip={c.name}
           />
@@ -54,7 +56,7 @@ function CpButton({ selected, disabled, onClick, title, sub, badge, snapshot, to
       onClick={onClick}
       title={tooltip}
       className={cx(
-        "flex min-w-[148px] shrink-0 flex-col items-start rounded-[8px] border px-2.5 py-1.5 text-left transition-colors disabled:opacity-50",
+        "flex min-w-[148px] shrink-0 flex-col items-start rounded-[8px] border px-2.5 py-1.5 text-start transition-colors disabled:opacity-50",
         selected ? "border-accent bg-accent-soft" : "border-line bg-surface hover:border-line-strong",
       )}
     >

@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { ChevronLeft, ChevronRight, CornerDownLeft } from "lucide-react";
 import { bridge, type ExtentRun, type FsEntry, type FsMeta, type HexBlock, type HistoryPoint } from "@/api/bridge";
 import { IconButton, Spinner, cx } from "@/components/ui";
@@ -6,6 +8,7 @@ import { formatBytes, formatCount, formatDateTime, hex } from "@/lib/format";
 import { useApp } from "@/state/store";
 
 export function Inspector({ entry, sessionId }: { entry: FsEntry; sessionId?: string }) {
+  const { t } = useTranslation();
   const storeSession = useApp((s) => s.session);
   const sid = sessionId ?? storeSession?.id ?? "";
   const [extents, setExtents] = useState<ExtentRun[] | null>(null);
@@ -29,26 +32,33 @@ export function Inspector({ entry, sessionId }: { entry: FsEntry; sessionId?: st
     };
   }, [sid, entry.id]);
 
+  const eventLabel = (event: HistoryPoint["event"]) =>
+    event === "created" ? t("inspector.eventCreated") : event === "deleted" ? t("inspector.eventDeleted") : t("inspector.eventModified");
+
   return (
     <div className="flex flex-col gap-5">
-      <Section title="File-system record">
+      <Section title={t("inspector.fsRecord")}>
         <MetaTable entry={entry} />
       </Section>
       {history && history.length > 0 && (
-        <Section title="History">
+        <Section title={t("inspector.history")}>
           <ol className="flex flex-col">
             {history.map((h, i) => (
-              <li key={i} className="relative flex gap-3 pb-2.5 pl-4 last:pb-0">
-                <span className={cx("absolute top-[5px] left-0 size-[7px] rounded-full", h.event === "deleted" ? "bg-overwritten" : h.event === "created" ? "bg-intact" : "bg-active")} />
-                {i < history.length - 1 && <span className="absolute top-3.5 bottom-0 left-[3px] w-px bg-line-strong" />}
+              <li key={i} className="relative flex gap-3 pb-2.5 ps-4 last:pb-0">
+                <span className={cx("absolute top-[5px] start-0 size-[7px] rounded-full", h.event === "deleted" ? "bg-overwritten" : h.event === "created" ? "bg-intact" : "bg-active")} />
+                {i < history.length - 1 && <span className="absolute top-3.5 bottom-0 start-[3px] w-px bg-line-strong" />}
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline justify-between gap-2 text-[12px]">
-                    <span className="font-medium capitalize">{h.event}</span>
-                    <span className="font-mono text-[10.5px] text-subtle">xid {h.xid.toLocaleString("en-US")}</span>
+                    <span className="font-medium">{eventLabel(h.event)}</span>
+                    <span className="font-mono text-[10.5px] text-subtle" dir="ltr">
+                      xid {formatCount(h.xid)}
+                    </span>
                   </div>
                   <div className="text-[11.5px] text-muted">
                     {formatDateTime(h.timestamp)}
-                    <span className="ml-2 font-mono text-subtle">{formatBytes(h.size)}</span>
+                    <span className="ms-2 font-mono text-subtle" dir="ltr">
+                      {formatBytes(h.size)}
+                    </span>
                   </div>
                 </div>
               </li>
@@ -57,17 +67,17 @@ export function Inspector({ entry, sessionId }: { entry: FsEntry; sessionId?: st
         </Section>
       )}
       {entry.kind === "file" && (
-        <Section title="Extent map">
+        <Section title={t("inspector.extentMap")}>
           {extents === null ? <Spinner /> : <ExtentMap runs={extents} />}
         </Section>
       )}
       {entry.kind === "file" && entry.size > 0 && (
-        <Section title="Raw data">
+        <Section title={t("inspector.rawData")}>
           <HexViewer entry={entry} runs={extents ?? []} sessionId={sid} />
         </Section>
       )}
       {storeSession && (
-        <Section title="Disk map">
+        <Section title={t("inspector.diskMap")}>
           <DiskMap />
         </Section>
       )}
@@ -76,6 +86,7 @@ export function Inspector({ entry, sessionId }: { entry: FsEntry; sessionId?: st
 }
 
 function DiskMap() {
+  const { t } = useTranslation();
   const s = useApp((st) => st.session)!;
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const n = s.map.buckets;
@@ -85,7 +96,7 @@ function DiskMap() {
 
   return (
     <div className="flex flex-col gap-1.5 rounded-[8px] border border-line bg-surface p-2.5">
-      <div className="flex h-8 items-end gap-[1px]" onMouseLeave={() => setHoverIdx(null)}>
+      <div className="flex h-8 items-end gap-[1px]" dir="ltr" onMouseLeave={() => setHoverIdx(null)}>
         {Array.from({ length: n }, (_, i) => {
           const hits = s.map.hits[i] ?? 0;
           const dmg = s.map.damaged[i] ?? 0;
@@ -108,19 +119,19 @@ function DiskMap() {
       <div className="flex justify-between font-mono text-[10.5px] text-subtle">
         {hoverIdx !== null ? (
           <>
-            <span>
+            <span dir="ltr">
               {formatBytes(hoverIdx * bucketBytes)} – {formatBytes((hoverIdx + 1) * bucketBytes)}
             </span>
             <span>
-              {formatCount(s.map.hits[hoverIdx] ?? 0)} files
-              {(s.map.damaged[hoverIdx] ?? 0) > 0 ? ` · ${formatCount(s.map.damaged[hoverIdx] ?? 0)} damaged` : ""}
+              {t("common.fileCount", { count: s.map.hits[hoverIdx] ?? 0 })}
+              {(s.map.damaged[hoverIdx] ?? 0) > 0 ? ` · ${t("inspector.damagedCount", { count: s.map.damaged[hoverIdx] ?? 0 })}` : ""}
             </span>
           </>
         ) : (
           <>
-            <span>0 B</span>
-            <span>Hover slices for sector density</span>
-            <span>{formatBytes(s.bytesTotal)}</span>
+            <span dir="ltr">0 B</span>
+            <span className="font-sans">{t("inspector.hoverSlices")}</span>
+            <span dir="ltr">{formatBytes(s.bytesTotal)}</span>
           </>
         )}
       </div>
@@ -137,96 +148,97 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function metaRows(m: FsMeta): Array<[string, string]> {
+function metaRows(m: FsMeta, t: TFunction): Array<[string, string]> {
   switch (m.fs) {
     case "apfs":
       return [
-        ["Object ID (oid)", `${hex(m.oid)}  ${m.oid}`],
-        ["Transaction (xid)", m.xid.toLocaleString("en-US")],
-        ["Inode", m.inode.toLocaleString("en-US")],
-        ["Parent inode", m.parentInode.toLocaleString("en-US")],
-        ...(m.cryptoId !== undefined ? ([["Crypto ID", hex(m.cryptoId)]] as Array<[string, string]>) : []),
-        ...(m.flags.length ? ([["Flags", m.flags.join(", ")]] as Array<[string, string]>) : []),
+        [t("inspector.objectIdOid"), `${hex(m.oid)}  ${m.oid}`],
+        [t("inspector.transactionXid"), formatCount(m.xid)],
+        [t("inspector.inode"), formatCount(m.inode)],
+        [t("inspector.parentInode"), formatCount(m.parentInode)],
+        ...(m.cryptoId !== undefined ? ([[t("inspector.cryptoId"), hex(m.cryptoId)]] as Array<[string, string]>) : []),
+        ...(m.flags.length ? ([[t("inspector.flags"), m.flags.join(", ")]] as Array<[string, string]>) : []),
       ];
     case "hfsplus":
       return [
-        ["Catalog node ID", m.cnid.toLocaleString("en-US")],
-        ["Parent CNID", m.parentCnid.toLocaleString("en-US")],
+        [t("inspector.cnid"), formatCount(m.cnid)],
+        [t("inspector.parentCnid"), formatCount(m.parentCnid)],
       ];
     case "ntfs":
       return [
-        ["MFT record", `#${m.mftRecord.toLocaleString("en-US")}`],
-        ["Sequence", String(m.sequence)],
-        ["Parent record", `#${m.parentRecord.toLocaleString("en-US")}`],
-        ["Attributes", m.attributes.join(" ")],
+        [t("inspector.mftRecord"), `#${formatCount(m.mftRecord)}`],
+        [t("inspector.sequence"), String(m.sequence)],
+        [t("inspector.parentRecord"), `#${formatCount(m.parentRecord)}`],
+        [t("inspector.attributes"), m.attributes.join(" ")],
       ];
     case "exfat":
       return [
-        ["First cluster", m.firstCluster.toLocaleString("en-US")],
-        ["Entry set", `${m.entrySet} entries`],
-        ["Contiguous (NoFatChain)", m.noFatChain ? "Yes" : "No"],
+        [t("inspector.firstCluster"), formatCount(m.firstCluster)],
+        [t("inspector.entrySet"), t("inspector.entrySetCount", { count: m.entrySet })],
+        [t("inspector.contiguousNoFatChain"), m.noFatChain ? t("common.yes") : t("common.no")],
       ];
     case "fat32":
-      return [["First cluster", m.firstCluster.toLocaleString("en-US")]];
+      return [[t("inspector.firstCluster"), formatCount(m.firstCluster)]];
     case "ext4":
       return [
-        ["Inode", m.inode.toLocaleString("en-US")],
-        ["Parent inode", m.parentInode.toLocaleString("en-US")],
-        ["Generation", m.generation.toLocaleString("en-US")],
-        ["Uses extents", m.extentsFlag ? "Yes" : "No"],
+        [t("inspector.inode"), formatCount(m.inode)],
+        [t("inspector.parentInode"), formatCount(m.parentInode)],
+        [t("inspector.generation"), formatCount(m.generation)],
+        [t("inspector.usesExtents"), m.extentsFlag ? t("common.yes") : t("common.no")],
       ];
     case "btrfs":
       return [
-        ["Inode", m.inode.toLocaleString("en-US")],
-        ["Subvolume", m.subvolume],
-        ["Generation", m.generation.toLocaleString("en-US")],
+        [t("inspector.inode"), formatCount(m.inode)],
+        [t("inspector.subvolume"), m.subvolume],
+        [t("inspector.generation"), formatCount(m.generation)],
       ];
     case "xfs":
       return [
-        ["Inode", m.inode.toLocaleString("en-US")],
-        ["Parent inode", m.parentInode.toLocaleString("en-US")],
-        ...(m.agNumber !== undefined ? ([["Allocation group", String(m.agNumber)]] as Array<[string, string]>) : []),
+        [t("inspector.inode"), formatCount(m.inode)],
+        [t("inspector.parentInode"), formatCount(m.parentInode)],
+        ...(m.agNumber !== undefined ? ([[t("inspector.allocationGroup"), String(m.agNumber)]] as Array<[string, string]>) : []),
       ];
     case "zfs":
       return [
-        ["Object ID", m.object.toLocaleString("en-US")],
-        ["Dataset", m.dataset],
-        ["Transaction group", m.txg.toLocaleString("en-US")],
+        [t("inspector.objectId"), formatCount(m.object)],
+        [t("inspector.dataset"), m.dataset],
+        [t("inspector.transactionGroup"), formatCount(m.txg)],
       ];
     case "raw":
       return [
-        ["Signature", m.signature],
-        ["Device offset", `${hex(m.offset)}  ${m.offset.toLocaleString("en-US")}`],
+        [t("inspector.signature"), m.signature],
+        [t("inspector.deviceOffset"), `${hex(m.offset)}  ${formatCount(m.offset)}`],
       ];
   }
 }
 
 function MetaTable({ entry }: { entry: FsEntry }) {
-  const rows: Array<[string, string]> = [...metaRows(entry.meta)];
+  const { t } = useTranslation();
+  const rows: Array<[string, string]> = [...metaRows(entry.meta, t)];
   const s = entry.source;
-  if (s.tier === "deletedRecord" || s.tier === "orphan") rows.push(["Found in", s.detail]);
-  if (s.tier === "checkpoint") rows.push(["Found in", `Checkpoint xid ${s.xid.toLocaleString("en-US")}`]);
-  if (s.tier === "snapshot") rows.push(["Found in", s.name]);
-  if (s.tier === "carved") rows.push(["Carve confidence", s.confidence]);
-  rows.push(["Logical size", `${entry.size.toLocaleString("en-US")} bytes`]);
+  if (s.tier === "deletedRecord" || s.tier === "orphan") rows.push([t("inspector.foundIn"), s.detail]);
+  if (s.tier === "checkpoint") rows.push([t("inspector.foundIn"), t("source.checkpoint", { xid: formatCount(s.xid) })]);
+  if (s.tier === "snapshot") rows.push([t("inspector.foundIn"), s.name]);
+  if (s.tier === "carved") rows.push([t("inspector.carveConfidence"), s.confidence]);
+  rows.push([t("inspector.logicalSize"), t("common.byteCount", { count: entry.size })]);
   if (entry.contentStatus) {
     const statusText =
       entry.contentStatus === "verified"
-        ? "Verified"
+        ? t("health.verified")
         : entry.contentStatus === "zeroedTrim"
-          ? "Zeroed (TRIM)"
+          ? t("health.zeroedTrim")
           : entry.contentStatus === "headerMismatch"
-            ? "Header mismatch"
-            : "Unreadable";
-    rows.push(["Content check", statusText]);
+            ? t("health.headerMismatch")
+            : t("health.unreadable");
+    rows.push([t("inspector.contentCheck"), statusText]);
   }
-  if (entry.health !== "intact") rows.push(["Recoverable", `${Math.round(entry.recoverable * 100)}%`]);
+  if (entry.health !== "intact") rows.push([t("inspector.recoverable"), `${Math.round(entry.recoverable * 100)}%`]);
   return (
     <dl className="grid grid-cols-[minmax(110px,auto)_1fr] overflow-hidden rounded-[8px] border border-line text-[12px]">
       {rows.map(([k, v], i) => (
         <div key={k} className={cx("contents", i % 2 === 1 && "[&>*]:bg-hover/50")}>
           <dt className="border-b border-line px-2.5 py-1.5 text-subtle">{k}</dt>
-          <dd className="truncate border-b border-line px-2.5 py-1.5 font-mono text-[11.5px] text-fg" data-selectable title={v}>
+          <dd className="truncate border-b border-line px-2.5 py-1.5 font-mono text-[11.5px] text-fg" data-selectable dir="ltr" title={v}>
             {v}
           </dd>
         </div>
@@ -238,9 +250,10 @@ function MetaTable({ entry }: { entry: FsEntry }) {
 const EXTENT_PAGE = 200;
 
 function ExtentMap({ runs }: { runs: ExtentRun[] }) {
+  const { t } = useTranslation();
   const [limit, setLimit] = useState(EXTENT_PAGE);
   const total = runs.reduce((s, r) => s + r.length, 0);
-  if (!runs.length) return <div className="text-[12px] text-muted">No data blocks are mapped for this entry.</div>;
+  if (!runs.length) return <div className="text-[12px] text-muted">{t("inspector.noDataBlocks")}</div>;
   const intact = runs.filter((r) => r.state === "intact").reduce((s, r) => s + r.length, 0);
   const barRuns = runs.slice(0, 256);
   const tableRuns = runs.slice(0, limit);
@@ -248,7 +261,7 @@ function ExtentMap({ runs }: { runs: ExtentRun[] }) {
   return (
     <div className="flex flex-col gap-2">
       {total > 0 && (
-        <div className="flex h-5 overflow-hidden rounded-[5px] ring-1 ring-line">
+        <div className="flex h-5 overflow-hidden rounded-[5px] ring-1 ring-line" dir="ltr">
           {barRuns.map((r, i) => (
             <div
               key={i}
@@ -260,20 +273,16 @@ function ExtentMap({ runs }: { runs: ExtentRun[] }) {
         </div>
       )}
       <div className="flex justify-between text-[11px] text-muted">
-        <span>
-          {formatCount(runs.length)} {runs.length === 1 ? "extent" : "extents"}
-        </span>
-        <span className="font-mono">
-          {formatBytes(intact)} intact of {formatBytes(total)}
-        </span>
+        <span>{t("common.extentCount", { count: runs.length })}</span>
+        <span className="font-mono">{t("inspector.intactOfTotal", { intact: formatBytes(intact), total: formatBytes(total) })}</span>
       </div>
-      <div className="overflow-hidden rounded-[8px] border border-line">
+      <div className="overflow-hidden rounded-[8px] border border-line" dir="ltr">
         <table className="w-full font-mono text-[11px]">
           <thead className="bg-sunken/60 text-left font-sans text-[11px] text-subtle">
             <tr>
-              <th className="px-2.5 py-1.5 font-medium">File offset</th>
-              <th className="px-2.5 py-1.5 font-medium">Disk offset</th>
-              <th className="px-2.5 py-1.5 text-right font-medium">Length</th>
+              <th className="px-2.5 py-1.5 font-medium">{t("inspector.fileOffset")}</th>
+              <th className="px-2.5 py-1.5 font-medium">{t("inspector.diskOffset")}</th>
+              <th className="px-2.5 py-1.5 text-right font-medium">{t("inspector.length")}</th>
             </tr>
           </thead>
           <tbody>
@@ -294,7 +303,7 @@ function ExtentMap({ runs }: { runs: ExtentRun[] }) {
             onClick={() => setLimit((n) => n + EXTENT_PAGE)}
             className="w-full border-t border-line bg-sunken/50 px-2.5 py-1.5 text-center font-sans text-[11.5px] text-muted hover:bg-hover hover:text-fg"
           >
-            Show {Math.min(remaining, EXTENT_PAGE)} more ({formatCount(remaining)} remaining)
+            {t("common.showMoreRemaining", { shown: formatCount(Math.min(remaining, EXTENT_PAGE)), remaining: formatCount(remaining) })}
           </button>
         )}
       </div>
@@ -305,6 +314,7 @@ function ExtentMap({ runs }: { runs: ExtentRun[] }) {
 const PAGE = 512;
 
 function HexViewer({ entry, runs, sessionId }: { entry: FsEntry; runs: ExtentRun[]; sessionId?: string }) {
+  const { t } = useTranslation();
   const storeSession = useApp((s) => s.session);
   const sid = sessionId ?? storeSession?.id ?? "";
   const [offset, setOffset] = useState(0);
@@ -345,12 +355,12 @@ function HexViewer({ entry, runs, sessionId }: { entry: FsEntry; runs: ExtentRun
   if (block) for (let i = 0; i < block.bytes.length; i += 16) rows.push(Array.from(block.bytes.slice(i, i + 16)));
 
   return (
-    <div className="overflow-hidden rounded-[8px] border border-line">
+    <div className="overflow-hidden rounded-[8px] border border-line" dir="ltr">
       <div className="flex items-center gap-1 border-b border-line bg-sunken/60 px-1.5 py-1">
-        <IconButton size="sm" label="Previous block" disabled={offset === 0} onClick={() => go(offset - PAGE)}>
+        <IconButton size="sm" label={t("inspector.previousBlock")} disabled={offset === 0} onClick={() => go(offset - PAGE)}>
           <ChevronLeft size={14} />
         </IconButton>
-        <IconButton size="sm" label="Next block" disabled={offset >= maxOffset} onClick={() => go(offset + PAGE)}>
+        <IconButton size="sm" label={t("inspector.nextBlock")} disabled={offset >= maxOffset} onClick={() => go(offset + PAGE)}>
           <ChevronRight size={14} />
         </IconButton>
         <form
@@ -360,7 +370,7 @@ function HexViewer({ entry, runs, sessionId }: { entry: FsEntry; runs: ExtentRun
             submitJump();
           }}
         >
-          <input value={jump} onChange={(e) => setJump(e.target.value)} placeholder="Go to offset (0x… or decimal)" aria-label="Go to offset" className="min-w-0 flex-1 bg-transparent font-mono text-[11px] outline-none placeholder:font-sans placeholder:text-subtle" />
+          <input value={jump} onChange={(e) => setJump(e.target.value)} placeholder={t("inspector.goToOffsetPlaceholder")} aria-label={t("inspector.goToOffsetAria")} className="min-w-0 flex-1 bg-transparent font-mono text-[11px] outline-none placeholder:font-sans placeholder:text-subtle" />
           <CornerDownLeft size={11} className="text-subtle" />
         </form>
       </div>
@@ -402,7 +412,7 @@ function HexViewer({ entry, runs, sessionId }: { entry: FsEntry; runs: ExtentRun
         <span>
           {hover !== null && block ? `offset ${hex(hover)}  byte ${hex(block.bytes[hover - block.offset] ?? 0, 2)}` : `${hex(offset)} – ${hex(Math.min(entry.size, offset + PAGE) - 1)}`}
         </span>
-        <span>{block?.physicalOffset != null ? `disk ${hex(block.physicalOffset)}` : "disk offset unknown"}</span>
+        <span>{block?.physicalOffset != null ? `disk ${hex(block.physicalOffset)}` : t("inspector.diskOffsetUnknown")}</span>
       </div>
     </div>
   );

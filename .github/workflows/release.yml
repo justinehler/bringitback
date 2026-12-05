@@ -77,6 +77,13 @@ jobs:
       - name: Build CLI (macOS universal)
         if: steps.detect.outputs.cli == 'true' && runner.os == 'macOS'
         shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked -p "$CLI_PACKAGE" --target "$t"
@@ -86,6 +93,38 @@ jobs:
             "target/aarch64-apple-darwin/release/$CLI_BIN" \
             "target/x86_64-apple-darwin/release/$CLI_BIN"
           "staging/$CLI_BIN/$CLI_BIN" man -o "staging/$CLI_BIN/man"
+          if [[ -n "${APPLE_CERTIFICATE:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            kc="${RUNNER_TEMP}/cli-signing.keychain-db"
+            kc_pass="$(uuidgen)"
+            cert_path="${RUNNER_TEMP}/cli-cert.p12"
+            (printf '%s' "$APPLE_CERTIFICATE" | base64 --decode 2>/dev/null || printf '%s' "$APPLE_CERTIFICATE" | base64 -D) > "$cert_path"
+            security create-keychain -p "$kc_pass" "$kc"
+            security set-keychain-settings -lut 21600 "$kc"
+            security unlock-keychain -p "$kc_pass" "$kc"
+            security import "$cert_path" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$kc"
+            security set-key-partition-list -S apple-tool:,apple: -k "$kc_pass" "$kc"
+            security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+            codesign --force --options runtime --timestamp --keychain "$kc" --sign "$APPLE_SIGNING_IDENTITY" "staging/$CLI_BIN/$CLI_BIN"
+            if [[ -n "${APPLE_API_KEY_P8:-}" && -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
+              key_path="${RUNNER_TEMP}/AuthKey_cli_${APPLE_API_KEY}.p8"
+              if printf '%s' "$APPLE_API_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+                printf '%s\n' "$APPLE_API_KEY_P8" > "$key_path"
+              else
+                (printf '%s' "$APPLE_API_KEY_P8" | base64 --decode 2>/dev/null || printf '%s' "$APPLE_API_KEY_P8" | base64 -D) > "$key_path"
+              fi
+              chmod 600 "$key_path"
+              zip_path="${RUNNER_TEMP}/${CLI_BIN}-notarize.zip"
+              ditto -c -k --keepParent "staging/$CLI_BIN/$CLI_BIN" "$zip_path"
+              xcrun notarytool submit "$zip_path" \
+                --key "$key_path" \
+                --key-id "$APPLE_API_KEY" \
+                --issuer "$APPLE_API_ISSUER" \
+                --wait
+              rm -f "$key_path" "$zip_path"
+            fi
+            security delete-keychain "$kc" || true
+            rm -f "$cert_path"
+          fi
           cp LICENSE README.md docs/cli.md "staging/$CLI_BIN/"
           tar -C staging -czf "dist/$CLI_BIN-cli-${{ steps.detect.outputs.version }}-macos-universal.tar.gz" "$CLI_BIN"
 
