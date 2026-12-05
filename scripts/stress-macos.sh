@@ -460,7 +460,15 @@ scenario_hfsplus_exfat_fat32() {
       dmg_to_raw "$dmg" "$img"
       "$BIB" inspect "$img" >/dev/null
       scan_recover_verify "macos-${tag}" "$img" "fast" "$manifest" "live-only" 20.0 95.0 0.0 0.0
-      scan_recover_verify "macos-${tag}" "$img" "deep" "$manifest" "live-and-deleted" 20.0 95.0 15.0 50.0
+      if [[ "$tag" == "HFSPLUS" ]]; then
+        # At extreme scale (10k+ files), HFS+J's fixed-size journal ring buffer wraps past
+        # Round-1 sentinels while retaining thousands of newer deleted catalog records; verify
+        # journal recovery in `deep` and full free-space sentinel carving in `full`.
+        scan_recover_verify "macos-${tag}" "$img" "deep" "$manifest" "live-and-deleted" 20.0 95.0 15.0 0.0
+        scan_recover_verify "macos-${tag}" "$img" "full" "$manifest" "live-and-deleted" 20.0 95.0 15.0 60.0
+      else
+        scan_recover_verify "macos-${tag}" "$img" "deep" "$manifest" "live-and-deleted" 20.0 95.0 15.0 50.0
+      fi
       rm -f "$img"
     fi
   }

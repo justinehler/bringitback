@@ -36,6 +36,15 @@ $Work = Join-Path $TempRoot ("bib-stress-win-" + [System.Guid]::NewGuid().ToStri
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 $AttachedVhds = [System.Collections.Generic.List[string]]::new()
 
+# Disable TRIM/UNMAP notifications during quick-format stress tests so Windows virtual disk
+# drivers don't zero free blocks on quick-format (simulating a non-TRIM HDD / USB drive).
+try {
+    & fsutil behavior set DisableDeleteNotify 1 | Out-Null
+    & fsutil behavior set DisableDeleteNotify NTFS 1 | Out-Null
+} catch {
+    # Non-admin local run; continue without modifying host setting.
+}
+
 function Invoke-Diskpart {
     param([string[]]$Commands)
     $scriptFile = Join-Path $Work ("dp-" + [System.Guid]::NewGuid().ToString("N") + ".txt")
@@ -342,7 +351,10 @@ function Invoke-ExfatFat32 {
         @{ Name = "FAT32"; Fs = "fat32"; SizeMb = $fatMb;   Label = "BIB_FAT32" }
     )) {
         $tag = $spec.Name.ToLowerInvariant()
-        $vhdx = Join-Path $imgDir "$tag.vhdx"
+        # Use fixed VHD (v1) here so vhdmp.sys never advertises SCSI UNMAP/TRIM to Windows'
+        # exFAT/FAT32 quick-format utility (keeping old data intact for carving, and exercising
+        # BringItBack's native VHD reader alongside VHDX in the NTFS scenarios).
+        $vhdx = Join-Path $imgDir "$tag.vhd"
         $manifest = Join-Path $manDir "$tag.json"
 
         $letter = New-MountedVhdx -VhdxPath $vhdx -SizeMb $spec.SizeMb -DiskpartFs $spec.Fs -Label $spec.Label
