@@ -32,6 +32,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bib_fs::{
     read_from_extents, score_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockSweep,
@@ -42,14 +43,17 @@ use bib_fs::{
 use serde_json::{json, Value};
 
 use crate::btree::{read_object_block, BTree, BTreeNode, NodeSource, Walk};
-use crate::carve::{carve_with_skip, BlockSweepCollector, CarveOptions, CarveResult};
+use crate::carve::{
+    carve_with_skip_streaming, extract_extent_refs_from_leaf, BlockSweepCollector, CarveOptions,
+    CarveResult, CarvedExtentRef, CarvedLeaf, CarvedSuperblock,
+};
 use crate::checksum::verify_block_checksum;
 use crate::container::{ApfsContainer, OpenOptions};
 use crate::decmpfs::DecmpfsHeader;
 use crate::error::Error;
 use crate::io::BlockDevice;
 use crate::omap::OmapIndex;
-use crate::recover::{OrphanPool, PoolInode};
+use crate::recover::{OrphanPool, PoolDelta, PoolInode};
 use crate::types::{
     format_uuid, ino, j_type, obj_type, ApfsSuperblock, FileExtentKey, FileExtentVal, FsRecord,
     InodeVal, JKey, NxSuperblock, XattrData, DECMPFS_EA_NAME, NX_MAGIC, RESOURCE_FORK_EA_NAME,
@@ -70,10 +74,23 @@ const CHECKPOINT_PREFIX: &str = "checkpoint:";
 const SNAPSHOT_PREFIX: &str = "snapshot:";
 /// First volume index used for volumes re-opened from carved superblocks.
 pub const RECOVERED_SLOT_BASE: usize = 128;
+/// Fallback volume index for orphaned leaves that cannot be uniquely attributed to a
+/// single volume in multi-volume containers.
+pub const ORPHAN_FALLBACK_SLOT: usize = 254;
 /// Carved superblocks tried per lost volume.
 const MAX_SUPERBLOCK_TRIES: usize = 16;
 /// Deepest chain of recovered directories followed when placing orphans.
 const MAX_ORPHAN_DEPTH: usize = 256;
+/// Early first incremental orphan flush once this many orphaned leaves arrive.
+const FIRST_FLUSH_LEAVES: usize = 8;
+/// Subsequent incremental orphan flushes once this many new leaves accumulate.
+const SUBSEQUENT_FLUSH_LEAVES: usize = 2_048;
+/// Also trigger an incremental flush once this many extent-reference records buffer up.
+const FLUSH_EXTENT_REFS: usize = 16_384;
+/// Early first incremental flush time window when at least one leaf or extent ref arrived.
+const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Subsequent incremental flush time window when new orphan metadata arrived.
+const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Builds an entry id from a volume slot (index + 1) and an inode number.
 pub fn entry_id(volume_index: usize, inode: u64) -> u64 {
@@ -1024,68 +1041,43 @@ impl ApfsMounted {
         }
 
         // Phase 3: Orphaned metadata sweep over non-live-file blocks (alone, or fused with
-        // the engine's carving sweep), followed by orphan placement and recovered lost
-        // volumes.
+        // the engine's carving sweep), streaming stale inodes, orphaned folders, and
+        // recovered lost volumes incrementally as the sweep progresses.
         let live_nodes = if has_cached_omap_owners {
             cached_live_nodes
         } else {
             self.live_tree_nodes()
         };
-        let (carved, deferred) = match sweep {
-            Some(sweep) => self.fused_sweep(opts, &live_data_blocks, live_nodes, sweep, emitter)?,
-            None => (
-                self.carve_container(opts, &live_data_blocks, live_nodes, emitter)?,
-                None,
-            ),
-        };
-        // A stopped fused sweep still places what it found (the bytes already read are
-        // not read again when the scan resumes), so finishing ignores the stop flag.
-        let finish_opts;
-        let opts = if deferred.is_some() {
-            finish_opts = ScanOptions {
-                stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                ..opts.clone()
-            };
-            &finish_opts
+        let owners = if has_cached_omap_owners {
+            cached_omap_owners
         } else {
-            opts
+            self.collect_omap_owners()
         };
-        let recovered = self.open_recovered_volumes(&carved, emitter);
-        let precomputed_owners = has_cached_omap_owners.then_some(cached_omap_owners);
-        let mut pools = self.build_pools(&carved, &recovered, precomputed_owners, emitter);
-
-        for mut st in live_states {
-            let Some(vol) = self.volumes.get(st.vol_idx) else {
-                continue;
-            };
-            if let Some(pool) = pools.remove(&vol.index) {
-                let phase = format!("orphaned metadata: {}", vol.name);
-                emitter.phase(&phase);
-                self.place_orphans(vol, &pool, Some(&st.live), bitmap.as_deref(), &mut st.vo);
-                if !st.vo.out.is_empty() {
-                    emitter.flush_volume(st.vo.out)?;
-                    emitter.progress(&phase, opts)?;
-                }
-            }
-            drop(st.live);
-        }
-
-        self.emit_recovered_volumes(&recovered, opts, bitmap.as_deref(), &mut pools, emitter)?;
-        // Orphans of volumes that could not be opened at all.
-        for vol in &self.volumes {
-            if vol.open_error.is_none() {
-                continue;
-            }
-            if let Some(pool) = pools.remove(&vol.index) {
-                emitter.phase(&format!("orphaned metadata: {}", vol.name));
-                let mut vo = VolOut::new();
-                self.place_orphans(vol, &pool, None, bitmap.as_deref(), &mut vo);
-                emitter.flush_volume(vo.out)?;
-            }
-        }
-        match deferred {
-            Some(e) => Err(e),
-            None => Ok(()),
+        let live_for_orphans: Vec<LiveVolSeed> = live_states
+            .into_iter()
+            .map(|st| LiveVolSeed {
+                vol_idx: st.vol_idx,
+                live: st.live,
+                fixed_placed: st.vo.placed,
+            })
+            .collect();
+        let mut orphans = IncrementalOrphans::new(self, live_for_orphans, bitmap, owners);
+        match sweep {
+            Some(sweep) => self.fused_sweep(
+                opts,
+                &live_data_blocks,
+                live_nodes,
+                sweep,
+                &mut orphans,
+                emitter,
+            ),
+            None => self.carve_container_incremental(
+                opts,
+                &live_data_blocks,
+                live_nodes,
+                &mut orphans,
+                emitter,
+            ),
         }
     }
 
@@ -1657,23 +1649,63 @@ impl ApfsMounted {
         }
     }
 
-    /// Scans container blocks for orphaned metadata, skipping known live file-data blocks
-    /// (while always keeping `live_nodes` in scope for stale free-space inode recovery).
-    fn carve_container(
+    /// Scans container blocks for orphaned metadata (standalone `DeepMetadata` scan),
+    /// emitting stale inodes immediately after inspecting live tree nodes and then
+    /// streaming orphaned leaves, extent references, and recovered superblocks
+    /// incrementally into `orphans` instead of buffering raw blocks for the entire disk.
+    fn carve_container_incremental(
         &self,
         opts: &ScanOptions,
         live_data_blocks: &[(u64, u64)],
         live_nodes: HashSet<u64>,
+        orphans: &mut IncrementalOrphans<'_>,
         emitter: &mut Emitter<'_>,
-    ) -> Result<CarveResult, BibFsError> {
+    ) -> Result<(), BibFsError> {
+        let mut live_unreadable = 0u64;
+        if !live_nodes.is_empty() {
+            let live_phase = "orphaned metadata: inspecting live tree nodes";
+            emitter.phase(live_phase);
+            let mut collector = BlockSweepCollector::new(
+                self.container.block_size(),
+                self.container.block_count(),
+                self.container.offset(),
+                self.sweep_keys(),
+                live_nodes.clone(),
+            );
+            let stop = || opts.is_cancelled();
+            let complete = collector.inspect_live_nodes(
+                self.container.device().as_ref(),
+                &stop,
+                &mut |_, _| {},
+            );
+            if !complete {
+                return Err(BibFsError::Cancelled);
+            }
+            live_unreadable = collector.result().unreadable_blocks;
+            if collector.pending_leaves() > 0 {
+                let live_refs = self.peek_single_leaf_extentrefs();
+                let (leaves, mut refs, sbs) = collector.take_pending();
+                refs.extend(live_refs);
+                orphans.ingest_and_flush(leaves, refs, sbs, opts, emitter, false, false)?;
+            }
+            emitter.progress(live_phase, opts)?;
+        }
+
         let phase = "orphaned metadata: scanning container blocks";
         emitter.phase(phase);
         let keys = self.sweep_keys();
-        let skip_blocks = build_skip_blocks(live_data_blocks, &live_nodes);
+        // Live tree nodes were already inspected above, so skip both live file data and
+        // live tree nodes during the container sweep.
+        let mut skip_ranges = Vec::with_capacity(live_data_blocks.len() + live_nodes.len());
+        skip_ranges.extend_from_slice(live_data_blocks);
+        for &b in &live_nodes {
+            skip_ranges.push((b, b.saturating_add(1)));
+        }
+        let skip_blocks = build_skip_blocks(&skip_ranges, &HashSet::new());
         let bs = u64::from(self.container.block_size());
         let stop = || opts.is_cancelled();
-        let found = emitter.found;
-        let res = carve_with_skip(
+        let mut flush_err: Option<BibFsError> = None;
+        let res = carve_with_skip_streaming(
             self.container.device().as_ref(),
             self.container.block_size(),
             &CarveOptions {
@@ -1684,25 +1716,67 @@ impl ApfsMounted {
                 should_stop: &stop,
             },
             &skip_blocks,
-            &mut |done, total| {
-                (emitter.emit)(ScanEvent::Progress {
-                    phase: phase.to_string(),
-                    bytes_done: done.saturating_mul(bs),
-                    bytes_total: total.saturating_mul(bs),
-                    entries_found: found,
-                });
+            &mut |res, done, total, report| {
+                if flush_err.is_none() && !opts.is_cancelled() {
+                    if orphans.should_flush_result(res) {
+                        let leaves = std::mem::take(&mut res.leaves);
+                        let refs = std::mem::take(&mut res.extent_refs);
+                        let sbs = std::mem::take(&mut res.superblocks);
+                        if let Err(e) =
+                            orphans.ingest_and_flush(leaves, refs, sbs, opts, emitter, true, false)
+                        {
+                            if !matches!(e, BibFsError::Cancelled) {
+                                flush_err = Some(e);
+                            }
+                        }
+                    } else if res.superblocks.len() >= 64 {
+                        res.superblocks.clear();
+                    }
+                }
+                if report {
+                    (emitter.emit)(ScanEvent::Progress {
+                        phase: phase.to_string(),
+                        bytes_done: done.saturating_mul(bs),
+                        bytes_total: total.saturating_mul(bs),
+                        entries_found: emitter.found,
+                    });
+                }
             },
+        )?;
+        if let Some(e) = flush_err {
+            return Err(e);
+        }
+        let unreadable = res.unreadable_blocks.saturating_add(live_unreadable);
+        if unreadable > 0 {
+            emitter.warn(format!(
+                "{unreadable} unreadable blocks skipped while carving"
+            ));
+        }
+        // Always perform a final flush (ignoring stop_flag when cancelled) so everything
+        // discovered before stop/completion is emitted.
+        let finish_opts;
+        let final_opts = if res.cancelled {
+            finish_opts = ScanOptions {
+                stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                ..opts.clone()
+            };
+            &finish_opts
+        } else {
+            opts
+        };
+        orphans.ingest_and_flush(
+            res.leaves,
+            res.extent_refs,
+            res.superblocks,
+            final_opts,
+            emitter,
+            false,
+            true,
         )?;
         if res.cancelled {
             return Err(BibFsError::Cancelled);
         }
-        if res.unreadable_blocks > 0 {
-            emitter.warn(format!(
-                "{} unreadable blocks skipped while carving",
-                res.unreadable_blocks
-            ));
-        }
-        Ok(res)
+        Ok(())
     }
 
     /// Unlocked volume keys, in [`Self::key_owner`] order.
@@ -1737,21 +1811,83 @@ impl ApfsMounted {
         live_nodes
     }
 
-    /// Stages 1b and 2 of a fused deep scan: inspects the live tree nodes right away, then
-    /// lets the engine's single carving sweep feed every chunk it reads to a
-    /// [`BlockSweepCollector`] (no second pass over the device).
-    ///
-    /// Returns what was found plus the error to report once it has been placed: an
-    /// incomplete sweep ([`BibFsError::Cancelled`]) or a failed one. An outer `Err` means
-    /// the scan stopped before the sweep started.
+    /// Collects virtual OID -> owning volume indices across all live and checkpoint OMAPs
+    /// when the fast live-tree OMAP cache was unavailable.
+    fn collect_omap_owners(&self) -> HashMap<u64, HashSet<usize>> {
+        let mut map: HashMap<u64, HashSet<usize>> = HashMap::new();
+        let mut note = |index: usize, v: &ApfsVolume| {
+            if let Ok(omap) = v.omap() {
+                if let Ok((entries, _)) = omap.entries_tolerant() {
+                    for m in entries {
+                        map.entry(m.oid).or_default().insert(index);
+                    }
+                }
+            }
+        };
+        for vol in &self.volumes {
+            if let Ok(v) = self.container.volume(vol.index) {
+                note(vol.index, &v);
+            }
+            for cp in self.container.checkpoints() {
+                if cp.xid == self.container.xid() {
+                    continue;
+                }
+                if let Ok(v) = self
+                    .container
+                    .at_checkpoint(cp.xid)
+                    .and_then(|c| c.volume(vol.index))
+                {
+                    note(vol.index, &v);
+                }
+            }
+        }
+        map
+    }
+
+    /// Fast 1-block-per-volume check of each readable volume's live `extentref_tree_oid`.
+    /// When the tree is a single leaf (small volumes), its extent references are returned
+    /// immediately so stale inodes emitted before the sweep already have intact extents.
+    /// On large multi-level extent-reference trees, `!node.is_leaf()` returns at once
+    /// without walking the tree; their leaves are picked up during the sweep instead.
+    fn peek_single_leaf_extentrefs(&self) -> Vec<CarvedExtentRef> {
+        let dev = self.container.device().as_ref();
+        let bs = self.container.block_size();
+        let verify = self.container.verifies_checksums();
+        let mut out = Vec::new();
+        for vol in self.volumes.iter().filter(|v| v.open_error.is_none()) {
+            let Ok(v) = self.container.volume(vol.index) else {
+                continue;
+            };
+            let ext_oid = v.superblock().extentref_tree_oid;
+            if ext_oid == 0 {
+                continue;
+            }
+            let Ok(blk) = read_object_block(dev, bs, ext_oid, verify, "extentref root") else {
+                continue;
+            };
+            let Ok(node) = BTreeNode::parse(blk, ext_oid, None) else {
+                continue;
+            };
+            if node.is_leaf() {
+                out.extend(extract_extent_refs_from_leaf(&node));
+            }
+        }
+        out
+    }
+
+    /// Stages 1b and 2 of a fused deep scan: inspects the live tree nodes right away,
+    /// flushes any stale inodes immediately, then lets the engine's single carving sweep
+    /// feed every chunk it reads through a [`FusedObserver`] that streams orphaned
+    /// folders, files, and recovered superblocks incrementally during the sweep.
     fn fused_sweep(
         &self,
         opts: &ScanOptions,
         live_data_blocks: &[(u64, u64)],
         live_nodes: HashSet<u64>,
         sweep: &mut dyn BlockSweep,
+        orphans: &mut IncrementalOrphans<'_>,
         emitter: &mut Emitter<'_>,
-    ) -> Result<(CarveResult, Option<BibFsError>), BibFsError> {
+    ) -> Result<(), BibFsError> {
         let phase = "orphaned metadata: inspecting live tree nodes";
         emitter.phase(phase);
         let mut collector = BlockSweepCollector::new(
@@ -1768,9 +1904,23 @@ impl ApfsMounted {
         if !complete {
             return Err(BibFsError::Cancelled);
         }
+        if collector.pending_leaves() > 0 {
+            let live_refs = self.peek_single_leaf_extentrefs();
+            let (leaves, mut refs, sbs) = collector.take_pending();
+            refs.extend(live_refs);
+            orphans.ingest_and_flush(leaves, refs, sbs, opts, emitter, false, false)?;
+        }
         emitter.progress(phase, opts)?;
 
-        let report = sweep.run(&mut collector);
+        let report = {
+            let mut observer = FusedObserver {
+                collector: &mut collector,
+                orphans,
+                emitter,
+                opts,
+            };
+            sweep.run(&mut observer)
+        };
         let deferred = match report {
             Ok(r) if r.complete => None,
             Ok(_) => Some(BibFsError::Cancelled),
@@ -1783,7 +1933,31 @@ impl ApfsMounted {
                 res.unreadable_blocks
             ));
         }
-        Ok((res, deferred))
+        // A stopped fused sweep still places what it found (the bytes already read are
+        // not read again when the scan resumes), so finishing ignores the stop flag.
+        let finish_opts;
+        let final_opts = if deferred.is_some() {
+            finish_opts = ScanOptions {
+                stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                ..opts.clone()
+            };
+            &finish_opts
+        } else {
+            opts
+        };
+        orphans.ingest_and_flush(
+            res.leaves,
+            res.extent_refs,
+            res.superblocks,
+            final_opts,
+            emitter,
+            false,
+            true,
+        )?;
+        match deferred {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Volume uuid -> key index used by the carver.
@@ -1793,257 +1967,6 @@ impl ApfsMounted {
             .filter(|v| self.container.volume_key(&v.uuid).is_some())
             .map(|v| v.index)
             .collect()
-    }
-
-    /// Attributes carved leaves to volumes and merges them into one pool per volume.
-    /// `extra` are volumes re-opened from carved superblocks.
-    ///
-    /// When `precomputed_owners` is `Some`, reuses the OID ownership map gathered during
-    /// live and checkpoint OMAP diffing instead of re-reading every checkpoint's OMAP.
-    fn build_pools(
-        &self,
-        carved: &CarveResult,
-        extra: &[(VolumeDesc, ApfsVolume)],
-        precomputed_owners: Option<HashMap<u64, HashSet<usize>>>,
-        emitter: &mut Emitter<'_>,
-    ) -> HashMap<usize, OrphanPool> {
-        let mut candidates: Vec<usize> = self.volumes.iter().map(|v| v.index).collect();
-        let mut owners: HashMap<u64, HashSet<usize>> = if let Some(map) = precomputed_owners {
-            map
-        } else {
-            let mut map: HashMap<u64, HashSet<usize>> = HashMap::new();
-            let mut note = |index: usize, v: &ApfsVolume| {
-                if let Ok(omap) = v.omap() {
-                    if let Ok((entries, _)) = omap.entries_tolerant() {
-                        for m in entries {
-                            map.entry(m.oid).or_default().insert(index);
-                        }
-                    }
-                }
-            };
-            for vol in &self.volumes {
-                if let Ok(v) = self.container.volume(vol.index) {
-                    note(vol.index, &v);
-                }
-                for cp in self.container.checkpoints() {
-                    if cp.xid == self.container.xid() {
-                        continue;
-                    }
-                    if let Ok(v) = self
-                        .container
-                        .at_checkpoint(cp.xid)
-                        .and_then(|c| c.volume(vol.index))
-                    {
-                        note(vol.index, &v);
-                    }
-                }
-            }
-            map
-        };
-        for (d, v) in extra {
-            if !candidates.contains(&d.index) {
-                candidates.push(d.index);
-            }
-            if let Ok(omap) = v.omap() {
-                if let Ok((entries, _)) = omap.entries_tolerant() {
-                    for m in entries {
-                        owners.entry(m.oid).or_default().insert(d.index);
-                    }
-                }
-            }
-        }
-        let key_owner = self.key_owner();
-        let mut pools: HashMap<usize, OrphanPool> = HashMap::new();
-        let mut unattributed = 0usize;
-        for leaf in &carved.leaves {
-            let index = match leaf.key_index {
-                Some(k) => key_owner.get(k).copied(),
-                None => match owners.get(&leaf.oid) {
-                    Some(set) if set.len() == 1 => set.iter().next().copied(),
-                    _ if candidates.len() == 1 => candidates.first().copied(),
-                    _ => None,
-                },
-            };
-            let Some(index) = index else {
-                unattributed += 1;
-                continue;
-            };
-            let hashed = self
-                .desc(index)
-                .or_else(|| extra.iter().map(|(d, _)| d).find(|d| d.index == index))
-                .and_then(|d| d.hashed);
-            pools.entry(index).or_default().add_leaf(leaf, hashed);
-        }
-        if unattributed > 0 {
-            emitter.warn(format!(
-                "{unattributed} orphaned tree nodes could not be attributed to a volume"
-            ));
-        }
-        // Extent references are keyed by stream id, which is volume-local: give them
-        // to every pool (only streams a pool knows are ever looked up).
-        for pool in pools.values_mut() {
-            pool.add_extent_refs(&carved.extent_refs);
-        }
-        for idx in candidates {
-            pools.entry(idx).or_insert_with(|| {
-                let mut p = OrphanPool::default();
-                p.add_extent_refs(&carved.extent_refs);
-                p
-            });
-        }
-        pools
-    }
-
-    /// Re-opens volumes from carved superblocks when their live superblock or tree is
-    /// unreadable, or when they no longer belong to the container (quick format).
-    fn open_recovered_volumes(
-        &self,
-        carved: &CarveResult,
-        emitter: &mut Emitter<'_>,
-    ) -> Vec<(VolumeDesc, ApfsVolume)> {
-        let readable: HashSet<[u8; 16]> = self
-            .volumes
-            .iter()
-            .filter(|v| v.open_error.is_none() || (v.encrypted && !v.unlocked))
-            .map(|v| v.uuid)
-            .collect();
-        let mut by_uuid: BTreeMap<[u8; 16], Vec<(u64, u64)>> = BTreeMap::new();
-        for s in &carved.superblocks {
-            if !readable.contains(&s.sb.vol_uuid) {
-                by_uuid
-                    .entry(s.sb.vol_uuid)
-                    .or_default()
-                    .push((s.sb.o.xid, s.paddr));
-            }
-        }
-        let mut recovered: Vec<(VolumeDesc, ApfsVolume)> = Vec::new();
-        let mut next_slot = RECOVERED_SLOT_BASE;
-        for (uuid, mut sbs) in by_uuid {
-            sbs.sort_unstable_by(|a, b| b.cmp(a));
-            let mut opened = None;
-            for &(_, paddr) in sbs.iter().take(MAX_SUPERBLOCK_TRIES) {
-                if let Ok(v) = ApfsVolume::open_at(self.container.clone(), paddr, None) {
-                    if v.fs_tree().is_ok() {
-                        opened = Some((paddr, v));
-                        break;
-                    }
-                }
-            }
-            let Some((paddr, v)) = opened else {
-                emitter.warn(format!(
-                    "found {} superblock(s) of lost volume {} but none has a readable tree",
-                    sbs.len(),
-                    format_uuid(&uuid)
-                ));
-                continue;
-            };
-            let index = match self.volumes.iter().find(|d| d.uuid == uuid) {
-                Some(d) => d.index,
-                None => {
-                    let i = next_slot;
-                    next_slot += 1;
-                    i
-                }
-            };
-            if index > 254 {
-                break;
-            }
-            let mut d = describe_volume(&self.container, index, &v);
-            d.recovered_sb = Some(paddr);
-            d.open_error = None;
-            // The superblock's own name, unique among the other volumes' names.
-            let mut used: HashSet<String> = self
-                .volumes
-                .iter()
-                .filter(|o| o.index != index)
-                .map(|o| o.name.clone())
-                .collect();
-            used.extend(recovered.iter().map(|(r, _)| r.name.clone()));
-            let mut one = [d];
-            unique_names(&mut one, &used);
-            let [d] = one;
-            recovered.push((d, v));
-        }
-        recovered
-    }
-
-    /// Emits the trees of volumes re-opened from carved superblocks, plus their orphans.
-    fn emit_recovered_volumes(
-        &self,
-        recovered: &[(VolumeDesc, ApfsVolume)],
-        opts: &ScanOptions,
-        bitmap: Option<&BlockBitmap>,
-        pools: &mut HashMap<usize, OrphanPool>,
-        emitter: &mut Emitter<'_>,
-    ) -> Result<(), BibFsError> {
-        for (d, v) in recovered {
-            opts.check_cancelled()?;
-            let phase = format!("recovered volume: {}", d.name);
-            emitter.phase(&phase);
-            emitter.warn(format!(
-                "volume {:?} re-opened from an orphaned superblock (block {}); its files are \
-                 reported as recovered orphans",
-                d.name,
-                d.recovered_sb.unwrap_or(0)
-            ));
-            let tree = self.collect_tree(v, opts)?;
-            let origin = Origin {
-                source: EntrySource::DeletedOrphan,
-                xid: v.superblock().o.xid,
-                snapshot: false,
-                recovered_sb: d.recovered_sb,
-            };
-            let mut vo = VolOut::new();
-            let mut paths = HashMap::new();
-            for (&id, inode) in &tree.inodes {
-                let mut e = self.make_entry(d, &tree, id, inode, origin, &mut paths);
-                e.health = bitmap
-                    .map(|b| score_extents(b, &e.extents))
-                    .unwrap_or(RecoveryHealth::Unknown);
-                vo.push(e);
-            }
-            if let Some(pool) = pools.remove(&d.index) {
-                self.place_orphans(d, &pool, Some(&tree), bitmap, &mut vo);
-            }
-            emitter.flush_volume(vo.out)?;
-            emitter.progress(&phase, opts)?;
-        }
-        Ok(())
-    }
-
-    /// Places every pooled inode that has not been emitted yet.
-    fn place_orphans(
-        &self,
-        vol: &VolumeDesc,
-        pool: &OrphanPool,
-        live: Option<&TreeData>,
-        bitmap: Option<&BlockBitmap>,
-        vo: &mut VolOut,
-    ) {
-        let mut ids: Vec<u64> = pool
-            .inodes
-            .keys()
-            .copied()
-            .filter(|id| {
-                *id >= ino::MIN_USER_INO_NUM
-                    && !vo.contains(*id)
-                    && !live.is_some_and(|l| l.inodes.contains_key(id))
-            })
-            .collect();
-        ids.sort_unstable();
-        let mut placer = Placer {
-            m: self,
-            vol,
-            pool,
-            live,
-            bitmap,
-            in_progress: HashSet::new(),
-            synthetic: HashSet::new(),
-            live_paths: HashMap::new(),
-        };
-        for id in ids {
-            placer.place(id, vo, 0);
-        }
     }
 
     /// [`MountedFs::scan`] and [`MountedFs::scan_with_sweep`]: only a deep scan of the
@@ -2346,15 +2269,781 @@ fn extents_from_json(v: &Value) -> Vec<FileExtent> {
         .unwrap_or_default()
 }
 
-/// Places carved inodes under their parents (see [`ApfsMounted::place_orphans`]).
+/// Quality fingerprint of an already-emitted orphan entry so incremental flushes only
+/// re-emit an entry when it is genuinely new or strictly improved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EmittedOrphan {
+    /// `true` for a real carved inode, `false` for a synthetic `#<dir>` placeholder.
+    real_inode: bool,
+    /// `true` for a valid table-of-contents record, `false` for stale free-space or synthetic.
+    non_stale: bool,
+    /// Transaction id of the inode record (`0` for synthetic folders).
+    xid: u64,
+    /// `true` when content is known (not marked `content_lost`).
+    has_content: bool,
+    /// Number of extent runs on the emitted entry.
+    extent_count: usize,
+    /// Total logical bytes covered by extents on the emitted entry.
+    extent_bytes: u64,
+    /// `true` when `name` is resolved rather than a `#<ino>` fallback.
+    has_real_name: bool,
+    /// `true` when `parent_id` is resolved.
+    has_parent: bool,
+    /// `true` when `path` is rooted in the volume tree rather than under `ORPHAN_DIR`.
+    in_volume_tree: bool,
+    /// Current emitted path.
+    path: String,
+    /// Current emitted parent id.
+    parent_id: Option<u64>,
+}
+
+impl EmittedOrphan {
+    fn synthetic(entry: &FsEntry) -> Self {
+        Self {
+            real_inode: false,
+            non_stale: false,
+            xid: 0,
+            has_content: false,
+            extent_count: 0,
+            extent_bytes: 0,
+            has_real_name: false,
+            has_parent: false,
+            in_volume_tree: false,
+            path: entry.path.clone(),
+            parent_id: entry.parent_id,
+        }
+    }
+
+    fn from_entry(entry: &FsEntry, p: &PoolInode) -> Self {
+        let has_content = entry.fs_meta.get("content_lost").and_then(Value::as_bool) != Some(true);
+        let extent_bytes: u64 = entry.extents.iter().map(|e| e.len).sum();
+        Self {
+            real_inode: true,
+            non_stale: !p.stale,
+            xid: p.xid,
+            has_content,
+            extent_count: entry.extents.len(),
+            extent_bytes,
+            has_real_name: !entry.name.starts_with('#'),
+            has_parent: entry.parent_id.is_some(),
+            in_volume_tree: !entry.path.starts_with(ORPHAN_DIR),
+            path: entry.path.clone(),
+            parent_id: entry.parent_id,
+        }
+    }
+
+    /// Returns `true` when `self` is strictly better than an earlier emission `old`.
+    fn improves_over(&self, old: &Self) -> bool {
+        if old.real_inode && !self.real_inode {
+            return false;
+        }
+        if !old.real_inode && self.real_inode {
+            return true;
+        }
+        if old.non_stale && !self.non_stale {
+            return false;
+        }
+        if !old.non_stale && self.non_stale {
+            return true;
+        }
+        if self.xid > old.xid {
+            return true;
+        }
+        if !old.has_content && self.has_content {
+            return true;
+        }
+        if self.extent_bytes > old.extent_bytes
+            || (self.extent_bytes == old.extent_bytes && self.extent_count > old.extent_count)
+        {
+            return true;
+        }
+        if !old.has_real_name && self.has_real_name {
+            return true;
+        }
+        if !old.has_parent && self.has_parent {
+            return true;
+        }
+        if !old.in_volume_tree && self.in_volume_tree {
+            return true;
+        }
+        if self.in_volume_tree >= old.in_volume_tree
+            && self.has_parent >= old.has_parent
+            && self.has_real_name >= old.has_real_name
+            && (self.path != old.path || self.parent_id != old.parent_id)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Incremental orphan placement state for one volume slot.
+#[derive(Default)]
+struct VolPlacementState {
+    /// Immutable entries from live trees, checkpoints, snapshots, or recovered superblock trees.
+    fixed_placed: HashMap<u64, (String, EntryKind)>,
+    /// Latest placed orphan entries (real and synthetic) for parent path resolution.
+    orphan_placed: HashMap<u64, (String, EntryKind)>,
+    /// Parent inode -> child orphan inodes placed under it (cascades folder path upgrades).
+    children_of: HashMap<u64, HashSet<u64>>,
+    /// Missing parent inode -> orphan inodes waiting for that directory to appear.
+    waiting_for_parent: HashMap<u64, HashSet<u64>>,
+    /// Non-identity `(stream_id -> [inodes])` links (cloned files and resource-fork streams).
+    stream_to_inos: HashMap<u64, Vec<u64>>,
+    /// Inodes whose metadata or extents changed since the previous flush.
+    dirty_inodes: HashSet<u64>,
+    /// Live or recovered-superblock tree inodes for parent directory path resolution.
+    live_tree: Option<TreeData>,
+}
+
+/// Coordinates streaming orphaned metadata reconstruction across a container sweep
+/// (both fused carving sweeps and standalone `DeepMetadata` sweeps).
+///
+/// Maintains warm per-volume [`OrphanPool`]s, immediately opens and emits newly
+/// discovered lost-volume superblocks, tracks emitted orphan quality versions so entries
+/// are only re-emitted when new or strictly improved, and routes unattributable
+/// multi-volume leaves to [`ORPHAN_FALLBACK_SLOT`] instead of dropping them.
+struct IncrementalOrphans<'a> {
+    mounted: &'a ApfsMounted,
+    bitmap: Option<Arc<BlockBitmap>>,
+    owners: HashMap<u64, HashSet<usize>>,
+    key_owner: Vec<usize>,
+    candidates: Vec<usize>,
+    unencrypted_live_volumes: Vec<usize>,
+    vol_descs: HashMap<usize, VolumeDesc>,
+    vol_order: Vec<usize>,
+    vol_states: HashMap<usize, VolPlacementState>,
+    pools: HashMap<usize, OrphanPool>,
+    /// Shared extent-reference index across all volumes (avoids N× duplication in RAM).
+    shared_refs: OrphanPool,
+    emitted: HashMap<(usize, u64), EmittedOrphan>,
+    readable_uuids: HashSet<[u8; 16]>,
+    opened_sb_uuids: HashSet<[u8; 16]>,
+    tried_sb_paddrs: HashSet<u64>,
+    sb_attempts_by_uuid: HashMap<[u8; 16], usize>,
+    failed_sb_counts: BTreeMap<[u8; 16], usize>,
+    retry_sbs: Vec<CarvedSuperblock>,
+    next_recovered_slot: usize,
+    recovered_count: usize,
+    fallback_leaf_count: usize,
+    sweep_flushes: usize,
+    last_flush: Instant,
+}
+
+/// Live volume state handed over to [`IncrementalOrphans`] after Phases 1 and 2 finish.
+struct LiveVolSeed {
+    vol_idx: usize,
+    live: TreeData,
+    fixed_placed: HashMap<u64, (String, EntryKind)>,
+}
+
+impl<'a> IncrementalOrphans<'a> {
+    fn new(
+        mounted: &'a ApfsMounted,
+        live_vols: Vec<LiveVolSeed>,
+        bitmap: Option<Arc<BlockBitmap>>,
+        owners: HashMap<u64, HashSet<usize>>,
+    ) -> Self {
+        let key_owner = mounted.key_owner();
+        let candidates: Vec<usize> = mounted.volumes.iter().map(|v| v.index).collect();
+        let unencrypted_live_volumes: Vec<usize> = mounted
+            .volumes
+            .iter()
+            .filter(|v| v.open_error.is_none() && !v.encrypted)
+            .map(|v| v.index)
+            .collect();
+        let readable_uuids: HashSet<[u8; 16]> = mounted
+            .volumes
+            .iter()
+            .filter(|v| v.open_error.is_none() || (v.encrypted && !v.unlocked))
+            .map(|v| v.uuid)
+            .collect();
+
+        let mut vol_descs: HashMap<usize, VolumeDesc> = HashMap::new();
+        let mut vol_order: Vec<usize> = Vec::new();
+        let mut vol_states: HashMap<usize, VolPlacementState> = HashMap::new();
+
+        for seed in live_vols {
+            if let Some(desc) = mounted.volumes.get(seed.vol_idx) {
+                vol_descs.insert(desc.index, desc.clone());
+                vol_order.push(desc.index);
+                vol_states.insert(
+                    desc.index,
+                    VolPlacementState {
+                        fixed_placed: seed.fixed_placed,
+                        live_tree: Some(seed.live),
+                        ..VolPlacementState::default()
+                    },
+                );
+            }
+        }
+        for desc in &mounted.volumes {
+            if let std::collections::hash_map::Entry::Vacant(e) = vol_descs.entry(desc.index) {
+                e.insert(desc.clone());
+                vol_order.push(desc.index);
+                vol_states.insert(desc.index, VolPlacementState::default());
+            }
+        }
+
+        // Dedicated fallback volume for unattributable multi-volume orphaned leaves.
+        let used_names: HashSet<String> = vol_descs.values().map(|d| d.name.clone()).collect();
+        let mut fb = [VolumeDesc {
+            index: ORPHAN_FALLBACK_SLOT,
+            name: "Orphaned".to_string(),
+            encrypted: false,
+            unlocked: false,
+            open_error: None,
+            role: 0,
+            uuid: [0; 16],
+            case_insensitive: false,
+            hashed: None,
+            encryption: None,
+            recovered_sb: None,
+        }];
+        unique_names(&mut fb, &used_names);
+        let [fallback_desc] = fb;
+        vol_descs.insert(ORPHAN_FALLBACK_SLOT, fallback_desc);
+        vol_states.insert(ORPHAN_FALLBACK_SLOT, VolPlacementState::default());
+
+        Self {
+            mounted,
+            bitmap,
+            owners,
+            key_owner,
+            candidates,
+            unencrypted_live_volumes,
+            vol_descs,
+            vol_order,
+            vol_states,
+            pools: HashMap::new(),
+            shared_refs: OrphanPool::default(),
+            emitted: HashMap::new(),
+            readable_uuids,
+            opened_sb_uuids: HashSet::new(),
+            tried_sb_paddrs: HashSet::new(),
+            sb_attempts_by_uuid: HashMap::new(),
+            failed_sb_counts: BTreeMap::new(),
+            retry_sbs: Vec::new(),
+            next_recovered_slot: RECOVERED_SLOT_BASE,
+            recovered_count: 0,
+            fallback_leaf_count: 0,
+            sweep_flushes: 0,
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn has_actionable_superblock(&self, sbs: &[CarvedSuperblock]) -> bool {
+        sbs.iter().any(|s| {
+            !self.readable_uuids.contains(&s.sb.vol_uuid)
+                && !self.opened_sb_uuids.contains(&s.sb.vol_uuid)
+                && !self.tried_sb_paddrs.contains(&s.paddr)
+        })
+    }
+
+    fn should_flush_counts(&self, leaves: usize, refs: usize, sbs: &[CarvedSuperblock]) -> bool {
+        if self.has_actionable_superblock(sbs) {
+            return true;
+        }
+        if leaves == 0 && refs == 0 {
+            return false;
+        }
+        let leaf_threshold = if self.sweep_flushes == 0 {
+            FIRST_FLUSH_LEAVES
+        } else {
+            SUBSEQUENT_FLUSH_LEAVES
+        };
+        let time_threshold = if self.sweep_flushes == 0 {
+            FIRST_FLUSH_INTERVAL
+        } else {
+            SUBSEQUENT_FLUSH_INTERVAL
+        };
+        leaves >= leaf_threshold
+            || refs >= FLUSH_EXTENT_REFS
+            || self.last_flush.elapsed() >= time_threshold
+    }
+
+    fn should_flush(&self, collector: &BlockSweepCollector) -> bool {
+        self.should_flush_counts(
+            collector.pending_leaves(),
+            collector.pending_extent_refs(),
+            &collector.result().superblocks,
+        )
+    }
+
+    fn should_flush_result(&self, res: &CarveResult) -> bool {
+        self.should_flush_counts(res.leaves.len(), res.extent_refs.len(), &res.superblocks)
+    }
+
+    fn attribute_leaf(&mut self, leaf: &CarvedLeaf) -> usize {
+        if let Some(k) = leaf.key_index {
+            if let Some(&idx) = self.key_owner.get(k) {
+                return idx;
+            }
+            self.fallback_leaf_count += 1;
+            return ORPHAN_FALLBACK_SLOT;
+        }
+        match self.owners.get(&leaf.oid) {
+            Some(set) if set.len() == 1 => {
+                if let Some(&idx) = set.iter().next() {
+                    return idx;
+                }
+            }
+            Some(_) => {
+                self.fallback_leaf_count += 1;
+                return ORPHAN_FALLBACK_SLOT;
+            }
+            None => {
+                if self.candidates.len() == 1 {
+                    if let Some(&idx) = self.candidates.first() {
+                        return idx;
+                    }
+                } else if self.unencrypted_live_volumes.len() == 1 && self.recovered_count == 0 {
+                    if let Some(&idx) = self.unencrypted_live_volumes.first() {
+                        return idx;
+                    }
+                }
+            }
+        }
+        self.fallback_leaf_count += 1;
+        ORPHAN_FALLBACK_SLOT
+    }
+
+    /// Attempts to open and immediately emit any unseen lost-volume superblocks.
+    fn process_superblocks(
+        &mut self,
+        superblocks: Vec<CarvedSuperblock>,
+        opts: &ScanOptions,
+        emitter: &mut Emitter<'_>,
+        is_final: bool,
+    ) -> Result<bool, BibFsError> {
+        let mut by_uuid: BTreeMap<[u8; 16], Vec<(u64, u64, CarvedSuperblock)>> = BTreeMap::new();
+        for s in self.retry_sbs.drain(..).chain(superblocks) {
+            let uuid = s.sb.vol_uuid;
+            if self.readable_uuids.contains(&uuid)
+                || self.opened_sb_uuids.contains(&uuid)
+                || self.tried_sb_paddrs.contains(&s.paddr)
+            {
+                continue;
+            }
+            by_uuid
+                .entry(uuid)
+                .or_default()
+                .push((s.sb.o.xid, s.paddr, s));
+        }
+
+        let mut opened_any = false;
+        for (uuid, mut sbs) in by_uuid {
+            let existing_idx = self
+                .mounted
+                .volumes
+                .iter()
+                .find(|d| d.uuid == uuid)
+                .map(|d| d.index);
+            if existing_idx.is_none() && self.next_recovered_slot >= ORPHAN_FALLBACK_SLOT {
+                break;
+            }
+            sbs.sort_unstable_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+            let attempts_so_far = self.sb_attempts_by_uuid.get(&uuid).copied().unwrap_or(0);
+            let remaining = MAX_SUPERBLOCK_TRIES.saturating_sub(attempts_so_far);
+            if remaining == 0 {
+                *self.failed_sb_counts.entry(uuid).or_insert(0) += sbs.len();
+                for (_, paddr, _) in sbs {
+                    self.tried_sb_paddrs.insert(paddr);
+                }
+                continue;
+            }
+            let total_in_batch = sbs.len();
+            let mut opened = None;
+            let mut tried_here = 0usize;
+            for (_, paddr, raw_sb) in sbs.into_iter().take(remaining) {
+                if !self.tried_sb_paddrs.insert(paddr) {
+                    continue;
+                }
+                tried_here += 1;
+                if let Ok(v) = ApfsVolume::open_at(self.mounted.container.clone(), paddr, None) {
+                    if v.fs_tree().is_ok() {
+                        opened = Some((paddr, v, raw_sb));
+                        break;
+                    }
+                }
+            }
+            *self.sb_attempts_by_uuid.entry(uuid).or_insert(0) += tried_here;
+            let Some((paddr, v, raw_sb)) = opened else {
+                *self.failed_sb_counts.entry(uuid).or_insert(0) += total_in_batch;
+                continue;
+            };
+
+            let index = match existing_idx {
+                Some(i) => i,
+                None => {
+                    let i = self.next_recovered_slot;
+                    self.next_recovered_slot += 1;
+                    i
+                }
+            };
+            let mut d = describe_volume(&self.mounted.container, index, &v);
+            d.recovered_sb = Some(paddr);
+            d.open_error = None;
+            let used: HashSet<String> = self
+                .vol_descs
+                .values()
+                .filter(|o| o.index != index)
+                .map(|o| o.name.clone())
+                .collect();
+            let mut one = [d];
+            unique_names(&mut one, &used);
+            let [d] = one;
+
+            let tree = match self.mounted.collect_tree(&v, opts) {
+                Ok(t) => t,
+                Err(BibFsError::Cancelled) if !is_final => {
+                    // Defer opening this volume to the final non-cancelled flush.
+                    self.tried_sb_paddrs.remove(&paddr);
+                    self.retry_sbs.push(raw_sb);
+                    return Err(BibFsError::Cancelled);
+                }
+                Err(e) => return Err(e),
+            };
+
+            self.opened_sb_uuids.insert(uuid);
+            self.failed_sb_counts.remove(&uuid);
+            self.recovered_count += 1;
+            opened_any = true;
+
+            if !self.candidates.contains(&index) {
+                self.candidates.push(index);
+            }
+            if let Ok(omap) = v.omap() {
+                if let Ok((entries, _)) = omap.entries_tolerant() {
+                    for m in entries {
+                        self.owners.entry(m.oid).or_default().insert(index);
+                    }
+                }
+            }
+
+            let phase = format!("recovered volume: {}", d.name);
+            if is_final {
+                emitter.phase(&phase);
+            }
+            emitter.warn(format!(
+                "volume {:?} re-opened from an orphaned superblock (block {}); its files are \
+                 reported as recovered orphans",
+                d.name,
+                d.recovered_sb.unwrap_or(0)
+            ));
+
+            let origin = Origin {
+                source: EntrySource::DeletedOrphan,
+                xid: v.superblock().o.xid,
+                snapshot: false,
+                recovered_sb: d.recovered_sb,
+            };
+            let mut out = Vec::with_capacity(tree.inodes.len());
+            let mut fixed_placed = HashMap::with_capacity(tree.inodes.len());
+            let mut paths = HashMap::new();
+            for (&id, inode) in &tree.inodes {
+                let mut e = self
+                    .mounted
+                    .make_entry(&d, &tree, id, inode, origin, &mut paths);
+                e.health = self
+                    .bitmap
+                    .as_deref()
+                    .map(|b| score_extents(b, &e.extents))
+                    .unwrap_or(RecoveryHealth::Unknown);
+                fixed_placed.insert(id, (e.path.clone(), e.kind));
+                out.push(e);
+            }
+            emitter.flush_volume(out)?;
+            if is_final {
+                emitter.progress(&phase, opts)?;
+            }
+
+            let mut keep_tree = tree;
+            keep_tree.extents.clear();
+            keep_tree.extents.shrink_to_fit();
+
+            self.vol_descs.insert(index, d);
+            if !self.vol_order.contains(&index) {
+                self.vol_order.push(index);
+            }
+            let st = self.vol_states.entry(index).or_default();
+            st.fixed_placed.extend(fixed_placed);
+            st.live_tree = Some(keep_tree);
+        }
+        Ok(opened_any)
+    }
+
+    /// Ingests newly discovered leaves, extent references, and superblocks, and flushes
+    /// every newly discovered or strictly improved orphan entry.
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_and_flush(
+        &mut self,
+        leaves: Vec<CarvedLeaf>,
+        extent_refs: Vec<CarvedExtentRef>,
+        superblocks: Vec<CarvedSuperblock>,
+        opts: &ScanOptions,
+        emitter: &mut Emitter<'_>,
+        count_as_sweep_flush: bool,
+        is_final: bool,
+    ) -> Result<(), BibFsError> {
+        let had_leaves_or_refs = !leaves.is_empty() || !extent_refs.is_empty();
+
+        // 1. Open any unseen lost-volume superblocks FIRST so their OMAP OIDs can
+        // attribute leaves from the same chunk accurately.
+        let opened_sb = self.process_superblocks(superblocks, opts, emitter, is_final)?;
+
+        // 2. Stream carved leaves directly into warm per-volume OrphanPools (releasing
+        // raw leaf bytes immediately) and track dirty inodes/streams.
+        let mut vol_streams: HashMap<usize, Vec<u64>> = HashMap::new();
+        for leaf in &leaves {
+            let vol_idx = self.attribute_leaf(leaf);
+            let hashed = self.vol_descs.get(&vol_idx).and_then(|d| d.hashed);
+            let mut delta = PoolDelta::default();
+            self.pools
+                .entry(vol_idx)
+                .or_default()
+                .add_leaf_tracked(leaf, hashed, Some(&mut delta));
+            if let Some(st) = self.vol_states.get_mut(&vol_idx) {
+                st.dirty_inodes.extend(delta.inodes);
+                for (stream_id, ino) in delta.stream_links {
+                    let list = st.stream_to_inos.entry(stream_id).or_default();
+                    if !list.contains(&ino) {
+                        list.push(ino);
+                    }
+                }
+            }
+            if !delta.streams.is_empty() {
+                vol_streams
+                    .entry(vol_idx)
+                    .or_default()
+                    .extend(delta.streams);
+            }
+        }
+        drop(leaves);
+
+        for (vol_idx, streams) in vol_streams {
+            if let (Some(pool), Some(st)) =
+                (self.pools.get(&vol_idx), self.vol_states.get_mut(&vol_idx))
+            {
+                for stream_id in streams {
+                    if pool.inodes.contains_key(&stream_id) {
+                        st.dirty_inodes.insert(stream_id);
+                    }
+                    if let Some(inos) = st.stream_to_inos.get(&stream_id) {
+                        st.dirty_inodes.extend(inos.iter().copied());
+                    }
+                }
+            }
+        }
+
+        // 3. Ingest extent-reference records once into the shared index and wake any
+        // matching streams across all active pools.
+        if !extent_refs.is_empty() {
+            let mut touched_streams = HashSet::new();
+            self.shared_refs
+                .add_extent_refs_tracked(&extent_refs, Some(&mut touched_streams));
+            if !touched_streams.is_empty() {
+                for (&vol_idx, pool) in &self.pools {
+                    if let Some(st) = self.vol_states.get_mut(&vol_idx) {
+                        for &stream_id in &touched_streams {
+                            if pool.inodes.contains_key(&stream_id) {
+                                st.dirty_inodes.insert(stream_id);
+                            }
+                            if let Some(inos) = st.stream_to_inos.get(&stream_id) {
+                                st.dirty_inodes.extend(inos.iter().copied());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Emit new or improved orphan entries for every volume with dirty inodes.
+        let mut order = self.vol_order.clone();
+        if self.pools.contains_key(&ORPHAN_FALLBACK_SLOT) && !order.contains(&ORPHAN_FALLBACK_SLOT)
+        {
+            order.push(ORPHAN_FALLBACK_SLOT);
+        }
+        for vol_idx in order {
+            self.flush_volume_dirty(vol_idx, opts, emitter, is_final)?;
+        }
+
+        if count_as_sweep_flush && (had_leaves_or_refs || opened_sb) {
+            self.sweep_flushes += 1;
+            self.last_flush = Instant::now();
+        } else if had_leaves_or_refs || opened_sb {
+            self.last_flush = Instant::now();
+        }
+
+        // 5. On the final flush, report consolidated warnings for unreadable lost-volume
+        // superblocks and multi-volume fallback leaves.
+        if is_final {
+            for (&uuid, &count) in &self.failed_sb_counts {
+                if !self.opened_sb_uuids.contains(&uuid) {
+                    emitter.warn(format!(
+                        "found {count} superblock(s) of lost volume {} but none has a readable tree",
+                        format_uuid(&uuid)
+                    ));
+                }
+            }
+            if self.fallback_leaf_count > 0 {
+                let fb_name = self
+                    .vol_descs
+                    .get(&ORPHAN_FALLBACK_SLOT)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("Orphaned");
+                emitter.warn(format!(
+                    "{} orphaned tree nodes could not be attributed to a single volume and were \
+                     placed under {ORPHAN_DIR}/{fb_name}",
+                    self.fallback_leaf_count
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn flush_volume_dirty(
+        &mut self,
+        vol_idx: usize,
+        opts: &ScanOptions,
+        emitter: &mut Emitter<'_>,
+        is_final: bool,
+    ) -> Result<(), BibFsError> {
+        let Some(pool) = self.pools.get(&vol_idx) else {
+            return Ok(());
+        };
+        let Some(vol) = self.vol_descs.get(&vol_idx) else {
+            return Ok(());
+        };
+        let Some(state) = self.vol_states.get_mut(&vol_idx) else {
+            return Ok(());
+        };
+        if state.dirty_inodes.is_empty() {
+            return Ok(());
+        }
+        let mut initial_dirty: Vec<u64> = state
+            .dirty_inodes
+            .drain()
+            .filter(|id| {
+                *id >= ino::MIN_USER_INO_NUM
+                    && !state.fixed_placed.contains_key(id)
+                    && !state
+                        .live_tree
+                        .as_ref()
+                        .is_some_and(|l| l.inodes.contains_key(id))
+                    && pool.inodes.contains_key(id)
+            })
+            .collect();
+        if initial_dirty.is_empty() {
+            return Ok(());
+        }
+        initial_dirty.sort_unstable();
+        let dirty_set: HashSet<u64> = initial_dirty.iter().copied().collect();
+
+        let mut placer = Placer {
+            m: self.mounted,
+            vol,
+            pool,
+            shared_refs: &self.shared_refs,
+            bitmap: self.bitmap.as_deref(),
+            state,
+            emitted: &mut self.emitted,
+            dirty_this_flush: dirty_set,
+            in_progress: HashSet::new(),
+            resolved_this_flush: HashSet::new(),
+            upgraded_dirs: Vec::new(),
+            out: Vec::new(),
+            live_paths: HashMap::new(),
+        };
+        for id in initial_dirty {
+            placer.place(id, 0);
+        }
+        // Cascade path updates to children of any directory whose path or synthetic status
+        // changed in this flush.
+        while let Some(dir) = placer.upgraded_dirs.pop() {
+            let mut next_children: Vec<u64> = Vec::new();
+            if let Some(ch) = placer.state.children_of.get(&dir) {
+                next_children.extend(ch.iter().copied());
+            }
+            if let Some(waiting) = placer.state.waiting_for_parent.remove(&dir) {
+                next_children.extend(waiting);
+            }
+            next_children.sort_unstable();
+            next_children.dedup();
+            for child in next_children {
+                if !placer.resolved_this_flush.contains(&child)
+                    && placer.pool.inodes.contains_key(&child)
+                {
+                    placer.dirty_this_flush.insert(child);
+                    placer.place(child, 0);
+                }
+            }
+        }
+
+        let batch = placer.out;
+        if !batch.is_empty() {
+            let phase = format!("orphaned metadata: {}", vol.name);
+            if is_final {
+                emitter.phase(&phase);
+            }
+            emitter.flush_volume(batch)?;
+            if is_final {
+                emitter.progress(&phase, opts)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`SweepObserver`] adapter used during [`ApfsMounted::fused_sweep`] so orphaned
+/// metadata is drained from [`BlockSweepCollector`] and streamed via `emitter` on the
+/// driver thread while the carving sweep runs.
+struct FusedObserver<'a, 'b, 'c> {
+    collector: &'a mut BlockSweepCollector,
+    orphans: &'a mut IncrementalOrphans<'b>,
+    emitter: &'a mut Emitter<'c>,
+    opts: &'a ScanOptions,
+}
+
+impl SweepObserver for FusedObserver<'_, '_, '_> {
+    fn on_chunk(&mut self, offset: u64, data: &[u8]) {
+        self.collector.observe(offset, data);
+        if self.opts.is_cancelled() {
+            return;
+        }
+        if self.orphans.should_flush(self.collector) {
+            let (leaves, refs, sbs) = self.collector.take_pending();
+            let _ = self.orphans.ingest_and_flush(
+                leaves,
+                refs,
+                sbs,
+                self.opts,
+                self.emitter,
+                true,
+                false,
+            );
+        } else if self.collector.pending_superblocks() >= 64 {
+            self.collector.clear_superblocks();
+        }
+    }
+}
+
+/// Places carved inodes incrementally under their parents, upgrading synthetic folders,
+/// stale records, missing extents, and resolved paths as new metadata arrives.
 struct Placer<'a> {
     m: &'a ApfsMounted,
     vol: &'a VolumeDesc,
     pool: &'a OrphanPool,
-    live: Option<&'a TreeData>,
+    shared_refs: &'a OrphanPool,
     bitmap: Option<&'a BlockBitmap>,
+    state: &'a mut VolPlacementState,
+    emitted: &'a mut HashMap<(usize, u64), EmittedOrphan>,
+    dirty_this_flush: HashSet<u64>,
     in_progress: HashSet<u64>,
-    synthetic: HashSet<u64>,
+    resolved_this_flush: HashSet<u64>,
+    upgraded_dirs: Vec<u64>,
+    out: Vec<FsEntry>,
     live_paths: HashMap<u64, Option<String>>,
 }
 
@@ -2365,56 +3054,78 @@ impl Placer<'_> {
 
     /// Ensures directory `dir` is emitted and returns its path, or `None` if it cannot
     /// be placed (unknown, not a directory, or a cycle).
-    fn dir_path(&mut self, dir: u64, vo: &mut VolOut, depth: usize) -> Option<String> {
+    fn dir_path(&mut self, dir: u64, depth: usize) -> Option<String> {
         if dir == ino::ROOT_DIR_PARENT {
-            return self.dir_path(ino::ROOT_DIR_INO_NUM, vo, depth);
+            return self.dir_path(ino::ROOT_DIR_INO_NUM, depth);
         }
-        if let Some((p, k)) = vo.placed.get(&dir) {
+        if let Some((p, k)) = self.state.fixed_placed.get(&dir) {
             return (*k == EntryKind::Directory).then(|| p.clone());
         }
         if depth > MAX_ORPHAN_DEPTH {
             return None;
         }
-        if let Some(live) = self.live {
-            if let Some(inode) = live.inodes.get(&dir) {
-                if !inode.is_dir() {
-                    return None;
-                }
-                // A live directory that was not emitted (deleted-only scan): emit it
-                // and its live ancestors.
-                if dir != ino::ROOT_DIR_INO_NUM {
-                    self.dir_path(effective_parent(inode.parent_id), vo, depth + 1)?;
-                }
+        if let Some(inode) = self
+            .state
+            .live_tree
+            .as_ref()
+            .and_then(|l| l.inodes.get(&dir))
+            .cloned()
+        {
+            if !inode.is_dir() {
+                return None;
+            }
+            // A live directory that was not emitted (deleted-only scan): emit it
+            // and its live ancestors.
+            if dir != ino::ROOT_DIR_INO_NUM {
+                self.dir_path(effective_parent(inode.parent_id), depth + 1)?;
+            }
+            if let Some(live) = self.state.live_tree.as_ref() {
                 let e = self.m.make_entry(
                     self.vol,
                     live,
                     dir,
-                    inode,
+                    &inode,
                     Origin::live(self.m.container.xid()),
                     &mut self.live_paths,
                 );
                 let p = e.path.clone();
-                vo.push(e);
+                self.state.fixed_placed.insert(dir, (p.clone(), e.kind));
+                self.out.push(e);
                 return Some(p);
             }
         }
         if self.pool.inodes.get(&dir).is_some_and(|p| p.val.is_dir()) {
-            self.place(dir, vo, depth + 1);
-            return vo
-                .placed
+            let needs_place = !self.resolved_this_flush.contains(&dir)
+                && (self.dirty_this_flush.contains(&dir)
+                    || !self.state.orphan_placed.contains_key(&dir)
+                    || self
+                        .emitted
+                        .get(&(self.vol.index, dir))
+                        .is_some_and(|e| !e.real_inode));
+            if needs_place {
+                self.place(dir, depth + 1);
+            }
+            return self
+                .state
+                .orphan_placed
                 .get(&dir)
                 .filter(|(_, k)| *k == EntryKind::Directory)
                 .map(|(p, _)| p.clone());
+        }
+        if let Some((p, k)) = self.state.orphan_placed.get(&dir) {
+            return (*k == EntryKind::Directory).then(|| p.clone());
         }
         None
     }
 
     /// A stand-in for a lost directory that recovered entries name as their parent.
-    fn synthetic_dir(&mut self, dir: u64, vo: &mut VolOut) -> String {
+    fn synthetic_dir(&mut self, dir: u64) -> String {
         let name = format!("#{dir}");
         let path = format!("{}/{name}", self.orphan_root());
-        if self.synthetic.insert(dir) {
-            vo.push(FsEntry {
+        if !self.state.orphan_placed.contains_key(&dir)
+            && !self.emitted.contains_key(&(self.vol.index, dir))
+        {
+            let entry = FsEntry {
                 id: entry_id(self.vol.index, dir),
                 parent_id: None,
                 name,
@@ -2435,16 +3146,26 @@ impl Placer<'_> {
                     "synthetic": true,
                     "encrypted": self.vol.encrypted,
                 }),
-            });
+            };
+            self.state
+                .orphan_placed
+                .insert(dir, (path.clone(), EntryKind::Directory));
+            self.emitted
+                .insert((self.vol.index, dir), EmittedOrphan::synthetic(&entry));
+            self.out.push(entry);
         }
         path
     }
 
-    fn place(&mut self, id: u64, vo: &mut VolOut, depth: usize) {
-        if vo.contains(id) || !self.in_progress.insert(id) {
+    fn place(&mut self, id: u64, depth: usize) {
+        if self.state.fixed_placed.contains_key(&id)
+            || self.resolved_this_flush.contains(&id)
+            || !self.in_progress.insert(id)
+        {
             return;
         }
         let Some(p) = self.pool.inodes.get(&id) else {
+            self.in_progress.remove(&id);
             return;
         };
         // Parent: the inode's own field when trustworthy, else a directory record.
@@ -2455,22 +3176,31 @@ impl Placer<'_> {
         };
         let mut parent_path = None;
         let mut parent_id = None;
+        let mut parent_ino_placed = None;
         if let Some(par) = parent {
-            if let Some(path) = self.dir_path(par, vo, depth + 1) {
+            if let Some(path) = self.dir_path(par, depth + 1) {
+                let eff = effective_parent(par);
                 parent_path = Some(path);
-                parent_id = Some(entry_id(self.vol.index, effective_parent(par)));
+                parent_id = Some(entry_id(self.vol.index, eff));
+                parent_ino_placed = Some(eff);
             } else if !p.stale
                 && par >= ino::MIN_USER_INO_NUM
-                && !vo.contains(par)
+                && !self.state.fixed_placed.contains_key(&par)
                 && !self.pool.inodes.contains_key(&par)
-                && !self.live.is_some_and(|l| l.inodes.contains_key(&par))
+                && !self
+                    .state
+                    .live_tree
+                    .as_ref()
+                    .is_some_and(|l| l.inodes.contains_key(&par))
             {
                 // A valid record naming a parent that is gone: group its children.
-                parent_path = Some(self.synthetic_dir(par, vo));
+                parent_path = Some(self.synthetic_dir(par));
                 parent_id = Some(entry_id(self.vol.index, par));
+                parent_ino_placed = Some(par);
             }
         }
-        if vo.contains(id) {
+        self.in_progress.remove(&id);
+        if self.state.fixed_placed.contains_key(&id) || self.resolved_this_flush.contains(&id) {
             return; // placed while resolving a cycle through its own subtree
         }
         let name = p
@@ -2484,7 +3214,41 @@ impl Placer<'_> {
             parent_path.clone().unwrap_or_else(|| self.orphan_root())
         );
         let e = self.orphan_entry(id, p, name, path, parent_id);
-        vo.push(e);
+        let new_sig = EmittedOrphan::from_entry(&e, p);
+
+        if let Some(par_ino) = parent_ino_placed {
+            self.state
+                .children_of
+                .entry(par_ino)
+                .or_default()
+                .insert(id);
+        } else if let Some(par) = parent {
+            if par >= ino::MIN_USER_INO_NUM {
+                self.state
+                    .waiting_for_parent
+                    .entry(par)
+                    .or_default()
+                    .insert(id);
+            }
+        }
+
+        let key = (self.vol.index, id);
+        let should_emit = match self.emitted.get(&key) {
+            None => true,
+            Some(old) => new_sig.improves_over(old),
+        };
+        self.resolved_this_flush.insert(id);
+        if should_emit {
+            let old_path = self.state.orphan_placed.get(&id).map(|(p, _)| p.clone());
+            self.state
+                .orphan_placed
+                .insert(id, (e.path.clone(), e.kind));
+            if e.kind == EntryKind::Directory && old_path.as_deref() != Some(e.path.as_str()) {
+                self.upgraded_dirs.push(id);
+            }
+            self.emitted.insert(key, new_sig);
+            self.out.push(e);
+        }
     }
 
     fn orphan_entry(
@@ -2515,6 +3279,9 @@ impl Placer<'_> {
         let mut from_refs = false;
         if extents.is_empty() && kind == EntryKind::File && !inode.is_compressed() {
             extents = self.pool.extents_from_refs(inode.private_id, bs);
+            if extents.is_empty() {
+                extents = self.shared_refs.extents_from_refs(inode.private_id, bs);
+            }
             from_refs = !extents.is_empty();
         }
         let mut entry = m.build_entry(
@@ -2555,6 +3322,11 @@ impl Placer<'_> {
                                         let mut ext = self.pool.stream_extents(s.xattr_obj_id);
                                         if ext.is_empty() {
                                             ext = self.pool.extents_from_refs(s.xattr_obj_id, bs);
+                                        }
+                                        if ext.is_empty() {
+                                            ext = self
+                                                .shared_refs
+                                                .extents_from_refs(s.xattr_obj_id, bs);
                                         }
                                         if !ext.is_empty() {
                                             health_extents = m.extent_runs(&ext);
@@ -2968,5 +3740,1013 @@ impl MountedFs for ApfsMounted {
 
     fn read_raw_bytes(&self, phys_offset: u64, buf: &mut [u8]) -> Result<usize, BibFsError> {
         Ok(self.dev.read_at(phys_offset, buf)?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::Mutex as StdMutex;
+
+    use super::*;
+    use crate::checksum::set_block_checksum;
+    use crate::io::MemoryBlockDevice;
+    use crate::types::{
+        ino_ext, APFS_FS_UNENCRYPTED, APFS_MAGIC, BTNODE_FIXED_KV_SIZE, BTNODE_LEAF, BTNODE_ROOT,
+        BTOFF_INVALID, BTREE_INFO_SIZE, BTREE_NODE_HEADER_SIZE, CHECKPOINT_MAP_LAST, S_IFDIR,
+        S_IFREG,
+    };
+
+    const BS: usize = 4096;
+
+    fn put_u16(b: &mut [u8], off: usize, v: u16) {
+        b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put_u32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put_u64(b: &mut [u8], off: usize, v: u64) {
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn align8(n: usize) -> usize {
+        (n + 7) & !7
+    }
+    fn put_obj(b: &mut [u8], oid: u64, xid: u64, otype: u32, subtype: u32) {
+        put_u64(b, 8, oid);
+        put_u64(b, 16, xid);
+        put_u32(b, 24, otype);
+        put_u32(b, 28, subtype);
+    }
+
+    fn encode_omap_leaf(paddr: u64, xid: u64, entries: &[(u64, u64, u64)]) -> Vec<u8> {
+        let mut b = vec![0u8; BS];
+        put_obj(
+            &mut b,
+            paddr,
+            xid,
+            obj_type::BTREE | obj_type::OBJ_PHYSICAL,
+            obj_type::OMAP,
+        );
+        let flags = BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE;
+        let toc_len = entries.len().max(1) * 4;
+        let key_area = BTREE_NODE_HEADER_SIZE + toc_len;
+        let val_end = BS - BTREE_INFO_SIZE;
+        let mut koff = 0usize;
+        let mut voff = 0usize;
+        for (i, &(oid, mxid, target_paddr)) in entries.iter().enumerate() {
+            let mut k = [0u8; 16];
+            put_u64(&mut k, 0, oid);
+            put_u64(&mut k, 8, mxid);
+            let mut v = [0u8; 16];
+            put_u32(&mut v, 0, 0);
+            put_u32(&mut v, 4, BS as u32);
+            put_u64(&mut v, 8, target_paddr);
+            b[key_area + koff..key_area + koff + 16].copy_from_slice(&k);
+            voff += 16;
+            b[val_end - voff..val_end - voff + 16].copy_from_slice(&v);
+            let t = BTREE_NODE_HEADER_SIZE + i * 4;
+            put_u16(&mut b, t, koff as u16);
+            put_u16(&mut b, t + 2, voff as u16);
+            koff += 16;
+        }
+        put_u16(&mut b, 32, flags);
+        put_u16(&mut b, 34, 0);
+        put_u32(&mut b, 36, entries.len() as u32);
+        put_u16(&mut b, 40, 0);
+        put_u16(&mut b, 42, toc_len as u16);
+        put_u16(&mut b, 44, koff as u16);
+        put_u16(&mut b, 46, (val_end - voff - (key_area + koff)) as u16);
+        put_u16(&mut b, 48, BTOFF_INVALID);
+        put_u16(&mut b, 52, BTOFF_INVALID);
+        put_u32(&mut b, val_end, 1); // physical tree flags
+        put_u32(&mut b, val_end + 4, BS as u32);
+        put_u32(&mut b, val_end + 8, 16);
+        put_u32(&mut b, val_end + 12, 16);
+        put_u64(&mut b, val_end + 24, entries.len() as u64);
+        put_u64(&mut b, val_end + 32, 1);
+        set_block_checksum(&mut b);
+        b
+    }
+
+    fn encode_omap_phys(paddr: u64, xid: u64, tree_paddr: u64) -> Vec<u8> {
+        let mut b = vec![0u8; BS];
+        put_obj(
+            &mut b,
+            paddr,
+            xid,
+            obj_type::OMAP | obj_type::OBJ_PHYSICAL,
+            0,
+        );
+        put_u32(&mut b, 40, obj_type::BTREE | obj_type::OBJ_PHYSICAL);
+        put_u64(&mut b, 48, tree_paddr);
+        set_block_checksum(&mut b);
+        b
+    }
+
+    fn encode_var_leaf(
+        oid: u64,
+        xid: u64,
+        subtype: u32,
+        is_root: bool,
+        storage: u32,
+        entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut b = vec![0u8; BS];
+        let otype = if is_root {
+            obj_type::BTREE
+        } else {
+            obj_type::BTREE_NODE
+        } | storage;
+        put_obj(&mut b, oid, xid, otype, subtype);
+        let flags = BTNODE_LEAF | if is_root { BTNODE_ROOT } else { 0 };
+        let toc_len = entries.len().div_ceil(8).max(1) * 64;
+        let key_area = BTREE_NODE_HEADER_SIZE + toc_len;
+        let val_end = BS - if is_root { BTREE_INFO_SIZE } else { 0 };
+        let mut koff = 0usize;
+        let mut voff = 0usize;
+        for (i, (k, v)) in entries.iter().enumerate() {
+            b[key_area + koff..key_area + koff + k.len()].copy_from_slice(k);
+            let new_voff = voff + align8(v.len());
+            b[val_end - new_voff..val_end - new_voff + v.len()].copy_from_slice(v);
+            let t = BTREE_NODE_HEADER_SIZE + i * 8;
+            put_u16(&mut b, t, koff as u16);
+            put_u16(&mut b, t + 2, k.len() as u16);
+            put_u16(&mut b, t + 4, new_voff as u16);
+            put_u16(&mut b, t + 6, v.len() as u16);
+            koff += align8(k.len());
+            voff = new_voff;
+        }
+        put_u16(&mut b, 32, flags);
+        put_u16(&mut b, 34, 0);
+        put_u32(&mut b, 36, entries.len() as u32);
+        put_u16(&mut b, 40, 0);
+        put_u16(&mut b, 42, toc_len as u16);
+        put_u16(&mut b, 44, koff as u16);
+        put_u16(&mut b, 46, (val_end - voff - (key_area + koff)) as u16);
+        put_u16(&mut b, 48, BTOFF_INVALID);
+        put_u16(&mut b, 52, BTOFF_INVALID);
+        if is_root {
+            put_u32(&mut b, val_end + 4, BS as u32);
+            put_u64(&mut b, val_end + 24, entries.len() as u64);
+            put_u64(&mut b, val_end + 32, 1);
+        }
+        set_block_checksum(&mut b);
+        b
+    }
+
+    fn inode_rec(
+        ino_num: u64,
+        parent_id: u64,
+        name: &str,
+        is_dir: bool,
+        file_size: Option<u64>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let key = JKey {
+            obj_id: ino_num,
+            kind: j_type::INODE,
+        }
+        .to_raw()
+        .to_le_bytes()
+        .to_vec();
+
+        let mut xfields: Vec<(u8, Vec<u8>)> = Vec::new();
+        if !name.is_empty() {
+            let mut nb = name.as_bytes().to_vec();
+            nb.push(0);
+            xfields.push((ino_ext::NAME, nb));
+        }
+        if let Some(sz) = file_size {
+            let mut ds = vec![0u8; 40];
+            put_u64(&mut ds, 0, sz);
+            put_u64(&mut ds, 8, sz.div_ceil(BS as u64) * BS as u64);
+            xfields.push((ino_ext::DSTREAM, ds));
+        }
+        let mut xf_data = Vec::new();
+        for (_, d) in &xfields {
+            xf_data.extend_from_slice(d);
+            while !xf_data.len().is_multiple_of(8) {
+                xf_data.push(0);
+            }
+        }
+        let mut val = vec![0u8; InodeVal::XFIELDS_OFFSET + 4 + xfields.len() * 4 + xf_data.len()];
+        put_u64(&mut val, 0, parent_id);
+        put_u64(&mut val, 8, ino_num); // private_id
+        let ts: u64 = 1_700_000_000_000_000_000;
+        put_u64(&mut val, 16, ts);
+        put_u64(&mut val, 24, ts);
+        put_u64(&mut val, 32, ts);
+        put_u64(&mut val, 40, ts);
+        put_u16(
+            &mut val,
+            80,
+            if is_dir {
+                S_IFDIR | 0o755
+            } else {
+                S_IFREG | 0o644
+            },
+        );
+        let xf_off = InodeVal::XFIELDS_OFFSET;
+        put_u16(&mut val, xf_off, xfields.len() as u16);
+        put_u16(&mut val, xf_off + 2, xf_data.len() as u16);
+        for (i, (t, d)) in xfields.iter().enumerate() {
+            let h = xf_off + 4 + i * 4;
+            val[h] = *t;
+            val[h + 1] = 0;
+            put_u16(&mut val, h + 2, d.len() as u16);
+        }
+        let data_start = xf_off + 4 + xfields.len() * 4;
+        val[data_start..data_start + xf_data.len()].copy_from_slice(&xf_data);
+        (key, val)
+    }
+
+    fn file_extent_rec(
+        stream_id: u64,
+        logical: u64,
+        phys_block: u64,
+        len: u64,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut key = vec![0u8; 16];
+        put_u64(
+            &mut key,
+            0,
+            JKey {
+                obj_id: stream_id,
+                kind: j_type::FILE_EXTENT,
+            }
+            .to_raw(),
+        );
+        put_u64(&mut key, 8, logical);
+        let mut val = vec![0u8; 24];
+        put_u64(&mut val, 0, len);
+        put_u64(&mut val, 8, phys_block);
+        put_u64(&mut val, 16, 0);
+        (key, val)
+    }
+
+    fn phys_ext_rec(start_block: u64, block_count: u64, owner: u64) -> (Vec<u8>, Vec<u8>) {
+        let key = JKey {
+            obj_id: start_block,
+            kind: j_type::EXTENT,
+        }
+        .to_raw()
+        .to_le_bytes()
+        .to_vec();
+        let mut val = vec![0u8; 20];
+        put_u64(&mut val, 0, block_count);
+        put_u64(&mut val, 8, owner);
+        put_u32(&mut val, 16, 1);
+        (key, val)
+    }
+
+    fn encode_vol_sb(
+        vol_oid: u64,
+        xid: u64,
+        fs_index: u32,
+        omap_paddr: u64,
+        root_tree_oid: u64,
+        uuid: [u8; 16],
+        name: &str,
+    ) -> Vec<u8> {
+        let mut b = vec![0u8; BS];
+        put_obj(
+            &mut b,
+            vol_oid,
+            xid,
+            obj_type::FS | obj_type::OBJ_VIRTUAL,
+            0,
+        );
+        put_u32(&mut b, 32, APFS_MAGIC);
+        put_u32(&mut b, 36, fs_index);
+        put_u32(&mut b, 116, obj_type::BTREE | obj_type::OBJ_VIRTUAL);
+        put_u32(&mut b, 120, obj_type::BTREE | obj_type::OBJ_PHYSICAL);
+        put_u32(&mut b, 124, obj_type::BTREE | obj_type::OBJ_PHYSICAL);
+        put_u64(&mut b, 128, omap_paddr);
+        put_u64(&mut b, 136, root_tree_oid);
+        put_u64(&mut b, 176, 1000);
+        b[240..256].copy_from_slice(&uuid);
+        put_u64(&mut b, 264, APFS_FS_UNENCRYPTED);
+        let nb = name.as_bytes();
+        b[704..704 + nb.len()].copy_from_slice(nb);
+        set_block_checksum(&mut b);
+        b
+    }
+
+    /// Minimal valid APFS container image with `vol_names.len()` live volumes.
+    struct MiniContainer {
+        buf: Vec<u8>,
+        next_block: u64,
+    }
+
+    impl MiniContainer {
+        fn new(total_blocks: usize, vol_names: &[&str]) -> Self {
+            let mut buf = vec![0u8; total_blocks * BS];
+            let xid = 10u64;
+            let mut next_block = 10u64;
+
+            // Checkpoint descriptor area: block 1 = checkpoint map, block 2 = NXSB copy.
+            let mut cpm = vec![0u8; BS];
+            put_obj(
+                &mut cpm,
+                1,
+                xid,
+                obj_type::CHECKPOINT_MAP | obj_type::OBJ_PHYSICAL,
+                0,
+            );
+            put_u32(&mut cpm, 32, CHECKPOINT_MAP_LAST);
+            put_u32(&mut cpm, 36, 0);
+            set_block_checksum(&mut cpm);
+            buf[BS..2 * BS].copy_from_slice(&cpm);
+
+            let mut nx_omap_entries = Vec::new();
+            let mut fs_oids = Vec::new();
+            for (i, &name) in vol_names.iter().enumerate() {
+                let vol_oid = 100 + i as u64;
+                let root_oid = 200 + i as u64;
+                let root_paddr = next_block;
+                next_block += 1;
+                let root_leaf = encode_var_leaf(
+                    root_oid,
+                    xid,
+                    obj_type::FSTREE,
+                    true,
+                    obj_type::OBJ_VIRTUAL,
+                    &[inode_rec(
+                        ino::ROOT_DIR_INO_NUM,
+                        ino::ROOT_DIR_PARENT,
+                        "root",
+                        true,
+                        None,
+                    )],
+                );
+                buf[root_paddr as usize * BS..(root_paddr as usize + 1) * BS]
+                    .copy_from_slice(&root_leaf);
+
+                let vol_omap_leaf_paddr = next_block;
+                next_block += 1;
+                let vol_omap_leaf =
+                    encode_omap_leaf(vol_omap_leaf_paddr, xid, &[(root_oid, xid, root_paddr)]);
+                buf[vol_omap_leaf_paddr as usize * BS..(vol_omap_leaf_paddr as usize + 1) * BS]
+                    .copy_from_slice(&vol_omap_leaf);
+
+                let vol_omap_paddr = next_block;
+                next_block += 1;
+                let vol_omap = encode_omap_phys(vol_omap_paddr, xid, vol_omap_leaf_paddr);
+                buf[vol_omap_paddr as usize * BS..(vol_omap_paddr as usize + 1) * BS]
+                    .copy_from_slice(&vol_omap);
+
+                let vol_sb_paddr = next_block;
+                next_block += 1;
+                let mut uuid = [0x10u8; 16];
+                uuid[0] = (i + 1) as u8;
+                let vsb =
+                    encode_vol_sb(vol_oid, xid, i as u32, vol_omap_paddr, root_oid, uuid, name);
+                buf[vol_sb_paddr as usize * BS..(vol_sb_paddr as usize + 1) * BS]
+                    .copy_from_slice(&vsb);
+
+                nx_omap_entries.push((vol_oid, xid, vol_sb_paddr));
+                fs_oids.push(vol_oid);
+            }
+
+            let nx_omap_leaf_paddr = next_block;
+            next_block += 1;
+            let nx_omap_leaf = encode_omap_leaf(nx_omap_leaf_paddr, xid, &nx_omap_entries);
+            buf[nx_omap_leaf_paddr as usize * BS..(nx_omap_leaf_paddr as usize + 1) * BS]
+                .copy_from_slice(&nx_omap_leaf);
+
+            let nx_omap_paddr = next_block;
+            next_block += 1;
+            let nx_omap = encode_omap_phys(nx_omap_paddr, xid, nx_omap_leaf_paddr);
+            buf[nx_omap_paddr as usize * BS..(nx_omap_paddr as usize + 1) * BS]
+                .copy_from_slice(&nx_omap);
+
+            let mut nx = vec![0u8; BS];
+            put_obj(
+                &mut nx,
+                1,
+                xid,
+                obj_type::NX_SUPERBLOCK | obj_type::OBJ_EPHEMERAL,
+                0,
+            );
+            put_u32(&mut nx, 32, NX_MAGIC);
+            put_u32(&mut nx, 36, BS as u32);
+            put_u64(&mut nx, 40, total_blocks as u64);
+            nx[72..88].copy_from_slice(b"MiniAPFSCont0001");
+            put_u64(&mut nx, 88, 1000);
+            put_u64(&mut nx, 96, xid + 1);
+            put_u32(&mut nx, 104, 4); // xp_desc_blocks
+            put_u32(&mut nx, 108, 4); // xp_data_blocks
+            put_u64(&mut nx, 112, 1); // xp_desc_base
+            put_u64(&mut nx, 120, 5); // xp_data_base
+            put_u32(&mut nx, 128, 2); // xp_desc_next
+            put_u32(&mut nx, 136, 0); // xp_desc_index
+            put_u32(&mut nx, 140, 2); // xp_desc_len
+            put_u64(&mut nx, 160, nx_omap_paddr);
+            for (i, oid) in fs_oids.iter().enumerate() {
+                put_u64(&mut nx, 184 + i * 8, *oid);
+            }
+            set_block_checksum(&mut nx);
+            buf[0..BS].copy_from_slice(&nx);
+            buf[2 * BS..3 * BS].copy_from_slice(&nx);
+
+            Self { buf, next_block }
+        }
+
+        fn write_block(&mut self, paddr: u64, data: &[u8]) {
+            let off = paddr as usize * BS;
+            self.buf[off..off + data.len()].copy_from_slice(data);
+            if paddr >= self.next_block {
+                self.next_block = paddr + 1;
+            }
+        }
+    }
+
+    /// Feeds chunks `(offset, len)` one by one and notifies a callback after each chunk so
+    /// tests can observe mid-sweep emissions before later chunks are read.
+    struct StepSweep {
+        dev: Arc<dyn BlockDevice>,
+        chunks: Vec<(u64, usize)>,
+        after_chunk: Box<dyn FnMut(usize)>,
+    }
+
+    impl BlockSweep for StepSweep {
+        fn run(
+            &mut self,
+            observer: &mut dyn SweepObserver,
+        ) -> Result<bib_fs::SweepReport, BibFsError> {
+            let mut total = 0u64;
+            for (idx, &(off, len)) in self.chunks.iter().enumerate() {
+                let mut buf = vec![0u8; len];
+                self.dev.read_exact_at(off, &mut buf)?;
+                observer.on_chunk(off, &buf);
+                total += len as u64;
+                (self.after_chunk)(idx);
+            }
+            Ok(bib_fs::SweepReport {
+                start_offset: 0,
+                bytes_scanned: total,
+                complete: true,
+            })
+        }
+    }
+
+    #[test]
+    fn fused_sweep_emits_orphans_and_recovered_superblock_mid_sweep() {
+        let mut mc = MiniContainer::new(256, &["LiveVol"]);
+
+        // Place 8 orphaned FSTREE leaves in blocks 40..48 (chunk 0) so the early flush
+        // threshold (>= 8 leaves) triggers immediately after chunk 0.
+        let dir_ino = 50u64;
+        let file_ino = 51u64;
+        let data_block = 48u64;
+        let payload = b"recovered mid-sweep payload!";
+        mc.write_block(data_block, payload);
+        let leaf0 = encode_var_leaf(
+            9000,
+            5,
+            obj_type::FSTREE,
+            false,
+            obj_type::OBJ_VIRTUAL,
+            &[
+                inode_rec(dir_ino, ino::ROOT_DIR_INO_NUM, "Docs", true, None),
+                inode_rec(
+                    file_ino,
+                    dir_ino,
+                    "report.txt",
+                    false,
+                    Some(payload.len() as u64),
+                ),
+                file_extent_rec(file_ino, 0, data_block, BS as u64),
+            ],
+        );
+        mc.write_block(40, &leaf0);
+        for i in 1..8u64 {
+            let filler_ino = 60 + i;
+            let leaf = encode_var_leaf(
+                9000 + i,
+                5,
+                obj_type::FSTREE,
+                false,
+                obj_type::OBJ_VIRTUAL,
+                &[inode_rec(
+                    filler_ino,
+                    dir_ino,
+                    &format!("extra_{i}.txt"),
+                    false,
+                    Some(0),
+                )],
+            );
+            mc.write_block(40 + i, &leaf);
+        }
+
+        // Place a lost volume's superblock + OMAP + FSTREE in blocks 100..104 (chunk 1).
+        let lost_data_block = 105u64;
+        let lost_payload = b"lost volume secret";
+        mc.write_block(lost_data_block, lost_payload);
+        let lost_root_oid = 777u64;
+        let lost_root_paddr = 100u64;
+        let lost_root = encode_var_leaf(
+            lost_root_oid,
+            4,
+            obj_type::FSTREE,
+            true,
+            obj_type::OBJ_VIRTUAL,
+            &[
+                inode_rec(
+                    ino::ROOT_DIR_INO_NUM,
+                    ino::ROOT_DIR_PARENT,
+                    "root",
+                    true,
+                    None,
+                ),
+                inode_rec(
+                    80,
+                    ino::ROOT_DIR_INO_NUM,
+                    "secret.txt",
+                    false,
+                    Some(lost_payload.len() as u64),
+                ),
+                file_extent_rec(80, 0, lost_data_block, BS as u64),
+            ],
+        );
+        mc.write_block(lost_root_paddr, &lost_root);
+        let lost_omap_leaf_paddr = 101u64;
+        mc.write_block(
+            lost_omap_leaf_paddr,
+            &encode_omap_leaf(
+                lost_omap_leaf_paddr,
+                4,
+                &[(lost_root_oid, 4, lost_root_paddr)],
+            ),
+        );
+        let lost_omap_paddr = 102u64;
+        mc.write_block(
+            lost_omap_paddr,
+            &encode_omap_phys(lost_omap_paddr, 4, lost_omap_leaf_paddr),
+        );
+        let lost_sb_paddr = 103u64;
+        mc.write_block(
+            lost_sb_paddr,
+            &encode_vol_sb(
+                555,
+                4,
+                0,
+                lost_omap_paddr,
+                lost_root_oid,
+                [0x99u8; 16],
+                "LostVol",
+            ),
+        );
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(mc.buf));
+        let fs = ApfsDriver::new().open(Arc::clone(&dev)).unwrap();
+
+        let seen = Arc::new(StdMutex::new(Vec::<FsEntry>::new()));
+        let seen_after = Arc::clone(&seen);
+        let snapshots = Arc::new(StdMutex::new(Vec::<(usize, Vec<String>)>::new()));
+        let snapshots_after = Arc::clone(&snapshots);
+
+        let mut sweep = StepSweep {
+            dev: Arc::clone(&dev),
+            chunks: vec![
+                (0, 64 * BS),               // chunk 0: live + 8 orphaned leaves
+                (64 * BS as u64, 64 * BS),  // chunk 1: lost volume APSB
+                (128 * BS as u64, 64 * BS), // chunk 2: empty tail
+                (192 * BS as u64, 64 * BS), // chunk 3: empty tail
+            ],
+            after_chunk: Box::new(move |chunk_idx| {
+                let paths: Vec<String> = seen_after
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.path.clone())
+                    .collect();
+                snapshots_after.lock().unwrap().push((chunk_idx, paths));
+            }),
+        };
+
+        let seen_emit = Arc::clone(&seen);
+        fs.scan_with_sweep(
+            &ScanOptions::new(ScanMode::FullWithCarve),
+            &mut |ev| {
+                if let ScanEvent::EntriesBatch(b) = ev {
+                    seen_emit.lock().unwrap().extend(b);
+                }
+            },
+            &mut sweep,
+        )
+        .unwrap();
+
+        let snaps = snapshots.lock().unwrap();
+        // After chunk 0 (mid-sweep, before chunks 1..3), orphaned Docs/report.txt is ALREADY emitted!
+        let chunk0_paths = &snaps[0].1;
+        assert!(
+            chunk0_paths.iter().any(|p| p == "/LiveVol/Docs"),
+            "orphaned folder should fire after chunk 0, got {chunk0_paths:?}"
+        );
+        assert!(
+            chunk0_paths.iter().any(|p| p == "/LiveVol/Docs/report.txt"),
+            "orphaned file should fire after chunk 0, got {chunk0_paths:?}"
+        );
+        assert!(
+            !chunk0_paths.iter().any(|p| p.starts_with("/LostVol")),
+            "LostVol is in chunk 1, not chunk 0"
+        );
+
+        // After chunk 1 (mid-sweep, before chunks 2..3), LostVol superblock is ALREADY opened & emitted!
+        let chunk1_paths = &snaps[1].1;
+        assert!(
+            chunk1_paths.iter().any(|p| p == "/LostVol/secret.txt"),
+            "recovered superblock tree should fire immediately after chunk 1, got {chunk1_paths:?}"
+        );
+
+        // Empty tail chunks 2..3 and final flush must NOT re-emit unchanged entries.
+        let all = seen.lock().unwrap();
+        let report_hits: Vec<_> = all
+            .iter()
+            .filter(|e| e.path == "/LiveVol/Docs/report.txt")
+            .collect();
+        assert_eq!(
+            report_hits.len(),
+            1,
+            "unchanged orphan must not be re-emitted"
+        );
+        let mut buf = vec![0u8; payload.len()];
+        let n = fs.read_entry_at(report_hits[0], 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], payload);
+    }
+
+    #[test]
+    fn synthetic_folder_upgrades_to_real_directory_across_chunks() {
+        let mut mc = MiniContainer::new(256, &["LiveVol"]);
+        let lost_dir_ino = 100u64;
+        let child_ino = 200u64;
+
+        // Chunk 0: 8 orphaned leaves; child references directory 100, which hasn't arrived yet.
+        let leaf0 = encode_var_leaf(
+            9100,
+            5,
+            obj_type::FSTREE,
+            false,
+            obj_type::OBJ_VIRTUAL,
+            &[inode_rec(
+                child_ino,
+                lost_dir_ino,
+                "photo.jpg",
+                false,
+                Some(0),
+            )],
+        );
+        mc.write_block(40, &leaf0);
+        for i in 1..8u64 {
+            mc.write_block(
+                40 + i,
+                &encode_var_leaf(
+                    9100 + i,
+                    5,
+                    obj_type::FSTREE,
+                    false,
+                    obj_type::OBJ_VIRTUAL,
+                    &[inode_rec(
+                        300 + i,
+                        ino::ROOT_DIR_INO_NUM,
+                        &format!("f{i}.txt"),
+                        false,
+                        Some(0),
+                    )],
+                ),
+            );
+        }
+
+        // Chunk 1: directory 100's real inode arrives (named "Vacation" under volume root).
+        let dir_leaf = encode_var_leaf(
+            9200,
+            5,
+            obj_type::FSTREE,
+            false,
+            obj_type::OBJ_VIRTUAL,
+            &[inode_rec(
+                lost_dir_ino,
+                ino::ROOT_DIR_INO_NUM,
+                "Vacation",
+                true,
+                None,
+            )],
+        );
+        mc.write_block(100, &dir_leaf);
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(mc.buf));
+        let fs = ApfsDriver::new().open(Arc::clone(&dev)).unwrap();
+
+        let emitted = Arc::new(StdMutex::new(Vec::<FsEntry>::new()));
+        let emitted_after = Arc::clone(&emitted);
+        let chunk0_entries = Arc::new(StdMutex::new(Vec::<FsEntry>::new()));
+        let chunk0_cap = Arc::clone(&chunk0_entries);
+
+        let mut sweep = StepSweep {
+            dev: Arc::clone(&dev),
+            chunks: vec![(0, 64 * BS), (64 * BS as u64, 192 * BS)],
+            after_chunk: Box::new(move |idx| {
+                if idx == 0 {
+                    *chunk0_cap.lock().unwrap() = emitted_after.lock().unwrap().clone();
+                }
+            }),
+        };
+
+        let emitted_cb = Arc::clone(&emitted);
+        fs.scan_with_sweep(
+            &ScanOptions::new(ScanMode::FullWithCarve),
+            &mut |ev| {
+                if let ScanEvent::EntriesBatch(b) = ev {
+                    emitted_cb.lock().unwrap().extend(b);
+                }
+            },
+            &mut sweep,
+        )
+        .unwrap();
+
+        // After chunk 0: synthetic folder #100 and child under /$Orphans/LiveVol/#100/photo.jpg.
+        let c0 = chunk0_entries.lock().unwrap();
+        let syn_dir = c0
+            .iter()
+            .find(|e| e.id == entry_id(0, lost_dir_ino))
+            .expect("synthetic folder emitted after chunk 0");
+        assert_eq!(syn_dir.name, "#100");
+        assert_eq!(syn_dir.fs_meta["synthetic"], true);
+        let c0_child = c0
+            .iter()
+            .find(|e| e.id == entry_id(0, child_ino))
+            .expect("child emitted after chunk 0");
+        assert_eq!(
+            c0_child.path,
+            format!("{ORPHAN_DIR}/LiveVol/#100/photo.jpg")
+        );
+
+        // After sweep finishes: directory 100 upgraded to /LiveVol/Vacation and child cascaded!
+        let all = emitted.lock().unwrap();
+        let dir_versions: Vec<_> = all
+            .iter()
+            .filter(|e| e.id == entry_id(0, lost_dir_ino))
+            .collect();
+        assert_eq!(
+            dir_versions.len(),
+            2,
+            "expected synthetic then upgraded real dir"
+        );
+        let upgraded_dir = dir_versions[1];
+        assert_eq!(upgraded_dir.name, "Vacation");
+        assert_eq!(upgraded_dir.path, "/LiveVol/Vacation");
+        assert_eq!(
+            upgraded_dir.parent_id,
+            Some(entry_id(0, ino::ROOT_DIR_INO_NUM))
+        );
+        assert_ne!(upgraded_dir.fs_meta.get("synthetic"), Some(&json!(true)));
+
+        let child_versions: Vec<_> = all
+            .iter()
+            .filter(|e| e.id == entry_id(0, child_ino))
+            .collect();
+        assert_eq!(
+            child_versions.len(),
+            2,
+            "expected initial then upgraded child path"
+        );
+        assert_eq!(child_versions[1].path, "/LiveVol/Vacation/photo.jpg");
+        assert_eq!(child_versions[1].parent_id, Some(entry_id(0, lost_dir_ino)));
+    }
+
+    #[test]
+    fn orphan_file_upgrades_when_extents_arrive_in_later_chunk() {
+        let mut mc = MiniContainer::new(256, &["LiveVol"]);
+        let file_ext_ino = 300u64;
+        let file_ref_ino = 301u64;
+        let payload_a = b"file extent arrived later!";
+        let payload_b = b"blockreftree extent arrived later!";
+        let blk_a = 150u64;
+        let blk_b = 151u64;
+        mc.write_block(blk_a, payload_a);
+        mc.write_block(blk_b, payload_b);
+
+        // Chunk 0: 8 leaves; files 300 and 301 have inodes only (no extents yet).
+        mc.write_block(
+            40,
+            &encode_var_leaf(
+                9300,
+                5,
+                obj_type::FSTREE,
+                false,
+                obj_type::OBJ_VIRTUAL,
+                &[
+                    inode_rec(
+                        file_ext_ino,
+                        ino::ROOT_DIR_INO_NUM,
+                        "doc.bin",
+                        false,
+                        Some(payload_a.len() as u64),
+                    ),
+                    inode_rec(
+                        file_ref_ino,
+                        ino::ROOT_DIR_INO_NUM,
+                        "ref.bin",
+                        false,
+                        Some(payload_b.len() as u64),
+                    ),
+                ],
+            ),
+        );
+        for i in 1..8u64 {
+            mc.write_block(
+                40 + i,
+                &encode_var_leaf(
+                    9300 + i,
+                    5,
+                    obj_type::FSTREE,
+                    false,
+                    obj_type::OBJ_VIRTUAL,
+                    &[inode_rec(
+                        400 + i,
+                        ino::ROOT_DIR_INO_NUM,
+                        &format!("p{i}.txt"),
+                        false,
+                        Some(0),
+                    )],
+                ),
+            );
+        }
+
+        // Chunk 1: FileExtent leaf for 300 + BLOCKREFTREE leaf for 301.
+        mc.write_block(
+            100,
+            &encode_var_leaf(
+                9400,
+                5,
+                obj_type::FSTREE,
+                false,
+                obj_type::OBJ_VIRTUAL,
+                &[file_extent_rec(file_ext_ino, 0, blk_a, BS as u64)],
+            ),
+        );
+        mc.write_block(
+            101,
+            &encode_var_leaf(
+                101,
+                5,
+                obj_type::BLOCKREFTREE,
+                false,
+                obj_type::OBJ_PHYSICAL,
+                &[phys_ext_rec(blk_b, 1, file_ref_ino)],
+            ),
+        );
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(mc.buf));
+        let fs = ApfsDriver::new().open(Arc::clone(&dev)).unwrap();
+
+        let emitted = Arc::new(StdMutex::new(Vec::<FsEntry>::new()));
+        let emitted_after = Arc::clone(&emitted);
+        let chunk0 = Arc::new(StdMutex::new(Vec::<FsEntry>::new()));
+        let chunk0_cap = Arc::clone(&chunk0);
+
+        let mut sweep = StepSweep {
+            dev: Arc::clone(&dev),
+            chunks: vec![(0, 64 * BS), (64 * BS as u64, 192 * BS)],
+            after_chunk: Box::new(move |idx| {
+                if idx == 0 {
+                    *chunk0_cap.lock().unwrap() = emitted_after.lock().unwrap().clone();
+                }
+            }),
+        };
+
+        let emitted_cb = Arc::clone(&emitted);
+        fs.scan_with_sweep(
+            &ScanOptions::new(ScanMode::FullWithCarve),
+            &mut |ev| {
+                if let ScanEvent::EntriesBatch(b) = ev {
+                    emitted_cb.lock().unwrap().extend(b);
+                }
+            },
+            &mut sweep,
+        )
+        .unwrap();
+
+        // After chunk 0: both files emitted with empty extents and content_lost = true.
+        for ino_id in [file_ext_ino, file_ref_ino] {
+            let e = chunk0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| e.id == entry_id(0, ino_id))
+                .expect("extentless orphan emitted in chunk 0")
+                .clone();
+            assert!(e.extents.is_empty());
+            assert_eq!(e.fs_meta["content_lost"], true);
+        }
+
+        // After chunk 1 + finish: both files re-emitted with real extents and readable content!
+        let all = emitted.lock().unwrap();
+        let a_vers: Vec<_> = all
+            .iter()
+            .filter(|e| e.id == entry_id(0, file_ext_ino))
+            .collect();
+        assert_eq!(a_vers.len(), 2);
+        assert_eq!(a_vers[1].extents.len(), 1);
+        assert_eq!(a_vers[1].fs_meta["extents_from"], "file_extent");
+        assert!(a_vers[1].fs_meta.get("content_lost").is_none());
+        let mut buf_a = vec![0u8; payload_a.len()];
+        assert_eq!(
+            fs.read_entry_at(a_vers[1], 0, &mut buf_a).unwrap(),
+            payload_a.len()
+        );
+        assert_eq!(&buf_a, payload_a);
+
+        let b_vers: Vec<_> = all
+            .iter()
+            .filter(|e| e.id == entry_id(0, file_ref_ino))
+            .collect();
+        assert_eq!(b_vers.len(), 2);
+        assert_eq!(b_vers[1].extents.len(), 1);
+        assert_eq!(b_vers[1].fs_meta["extents_from"], "extentref");
+        assert!(b_vers[1].fs_meta.get("content_lost").is_none());
+        let mut buf_b = vec![0u8; payload_b.len()];
+        assert_eq!(
+            fs.read_entry_at(b_vers[1], 0, &mut buf_b).unwrap(),
+            payload_b.len()
+        );
+        assert_eq!(&buf_b, payload_b);
+    }
+
+    #[test]
+    fn multi_volume_unattributed_orphans_go_to_fallback_pool_instead_of_dropping() {
+        // Two unencrypted live volumes => candidates.len() == 2.
+        let mut mc = MiniContainer::new(128, &["VolA", "VolB"]);
+        let dir_ino = 500u64;
+        let file_ino = 501u64;
+        let data_blk = 90u64;
+        let payload = b"saved by multi-volume fallback!";
+        mc.write_block(data_blk, payload);
+
+        // Orphaned leaf with unknown OID 999_999 (not in VolA or VolB OMAP).
+        mc.write_block(
+            60,
+            &encode_var_leaf(
+                999_999,
+                5,
+                obj_type::FSTREE,
+                false,
+                obj_type::OBJ_VIRTUAL,
+                &[
+                    inode_rec(dir_ino, ino::ROOT_DIR_INO_NUM, "RecoveredDir", true, None),
+                    inode_rec(
+                        file_ino,
+                        dir_ino,
+                        "important.txt",
+                        false,
+                        Some(payload.len() as u64),
+                    ),
+                    file_extent_rec(file_ino, 0, data_blk, BS as u64),
+                ],
+            ),
+        );
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(mc.buf));
+        let fs = ApfsDriver::new().open(dev).unwrap();
+
+        let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        fs.scan(
+            &ScanOptions::new(ScanMode::DeepMetadata),
+            &mut |ev| match ev {
+                ScanEvent::EntriesBatch(b) => entries.extend(b),
+                ScanEvent::Warning(w) => warnings.push(w),
+                _ => {}
+            },
+        )
+        .unwrap();
+
+        let dir = entries
+            .iter()
+            .find(|e| e.id == entry_id(ORPHAN_FALLBACK_SLOT, dir_ino))
+            .expect("unattributed folder must be recovered in fallback pool");
+        assert_eq!(dir.path, format!("{ORPHAN_DIR}/Orphaned/RecoveredDir"));
+        assert_eq!(dir.kind, EntryKind::Directory);
+
+        let file = entries
+            .iter()
+            .find(|e| e.id == entry_id(ORPHAN_FALLBACK_SLOT, file_ino))
+            .expect("unattributed file must be recovered in fallback pool");
+        assert_eq!(
+            file.path,
+            format!("{ORPHAN_DIR}/Orphaned/RecoveredDir/important.txt")
+        );
+        assert_eq!(
+            file.parent_id,
+            Some(entry_id(ORPHAN_FALLBACK_SLOT, dir_ino))
+        );
+        let mut buf = vec![0u8; payload.len()];
+        assert_eq!(fs.read_entry_at(file, 0, &mut buf).unwrap(), payload.len());
+        assert_eq!(&buf, payload);
+
+        assert!(
+            warnings.iter().any(|w| w.contains("placed under")),
+            "expected warning noting fallback pool placement, got {warnings:?}"
+        );
     }
 }

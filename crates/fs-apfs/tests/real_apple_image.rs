@@ -467,13 +467,16 @@ fn real_apple_image_through_bib_fs_driver() {
     assert_eq!(fs.info().label.as_deref(), Some(m.volume.as_str()));
     assert!(!fs.history_points().unwrap().is_empty());
 
-    let mut entries = Vec::new();
+    let mut by_id: BTreeMap<u64, bib_fs::FsEntry> = BTreeMap::new();
     fs.scan(&ScanOptions::new(ScanMode::DeepMetadata), &mut |ev| {
         if let ScanEvent::EntriesBatch(b) = ev {
-            entries.extend(b);
+            for e in b {
+                by_id.insert(e.id, e);
+            }
         }
     })
     .unwrap();
+    let entries: Vec<bib_fs::FsEntry> = by_id.into_values().collect();
     let problems = bib_fs::conformance::check_entries(&entries);
     assert!(problems.is_empty(), "{problems:#?}");
     let by_path: std::collections::HashMap<_, _> =
@@ -547,18 +550,24 @@ struct DeepScan {
 
 fn scan_all(fs: &dyn bib_fs::MountedFs, mode: bib_fs::ScanMode) -> DeepScan {
     use bib_fs::ScanEvent;
+    let mut by_id: BTreeMap<u64, bib_fs::FsEntry> = BTreeMap::new();
     let mut s = DeepScan {
         entries: Vec::new(),
         warnings: Vec::new(),
         history: Vec::new(),
     };
     fs.scan(&bib_fs::ScanOptions::new(mode), &mut |ev| match ev {
-        ScanEvent::EntriesBatch(b) => s.entries.extend(b),
+        ScanEvent::EntriesBatch(b) => {
+            for e in b {
+                by_id.insert(e.id, e);
+            }
+        }
         ScanEvent::Warning(w) => s.warnings.push(w),
         ScanEvent::HistoryPoints(h) => s.history = h,
         _ => {}
     })
     .unwrap();
+    s.entries = by_id.into_values().collect();
     let problems = bib_fs::conformance::check_entries(&s.entries);
     assert!(problems.is_empty(), "{problems:#?}");
     s
