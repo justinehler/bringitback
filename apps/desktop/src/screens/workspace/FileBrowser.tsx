@@ -1,10 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
-import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, EyeOff, FilterX, Play, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, EyeOff, FilterX, Pause, Play, RefreshCw, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { bridge, type EntrySource, type FsEntry } from "@/api/bridge";
 import { Button, Checkbox, HealthBadge, ProgressBar, Spinner, Switch, cx, hasOpenModal } from "@/components/ui";
 import { EntryIcon, Thumb } from "@/components/common";
 import { formatBytes, formatClock, formatCount, formatDate } from "@/lib/format";
 import { modKey } from "@/lib/platform";
+import {
+  AUTO_FREEZE_SCROLL_PX,
+  MAX_SCROLL_H,
+  captureScrollAnchor,
+  resolveAnchorScrollTop,
+  scrollTopToVirtualTop,
+  virtualTopToScrollTop,
+} from "@/lib/scrollAnchor";
 import {
   displayPath,
   filtersActive,
@@ -14,11 +22,12 @@ import {
   useAvailableExtensions,
   useDuplicateIndex,
   useFolderSelection,
-  useListing,
+  useFrozenListing,
   useSelectionSummary,
+  viewKeyOf,
   type ListingResult,
 } from "@/state/derived";
-import { BUILTIN_PRESETS, DEFAULT_FILTERS, presetMatches, useApp, type DateRangeFilter, type FilterPreset, type SizeFilter, type SortKey, type TypeFilter } from "@/state/store";
+import { BUILTIN_PRESETS, DEFAULT_FILTERS, presetMatches, useApp, type DateRangeFilter, type FilterPreset, type Filters, type SizeFilter, type SortKey, type TypeFilter } from "@/state/store";
 import { CheckpointBar } from "./CheckpointBar";
 
 export function sourceLabel(s: EntrySource): string {
@@ -85,7 +94,7 @@ const TYPE_LABEL: Record<Exclude<TypeFilter, "all">, string> = {
 };
 
 export function FileBrowser() {
-  const listing = useListing();
+  const { listing, frozen, pendingNewCount } = useFrozenListing();
   const layout = useApp((s) => s.layout);
   const view = useApp((s) => s.view);
   const session = useApp((s) => s.session)!;
@@ -93,7 +102,7 @@ export function FileBrowser() {
 
   return (
     <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label="Files">
-      <UnifiedBrowserBar />
+      <UnifiedBrowserBar frozen={frozen} pendingNewCount={pendingNewCount} />
       <DuplicateBanner />
       {showCheckpointBar && <CheckpointBar />}
       {listing.items.length === 0 ? <EmptyState listing={listing} /> : layout === "list" ? <ListView listing={listing} /> : <GridView listing={listing} />}
@@ -102,9 +111,87 @@ export function FileBrowser() {
   );
 }
 
-function UnifiedBrowserBar() {
+function ScanFreezeControls({ frozen, pendingNewCount }: { frozen: boolean; pendingNewCount: number }) {
+  const pauseListing = useApp((s) => s.pauseListing);
+  const resumeListing = useApp((s) => s.resumeListing);
+  const refreshFrozenListing = useApp((s) => s.refreshFrozenListing);
+
+  if (!frozen) {
+    return (
+      <button
+        type="button"
+        onClick={pauseListing}
+        title="List is updating live — click to pause updates while browsing"
+        aria-label="Pause live list updates"
+        className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border border-line bg-sunken px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-line-strong hover:text-fg"
+      >
+        <span className="anim-pulse size-1.5 shrink-0 rounded-full bg-intact" aria-hidden />
+        <span>Live</span>
+        <Pause size={10} className="text-subtle" />
+      </button>
+    );
+  }
+
+  if (pendingNewCount > 0) {
+    return (
+      <div
+        role="group"
+        aria-label="List updates paused"
+        className="inline-flex h-7 shrink-0 items-center overflow-hidden rounded-[7px] border border-accent/45 bg-accent-soft text-[11.5px]"
+      >
+        <button
+          type="button"
+          onClick={refreshFrozenListing}
+          title="Load newly discovered files into the list while keeping your scroll position"
+          className="inline-flex h-full items-center gap-1.5 px-2 font-medium text-fg transition-colors hover:bg-accent/15"
+        >
+          <RefreshCw size={11} className="shrink-0 text-accent" />
+          <span className="tnum">+{formatCount(pendingNewCount)} new</span>
+          <span className="text-subtle">·</span>
+          <span className="text-accent">Refresh</span>
+        </button>
+        <div className="h-3.5 w-px bg-accent/25" />
+        <button
+          type="button"
+          onClick={resumeListing}
+          title="Resume live list updates"
+          className="inline-flex h-full items-center gap-1 px-2 text-muted transition-colors hover:bg-accent/15 hover:text-fg"
+        >
+          <Play size={10} fill="currentColor" />
+          <span>Live</span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="group"
+      aria-label="List updates paused"
+      className="inline-flex h-7 shrink-0 items-center overflow-hidden rounded-[7px] border border-line-strong bg-sunken text-[11.5px]"
+    >
+      <span className="inline-flex items-center gap-1.5 px-2 text-muted">
+        <Pause size={10} className="shrink-0 text-subtle" />
+        <span>List paused</span>
+      </span>
+      <div className="h-3.5 w-px bg-line" />
+      <button
+        type="button"
+        onClick={resumeListing}
+        title="Resume live list updates"
+        className="inline-flex h-full items-center gap-1 px-2 font-medium text-accent transition-colors hover:bg-hover"
+      >
+        <span>Resume live</span>
+      </button>
+    </div>
+  );
+}
+
+function UnifiedBrowserBar({ frozen, pendingNewCount }: { frozen: boolean; pendingNewCount: number }) {
   const filters = useApp((s) => s.filters);
   const setFilters = useApp((s) => s.setFilters);
+  const autoFreezeListing = useApp((s) => s.autoFreezeListing);
+  const sessionState = useApp((s) => s.session?.state ?? null);
   const view = useApp((s) => s.view);
   const exts = useAvailableExtensions();
   const active = filtersActive(filters);
@@ -145,8 +232,9 @@ function UnifiedBrowserBar() {
 
   return (
     <div className="flex min-h-[42px] shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line px-3 py-1.5">
-      <div className="mr-auto min-w-[110px]">
+      <div className="mr-auto flex min-w-[110px] items-center gap-2">
         <Breadcrumb />
+        {sessionState === "running" && <ScanFreezeControls frozen={frozen} pendingNewCount={pendingNewCount} />}
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">
@@ -155,7 +243,10 @@ function UnifiedBrowserBar() {
           <input
             ref={inputRef}
             value={draftText}
-            onChange={(e) => setDraftText(e.target.value)}
+            onChange={(e) => {
+              setDraftText(e.target.value);
+              if (e.target.value.trim()) autoFreezeListing();
+            }}
             onKeyDown={(e) => e.key === "Escape" && (setDraftText(""), setFilters({ text: "" }), e.currentTarget.blur())}
             placeholder="Search files…"
             aria-label="Search files"
@@ -672,11 +763,59 @@ function useRowInteractions(items: FsEntry[]) {
 /* -------------------------------- list view ------------------------------ */
 
 const ROW_H = 31;
-/** Stay well below WebKit/Blink's ~16.7M px CSS element height limit when listing 1M+ files. */
-const MAX_SCROLL_H = 10_000_000;
 // Show Modified early (@[580px]) and Found via on wider panes (@[840px])
 const COLS =
   "grid-cols-[28px_minmax(0,1fr)_96px_78px] @[580px]:grid-cols-[28px_minmax(180px,1fr)_96px_80px_106px] @[840px]:grid-cols-[28px_minmax(200px,1fr)_102px_84px_112px_138px]";
+
+interface ListingQuery {
+  viewKey: string;
+  folderId: string | null;
+  filters: Filters;
+  sortKey: SortKey;
+  sortDir: 1 | -1;
+}
+
+function sameListingQuery(a: ListingQuery, b: ListingQuery): boolean {
+  return (
+    a.viewKey === b.viewKey &&
+    a.folderId === b.folderId &&
+    a.filters === b.filters &&
+    a.sortKey === b.sortKey &&
+    a.sortDir === b.sortDir
+  );
+}
+
+/** Tracks programmatic `scrollTop` assignments so they are never mistaken for user scrolls. */
+function useProgrammaticScrollGuard() {
+  const targetRef = useRef<number | null>(null);
+  const untilRef = useRef(0);
+
+  const setScrollTop = useCallback((el: HTMLDivElement, nextTop: number) => {
+    const before = el.scrollTop;
+    if (Math.abs(before - nextTop) < 0.5) return;
+    el.scrollTop = nextTop;
+    const after = el.scrollTop;
+    if (Math.abs(after - before) < 0.5) return;
+    targetRef.current = after;
+    untilRef.current = performance.now() + 100;
+  }, []);
+
+  const isProgrammatic = useCallback((curTop: number) => {
+    const target = targetRef.current;
+    if (target === null) return false;
+    if (Math.abs(curTop - target) <= 2) {
+      targetRef.current = null;
+      return true;
+    }
+    if (performance.now() > untilRef.current) {
+      targetRef.current = null;
+      return false;
+    }
+    return false;
+  }, []);
+
+  return { setScrollTop, isProgrammatic };
+}
 
 function ListView({ listing }: { listing: ListingResult }) {
   const { items } = listing;
@@ -685,6 +824,7 @@ function ListView({ listing }: { listing: ListingResult }) {
   const view = useApp((s) => s.view);
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
+  const autoFreezeListing = useApp((s) => s.autoFreezeListing);
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const entries = useApp((s) => s.entries);
@@ -694,18 +834,18 @@ function ListView({ listing }: { listing: ListingResult }) {
   const copiesOf = fold ? dup.copies : null;
   const scrollRef = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
+  const { setScrollTop, isProgrammatic } = useProgrammaticScrollGuard();
   const [range, setRange] = useState({ start: 0, end: 80, offset: 0 });
 
   const virtualH = items.length * ROW_H;
   const canvasH = Math.min(virtualH, MAX_SCROLL_H);
+  const viewKey = viewKeyOf(view);
 
   const measure = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     const overscan = 30;
-    const maxScroll = Math.max(0, canvasH - el.clientHeight);
-    const maxVirtual = Math.max(0, virtualH - el.clientHeight);
-    const virtualTop = maxScroll > 0 && virtualH > MAX_SCROLL_H ? (el.scrollTop / maxScroll) * maxVirtual : el.scrollTop;
+    const virtualTop = scrollTopToVirtualTop(el.scrollTop, canvasH, virtualH, el.clientHeight);
     const start = Math.max(0, Math.floor(virtualTop / ROW_H) - overscan);
     const end = Math.min(items.length, Math.ceil((virtualTop + el.clientHeight) / ROW_H) + overscan);
     // Offset converts virtual row coordinates back into canvas coordinates around el.scrollTop.
@@ -714,12 +854,16 @@ function ListView({ listing }: { listing: ListingResult }) {
   }, [items.length, canvasH, virtualH]);
 
   const onScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (el && !isProgrammatic(el.scrollTop) && el.scrollTop > AUTO_FREEZE_SCROLL_PX) {
+      autoFreezeListing();
+    }
     if (rafRef.current !== null) return;
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null;
       measure();
     });
-  }, [measure]);
+  }, [measure, isProgrammatic, autoFreezeListing]);
 
   useEffect(() => {
     return () => {
@@ -727,11 +871,36 @@ function ListView({ listing }: { listing: ListingResult }) {
     };
   }, []);
 
-  useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = 0;
-  }, [view, folderId, filters, sort]);
+  const committedRef = useRef<{ query: ListingQuery; items: FsEntry[]; canvasH: number; virtualH: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const query: ListingQuery = { viewKey, folderId, filters, sortKey: sort.key, sortDir: sort.dir };
+    const prev = committedRef.current;
+    if (el && prev) {
+      if (!sameListingQuery(prev.query, query)) {
+        setScrollTop(el, 0);
+      } else if (prev.items !== items && el.scrollTop > 0) {
+        const anchor = captureScrollAnchor(prev.items, el.scrollTop, {
+          canvasH: prev.canvasH,
+          virtualH: prev.virtualH,
+          clientHeight: el.clientHeight,
+          rowStep: ROW_H,
+          cols: 1,
+        });
+        const nextTop = resolveAnchorScrollTop(anchor, items, {
+          canvasH,
+          virtualH,
+          clientHeight: el.clientHeight,
+          rowStep: ROW_H,
+          cols: 1,
+        });
+        if (nextTop !== null) setScrollTop(el, nextTop);
+      }
+    }
+    committedRef.current = { query, items, canvasH, virtualH };
+    measure();
+  }, [viewKey, folderId, filters, sort.key, sort.dir, items, canvasH, virtualH, setScrollTop, measure]);
 
-  useLayoutEffect(measure, [measure]);
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -740,21 +909,22 @@ function ListView({ listing }: { listing: ListingResult }) {
     return () => ro.disconnect();
   }, [measure]);
 
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
+  // Only scroll `focusedId` into view when `focusedId` itself changes (not when `canvasH`/`virtualH` grow).
+  const focusMetricsRef = useRef({ items, canvasH, virtualH });
+  focusMetricsRef.current = { items, canvasH, virtualH };
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !focusedId) return;
-    const idx = itemsRef.current.findIndex((x) => x.id === focusedId);
+    const { items: curItems, canvasH: cH, virtualH: vH } = focusMetricsRef.current;
+    const idx = curItems.findIndex((x) => x.id === focusedId);
     if (idx < 0) return;
-    const maxScroll = Math.max(0, canvasH - el.clientHeight);
-    const maxVirtual = Math.max(0, virtualH - el.clientHeight);
-    const toScroll = (vTop: number) => (maxVirtual > 0 && virtualH > MAX_SCROLL_H ? (vTop / maxVirtual) * maxScroll : vTop);
-    const curVTop = maxScroll > 0 && virtualH > MAX_SCROLL_H ? (el.scrollTop / maxScroll) * maxVirtual : el.scrollTop;
+    const curVTop = scrollTopToVirtualTop(el.scrollTop, cH, vH, el.clientHeight);
     const top = idx * ROW_H;
-    if (top < curVTop) el.scrollTop = toScroll(top);
-    else if (top + ROW_H > curVTop + el.clientHeight) el.scrollTop = toScroll(top + ROW_H - el.clientHeight);
-  }, [focusedId, canvasH, virtualH]);
+    if (top < curVTop) setScrollTop(el, virtualTopToScrollTop(top, cH, vH, el.clientHeight));
+    else if (top + ROW_H > curVTop + el.clientHeight) {
+      setScrollTop(el, virtualTopToScrollTop(top + ROW_H - el.clientHeight, cH, vH, el.clientHeight));
+    }
+  }, [focusedId, setScrollTop]);
 
   // O(1) when nothing is selected; avoid allocating an N-element array on every scan batch.
   const { allSelected, someSelected } = useMemo(() => {
@@ -877,9 +1047,26 @@ const GRID_GAP = 12;
 const GRID_PAD = 12;
 const GRID_FOOTER_H = 44;
 
+function computeGridMetrics(clientWidth: number, itemCount: number) {
+  const innerW = Math.max(152, clientWidth - GRID_PAD * 2);
+  const cols = Math.max(1, Math.floor((innerW + GRID_GAP) / (152 + GRID_GAP)));
+  const tileW = (innerW - GRID_GAP * (cols - 1)) / cols;
+  const rowH = Math.round(tileW * 0.75 + GRID_FOOTER_H);
+  const rowStep = rowH + GRID_GAP;
+  const rows = Math.ceil(itemCount / cols);
+  const virtualH = rows > 0 ? rows * rowStep - GRID_GAP : 0;
+  const canvasH = Math.min(virtualH, MAX_SCROLL_H);
+  return { cols, rowH, rowStep, rows, virtualH, canvasH };
+}
+
 function GridView({ listing }: { listing: ListingResult }) {
   const { items } = listing;
   const session = useApp((s) => s.session)!;
+  const view = useApp((s) => s.view);
+  const folderId = useApp((s) => s.folderId);
+  const filters = useApp((s) => s.filters);
+  const sort = useApp((s) => s.sort);
+  const autoFreezeListing = useApp((s) => s.autoFreezeListing);
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const recoveredIds = useApp((s) => s.recoveredIds);
@@ -888,6 +1075,7 @@ function GridView({ listing }: { listing: ListingResult }) {
   const copiesOf = fold ? dup.copies : null;
   const ref = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
+  const { setScrollTop, isProgrammatic } = useProgrammaticScrollGuard();
   const [layout, setLayout] = useState({ cols: 4, rowH: 180 });
   const [range, setRange] = useState({ startRow: 0, endRow: 10, offset: 0 });
 
@@ -895,36 +1083,47 @@ function GridView({ listing }: { listing: ListingResult }) {
   const rowStep = layout.rowH + GRID_GAP;
   const virtualH = rowCount > 0 ? rowCount * rowStep - GRID_GAP : 0;
   const canvasH = Math.min(virtualH, MAX_SCROLL_H);
+  const viewKey = viewKeyOf(view);
+
+  const committedRef = useRef<{
+    query: ListingQuery;
+    items: FsEntry[];
+    cols: number;
+    rowStep: number;
+    virtualH: number;
+    canvasH: number;
+  } | null>(null);
 
   const measure = useCallback(() => {
     const el = ref.current;
     if (!el) return;
-    const innerW = Math.max(152, el.clientWidth - GRID_PAD * 2);
-    const cols = Math.max(1, Math.floor((innerW + GRID_GAP) / (152 + GRID_GAP)));
-    const tileW = (innerW - GRID_GAP * (cols - 1)) / cols;
-    const rowH = Math.round(tileW * 0.75 + GRID_FOOTER_H);
-    const step = rowH + GRID_GAP;
-    const rows = Math.ceil(items.length / cols);
-    const vH = rows > 0 ? rows * step - GRID_GAP : 0;
-    const cH = Math.min(vH, MAX_SCROLL_H);
-    const maxScroll = Math.max(0, cH - el.clientHeight);
-    const maxVirtual = Math.max(0, vH - el.clientHeight);
-    const vTop = maxScroll > 0 && vH > MAX_SCROLL_H ? (el.scrollTop / maxScroll) * maxVirtual : el.scrollTop;
+    const m = computeGridMetrics(el.clientWidth, items.length);
+    const vTop = scrollTopToVirtualTop(el.scrollTop, m.canvasH, m.virtualH, el.clientHeight);
     const overscan = 3;
-    const startRow = Math.max(0, Math.floor(vTop / step) - overscan);
-    const endRow = Math.min(rows, Math.ceil((vTop + el.clientHeight) / step) + overscan);
+    const startRow = Math.max(0, Math.floor(vTop / m.rowStep) - overscan);
+    const endRow = Math.min(m.rows, Math.ceil((vTop + el.clientHeight) / m.rowStep) + overscan);
     const offset = el.scrollTop - vTop;
-    setLayout((prev) => (prev.cols === cols && prev.rowH === rowH ? prev : { cols, rowH }));
+    if (committedRef.current) {
+      committedRef.current.cols = m.cols;
+      committedRef.current.rowStep = m.rowStep;
+      committedRef.current.virtualH = m.virtualH;
+      committedRef.current.canvasH = m.canvasH;
+    }
+    setLayout((prev) => (prev.cols === m.cols && prev.rowH === m.rowH ? prev : { cols: m.cols, rowH: m.rowH }));
     setRange((prev) => (prev.startRow === startRow && prev.endRow === endRow && Math.abs(prev.offset - offset) < 0.5 ? prev : { startRow, endRow, offset }));
   }, [items.length]);
 
   const onScroll = useCallback(() => {
+    const el = ref.current;
+    if (el && !isProgrammatic(el.scrollTop) && el.scrollTop > AUTO_FREEZE_SCROLL_PX) {
+      autoFreezeListing();
+    }
     if (rafRef.current !== null) return;
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null;
       measure();
     });
-  }, [measure]);
+  }, [measure, isProgrammatic, autoFreezeListing]);
 
   useEffect(() => {
     return () => {
@@ -932,7 +1131,43 @@ function GridView({ listing }: { listing: ListingResult }) {
     };
   }, []);
 
-  useLayoutEffect(measure, [measure]);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const query: ListingQuery = { viewKey, folderId, filters, sortKey: sort.key, sortDir: sort.dir };
+    const prev = committedRef.current;
+    const nextM = el ? computeGridMetrics(el.clientWidth, items.length) : { cols: layout.cols, rowH: layout.rowH, rowStep, rows: rowCount, virtualH, canvasH };
+    if (el && prev) {
+      if (!sameListingQuery(prev.query, query)) {
+        setScrollTop(el, 0);
+      } else if (prev.items !== items && el.scrollTop > 0) {
+        const anchor = captureScrollAnchor(prev.items, el.scrollTop, {
+          canvasH: prev.canvasH,
+          virtualH: prev.virtualH,
+          clientHeight: el.clientHeight,
+          rowStep: prev.rowStep,
+          cols: prev.cols,
+        });
+        const nextTop = resolveAnchorScrollTop(anchor, items, {
+          canvasH: nextM.canvasH,
+          virtualH: nextM.virtualH,
+          clientHeight: el.clientHeight,
+          rowStep: nextM.rowStep,
+          cols: nextM.cols,
+        });
+        if (nextTop !== null) setScrollTop(el, nextTop);
+      }
+    }
+    committedRef.current = {
+      query,
+      items,
+      cols: nextM.cols,
+      rowStep: nextM.rowStep,
+      virtualH: nextM.virtualH,
+      canvasH: nextM.canvasH,
+    };
+    measure();
+  }, [viewKey, folderId, filters, sort.key, sort.dir, items, setScrollTop, measure]);
+
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -940,15 +1175,6 @@ function GridView({ listing }: { listing: ListingResult }) {
     ro.observe(el);
     return () => ro.disconnect();
   }, [measure]);
-
-  const view = useApp((s) => s.view);
-  const folderId = useApp((s) => s.folderId);
-  const filters = useApp((s) => s.filters);
-  const sort = useApp((s) => s.sort);
-
-  useEffect(() => {
-    if (ref.current) ref.current.scrollTop = 0;
-  }, [view, folderId, filters, sort]);
 
   const visibleRows: number[] = [];
   for (let r = range.startRow; r < range.endRow; r++) visibleRows.push(r);
@@ -1014,7 +1240,7 @@ function GridView({ listing }: { listing: ListingResult }) {
                         </div>
                       )}
                       {e.preview === "video" && e.durationSec !== undefined && (
-                        <div className="absolute right-1.5 bottom-1.5 flex items-center gap-1 rounded-[4px] bg-black/60 px-1.5 py-0.5 font-mono text-[10.5px] text-white">
+                        <div className="absolute right-1.5 bottom-1.5 flex items-center gap-1 rounded-[4px] bg-black/65 px-1.5 py-0.5 font-mono text-[10.5px] text-white backdrop-blur-[2px]">
                           <Play size={9} fill="currentColor" />
                           {formatClock(e.durationSec)}
                         </div>

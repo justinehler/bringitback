@@ -11,8 +11,10 @@ import {
   type ScanSession,
   type Unsubscribe,
 } from "@/api/bridge";
+import { clearVideoThumbCache } from "@/lib/videoThumb";
 
 export type ThemePref = "system" | "light" | "dark";
+export type ListingFreezeMode = "live" | "auto" | "manual";
 
 export type SmartView =
   | { kind: "all" }
@@ -156,6 +158,10 @@ interface State {
   folderBytes: Map<string, number>;
   rev: number;
   switchingCheckpoint: boolean;
+  /** Mid-scan listing freeze mode: live updates, auto-frozen on interaction, or manually paused. */
+  listingFreeze: ListingFreezeMode;
+  /** Bumped on explicit Refresh while frozen so the snapshot updates without resuming live mode. */
+  listingRefreshSeq: number;
 
   view: SmartView | null;
   folderId: string | null;
@@ -207,6 +213,10 @@ interface Actions {
   setCheckpoint(xid: number | null): Promise<void>;
   setView(v: SmartView): void;
   openFolder(id: string | null): void;
+  autoFreezeListing(): void;
+  pauseListing(): void;
+  resumeListing(): void;
+  refreshFrozenListing(): void;
   setFilters(f: Partial<Filters>): void;
   setSort(k: SortKey): void;
   setLayout(l: "list" | "grid"): void;
@@ -253,6 +263,19 @@ export const DEFAULT_FILTERS: Filters = {
   text: "",
   hideSystemFiles: false,
 };
+
+function hasActiveFilters(f: Filters): boolean {
+  return (
+    f.deletedOnly ||
+    f.hideOverwritten ||
+    f.hideSystemFiles ||
+    f.dateRange !== "all" ||
+    f.sizeRange !== "all" ||
+    f.typeFilter !== "all" ||
+    f.ext !== "all" ||
+    f.text.trim() !== ""
+  );
+}
 
 /** One-click presets. None is applied automatically. */
 export const BUILTIN_PRESETS: FilterPreset[] = [
@@ -578,7 +601,10 @@ export const useApp = create<State & Actions>((set, get) => {
     if (!cur) return;
     if (ev.type === "progress") {
       if (ev.session.id !== cur.id) return;
-      set({ session: ev.session });
+      set((s) => ({
+        session: ev.session,
+        listingFreeze: ev.session.state !== "running" ? "live" : s.listingFreeze,
+      }));
       if (get().mode === "tauri") {
         const expected = ev.session.counts.found + ev.session.counts.folders;
         const settled = ev.session.state !== "running" && cur.state === "running";
@@ -674,6 +700,8 @@ export const useApp = create<State & Actions>((set, get) => {
     folderBytes: new Map(),
     rev: 0,
     switchingCheckpoint: false,
+    listingFreeze: "live",
+    listingRefreshSeq: 0,
     view: { kind: "all" },
     folderId: null,
     filters: DEFAULT_FILTERS,
@@ -767,11 +795,14 @@ export const useApp = create<State & Actions>((set, get) => {
       pulling = false;
       pullAgain = false;
       clearIndexes();
+      clearVideoThumbCache();
       set({
         session: s,
         screen: "workspace",
         rev: 0,
         switchingCheckpoint: false,
+        listingFreeze: "live",
+        listingRefreshSeq: 0,
         view: { kind: "all" },
         folderId: null,
         filters: DEFAULT_FILTERS,
@@ -814,6 +845,7 @@ export const useApp = create<State & Actions>((set, get) => {
       unsubscribeScan?.();
       unsubscribeScan = null;
       clearIndexes();
+      clearVideoThumbCache(s?.id);
       set({
         session: null,
         screen: "home",
@@ -821,6 +853,8 @@ export const useApp = create<State & Actions>((set, get) => {
         focusedId: null,
         rev: 0,
         switchingCheckpoint: false,
+        listingFreeze: "live",
+        listingRefreshSeq: 0,
         detailOpen: false,
         recoveryOpen: false,
         recoveryIds: null,
@@ -854,8 +888,19 @@ export const useApp = create<State & Actions>((set, get) => {
           if (epoch !== sessionEpoch) return;
           index(all, true, true);
         }
+        clearVideoThumbCache(s.id);
         const { recoveredIds } = get();
-        set({ session: next, selection: new Set(), focusedId: null, folderId: null, view: { kind: "all" }, ...resetSessionTools(), recoveredIds });
+        set({
+          session: next,
+          selection: new Set(),
+          focusedId: null,
+          folderId: null,
+          view: { kind: "all" },
+          listingFreeze: "live",
+          listingRefreshSeq: 0,
+          ...resetSessionTools(),
+          recoveredIds,
+        });
       } catch (err) {
         if (epoch === sessionEpoch) handleActionError(err);
       } finally {
@@ -864,13 +909,37 @@ export const useApp = create<State & Actions>((set, get) => {
     },
 
     setView(view) {
-      set({ view, folderId: null });
+      set((s) => ({
+        view,
+        folderId: null,
+        listingFreeze: s.listingFreeze === "manual" ? "manual" : "live",
+      }));
     },
     openFolder(id) {
-      set({ folderId: id, view: id === null ? { kind: "all" } : null });
+      set((s) => ({
+        folderId: id,
+        view: id === null ? { kind: "all" } : null,
+        listingFreeze: s.listingFreeze === "manual" ? "manual" : "live",
+      }));
+    },
+    autoFreezeListing() {
+      set((s) => (s.session?.state === "running" && s.listingFreeze === "live" ? { listingFreeze: "auto" } : {}));
+    },
+    pauseListing() {
+      set((s) => (s.session?.state === "running" ? { listingFreeze: "manual" } : {}));
+    },
+    resumeListing() {
+      set((s) => (s.listingFreeze !== "live" ? { listingFreeze: "live" } : {}));
+    },
+    refreshFrozenListing() {
+      set((s) => ({ listingRefreshSeq: s.listingRefreshSeq + 1 }));
     },
     setFilters(f) {
-      set((s) => ({ filters: { ...s.filters, ...f } }));
+      set((s) => {
+        const next = { ...s.filters, ...f };
+        const shouldAutoFreeze = s.session?.state === "running" && s.listingFreeze === "live" && hasActiveFilters(next);
+        return shouldAutoFreeze ? { filters: next, listingFreeze: "auto" } : { filters: next };
+      });
     },
     setSort(key) {
       set((s) => ({ sort: { key, dir: s.sort.key === key ? (s.sort.dir === 1 ? -1 : 1) : key === "name" || key === "source" ? 1 : -1 } }));
@@ -879,7 +948,14 @@ export const useApp = create<State & Actions>((set, get) => {
       set({ layout });
     },
     focus(id) {
-      set((s) => ({ focusedId: id, detailOpen: id !== null ? true : s.detailOpen }));
+      set((s) => {
+        const shouldAutoFreeze = id !== null && s.session?.state === "running" && s.listingFreeze === "live";
+        return {
+          focusedId: id,
+          detailOpen: id !== null ? true : s.detailOpen,
+          ...(shouldAutoFreeze ? { listingFreeze: "auto" as const } : {}),
+        };
+      });
     },
     toggleSelect(ids, on) {
       set((s) => {
@@ -888,7 +964,8 @@ export const useApp = create<State & Actions>((set, get) => {
           if (on) next.add(id);
           else next.delete(id);
         }
-        return { selection: next };
+        const shouldAutoFreeze = ids.length > 0 && s.session?.state === "running" && s.listingFreeze === "live";
+        return shouldAutoFreeze ? { selection: next, listingFreeze: "auto" } : { selection: next };
       });
     },
     clearSelection() {
@@ -954,7 +1031,11 @@ export const useApp = create<State & Actions>((set, get) => {
     },
 
     applyFilterPreset(p) {
-      set((s) => ({ filters: presetFilters(p, s.filters) }));
+      set((s) => {
+        const next = presetFilters(p, s.filters);
+        const shouldAutoFreeze = s.session?.state === "running" && s.listingFreeze === "live" && hasActiveFilters(next);
+        return shouldAutoFreeze ? { filters: next, listingFreeze: "auto" } : { filters: next };
+      });
     },
     saveFilterPreset(name) {
       const trimmed = name.trim().slice(0, 80);

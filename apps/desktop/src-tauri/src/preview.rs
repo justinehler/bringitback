@@ -5,11 +5,13 @@
 //! URL shape (the UI builds them with `convertFileSrc`, which percent-encodes the path):
 //!   bib-preview://localhost/file/<session>/<entry>          full content, `Range` supported
 //!   bib-preview://localhost/thumb/<session>/<entry>?size=N  grid thumbnail
+//!   bib-preview://localhost/thumb-media/<session>/<entry>   low-priority ranged video stream for frame extraction
 //! On Windows/Android the same paths are served from http://bib-preview.localhost/.
 //!
 //! [`serve`] is plain Rust (tested without a webview); [`handle`] adapts it to Tauri.
 
-use crate::backend::Backend;
+use crate::backend::{Backend, StreamInfo};
+use crate::error::BridgeResult;
 use crate::models::PreviewKind;
 
 pub const SCHEME: &str = "bib-preview";
@@ -17,6 +19,9 @@ pub const SCHEME: &str = "bib-preview";
 /// Largest body of one response. Media elements and pdf.js ask for ranges and follow
 /// up for the rest.
 pub const MAX_CHUNK: u64 = 8 << 20;
+/// Largest body of one video-thumbnail media response, keeping `<video>` frame
+/// extraction bounded to small ranged reads (`moov` + first keyframe).
+pub const MAX_THUMB_MEDIA_CHUNK: u64 = 2 << 20;
 /// Files up to this size are sent whole when no `Range` is given.
 pub const MAX_WHOLE: u64 = 64 << 20;
 /// Largest image streamed directly as a grid thumbnail without blowing up webview RAM.
@@ -32,6 +37,10 @@ pub enum PreviewRoute {
         session: String,
         entry: String,
         size: u32,
+    },
+    ThumbMedia {
+        session: String,
+        entry: String,
     },
 }
 
@@ -63,7 +72,7 @@ fn valid_id(s: &str) -> bool {
 }
 
 /// Parses the request path (percent-encoded as a whole by `convertFileSrc`, so the
-/// query may arrive inside the path). Only the two known shapes are accepted; anything
+/// query may arrive inside the path). Only the known shapes are accepted; anything
 /// else (including `..` segments) is rejected.
 pub fn route(path: &str, query: Option<&str>) -> Option<PreviewRoute> {
     let decoded = percent_decode(path.trim_start_matches('/'))?;
@@ -94,8 +103,19 @@ pub fn route(path: &str, query: Option<&str>) -> Option<PreviewRoute> {
                 size,
             })
         }
+        "thumb-media" => Some(PreviewRoute::ThumbMedia { session, entry }),
         _ => None,
     }
+}
+
+/// `true` when a preview request should run on the bounded low-priority thumbnail lane
+/// (`execute_low_bounded`) so grid tile bursts never preempt full `/file/...` previews.
+pub fn is_low_priority_request(method: &str, path: &str, query: Option<&str>) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        && matches!(
+            route(path, query),
+            Some(PreviewRoute::Thumb { .. } | PreviewRoute::ThumbMedia { .. })
+        )
 }
 
 /// A parsed `Range: bytes=...` header against a body of `size` bytes.
@@ -221,12 +241,77 @@ pub fn thumb_too_large(info: &crate::backend::StreamInfo) -> bool {
     !info.is_raw_image && info.preview != PreviewKind::Video && info.size > MAX_THUMB
 }
 
+type TranscodedPreview = (&'static str, Vec<u8>, u32, u32);
+
+/// Internal storage adapter so [`serve_unguarded`] can be unit-tested without mounting
+/// a real disk image.
+trait PreviewStore {
+    fn stream_info(&self, session: &str, entry: &str) -> BridgeResult<StreamInfo>;
+    fn read_raw_preview_jpeg_priority(
+        &self,
+        session: &str,
+        entry: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<Vec<u8>>>;
+    fn read_transcoded_preview_priority(
+        &self,
+        session: &str,
+        entry: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<TranscodedPreview>>;
+    fn read_entry_priority(
+        &self,
+        session: &str,
+        entry: &str,
+        offset: u64,
+        len: usize,
+        thumb: bool,
+        entry_size: u64,
+    ) -> BridgeResult<Vec<u8>>;
+}
+
+impl PreviewStore for Backend {
+    fn stream_info(&self, session: &str, entry: &str) -> BridgeResult<StreamInfo> {
+        Backend::stream_info(self, session, entry)
+    }
+
+    fn read_raw_preview_jpeg_priority(
+        &self,
+        session: &str,
+        entry: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<Vec<u8>>> {
+        Backend::read_raw_preview_jpeg_priority(self, session, entry, thumb)
+    }
+
+    fn read_transcoded_preview_priority(
+        &self,
+        session: &str,
+        entry: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<TranscodedPreview>> {
+        Backend::read_transcoded_preview_priority(self, session, entry, thumb)
+    }
+
+    fn read_entry_priority(
+        &self,
+        session: &str,
+        entry: &str,
+        offset: u64,
+        len: usize,
+        thumb: bool,
+        entry_size: u64,
+    ) -> BridgeResult<Vec<u8>> {
+        Backend::read_entry_priority(self, session, entry, offset, len, thumb, entry_size)
+    }
+}
+
 /// Answers one protocol request (a panic while answering becomes a 500).
 pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
     guarded(|| serve_unguarded(backend, req))
 }
 
-fn serve_unguarded(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
+fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> PreviewResponse {
     if req.method.eq_ignore_ascii_case("OPTIONS") {
         let mut headers = base_headers();
         headers.push(("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into()));
@@ -245,94 +330,107 @@ fn serve_unguarded(backend: &Backend, req: PreviewRequest<'_>) -> PreviewRespons
     let Some(route) = route(req.path, req.query) else {
         return text(404, "Unknown preview path");
     };
-    let (session, entry, thumb) = match &route {
-        PreviewRoute::File { session, entry } => (session, entry, false),
-        PreviewRoute::Thumb { session, entry, .. } => (session, entry, true),
+    let (session, entry, is_thumb_image, is_thumb_media) = match &route {
+        PreviewRoute::File { session, entry } => (session, entry, false, false),
+        PreviewRoute::Thumb { session, entry, .. } => (session, entry, true, false),
+        PreviewRoute::ThumbMedia { session, entry } => (session, entry, false, true),
     };
+    let low_priority_read = is_thumb_image || is_thumb_media;
     let info = match backend.stream_info(session, entry) {
         Ok(i) => i,
         Err(e) => return text(404, &e.to_string()),
     };
-    // Check the thumbnail budget before anything is read or decoded: a grid of large
-    // TIFF / PSD / EXR / HEIC files must never pull up to TRANSCODE_MAX_SOURCE each
-    // into memory just to draw small tiles.
-    if thumb && thumb_too_large(&info) {
-        return text(404, "Too large for a thumbnail");
-    }
-    if info.is_raw_image {
-        return match backend.read_raw_preview_jpeg_priority(session, entry, thumb) {
-            Ok(Some(jpeg)) => {
-                let mut headers = base_headers();
-                if thumb {
-                    if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
-                        cc.1 = "private, max-age=300".into();
-                    }
-                }
-                headers.push(("Content-Type", "image/jpeg".into()));
-                headers.push(("Content-Length", jpeg.len().to_string()));
-                PreviewResponse {
-                    status: 200,
-                    headers,
-                    body: if head_only { Vec::new() } else { jpeg },
-                }
-            }
-            Ok(None) => text(404, "No embedded preview in this RAW file"),
-            Err(e) => text(404, &e.to_string()),
-        };
-    }
-    if info.transcode {
-        match backend.read_transcoded_preview_priority(session, entry, thumb) {
-            Ok(Some((mime, bytes, _, _))) => {
-                let mut headers = base_headers();
-                if thumb {
-                    if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
-                        cc.1 = "private, max-age=300".into();
-                    }
-                }
-                headers.push(("Content-Type", mime.into()));
-                headers.push(("Content-Length", bytes.len().to_string()));
-                return PreviewResponse {
-                    status: 200,
-                    headers,
-                    body: if head_only { Vec::new() } else { bytes },
-                };
-            }
-            // Not decodable: fall back to the original bytes (WebP/AVIF/HEIC/TIFF render
-            // natively in some webviews).
-            Ok(None) => {}
-            Err(e) => return text(404, &e.to_string()),
+    if is_thumb_media {
+        if info.preview != PreviewKind::Video {
+            return text(404, "Not a video file");
         }
-    }
-    if thumb {
-        match info.preview {
-            // The webview scales the original (size capped above, so giant uncompressed
-            // images never exhaust webview memory when scrolling a photo grid).
-            PreviewKind::Image => {}
-            PreviewKind::Video => {
-                let mut headers = base_headers();
-                if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
-                    cc.1 = "private, max-age=300".into();
+    } else {
+        // Check the thumbnail budget before anything is read or decoded: a grid of large
+        // TIFF / PSD / EXR / HEIC files must never pull up to TRANSCODE_MAX_SOURCE each
+        // into memory just to draw small tiles.
+        if is_thumb_image && thumb_too_large(&info) {
+            return text(404, "Too large for a thumbnail");
+        }
+        if info.is_raw_image {
+            return match backend.read_raw_preview_jpeg_priority(session, entry, is_thumb_image) {
+                Ok(Some(jpeg)) => {
+                    let mut headers = base_headers();
+                    if is_thumb_image {
+                        if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
+                            cc.1 = "private, max-age=300".into();
+                        }
+                    }
+                    headers.push(("Content-Type", "image/jpeg".into()));
+                    headers.push(("Content-Length", jpeg.len().to_string()));
+                    PreviewResponse {
+                        status: 200,
+                        headers,
+                        body: if head_only { Vec::new() } else { jpeg },
+                    }
                 }
-                headers.push(("Content-Type", "image/svg+xml".into()));
-                headers.push(("Content-Length", VIDEO_POSTER.len().to_string()));
-                return PreviewResponse {
-                    status: 200,
-                    headers,
-                    body: if head_only {
-                        Vec::new()
-                    } else {
-                        VIDEO_POSTER.as_bytes().to_vec()
-                    },
-                };
+                Ok(None) => text(404, "No embedded preview in this RAW file"),
+                Err(e) => text(404, &e.to_string()),
+            };
+        }
+        if info.transcode {
+            match backend.read_transcoded_preview_priority(session, entry, is_thumb_image) {
+                Ok(Some((mime, bytes, _, _))) => {
+                    let mut headers = base_headers();
+                    if is_thumb_image {
+                        if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
+                            cc.1 = "private, max-age=300".into();
+                        }
+                    }
+                    headers.push(("Content-Type", mime.into()));
+                    headers.push(("Content-Length", bytes.len().to_string()));
+                    return PreviewResponse {
+                        status: 200,
+                        headers,
+                        body: if head_only { Vec::new() } else { bytes },
+                    };
+                }
+                // Not decodable: fall back to the original bytes (WebP/AVIF/HEIC/TIFF render
+                // natively in some webviews).
+                Ok(None) => {}
+                Err(e) => return text(404, &e.to_string()),
             }
-            _ => return text(404, "No thumbnail for this file"),
+        }
+        if is_thumb_image {
+            match info.preview {
+                // The webview scales the original (size capped above, so giant uncompressed
+                // images never exhaust webview memory when scrolling a photo grid).
+                PreviewKind::Image => {}
+                PreviewKind::Video => {
+                    let mut headers = base_headers();
+                    if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
+                        cc.1 = "private, max-age=300".into();
+                    }
+                    headers.push(("Content-Type", "image/svg+xml".into()));
+                    headers.push(("Content-Length", VIDEO_POSTER.len().to_string()));
+                    return PreviewResponse {
+                        status: 200,
+                        headers,
+                        body: if head_only {
+                            Vec::new()
+                        } else {
+                            VIDEO_POSTER.as_bytes().to_vec()
+                        },
+                    };
+                }
+                _ => return text(404, "No thumbnail for this file"),
+            }
         }
     }
     let size = info.size;
-    let range = if thumb {
+    let range = if is_thumb_image {
         RangeSpec::Whole
     } else {
         parse_range(req.range, size)
+    };
+    let (max_chunk, max_whole) = if is_thumb_media {
+        (MAX_THUMB_MEDIA_CHUNK, MAX_THUMB_MEDIA_CHUNK)
+    } else {
+        (MAX_CHUNK, MAX_WHOLE)
     };
     let (status, start, end) = match range {
         RangeSpec::Unsatisfiable => {
@@ -341,11 +439,11 @@ fn serve_unguarded(backend: &Backend, req: PreviewRequest<'_>) -> PreviewRespons
             r.headers.push(("Accept-Ranges", "bytes".into()));
             return r;
         }
-        RangeSpec::Bytes(a, b) => (206, a, b.min(a.saturating_add(MAX_CHUNK - 1))),
+        RangeSpec::Bytes(a, b) => (206, a, b.min(a.saturating_add(max_chunk - 1))),
         RangeSpec::Whole if size == 0 => (200, 0, 0),
-        RangeSpec::Whole if size <= MAX_WHOLE => (200, 0, size - 1),
+        RangeSpec::Whole if size <= max_whole => (200, 0, size - 1),
         // Too large to send whole: start a ranged exchange.
-        RangeSpec::Whole => (206, 0, MAX_CHUNK - 1),
+        RangeSpec::Whole => (206, 0, max_chunk - 1),
     };
     let len = if size == 0 { 0 } else { end - start + 1 };
     let body = if head_only || len == 0 {
@@ -356,7 +454,7 @@ fn serve_unguarded(backend: &Backend, req: PreviewRequest<'_>) -> PreviewRespons
             entry,
             start,
             usize::try_from(len).unwrap_or(0),
-            thumb,
+            low_priority_read,
             size,
         ) {
             Ok(b) => b,
@@ -366,7 +464,7 @@ fn serve_unguarded(backend: &Backend, req: PreviewRequest<'_>) -> PreviewRespons
     // The content may end early (damaged or shorter than recorded): say what was sent.
     let sent = if head_only { len } else { body.len() as u64 };
     let mut headers = base_headers();
-    if thumb {
+    if is_thumb_image {
         if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
             cc.1 = "private, max-age=300".into();
         }
@@ -620,15 +718,11 @@ pub fn handle<R: tauri::Runtime>(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let is_thumb = method.eq_ignore_ascii_case("GET")
-        && matches!(
-            route(uri.path(), uri.query()),
-            Some(PreviewRoute::Thumb { .. })
-        );
+    let low_priority = is_low_priority_request(&method, uri.path(), uri.query());
     // Engine reads can be slow on failing drives; never block the protocol thread, and
-    // prioritize full `/file/...` previews ahead of grid `/thumb/...` storms.
+    // prioritize full `/file/...` previews ahead of grid `/thumb/...` and `/thumb-media/...` storms.
     let pool = PREVIEW_POOL.get_or_init(|| WorkerPool::new(MAX_CONCURRENT_PREVIEWS, "bib-preview"));
-    if is_thumb {
+    if low_priority {
         let responder = std::sync::Arc::new(std::sync::Mutex::new(Some(responder)));
         let shed_responder = std::sync::Arc::clone(&responder);
         pool.execute_low_bounded(
@@ -707,11 +801,46 @@ mod tests {
                 size: 1024
             })
         );
+        assert_eq!(
+            route("/thumb-media/scan-1/vid_42", None),
+            Some(PreviewRoute::ThumbMedia {
+                session: "scan-1".into(),
+                entry: "vid_42".into(),
+            })
+        );
+        assert_eq!(
+            route("/thumb-media%2Fscan-1%2Fvid-42", None),
+            Some(PreviewRoute::ThumbMedia {
+                session: "scan-1".into(),
+                entry: "vid-42".into(),
+            })
+        );
+        assert_eq!(route("/thumb-media/../etc", None), None);
+        assert_eq!(route("/thumb-media/s/e/extra", None), None);
         assert_eq!(route("/file/../etc", None), None);
         assert_eq!(route("/file%2F..%2Fetc", None), None);
         assert_eq!(route("/file/s/e/extra", None), None);
         assert_eq!(route("/other/s/e", None), None);
         assert_eq!(route("/file/s/e%ZZ", None), None);
+    }
+
+    #[test]
+    fn low_priority_classification() {
+        assert!(is_low_priority_request(
+            "GET",
+            "/thumb/s/e",
+            Some("size=300")
+        ));
+        assert!(is_low_priority_request("GET", "/thumb-media/s/e", None));
+        assert!(is_low_priority_request("get", "/thumb-media%2Fs%2Fe", None));
+        assert!(!is_low_priority_request("GET", "/file/s/e", None));
+        assert!(!is_low_priority_request("HEAD", "/thumb-media/s/e", None));
+        assert!(!is_low_priority_request(
+            "OPTIONS",
+            "/thumb-media/s/e",
+            None
+        ));
+        assert!(!is_low_priority_request("GET", "/unknown/s/e", None));
     }
 
     #[test]
@@ -858,6 +987,248 @@ mod tests {
         assert_eq!(
             parse_range(Some("bytes=0-0, 5-9"), 100),
             RangeSpec::Bytes(0, 0)
+        );
+    }
+
+    struct FakeStore {
+        entries: std::collections::HashMap<String, StreamInfo>,
+        reads: std::sync::Mutex<Vec<(String, u64, usize, bool)>>,
+    }
+
+    impl FakeStore {
+        fn new(entries: impl IntoIterator<Item = (&'static str, StreamInfo)>) -> Self {
+            Self {
+                entries: entries
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+                reads: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_reads(&self) -> Vec<(String, u64, usize, bool)> {
+            std::mem::take(&mut *self.reads.lock().unwrap())
+        }
+    }
+
+    impl PreviewStore for FakeStore {
+        fn stream_info(&self, _session: &str, entry: &str) -> BridgeResult<StreamInfo> {
+            self.entries
+                .get(entry)
+                .cloned()
+                .ok_or_else(|| crate::error::BridgeError::NotFound("missing".into()))
+        }
+
+        fn read_raw_preview_jpeg_priority(
+            &self,
+            _session: &str,
+            _entry: &str,
+            _thumb: bool,
+        ) -> BridgeResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn read_transcoded_preview_priority(
+            &self,
+            _session: &str,
+            _entry: &str,
+            _thumb: bool,
+        ) -> BridgeResult<Option<TranscodedPreview>> {
+            Ok(None)
+        }
+
+        fn read_entry_priority(
+            &self,
+            _session: &str,
+            entry: &str,
+            offset: u64,
+            len: usize,
+            thumb: bool,
+            entry_size: u64,
+        ) -> BridgeResult<Vec<u8>> {
+            self.reads
+                .lock()
+                .unwrap()
+                .push((entry.to_string(), offset, len, thumb));
+            let avail = entry_size.saturating_sub(offset).min(len as u64) as usize;
+            Ok(vec![0xAB; avail])
+        }
+    }
+
+    #[test]
+    fn thumb_media_caps_chunks_and_rejects_non_video() {
+        let big_size = 10 << 20; // 10 MiB (> 2 MiB MAX_THUMB_MEDIA_CHUNK, < 64 MiB MAX_WHOLE)
+        let small_size = 512 << 10; // 512 KiB (<= 2 MiB)
+        let store = FakeStore::new([
+            (
+                "big-vid",
+                StreamInfo {
+                    size: big_size,
+                    mime: "video/mp4",
+                    preview: PreviewKind::Video,
+                    is_raw_image: false,
+                    transcode: false,
+                },
+            ),
+            (
+                "small-vid",
+                StreamInfo {
+                    size: small_size,
+                    mime: "video/mp4",
+                    preview: PreviewKind::Video,
+                    is_raw_image: false,
+                    transcode: false,
+                },
+            ),
+            (
+                "photo",
+                StreamInfo {
+                    size: 1024,
+                    mime: "image/jpeg",
+                    preview: PreviewKind::Image,
+                    is_raw_image: false,
+                    transcode: false,
+                },
+            ),
+            (
+                "doc",
+                StreamInfo {
+                    size: 1024,
+                    mime: "application/pdf",
+                    preview: PreviewKind::Pdf,
+                    is_raw_image: false,
+                    transcode: false,
+                },
+            ),
+        ]);
+
+        // Non-video entries are rejected with 404 without issuing any reads.
+        for non_vid in ["photo", "doc"] {
+            let r = serve_unguarded(
+                &store,
+                PreviewRequest {
+                    method: "GET",
+                    path: &format!("/thumb-media/s1/{non_vid}"),
+                    query: None,
+                    range: None,
+                },
+            );
+            assert_eq!(r.status, 404);
+        }
+        assert!(store.take_reads().is_empty());
+
+        // Unranged GET on a > 2 MiB video returns 206 capped to 2 MiB with low priority + no-store.
+        let r = serve_unguarded(
+            &store,
+            PreviewRequest {
+                method: "GET",
+                path: "/thumb-media/s1/big-vid",
+                query: None,
+                range: None,
+            },
+        );
+        assert_eq!(r.status, 206);
+        assert_eq!(r.body.len() as u64, MAX_THUMB_MEDIA_CHUNK);
+        assert_eq!(r.header("Accept-Ranges"), Some("bytes"));
+        assert_eq!(r.header("Cache-Control"), Some("no-store"));
+        assert_eq!(r.header("Content-Type"), Some("video/mp4"));
+        assert_eq!(
+            r.header("Content-Range"),
+            Some(format!("bytes 0-{}/{big_size}", MAX_THUMB_MEDIA_CHUNK - 1).as_str())
+        );
+        assert_eq!(
+            store.take_reads(),
+            vec![("big-vid".into(), 0, MAX_THUMB_MEDIA_CHUNK as usize, true)]
+        );
+
+        // Ranged GET requesting more than 2 MiB is also capped at MAX_THUMB_MEDIA_CHUNK.
+        let r_range = serve_unguarded(
+            &store,
+            PreviewRequest {
+                method: "GET",
+                path: "/thumb-media/s1/big-vid",
+                query: None,
+                range: Some("bytes=100-9000000"),
+            },
+        );
+        assert_eq!(r_range.status, 206);
+        assert_eq!(r_range.body.len() as u64, MAX_THUMB_MEDIA_CHUNK);
+        assert_eq!(r_range.header("Cache-Control"), Some("no-store"));
+        assert_eq!(
+            r_range.header("Content-Range"),
+            Some(format!("bytes 100-{}/{big_size}", 100 + MAX_THUMB_MEDIA_CHUNK - 1).as_str())
+        );
+        assert_eq!(
+            store.take_reads(),
+            vec![("big-vid".into(), 100, MAX_THUMB_MEDIA_CHUNK as usize, true)]
+        );
+
+        // Unranged GET on a <= 2 MiB video returns 200 OK with full body, no-store, low priority.
+        let r_small = serve_unguarded(
+            &store,
+            PreviewRequest {
+                method: "GET",
+                path: "/thumb-media/s1/small-vid",
+                query: None,
+                range: None,
+            },
+        );
+        assert_eq!(r_small.status, 200);
+        assert_eq!(r_small.body.len() as u64, small_size);
+        assert_eq!(r_small.header("Cache-Control"), Some("no-store"));
+        assert_eq!(r_small.header("Accept-Ranges"), Some("bytes"));
+        assert_eq!(
+            store.take_reads(),
+            vec![("small-vid".into(), 0, small_size as usize, true)]
+        );
+
+        // HEAD returns 206 headers without reading the body.
+        let r_head = serve_unguarded(
+            &store,
+            PreviewRequest {
+                method: "HEAD",
+                path: "/thumb-media/s1/big-vid",
+                query: None,
+                range: None,
+            },
+        );
+        assert_eq!(r_head.status, 206);
+        assert!(r_head.body.is_empty());
+        assert_eq!(
+            r_head.header("Content-Length"),
+            Some(MAX_THUMB_MEDIA_CHUNK.to_string().as_str())
+        );
+        assert!(store.take_reads().is_empty());
+
+        // /thumb/<session>/<video> keeps serving the SVG poster cleanly.
+        let r_poster = serve_unguarded(
+            &store,
+            PreviewRequest {
+                method: "GET",
+                path: "/thumb/s1/big-vid",
+                query: Some("size=300"),
+                range: None,
+            },
+        );
+        assert_eq!(r_poster.status, 200);
+        assert_eq!(r_poster.header("Content-Type"), Some("image/svg+xml"));
+        assert_eq!(r_poster.body, VIDEO_POSTER.as_bytes());
+
+        // /file/<session>/<video> still uses high-priority reads (thumb = false) and MAX_WHOLE.
+        let r_file = serve_unguarded(
+            &store,
+            PreviewRequest {
+                method: "GET",
+                path: "/file/s1/big-vid",
+                query: None,
+                range: None,
+            },
+        );
+        assert_eq!(r_file.status, 200);
+        assert_eq!(r_file.body.len() as u64, big_size);
+        assert_eq!(
+            store.take_reads(),
+            vec![("big-vid".into(), 0, big_size as usize, false)]
         );
     }
 }

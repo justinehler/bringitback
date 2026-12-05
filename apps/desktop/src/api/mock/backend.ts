@@ -764,6 +764,8 @@ export function createMockBridge(): BibBridge {
       return paintToUrl({ scene: e.scene ?? "coast", seed: e.id, width: w, height: h, damagedFrom });
     },
 
+    videoThumbMediaUrl: () => null,
+
     async getHistory(sid, eid) {
       const r = rec(sid);
       return history(entryOf(r, eid));

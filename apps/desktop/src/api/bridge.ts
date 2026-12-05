@@ -86,6 +86,8 @@ export interface BibBridge {
   getPreview(sessionId: string, entryId: string): Promise<PreviewPayload>;
   /** Small image for grid view (photos and video posters); null when the file has no visual thumbnail. */
   thumbnailUrl(sessionId: string, entryId: string, size: number): Promise<string | null>;
+  /** Low-priority ranged media stream URL for temporary in-memory video thumbnails; null in mock mode. */
+  videoThumbMediaUrl?(sessionId: string, entryId: string): string | null;
   getHistory(sessionId: string, entryId: string): Promise<HistoryPoint[]>;
   getExtents(sessionId: string, entryId: string): Promise<ExtentRun[]>;
   readHex(sessionId: string, entryId: string, offset: number, length: number): Promise<HexBlock>;
@@ -268,6 +270,8 @@ async function createTauriBridge(): Promise<BibBridge> {
     // Thumbnails are streamed straight from the engine over the custom protocol, no IPC round trip.
     thumbnailUrl: async (sessionId, entryId, size) =>
       convertFileSrc(`thumb/${encodeURIComponent(sessionId)}/${encodeURIComponent(entryId)}?size=${size}`, "bib-preview"),
+    videoThumbMediaUrl: (sessionId, entryId) =>
+      convertFileSrc(`thumb-media/${encodeURIComponent(sessionId)}/${encodeURIComponent(entryId)}`, "bib-preview"),
     getHistory: (sessionId, entryId) => call("get_history", { sessionId, entryId }),
     getExtents: (sessionId, entryId) => call("get_extents", { sessionId, entryId }),
     async readHex(sessionId, entryId, offset, length) {

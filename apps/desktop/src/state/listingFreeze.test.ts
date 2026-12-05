@@ -1,0 +1,355 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { FsEntry, ScanSession } from "../api/types";
+import {
+  MAX_SCROLL_H,
+  captureScrollAnchor,
+  resolveAnchorScrollTop,
+  scrollTopToVirtualTop,
+} from "../lib/scrollAnchor";
+import {
+  advanceFrozenListingSnapshot,
+  duplicateIndexOf,
+  type FrozenListingSnapshot,
+} from "./derived";
+import { DEFAULT_FILTERS, useApp, type EntryMeta, type ViewCounts } from "./store";
+
+function makeFile(id: string, name: string, parentId: string | null = "root", deleted = false): FsEntry {
+  return {
+    id,
+    parentId,
+    name,
+    kind: "file",
+    size: 4096,
+    created: null,
+    modified: "2026-01-01T00:00:00Z",
+    deletedAt: null,
+    deleted,
+    health: "intact",
+    recoverable: 1,
+    source: deleted ? { tier: "deletedRecord", detail: "Deleted" } : { tier: "live" },
+    category: "photo",
+    preview: "image",
+    meta: { fs: "fat32", firstCluster: 2 },
+  };
+}
+
+function makeRunningSession(id = "scan-1", state: ScanSession["state"] = "running"): ScanSession {
+  return {
+    id,
+    deviceId: "dev-1",
+    partitionId: "part-1",
+    sourceLabel: "Disk › Data",
+    fs: "apfs",
+    mode: "quick",
+    state,
+    phase: { key: "metadata", label: "Walking tree" },
+    startedAt: "2026-01-01T00:00:00Z",
+    finishedAt: null,
+    bytesScanned: 1000,
+    bytesTotal: 10000,
+    throughput: 1000,
+    etaSeconds: 9,
+    counts: { found: 0, folders: 1, deleted: 0, carved: 0, checkpoints: 0 },
+    carved: { photo: 0, video: 0, document: 0, archive: 0, audio: 0, other: 0, bytes: 0 },
+    checkpoints: [],
+    activeCheckpoint: null,
+    savedPath: null,
+    map: { buckets: 0, hits: [], damaged: [] },
+  };
+}
+
+function emptyViewCounts(): ViewCounts {
+  return {
+    all: 0,
+    deleted: 0,
+    byCategory: { photo: 0, video: 0, document: 0, audio: 0, archive: 0 },
+    carved: 0,
+    carvedBy: { photo: 0, video: 0, document: 0, archive: 0, audio: 0 },
+    checkpoints: 0,
+    lost: 0,
+  };
+}
+
+function buildDataset(files: FsEntry[]) {
+  const entries = new Map<string, FsEntry>();
+  const children = new Map<string | null, string[]>();
+  const entryMeta = new Map<string, EntryMeta>();
+  const folderTotals = new Map<string, number>();
+  const folderBytes = new Map<string, number>();
+  const viewCounts = emptyViewCounts();
+
+  for (const f of files) {
+    entries.set(f.id, f);
+    const list = children.get(f.parentId) ?? [];
+    list.push(f.id);
+    children.set(f.parentId, list);
+    entryMeta.set(f.id, { nameKey: f.name.toLowerCase(), modMs: 0, ext: "jpg" });
+    viewCounts.all += 1;
+    if (f.deleted) viewCounts.deleted += 1;
+    viewCounts.byCategory.photo += 1;
+    if (f.parentId) {
+      folderTotals.set(f.parentId, (folderTotals.get(f.parentId) ?? 0) + 1);
+      folderBytes.set(f.parentId, (folderBytes.get(f.parentId) ?? 0) + f.size);
+    }
+  }
+  return { entries, children, entryMeta, folderTotals, folderBytes, viewCounts };
+}
+
+describe("product invariants", () => {
+  it("starts with Advanced expanded and all smart filters / foldDuplicates OFF", () => {
+    const s = useApp.getState();
+    assert.equal(s.advancedOpen, true);
+    assert.equal(s.foldDuplicates, false);
+    assert.deepEqual(s.filters, DEFAULT_FILTERS);
+    assert.equal(DEFAULT_FILTERS.deletedOnly, false);
+    assert.equal(DEFAULT_FILTERS.hideOverwritten, false);
+    assert.equal(DEFAULT_FILTERS.hideSystemFiles, false);
+    assert.equal(DEFAULT_FILTERS.dateRange, "all");
+    assert.equal(DEFAULT_FILTERS.sizeRange, "all");
+    assert.equal(DEFAULT_FILTERS.typeFilter, "all");
+    assert.equal(DEFAULT_FILTERS.ext, "all");
+    assert.equal(DEFAULT_FILTERS.text, "");
+  });
+});
+
+describe("mid-scan auto-freeze and refresh", () => {
+  it("freezes updates on scroll/click/filter, tracks pendingNewCount in O(1), refreshes on click, and unfreezes on completion", () => {
+    const initial = [makeFile("f2", "zebra.jpg"), makeFile("f3", "mango.jpg")];
+    const ds = buildDataset(initial);
+    const dupIndex = duplicateIndexOf([]);
+    const sort = { key: "name" as const, dir: 1 as const };
+
+    useApp.setState({
+      session: makeRunningSession("scan-1", "running"),
+      listingFreeze: "live",
+      listingRefreshSeq: 0,
+      view: { kind: "all" },
+      folderId: null,
+      filters: DEFAULT_FILTERS,
+      sort,
+      foldDuplicates: false,
+      focusedId: null,
+      selection: new Set(),
+      rev: 1,
+    });
+
+    const step = (prev: FrozenListingSnapshot | null) => {
+      const st = useApp.getState();
+      return advanceFrozenListingSnapshot(prev, {
+        sessionId: st.session?.id ?? null,
+        sessionState: st.session?.state ?? null,
+        entries: ds.entries,
+        children: ds.children,
+        entryMeta: ds.entryMeta,
+        folderBytes: ds.folderBytes,
+        folderTotals: ds.folderTotals,
+        viewCounts: ds.viewCounts,
+        view: st.view,
+        folderId: st.folderId,
+        filters: st.filters,
+        sort: st.sort,
+        foldDuplicates: st.foldDuplicates,
+        dupIndex,
+        listingFreeze: st.listingFreeze,
+        listingRefreshSeq: st.listingRefreshSeq,
+        rev: st.rev,
+      });
+    };
+
+    // 1. Live mode renders initial sorted items.
+    let state = step(null);
+    assert.equal(state.result.frozen, false);
+    assert.equal(state.result.pendingNewCount, 0);
+    assert.deepEqual(
+      state.result.listing.items.map((x) => x.name),
+      ["mango.jpg", "zebra.jpg"],
+    );
+
+    // 2. User scrolls down -> autoFreezeListing() freezes the snapshot.
+    useApp.getState().autoFreezeListing();
+    assert.equal(useApp.getState().listingFreeze, "auto");
+    state = step(state.snapshot);
+    assert.equal(state.result.frozen, true);
+    assert.equal(state.result.pendingNewCount, 0);
+
+    // 3. New files arrive alphabetically ABOVE existing items and rev bumps.
+    const arrived = [makeFile("f1", "apple.jpg"), makeFile("f0", "apricot.jpg")];
+    for (const f of arrived) {
+      ds.entries.set(f.id, f);
+      ds.entryMeta.set(f.id, { nameKey: f.name.toLowerCase(), modMs: 0, ext: "jpg" });
+      ds.viewCounts.all += 1;
+      ds.viewCounts.byCategory.photo += 1;
+    }
+    useApp.setState({ rev: 2 });
+
+    const frozenBefore = state.result.listing;
+    state = step(state.snapshot);
+    assert.equal(state.result.frozen, true);
+    // Exact same listing reference -> zero recompute, rows did not shift!
+    assert.equal(state.result.listing, frozenBefore);
+    assert.equal(state.result.pendingNewCount, 2);
+
+    // 4. User clicks "+2 new · Refresh" -> updates snapshot, resets pendingNewCount, stays frozen!
+    useApp.getState().refreshFrozenListing();
+    state = step(state.snapshot);
+    assert.equal(state.result.frozen, true);
+    assert.equal(state.result.pendingNewCount, 0);
+    assert.deepEqual(
+      state.result.listing.items.map((x) => x.name),
+      ["apple.jpg", "apricot.jpg", "mango.jpg", "zebra.jpg"],
+    );
+
+    // 5. Another file arrives while still frozen -> pendingNewCount becomes 1.
+    const f4 = makeFile("f4", "banana.jpg");
+    ds.entries.set(f4.id, f4);
+    ds.entryMeta.set(f4.id, { nameKey: f4.name.toLowerCase(), modMs: 0, ext: "jpg" });
+    ds.viewCounts.all += 1;
+    ds.viewCounts.byCategory.photo += 1;
+    useApp.setState({ rev: 3 });
+    state = step(state.snapshot);
+    assert.equal(state.result.pendingNewCount, 1);
+    assert.equal(state.result.listing.items.length, 4);
+
+    // 6. Scan finishes -> automatically unfreezes and shows all 5 final files cleanly!
+    useApp.setState({ session: makeRunningSession("scan-1", "done") });
+    state = step(state.snapshot);
+    assert.equal(state.result.frozen, false);
+    assert.equal(state.result.pendingNewCount, 0);
+    assert.equal(state.result.listing.items.length, 5);
+  });
+
+  it("supports clicking/selecting/filtering auto-freeze and manual Live/Pause toggle across view switches", () => {
+    useApp.setState({
+      session: makeRunningSession("scan-2", "running"),
+      listingFreeze: "live",
+      filters: DEFAULT_FILTERS,
+      view: { kind: "all" },
+      folderId: null,
+      focusedId: null,
+      selection: new Set(),
+    });
+
+    // Clicking / focusing an item auto-freezes.
+    useApp.getState().focus("f1");
+    assert.equal(useApp.getState().listingFreeze, "auto");
+
+    // Switching view while auto-frozen resets back to live.
+    useApp.getState().setView({ kind: "category", category: "photo" });
+    assert.equal(useApp.getState().listingFreeze, "live");
+
+    // Toggling a filter auto-freezes.
+    useApp.getState().setFilters({ deletedOnly: true });
+    assert.equal(useApp.getState().listingFreeze, "auto");
+
+    // Resuming live returns to live mode.
+    useApp.getState().resumeListing();
+    assert.equal(useApp.getState().listingFreeze, "live");
+
+    // Manual pause is respected across view and folder switches.
+    useApp.getState().pauseListing();
+    assert.equal(useApp.getState().listingFreeze, "manual");
+    useApp.getState().setView({ kind: "deleted" });
+    assert.equal(useApp.getState().listingFreeze, "manual");
+    useApp.getState().openFolder("folder-1");
+    assert.equal(useApp.getState().listingFreeze, "manual");
+
+    // Explicit resume exits manual pause.
+    useApp.getState().resumeListing();
+    assert.equal(useApp.getState().listingFreeze, "live");
+
+    // Selection also auto-freezes.
+    useApp.getState().toggleSelect(["f1"], true);
+    assert.equal(useApp.getState().listingFreeze, "auto");
+  });
+});
+
+describe("scroll-anchor preservation", () => {
+  it("pins the topmost visible row at the exact pixel offset when rows insert above in ListView", () => {
+    const ROW_H = 31;
+    const clientHeight = 310;
+    const oldItems = Array.from({ length: 100 }, (_, i) => ({ id: `item-${i}` }));
+    const oldMetrics = { canvasH: 100 * ROW_H, virtualH: 100 * ROW_H, clientHeight, rowStep: ROW_H, cols: 1 };
+
+    // Scrolled 10 rows + 12px into item-10.
+    const anchor = captureScrollAnchor(oldItems, 10 * ROW_H + 12, oldMetrics);
+    assert.deepEqual(anchor, { id: "item-10", offsetPx: 12 });
+
+    // 40 new items insert above item-10.
+    const inserted = Array.from({ length: 40 }, (_, i) => ({ id: `new-${i}` }));
+    const newItems = [...inserted, ...oldItems];
+    const newMetrics = { canvasH: newItems.length * ROW_H, virtualH: newItems.length * ROW_H, clientHeight, rowStep: ROW_H, cols: 1 };
+
+    const nextTop = resolveAnchorScrollTop(anchor, newItems, newMetrics);
+    assert.equal(nextTop, 50 * ROW_H + 12);
+  });
+
+  it("preserves scroll anchor under MAX_SCROLL_H virtual scaling for 1M+ rows", () => {
+    const ROW_H = 31;
+    const clientHeight = 600;
+    const oldCount = 500_000;
+    const oldVirtualH = oldCount * ROW_H; // 15,500,000 > MAX_SCROLL_H
+    const oldCanvasH = Math.min(oldVirtualH, MAX_SCROLL_H);
+    assert.equal(oldCanvasH, MAX_SCROLL_H);
+
+    // Build sparse-like test with real indices around row 250_000.
+    const targetRow = 250_000;
+    const offsetPx = 17;
+    const targetVTop = targetRow * ROW_H + offsetPx;
+    const oldScrollTop = ((targetVTop / (oldVirtualH - clientHeight)) * (oldCanvasH - clientHeight));
+
+    const fakeOld = Array.from({ length: oldCount }, (_, i) => ({ id: `r-${i}` }));
+    const anchor = captureScrollAnchor(fakeOld, oldScrollTop, {
+      canvasH: oldCanvasH,
+      virtualH: oldVirtualH,
+      clientHeight,
+      rowStep: ROW_H,
+      cols: 1,
+    });
+    assert.ok(anchor);
+    assert.equal(anchor.id, `r-${targetRow}`);
+    assert.ok(Math.abs(anchor.offsetPx - offsetPx) < 1e-6);
+
+    // Insert 10,000 new rows above.
+    const prepend = Array.from({ length: 10_000 }, (_, i) => ({ id: `pre-${i}` }));
+    const newItems = [...prepend, ...fakeOld];
+    const newVirtualH = newItems.length * ROW_H;
+    const newCanvasH = Math.min(newVirtualH, MAX_SCROLL_H);
+
+    const nextScrollTop = resolveAnchorScrollTop(anchor, newItems, {
+      canvasH: newCanvasH,
+      virtualH: newVirtualH,
+      clientHeight,
+      rowStep: ROW_H,
+      cols: 1,
+    });
+    assert.ok(nextScrollTop !== null);
+
+    // Converting nextScrollTop back to virtual top lands on row (targetRow + 10_000) + offsetPx.
+    const restoredVTop = scrollTopToVirtualTop(nextScrollTop, newCanvasH, newVirtualH, clientHeight);
+    assert.ok(Math.abs(restoredVTop - ((targetRow + 10_000) * ROW_H + offsetPx)) < 1e-4);
+  });
+
+  it("preserves scroll anchor across GridView columns and returns null when at top", () => {
+    const rowStep = 192;
+    const cols = 4;
+    const clientHeight = 600;
+    const oldItems = Array.from({ length: 80 }, (_, i) => ({ id: `g-${i}` }));
+    const oldRows = Math.ceil(oldItems.length / cols);
+    const oldH = oldRows * rowStep - 12;
+
+    // At scrollTop = 0, capture returns null so top stays pinned to top.
+    assert.equal(captureScrollAnchor(oldItems, 0, { canvasH: oldH, virtualH: oldH, clientHeight, rowStep, cols }), null);
+
+    // Scrolled into row 5 (item g-20) by 25px.
+    const anchor = captureScrollAnchor(oldItems, 5 * rowStep + 25, { canvasH: oldH, virtualH: oldH, clientHeight, rowStep, cols });
+    assert.deepEqual(anchor, { id: "g-20", offsetPx: 25 });
+
+    // Insert 12 items (3 full rows) before g-20 -> moves to row 8.
+    const newItems = [...Array.from({ length: 12 }, (_, i) => ({ id: `ng-${i}` })), ...oldItems];
+    const newRows = Math.ceil(newItems.length / cols);
+    const newH = newRows * rowStep - 12;
+    const nextTop = resolveAnchorScrollTop(anchor, newItems, { canvasH: newH, virtualH: newH, clientHeight, rowStep, cols });
+    assert.equal(nextTop, 8 * rowStep + 25);
+  });
+});

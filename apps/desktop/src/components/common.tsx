@@ -18,6 +18,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { bridge, type DeviceInfo, type FileCategory, type FsEntry } from "@/api/bridge";
+import { getCachedVideoThumbnail, isVideoThumbnailFailed, requestVideoThumbnail } from "@/lib/videoThumb";
 import { cx } from "./ui";
 
 /** The BringItBack lifebuoy + hard drive mark. */
@@ -112,36 +113,65 @@ function observeThumb(el: Element, onVisible: () => void): () => void {
 
 /** Grid thumbnail; loads lazily through the bridge using a shared IntersectionObserver. */
 export function Thumb({ sessionId, entry, size = 320, className }: { sessionId: string; entry: FsEntry; size?: number; className?: string }) {
-  const [url, setUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  const key = `${sessionId}:${entry.id}:${size}`;
+  const [loaded, setLoaded] = useState<{ key: string; url: string | null; failed: boolean } | null>(null);
   const [onScreen, setOnScreen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const visual = entry.preview === "image" || entry.preview === "video";
+  const videoMediaUrl = entry.preview === "video" && entry.health !== "overwritten" ? (bridge().videoThumbMediaUrl?.(sessionId, entry.id) ?? null) : null;
+
+  // Synchronously check the in-memory video thumbnail LRU so re-mounted tiles render with zero flicker.
+  const cachedVideoUrl = videoMediaUrl ? getCachedVideoThumbnail(sessionId, entry.id) : null;
+  const cachedVideoFailed = videoMediaUrl ? isVideoThumbnailFailed(sessionId, entry.id) : false;
+
+  const matched = loaded && loaded.key === key ? loaded : null;
+  const url = cachedVideoUrl ?? matched?.url ?? null;
+  const failed = cachedVideoFailed || (matched?.failed ?? false);
 
   // Only request thumbnails that are (nearly) on screen.
   useEffect(() => {
     const el = ref.current;
-    if (!el || onScreen || !visual || entry.health === "overwritten") return;
+    if (!el || onScreen || !visual || entry.health === "overwritten" || cachedVideoUrl !== null || cachedVideoFailed) return;
     return observeThumb(el, () => setOnScreen(true));
-  }, [onScreen, visual, entry.health]);
+  }, [onScreen, visual, entry.health, cachedVideoUrl, cachedVideoFailed]);
 
   useEffect(() => {
     if (!visual || !onScreen || entry.health === "overwritten") return;
+    if (videoMediaUrl !== null) {
+      const existing = getCachedVideoThumbnail(sessionId, entry.id);
+      if (existing !== null) {
+        setLoaded({ key, url: existing, failed: false });
+        return;
+      }
+      if (isVideoThumbnailFailed(sessionId, entry.id)) {
+        setLoaded({ key, url: null, failed: true });
+        return;
+      }
+      let live = true;
+      const req = requestVideoThumbnail(sessionId, entry.id, videoMediaUrl, size);
+      void req.promise.then((u) => {
+        if (!live) return;
+        setLoaded({ key, url: u, failed: u === null });
+      });
+      return () => {
+        live = false;
+        req.cancel();
+      };
+    }
+
     let live = true;
-    setUrl(null);
-    setFailed(false);
     bridge()
       .thumbnailUrl(sessionId, entry.id, size)
-      .then((u) => live && setUrl(u))
-      .catch(() => live && setFailed(true));
+      .then((u) => live && setLoaded({ key, url: u, failed: u === null }))
+      .catch(() => live && setLoaded({ key, url: null, failed: true }));
     return () => {
       live = false;
     };
-  }, [sessionId, entry.id, entry.health, size, visual, onScreen]);
+  }, [key, sessionId, entry.id, entry.health, size, visual, onScreen, videoMediaUrl]);
 
   if (!visual || failed || entry.health === "overwritten") {
     return (
-      <div ref={ref} className={cx("flex items-center justify-center", className)}>
+      <div ref={ref} className={cx("flex items-center justify-center bg-sunken", className)}>
         <EntryIcon entry={entry} size={30} />
       </div>
     );
@@ -149,7 +179,19 @@ export function Thumb({ sessionId, entry, size = 320, className }: { sessionId: 
   return (
     <div ref={ref} className={cx("overflow-hidden bg-sunken", className)}>
       {url ? (
-        <img src={url} alt="" draggable={false} decoding="async" loading="lazy" className="anim-fade size-full object-cover" onError={() => setFailed(true)} />
+        <img
+          src={url}
+          alt=""
+          draggable={false}
+          decoding="async"
+          loading={videoMediaUrl ? undefined : "lazy"}
+          className="anim-fade size-full object-cover"
+          onError={() => setLoaded({ key, url: null, failed: true })}
+        />
+      ) : entry.preview === "video" ? (
+        <div className="flex size-full animate-pulse items-center justify-center bg-hover/70">
+          <EntryIcon entry={entry} size={26} />
+        </div>
       ) : (
         <div className="size-full animate-pulse bg-hover" />
       )}

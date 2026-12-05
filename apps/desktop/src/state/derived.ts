@@ -1,6 +1,6 @@
-import { useMemo } from "react";
-import type { DuplicateGroupInfo, FsEntry } from "@/api/bridge";
-import { useApp, type EntryMeta, type Filters, type SmartView, type SortKey, type ViewCounts } from "./store";
+import { useMemo, useRef } from "react";
+import type { DuplicateGroupInfo, FsEntry, ScanSession } from "@/api/bridge";
+import { useApp, type EntryMeta, type Filters, type ListingFreezeMode, type SmartView, type SortKey, type ViewCounts } from "./store";
 
 export type { ViewCounts };
 
@@ -448,84 +448,312 @@ export interface ListingResult {
   fileCount: number;
 }
 
-/** Entries shown in the center browser for the current folder / smart view, filters and sort. */
-export function useListing(): ListingResult {
+export interface ComputeListingInput {
+  entries: Entries;
+  children: Children;
+  entryMeta: Map<string, EntryMeta>;
+  folderBytes: Map<string, number>;
+  viewCounts: ViewCounts;
+  view: SmartView | null;
+  folderId: string | null;
+  filters: Filters;
+  sort: { key: SortKey; dir: 1 | -1 };
+  foldDuplicates: boolean;
+  dupIndex: DuplicateIndex;
+}
+
+/** Pure listing computation for a folder or smart view, applying active filters and sort. */
+export function computeListing(input: ComputeListingInput): ListingResult {
+  const { entries, children, entryMeta, folderBytes, viewCounts, view, folderId, filters, sort, foldDuplicates, dupIndex } = input;
+  const text = filters.text.trim().toLowerCase();
+  const hideDup = foldDuplicates && dupIndex.hidden.size > 0 ? dupIndex.hidden : null;
+  const nowMs = Date.now();
+  const cutoffMs =
+    filters.dateRange === "all"
+      ? 0
+      : filters.dateRange === "24h"
+        ? nowMs - DAY_MS
+        : filters.dateRange === "7d"
+          ? nowMs - 7 * DAY_MS
+          : filters.dateRange === "30d"
+            ? nowMs - 30 * DAY_MS
+            : nowMs - 365 * DAY_MS;
+  const ctx: MatchCtx = { f: filters, text, cutoffMs, isSystem: filters.hideSystemFiles ? makeSystemTester(entries, entryMeta) : null };
+
+  const { lost } = roots(entries, children);
+  const listFolder = (fid: string): ListingResult => {
+    const kids = (children.get(fid) ?? []).map((id) => entries.get(id)!).filter(Boolean);
+    const active = filtersActive(filters);
+    const folders = kids.filter(
+      (k) =>
+        k.kind === "folder" &&
+        !(ctx.isSystem && ctx.isSystem(k)) &&
+        (!active || hasMatchingDescendant(children, entries, entryMeta, k.id, ctx)),
+    );
+    const files = kids.filter(
+      (k) => k.kind === "file" && !(hideDup && hideDup.has(k.id)) && (!active || matches(k, entryMeta.get(k.id), ctx)),
+    );
+    sortEntries(
+      folders,
+      sort.key === "size" ? "size" : "name",
+      sort.key === "name" || sort.key === "size" ? sort.dir : 1,
+      entryMeta,
+      folderBytes,
+    );
+    sortEntries(files, sort.key, sort.dir, entryMeta);
+    return { items: [...folders, ...files], mode: "folder", fileCount: files.length };
+  };
+
+  if (folderId) return listFolder(folderId);
+  const v = view ?? { kind: "all" as const };
+  if (v.kind === "lost") return lost ? listFolder(lost.id) : { items: [], mode: "folder", fileCount: 0 };
+  if (
+    (v.kind === "deleted" && viewCounts.deleted === 0) ||
+    (v.kind === "carved" && viewCounts.carved === 0) ||
+    (v.kind === "checkpoints" && viewCounts.checkpoints === 0)
+  ) {
+    return { items: [], mode: "view", fileCount: 0 };
+  }
+
+  const items: FsEntry[] = [];
+  const active = filtersActive(filters);
+  for (const e of entries.values()) {
+    if (e.kind !== "file" || !inView(e, v)) continue;
+    if (hideDup && hideDup.has(e.id)) continue;
+    if (active && !matches(e, entryMeta.get(e.id), ctx)) continue;
+    items.push(e);
+  }
+  sortEntries(items, sort.key, sort.dir, entryMeta);
+  return { items, mode: "view", fileCount: items.length };
+}
+
+/** Stable string key for a SmartView. */
+export function viewKeyOf(view: SmartView | null): string {
+  if (!view) return "none";
+  if (view.kind === "category") return `category:${view.category}`;
+  if (view.kind === "carved") return `carved:${view.category ?? "all"}`;
+  return view.kind;
+}
+
+/** O(1) file count for the current view or folder from pre-aggregated store counters. */
+export function scopeFileCount(
+  view: SmartView | null,
+  folderId: string | null,
+  viewCounts: ViewCounts,
+  folderTotals: Map<string, number>,
+): number {
+  if (folderId !== null) return folderTotals.get(folderId) ?? 0;
+  const v = view ?? { kind: "all" as const };
+  switch (v.kind) {
+    case "all":
+      return viewCounts.all;
+    case "deleted":
+      return viewCounts.deleted;
+    case "category":
+      return viewCounts.byCategory[v.category];
+    case "carved":
+      return v.category ? viewCounts.carvedBy[v.category] : viewCounts.carved;
+    case "checkpoints":
+      return viewCounts.checkpoints;
+    case "lost":
+      return viewCounts.lost;
+  }
+}
+
+export interface FrozenListingSnapshot {
+  listing: ListingResult;
+  sessionId: string | null;
+  viewKey: string;
+  folderId: string | null;
+  filters: Filters;
+  sortKey: SortKey;
+  sortDir: 1 | -1;
+  foldDuplicates: boolean;
+  dupIndex: DuplicateIndex;
+  refreshSeq: number;
+  rev: number;
+  baseScopeCount: number;
+}
+
+export interface FrozenListingResult {
+  listing: ListingResult;
+  frozen: boolean;
+  freezeMode: ListingFreezeMode;
+  pendingNewCount: number;
+}
+
+export interface AdvanceFrozenListingInput extends ComputeListingInput {
+  sessionId: string | null;
+  sessionState: ScanSession["state"] | null;
+  folderTotals: Map<string, number>;
+  listingFreeze: ListingFreezeMode;
+  listingRefreshSeq: number;
+  rev: number;
+}
+
+export function shouldRecomputeListing(
+  prev: FrozenListingSnapshot | null,
+  next: {
+    frozen: boolean;
+    sessionId: string | null;
+    viewKey: string;
+    folderId: string | null;
+    filters: Filters;
+    sortKey: SortKey;
+    sortDir: 1 | -1;
+    foldDuplicates: boolean;
+    dupIndex: DuplicateIndex;
+    refreshSeq: number;
+    rev: number;
+  },
+): boolean {
+  if (!prev) return true;
+  if (
+    prev.sessionId !== next.sessionId ||
+    prev.viewKey !== next.viewKey ||
+    prev.folderId !== next.folderId ||
+    prev.filters !== next.filters ||
+    prev.sortKey !== next.sortKey ||
+    prev.sortDir !== next.sortDir ||
+    prev.foldDuplicates !== next.foldDuplicates ||
+    prev.dupIndex !== next.dupIndex ||
+    prev.refreshSeq !== next.refreshSeq
+  ) {
+    return true;
+  }
+  return !next.frozen && prev.rev !== next.rev;
+}
+
+/**
+ * Pure snapshot state machine for mid-scan listing freezing.
+ *
+ * When frozen during a running scan, incoming `rev` bumps do NOT trigger O(N)
+ * filtering/sorting; instead `pendingNewCount` is updated in O(1) from
+ * `viewCounts` / `folderTotals` deltas. Explicit query changes (`view`, `folderId`,
+ * `filters`, `sort`, `foldDuplicates`) or clicking Refresh recompute immediately.
+ */
+export function advanceFrozenListingSnapshot(
+  prev: FrozenListingSnapshot | null,
+  input: AdvanceFrozenListingInput,
+): { snapshot: FrozenListingSnapshot; result: FrozenListingResult } {
+  const frozen = input.sessionState === "running" && input.listingFreeze !== "live";
+  const freezeMode: ListingFreezeMode = frozen ? input.listingFreeze : "live";
+  const viewKey = viewKeyOf(input.view);
+  const currentCount = scopeFileCount(input.view, input.folderId, input.viewCounts, input.folderTotals);
+
+  const recompute = shouldRecomputeListing(prev, {
+    frozen,
+    sessionId: input.sessionId,
+    viewKey,
+    folderId: input.folderId,
+    filters: input.filters,
+    sortKey: input.sort.key,
+    sortDir: input.sort.dir,
+    foldDuplicates: input.foldDuplicates,
+    dupIndex: input.dupIndex,
+    refreshSeq: input.listingRefreshSeq,
+    rev: input.rev,
+  });
+
+  if (recompute || !prev) {
+    const listing = computeListing(input);
+    const snapshot: FrozenListingSnapshot = {
+      listing,
+      sessionId: input.sessionId,
+      viewKey,
+      folderId: input.folderId,
+      filters: input.filters,
+      sortKey: input.sort.key,
+      sortDir: input.sort.dir,
+      foldDuplicates: input.foldDuplicates,
+      dupIndex: input.dupIndex,
+      refreshSeq: input.listingRefreshSeq,
+      rev: input.rev,
+      baseScopeCount: currentCount,
+    };
+    return {
+      snapshot,
+      result: { listing, frozen, freezeMode, pendingNewCount: 0 },
+    };
+  }
+
+  const pendingNewCount = frozen ? Math.max(0, currentCount - prev.baseScopeCount) : 0;
+  return {
+    snapshot: prev,
+    result: { listing: prev.listing, frozen, freezeMode, pendingNewCount },
+  };
+}
+
+/**
+ * Entries shown in the center browser for the current folder / smart view, filters and sort,
+ * with mid-scan freeze support and O(1) pending new file counts.
+ */
+export function useFrozenListing(): FrozenListingResult {
+  const sessionId = useApp((s) => s.session?.id ?? null);
+  const sessionState = useApp((s) => s.session?.state ?? null);
   const rev = useApp((s) => s.rev);
   const entries = useApp((s) => s.entries);
   const children = useApp((s) => s.children);
   const entryMeta = useApp((s) => s.entryMeta);
   const folderBytes = useApp((s) => s.folderBytes);
+  const folderTotals = useApp((s) => s.folderTotals);
   const viewCounts = useApp((s) => s.viewCounts);
   const view = useApp((s) => s.view);
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
   const sort = useApp((s) => s.sort);
   const foldDuplicates = useApp((s) => s.foldDuplicates);
+  const listingFreeze = useApp((s) => s.listingFreeze);
+  const listingRefreshSeq = useApp((s) => s.listingRefreshSeq);
   const dupIndex = useDuplicateIndex();
+  const snapRef = useRef<FrozenListingSnapshot | null>(null);
 
   return useMemo(() => {
-    void rev;
-    const text = filters.text.trim().toLowerCase();
-    const hideDup = foldDuplicates && dupIndex.hidden.size > 0 ? dupIndex.hidden : null;
-    const nowMs = Date.now();
-    const cutoffMs =
-      filters.dateRange === "all"
-        ? 0
-        : filters.dateRange === "24h"
-          ? nowMs - DAY_MS
-          : filters.dateRange === "7d"
-            ? nowMs - 7 * DAY_MS
-            : filters.dateRange === "30d"
-              ? nowMs - 30 * DAY_MS
-              : nowMs - 365 * DAY_MS;
-    const ctx: MatchCtx = { f: filters, text, cutoffMs, isSystem: filters.hideSystemFiles ? makeSystemTester(entries, entryMeta) : null };
+    const next = advanceFrozenListingSnapshot(snapRef.current, {
+      sessionId,
+      sessionState,
+      rev,
+      entries,
+      children,
+      entryMeta,
+      folderBytes,
+      folderTotals,
+      viewCounts,
+      view,
+      folderId,
+      filters,
+      sort,
+      foldDuplicates,
+      dupIndex,
+      listingFreeze,
+      listingRefreshSeq,
+    });
+    snapRef.current = next.snapshot;
+    return next.result;
+  }, [
+    sessionId,
+    sessionState,
+    rev,
+    entries,
+    children,
+    entryMeta,
+    folderBytes,
+    folderTotals,
+    viewCounts,
+    view,
+    folderId,
+    filters,
+    sort,
+    foldDuplicates,
+    dupIndex,
+    listingFreeze,
+    listingRefreshSeq,
+  ]);
+}
 
-    const { lost } = roots(entries, children);
-    const listFolder = (fid: string): ListingResult => {
-      const kids = (children.get(fid) ?? []).map((id) => entries.get(id)!).filter(Boolean);
-      const active = filtersActive(filters);
-      const folders = kids.filter(
-        (k) =>
-          k.kind === "folder" &&
-          !(ctx.isSystem && ctx.isSystem(k)) &&
-          (!active || hasMatchingDescendant(children, entries, entryMeta, k.id, ctx)),
-      );
-      const files = kids.filter(
-        (k) => k.kind === "file" && !(hideDup && hideDup.has(k.id)) && (!active || matches(k, entryMeta.get(k.id), ctx)),
-      );
-      sortEntries(
-        folders,
-        sort.key === "size" ? "size" : "name",
-        sort.key === "name" || sort.key === "size" ? sort.dir : 1,
-        entryMeta,
-        folderBytes,
-      );
-      sortEntries(files, sort.key, sort.dir, entryMeta);
-      return { items: [...folders, ...files], mode: "folder", fileCount: files.length };
-    };
-
-    if (folderId) return listFolder(folderId);
-    const v = view ?? { kind: "all" as const };
-    if (v.kind === "lost") return lost ? listFolder(lost.id) : { items: [], mode: "folder", fileCount: 0 };
-    if (
-      (v.kind === "deleted" && viewCounts.deleted === 0) ||
-      (v.kind === "carved" && viewCounts.carved === 0) ||
-      (v.kind === "checkpoints" && viewCounts.checkpoints === 0)
-    ) {
-      return { items: [], mode: "view", fileCount: 0 };
-    }
-
-    const items: FsEntry[] = [];
-    const active = filtersActive(filters);
-    for (const e of entries.values()) {
-      if (e.kind !== "file" || !inView(e, v)) continue;
-      if (hideDup && hideDup.has(e.id)) continue;
-      if (active && !matches(e, entryMeta.get(e.id), ctx)) continue;
-      items.push(e);
-    }
-    sortEntries(items, sort.key, sort.dir, entryMeta);
-    return { items, mode: "view", fileCount: items.length };
-  }, [rev, entries, children, entryMeta, folderBytes, viewCounts, view, folderId, filters, sort, foldDuplicates, dupIndex]);
+/** Entries shown in the center browser for the current folder / smart view, filters and sort. */
+export function useListing(): ListingResult {
+  return useFrozenListing().listing;
 }
 
 export function useViewCounts(): ViewCounts {

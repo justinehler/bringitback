@@ -164,35 +164,43 @@ fn fourcc_name(cc: &[u8]) -> String {
     }
 }
 
-/// Finds and parses the `moov` box by walking the top-level boxes with small reads.
-pub fn movie_info(size: u64, read: ReadAt<'_>) -> Option<MovieInfo> {
+/// Largest `moov` box read into memory when inspecting an MP4/MOV file.
+const MAX_MOOV_BYTES: u64 = 16 << 20;
+/// Largest embedded video thumbnail returned from a `moov` box.
+const MAX_MOVIE_THUMB_BYTES: usize = 4 << 20;
+
+/// Walks top-level MP4/MOV boxes with small reads and returns the `moov` box body.
+fn read_moov_box(size: u64, read: ReadAt<'_>) -> Option<Vec<u8>> {
     let mut pos = 0u64;
-    let mut moov: Option<Vec<u8>> = None;
     for _ in 0..64 {
-        if pos + 8 > size {
+        if pos.checked_add(8).is_none_or(|end| end > size) {
             break;
         }
         let hdr = read(pos, 16)?;
         let mut len = u64::from(be32(&hdr, 0)?);
         let typ = hdr.get(4..8)?;
-        let mut hlen = 8;
+        let mut hlen = 8u64;
         if len == 1 {
             len = be64(&hdr, 8)?;
             hlen = 16;
         } else if len == 0 {
-            len = size - pos;
+            len = size.checked_sub(pos)?;
         }
         if len < hlen {
             break;
         }
         if typ == b"moov" {
-            let body_len = usize::try_from((len - hlen).min(16 << 20)).ok()?;
-            moov = Some(read(pos + hlen, body_len)?);
-            break;
+            let body_len = usize::try_from((len - hlen).min(MAX_MOOV_BYTES)).ok()?;
+            return read(pos + hlen, body_len);
         }
         pos = pos.checked_add(len)?;
     }
-    let moov = moov?;
+    None
+}
+
+/// Finds and parses the `moov` box by walking the top-level boxes with small reads.
+pub fn movie_info(size: u64, read: ReadAt<'_>) -> Option<MovieInfo> {
+    let moov = read_moov_box(size, read)?;
     let mvhd = find_box(&moov, &[b"mvhd"])?;
     let (timescale, duration) = if mvhd.first() == Some(&1) {
         (be32(mvhd, 20)?, be64(mvhd, 24)?)
@@ -232,6 +240,92 @@ pub fn movie_info(size: u64, read: ReadAt<'_>) -> Option<MovieInfo> {
         }
     }
     Some(info)
+}
+
+fn extract_covr_from_meta(meta: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    // ISO MP4 `meta` is a FullBox (4-byte version + flags); some QuickTime files omit it.
+    let candidates = [meta.get(4..), Some(meta)];
+    for children in candidates.into_iter().flatten() {
+        let Some(ilst) = find_box(children, &[b"ilst"]) else {
+            continue;
+        };
+        for (t, covr) in boxes(ilst) {
+            if t != b"covr" {
+                continue;
+            }
+            for (dt, data_body) in boxes(covr) {
+                if dt != b"data" {
+                    continue;
+                }
+                let Some(payload) = data_body.get(8..) else {
+                    continue;
+                };
+                if payload.is_empty() || payload.len() > MAX_MOVIE_THUMB_BYTES {
+                    continue;
+                }
+                let Some(mime) = sniff_image_mime(payload) else {
+                    continue;
+                };
+                if matches!(mime, "image/jpeg" | "image/png") {
+                    return Some((mime, payload.to_vec()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_camera_thm(body: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    // Camera `THM ` / `thmb` atoms either start directly with JPEG SOI or a short header.
+    let prefix_end = body.len().min(67);
+    let start = body
+        .get(..prefix_end)?
+        .windows(3)
+        .position(|w| w == b"\xFF\xD8\xFF")?;
+    let jpeg = body.get(start..)?;
+    if jpeg.is_empty() || jpeg.len() > MAX_MOVIE_THUMB_BYTES {
+        return None;
+    }
+    (sniff_image_mime(jpeg) == Some("image/jpeg")).then(|| ("image/jpeg", jpeg.to_vec()))
+}
+
+/// Extracts an embedded JPEG/PNG thumbnail from an MP4/MOV `moov` box, if present.
+///
+/// Checks standard iTunes/MP4 cover art (`moov -> udta -> meta -> ilst -> covr -> data`,
+/// plus direct `moov -> meta -> ...`) and camera thumbnail atoms (`moov -> udta -> THM `
+/// or `thmb`). Capped at 4 MiB; never decodes video frames.
+pub fn movie_thumbnail(size: u64, read: ReadAt<'_>) -> Option<(&'static str, Vec<u8>)> {
+    let moov = read_moov_box(size, read)?;
+    for (t, udta) in boxes(&moov) {
+        if t != b"udta" {
+            continue;
+        }
+        for (ut, child) in boxes(udta) {
+            if ut == b"meta" {
+                if let Some(found) = extract_covr_from_meta(child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    if let Some(meta) = find_box(&moov, &[b"meta"]) {
+        if let Some(found) = extract_covr_from_meta(meta) {
+            return Some(found);
+        }
+    }
+    for (t, udta) in boxes(&moov) {
+        if t != b"udta" {
+            continue;
+        }
+        for (ut, child) in boxes(udta) {
+            if ut == b"THM " || ut == b"thmb" {
+                if let Some(found) = extract_camera_thm(child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Duration (seconds) and codec of a WAV, FLAC or MP3 file from its first bytes.
@@ -445,5 +539,106 @@ mod tests {
         assert_eq!(pdf_page_count(pdf), Some(2));
         assert_eq!(pdf_title(pdf).as_deref(), Some("Quarterly report"));
         assert_eq!(pdf_page_count(b"%PDF-1.7"), None);
+    }
+
+    fn mp4_box(t: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(t);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn run_movie_thumb(file: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+        let mut read = |o: u64, n: usize| {
+            let o = usize::try_from(o).ok()?;
+            file.get(o..(o.saturating_add(n)).min(file.len()))
+                .map(<[u8]>::to_vec)
+        };
+        movie_thumbnail(file.len() as u64, &mut read)
+    }
+
+    #[test]
+    fn mp4_covr_jpeg_and_png_thumbnails() {
+        let jpeg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xFF\xD9";
+        let mut data_body = vec![0, 0, 0, 13, 0, 0, 0, 0];
+        data_body.extend_from_slice(jpeg);
+        let covr = mp4_box(b"covr", &mp4_box(b"data", &data_body));
+        let ilst = mp4_box(b"ilst", &covr);
+        let mut meta_body = vec![0u8; 4]; // FullBox version + flags
+        meta_body.extend_from_slice(&ilst);
+        let udta = mp4_box(b"udta", &mp4_box(b"meta", &meta_body));
+        let moov = mp4_box(b"moov", &udta);
+        let file = [
+            mp4_box(b"ftyp", b"isom\0\0\0\0"),
+            mp4_box(b"mdat", &[0; 32]),
+            moov,
+        ]
+        .concat();
+        assert_eq!(run_movie_thumb(&file), Some(("image/jpeg", jpeg.to_vec())));
+
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x10\x00\x00\x00\x10";
+        let mut png_data = vec![0, 0, 0, 14, 0, 0, 0, 0];
+        png_data.extend_from_slice(png);
+        let covr_png = mp4_box(b"covr", &mp4_box(b"data", &png_data));
+        let mut meta_png = vec![0u8; 4];
+        meta_png.extend_from_slice(&mp4_box(b"ilst", &covr_png));
+        let moov_png = mp4_box(b"moov", &mp4_box(b"udta", &mp4_box(b"meta", &meta_png)));
+        let file_png = [mp4_box(b"ftyp", b"mp42\0\0\0\0"), moov_png].concat();
+        assert_eq!(
+            run_movie_thumb(&file_png),
+            Some(("image/png", png.to_vec()))
+        );
+    }
+
+    #[test]
+    fn camera_thm_and_thmb_thumbnails() {
+        let jpeg = b"\xFF\xD8\xFF\xE1\x00\x08Exif\x00\x00\xFF\xD9";
+        let mut thm_body = vec![0x00, 0x01, 0x00, 0xa0, 0x00, 0x78]; // small camera header
+        thm_body.extend_from_slice(jpeg);
+        let moov_thm = mp4_box(b"moov", &mp4_box(b"udta", &mp4_box(b"THM ", &thm_body)));
+        let file_thm = [mp4_box(b"ftyp", b"mp41\0\0\0\0"), moov_thm].concat();
+        assert_eq!(
+            run_movie_thumb(&file_thm),
+            Some(("image/jpeg", jpeg.to_vec()))
+        );
+
+        let moov_thmb = mp4_box(b"moov", &mp4_box(b"udta", &mp4_box(b"thmb", jpeg)));
+        let file_thmb = [mp4_box(b"ftyp", b"qt  \0\0\0\0"), moov_thmb].concat();
+        assert_eq!(
+            run_movie_thumb(&file_thmb),
+            Some(("image/jpeg", jpeg.to_vec()))
+        );
+    }
+
+    #[test]
+    fn movie_thumbnail_handles_missing_corrupt_and_oversized_atoms() {
+        // Missing moov
+        assert_eq!(run_movie_thumb(&mp4_box(b"ftyp", b"isom\0\0\0\0")), None);
+        // Empty / truncated header
+        assert_eq!(run_movie_thumb(b""), None);
+        assert_eq!(run_movie_thumb(b"\x00\x00\x00\x04moov"), None);
+        // Corrupt zero-length / invalid box inside moov
+        let corrupt_moov = mp4_box(b"moov", b"\x00\x00\x00\x02udta\xFF\xFF\xFF\xFF");
+        assert_eq!(run_movie_thumb(&corrupt_moov), None);
+        // Non-image payload in covr
+        let mut bogus = vec![0u8; 8];
+        bogus.extend_from_slice(b"not an image");
+        let mut meta = vec![0u8; 4];
+        meta.extend_from_slice(&mp4_box(
+            b"ilst",
+            &mp4_box(b"covr", &mp4_box(b"data", &bogus)),
+        ));
+        let moov_bogus = mp4_box(b"moov", &mp4_box(b"udta", &mp4_box(b"meta", &meta)));
+        assert_eq!(run_movie_thumb(&moov_bogus), None);
+        // Oversized (> 4 MiB) payload in covr must be rejected
+        let mut huge = vec![0u8; 8 + MAX_MOVIE_THUMB_BYTES + 16];
+        huge[8..11].copy_from_slice(b"\xFF\xD8\xFF");
+        let mut huge_meta = vec![0u8; 4];
+        huge_meta.extend_from_slice(&mp4_box(
+            b"ilst",
+            &mp4_box(b"covr", &mp4_box(b"data", &huge)),
+        ));
+        let moov_huge = mp4_box(b"moov", &mp4_box(b"udta", &mp4_box(b"meta", &huge_meta)));
+        assert_eq!(run_movie_thumb(&moov_huge), None);
     }
 }
