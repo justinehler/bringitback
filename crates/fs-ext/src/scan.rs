@@ -1343,7 +1343,8 @@ struct EmitCtx<'a> {
 /// ancestors.
 #[derive(Default)]
 struct CandOut {
-    sent: HashMap<u64, u64>,
+    /// Placement signature and "placed in the tree" (not under `/$Orphans`) per id.
+    sent: HashMap<u64, (u64, bool)>,
     live_emitted: HashSet<u32>,
 }
 
@@ -1391,7 +1392,13 @@ fn emit_cands(
         }
         ready.insert(id);
         let sig = place_sig(path, *parent_id);
-        if out.sent.get(&id) == Some(&sig) {
+        let in_tree = !path.starts_with(ORPHAN_DIR);
+        // Only improvements are re-sent: never a move back under /$Orphans.
+        if out
+            .sent
+            .get(&id)
+            .is_some_and(|&(old, old_in_tree)| old == sig || (old_in_tree && !in_tree))
+        {
             continue;
         }
         if !ctx.include_live {
@@ -1427,7 +1434,7 @@ fn emit_cands(
         } else {
             score(ctx.bitmap, &e)
         };
-        out.sent.insert(id, sig);
+        out.sent.insert(id, (sig, in_tree));
         em.push(e, opts)?;
     }
     Ok(())

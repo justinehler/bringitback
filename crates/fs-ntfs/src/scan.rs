@@ -303,7 +303,8 @@ const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 /// are new or whose place improved (the engine upgrades orphans in place).
 #[derive(Debug, Default)]
 struct Sent {
-    sigs: HashMap<u64, u64>,
+    /// Placement signature and "placed in the tree" (not under `/$Orphans`) per id.
+    sigs: HashMap<u64, (u64, bool)>,
 }
 
 fn place_sig(path: &str, parent: Option<u64>) -> u64 {
@@ -316,12 +317,25 @@ fn place_sig(path: &str, parent: Option<u64>) -> u64 {
 impl Sent {
     fn record(&mut self, entries: &[FsEntry]) {
         for e in entries {
-            self.sigs.insert(e.id, place_sig(&e.path, e.parent_id));
+            self.sigs.insert(
+                e.id,
+                (
+                    place_sig(&e.path, e.parent_id),
+                    !e.path.starts_with(ORPHAN_DIR),
+                ),
+            );
         }
     }
 
+    /// `true` when sending `id` at `path` would not improve on what was sent (same
+    /// place, or a move back under `/$Orphans`).
     fn is_current(&self, id: u64, path: &str, parent: Option<u64>) -> bool {
-        self.sigs.get(&id) == Some(&place_sig(path, parent))
+        match self.sigs.get(&id) {
+            None => false,
+            Some(&(sig, in_tree)) => {
+                sig == place_sig(path, parent) || (in_tree && path.starts_with(ORPHAN_DIR))
+            }
+        }
     }
 }
 

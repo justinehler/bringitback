@@ -86,7 +86,8 @@ pub(crate) struct Emitter<'a> {
     emit: &'a mut dyn FnMut(ScanEvent),
     buf: Vec<FsEntry>,
     found: u64,
-    ids: HashMap<u64, u64>,
+    /// Placement signature and "placed in the tree" (not under `/$Orphans`) per id.
+    ids: HashMap<u64, (u64, bool)>,
     pass: HashSet<u64>,
     incremental: bool,
 }
@@ -148,7 +149,7 @@ impl<'a> Emitter<'a> {
         (self.incremental && self.pass.contains(&id))
             || match self.ids.get(&id) {
                 None => false,
-                Some(&old) => !self.incremental || old == sig,
+                Some(&old) => !self.incremental || old.0 == sig,
             }
     }
 
@@ -168,15 +169,21 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         let sig = entry_sig(&e, extra);
+        let in_tree = !e.path.starts_with(ORPHAN_DIR);
         match self.ids.get(&e.id) {
             None => self.found += 1,
-            Some(&old) => {
-                if !self.incremental || old == sig || e.source != EntrySource::DeletedOrphan {
+            Some(&(old, old_in_tree)) => {
+                // Only improvements are re-sent: never a move back under /$Orphans.
+                if !self.incremental
+                    || old == sig
+                    || e.source != EntrySource::DeletedOrphan
+                    || (old_in_tree && !in_tree)
+                {
                     return Ok(());
                 }
             }
         }
-        self.ids.insert(e.id, sig);
+        self.ids.insert(e.id, (sig, in_tree));
         self.buf.push(e);
         if self.buf.len() >= DEFAULT_BATCH_SIZE {
             self.flush();
