@@ -28,7 +28,12 @@
 //!     overwritten ([`DeletedJournal`](bib_fs::EntrySource::DeletedJournal));
 //!   - unreachable / freed nodes of the catalog, extents and attributes files and a
 //!     sweep of free allocation blocks for orphaned leaf nodes — e.g. the old catalog
-//!     of a quick-formatted volume ([`DeletedOrphan`](bib_fs::EntrySource::DeletedOrphan)).
+//!     of a quick-formatted volume ([`DeletedOrphan`](bib_fs::EntrySource::DeletedOrphan)),
+//!     with lost `H+` / `HX` / `BD` volume headers reported. Everything the metadata
+//!     gives is sent first; the free-space hunt then runs inside the engine's fused
+//!     block sweep when offered ([`MountedFs::scan_with_sweep`]) and streams what it
+//!     recovers in incremental flushes (early first flush, then every 2048 nodes or
+//!     15 s), re-sending orphans whose placement improved.
 //!
 //! Deleted entries are placed under their recovered or live parent folders; when the
 //! chain is lost they go to `/$Orphans`.
