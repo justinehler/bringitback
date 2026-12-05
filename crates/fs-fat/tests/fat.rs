@@ -3,14 +3,18 @@
 mod common;
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
+use bib_fs::ScanEvent;
 use bib_fs::{
     EntryKind, EntrySource, FilesystemDriver, FilesystemKind, ProbeConfidence, RecoveryHealth,
     ScanMode, ScanOptions, ORPHAN_DIR,
 };
-use bib_io::MemoryBlockDevice;
+use bib_io::{BlockDevice, MemoryBlockDevice};
 use common::fat::{FatImage, FatParams, FatType, Placement, ROOT};
-use common::{open, pattern, ratio, read_all, scan, scan_with};
+use common::{
+    assert_parents_first, device, last_versions, open, pattern, ratio, read_all, scan, scan_with,
+};
 use fs_fat::FatDriver;
 
 /// What the standard scenario created.
@@ -520,4 +524,95 @@ fn deleted_directory_reused_by_new_directory() {
     );
     assert!(!out.get("/New Folder/fresh.txt").deleted);
     assert!(out.find("/Old Folder/fresh.txt").is_none());
+}
+
+/// Feeds the device to a fused-sweep observer in fixed chunks, flagging while it runs.
+struct ChunkSweep {
+    dev: Arc<dyn BlockDevice>,
+    chunk: usize,
+    running: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl bib_fs::BlockSweep for ChunkSweep {
+    fn run(
+        &mut self,
+        observer: &mut dyn bib_fs::SweepObserver,
+    ) -> Result<bib_fs::SweepReport, bib_fs::BibFsError> {
+        self.running.store(true, Ordering::SeqCst);
+        let len = self.dev.len();
+        let mut buf = vec![0u8; self.chunk];
+        let mut off = 0u64;
+        while off < len {
+            let n = (len - off).min(self.chunk as u64) as usize;
+            self.dev.read_exact_at(off, &mut buf[..n]).unwrap();
+            observer.on_chunk(off, &buf[..n]);
+            off += n as u64;
+        }
+        self.running.store(false, Ordering::SeqCst);
+        Ok(bib_fs::SweepReport {
+            start_offset: 0,
+            bytes_scanned: len,
+            complete: true,
+        })
+    }
+}
+
+#[test]
+fn quick_format_streams_orphans_mid_sweep() {
+    let mut b = FatImage::new(FatParams::fat32());
+    let cs = b.cs;
+    let mut want = Vec::new();
+    for d in 0..12u64 {
+        let dir = b.mkdir(ROOT, &format!("Album {d}"));
+        for f in 0..2u64 {
+            let data = pattern(500 + d * 10 + f, cs * 2 + 5);
+            want.push((format!("photo{f}.jpg"), data.clone()));
+            b.add_file(dir.dir(), &format!("photo{f}.jpg"), &data);
+        }
+    }
+    b.quick_format(0x0000_0077);
+    let img = b.finish();
+    let dev = device(img);
+    let fs = FatDriver.open(Arc::clone(&dev)).unwrap();
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut sweep = ChunkSweep {
+        dev,
+        chunk: 64 * 1024,
+        running: Arc::clone(&running),
+    };
+    let mut mid = 0usize;
+    let mut log = Vec::new();
+    fs.scan_with_sweep(
+        &ScanOptions::new(ScanMode::FullWithCarve),
+        &mut |ev| {
+            if let ScanEvent::EntriesBatch(b) = ev {
+                if running.load(Ordering::SeqCst) {
+                    mid += 1;
+                }
+                log.extend(b);
+            }
+        },
+        &mut sweep,
+    )
+    .unwrap();
+    assert!(mid >= 1, "no orphaned folders streamed during the sweep");
+    let es = last_versions(log);
+    let problems = bib_fs::conformance::check_entries(&es);
+    assert!(problems.is_empty(), "{problems:#?}");
+    assert_parents_first(&es);
+    // Albums whose entries survive in the old root's continuation cluster are adopted
+    // under it with their real names; the others stay `Folder_<cluster>`.
+    for (name, data) in &want {
+        let hit = es.iter().any(|e| {
+            &e.name == name
+                && e.path.starts_with(ORPHAN_DIR)
+                && e.source == EntrySource::DeletedOrphan
+                && &read_all(fs.as_ref(), e) == data
+        });
+        assert!(hit, "{name} not recovered");
+    }
+    assert!(es.iter().any(|e| e.path.ends_with("/Album 9/photo1.jpg")));
+    assert!(es
+        .iter()
+        .any(|e| e.path.starts_with(&format!("{ORPHAN_DIR}/Folder_"))));
 }

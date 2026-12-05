@@ -797,3 +797,107 @@ fn orphaned_extent_leaf_is_rebuilt() {
         .iter()
         .any(|e| e.name.starts_with("extent-node-")));
 }
+
+/// Feeds the device to a fused-sweep observer in chunks that do not line up with
+/// filesystem blocks.
+struct ChunkSweep {
+    dev: Arc<dyn BlockDevice>,
+    chunk: usize,
+    chunks: usize,
+}
+
+impl bib_fs::BlockSweep for ChunkSweep {
+    fn run(
+        &mut self,
+        observer: &mut dyn bib_fs::SweepObserver,
+    ) -> Result<bib_fs::SweepReport, bib_fs::BibFsError> {
+        let len = self.dev.len();
+        let mut buf = vec![0u8; self.chunk];
+        let mut off = 0u64;
+        while off < len {
+            let n = (len - off).min(self.chunk as u64) as usize;
+            self.dev.read_exact_at(off, &mut buf[..n]).unwrap();
+            observer.on_chunk(off, &buf[..n]);
+            self.chunks += 1;
+            off += n as u64;
+        }
+        Ok(bib_fs::SweepReport {
+            start_offset: 0,
+            bytes_scanned: len,
+            complete: true,
+        })
+    }
+}
+
+/// The fused sweep finds the same orphaned metadata as the driver's own sweep.
+#[test]
+fn fused_sweep_matches_own_sweep() {
+    need_fixtures!();
+    let mut data = image("ext4");
+    // Wipe /photos/sparse.bin's inode and free its extent leaf (see
+    // `orphaned_extent_leaf_is_rebuilt`).
+    let leaf = {
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(data.clone()));
+        let fs = fs_ext::ExtFs::open(dev).unwrap();
+        let mounted = open(data.clone());
+        let s = scan(mounted.as_ref(), ScanMode::FastOnly);
+        let ino = by_path(&s.entries)["/photos/sparse.bin"].fs_meta["inode"]
+            .as_u64()
+            .unwrap() as u32;
+        let inode = fs.view().read_inode(ino).unwrap();
+        let leaf = fs.view().map_inode(&inode).meta_blocks[0];
+        let (_, blk, off) = fs.inode_location(ino).unwrap();
+        let bs = fs.block_size();
+        let fdb = u64::from(fs.superblock().first_data_block);
+        let bpg = u64::from(fs.superblock().blocks_per_group);
+        let g = ((leaf - fdb) / bpg) as usize;
+        let bit = (leaf - fdb) % bpg;
+        let bitmap_byte = (fs.groups()[g].block_bitmap * bs + bit / 8) as usize;
+        let isz = fs.superblock().inode_size() as usize;
+        let at = (blk * bs) as usize + off;
+        data[at..at + isz].fill(0);
+        data[bitmap_byte] &= !(1 << (bit % 8));
+        leaf
+    };
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(data));
+    let fs = ExtDriver.open(Arc::clone(&dev)).unwrap();
+    let own = scan(fs.as_ref(), ScanMode::DeepMetadata);
+    let mut sweep = ChunkSweep {
+        dev,
+        chunk: 3000,
+        chunks: 0,
+    };
+    let mut log = Vec::new();
+    fs.scan_with_sweep(
+        &ScanOptions::new(ScanMode::FullWithCarve),
+        &mut |ev| {
+            if let ScanEvent::EntriesBatch(b) = ev {
+                log.extend(b);
+            }
+        },
+        &mut sweep,
+    )
+    .unwrap();
+    assert!(sweep.chunks > 0);
+    let mut last: HashMap<u64, FsEntry> = HashMap::new();
+    for e in log {
+        last.insert(e.id, e);
+    }
+    let fused: Vec<FsEntry> = last.into_values().collect();
+    let problems = conformance::check_entries(&fused);
+    assert!(problems.is_empty(), "{problems:#?}");
+    let node = fused
+        .iter()
+        .find(|e| e.path == format!("/$Orphans/extent-node-{leaf}"))
+        .expect("extent leaf found by the fused sweep");
+    let ex = manifest()
+        .into_iter()
+        .find(|x| x.path == "/photos/sparse.bin")
+        .unwrap();
+    assert_eq!(sha(&read_all(fs.as_ref(), node)), ex.sha);
+    let mut a: Vec<&str> = own.entries.iter().map(|e| e.path.as_str()).collect();
+    let mut b: Vec<&str> = fused.iter().map(|e| e.path.as_str()).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    assert_eq!(a, b);
+}

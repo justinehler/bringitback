@@ -3,10 +3,13 @@
 //! sweep, plus journal-transaction and earlier-format history scans.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use bib_fs::{
-    score_extents, BibFsError, BlockBitmap, EntryKind, EntrySource, FsEntry, RecoveryHealth,
-    ScanEvent, ScanMode, ScanOptions, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
+    score_extents, BibFsError, BlockBitmap, BlockSweep, EntryKind, EntrySource, FsEntry,
+    RecoveryHealth, ScanEvent, ScanMode, ScanOptions, SweepObserver, DEFAULT_BATCH_SIZE,
+    ORPHAN_DIR,
 };
 use serde_json::{json, Value};
 
@@ -938,92 +941,67 @@ impl<'a> Recovery<'a> {
         }
     }
 
-    /// Scans free blocks for orphaned directory blocks and extent-tree leaves.
-    fn sweep_free_space(
-        &mut self,
+    /// Inspects block `b` (free-space sweep): an orphaned directory block (with `.` /
+    /// `..`) or, with an allocation bitmap, an orphaned extent-tree leaf.
+    fn sweep_block(
+        &self,
+        b: u64,
+        block: &[u8],
         bitmap: Option<&BlockBitmap>,
-        opts: &ScanOptions,
-        em: &mut Emitter<'_>,
-    ) -> Result<Vec<(u64, Mapping)>, BibFsError> {
+        hits: &mut SweepHits,
+    ) {
         let fs = self.fs;
-        let bs = fs.block_size();
         let total = fs.superblock().blocks_count;
         let fdb = u64::from(fs.superblock().first_data_block);
-        let o = fs.dir_options();
-        let leaf_max = ((bs - 12) / 12) as u16;
-        let mut leaves: Vec<(u64, Mapping)> = Vec::new();
-        let mut dirs: Vec<(u64, u32, ParsedDir)> = Vec::new();
-        let free = |b: u64| bitmap.is_none_or(|bm| !bm.is_allocated(b.saturating_sub(fdb)));
-        let mut blk = fdb;
-        let mut chunks = 0u64;
-        while blk < total {
-            let n = (total - blk).min(SWEEP_CHUNK);
-            chunks += 1;
-            if chunks.is_multiple_of(64) {
-                opts.check_cancelled()?;
-                em.progress("orphan sweep", blk * bs, total * bs);
-            }
-            if let Some(bm) = bitmap {
-                if bm.count_allocated(blk - fdb, n) == n {
-                    blk += n;
-                    continue;
-                }
-            }
-            let data = match fs.read_blocks(blk, n) {
-                Ok(d) => d,
-                Err(_) => {
-                    blk += n;
-                    continue;
-                }
-            };
-            for k in 0..n {
-                let b = blk + k;
-                if !free(b)
-                    || self.walk.dir_blocks.contains_key(&b)
-                    || self.cand_dir_blocks.contains_key(&b)
-                    || self.known_meta.contains(&b)
-                {
-                    continue;
-                }
-                let block = crate::bytes::slice(&data, (k * bs) as usize, bs as usize);
-                if let Some((me, _)) = dir::dot_entries(block, &o) {
-                    if !self.walk.dirs.contains_key(&me) && dirs.len() < MAX_SWEEP_HITS {
-                        let slack = !dir::is_htree_root(block, &o);
-                        dirs.push((b, me, dir::parse_block(block, &o, slack)));
-                    }
-                    continue;
-                }
-                if bitmap.is_none() || leaves.len() >= MAX_SWEEP_HITS {
-                    continue;
-                }
-                if let Some(h) = mapping::parse_header(block) {
-                    if h.depth == 0 && h.entries > 0 && h.max == leaf_max {
-                        let mut m = Mapping::default();
-                        let mut prev_end = 0u64;
-                        let mut ok = true;
-                        for i in 0..usize::from(h.entries) {
-                            let (l, p, len, uninit) = mapping::leaf_entry(block, i);
-                            if len == 0 || p == 0 || p.saturating_add(len) > total || l < prev_end {
-                                ok = false;
-                                break;
-                            }
-                            prev_end = l + len;
-                            m.runs.push(mapping::BlockRun {
-                                logical: l,
-                                physical: p,
-                                len,
-                                uninit,
-                            });
-                        }
-                        if ok {
-                            leaves.push((b, m));
-                        }
-                    }
-                }
-            }
-            blk += n;
+        if b < fdb
+            || b >= total
+            || bitmap.is_some_and(|bm| bm.is_allocated(b - fdb))
+            || self.walk.dir_blocks.contains_key(&b)
+            || self.cand_dir_blocks.contains_key(&b)
+            || self.known_meta.contains(&b)
+        {
+            return;
         }
-        em.progress("orphan sweep", total * bs, total * bs);
+        let o = fs.dir_options();
+        if let Some((me, _)) = dir::dot_entries(block, &o) {
+            if !self.walk.dirs.contains_key(&me) && hits.dirs_total < MAX_SWEEP_HITS {
+                let slack = !dir::is_htree_root(block, &o);
+                hits.dirs.push((b, me, dir::parse_block(block, &o, slack)));
+                hits.dirs_total += 1;
+            }
+            return;
+        }
+        if bitmap.is_none() || hits.leaves_total >= MAX_SWEEP_HITS {
+            return;
+        }
+        let bs = fs.block_size();
+        let leaf_max = ((bs - 12) / 12) as u16;
+        if let Some(h) = mapping::parse_header(block) {
+            if h.depth == 0 && h.entries > 0 && h.max == leaf_max {
+                let mut m = Mapping::default();
+                let mut prev_end = 0u64;
+                for i in 0..usize::from(h.entries) {
+                    let (l, p, len, uninit) = mapping::leaf_entry(block, i);
+                    if len == 0 || p == 0 || p.saturating_add(len) > total || l < prev_end {
+                        return;
+                    }
+                    prev_end = l + len;
+                    m.runs.push(mapping::BlockRun {
+                        logical: l,
+                        physical: p,
+                        len,
+                        uninit,
+                    });
+                }
+                hits.leaves.push((b, m));
+                hits.leaves_total += 1;
+            }
+        }
+    }
+
+    /// Takes in orphaned directory blocks found by the sweep: their names, their
+    /// owner (kept as a container when its inode is gone) and what they lead to.
+    fn ingest_dirs(&mut self, dirs: Vec<(u64, u32, ParsedDir)>) {
         for (b, me, parsed) in dirs {
             self.cand_dir_blocks.entry(b).or_insert(me);
             self.add_dir_names(me, &parsed, NameOrigin::Sweep);
@@ -1050,7 +1028,6 @@ impl<'a> Recovery<'a> {
                 }
             }
         }
-        Ok(leaves)
     }
 
     /// Picks the best name for a candidate.
@@ -1216,6 +1193,7 @@ pub(crate) fn scan_current(
     opts: &ScanOptions,
     em: &mut Emitter<'_>,
     journal: Option<&Journal>,
+    sweep: Option<&mut dyn BlockSweep>,
 ) -> Result<(), BibFsError> {
     let view = fs.view();
     let deep = opts.mode != ScanMode::FastOnly;
@@ -1282,42 +1260,152 @@ pub(crate) fn scan_current(
     r.place_unowned();
     r.drain(opts)?;
 
-    let mut leaves = Vec::new();
-    if deep {
-        em.phase("orphan sweep");
-        let metas: Vec<u64> = r
-            .cands
-            .values()
-            .flat_map(|c| r.view.map_inode(&c.inode).meta_blocks)
-            .collect();
-        r.known_meta.extend(metas);
-        leaves = r.sweep_free_space(bitmap.as_ref(), opts, em)?;
-        r.drain(opts)?;
+    let ctx = EmitCtx {
+        fs,
+        walk: &walk,
+        bitmap: bitmap.as_ref(),
+        include_live,
+    };
+    let mut out = CandOut::default();
+    if !deep {
+        em.phase("recovered entries");
+        emit_cands(&ctx, &r, &mut out, true, em, opts)?;
+        em.flush();
+        em.progress("recovered entries", 1, 1);
+        return Ok(());
     }
-
-    // Emit: live ancestors first (when live entries were not emitted), then candidates
-    // parents-first.
+    // What the metadata gives goes out before the sweep (placed entries, and orphans
+    // the engine can still upgrade).
     em.phase("recovered entries");
-    let placed = r.place_all();
-    let mut live_emitted: HashSet<u32> = HashSet::new();
-    if !include_live {
-        let mut needed: Vec<u32> = placed.values().filter_map(|p| p.3).collect();
-        needed.sort_unstable();
-        needed.dedup();
-        for d in needed {
-            ensure_live_dirs(fs, &walk, d, &mut live_emitted, em, opts)?;
-        }
+    emit_cands(&ctx, &r, &mut out, false, em, opts)?;
+    em.flush();
+
+    em.phase("orphan sweep");
+    let metas: Vec<u64> = r
+        .cands
+        .values()
+        .flat_map(|c| r.view.map_inode(&c.inode).meta_blocks)
+        .collect();
+    r.known_meta.extend(metas);
+    let mut hunt = ExtHunt {
+        ctx: &ctx,
+        r: &mut r,
+        out: &mut out,
+        em,
+        opts,
+        hits: SweepHits::default(),
+        carry: None,
+        last_flush: Instant::now(),
+        flushes: 0,
+        units: 0,
+    };
+    let outcome = match sweep {
+        Some(s) => match s.run(&mut hunt) {
+            Ok(rep) if rep.complete => Ok(()),
+            Ok(_) => Err(BibFsError::Cancelled),
+            Err(e) => Err(e),
+        },
+        None => hunt.read_free_space(),
+    };
+    // A stopped sweep still places what it found.
+    hunt.flush(true);
+    let flushes = hunt.flushes;
+    let (dirs, leaves) = (hunt.hits.dirs_total, hunt.hits.leaves_total);
+    drop(hunt);
+    if dirs + leaves > 0 {
+        em.warn(format!(
+            "orphan sweep: {dirs} directory blocks and {leaves} extent leaves found in free space ({flushes} incremental flushes)"
+        ));
     }
+    em.flush();
+    em.progress("recovered entries", 1, 1);
+    outcome
+}
+
+/// What the sweep found and has not taken in yet.
+#[derive(Default)]
+struct SweepHits {
+    dirs: Vec<(u64, u32, ParsedDir)>,
+    leaves: Vec<(u64, Mapping)>,
+    dirs_total: usize,
+    leaves_total: usize,
+}
+
+/// Read-only inputs of candidate emission.
+struct EmitCtx<'a> {
+    fs: &'a ExtFs,
+    walk: &'a Walk,
+    bitmap: Option<&'a BlockBitmap>,
+    include_live: bool,
+}
+
+/// What has been sent: placement signature per candidate id, live directories sent as
+/// ancestors.
+#[derive(Default)]
+struct CandOut {
+    /// Placement signature and "placed in the tree" (not under `/$Orphans`) per id.
+    sent: HashMap<u64, (u64, bool)>,
+    live_emitted: HashSet<u32>,
+}
+
+fn place_sig(path: &str, parent: Option<u64>) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    path.hash(&mut h);
+    parent.hash(&mut h);
+    h.finish()
+}
+
+/// Sends the candidates that are new or re-placed since the last call, parents
+/// first. Before the end (`last == false`) a candidate whose parent is unknown is held
+/// back unless it is an orphan (the engine upgrades orphans in place, not other
+/// tiers), and so are its children.
+fn emit_cands(
+    ctx: &EmitCtx<'_>,
+    r: &Recovery<'_>,
+    out: &mut CandOut,
+    last: bool,
+    em: &mut Emitter<'_>,
+    opts: &ScanOptions,
+) -> Result<(), BibFsError> {
+    let placed = r.place_all();
     let mut order: Vec<(usize, u64)> = placed
         .iter()
         .map(|(&id, p)| (p.1.matches('/').count(), id))
         .collect();
     order.sort_unstable();
+    let mut ready: HashSet<u64> = HashSet::new();
     for (_, id) in order {
-        let (Some(c), Some((name, path, parent_id, _))) = (r.cands.get(&id), placed.get(&id))
+        let (Some(c), Some((name, path, parent_id, live_parent))) =
+            (r.cands.get(&id), placed.get(&id))
         else {
             continue;
         };
+        if !last {
+            let ok = match (parent_id, live_parent) {
+                (_, Some(_)) => true,
+                (None, None) => c.source == EntrySource::DeletedOrphan,
+                (Some(p), None) => ready.contains(p) || out.sent.contains_key(p),
+            };
+            if !ok {
+                continue;
+            }
+        }
+        ready.insert(id);
+        let sig = place_sig(path, *parent_id);
+        let in_tree = !path.starts_with(ORPHAN_DIR);
+        // Only improvements are re-sent: never a move back under /$Orphans.
+        if out
+            .sent
+            .get(&id)
+            .is_some_and(|&(old, old_in_tree)| old == sig || (old_in_tree && !in_tree))
+        {
+            continue;
+        }
+        if !ctx.include_live {
+            if let Some(d) = live_parent {
+                ensure_live_dirs(ctx.fs, ctx.walk, *d, &mut out.live_emitted, em, opts)?;
+            }
+        }
         let mut extra = vec![("content_lost", json!(c.content_lost))];
         if let Some(n) = r.best_name(c) {
             extra.push(("name_source", json!(format!("{:?}", n.origin))));
@@ -1344,39 +1432,174 @@ pub(crate) fn scan_current(
         e.health = if c.content_lost {
             RecoveryHealth::Unknown
         } else {
-            score(bitmap.as_ref(), &e)
+            score(ctx.bitmap, &e)
         };
+        out.sent.insert(id, (sig, in_tree));
         em.push(e, opts)?;
     }
-    for (b, m) in leaves {
-        let id = node_id(b);
-        let bs = fs.block_size();
-        let size = m
-            .runs
-            .last()
-            .map(|r| (r.logical + r.len).saturating_mul(bs))
-            .unwrap_or(0);
-        let name = format!("extent-node-{b}");
-        let extents = m.extent_runs(bs, size);
-        let mut e = FsEntry {
-            id,
-            parent_id: None,
-            path: join(ORPHAN_DIR, &name),
-            name,
-            kind: EntryKind::File,
-            size,
-            deleted: true,
-            source: EntrySource::DeletedOrphan,
-            extents,
-            fs_meta: json!({"extent_leaf_block": b, "storage": "extents"}),
-            ..FsEntry::default()
-        };
-        e.health = score(bitmap.as_ref(), &e);
-        em.push(e, opts)?;
-    }
-    em.flush();
-    em.progress("recovered entries", 1, 1);
     Ok(())
+}
+
+/// An orphaned extent-tree leaf as an entry of its own.
+fn leaf_entry(fs: &ExtFs, bitmap: Option<&BlockBitmap>, b: u64, m: &Mapping) -> FsEntry {
+    let bs = fs.block_size();
+    let size = m
+        .runs
+        .last()
+        .map(|r| (r.logical + r.len).saturating_mul(bs))
+        .unwrap_or(0);
+    let name = format!("extent-node-{b}");
+    let extents = m.extent_runs(bs, size);
+    let mut e = FsEntry {
+        id: node_id(b),
+        parent_id: None,
+        path: join(ORPHAN_DIR, &name),
+        name,
+        kind: EntryKind::File,
+        size,
+        deleted: true,
+        source: EntrySource::DeletedOrphan,
+        extents,
+        fs_meta: json!({"extent_leaf_block": b, "storage": "extents"}),
+        ..FsEntry::default()
+    };
+    e.health = score(bitmap, &e);
+    e
+}
+
+/// First mid-sweep flush after this many directory blocks / extent leaves.
+const FIRST_FLUSH_UNITS: usize = 8;
+/// Later flushes after this many.
+const SUBSEQUENT_FLUSH_UNITS: usize = 2_048;
+/// Time after which pending finds are flushed before the first flush.
+const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Time after which pending finds are flushed later on.
+const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The orphan sweep of free blocks, fed by the engine's fused sweep or by
+/// [`ExtHunt::read_free_space`], streaming what it recovers in incremental flushes.
+struct ExtHunt<'h, 'a, 'e> {
+    ctx: &'h EmitCtx<'a>,
+    r: &'h mut Recovery<'a>,
+    out: &'h mut CandOut,
+    em: &'h mut Emitter<'e>,
+    opts: &'h ScanOptions,
+    hits: SweepHits,
+    /// A block straddling the previous chunk's end: `(block, bytes so far)`.
+    carry: Option<(u64, Vec<u8>)>,
+    last_flush: Instant,
+    flushes: u32,
+    units: usize,
+}
+
+impl ExtHunt<'_, '_, '_> {
+    fn inspect(&mut self, offset: u64, data: &[u8]) {
+        let bs = self.ctx.fs.block_size();
+        if bs == 0 || data.is_empty() {
+            return;
+        }
+        let before = self.hits.dirs.len() + self.hits.leaves.len();
+        let bitmap = self.ctx.bitmap;
+        if let Some((b, mut buf)) = self.carry.take() {
+            if b.saturating_mul(bs).saturating_add(buf.len() as u64) == offset {
+                let need = (bs as usize).saturating_sub(buf.len()).min(data.len());
+                buf.extend_from_slice(data.get(..need).unwrap_or_default());
+                if buf.len() as u64 == bs {
+                    self.r.sweep_block(b, &buf, bitmap, &mut self.hits);
+                } else {
+                    self.carry = Some((b, buf));
+                }
+            }
+        }
+        let end = offset.saturating_add(data.len() as u64);
+        let mut b = offset.div_ceil(bs);
+        while b.saturating_mul(bs) < end {
+            let start = b * bs;
+            let rel = usize::try_from(start - offset).unwrap_or(usize::MAX);
+            match data.get(rel..rel + bs as usize) {
+                Some(block) => self.r.sweep_block(b, block, bitmap, &mut self.hits),
+                None => {
+                    self.carry = Some((b, data.get(rel..).unwrap_or_default().to_vec()));
+                    break;
+                }
+            }
+            b += 1;
+        }
+        self.units += self.hits.dirs.len() + self.hits.leaves.len() - before;
+    }
+
+    /// The driver's own sweep: reads the free blocks in chunks.
+    fn read_free_space(&mut self) -> Result<(), BibFsError> {
+        let fs = self.ctx.fs;
+        let bs = fs.block_size();
+        let total = fs.superblock().blocks_count;
+        let fdb = u64::from(fs.superblock().first_data_block);
+        let mut blk = fdb;
+        let mut chunks = 0u64;
+        while blk < total {
+            let n = (total - blk).min(SWEEP_CHUNK);
+            chunks += 1;
+            if chunks.is_multiple_of(64) {
+                self.opts.check_cancelled()?;
+                self.em.progress("orphan sweep", blk * bs, total * bs);
+            }
+            if let Some(bm) = self.ctx.bitmap {
+                if bm.count_allocated(blk - fdb, n) == n {
+                    blk += n;
+                    continue;
+                }
+            }
+            if let Ok(data) = fs.read_blocks(blk, n) {
+                self.on_chunk(blk * bs, &data);
+            }
+            blk += n;
+        }
+        self.em.progress("orphan sweep", total * bs, total * bs);
+        Ok(())
+    }
+
+    fn due(&self) -> bool {
+        if self.units == 0 {
+            return false;
+        }
+        let (n, t) = if self.flushes == 0 {
+            (FIRST_FLUSH_UNITS, FIRST_FLUSH_INTERVAL)
+        } else {
+            (SUBSEQUENT_FLUSH_UNITS, SUBSEQUENT_FLUSH_INTERVAL)
+        };
+        self.units >= n || self.last_flush.elapsed() >= t
+    }
+
+    /// Takes in what was found and sends what is new or re-placed.
+    fn flush(&mut self, last: bool) {
+        let dirs = std::mem::take(&mut self.hits.dirs);
+        self.r.ingest_dirs(dirs);
+        let never = ScanOptions {
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ..self.opts.clone()
+        };
+        // Resolution and the last flush finish even when the scan was stopped.
+        let _ = self.r.drain(&never);
+        let opts = if last { &never } else { self.opts };
+        let _ = emit_cands(self.ctx, self.r, self.out, last, self.em, opts);
+        for (b, m) in std::mem::take(&mut self.hits.leaves) {
+            let e = leaf_entry(self.ctx.fs, self.ctx.bitmap, b, &m);
+            let _ = self.em.push(e, opts);
+        }
+        self.em.flush();
+        self.units = 0;
+        self.flushes += 1;
+        self.last_flush = Instant::now();
+    }
+}
+
+impl SweepObserver for ExtHunt<'_, '_, '_> {
+    fn on_chunk(&mut self, offset: u64, data: &[u8]) {
+        self.inspect(offset, data);
+        if !self.opts.is_cancelled() && self.due() {
+            self.flush(false);
+        }
+    }
 }
 
 /// Scans the state as of journal transaction `tid`: the live tree read through the

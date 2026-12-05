@@ -17,16 +17,19 @@
 //!   ([`EntrySource::DeletedFast`]), scored against `$Bitmap`.
 //! * In [`ScanMode::DeepMetadata`] and above, `FILE` records anywhere outside the
 //!   current MFT (quick-formatted volumes, a damaged `$MFT`), rebuilt into hierarchies
-//!   ([`EntrySource::DeletedOrphan`]).
+//!   ([`EntrySource::DeletedOrphan`]). The MFT's own tree is sent first; the sweep then
+//!   runs inside the engine's fused block sweep when offered
+//!   ([`MountedFs::scan_with_sweep`]) and streams what it rebuilds in incremental
+//!   flushes, re-sending orphans when a parent directory record turns up later.
 //! * `$UsnJrnl:$J` history: a [`HistoryKind::Journal`] point (scanning it lists the
 //!   files the journal mentions) and per-file `fs_meta.usn` context.
 
 use std::sync::Arc;
 
 use bib_fs::{
-    read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, EntryKind, FilesystemDriver,
-    FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult,
-    ScanEvent, ScanOptions, UnlockCredentials,
+    read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockSweep, EntryKind,
+    FilesystemDriver, FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs,
+    ProbeConfidence, ProbeResult, ScanEvent, ScanOptions, UnlockCredentials,
 };
 use bib_io::BlockDevice;
 use serde_json::{json, Value};
@@ -551,7 +554,16 @@ impl MountedFs for NtfsMounted {
         opts: &ScanOptions,
         emit: &mut dyn FnMut(ScanEvent),
     ) -> std::result::Result<(), BibFsError> {
-        crate::scan::scan(self, opts, emit)
+        crate::scan::scan(self, opts, emit, None)
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> std::result::Result<(), BibFsError> {
+        crate::scan::scan(self, opts, emit, Some(sweep))
     }
 
     fn allocation_bitmap(

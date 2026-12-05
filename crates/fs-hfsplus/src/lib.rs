@@ -1,7 +1,8 @@
 //! # fs-hfsplus
 //!
-//! Read-only, panic-free HFS+ / HFSX parsing written for data recovery, and
-//! BringItBack's HFS+ [`bib_fs::FilesystemDriver`] ([`HfsPlusDriver`]).
+//! Read-only, panic-free HFS+ / HFSX and classic HFS ("Mac OS Standard") parsing
+//! written for data recovery, and BringItBack's HFS-family
+//! [`bib_fs::FilesystemDriver`] ([`HfsPlusDriver`]).
 //!
 //! Every on-disk value is untrusted: all parsing is bounds-checked, B-tree traversal is
 //! limited in depth and node count with cycle detection, and damaged nodes are skipped
@@ -13,6 +14,8 @@
 //! - [`btree`]: the generic big-endian B-tree reader (header, index, leaf and map
 //!   nodes).
 //! - [`catalog`]: catalog keys, folder / file / thread records, names and dates.
+//! - [`classic`]: classic HFS — master directory block, 512-byte B-trees with 8-bit
+//!   keys, MacRoman names, fork mapping, the volume bitmap and its recovery scan.
 //! - [`fs`]: [`HfsVolume`] — fork mapping through the extents overflow file,
 //!   attributes, and the MSB-first allocation bitmap.
 //! - [`compress`]: `com.apple.decmpfs` transparent compression (zlib, LZVN, LZFSE;
@@ -20,7 +23,8 @@
 //! - [`journal`]: journal info block, journal header and block-list mining over the
 //!   whole circular buffer.
 //! - [`recover`]: deleted-record carving from node slack, freed nodes, journal copies
-//!   and free space.
+//!   and free space, plus the free-block node hunter shared by the fused
+//!   ([`bib_fs::MountedFs::scan_with_sweep`]) and stand-alone deep scans.
 //! - [`driver`]: the [`bib_fs`] driver ([`HfsPlusDriver`]) and its recovery scan.
 //!
 //! The crate never writes to the underlying device.
@@ -39,6 +43,7 @@
 pub mod btree;
 pub(crate) mod bytes;
 pub mod catalog;
+pub mod classic;
 pub mod compress;
 pub mod driver;
 pub mod fs;

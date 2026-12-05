@@ -2,6 +2,7 @@
 //! [`FsEntry`]s: path resolution, orphan placement, forks, compression and hard links.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use bib_fs::{
     score_extents, BibFsError, BlockBitmap, EntryKind, EntrySource, ExtentRun, FsEntry,
@@ -35,18 +36,18 @@ pub(crate) fn gen_id(cnid: u32, create: u32) -> u64 {
 }
 
 /// Id of a folder synthesized from a thread record whose CNID is live elsewhere.
-fn thread_id(cnid: u32) -> u64 {
+pub(crate) fn thread_id(cnid: u32) -> u64 {
     ORPHAN_ID | u64::from(cnid)
 }
 
 /// HFS seconds → contract milliseconds (`0` means unset).
-fn ts(secs: u32) -> Option<i64> {
+pub(crate) fn ts(secs: u32) -> Option<i64> {
     (secs != 0)
         .then(|| bib_fs::time::from_hfs_secs(secs))
         .flatten()
 }
 
-fn four_cc(v: u32) -> Value {
+pub(crate) fn four_cc(v: u32) -> Value {
     let b = v.to_be_bytes();
     if v != 0 && b.iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
         json!(String::from_utf8_lossy(&b))
@@ -55,12 +56,40 @@ fn four_cc(v: u32) -> Value {
     }
 }
 
+/// Placement signature of an entry: what must change for a re-emitted orphan to be
+/// worth sending again (path, parent, synthetic placeholder, content hint).
+pub(crate) fn placement_sig(path: &str, parent: Option<u64>, synthetic: bool, extra: u64) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    path.hash(&mut h);
+    parent.hash(&mut h);
+    synthetic.hash(&mut h);
+    extra.hash(&mut h);
+    h.finish()
+}
+
+fn entry_sig(e: &FsEntry, extra: u64) -> u64 {
+    let synthetic = e
+        .fs_meta
+        .get("synthetic")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    placement_sig(&e.path, e.parent_id, synthetic, extra)
+}
+
 /// Batching emitter.
+///
+/// Each id is emitted once, except in *incremental* mode (fused sweeps flushing
+/// recovered entries several times): an orphan ([`EntrySource::DeletedOrphan`])
+/// whose placement improved since it was sent is sent again, and the engine upgrades
+/// it in place.
 pub(crate) struct Emitter<'a> {
     emit: &'a mut dyn FnMut(ScanEvent),
     buf: Vec<FsEntry>,
     found: u64,
-    ids: HashSet<u64>,
+    /// Placement signature and "placed in the tree" (not under `/$Orphans`) per id.
+    ids: HashMap<u64, (u64, bool)>,
+    pass: HashSet<u64>,
+    incremental: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -69,8 +98,20 @@ impl<'a> Emitter<'a> {
             emit,
             buf: Vec::new(),
             found: 0,
-            ids: HashSet::new(),
+            ids: HashMap::new(),
+            pass: HashSet::new(),
+            incremental: false,
         }
+    }
+
+    /// Allows orphans to be re-sent when their placement improves.
+    pub(crate) fn set_incremental(&mut self) {
+        self.incremental = true;
+    }
+
+    /// Starts a new emission pass (an id is sent at most once per pass).
+    pub(crate) fn begin_pass(&mut self) {
+        self.pass.clear();
     }
 
     pub(crate) fn event(&mut self, ev: ScanEvent) {
@@ -93,20 +134,56 @@ impl<'a> Emitter<'a> {
             phase: phase.to_string(),
             bytes_done: done,
             bytes_total: total,
-            entries_found: self.found + self.buf.len() as u64,
+            entries_found: self.found,
         });
     }
 
     /// `true` if an entry with `id` was already emitted in this scan.
     pub(crate) fn emitted(&self, id: u64) -> bool {
-        self.ids.contains(&id)
+        self.ids.contains_key(&id)
     }
 
-    /// Queues `e` unless its id was already emitted.
+    /// `true` if emitting an entry `id` with placement `sig` would send nothing new
+    /// (so the caller can skip building it).
+    pub(crate) fn is_current(&self, id: u64, sig: u64) -> bool {
+        (self.incremental && self.pass.contains(&id))
+            || match self.ids.get(&id) {
+                None => false,
+                Some(&old) => !self.incremental || old.0 == sig,
+            }
+    }
+
+    /// Queues `e` unless its id was already emitted (see the type docs).
     pub(crate) fn push(&mut self, e: FsEntry, opts: &ScanOptions) -> Result<(), BibFsError> {
-        if !self.ids.insert(e.id) {
+        self.push_extra(e, 0, opts)
+    }
+
+    /// [`push`](Self::push) with an extra content hint folded into the signature.
+    pub(crate) fn push_extra(
+        &mut self,
+        e: FsEntry,
+        extra: u64,
+        opts: &ScanOptions,
+    ) -> Result<(), BibFsError> {
+        if self.incremental && !self.pass.insert(e.id) {
             return Ok(());
         }
+        let sig = entry_sig(&e, extra);
+        let in_tree = !e.path.starts_with(ORPHAN_DIR);
+        match self.ids.get(&e.id) {
+            None => self.found += 1,
+            Some(&(old, old_in_tree)) => {
+                // Only improvements are re-sent: never a move back under /$Orphans.
+                if !self.incremental
+                    || old == sig
+                    || e.source != EntrySource::DeletedOrphan
+                    || (old_in_tree && !in_tree)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        self.ids.insert(e.id, (sig, in_tree));
         self.buf.push(e);
         if self.buf.len() >= DEFAULT_BATCH_SIZE {
             self.flush();
@@ -117,7 +194,6 @@ impl<'a> Emitter<'a> {
 
     pub(crate) fn flush(&mut self) {
         if !self.buf.is_empty() {
-            self.found += self.buf.len() as u64;
             let batch = std::mem::take(&mut self.buf);
             (self.emit)(ScanEvent::EntriesBatch(batch));
         }
@@ -431,7 +507,7 @@ fn bsd_meta(m: &mut Map<String, Value>, cnid: u32, parent: u32, bsd: &crate::cat
     m.insert("admin_flags".into(), json!(bsd.admin_flags));
 }
 
-fn runs_json(runs: &[ExtentRun]) -> Value {
+pub(crate) fn runs_json(runs: &[ExtentRun]) -> Value {
     json!(runs
         .iter()
         .map(|r| json!([r.logical_offset, r.phys_offset, r.len]))
@@ -868,6 +944,17 @@ pub(crate) fn emit_recovered(
     if dels.is_empty() {
         return Ok(());
     }
+    // Two earlier generations of one CNID share an id: keep the newest copy, so the
+    // choice does not depend on hash order (and stays stable across incremental
+    // flushes).
+    dels.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| b.found.rank().cmp(&a.found.rank()))
+            .then_with(|| a.found.key.name.cmp(&b.found.key.name))
+            .then_with(|| a.found.key.parent_id.cmp(&b.found.key.parent_id))
+    });
+    dels.dedup_by_key(|d| d.id);
+    em.begin_pass();
     // Recovered folders by CNID (current-generation copies win).
     let mut dfolders: HashMap<u32, DelFolder> = HashMap::new();
     for d in &dels {
@@ -1005,9 +1092,14 @@ pub(crate) fn emit_recovered(
     folder_out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (_, path, c, pid) in folder_out {
         let Some(df) = dfolders.get(&c) else { continue };
+        if em.is_current(df.id, placement_sig(&path, Some(pid), df.from_thread, 0)) {
+            continue;
+        }
         let mut extra = vec![("origin", json!(df.origin))];
         if df.from_thread {
             extra.push(("from_thread", json!(true)));
+            // A placeholder: the folder record itself may still turn up.
+            extra.push(("synthetic", json!(true)));
         }
         if df.old_gen {
             extra.push(("earlier_generation", json!(true)));
@@ -1034,6 +1126,10 @@ pub(crate) fn emit_recovered(
         let CatalogRecord::File(fr) = &d.found.rec else {
             continue;
         };
+        let hint = overflow_hint(rec, fr.file_id);
+        if em.is_current(d.id, placement_sig(&path, Some(pid), false, hint)) {
+            continue;
+        }
         let mut extra = vec![("origin", json!(d.found.origin))];
         if d.old_gen {
             extra.push(("earlier_generation", json!(true)));
@@ -1053,10 +1149,17 @@ pub(crate) fn emit_recovered(
             },
             fr,
         );
-        em.push(e, opts)?;
+        em.push_extra(e, hint, opts)?;
     }
     em.flush();
     Ok(())
+}
+
+/// Recovered extents-overflow / decmpfs records known for a file (content may improve
+/// when more of them turn up during a sweep).
+fn overflow_hint(rec: &Recovered, cnid: u32) -> u64 {
+    let n = |f: u8| rec.overflow.get(&(cnid, f)).map_or(0, |m| m.len() as u64);
+    n(FORK_DATA) + n(FORK_RSRC) + u64::from(rec.decmpfs.contains_key(&cnid))
 }
 
 /// Places recovered folders, preferring live parents for current-generation items and

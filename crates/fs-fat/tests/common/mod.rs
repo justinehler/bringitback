@@ -97,7 +97,23 @@ pub fn scan_with(fs: &dyn MountedFs, opts: &ScanOptions) -> ScanOut {
         _ => {}
     })
     .expect("scan");
+    out.entries = last_versions(std::mem::take(&mut out.entries));
     out
+}
+
+/// Deep scans stream orphans incrementally and re-send an entry when its placement
+/// improves (the engine upgrades it in place): keep each id's last version, ordered by
+/// when it was last sent.
+pub fn last_versions(log: Vec<FsEntry>) -> Vec<FsEntry> {
+    let mut last: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for (i, e) in log.iter().enumerate() {
+        last.insert(e.id, i);
+    }
+    log.into_iter()
+        .enumerate()
+        .filter(|(i, e)| last.get(&e.id) == Some(i))
+        .map(|(_, e)| e)
+        .collect()
 }
 
 pub fn scan(fs: &dyn MountedFs, mode: ScanMode) -> ScanOut {

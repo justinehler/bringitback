@@ -1,6 +1,6 @@
 //! The directory-tree walker shared by live, deleted and orphan scanning.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bib_fs::{
     AllocationBitmap, BibFsError, BlockBitmap, EntryKind, EntrySource, ExtentRun, FsEntry,
@@ -101,6 +101,15 @@ pub(crate) struct Walker<'a> {
     short_chains: usize,
     limit_warned: bool,
     orphans_created: bool,
+    /// Orphan folders by the device offset of their first directory cluster.
+    orphan_roots: HashMap<u64, usize>,
+    /// Indices of deleted entries by parent id.
+    kids: HashMap<u64, Vec<usize>>,
+    /// Indices of already-pushed entries changed since (adopted orphan subtrees), in
+    /// parent-before-child order.
+    pub dirty: Vec<usize>,
+    /// Keep walking after the stop flag is set (placing what a stopped sweep found).
+    pub ignore_stop: bool,
 }
 
 /// Replaces path separators and NULs; empty and dot names get `fallback`.
@@ -194,6 +203,10 @@ impl<'a> Walker<'a> {
             short_chains: 0,
             limit_warned: false,
             orphans_created: false,
+            orphan_roots: HashMap::new(),
+            kids: HashMap::new(),
+            dirty: Vec::new(),
+            ignore_stop: false,
         }
     }
 
@@ -261,8 +274,68 @@ impl<'a> Walker<'a> {
             }
             self.live_paths.insert(e.path.clone());
         }
+        if e.deleted {
+            if let Some(p) = e.parent_id {
+                self.kids.entry(p).or_default().push(self.entries.len());
+            }
+        }
         self.entries.push(e);
         Some(self.entries.len() - 1)
+    }
+
+    /// When a deleted subdirectory entry points at a directory already listed as an
+    /// orphan folder (found earlier by the sweep, before its parent), moves that folder
+    /// and its subtree under the entry — keeping the folder's id so an emitted orphan
+    /// is upgraded in place — and returns `true`.
+    fn adopt_orphan(&mut self, geo: &Geometry, first: u32, entry: &FsEntry) -> bool {
+        let Some(off) = geo.cluster_offset(first) else {
+            return false;
+        };
+        let Some(&oi) = self.orphan_roots.get(&off) else {
+            return false;
+        };
+        let Some(o) = self.entries.get_mut(oi) else {
+            return false;
+        };
+        if entry.parent_id == Some(o.id) {
+            return false;
+        }
+        self.orphan_roots.remove(&off);
+        let oid = o.id;
+        let found_as = std::mem::replace(&mut o.fs_meta, entry.fs_meta.clone());
+        o.name = entry.name.clone();
+        o.path = entry.path.clone();
+        o.parent_id = entry.parent_id;
+        o.created = entry.created;
+        o.modified = entry.modified;
+        o.accessed = entry.accessed;
+        o.source = entry.source;
+        o.deleted = true;
+        set_meta(o, "adopted_orphan_folder", found_as);
+        self.dirty.push(oi);
+        // Re-path the subtree (breadth first, so parents precede children).
+        let mut queue = std::collections::VecDeque::from([(oid, entry.path.clone())]);
+        let mut steps = 0usize;
+        while let Some((pid, ppath)) = queue.pop_front() {
+            steps += 1;
+            if steps > MAX_ENTRIES {
+                break;
+            }
+            let Some(kids) = self.kids.get(&pid) else {
+                continue;
+            };
+            for &ci in kids {
+                let Some(c) = self.entries.get_mut(ci) else {
+                    continue;
+                };
+                c.path = format!("{ppath}/{}", c.name);
+                self.dirty.push(ci);
+                if c.kind == EntryKind::Directory && c.id != pid {
+                    queue.push_back((c.id, c.path.clone()));
+                }
+            }
+        }
+        true
     }
 
     /// Walks the live tree; deleted directories found on the way are queued.
@@ -291,7 +364,9 @@ impl<'a> Walker<'a> {
     /// Processes directory tasks depth-first.
     pub fn run(&mut self, mut stack: Vec<DirTask>) -> Result<(), BibFsError> {
         while let Some(task) = stack.pop() {
-            self.opts.check_cancelled()?;
+            if !self.ignore_stop {
+                self.opts.check_cancelled()?;
+            }
             let exfat = match task.loc {
                 DirLoc::Root => self.vol.geometry().is_exfat(),
                 DirLoc::FatChain { .. } | DirLoc::FatRecovered { .. } | DirLoc::Raw { .. } => false,
@@ -613,6 +688,9 @@ impl<'a> Walker<'a> {
                 extents: Vec::new(),
                 fs_meta,
             };
+            if is_dir && deleted && task.resolvable && self.adopt_orphan(&geo, first, &entry) {
+                continue;
+            }
             let Some(index) = self.push(entry) else {
                 continue;
             };
@@ -904,6 +982,9 @@ impl<'a> Walker<'a> {
             extents: Vec::new(),
             fs_meta,
         };
+        if is_dir && deleted && self.adopt_orphan(geo, set.first_cluster, &entry) {
+            return None;
+        }
         let index = self.push(entry)?;
         let path = self
             .entries
@@ -1005,6 +1086,11 @@ impl<'a> Walker<'a> {
         self.ensure_orphans_dir();
         let id = orphan_folder_id(offset);
         let path = format!("{ORPHAN_DIR}/{name}");
+        // A placeholder name: the folder's own directory entry may still turn up.
+        let mut meta = meta;
+        if let Some(m) = meta.as_object_mut() {
+            m.insert("synthetic".into(), json!(true));
+        }
         let Some(index) = self.push(FsEntry {
             id,
             parent_id: Some(ID_ORPHANS),
@@ -1023,6 +1109,7 @@ impl<'a> Walker<'a> {
         }) else {
             return Ok(());
         };
+        self.orphan_roots.insert(offset, index);
         self.run(vec![DirTask {
             entry_index: Some(index),
             id: Some(id),

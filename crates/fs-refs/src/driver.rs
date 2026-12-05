@@ -18,9 +18,9 @@
 use std::sync::{Arc, OnceLock};
 
 use bib_fs::{
-    AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, FilesystemDriver, FilesystemKind,
-    FsEntry, HistoryKind, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, ScanEvent,
-    ScanMode, ScanOptions, UnlockCredentials,
+    AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, BlockSweep, FilesystemDriver,
+    FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult,
+    ScanEvent, ScanMode, ScanOptions, UnlockCredentials,
 };
 use serde_json::json;
 
@@ -126,6 +126,46 @@ impl RefsMounted {
     }
 }
 
+impl RefsMounted {
+    fn scan_inner(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: Option<&mut dyn BlockSweep>,
+    ) -> Result<(), BibFsError> {
+        let bm = self.bitmap();
+        let mut em = Emitter::new(emit);
+        match opts.history_id.as_deref() {
+            None => {
+                for w in &self.fs.warnings {
+                    em.warn(w.clone());
+                }
+                if bm.is_none() {
+                    em.warn("allocator table unreadable; deleted entries are not scored");
+                }
+                if opts.mode != ScanMode::FastOnly {
+                    em.event(ScanEvent::HistoryPoints(self.history_points()?));
+                }
+                scan_current(&self.fs, bm.as_deref(), opts, &mut em, sweep)
+            }
+            Some(h) => {
+                let seq = h
+                    .strip_prefix(CP_PREFIX)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| BibFsError::NotFound(format!("history point {h:?}")))?;
+                let cp = self
+                    .fs
+                    .checkpoints
+                    .iter()
+                    .skip(1)
+                    .find(|c| c.sequence == seq)
+                    .ok_or_else(|| BibFsError::NotFound(format!("history point {h:?}")))?;
+                scan_checkpoint(&self.fs, cp, bm.as_deref(), opts, &mut em)
+            }
+        }
+    }
+}
+
 impl MountedFs for RefsMounted {
     fn info(&self) -> ProbeResult {
         info(self.fs.meta(), self.label.clone())
@@ -155,36 +195,19 @@ impl MountedFs for RefsMounted {
     }
 
     fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
-        let bm = self.bitmap();
-        let mut em = Emitter::new(emit);
-        match opts.history_id.as_deref() {
-            None => {
-                for w in &self.fs.warnings {
-                    em.warn(w.clone());
-                }
-                if bm.is_none() {
-                    em.warn("allocator table unreadable; deleted entries are not scored");
-                }
-                if opts.mode != ScanMode::FastOnly {
-                    em.event(ScanEvent::HistoryPoints(self.history_points()?));
-                }
-                scan_current(&self.fs, bm.as_deref(), opts, &mut em)
-            }
-            Some(h) => {
-                let seq = h
-                    .strip_prefix(CP_PREFIX)
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .ok_or_else(|| BibFsError::NotFound(format!("history point {h:?}")))?;
-                let cp = self
-                    .fs
-                    .checkpoints
-                    .iter()
-                    .skip(1)
-                    .find(|c| c.sequence == seq)
-                    .ok_or_else(|| BibFsError::NotFound(format!("history point {h:?}")))?;
-                scan_checkpoint(&self.fs, cp, bm.as_deref(), opts, &mut em)
-            }
+        self.scan_inner(opts, emit, None)
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        if opts.mode == ScanMode::FastOnly || opts.history_id.is_some() {
+            return self.scan(opts, emit);
         }
+        self.scan_inner(opts, emit, Some(sweep))
     }
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {

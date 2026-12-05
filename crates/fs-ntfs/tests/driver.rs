@@ -656,3 +656,86 @@ fn parent_cycles_and_self_parents_become_orphans() {
         assert_eq!(find(e, "/$Orphans/Selfish").parent_id, None);
     }
 }
+
+/// Feeds the device to a fused-sweep observer in chunks that records straddle.
+struct ChunkSweep {
+    dev: Arc<dyn BlockDevice>,
+    chunk: usize,
+    chunks: usize,
+}
+
+impl bib_fs::BlockSweep for ChunkSweep {
+    fn run(
+        &mut self,
+        observer: &mut dyn bib_fs::SweepObserver,
+    ) -> Result<bib_fs::SweepReport, BibFsError> {
+        let len = self.dev.len();
+        let mut buf = vec![0u8; self.chunk];
+        let mut off = 0u64;
+        while off < len {
+            let n = (len - off).min(self.chunk as u64) as usize;
+            self.dev.read_exact_at(off, &mut buf[..n]).unwrap();
+            observer.on_chunk(off, &buf[..n]);
+            self.chunks += 1;
+            off += n as u64;
+        }
+        Ok(bib_fs::SweepReport {
+            start_offset: 0,
+            bytes_scanned: len,
+            complete: true,
+        })
+    }
+}
+
+#[test]
+fn quick_format_recovered_through_fused_sweep() {
+    let d = dev(quick_formatted_volume());
+    let fs = NtfsDriver.open(Arc::clone(&d)).unwrap();
+    let mut sweep = ChunkSweep {
+        dev: d,
+        chunk: 3 * 1024 + 512,
+        chunks: 0,
+    };
+    let mut log: Vec<FsEntry> = Vec::new();
+    let mut root_first = None;
+    fs.scan_with_sweep(
+        &ScanOptions::new(ScanMode::FullWithCarve),
+        &mut |ev| {
+            if let ScanEvent::EntriesBatch(b) = ev {
+                if root_first.is_none() {
+                    root_first = Some(b.iter().any(|e| e.id == 5));
+                }
+                log.extend(b);
+            }
+        },
+        &mut sweep,
+    )
+    .unwrap();
+    assert!(sweep.chunks > 0);
+    // The MFT's own tree goes out before the sweep.
+    assert_eq!(root_first, Some(true));
+    let mut last = std::collections::HashMap::new();
+    for e in &log {
+        last.insert(e.id, e.clone());
+    }
+    let e: Vec<FsEntry> = last.into_values().collect();
+    let problems = conformance::check_entries(&e);
+    assert!(problems.is_empty(), "{problems:#?}");
+    let docs = find(&e, "/Documents");
+    assert!(docs.deleted);
+    assert_eq!(docs.source, EntrySource::DeletedOrphan);
+    let big = find(&e, "/Documents/big.bin");
+    assert_eq!(big.parent_id, Some(docs.id));
+    assert_eq!(read_all(fs.as_ref(), big), big_content());
+    assert_eq!(
+        read_all(fs.as_ref(), find(&e, "/Old/Nested/tiny.txt")),
+        TINY_TEXT
+    );
+    // Same result as the driver's own sweep.
+    let plain = scan_mode(fs.as_ref(), ScanMode::FullWithCarve);
+    let mut a: Vec<&str> = plain.entries.iter().map(|x| x.path.as_str()).collect();
+    let mut b: Vec<&str> = e.iter().map(|x| x.path.as_str()).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    assert_eq!(a, b);
+}
