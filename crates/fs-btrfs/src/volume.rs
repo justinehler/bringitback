@@ -8,11 +8,11 @@ use bib_fs::{BibFsError, BlockDevice};
 
 use crate::btree::{NodeCheck, RootPtr, TreeReader, WalkStats};
 use crate::checksum::{verify_block, Verify};
-use crate::chunk::ChunkMap;
+use crate::chunk::{profile_name, ChunkMap, MultiDevice};
 use crate::fstree::TreeData;
 use crate::structs::{
-    key_type, objectid, parse_dir_items, BackupRoot, Chunk, RootItem, RootRef, Superblock,
-    SUPER_INFO_SIZE, SUPER_MIRRORS,
+    chunk_type, key_type, objectid, parse_dir_items, BackupRoot, Chunk, RootItem, RootRef,
+    Superblock, SUPER_INFO_SIZE, SUPER_MIRRORS,
 };
 use crate::util::corrupt;
 
@@ -158,9 +158,115 @@ impl RootTree {
     }
 }
 
+/// Member-device state of a (possibly multi-device) filesystem.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceReport {
+    /// `num_devices` from the superblock.
+    pub num_devices: u64,
+    /// Member devices attached (by devid).
+    pub present: Vec<u64>,
+    /// Member devices referenced by chunk stripes but not attached.
+    pub missing: Vec<u64>,
+    /// Profile per block-group type (`"data"`, `"metadata"`, `"system"`).
+    pub profiles: BTreeMap<String, String>,
+    /// Chunks only partly readable without the missing members.
+    pub degraded_chunks: u64,
+    /// Bytes of chunks only partly readable.
+    pub degraded_bytes: u64,
+}
+
+impl DeviceReport {
+    fn build(sb: &Superblock, map: &ChunkMap, devices: &MultiDevice) -> Self {
+        let present = devices.devids();
+        let mut present_eff = present.clone();
+        if present_eff.contains(&0) {
+            present_eff.insert(map.local_devid());
+        }
+        let mut profiles = BTreeMap::new();
+        let mut degraded_chunks = 0u64;
+        let mut degraded_bytes = 0u64;
+        for c in map.chunks() {
+            for (bit, name) in [
+                (chunk_type::DATA, "data"),
+                (chunk_type::METADATA, "metadata"),
+                (chunk_type::SYSTEM, "system"),
+            ] {
+                if c.ty & bit != 0 {
+                    let p = profile_name(c.ty).to_string();
+                    let e = profiles.entry(name.to_string()).or_insert_with(String::new);
+                    if e.is_empty() {
+                        *e = p;
+                    } else if !e.split('+').any(|x| x == p) {
+                        e.push('+');
+                        e.push_str(&p);
+                    }
+                }
+            }
+            if ChunkMap::chunk_coverage(c, &present_eff) < 1.0 {
+                degraded_chunks += 1;
+                degraded_bytes = degraded_bytes.saturating_add(c.length);
+            }
+        }
+        let missing = map
+            .devices_referenced()
+            .into_iter()
+            .filter(|d| !present_eff.contains(d))
+            .collect();
+        Self {
+            num_devices: sb.num_devices,
+            present: present_eff.into_iter().filter(|&d| d != 0).collect(),
+            missing,
+            profiles,
+            degraded_chunks,
+            degraded_bytes,
+        }
+    }
+
+    /// A human-readable warning when member devices are missing.
+    pub fn warning(&self) -> Option<String> {
+        if self.missing.is_empty() && self.num_devices <= 1 {
+            return None;
+        }
+        if self.missing.is_empty() {
+            return None;
+        }
+        let list = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        let profiles = self
+            .profiles
+            .iter()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(if self.degraded_chunks == 0 {
+            format!(
+                "multi-device filesystem ({} devices; {profiles}): member device(s) {} are \
+                 missing, but every chunk keeps a readable copy or parity on device(s) {}",
+                self.num_devices,
+                list(&self.missing),
+                list(&self.present)
+            )
+        } else {
+            format!(
+                "multi-device filesystem ({} devices; {profiles}): member device(s) {} are \
+                 missing; {} chunk(s) ({} MiB) are striped across them and read only partly \
+                 (missing stripes read as zeros). Attach the other member disks to recover \
+                 them fully",
+                self.num_devices,
+                list(&self.missing),
+                self.degraded_chunks,
+                self.degraded_bytes >> 20
+            )
+        })
+    }
+}
+
 /// An opened Btrfs filesystem (one device).
 pub struct BtrfsFs {
     dev: Arc<dyn BlockDevice>,
+    devices: MultiDevice,
+    devices_report: DeviceReport,
+    /// Backup roots of every trustworthy superblock copy, newest first.
+    all_backups: Vec<BackupRoot>,
     sb: Superblock,
     sb_mirror: usize,
     sb_csum: Verify,
@@ -183,11 +289,64 @@ impl std::fmt::Debug for BtrfsFs {
 
 impl BtrfsFs {
     /// Opens the filesystem on `dev`.
+    ///
+    /// Superblock copies are tried in order of trust (primary, then the newest good
+    /// mirror, then any copy with sane geometry); a copy whose chunk tree and every
+    /// backup root are unreadable falls through to the next one.
     pub fn open(dev: Arc<dyn BlockDevice>, opts: OpenOptions) -> Result<Self, BibFsError> {
         let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         let cands = read_superblocks(dev.as_ref());
         let chosen =
             choose_superblock(&cands).ok_or_else(|| corrupt("no usable Btrfs superblock found"))?;
+        let mut order: Vec<&SuperCandidate> = vec![chosen];
+        let mut rest: Vec<&SuperCandidate> = cands
+            .iter()
+            .filter(|c| c.mirror != chosen.mirror && (c.is_good() || c.valid))
+            .collect();
+        rest.sort_by_key(|c| {
+            (
+                std::cmp::Reverse(c.is_good()),
+                std::cmp::Reverse(c.sb.as_ref().map(|s| s.generation)),
+            )
+        });
+        order.extend(rest);
+        let mut first_err = None;
+        let mut tried_note: Vec<String> = Vec::new();
+        for cand in order {
+            match Self::open_candidate(Arc::clone(&dev), &cands, cand, opts) {
+                Ok(mut fs) => {
+                    if cand.mirror != chosen.mirror {
+                        fs.warnings.insert(
+                            0,
+                            format!(
+                                "superblock {} could not be mounted ({}); mounted backup \
+                                 superblock {} at {:#x}",
+                                chosen.mirror,
+                                tried_note.first().cloned().unwrap_or_default(),
+                                cand.mirror,
+                                cand.offset
+                            ),
+                        );
+                    }
+                    return Ok(fs);
+                }
+                Err(e) => {
+                    tried_note.push(e.to_string());
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(first_err.unwrap_or_else(|| corrupt("no usable Btrfs superblock found")))
+    }
+
+    fn open_candidate(
+        dev: Arc<dyn BlockDevice>,
+        cands: &[SuperCandidate],
+        chosen: &SuperCandidate,
+        opts: OpenOptions,
+    ) -> Result<Self, BibFsError> {
         let sb = chosen
             .sb
             .clone()
@@ -209,7 +368,23 @@ impl BtrfsFs {
             verify_csum: opts.verify_checksums,
         };
         let devid = sb.dev_item.devid;
-        let bootstrap = ChunkMap::from_sys_chunk_array(devid, &sb.sys_chunk_array);
+        let mut bootstrap = ChunkMap::from_sys_chunk_array(devid, &sb.sys_chunk_array);
+        if bootstrap.is_empty() {
+            // A damaged sys_chunk_array: borrow one from another copy of this filesystem.
+            if let Some(other) = cands
+                .iter()
+                .filter_map(|c| c.sb.as_ref())
+                .filter(|o| o.fsid == sb.fsid)
+                .map(|o| ChunkMap::from_sys_chunk_array(devid, &o.sys_chunk_array))
+                .find(|m| !m.is_empty())
+            {
+                warnings.push(
+                    "superblock sys_chunk_array is empty; bootstrapped from a superblock mirror"
+                        .into(),
+                );
+                bootstrap = other;
+            }
+        }
         if bootstrap.is_empty() {
             return Err(corrupt("superblock sys_chunk_array holds no chunks"));
         }
@@ -259,8 +434,27 @@ impl BtrfsFs {
         if !chunk_ok {
             warnings.push("chunk tree unreadable; only system chunks are mapped".into());
         }
+        let mut all_backups: Vec<BackupRoot> = cands
+            .iter()
+            .filter(|c| c.is_good())
+            .filter_map(|c| c.sb.as_ref())
+            .filter(|o| o.fsid == sb.fsid)
+            .flat_map(|o| o.backup_roots.iter().copied())
+            .chain(sb.backup_roots.iter().copied())
+            .filter(|b| !b.is_empty())
+            .collect();
+        all_backups.sort_by_key(|b| std::cmp::Reverse(b.tree_root_gen));
+        all_backups.dedup_by_key(|b| b.tree_root_gen);
+        let devices = MultiDevice::single(devid, Arc::clone(&dev));
+        let devices_report = DeviceReport::build(&sb, &map, &devices);
+        if let Some(w) = devices_report.warning() {
+            warnings.push(w);
+        }
         let mut fs = Self {
             dev,
+            devices,
+            devices_report,
+            all_backups,
             sb,
             sb_mirror: chosen.mirror,
             sb_csum: chosen.csum,
@@ -279,7 +473,7 @@ impl BtrfsFs {
             level: fs.sb.root_level,
             generation: Some(fs.sb.generation),
         }];
-        candidates.extend(sorted_backups(&fs.sb).into_iter().map(|b| RootPtr {
+        candidates.extend(fs.all_backups.iter().map(|b| RootPtr {
             bytenr: b.tree_root,
             level: b.tree_root_level,
             generation: Some(b.tree_root_gen),
@@ -364,13 +558,44 @@ impl BtrfsFs {
     }
 
     /// Backup roots older than the mounted generation, newest first, one per
-    /// generation.
+    /// generation (from every trustworthy superblock copy).
     pub fn backup_roots(&self) -> Vec<BackupRoot> {
         let cur = self.generation();
-        sorted_backups(&self.sb)
-            .into_iter()
+        self.all_backups
+            .iter()
             .filter(|b| b.tree_root_gen < cur)
+            .copied()
             .collect()
+    }
+
+    /// Member devices: which are attached, which are missing, and the chunk profiles.
+    pub fn device_report(&self) -> &DeviceReport {
+        &self.devices_report
+    }
+
+    /// Attaches another member device of a multi-device filesystem (multi-disk
+    /// assembly). Its superblock must carry this filesystem's UUID; returns its devid.
+    pub fn attach_member(&mut self, dev: Arc<dyn BlockDevice>) -> Result<u64, BibFsError> {
+        let cands = read_superblocks(dev.as_ref());
+        let sb = choose_superblock(&cands)
+            .and_then(|c| c.sb.as_ref())
+            .ok_or_else(|| corrupt("no Btrfs superblock on the member device"))?;
+        if sb.fsid != self.sb.fsid {
+            return Err(BibFsError::InvalidArgument(
+                "device belongs to another Btrfs filesystem".into(),
+            ));
+        }
+        let devid = sb.dev_item.devid;
+        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
+        self.devices.attach(devid, dev);
+        self.devices_report = DeviceReport::build(&self.sb, &self.map, &self.devices);
+        Ok(devid)
+    }
+
+    /// Reads `buf.len()` bytes at logical address `logical` from the attached member
+    /// devices, with mirror fallback and RAID5 / RAID6 parity reconstruction.
+    pub fn read_logical(&self, logical: u64, buf: &mut [u8]) -> Result<(), BibFsError> {
+        self.devices.read_logical(&self.map, logical, buf)
     }
 
     /// Reads a root tree.

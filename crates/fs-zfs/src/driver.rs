@@ -28,8 +28,14 @@
 //!   block pointers. Destroyed datasets are recovered whole.
 //! * **Tier 2** ([`ScanMode::DeepMetadata`]): every dnode of the live and older object
 //!   sets is swept for files no directory references ([`EntrySource::DeletedOrphan`]);
-//!   with [`ScanMode::FullWithCarve`] free space is additionally swept for stale
-//!   (LZ4-compressed or raw) dnode blocks whose file data still passes its checksum.
+//!   with [`ScanMode::FullWithCarve`] (or the engine's combined sweep, offered through
+//!   [`MountedFs::scan_with_sweep`]) free space is additionally swept for stale
+//!   (LZ4-compressed or raw) dnode blocks whose file data still passes its checksum,
+//!   and for orphaned uberblocks (old labels left mid-disk) whose older transaction
+//!   groups are then diffed like the label rings' ones. Swept directories name their
+//!   children through their (checksummed) ZAP, a swept directory that is still live
+//!   places its deleted children back in their folder, and finds are streamed while the
+//!   sweep runs instead of after it.
 //!
 //! The health of a deleted file is measured, not guessed: a sample of its blocks is
 //! read and verified against the checksums in its block pointers.
@@ -38,10 +44,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use bib_fs::{
-    read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, EncryptionInfo,
-    EntryKind, EntrySource, ExtentRun, FilesystemDriver, FilesystemKind, FsEntry, HistoryKind,
-    HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, RecoveryHealth, ScanEvent, ScanMode,
-    ScanOptions, UnlockCredentials, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
+    read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, BlockSweep,
+    EncryptionInfo, EntryKind, EntrySource, ExtentRun, FilesystemDriver, FilesystemKind, FsEntry,
+    HistoryKind, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, RecoveryHealth, ScanEvent,
+    ScanMode, ScanOptions, SweepObserver, UnlockCredentials, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
 };
 use serde_json::{json, Value};
 
@@ -50,9 +56,12 @@ use crate::bytes::{corrupt, fnv64, from_hex, sanitize_name, to_hex, Endian};
 use crate::compress;
 use crate::dnode::{ost, Dnode, DNODE_SIZE};
 use crate::dsl::{self, Dataset, Mos, Snapshot};
+use crate::label::Uberblock;
 use crate::label::LABEL_SIZE;
 use crate::pool::{scan_labels, vdev_ashift, Pool};
 use crate::sa::{parse_bonus, SaTable, Znode};
+use crate::sweep::{ByteScanner, Find};
+use crate::vdev::VdevKind;
 use crate::zpl::{self, is_zpl_object, Node, ZplTree};
 
 /// Prefix of transaction-group history ids.
@@ -64,7 +73,14 @@ pub const OBJ_BITS: u32 = 47;
 const MAX_PATH_DEPTH: usize = 4096;
 const HEALTH_SAMPLES: usize = 8;
 const SWEEP_CHUNK: usize = 1 << 20;
-const SWEEP_DNODE_BLOCK: usize = 16 << 10;
+/// Swept bytes after which pending finds are flushed (streamed) to the engine.
+pub const FLUSH_BYTES: u64 = 8 << 20;
+/// Pending finds that trigger a flush.
+const FLUSH_ENTRIES: usize = 256;
+/// Most orphaned uberblocks whose transaction groups are diffed in one scan.
+const MAX_SWEPT_UBERBLOCKS: usize = 32;
+/// Mask of the object number in a ZPL directory ZAP value.
+const ZPL_OBJ_MASK: u64 = (1 << 48) - 1;
 
 /// Entry id of `obj` in the filesystem whose DSL directory is `dir`.
 pub fn entry_id(dir: u64, obj: u64) -> u64 {
@@ -580,6 +596,528 @@ impl Emitter<'_> {
     }
 }
 
+/// A ZPL dnode found by the raw sweep.
+struct Cand {
+    slot: usize,
+    dn: Dnode,
+    z: Znode,
+}
+
+/// Where a swept object was placed.
+#[derive(Debug, Clone)]
+struct Placed {
+    id: Option<u64>,
+    path: String,
+}
+
+/// The incremental raw sweep: classifies [`Find`]s as the bytes arrive, keeps the
+/// entries to emit and flushes them periodically.
+struct OrphanSweep<'a> {
+    m: &'a ZfsMounted,
+    view: &'a LiveView,
+    scanner: ByteScanner,
+    /// SA tables of the live datasets (with their DSL directory) plus the defaults.
+    tables: Vec<(Option<u64>, SaTable)>,
+    max_txg: u64,
+    finds: Vec<Find>,
+    pending: Vec<FsEntry>,
+    found: usize,
+    encrypted: u64,
+    known_txgs: HashSet<u64>,
+    queued_ubs: Vec<Uberblock>,
+    foreign_ubs: u64,
+    scanned_ubs: usize,
+    last_flush_bytes: u64,
+    /// Ids emitted by the dnode sweep: an orphaned uberblock's transaction group may
+    /// re-emit them with names, paths and a better source (the engine upgrades them).
+    swept_ids: HashSet<u64>,
+}
+
+impl<'a> OrphanSweep<'a> {
+    fn new(m: &'a ZfsMounted, view: &'a LiveView, scanner: ByteScanner) -> Self {
+        let mut tables: Vec<(Option<u64>, SaTable)> = view
+            .sets
+            .values()
+            .filter_map(|v| v.tree.as_ref().map(|t| (Some(v.ds.dir_obj), t.sa.clone())))
+            .collect();
+        tables.push((None, SaTable::defaults()));
+        Self {
+            m,
+            view,
+            scanner,
+            tables,
+            max_txg: m.pool.active.txg,
+            finds: Vec::new(),
+            pending: Vec::new(),
+            found: 0,
+            encrypted: 0,
+            known_txgs: m.pool.uberblocks.iter().map(|u| u.txg).collect(),
+            queued_ubs: Vec::new(),
+            foreign_ubs: 0,
+            scanned_ubs: 0,
+            last_flush_bytes: 0,
+            swept_ids: HashSet::new(),
+        }
+    }
+
+    fn feed(&mut self, offset: u64, data: &[u8]) {
+        self.scanner.feed(offset, data, &mut self.finds);
+    }
+
+    fn should_flush(&self) -> bool {
+        let pending = self.finds.len() + self.pending.len() + self.queued_ubs.len();
+        pending > 0
+            && (pending >= FLUSH_ENTRIES
+                || self.scanner.bytes.saturating_sub(self.last_flush_bytes) >= FLUSH_BYTES)
+    }
+
+    /// Classifies pending finds, diffs newly found uberblocks and emits everything.
+    fn flush(
+        &mut self,
+        em: &mut Emitter<'_>,
+        opts: &ScanOptions,
+        sink: &mut Sink,
+    ) -> Result<(), BibFsError> {
+        self.last_flush_bytes = self.scanner.bytes;
+        for f in std::mem::take(&mut self.finds) {
+            match f {
+                Find::Dnodes { at, raw, block } => self.dnodes(at, &raw, block, sink),
+                Find::Uberblock(ub) => self.uberblock(ub),
+            }
+        }
+        for e in &self.pending {
+            self.swept_ids.insert(e.id);
+        }
+        sink.out.append(&mut self.pending);
+        for e in &sink.out {
+            if e.fs_meta.get("dnode_offset").is_some() {
+                self.swept_ids.insert(e.id);
+            }
+        }
+        em.flush(sink, opts)?;
+        let mut lent: Vec<(u64, String)> = Vec::new();
+        if !self.queued_ubs.is_empty() {
+            for id in &self.swept_ids {
+                if let Some(p) = sink.emitted.remove(id) {
+                    lent.push((*id, p));
+                }
+            }
+        }
+        for ub in std::mem::take(&mut self.queued_ubs) {
+            opts.check_cancelled()?;
+            em.warn(format!(
+                "found an orphaned uberblock (txg {}) at {:#x}; recovering its state",
+                ub.txg, ub.offset
+            ));
+            self.m
+                .scan_txg(&ub, self.view, opts, false, true, em, sink)?;
+            em.flush(sink, opts)?;
+        }
+        for (id, p) in lent {
+            sink.emitted.entry(id).or_insert(p);
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        em: &mut Emitter<'_>,
+        opts: &ScanOptions,
+        sink: &mut Sink,
+    ) -> Result<(), BibFsError> {
+        self.scanner.finish(&mut self.finds);
+        self.flush(em, opts, sink)?;
+        if self.found > 0 {
+            em.warn(format!("dnode sweep recovered {} files", self.found));
+        }
+        if self.encrypted > 0 {
+            em.warn(format!(
+                "dnode sweep: {} stale dnodes of natively encrypted datasets found; their \
+                 contents need the dataset key and are not listed",
+                self.encrypted
+            ));
+        }
+        if self.foreign_ubs > 0 {
+            em.warn(format!(
+                "dnode sweep: {} uberblocks of another pool (or an unreadable state) skipped",
+                self.foreign_ubs
+            ));
+        }
+        Ok(())
+    }
+
+    fn uberblock(&mut self, ub: Uberblock) {
+        if !self.known_txgs.insert(ub.txg) {
+            return;
+        }
+        if ub.guid_sum != self.m.pool.active.guid_sum
+            || ub.txg >= self.m.pool.active.txg
+            || self.scanned_ubs >= MAX_SWEPT_UBERBLOCKS
+        {
+            self.foreign_ubs += 1;
+            return;
+        }
+        match self.m.pool.read_objset(&ub.rootbp) {
+            Ok(os) if os.os_type == ost::META => {
+                self.scanned_ubs += 1;
+                self.queued_ubs.push(ub);
+            }
+            _ => self.foreign_ubs += 1,
+        }
+    }
+
+    /// The ZPL dnodes of a candidate.
+    fn candidates(&self, raw: &[u8]) -> Vec<(Cand, Option<u64>)> {
+        let mut out = Vec::new();
+        let n = raw.len() / DNODE_SIZE;
+        let mut slot = 0usize;
+        while slot < n {
+            let Some(bytes) = raw.get(slot * DNODE_SIZE..) else {
+                break;
+            };
+            let mut step = 1usize;
+            for e in [Endian::Little, Endian::Big] {
+                let Some(dn) = Dnode::parse(bytes, e) else {
+                    continue;
+                };
+                step = dn.slots().max(1);
+                if !is_zpl_object(&dn) {
+                    break;
+                }
+                let parsed = self
+                    .tables
+                    .iter()
+                    .find_map(|(d, t)| parse_bonus(&dn, t).map(|z| (z, *d)));
+                if let Some((z, ds)) = parsed {
+                    if plausible(&z, self.max_txg) && !z.is_xattr() {
+                        out.push((Cand { slot, dn, z }, ds));
+                    }
+                }
+                break;
+            }
+            slot += step;
+        }
+        out
+    }
+
+    /// Classifies the dnodes of one candidate and queues their entries.
+    fn dnodes(&mut self, at: u64, raw: &[u8], block: bool, sink: &mut Sink) {
+        let cands = self.candidates(raw);
+        if cands.is_empty() {
+            return;
+        }
+        let per = (raw.len() / DNODE_SIZE) as u64;
+        let by_slot: HashMap<usize, usize> = cands
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (c.slot, i))
+            .collect();
+        // Names from the (checksummed) ZAPs of the block's own directories: an entry
+        // naming object X is ours when the dnode in slot X % per has the directory as
+        // its parent, which also pins the block's first object number.
+        let mut names: HashMap<usize, (String, usize)> = HashMap::new();
+        let mut base: Option<u64> = None;
+        if block && per >= 2 {
+            for (c, _) in cands.iter().filter(|(c, _)| c.z.is_dir()) {
+                if c.dn
+                    .blkptr
+                    .first()
+                    .is_none_or(|b| b.is_hole() || b.uses_crypt())
+                {
+                    continue;
+                }
+                let Ok(zap) = crate::zap::read(&self.m.pool, &c.dn) else {
+                    continue;
+                };
+                for e in zap.entries.iter().take(1 << 16) {
+                    let Some(v) = e.value() else { continue };
+                    let x = v & ZPL_OBJ_MASK;
+                    let sx = (x % per) as usize;
+                    let row = x / per;
+                    if base.is_some_and(|b| b != row) {
+                        continue;
+                    }
+                    let Some(&i) = by_slot.get(&sx) else { continue };
+                    let Some((f, _)) = cands.get(i) else { continue };
+                    if f.z.parent == row * per + c.slot as u64 && sx != c.slot {
+                        base = Some(row);
+                        names.insert(sx, (sanitize_name(&e.name, &format!("#{x}")), c.slot));
+                    }
+                }
+            }
+        }
+        let obj_of = |slot: usize| base.map(|b| b * per + slot as u64);
+        // Which live dataset this block belongs to: the one whose live tree still holds
+        // the most of its objects (same object number and generation).
+        let mut ds_dir: Option<u64> = None;
+        if base.is_some() {
+            let mut best = (0usize, None, false);
+            for v in self.view.sets.values() {
+                let Some(t) = &v.tree else { continue };
+                let score = cands
+                    .iter()
+                    .filter(|(c, _)| {
+                        obj_of(c.slot)
+                            .and_then(|o| t.node(o))
+                            .is_some_and(|n| n.z.gen == c.z.gen)
+                    })
+                    .count();
+                if score > best.0 {
+                    best = (score, Some(v.ds.dir_obj), false);
+                } else if score == best.0 && score > 0 {
+                    best.2 = true;
+                }
+            }
+            if !best.2 {
+                ds_dir = best.1;
+            }
+        }
+        if ds_dir.is_none() && self.view.sets.values().filter(|v| v.tree.is_some()).count() == 1 {
+            ds_dir = cands.iter().find_map(|(_, d)| *d);
+        }
+        let pool_label = sanitize_name(self.m.name.as_bytes(), "pool");
+        let sweep_root = format!("{ORPHAN_DIR}/{pool_label}/dnode sweep");
+        let mut placed: HashMap<usize, Option<Placed>> = HashMap::new();
+        let mut order: Vec<usize> = cands.iter().map(|(c, _)| c.slot).collect();
+        order.sort_unstable();
+        for slot in order {
+            let Some(&i) = by_slot.get(&slot) else {
+                continue;
+            };
+            let Some((c, _)) = cands.get(i) else { continue };
+            if c.z.is_dir() {
+                continue; // Emitted on demand, as the parent of something recovered.
+            }
+            if !sink.seen.insert(signature(&c.z)) {
+                continue;
+            }
+            if c.dn.blkptr.iter().any(|b| !b.is_hole() && b.uses_crypt()) {
+                self.encrypted += 1;
+                continue;
+            }
+            if !self.m.first_block_verifies(&c.dn, &c.z) {
+                continue;
+            }
+            let (id, parent, name) = match names.get(&slot).cloned() {
+                Some((name, ps)) => {
+                    let Some(p) = self.place_dir(
+                        ps,
+                        &cands,
+                        &by_slot,
+                        &names,
+                        base,
+                        per,
+                        ds_dir,
+                        at,
+                        &sweep_root,
+                        &mut placed,
+                        sink,
+                        0,
+                    ) else {
+                        continue;
+                    };
+                    let Some(id) = self.object_id(ds_dir, obj_of(slot), &c.z, at, slot) else {
+                        continue; // Still live.
+                    };
+                    (id, p, name)
+                }
+                None => (
+                    synthetic_id(u64::MAX, at, slot as u64),
+                    Placed {
+                        id: None,
+                        path: sweep_root.clone(),
+                    },
+                    format!("dnode-{at:x}-{slot}"),
+                ),
+            };
+            let entry = self.entry(c, obj_of(slot), ds_dir, id, parent, name, at);
+            self.pending.push(entry);
+            self.found += 1;
+        }
+    }
+
+    /// The id of a recovered object: its regular id in the dataset (synthetic when the
+    /// live tree reuses the number for another generation); `None` when it is live.
+    fn object_id(
+        &self,
+        ds: Option<u64>,
+        obj: Option<u64>,
+        z: &Znode,
+        at: u64,
+        slot: usize,
+    ) -> Option<u64> {
+        let (Some(dir), Some(obj)) = (ds, obj) else {
+            return Some(synthetic_id(u64::MAX, at, slot as u64));
+        };
+        let live = self
+            .view
+            .sets
+            .get(&dir)
+            .and_then(|v| v.tree.as_ref())
+            .and_then(|t| t.node(obj));
+        match live {
+            Some(n) if n.z.gen == z.gen => None,
+            Some(_) => Some(synthetic_id(dir, obj, z.gen)),
+            None => Some(entry_id(dir, obj)),
+        }
+    }
+
+    /// Places swept directory `slot` (emitting it, or resolving it to the live
+    /// directory it still is) and returns where its children go.
+    #[allow(clippy::too_many_arguments)]
+    fn place_dir(
+        &self,
+        slot: usize,
+        cands: &[(Cand, Option<u64>)],
+        by_slot: &HashMap<usize, usize>,
+        names: &HashMap<usize, (String, usize)>,
+        base: Option<u64>,
+        per: u64,
+        ds: Option<u64>,
+        at: u64,
+        sweep_root: &str,
+        placed: &mut HashMap<usize, Option<Placed>>,
+        sink: &mut Sink,
+        depth: usize,
+    ) -> Option<Placed> {
+        if let Some(p) = placed.get(&slot) {
+            return p.clone();
+        }
+        if depth > 64 {
+            return None;
+        }
+        placed.insert(slot, None); // Cycle guard.
+        let c = &cands.get(*by_slot.get(&slot)?)?.0;
+        let obj = base.map(|b| b * per + slot as u64);
+        // Still the same live directory: its children go back in their folder.
+        let live = ds.zip(obj).and_then(|(dir, o)| {
+            let v = self.view.sets.get(&dir)?;
+            let t = v.tree.as_ref()?;
+            let n = t.node(o)?;
+            (n.z.gen == c.z.gen && n.z.is_dir()).then_some((v, t, o))
+        });
+        let result = if let Some((v, t, o)) = live {
+            let ctx = self.m.live_ctx(v, t, EntrySource::Live, "live");
+            let r = ctx.resolve(o, true, sink);
+            Some(Placed {
+                id: r.id,
+                path: r.path,
+            })
+        } else {
+            let (parent, name) = match names.get(&slot) {
+                Some((name, ps)) => (
+                    self.place_dir(
+                        *ps,
+                        cands,
+                        by_slot,
+                        names,
+                        base,
+                        per,
+                        ds,
+                        at,
+                        sweep_root,
+                        placed,
+                        sink,
+                        depth + 1,
+                    )?,
+                    name.clone(),
+                ),
+                None => (
+                    Placed {
+                        id: None,
+                        path: sweep_root.to_string(),
+                    },
+                    obj.map(|o| format!("#{o}"))
+                        .unwrap_or_else(|| format!("dir-{at:x}-{slot}")),
+                ),
+            };
+            let id = self.object_id(ds, obj, &c.z, at, slot)?;
+            if let Some(path) = sink.emitted.get(&id) {
+                Some(Placed {
+                    id: Some(id),
+                    path: path.clone(),
+                })
+            } else {
+                let mut e = self.entry(c, obj, ds, id, parent, name, at);
+                e.kind = EntryKind::Directory;
+                e.size = 0;
+                let p = Placed {
+                    id: Some(id),
+                    path: e.path.clone(),
+                };
+                // Directories go straight to the sink, ahead of the files queued after.
+                sink.push(e);
+                Some(p)
+            }
+        };
+        placed.insert(slot, result.clone());
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn entry(
+        &self,
+        c: &Cand,
+        obj: Option<u64>,
+        ds: Option<u64>,
+        id: u64,
+        parent: Placed,
+        name: String,
+        at: u64,
+    ) -> FsEntry {
+        let dataset = ds
+            .and_then(|d| self.view.sets.get(&d))
+            .map(|v| v.ds.name.clone())
+            .unwrap_or_default();
+        let node = Node {
+            obj: obj.unwrap_or(0),
+            dnode: c.dn.clone(),
+            z: c.z.clone(),
+        };
+        let mut e = self.m.node_entry(
+            &node,
+            NodeCtx {
+                id,
+                parent_id: parent.id,
+                path: format!("{}/{name}", parent.path),
+                name,
+                dir: ds.unwrap_or(0),
+                dataset: &dataset,
+                deleted: true,
+                source: EntrySource::DeletedOrphan,
+                origin: "dnode sweep",
+            },
+        );
+        if let Some(o) = e.fs_meta.as_object_mut() {
+            o.insert("dnode_offset".into(), json!(at));
+            o.insert("dnode_slot".into(), json!(c.slot));
+            o.insert("parent_object".into(), json!(c.z.parent));
+            if obj.is_none() {
+                o.insert("object".into(), Value::Null);
+            }
+            o.insert("xid".into(), json!(c.z.gen));
+        }
+        e
+    }
+}
+
+/// Feeds the engine's combined sweep into [`OrphanSweep`] and streams its flushes.
+struct FusedObserver<'s, 'a, 'e> {
+    st: &'s mut OrphanSweep<'a>,
+    em: &'s mut Emitter<'e>,
+    sink: &'s mut Sink,
+    opts: &'s ScanOptions,
+}
+
+impl SweepObserver for FusedObserver<'_, '_, '_> {
+    fn on_chunk(&mut self, offset: u64, data: &[u8]) {
+        self.st.feed(offset, data);
+        if !self.opts.is_cancelled() && self.st.should_flush() {
+            let _ = self.st.flush(self.em, self.opts, self.sink);
+        }
+    }
+}
+
 fn last_component(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
@@ -646,7 +1184,22 @@ impl ZfsMounted {
                 "pool_state": cfg.and_then(|c| c.u64("state")),
                 "features_for_read": cfg.map(features).unwrap_or_default(),
                 "vdev_type": vdev.and_then(|v| v.str("type")),
+                "vdev": p.layout.describe(),
                 "ashift": p.ashift(),
+                "encrypted_datasets": self
+                    .mos
+                    .datasets
+                    .iter()
+                    .filter(|d| d.crypto.is_some())
+                    .map(|d| d.name.clone())
+                    .collect::<Vec<_>>(),
+                "unencrypted_datasets": self
+                    .mos
+                    .datasets
+                    .iter()
+                    .filter(|d| d.crypto.is_none())
+                    .map(|d| d.name.clone())
+                    .collect::<Vec<_>>(),
                 "datasets": datasets,
                 "encryption_unlock_supported": false,
                 "warnings": p.warnings.iter().chain(self.mos.warnings.iter()).collect::<Vec<_>>(),
@@ -1174,147 +1727,70 @@ impl ZfsMounted {
     }
 
     /// Tier 2 raw sweep: free space is searched for stale dnode blocks (raw or
-    /// LZ4-compressed) describing files whose first data block still verifies.
+    /// LZ4-compressed) describing files whose first data block still verifies, and the
+    /// whole device for orphaned uberblocks. With `fused` the engine's carving sweep
+    /// supplies the bytes; finds are streamed as they accumulate.
     fn sweep_dnodes(
         &self,
         view: &LiveView,
         opts: &ScanOptions,
         em: &mut Emitter<'_>,
         sink: &mut Sink,
+        fused: Option<&mut dyn BlockSweep>,
     ) -> Result<(), BibFsError> {
         let dev = self.pool.dev();
         let end = dev.len().saturating_sub(2 * LABEL_SIZE) & !(LABEL_SIZE - 1);
         let start = VDEV_LABEL_START;
-        if end <= start {
-            return Ok(());
+        let mut st = OrphanSweep::new(self, view, ByteScanner::new(start, end, self.alloc()));
+        if let Some(sweep) = fused {
+            let report = {
+                let mut obs = FusedObserver {
+                    st: &mut st,
+                    em,
+                    sink,
+                    opts,
+                };
+                sweep.run(&mut obs)
+            };
+            match report {
+                Ok(r) => {
+                    st.finish(em, opts, sink)?;
+                    if !r.complete {
+                        return Err(BibFsError::Cancelled);
+                    }
+                    return Ok(());
+                }
+                Err(e) => em.warn(format!(
+                    "combined sweep failed ({e}); sweeping free space directly"
+                )),
+            }
         }
-        let tables: Vec<SaTable> = view
-            .sets
-            .values()
-            .filter_map(|v| v.tree.as_ref().map(|t| t.sa.clone()))
-            .collect();
-        let alloc = self.alloc();
-        let max_txg = self.pool.active.txg;
-        let mut found = 0usize;
+        if end <= start {
+            return st.finish(em, opts, sink);
+        }
+        // Labels L0 / L1 and the boot area hold no dnodes but may hold old uberblocks:
+        // the driver already read the four label rings, so start at the allocatable area.
         let mut pos = start;
         let total = end - start;
-        let mut buf = vec![0u8; SWEEP_CHUNK + SWEEP_DNODE_BLOCK + 8];
+        let mut buf = vec![0u8; SWEEP_CHUNK];
         while pos < end {
             opts.check_cancelled()?;
-            let n = usize::try_from((end - pos).min(buf.len() as u64)).unwrap_or(0);
+            let n = usize::try_from((end - pos).min(SWEEP_CHUNK as u64)).unwrap_or(0);
             let Some(window) = buf.get_mut(..n) else {
                 break;
             };
             if dev.read_exact_at(pos, window).is_err() {
                 em.warn(format!("dnode sweep: unreadable region at {pos:#x}"));
-                pos = pos.saturating_add(SWEEP_CHUNK as u64);
-                continue;
+            } else {
+                st.feed(pos, window);
             }
-            let step = SWEEP_CHUNK.min(n);
-            let mut off = 0usize;
-            while off < step {
-                let abs = pos + off as u64;
-                if alloc
-                    .as_ref()
-                    .is_some_and(|a| a.is_range_allocated(abs, 512) == RecoveryHealth::Overwritten)
-                {
-                    off += 512;
-                    continue;
-                }
-                let sector = buf.get(off..).unwrap_or_default();
-                let mut candidates: Vec<Vec<u8>> = Vec::new();
-                let clen = sector
-                    .get(..4)
-                    .and_then(|h| h.try_into().ok())
-                    .map(u32::from_be_bytes)
-                    .unwrap_or(0) as usize;
-                if (16..SWEEP_DNODE_BLOCK).contains(&clen) {
-                    if let Some(body) = sector.get(4..4 + clen) {
-                        if let Ok(d) = compress::lz4_block_decompress(body, SWEEP_DNODE_BLOCK) {
-                            if d.len() >= DNODE_SIZE && d.len() % DNODE_SIZE == 0 {
-                                candidates.push(d);
-                            }
-                        }
-                    }
-                }
-                if let Some(raw) = sector.get(..DNODE_SIZE) {
-                    if is_zpl_candidate(raw) {
-                        candidates.push(raw.to_vec());
-                    }
-                }
-                for c in candidates {
-                    for (slot, raw) in c.as_chunks::<DNODE_SIZE>().0.iter().enumerate() {
-                        for e in [Endian::Little, Endian::Big] {
-                            let Some(dn) = Dnode::parse(raw, e) else {
-                                continue;
-                            };
-                            if !is_zpl_object(&dn) {
-                                continue;
-                            }
-                            let Some(z) = tables
-                                .iter()
-                                .find_map(|t| parse_bonus(&dn, t))
-                                .or_else(|| parse_bonus(&dn, &SaTable::defaults()))
-                            else {
-                                continue;
-                            };
-                            if !plausible(&z, max_txg)
-                                || z.is_dir()
-                                || z.is_xattr()
-                                || !sink.seen.insert(signature(&z))
-                            {
-                                continue;
-                            }
-                            if !self.first_block_verifies(&dn, &z) {
-                                continue;
-                            }
-                            let id = synthetic_id(u64::MAX, abs, slot as u64);
-                            let name = format!("dnode-{abs:x}-{slot}");
-                            let node = Node {
-                                obj: 0,
-                                dnode: dn,
-                                z,
-                            };
-                            let mut entry = self.node_entry(
-                                &node,
-                                NodeCtx {
-                                    id,
-                                    parent_id: None,
-                                    name: name.clone(),
-                                    path: format!(
-                                        "{ORPHAN_DIR}/{}/dnode sweep/{name}",
-                                        sanitize_name(self.name.as_bytes(), "pool")
-                                    ),
-                                    dir: 0,
-                                    dataset: "",
-                                    deleted: true,
-                                    source: EntrySource::DeletedOrphan,
-                                    origin: "dnode sweep",
-                                },
-                            );
-                            if let Some(o) = entry.fs_meta.as_object_mut() {
-                                o.insert("dnode_offset".into(), json!(abs));
-                                o.insert("dnode_slot".into(), json!(slot));
-                                o.insert("parent_object".into(), json!(node.z.parent));
-                            }
-                            if let Some(o) = entry.fs_meta.as_object_mut() {
-                                o.insert("object".into(), Value::Null);
-                            }
-                            sink.push(entry);
-                            found += 1;
-                            break;
-                        }
-                    }
-                }
-                off += 512;
+            pos = pos.saturating_add(n as u64);
+            if st.should_flush() {
+                st.flush(em, opts, sink)?;
             }
-            pos = pos.saturating_add(step as u64);
             em.progress("dnode sweep", pos - start, total);
         }
-        if found > 0 {
-            em.warn(format!("dnode sweep recovered {found} files without names"));
-        }
-        Ok(())
+        st.finish(em, opts, sink)
     }
 
     fn first_block_verifies(&self, dn: &Dnode, z: &Znode) -> bool {
@@ -1353,7 +1829,8 @@ impl ZfsMounted {
             let plain = !bp.is_embedded()
                 && compress::is_uncompressed(bp.compress())
                 && !bp.dva(0).gang
-                && bp.dva(0).vdev == 0
+                && bp.dva(0).vdev == self.pool.layout.top_id
+                && !matches!(self.pool.layout.kind, VdevKind::RaidZ { .. })
                 && !bp.uses_crypt()
                 && bp.lsize() == bs.max(bp.lsize());
             if !plain {
@@ -1599,13 +2076,6 @@ fn dsl_time(secs: u64) -> Option<i64> {
         .flatten()
 }
 
-/// Cheap pre-filter for an uncompressed dnode at the start of `raw`.
-fn is_zpl_candidate(raw: &[u8]) -> bool {
-    matches!(raw.first(), Some(&19) | Some(&20))
-        && matches!(raw.get(3), Some(1..=3))
-        && matches!(raw.get(4), Some(&44) | Some(&17))
-}
-
 fn plausible(z: &Znode, max_txg: u64) -> bool {
     let fmt = z.mode & crate::sa::S_IFMT;
     let types_ok =
@@ -1669,6 +2139,45 @@ impl MountedFs for ZfsMounted {
     }
 
     fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
+        self.scan_impl(opts, emit, None)
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        self.scan_impl(opts, emit, Some(sweep))
+    }
+
+    fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
+        Ok(self
+            .alloc()
+            .map(|a| Box::new(SharedBitmap(a)) as Box<dyn AllocationBitmap>))
+    }
+
+    fn read_entry_at(
+        &self,
+        entry: &FsEntry,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, BibFsError> {
+        self.read_entry(entry, offset, buf)
+    }
+
+    fn read_raw_bytes(&self, phys_offset: u64, buf: &mut [u8]) -> Result<usize, BibFsError> {
+        Ok(self.pool.dev().read_at(phys_offset, buf)?)
+    }
+}
+
+impl ZfsMounted {
+    fn scan_impl(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        mut fused: Option<&mut dyn BlockSweep>,
+    ) -> Result<(), BibFsError> {
         let target = match &opts.history_id {
             None => Target::Live,
             Some(h) => self.parse_target(h)?,
@@ -1728,9 +2237,10 @@ impl MountedFs for ZfsMounted {
                     em.phase("orphans");
                     self.emit_live_deleted(&view, true, &mut sink);
                     em.flush(&mut sink, opts)?;
-                    if opts.mode == ScanMode::FullWithCarve {
+                    let sweep = fused.take();
+                    if sweep.is_some() || opts.mode == ScanMode::FullWithCarve {
                         em.phase("dnode sweep");
-                        self.sweep_dnodes(&view, opts, &mut em, &mut sink)?;
+                        self.sweep_dnodes(&view, opts, &mut em, &mut sink, sweep)?;
                         em.flush(&mut sink, opts)?;
                     }
                 }
@@ -1767,13 +2277,7 @@ impl MountedFs for ZfsMounted {
         Ok(())
     }
 
-    fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
-        Ok(self
-            .alloc()
-            .map(|a| Box::new(SharedBitmap(a)) as Box<dyn AllocationBitmap>))
-    }
-
-    fn read_entry_at(
+    fn read_entry(
         &self,
         entry: &FsEntry,
         offset: u64,
@@ -1819,10 +2323,6 @@ impl MountedFs for ZfsMounted {
             offset,
             buf,
         )?)
-    }
-
-    fn read_raw_bytes(&self, phys_offset: u64, buf: &mut [u8]) -> Result<usize, BibFsError> {
-        Ok(self.pool.dev().read_at(phys_offset, buf)?)
     }
 }
 

@@ -10,13 +10,17 @@
 //!
 //! Layering:
 //! - [`checksum`], [`structs`]: checksums and on-disk formats.
-//! - [`chunk`]: logical → physical mapping (SINGLE, DUP, RAID0/1/10/5/6 stripes on
-//!   this device), bootstrapped from the superblock `sys_chunk_array`.
+//! - [`chunk`]: logical → physical mapping for every profile (SINGLE, DUP, RAID0,
+//!   RAID1/1C3/1C4, RAID10, RAID5/6) across member devices, bootstrapped from the
+//!   superblock `sys_chunk_array`; [`chunk::MultiDevice`] reads with mirror fallback and
+//!   single-stripe parity rebuilds and names missing member devices.
 //! - [`btree`]: generic tolerant B-tree reader.
 //! - [`volume`]: superblock selection with backup-superblock fallback, chunk tree and
 //!   root tree (subvolumes, snapshots, backup roots).
 //! - [`fstree`], [`compress`]: filesystem-tree records and zlib / LZO / zstd extents.
-//! - [`alloc`], [`sweep`]: extent-tree allocation index and the orphaned-leaf sweep.
+//! - [`alloc`], [`sweep`]: extent-tree allocation index and the incremental
+//!   orphaned-leaf harvester (fed by the driver's own reads or the engine's combined
+//!   carving sweep).
 //! - [`driver`]: the [`bib_fs`] driver ([`BtrfsDriver`]).
 
 #![forbid(unsafe_code)]

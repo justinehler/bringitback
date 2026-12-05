@@ -15,6 +15,7 @@ use crate::compress;
 use crate::dnode::{ost, Dnode, ObjsetPhys, DNODE_SIZE};
 use crate::label::{label_offsets, read_label_config, read_uberblocks, LabelConfig, Uberblock};
 use crate::nvlist::NvList;
+use crate::vdev::VdevLayout;
 
 /// Largest logical block accepted (16 MiB `recordsize` + slack).
 pub const MAX_BLOCK: u64 = 32 << 20;
@@ -67,6 +68,8 @@ pub struct Pool {
     pub active: Uberblock,
     /// Non-fatal problems found while opening.
     pub warnings: Vec<String>,
+    /// Where this disk sits in the pool (top-level vdev, mirror / raidz member).
+    pub layout: VdevLayout,
     cache: Mutex<Cache>,
 }
 
@@ -168,6 +171,12 @@ impl Pool {
             return Err(corrupt("no valid uberblock in any vdev label"));
         }
         let newest = scan.uberblocks.first().map(|u| u.txg).unwrap_or(0);
+        let layout = scan
+            .config
+            .as_ref()
+            .map(|c| VdevLayout::from_config(&c.config))
+            .unwrap_or_default();
+        warnings.extend(layout.warnings());
         let mut pool = Self {
             dev,
             labels: scan.labels,
@@ -179,6 +188,7 @@ impl Pool {
                 .cloned()
                 .ok_or_else(|| corrupt("no uberblock"))?,
             warnings,
+            layout,
             cache: Mutex::new(Cache::default()),
         };
         // Keep only uberblocks whose MOS root verifies; the newest is live. Older
@@ -375,22 +385,7 @@ impl Pool {
     }
 
     fn read_dva_raw(&self, dva: &crate::blkptr::Dva, len: u64) -> Result<Vec<u8>, BibFsError> {
-        if dva.vdev != 0 {
-            return Err(BibFsError::Unsupported(format!(
-                "block on top-level vdev {} (only single-vdev pools are readable)",
-                dva.vdev
-            )));
-        }
-        let phys = dva.phys().ok_or_else(|| corrupt("DVA offset overflows"))?;
-        if phys.saturating_add(len) > self.dev.len() {
-            return Err(corrupt(format!(
-                "DVA {:#x} is beyond the device",
-                dva.offset
-            )));
-        }
-        let mut buf = vec![0u8; usize::try_from(len).map_err(|_| corrupt("block size"))?];
-        self.dev.read_exact_at(phys, &mut buf)?;
-        Ok(buf)
+        self.layout.read(self.dev.as_ref(), dva, len)
     }
 
     fn read_gang(&self, bp: &BlkPtr, i: usize, depth: u32) -> Result<Vec<u8>, BibFsError> {

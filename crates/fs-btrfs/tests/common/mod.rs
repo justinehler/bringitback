@@ -342,7 +342,7 @@ fn timespec(sec: i64, nsec: u32) -> Vec<u8> {
     v
 }
 
-fn inode_item(n: &Ino) -> Vec<u8> {
+pub fn inode_item(n: &Ino) -> Vec<u8> {
     let mut b = vec![0u8; 160];
     put(&mut b, 0, &n.gen.to_le_bytes());
     put(&mut b, 8, &n.transid.to_le_bytes());
@@ -360,7 +360,7 @@ fn inode_item(n: &Ino) -> Vec<u8> {
     b
 }
 
-fn dir_item(loc: Key, transid: u64, ft: u8, name: &[u8]) -> Vec<u8> {
+pub fn dir_item(loc: Key, transid: u64, ft: u8, name: &[u8]) -> Vec<u8> {
     let mut d = loc.encode().to_vec();
     d.extend_from_slice(&transid.to_le_bytes());
     d.extend_from_slice(&0u16.to_le_bytes());
@@ -370,7 +370,7 @@ fn dir_item(loc: Key, transid: u64, ft: u8, name: &[u8]) -> Vec<u8> {
     d
 }
 
-fn extent_item(e: &Ext) -> (u64, Vec<u8>) {
+pub fn extent_item(e: &Ext) -> (u64, Vec<u8>) {
     let mut b = Vec::new();
     match e {
         Ext::Inline { data, ram, comp } => {

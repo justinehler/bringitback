@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 use bib_fs::{
     conformance, BibFsError, BlockDevice, EntryKind, EntrySource, FilesystemDriver, FilesystemKind,
     FsEntry, HistoryKind, MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode,
-    ScanOptions, UnlockCredentials, ORPHAN_DIR,
+    ScanOptions, UnlockCredentials,
 };
 use bib_io::MemoryBlockDevice;
 use common::{build, phys, Fixture, Options, BASE_TIME, FINAL_TXG};
@@ -332,10 +332,7 @@ fn full_scan_sweeps_stale_dnode_blocks() {
     let swept: Vec<&FsEntry> = s
         .entries
         .iter()
-        .filter(|e| {
-            e.path
-                .starts_with(&format!("{ORPHAN_DIR}/tank/dnode sweep/"))
-        })
+        .filter(|e| e.fs_meta.get("dnode_offset").is_some())
         .collect();
     assert_eq!(
         swept.len(),
@@ -343,8 +340,16 @@ fn full_scan_sweeps_stale_dnode_blocks() {
         "{:#?}",
         swept.iter().map(|e| &e.path).collect::<Vec<_>>()
     );
+    // The stale txg-3 dnode block also holds the root directory, whose (checksummed)
+    // ZAP still names the file, and which is still the live root: the file goes back
+    // where it was, with its name and object number.
     let a = swept[0];
+    assert_eq!(a.path, "/tank/ancient.txt");
+    let m = by_path(&s.entries);
+    assert_eq!(a.parent_id, Some(m["/tank"].id));
     assert_eq!(a.source, EntrySource::DeletedOrphan);
+    assert_eq!(a.fs_meta["found_in"], "dnode sweep");
+    assert!(a.fs_meta["object"].as_u64().is_some());
     assert_eq!(a.size, f.ancient.len() as u64);
     assert_eq!(read_all(fs.as_ref(), a), f.ancient);
     assert_eq!(a.health, RecoveryHealth::Intact);
