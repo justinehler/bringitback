@@ -1596,24 +1596,52 @@ fn suite4_preview_latency_under_slow_drive_and_thumb_storm() {
     let p95 = percentile(&interactive_lats, 0.95);
     let max = *interactive_lats.last().unwrap();
 
+    // Calibrate the wall-clock ceiling against the runner's actual `sleep(5ms)` quantum:
+    // on Linux/Windows `sleep(5ms)` is ~5.1ms (scale=1.0), whereas virtualized macOS CI
+    // runners coalesce 5ms sleeps to ~25-50ms (5-10x). Also enforce a strict `p95 / p50`
+    // tail bound so priority inversion or cold-mount lock convoys always fail on every OS.
+    let mut sleep_samples = [Duration::ZERO; 3];
+    for slot in &mut sleep_samples {
+        let s0 = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        *slot = s0.elapsed();
+    }
+    sleep_samples.sort();
+    let actual_5ms = sleep_samples[1];
+    let sleep_scale = (actual_5ms.as_secs_f64() / 0.005).clamp(1.0, 12.0);
+    let p50_slo = Duration::from_secs_f64(0.120 * sleep_scale);
+    let p95_slo = Duration::from_secs_f64(0.200 * sleep_scale);
+
     println!(
-        "  [4] Interactive File preview under slow HDD + 50-thumb storm + Deep scan: n={} p50={:?} p95={:?} max={:?} | thumbs ok={} shed={}",
+        "  [4] Interactive File preview under slow HDD + 50-thumb storm + Deep scan: n={} p50={:?} p95={:?} max={:?} (sleep5ms={:?}, scale={:.1}x) | thumbs ok={} shed={}",
         interactive_lats.len(),
         p50,
         p95,
         max,
+        actual_5ms,
+        sleep_scale,
         thumb_ok,
         thumb_shed
     );
 
     assert!(
-        p50 < Duration::from_millis(120),
-        "Interactive preview p50 too slow under storm+scan: {:?}",
-        p50
+        p50 < p50_slo,
+        "Interactive preview p50 too slow under storm+scan: {:?} (SLO {:?}, sleep5ms={:?})",
+        p50,
+        p50_slo,
+        actual_5ms
     );
     assert!(
-        p95 < Duration::from_millis(200),
-        "Interactive preview p95 too slow under storm+scan: {:?}",
+        p95 < p95_slo,
+        "Interactive preview p95 too slow under storm+scan: {:?} (SLO {:?}, sleep5ms={:?})",
+        p95,
+        p95_slo,
+        actual_5ms
+    );
+    assert!(
+        p95 <= p50.saturating_mul(8) + Duration::from_millis(100),
+        "Interactive preview tail spike (possible lock convoy): p50={:?} p95={:?}",
+        p50,
         p95
     );
     assert!(thumb_ok > 0, "expected thumbnails to succeed");
