@@ -39,6 +39,7 @@
 pub mod btree;
 pub(crate) mod bytes;
 pub mod catalog;
+pub mod classic;
 pub mod compress;
 pub mod driver;
 pub mod fs;

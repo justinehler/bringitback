@@ -1,5 +1,7 @@
 //! BringItBack driver: [`HfsPlusDriver`] implements [`bib_fs::FilesystemDriver`] for
-//! HFS+ and HFSX (also when embedded in an HFS wrapper).
+//! HFS+ and HFSX (also when embedded in an HFS wrapper) and for pure classic HFS
+//! ("Mac OS Standard", see [`crate::classic`]) volumes, so one registration covers the
+//! whole family.
 //!
 //! # Entry ids
 //!
@@ -36,12 +38,14 @@
 //! journaled catalog nodes up to that transaction.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use bib_fs::{
-    read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, EntryKind, EntrySource,
-    FilesystemDriver, FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs,
-    ProbeConfidence, ProbeResult, ScanEvent, ScanMode, ScanOptions, UnlockCredentials,
+    read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockSweep, EntryKind,
+    EntrySource, FilesystemDriver, FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs,
+    ProbeConfidence, ProbeResult, ScanEvent, ScanMode, ScanOptions, SweepObserver,
+    UnlockCredentials,
 };
 use bib_io::BlockDevice;
 use serde_json::json;
@@ -49,10 +53,15 @@ use serde_json::json;
 use crate::btree::{HeaderRec, Node, Overlay, NODE_DESC_SIZE};
 use crate::bytes::from_hex;
 use crate::catalog::{CatalogKey, CatalogRecord, CNID_ROOT_PARENT};
+use crate::classic::mounted::lost_header;
+use crate::classic::{self, mounted::ClassicMounted, ClassicVolume};
 use crate::compress;
 use crate::fs::{trim_runs, Geometry, HfsVolume};
 use crate::journal::{Journal, JournalBlock};
-use crate::recover::{candidate_node_sizes, looks_like_leaf, sweep_range, Recovered, Tally};
+use crate::recover::{
+    candidate_node_sizes, looks_like_leaf, read_free_space, FlushPolicy, NodeHunter, Recovered,
+    Tally,
+};
 use crate::scan::{emit_recovered, emit_view, runs_from_json, Ctx, Emitter, Index, Paths};
 use crate::volume::{self, HeaderSource, Located, VolumeHeader};
 
@@ -184,6 +193,10 @@ impl FilesystemDriver for HfsPlusDriver {
     }
 
     fn probe(&self, dev: &dyn BlockDevice) -> Option<ProbeResult> {
+        // A pure classic HFS volume (an MDB that does not wrap an HFS+ volume).
+        if classic::primary_is_classic(dev) {
+            return classic::mounted::probe(dev);
+        }
         if let Some(loc) = volume::locate(dev) {
             let label = probe_label(dev, &loc);
             let confidence = match (loc.source, label.is_some()) {
@@ -194,6 +207,9 @@ impl FilesystemDriver for HfsPlusDriver {
                 (HeaderSource::Alternate { .. }, false) => ProbeConfidence::Low,
             };
             return Some(probe_result(&loc, label, confidence));
+        }
+        if let Some(r) = classic::mounted::probe(dev) {
+            return Some(r);
         }
         // Signature only: a damaged HFS+ volume we cannot open.
         let h = volume::raw_primary(dev)?;
@@ -209,7 +225,20 @@ impl FilesystemDriver for HfsPlusDriver {
     }
 
     fn open(&self, dev: Arc<dyn BlockDevice>) -> Result<Box<dyn MountedFs>, BibFsError> {
-        let vol = HfsVolume::open(dev)?;
+        if classic::primary_is_classic(dev.as_ref()) {
+            let vol = ClassicVolume::open(dev)?;
+            return Ok(Box::new(ClassicMounted::new(vol)));
+        }
+        let vol = match HfsVolume::open(Arc::clone(&dev)) {
+            Ok(v) => v,
+            Err(e) => {
+                // A classic volume whose primary MDB is damaged (alternate copy).
+                return match ClassicVolume::open(dev) {
+                    Ok(v) => Ok(Box::new(ClassicMounted::new(v))),
+                    Err(_) => Err(e),
+                };
+            }
+        };
         let label = vol.volume_name();
         let confidence = match vol.located().source {
             HeaderSource::Primary => ProbeConfidence::High,
@@ -458,7 +487,12 @@ impl HfsMounted {
         Ok(tally)
     }
 
-    fn scan_current(&self, opts: &ScanOptions, em: &mut Emitter<'_>) -> Result<(), BibFsError> {
+    fn scan_current(
+        &self,
+        opts: &ScanOptions,
+        em: &mut Emitter<'_>,
+        sweep: Option<&mut dyn BlockSweep>,
+    ) -> Result<(), BibFsError> {
         let vol = &self.vol;
         let cancelled = || opts.is_cancelled();
         em.phase("catalog");
@@ -528,13 +562,6 @@ impl HfsMounted {
             if let Some(t) = vol.attributes_tree() {
                 self.sweep_tree(t, "attributes", &mut rec, opts, em)?;
             }
-            match &bitmap {
-                Some(bm) => {
-                    em.phase("free space");
-                    self.sweep_free_space(bm, &mut rec, opts, em)?;
-                }
-                None => em.warn("free-space sweep skipped: no allocation bitmap"),
-            }
         }
         em.phase("deleted entries");
         let ctx = Ctx {
@@ -545,70 +572,97 @@ impl HfsMounted {
         };
         emit_recovered(&ctx, &rec, &mut paths, opts, em)?;
         em.flush();
-        Ok(())
+        if opts.mode == ScanMode::FastOnly {
+            return Ok(());
+        }
+        if bitmap.is_none() && sweep.is_none() {
+            em.warn("free-space sweep skipped: no allocation bitmap");
+            return Ok(());
+        }
+        self.sweep_free_space(&index, bitmap.as_deref(), rec, paths, opts, em, sweep)
     }
 
+    /// Hunts free allocation blocks for orphaned B-tree leaf nodes (e.g. the catalog of
+    /// a quick-formatted volume) and lost volume headers — inside the engine's fused
+    /// block sweep when offered, else by reading the free space — and streams what it
+    /// recovers in incremental flushes while the sweep runs.
+    #[allow(clippy::too_many_arguments)]
     fn sweep_free_space(
         &self,
-        bm: &BlockBitmap,
-        rec: &mut Recovered,
+        index: &Index,
+        bitmap: Option<&BlockBitmap>,
+        mut rec: Recovered,
+        mut paths: Paths,
         opts: &ScanOptions,
         em: &mut Emitter<'_>,
+        sweep: Option<&mut dyn BlockSweep>,
     ) -> Result<(), BibFsError> {
         let vol = &self.vol;
-        let total = bm.block_count();
-        let bs = u64::from(vol.block_size());
-        // Free runs, in 64-block strides.
-        let mut runs: Vec<(u64, u64)> = Vec::new();
-        let mut b = 0u64;
-        while b < total {
-            let n = (total - b).min(64);
-            let used = bm.count_allocated(b, n);
-            if used == n {
-                b += n;
-                continue;
-            }
-            for x in b..b + n {
-                if !bm.is_allocated(x) {
-                    match runs.last_mut() {
-                        Some((s, l)) if *s + *l == x => *l += 1,
-                        _ => runs.push((x, 1)),
-                    }
-                }
-            }
-            b += n;
-        }
-        let free_bytes: u64 = runs.iter().map(|r| r.1 * bs).sum();
+        em.phase("free space");
+        em.set_incremental();
         let mut sizes = vec![vol.catalog().node_size()];
         if let Some(t) = vol.extents_tree() {
             sizes.push(t.node_size());
         }
-        let sizes = candidate_node_sizes(&sizes);
-        let p = vol.plausibility();
-        let mut tally = Tally::default();
-        let mut done = 0u64;
-        for (start, len) in runs {
-            let base_done = done;
-            let mut progress = |d: u64| {
-                if opts.is_cancelled() {
-                    return false;
-                }
-                em.progress("free space", base_done + d, free_bytes);
-                true
-            };
-            sweep_range(
-                vol.device().as_ref(),
-                vol.block_phys(start),
-                len * bs,
-                &sizes,
-                &p,
-                rec,
-                &mut tally,
-                &mut progress,
-            )?;
-            done += len * bs;
+        if let Some(t) = vol.attributes_tree() {
+            sizes.push(t.node_size());
         }
-        Ok(())
+        let sizes = candidate_node_sizes(&sizes);
+        let window = sizes.iter().copied().max().unwrap_or(4096);
+        let mut hunt = HfsHunt {
+            vol,
+            index,
+            bitmap,
+            hunter: NodeHunter::new(vol.geometry(), bitmap, window),
+            sizes,
+            plaus: vol.plausibility(),
+            rec: &mut rec,
+            paths: &mut paths,
+            em,
+            opts,
+            policy: FlushPolicy::default(),
+            pending_nodes: 0,
+            nodes_found: 0,
+            lost: Vec::new(),
+            lost_seen: HashSet::new(),
+            reported: 0,
+        };
+        let outcome = match sweep {
+            Some(s) => match s.run(&mut hunt) {
+                Ok(r) if r.complete => Ok(()),
+                Ok(_) => Err(BibFsError::Cancelled),
+                Err(e) => Err(e),
+            },
+            None => {
+                let geo = vol.geometry();
+                let mut on_chunk = |off: u64, data: &[u8]| hunt.on_chunk(off, data);
+                let mut progress = |_: u64, _: u64| !opts.is_cancelled();
+                read_free_space(
+                    vol.device().as_ref(),
+                    &geo,
+                    bitmap,
+                    &mut on_chunk,
+                    &mut progress,
+                )
+            }
+        };
+        hunt.finish();
+        // A stopped sweep still places what it found (the bytes already read are not
+        // read again when the scan resumes), so the last flush ignores the stop flag.
+        let final_opts = ScanOptions {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            ..opts.clone()
+        };
+        hunt.flush(true, &final_opts);
+        let (found, flushes) = (hunt.nodes_found, hunt.policy.count());
+        drop(hunt);
+        if found > 0 {
+            em.warn(format!(
+                "{found} orphaned B-tree nodes recovered from free space ({flushes} incremental flushes)"
+            ));
+        }
+        em.flush();
+        outcome
     }
 
     fn scan_journal_view(
@@ -696,7 +750,7 @@ impl MountedFs for HfsMounted {
     fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
         let mut em = Emitter::new(emit);
         let r = match opts.history_id.as_deref() {
-            None => self.scan_current(opts, &mut em),
+            None => self.scan_current(opts, &mut em, None),
             Some(h) => match h
                 .strip_prefix(JOURNAL_PREFIX)
                 .and_then(|s| s.parse::<u64>().ok())
@@ -705,6 +759,21 @@ impl MountedFs for HfsMounted {
                 None => Err(BibFsError::NotFound(format!("history point {h:?}"))),
             },
         };
+        em.flush();
+        r
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        if opts.mode == ScanMode::FastOnly || opts.history_id.is_some() {
+            return self.scan(opts, emit);
+        }
+        let mut em = Emitter::new(emit);
+        let r = self.scan_current(opts, &mut em, Some(sweep));
         em.flush();
         r
     }
@@ -765,6 +834,139 @@ impl MountedFs for HfsMounted {
 
     fn read_raw_bytes(&self, phys_offset: u64, buf: &mut [u8]) -> Result<usize, BibFsError> {
         Ok(self.vol.device().read_at(phys_offset, buf)?)
+    }
+}
+
+/// Most lost volume headers reported.
+const MAX_LOST_HEADERS: usize = 64;
+
+/// The free-space hunt of a deep HFS+ scan, fed by the engine's fused sweep (as a
+/// [`SweepObserver`]) or by the driver's own read loop.
+struct HfsHunt<'a, 'e> {
+    vol: &'a HfsVolume,
+    index: &'a Index,
+    bitmap: Option<&'a BlockBitmap>,
+    hunter: NodeHunter<'a>,
+    sizes: Vec<usize>,
+    plaus: crate::catalog::Plausibility,
+    rec: &'a mut Recovered,
+    paths: &'a mut Paths,
+    em: &'a mut Emitter<'e>,
+    opts: &'a ScanOptions,
+    policy: FlushPolicy,
+    pending_nodes: usize,
+    nodes_found: usize,
+    lost: Vec<String>,
+    lost_seen: HashSet<u64>,
+    reported: usize,
+}
+
+/// Adds the leaf node at the start of `bytes` (trying each node size) to `rec`;
+/// returns the size of the node that held records.
+fn take_node(
+    rec: &mut Recovered,
+    sizes: &[usize],
+    plaus: &crate::catalog::Plausibility,
+    pos: u64,
+    bytes: &[u8],
+) -> Option<usize> {
+    for &ns in sizes {
+        let Some(node) = bytes.get(..ns) else {
+            continue;
+        };
+        if Node::parse(node).is_err() {
+            continue;
+        }
+        let origin = format!("free space @{pos}");
+        let t = rec.add_node(node, plaus, EntrySource::DeletedOrphan, &origin, 0);
+        if t != Tally::default() {
+            return Some(ns);
+        }
+    }
+    None
+}
+
+impl HfsHunt<'_, '_> {
+    fn inspect(&mut self, offset: u64, data: &[u8]) {
+        let Self {
+            hunter,
+            sizes,
+            plaus,
+            rec,
+            pending_nodes,
+            nodes_found,
+            lost,
+            lost_seen,
+            ..
+        } = self;
+        hunter.feed(offset, data, &mut |pos, bytes| {
+            if looks_like_leaf(bytes) {
+                let hit = take_node(rec, sizes, plaus, pos, bytes);
+                if hit.is_some() {
+                    *pending_nodes += 1;
+                    *nodes_found += 1;
+                }
+                return hit;
+            }
+            if lost.len() < MAX_LOST_HEADERS && lost_seen.insert(pos) {
+                if let Some(msg) = lost_header(pos, bytes) {
+                    lost.push(msg);
+                }
+            }
+            None
+        });
+    }
+
+    fn finish(&mut self) {
+        let Self {
+            hunter,
+            sizes,
+            plaus,
+            rec,
+            pending_nodes,
+            nodes_found,
+            ..
+        } = self;
+        hunter.finish(&mut |pos, bytes| {
+            if looks_like_leaf(bytes) && take_node(rec, sizes, plaus, pos, bytes).is_some() {
+                *pending_nodes += 1;
+                *nodes_found += 1;
+            }
+            None
+        });
+    }
+
+    /// Sends what is due (everything with `force`).
+    fn flush(&mut self, force: bool, opts: &ScanOptions) {
+        let new_lost = self.lost.len() > self.reported;
+        if !force && !self.policy.due(self.pending_nodes, new_lost) {
+            return;
+        }
+        for w in self.lost.iter().skip(self.reported) {
+            self.em.warn(w.clone());
+        }
+        self.reported = self.lost.len();
+        if self.pending_nodes > 0 {
+            let ctx = Ctx {
+                vol: self.vol,
+                index: self.index,
+                rec: Some(&*self.rec),
+                bitmap: self.bitmap,
+            };
+            let _ = emit_recovered(&ctx, self.rec, self.paths, opts, self.em);
+        }
+        self.pending_nodes = 0;
+        self.policy.flushed();
+    }
+}
+
+impl SweepObserver for HfsHunt<'_, '_> {
+    fn on_chunk(&mut self, offset: u64, data: &[u8]) {
+        self.inspect(offset, data);
+        if !self.opts.is_cancelled() {
+            let opts = self.opts;
+            self.flush(false, opts);
+        }
     }
 }
 

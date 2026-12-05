@@ -131,6 +131,15 @@ impl<'a> Node<'a> {
     }
 }
 
+/// Splits a classic HFS keyed record into `(key, data)`. `key` includes its 8-bit
+/// length field; data starts at the next even offset (index keys are padded to the
+/// maximum key length and carry that length, so the same rule holds for index nodes).
+pub fn split_record_classic(rec: &[u8]) -> Option<(&[u8], &[u8])> {
+    let key_end = 1 + usize::from(*rec.first()?);
+    let data_start = key_end + (key_end & 1);
+    Some((rec.get(..key_end)?, rec.get(data_start..)?))
+}
+
 /// Splits a keyed record into `(key, data)`. `key` includes its 16-bit length field;
 /// `fixed_key_len` forces the index-key size of trees without variable index keys.
 pub fn split_record(rec: &[u8], fixed_key_len: Option<usize>) -> Option<(&[u8], &[u8])> {
@@ -219,6 +228,8 @@ pub struct BTree {
     /// The tree header.
     pub header: HeaderRec,
     overlay: Option<Overlay>,
+    /// Classic HFS tree: 8-bit key lengths.
+    classic: bool,
 }
 
 impl std::fmt::Debug for BTree {
@@ -242,6 +253,26 @@ impl BTree {
         extents: Arc<Vec<ExtentRun>>,
         size: u64,
         overlay: Option<Overlay>,
+    ) -> Result<Self, BibFsError> {
+        Self::open_inner(dev, extents, size, overlay, false)
+    }
+
+    /// Opens a classic HFS (Mac OS Standard) tree: 512-byte nodes whose keys carry an
+    /// 8-bit length.
+    pub fn open_classic(
+        dev: Arc<dyn BlockDevice>,
+        extents: Arc<Vec<ExtentRun>>,
+        size: u64,
+    ) -> Result<Self, BibFsError> {
+        Self::open_inner(dev, extents, size, None, true)
+    }
+
+    fn open_inner(
+        dev: Arc<dyn BlockDevice>,
+        extents: Arc<Vec<ExtentRun>>,
+        size: u64,
+        overlay: Option<Overlay>,
+        classic: bool,
     ) -> Result<Self, BibFsError> {
         let head = match overlay.as_ref().and_then(|o| o.get(&0)) {
             Some(n) => n.to_vec(),
@@ -267,7 +298,25 @@ impl BTree {
             size,
             header,
             overlay,
+            classic,
         })
+    }
+
+    /// `true` for a classic HFS tree (8-bit key lengths).
+    pub fn is_classic(&self) -> bool {
+        self.classic
+    }
+
+    /// Splits a record of this tree into `(key, data)`; `index` selects the index-node
+    /// key layout.
+    pub fn split<'r>(&self, rec: &'r [u8], index: bool) -> Option<(&'r [u8], &'r [u8])> {
+        if self.classic {
+            split_record_classic(rec)
+        } else if index {
+            split_record(rec, self.fixed_index_key())
+        } else {
+            split_record(rec, None)
+        }
     }
 
     /// Node size in bytes.
@@ -295,11 +344,12 @@ impl BTree {
 
     /// The same tree viewed through `overlay`.
     pub fn with_overlay(&self, overlay: Option<Overlay>) -> Result<Self, BibFsError> {
-        Self::open(
+        Self::open_inner(
             Arc::clone(&self.dev),
             Arc::clone(&self.extents),
             self.size,
             overlay,
+            self.classic,
         )
     }
 
@@ -418,10 +468,8 @@ impl BTree {
         match node.desc.kind {
             KIND_LEAF => out.push(n),
             KIND_INDEX => {
-                let fixed = self.fixed_index_key();
                 for i in 0..node.len() {
-                    let Some((_, data)) = node.record(i).and_then(|r| split_record(r, fixed))
-                    else {
+                    let Some((_, data)) = node.record(i).and_then(|r| self.split(r, true)) else {
                         warnings.push(format!("B-tree node {n}: bad index record {i}"));
                         continue;
                     };
@@ -445,7 +493,6 @@ impl BTree {
         if self.header.root == 0 && self.header.depth == 0 {
             return Ok(());
         }
-        let fixed = self.fixed_index_key();
         let mut n = self.header.root;
         let mut depth = 0usize;
         let leaf = loop {
@@ -467,7 +514,7 @@ impl BTree {
                         let mut ok = true;
                         while lo < hi {
                             let mid = lo + (hi - lo) / 2;
-                            match node.record(mid).and_then(|r| split_record(r, fixed)) {
+                            match node.record(mid).and_then(|r| self.split(r, true)) {
                                 Some((k, _)) => {
                                     if cmp(k) == Ordering::Less {
                                         lo = mid + 1;
@@ -484,13 +531,12 @@ impl BTree {
                         if ok {
                             let idx = lo.saturating_sub(1);
                             node.record(idx)
-                                .and_then(|r| split_record(r, fixed))
+                                .and_then(|r| self.split(r, true))
                                 .and_then(|(_, d)| be32(d, 0))
                         } else {
                             let mut c = None;
                             for i in 0..count {
-                                let Some((k, d)) =
-                                    node.record(i).and_then(|r| split_record(r, fixed))
+                                let Some((k, d)) = node.record(i).and_then(|r| self.split(r, true))
                                 else {
                                     continue;
                                 };
@@ -504,7 +550,7 @@ impl BTree {
                     } else {
                         let mut c = None;
                         for i in 0..count {
-                            let Some((k, d)) = node.record(i).and_then(|r| split_record(r, fixed))
+                            let Some((k, d)) = node.record(i).and_then(|r| self.split(r, true))
                             else {
                                 continue;
                             };
@@ -529,7 +575,7 @@ impl BTree {
                 break;
             }
             for i in 0..node.len() {
-                let Some((k, d)) = node.record(i).and_then(|r| split_record(r, None)) else {
+                let Some((k, d)) = node.record(i).and_then(|r| self.split(r, false)) else {
                     continue;
                 };
                 match cmp(k) {

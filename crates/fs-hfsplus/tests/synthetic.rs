@@ -531,3 +531,79 @@ fn corrupted_images_never_panic() {
         "{opened} {scanned_entries}"
     );
 }
+
+/// Feeds the whole device to a fused-sweep observer in odd-sized chunks.
+struct ChunkSweep {
+    dev: Arc<MemoryBlockDevice>,
+    chunk: usize,
+    chunks: usize,
+}
+
+impl bib_fs::BlockSweep for ChunkSweep {
+    fn run(
+        &mut self,
+        observer: &mut dyn bib_fs::SweepObserver,
+    ) -> Result<bib_fs::SweepReport, bib_fs::BibFsError> {
+        use bib_io::BlockDevice;
+        let len = self.dev.len();
+        let mut buf = vec![0u8; self.chunk];
+        let mut off = 0u64;
+        while off < len {
+            let n = (len - off).min(self.chunk as u64) as usize;
+            self.dev.read_exact_at(off, &mut buf[..n]).unwrap();
+            observer.on_chunk(off, &buf[..n]);
+            self.chunks += 1;
+            off += n as u64;
+        }
+        Ok(bib_fs::SweepReport {
+            start_offset: 0,
+            bytes_scanned: len,
+            complete: true,
+        })
+    }
+}
+
+#[test]
+fn quick_format_recovered_through_fused_sweep() {
+    let mut old = Vol::new(2048, "Old");
+    let photos = old.folder(2, "Photos");
+    old.file(photos, "pic.jpg", &noise(10, 30_000));
+    old.file(2, "notes.txt", b"old notes");
+    let img = old.finish();
+    let mut v = Vol::format_over(img, 2048, "New", 1000);
+    v.file(2, "new.txt", b"new data");
+    let d = dev(v.finish());
+    let fs = HfsPlusDriver.open(d.clone()).unwrap();
+    // 4096-byte nodes straddle these chunk boundaries.
+    let mut sweep = ChunkSweep {
+        dev: d,
+        chunk: 6 * 1024 + 512,
+        chunks: 0,
+    };
+    let mut log: Vec<FsEntry> = Vec::new();
+    fs.scan_with_sweep(
+        &ScanOptions::new(ScanMode::FullWithCarve),
+        &mut |ev| {
+            if let ScanEvent::EntriesBatch(b) = ev {
+                log.extend(b);
+            }
+        },
+        &mut sweep,
+    )
+    .unwrap();
+    assert!(sweep.chunks > 0);
+    let mut last: std::collections::HashMap<u64, FsEntry> = Default::default();
+    for e in log {
+        last.insert(e.id, e);
+    }
+    let es: Vec<FsEntry> = last.into_values().collect();
+    let problems = conformance::check_entries(&es);
+    assert!(problems.is_empty(), "{problems:#?}");
+    let pic = es
+        .iter()
+        .find(|e| e.path == "/Photos/pic.jpg" && e.deleted)
+        .expect("pic recovered from the fused sweep");
+    assert_eq!(pic.source, EntrySource::DeletedOrphan);
+    assert_eq!(read_all(fs.as_ref(), pic), noise(10, 30_000));
+    assert!(es.iter().any(|e| e.path == "/new.txt" && !e.deleted));
+}

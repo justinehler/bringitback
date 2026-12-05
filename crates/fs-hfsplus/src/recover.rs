@@ -3,15 +3,17 @@
 //! nodes and in free allocation blocks.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
-use bib_fs::{BibFsError, EntrySource};
+use bib_fs::{BibFsError, BlockBitmap, EntrySource};
 use bib_io::BlockDevice;
 
 use crate::btree::{split_record, Node, KIND_LEAF, NODE_DESC_SIZE};
 use crate::bytes::be32;
 use crate::catalog::{parse_record_at, CatalogKey, CatalogRecord, Plausibility, ThreadRec};
+use crate::fs::Geometry;
 use crate::fs::{attr_inline_value, parse_attr_key, OverflowRecord, DECMPFS_ATTR};
-use crate::volume::Extent;
+use crate::volume::{Extent, SIG_HFS, SIG_HFSPLUS, SIG_HFSX};
 
 /// A folder or file record found outside the live tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +45,7 @@ impl Found {
         }
     }
 
-    fn rank(&self) -> (u32, u8, u64) {
+    pub(crate) fn rank(&self) -> (u32, u8, u64) {
         let newest = match &self.rec {
             CatalogRecord::Folder(f) => f.dates.newest(),
             CatalogRecord::File(f) => f.dates.newest(),
@@ -385,6 +387,233 @@ pub fn sweep_range(
         off += n;
         if !on_progress(off) {
             return Err(BibFsError::Cancelled);
+        }
+    }
+    Ok(())
+}
+
+/// Signatures of volume headers worth noticing in free space (`'H+'`, `'HX'`, `'BD'`).
+pub(crate) fn header_signature(b: &[u8]) -> Option<u16> {
+    let sig = crate::bytes::be16(b, 0)?;
+    matches!(sig, SIG_HFSPLUS | SIG_HFSX | SIG_HFS).then_some(sig)
+}
+
+/// When incremental flushes of recovered entries happen during a sweep: an early first
+/// flush once a few nodes turned up (or after a few seconds), then every
+/// [`SUBSEQUENT_FLUSH_NODES`] nodes or [`SUBSEQUENT_FLUSH_INTERVAL`].
+#[derive(Debug)]
+pub(crate) struct FlushPolicy {
+    last: Instant,
+    flushes: u32,
+}
+
+/// Recovered leaf nodes that trigger the first mid-sweep flush.
+pub(crate) const FIRST_FLUSH_NODES: usize = 8;
+/// Recovered leaf nodes that trigger each later flush.
+pub(crate) const SUBSEQUENT_FLUSH_NODES: usize = 2_048;
+/// Time after which pending nodes are flushed before the first flush.
+pub(crate) const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Time after which pending nodes are flushed later on.
+pub(crate) const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
+impl Default for FlushPolicy {
+    fn default() -> Self {
+        Self {
+            last: Instant::now(),
+            flushes: 0,
+        }
+    }
+}
+
+impl FlushPolicy {
+    /// `true` when `pending` newly recovered nodes (or a lost header, `urgent`)
+    /// should be flushed now.
+    pub(crate) fn due(&self, pending: usize, urgent: bool) -> bool {
+        if pending == 0 {
+            return urgent;
+        }
+        let (n, t) = if self.flushes == 0 {
+            (FIRST_FLUSH_NODES, FIRST_FLUSH_INTERVAL)
+        } else {
+            (SUBSEQUENT_FLUSH_NODES, SUBSEQUENT_FLUSH_INTERVAL)
+        };
+        urgent || pending >= n || self.last.elapsed() >= t
+    }
+
+    /// Records a flush.
+    pub(crate) fn flushed(&mut self) {
+        self.flushes += 1;
+        self.last = Instant::now();
+    }
+
+    /// Flushes so far.
+    pub(crate) fn count(&self) -> u32 {
+        self.flushes
+    }
+}
+
+/// Finds B-tree leaf nodes (and volume headers) at every 512-byte boundary of the
+/// *free* allocation blocks of chunks fed in device order — by the engine's fused
+/// sweep or by the driver's own read loop. A candidate straddling the end of a chunk
+/// is completed from the next one.
+pub(crate) struct NodeHunter<'a> {
+    geo: Geometry,
+    bitmap: Option<&'a BlockBitmap>,
+    window: usize,
+    pending: Vec<(u64, Vec<u8>)>,
+}
+
+impl std::fmt::Debug for NodeHunter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeHunter")
+            .field("geo", &self.geo)
+            .field("window", &self.window)
+            .finish()
+    }
+}
+
+impl<'a> NodeHunter<'a> {
+    /// `window` is the largest node size tried; without `bitmap` every block counts as
+    /// free.
+    pub(crate) fn new(geo: Geometry, bitmap: Option<&'a BlockBitmap>, window: usize) -> Self {
+        Self {
+            geo,
+            bitmap,
+            window: window.max(NODE_DESC_SIZE),
+            pending: Vec::new(),
+        }
+    }
+
+    fn is_free(&self, block: u64) -> bool {
+        block < u64::from(self.geo.total_blocks)
+            && self.bitmap.is_none_or(|b| !b.is_allocated(block))
+    }
+
+    /// Inspects one chunk. `found(offset, bytes)` gets up to `window` bytes at each
+    /// candidate and returns the size of the node it consumed (positions inside it are
+    /// skipped).
+    pub(crate) fn feed(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        found: &mut dyn FnMut(u64, &[u8]) -> Option<usize>,
+    ) {
+        for (pos, mut buf) in std::mem::take(&mut self.pending) {
+            if pos.saturating_add(buf.len() as u64) == offset {
+                let need = self.window.saturating_sub(buf.len());
+                buf.extend_from_slice(data.get(..need.min(data.len())).unwrap_or_default());
+                if buf.len() < self.window && need > data.len() {
+                    self.pending.push((pos, buf));
+                    continue;
+                }
+            }
+            found(pos, &buf);
+        }
+        let bs = u64::from(self.geo.block_size).max(512);
+        let base = self.geo.base;
+        let end = offset.saturating_add(data.len() as u64);
+        if end <= base {
+            return;
+        }
+        let mut pos = offset.max(base);
+        let rem = (pos - base) % 512;
+        if rem != 0 {
+            pos += 512 - rem;
+        }
+        while pos.saturating_add(NODE_DESC_SIZE as u64) <= end {
+            let block = (pos - base) / bs;
+            if block >= u64::from(self.geo.total_blocks) {
+                break;
+            }
+            if !self.is_free(block) {
+                pos = base.saturating_add((block + 1).saturating_mul(bs));
+                continue;
+            }
+            let rel = usize::try_from(pos - offset).unwrap_or(usize::MAX);
+            let here = data.get(rel..).unwrap_or_default();
+            let mut step = 512u64;
+            if looks_like_leaf(here) || header_signature(here).is_some() {
+                if here.len() >= self.window {
+                    if let Some(n) = found(pos, here.get(..self.window).unwrap_or_default()) {
+                        step = (n as u64).max(512).next_multiple_of(512);
+                    }
+                } else {
+                    self.pending.push((pos, here.to_vec()));
+                }
+            }
+            pos = pos.saturating_add(step);
+        }
+    }
+
+    /// Hands over candidates still waiting for more bytes (end of the sweep).
+    pub(crate) fn finish(&mut self, found: &mut dyn FnMut(u64, &[u8]) -> Option<usize>) {
+        for (pos, buf) in std::mem::take(&mut self.pending) {
+            found(pos, &buf);
+        }
+    }
+}
+
+/// Free runs of allocation blocks `(start, count)` in `bitmap` (all blocks without
+/// one).
+pub(crate) fn free_runs(geo: &Geometry, bitmap: Option<&BlockBitmap>) -> Vec<(u64, u64)> {
+    let total = u64::from(geo.total_blocks);
+    let Some(bm) = bitmap else {
+        return vec![(0, total)];
+    };
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut b = 0u64;
+    while b < total {
+        let n = (total - b).min(64);
+        if bm.count_allocated(b, n) == n {
+            b += n;
+            continue;
+        }
+        for x in b..b + n {
+            if !bm.is_allocated(x) {
+                match runs.last_mut() {
+                    Some((s, l)) if *s + *l == x => *l += 1,
+                    _ => runs.push((x, 1)),
+                }
+            }
+        }
+        b += n;
+    }
+    runs
+}
+
+/// Reads the free runs of a volume in 1 MiB chunks and feeds them to `on_chunk`
+/// (the driver's own sweep when the engine offers none). `on_progress(done, total)`
+/// returning `false` cancels.
+pub(crate) fn read_free_space(
+    dev: &dyn BlockDevice,
+    geo: &Geometry,
+    bitmap: Option<&BlockBitmap>,
+    on_chunk: &mut dyn FnMut(u64, &[u8]),
+    on_progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<(), BibFsError> {
+    const CHUNK: u64 = 1 << 20;
+    let bs = u64::from(geo.block_size);
+    let runs = free_runs(geo, bitmap);
+    let total: u64 = runs.iter().map(|r| r.1 * bs).sum();
+    let mut done = 0u64;
+    let mut buf = vec![0u8; CHUNK as usize];
+    let dev_len = dev.len();
+    for (start, count) in runs {
+        let mut pos = geo.block_phys(start);
+        let end = pos.saturating_add(count * bs).min(dev_len);
+        while pos < end {
+            let n = usize::try_from((end - pos).min(CHUNK)).unwrap_or(0);
+            let Some(b) = buf.get_mut(..n) else { break };
+            let got = dev.read_at(pos, b).unwrap_or(0);
+            if let Some(rest) = b.get_mut(got..) {
+                rest.fill(0);
+            }
+            on_chunk(pos, b);
+            pos += n as u64;
+            done += n as u64;
+            if !on_progress(done, total) {
+                return Err(BibFsError::Cancelled);
+            }
         }
     }
     Ok(())
