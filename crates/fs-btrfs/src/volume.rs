@@ -184,6 +184,7 @@ impl std::fmt::Debug for BtrfsFs {
 impl BtrfsFs {
     /// Opens the filesystem on `dev`.
     pub fn open(dev: Arc<dyn BlockDevice>, opts: OpenOptions) -> Result<Self, BibFsError> {
+        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         let cands = read_superblocks(dev.as_ref());
         let chosen =
             choose_superblock(&cands).ok_or_else(|| corrupt("no usable Btrfs superblock found"))?;

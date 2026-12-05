@@ -95,14 +95,23 @@ impl Detector for Pdf {
     }
 }
 
-/// Next `%%EOF` or `%PDF-` at or after `pos`.
+/// Next `%%EOF` or `%PDF-` at or after `pos`, bounded by the shared search budget.
 fn next_marker(src: &mut Src<'_>, mut pos: u64) -> Option<(u64, Marker)> {
-    loop {
+    let want = src.limit().saturating_sub(pos);
+    let granted = src.take_budget(want);
+    if granted == 0 {
+        return None;
+    }
+    let bound = pos + granted;
+    while pos < bound {
         if src.cancelled() {
+            src.return_budget(bound - pos);
             return None;
         }
-        let v = src.view(pos, WINDOW_SIZE);
+        let want_view = (bound - pos).min(WINDOW_SIZE as u64) as usize;
+        let v = src.view(pos, want_view);
         if v.len() < 5 {
+            src.return_budget(bound - pos);
             return None;
         }
         let mut i = 0;
@@ -114,16 +123,26 @@ fn next_marker(src: &mut Src<'_>, mut pos: u64) -> Option<(u64, Marker)> {
                 break;
             }
             match &v[k..k + 5] {
-                b"%%EOF" => return Some((pos + k as u64, Marker::Eof)),
-                b"%PDF-" => return Some((pos + k as u64, Marker::Header)),
+                b"%%EOF" => {
+                    let at = pos + k as u64;
+                    src.return_budget(bound.saturating_sub(at + 5));
+                    return Some((at, Marker::Eof));
+                }
+                b"%PDF-" => {
+                    let at = pos + k as u64;
+                    src.return_budget(bound.saturating_sub(at + 5));
+                    return Some((at, Marker::Header));
+                }
                 _ => i = k + 1,
             }
         }
         if resume == 0 {
+            src.return_budget(bound - pos);
             return None;
         }
         pos += resume as u64;
     }
+    None
 }
 
 /// Whether the bytes at `pos` begin an incremental update or another section

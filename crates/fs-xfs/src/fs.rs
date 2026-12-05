@@ -49,6 +49,7 @@ impl XfsFs {
     pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self, BibFsError> {
         let found = find_superblock(dev.as_ref(), true)
             .ok_or_else(|| BibFsError::Corrupt("no valid XFS superblock found".into()))?;
+        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         Ok(Self { dev, found })
     }
 

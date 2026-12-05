@@ -226,6 +226,7 @@ impl HfsVolume {
 
     /// Opens the volume described by `located`.
     pub fn open_located(dev: Arc<dyn BlockDevice>, located: Located) -> Result<Self, BibFsError> {
+        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         let mut warnings = Vec::new();
         if let (Some(e), HeaderSource::Alternate { offset }) =
             (&located.primary_error, located.source)

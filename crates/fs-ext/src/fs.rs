@@ -54,6 +54,7 @@ impl ExtFs {
         source: SuperblockSource,
     ) -> Result<ExtFs, BibFsError> {
         sb.validate().map_err(BibFsError::Corrupt)?;
+        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         let mut fs = ExtFs {
             dev,
             sb,

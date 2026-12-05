@@ -112,6 +112,7 @@ impl F2fsFs {
             fs: self,
             cp,
             nat_cache: RefCell::new(HashMap::new()),
+            sit_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -137,12 +138,13 @@ impl F2fsFs {
     }
 }
 
-/// The filesystem as of one checkpoint. Caches NAT blocks; not shared across threads.
+/// The filesystem as of one checkpoint. Caches NAT and SIT blocks; not shared across threads.
 pub struct View<'a> {
     fs: &'a F2fsFs,
     /// The checkpoint.
     pub cp: &'a Checkpoint,
     nat_cache: RefCell<HashMap<u64, Option<Rc<Vec<u8>>>>>,
+    sit_cache: RefCell<HashMap<u64, Option<Rc<Vec<u8>>>>>,
 }
 
 impl std::fmt::Debug for View<'_> {
@@ -221,23 +223,35 @@ impl<'a> View<'a> {
         Inode::parse(&b, flex).map(|i| (addr, i))
     }
 
-    /// The SIT entry of main segment `segno` (journal first).
-    pub fn sit(&self, segno: u32) -> Option<SitEntry> {
-        if let Some(e) = self.cp.sit_journal.get(&segno) {
-            return Some(e.clone());
-        }
+    fn sit_block(&self, off: u64) -> Option<Rc<Vec<u8>>> {
         let sb = self.fs.sb();
-        let per = u64::from(SIT_ENTRY_PER_BLOCK);
-        let off = u64::from(segno) / per;
         let sit_blocks = (u64::from(sb.segment_count_sit) / 2) * sb.blocks_per_seg();
         if off >= sit_blocks {
             return None;
+        }
+        if let Some(c) = self.sit_cache.borrow().get(&off) {
+            return c.clone();
         }
         let mut addr = u64::from(sb.sit_blkaddr) + off;
         if test_bit_msb(&self.cp.sit_bitmap, off) {
             addr += sit_blocks;
         }
-        let b = self.fs.read_block(addr)?;
+        let b = self.fs.read_block(addr).map(Rc::new);
+        let mut cache = self.sit_cache.borrow_mut();
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert(off, b.clone());
+        b
+    }
+
+    /// The SIT entry of main segment `segno` (journal first).
+    pub fn sit(&self, segno: u32) -> Option<SitEntry> {
+        if let Some(e) = self.cp.sit_journal.get(&segno) {
+            return Some(e.clone());
+        }
+        let per = u64::from(SIT_ENTRY_PER_BLOCK);
+        let b = self.sit_block(u64::from(segno) / per)?;
         Some(SitEntry::parse(
             &b,
             (u64::from(segno) % per) as usize * SIT_ENTRY_SIZE,

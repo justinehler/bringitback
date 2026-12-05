@@ -180,13 +180,24 @@ fn catalog_mft(fs: &NtfsMounted, opts: &ScanOptions, em: &mut Emitter<'_>) -> Re
             break;
         };
         if let Err(e) = fs.mft.read_chunk(dev, first, chunk) {
+            if let BibFsError::Io(ref io_err) = e {
+                if bib_io::device::is_fatal_device_error(io_err) {
+                    return Err(e);
+                }
+            }
             em.warn(format!(
                 "MFT records {first}..{}: {e}; reading them one by one",
                 first + n
             ));
             for (i, slot) in chunk.chunks_exact_mut(rs).enumerate() {
+                opts.check_cancelled()?;
                 match fs.mft.read_raw(dev, first + i as u64) {
                     Ok(r) if r.len() == slot.len() => slot.copy_from_slice(&r),
+                    Err(BibFsError::Io(io_err))
+                        if bib_io::device::is_fatal_device_error(&io_err) =>
+                    {
+                        return Err(BibFsError::Io(io_err));
+                    }
                     _ => slot.fill(0),
                 }
             }

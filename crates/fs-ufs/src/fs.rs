@@ -29,6 +29,7 @@ impl UfsFs {
     pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self, BibFsError> {
         let sb = find_superblock(dev.as_ref())
             .ok_or_else(|| BibFsError::NotFound("no UFS superblock".into()))?;
+        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         Ok(Self { dev, sb })
     }
 

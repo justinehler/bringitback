@@ -148,6 +148,7 @@ impl Volume {
 
     /// Opens a volume from an already detected boot sector.
     pub fn open_detected(dev: Arc<dyn BlockDevice>, det: Detected) -> Self {
+        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         let mut geo = det.flavor.geometry().clone();
         geo.clamp_to_device(dev.len());
         let mut warnings = Vec::new();
@@ -444,11 +445,9 @@ impl Volume {
         let clusters = clusters
             .get(..clusters.len().min(max_clusters))
             .unwrap_or_default();
-        let mut data = DirData {
-            bytes: Vec::with_capacity(clusters.len() * cs),
-            runs: Vec::new(),
-            clusters: clusters.to_vec(),
-        };
+        // Coalesce contiguous clusters into physical runs first.
+        let mut plan: Vec<(usize, u64, usize)> = Vec::new();
+        let mut total_bytes = 0usize;
         let mut i = 0usize;
         while i < clusters.len() {
             let Some(&start) = clusters.get(i) else {
@@ -464,10 +463,45 @@ impl Volume {
             let Some(phys) = geo.cluster_offset(start) else {
                 break;
             };
-            let (buf, _) = read_lenient(self.dev.as_ref(), phys, n * cs)?;
-            data.runs.push((data.bytes.len(), phys, buf.len()));
-            data.bytes.extend_from_slice(&buf);
+            let len = n * cs;
+            plan.push((total_bytes, phys, len));
+            total_bytes += len;
             i += n;
+        }
+        // Elevator-sort fragmented directory reads by ascending physical offset to
+        // eliminate backward HDD seeks, while preserving exact logical byte order.
+        let mut read_order: Vec<usize> = (0..plan.len()).collect();
+        if read_order.len() > 1 {
+            read_order.sort_by_key(|&idx| plan.get(idx).map_or(u64::MAX, |r| r.1));
+        }
+        let mut bytes = vec![0u8; total_bytes];
+        let mut actual_lens = vec![0usize; plan.len()];
+        for idx in read_order {
+            let Some(&(logical_off, phys, len)) = plan.get(idx) else {
+                continue;
+            };
+            let (buf, _) = read_lenient(self.dev.as_ref(), phys, len)?;
+            let got = buf.len().min(len);
+            if let (Some(dst), Some(src)) = (
+                bytes.get_mut(logical_off..logical_off + got),
+                buf.get(..got),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            if let Some(slot) = actual_lens.get_mut(idx) {
+                *slot = got;
+            }
+        }
+        let mut data = DirData {
+            bytes: Vec::with_capacity(total_bytes),
+            runs: Vec::with_capacity(plan.len()),
+            clusters: clusters.to_vec(),
+        };
+        for ((logical_off, phys, _), got) in plan.into_iter().zip(actual_lens) {
+            data.runs.push((data.bytes.len(), phys, got));
+            if let Some(src) = bytes.get(logical_off..logical_off + got) {
+                data.bytes.extend_from_slice(src);
+            }
         }
         Ok(data)
     }

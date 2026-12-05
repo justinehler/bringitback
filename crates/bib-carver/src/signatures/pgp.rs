@@ -287,11 +287,19 @@ fn armor(src: &mut Src<'_>, head: &[u8]) -> Option<Detection> {
     if !matches!(head.get(line_end), Some(b'\n' | b'\r')) {
         return None;
     }
+    // ASCII-armored PGP blocks contain only printable ASCII headers and Base64 lines.
+    // Reject binary false positives immediately without scanning forward.
+    if head[line_end..]
+        .iter()
+        .any(|&b| !(b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\r' | b'\n')))
+    {
+        return None;
+    }
     let mut needle = b"-----END PGP ".to_vec();
     needle.extend_from_slice(end_label);
     needle.extend_from_slice(b"-----");
     let limit = src.limit();
-    let Some(at) = src.find(line_end as u64, limit, &needle) else {
+    let Some(at) = src.find_budgeted(line_end as u64, limit, &needle) else {
         return format.partial(limit);
     };
     let mut end = at + needle.len() as u64;
