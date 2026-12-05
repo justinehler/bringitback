@@ -463,6 +463,7 @@ impl Carver {
         let mut reported = false;
         let mut last_progress = Instant::now();
         let skip_extents = config.skip_extents.as_deref();
+        let min_io_skip = config.min_io_skip_bytes;
         let mut detect_from = cand;
 
         while cand < end {
@@ -479,6 +480,7 @@ impl Carver {
                 step,
                 unaligned,
                 skip_extents,
+                min_io_skip,
             ) else {
                 summary.bytes_scanned = end - start;
                 break;
@@ -594,6 +596,7 @@ impl Carver {
         let mut reported = false;
         let mut last_progress = Instant::now();
         let skip_extents = config.skip_extents.as_deref();
+        let min_io_skip = config.min_io_skip_bytes;
         let mut detect_from = cand;
 
         struct ReadReq {
@@ -649,6 +652,7 @@ impl Carver {
                 step,
                 unaligned,
                 skip_extents,
+                min_io_skip,
             ) {
                 let sent = req_tx.send(ReadReq {
                     chunk_start: cs,
@@ -675,6 +679,7 @@ impl Carver {
                     step,
                     unaligned,
                     skip_extents,
+                    min_io_skip,
                 ) else {
                     cand = end;
                     summary.bytes_scanned = end - start;
@@ -727,6 +732,7 @@ impl Carver {
                         step,
                         unaligned,
                         skip_extents,
+                        min_io_skip,
                     )
                 } else {
                     None
@@ -834,17 +840,25 @@ fn next_chunk_plan(
     step: u64,
     unaligned: bool,
     skip_extents: Option<&ExtentIndex>,
+    min_io_skip: u64,
 ) -> Option<(u64, u64, usize, usize)> {
     while cand < end {
-        if let Some((_, se)) = skip_extents.and_then(|s| s.containing_range(cand)) {
+        if let Some((_, se)) = skip_extents
+            .and_then(|s| s.containing_range(cand))
+            .filter(|&(_, se)| se.saturating_sub(cand) >= min_io_skip)
+        {
             let jumped = if unaligned { se } else { align_up(se, block) };
             cand = jumped.max(cand + step).min(end);
             continue;
         }
         let chunk_start = cand;
         let mut chunk_end = chunk_start.saturating_add(chunk_len).min(end);
+        // Only split the sequential read before a skipped extent when that extent is
+        // large enough (`>= min_io_skip`) to justify a seek; shorter live extents inside
+        // the chunk are read straight through sequentially and skipped in RAM by
+        // `scan_chunk_data` (and `BlockSweepCollector::observe_run`).
         if let Some((ss, _)) = skip_extents
-            .and_then(|s| s.next_range_from(chunk_start))
+            .and_then(|s| s.next_range_of_min_len_before(chunk_start, chunk_end, min_io_skip))
             .filter(|&(ss, _)| ss > chunk_start && ss < chunk_end)
         {
             let cut = if unaligned { ss } else { ss - (ss % block) };

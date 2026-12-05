@@ -204,13 +204,21 @@ pub fn carve_with_skip(
     }
 
     let process_chunk = |res: &mut CarveResult, first: u64, chunk: &[u8]| {
+        let mut si = skip_blocks.partition_point(|&(_, e)| e <= first);
         for (i, block) in chunk.chunks_exact(bs).enumerate() {
+            let paddr = first + i as u64;
+            while skip_blocks.get(si).is_some_and(|&(_, e)| e <= paddr) {
+                si += 1;
+            }
+            if skip_blocks.get(si).is_some_and(|&(s, _)| s <= paddr) {
+                continue;
+            }
             inspect_block(
                 res,
                 &opts.keys,
                 &opts.live_nodes,
                 units_per_block,
-                first + i as u64,
+                paddr,
                 block,
             );
         }
@@ -662,8 +670,14 @@ impl BlockSweepCollector {
     }
 }
 
+/// Shortest coalesced skipped-block run worth splitting a sequential read for (4 MiB at
+/// 4 KiB blocks). Shorter live-file runs inside a chunk are read sequentially and skipped
+/// in RAM so fragmented small files never turn an 8 MiB HDD read into random seeks.
+const MIN_IO_SKIP_BLOCKS: u64 = 1024;
+
 /// Returns the next contiguous `[start, start + count)` run of blocks in `[cursor, end)`
-/// that does not overlap any half-open range in `skip` (sorted, disjoint), capped to `max_run`.
+/// avoiding large (`>= MIN_IO_SKIP_BLOCKS`) runs in `skip` (sorted, disjoint), capped to
+/// `max_run`. Smaller runs in `skip` are read sequentially and ignored in RAM.
 fn next_unskipped_run(
     mut cursor: u64,
     end: u64,
@@ -680,14 +694,23 @@ fn next_unskipped_run(
             }
         }
         if let Some(&(ss, se)) = skip.get(*skip_idx) {
-            if ss <= cursor {
+            if ss <= cursor && se.saturating_sub(cursor) >= MIN_IO_SKIP_BLOCKS {
                 cursor = se.min(end);
                 continue;
             }
-            let run_end = cursor.saturating_add(max_run).min(ss).min(end);
-            return Some((cursor, run_end - cursor));
         }
-        let run_end = cursor.saturating_add(max_run).min(end);
+        let mut run_end = cursor.saturating_add(max_run).min(end);
+        let mut probe = *skip_idx;
+        while let Some(&(ss, se)) = skip.get(probe) {
+            if ss >= run_end {
+                break;
+            }
+            if ss > cursor && se.saturating_sub(ss) >= MIN_IO_SKIP_BLOCKS {
+                run_end = ss;
+                break;
+            }
+            probe += 1;
+        }
         return Some((cursor, run_end - cursor));
     }
     None

@@ -857,35 +857,54 @@ impl ScanSession {
         if new {
             // Larger pages halve B-tree depth and page splits for wide path/extent rows.
             let _ = conn.pragma_update(None, "page_size", 8192i64);
-            // Written before WAL mode so the id lands in the main file at once and
-            // `is_session_file` recognizes a session that is still being scanned.
-            conn.pragma_update(None, "application_id", APPLICATION_ID)?;
-        }
-        if path.is_some() {
-            // WAL lets the UI read pages while a scan writes. SQLite folds the WAL back
-            // into the main file when the last connection closes.
-            conn.pragma_update(None, "journal_mode", "WAL")?;
-            let _ = conn.pragma_update(None, "wal_autocheckpoint", 4000i64);
         }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "OFF")?;
         conn.pragma_update(None, "cache_size", -64_000)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        if path.is_some() {
-            let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
-            let _ = conn.pragma_update(None, "journal_size_limit", 67_108_864i64);
-        }
         if new {
-            conn.execute_batch(SCHEMA)?;
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
-                [SCHEMA_VERSION.to_string()],
-            )?;
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('created_at', ?1)",
-                [now_ms().to_string()],
-            )?;
+            // Create the full schema and set `application_id` inside one atomic
+            // transaction BEFORE switching to WAL mode. That guarantees:
+            //   1. `is_session_file` sees `application_id` in the main file right away;
+            //   2. no concurrent `ScanSession::open` can ever observe a matching
+            //      `application_id` while `meta` or other tables don't exist yet.
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let init_res = (|| -> std::result::Result<(), rusqlite::Error> {
+                conn.execute_batch(SCHEMA)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+                    [SCHEMA_VERSION.to_string()],
+                )?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('created_at', ?1)",
+                    [now_ms().to_string()],
+                )?;
+                conn.execute_batch(EXT_SCHEMA)?;
+                conn.pragma_update(None, "application_id", APPLICATION_ID)?;
+                Ok(())
+            })();
+            match init_res {
+                Ok(()) => conn.execute_batch("COMMIT")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e.into());
+                }
+            }
+            if path.is_some() {
+                // WAL lets the UI read pages while a scan writes. SQLite folds the WAL
+                // back into the main file when the last connection closes.
+                conn.pragma_update(None, "journal_mode", "WAL")?;
+                let _ = conn.pragma_update(None, "wal_autocheckpoint", 4000i64);
+                let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
+                let _ = conn.pragma_update(None, "journal_size_limit", 67_108_864i64);
+            }
         } else {
+            if path.is_some() {
+                conn.pragma_update(None, "journal_mode", "WAL")?;
+                let _ = conn.pragma_update(None, "wal_autocheckpoint", 4000i64);
+                let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
+                let _ = conn.pragma_update(None, "journal_size_limit", 67_108_864i64);
+            }
             let v: Option<String> = conn
                 .query_row(
                     "SELECT value FROM meta WHERE key = 'schema_version'",
@@ -899,8 +918,8 @@ impl ScanSession {
                     v.unwrap_or_else(|| "unknown".into())
                 )));
             }
+            conn.execute_batch(EXT_SCHEMA)?;
         }
-        conn.execute_batch(EXT_SCHEMA)?;
         Ok(Self {
             conn,
             path,

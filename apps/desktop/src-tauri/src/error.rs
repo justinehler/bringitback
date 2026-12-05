@@ -75,7 +75,21 @@ impl From<EngineError> for BridgeError {
                 "That password or recovery key didn't unlock the volume. Check it and try again."
                     .into(),
             ),
-            EngineError::NotFound(m) => Self::NotFound(sentence(m)),
+            EngineError::NotFound(m) => {
+                let low = m.to_ascii_lowercase();
+                if low.contains("not found")
+                    || low.contains("no longer")
+                    || low.contains("missing")
+                    || low.contains("closed")
+                {
+                    Self::NotFound(sentence(m))
+                } else {
+                    Self::NotFound(format!("Couldn't find {m}."))
+                }
+            }
+            EngineError::Session(sql) => Self::Engine(format!(
+                "Couldn't read the scan session database ({sql}). Try closing and restarting the scan."
+            )),
             EngineError::InvalidArgument(m) => Self::InvalidInput(sentence(m)),
             EngineError::SameDevice(m) => Self::SameDevice(sentence(m)),
             EngineError::Unsupported(m) => Self::Unsupported(sentence(m)),

@@ -820,6 +820,7 @@ fn aligned_carve_issues_block_aligned_reads_and_skips_live_extents() {
         block_size: 4096,
         read_chunk_size: 64 * 1024,
         skip_extents: Some(skip_idx),
+        min_io_skip_bytes: 0,
         ..CarveConfig::default()
     };
     let found = Carver::new().carve(&reader, &config).unwrap();
@@ -895,5 +896,107 @@ fn observed_carving_shows_every_byte_once_and_finds_the_same_hits() {
     assert_eq!(
         observed.iter().map(key).collect::<Vec<_>>(),
         plain.iter().map(key).collect::<Vec<_>>()
+    );
+}
+
+/// Fragmented small live extents (< 4 MiB) must be skipped in RAM without shattering
+/// 8 MiB sequential disk reads into hundreds of tiny seeks, while large (>= 4 MiB)
+/// live extents are still skipped completely at the I/O layer.
+#[test]
+fn fragmented_small_skip_extents_preserve_sequential_reads() {
+    use bib_carver::ReadAt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReader {
+        data: Vec<u8>,
+        read_calls: AtomicUsize,
+        big_skip_reads: AtomicUsize,
+        big_skip: (u64, u64),
+    }
+    impl ReadAt for CountingReader {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+            let end = offset.saturating_add(buf.len() as u64);
+            if offset < self.big_skip.1 && end > self.big_skip.0 {
+                self.big_skip_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            let start = offset as usize;
+            if start >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
+    let mut disk = vec![0u8; 16 << 20];
+    let mut rng = Rng::new(99);
+    let sample = payloads(&mut rng);
+    let (_, _, jpeg) = sample
+        .iter()
+        .find(|(_, ext, _)| *ext == "jpg")
+        .expect("jpeg payload");
+
+    // 500 small 4 KiB live extents separated by 4 KiB gaps across the first 4 MiB,
+    // plus one big 5 MiB live extent at [9 MiB, 14 MiB).
+    let mut skip_ranges = Vec::new();
+    for i in 0..500u64 {
+        let off = i * 8192;
+        skip_ranges.push(ExtentRange::new(off, 4096));
+        // Put a valid JPEG inside a skipped small extent: must NOT be carved.
+        if i == 10 && jpeg.len() <= 4096 {
+            disk[off as usize..off as usize + jpeg.len()].copy_from_slice(jpeg);
+        }
+    }
+    // Put a valid JPEG in a free gap between small skipped extents: MUST be carved.
+    let free_off = 10 * 8192 + 4096;
+    disk[free_off..free_off + jpeg.len()].copy_from_slice(jpeg);
+
+    let big_skip = (9u64 << 20, 14u64 << 20);
+    skip_ranges.push(ExtentRange::new(big_skip.0, big_skip.1 - big_skip.0));
+    disk[big_skip.0 as usize..big_skip.0 as usize + jpeg.len()].copy_from_slice(jpeg);
+
+    let reader = CountingReader {
+        data: disk,
+        read_calls: AtomicUsize::new(0),
+        big_skip_reads: AtomicUsize::new(0),
+        big_skip,
+    };
+    let config = CarveConfig {
+        block_size: 4096,
+        skip_extents: Some(Arc::new(ExtentIndex::new(skip_ranges))),
+        ..CarveConfig::default()
+    };
+    let mut found = Vec::new();
+    Carver::new()
+        .carve_stream_observed_pipelined(&reader, &config, |h| found.push(h), |_| {}, |_, _| {})
+        .unwrap();
+
+    // Without the min-IO-skip threshold, 500 small extents caused >500 tiny reads;
+    // with 4 MiB threshold, the whole 16 MiB disk takes ~3 sequential reads!
+    let reads = reader.read_calls.load(Ordering::Relaxed);
+    assert!(
+        reads <= 6,
+        "expected <= 6 sequential reads across fragmented live extents, got {reads}"
+    );
+    assert_eq!(
+        reader.big_skip_reads.load(Ordering::Relaxed),
+        0,
+        "large (>= 4 MiB) skipped extent must not be read from disk"
+    );
+    assert!(
+        found.iter().any(|h| h.offset == free_off as u64),
+        "free-space hit between small live extents must still be carved"
+    );
+    assert!(
+        found
+            .iter()
+            .all(|h| h.offset != 10 * 8192 && (h.offset < big_skip.0 || h.offset >= big_skip.1)),
+        "hits inside skipped extents (small or large) must never be reported"
     );
 }

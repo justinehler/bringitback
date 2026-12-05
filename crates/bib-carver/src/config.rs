@@ -67,9 +67,16 @@ pub struct CarveConfig {
     pub skip_carved_regions: bool,
     /// Extents already recovered from APFS metadata.
     pub known_extents: Option<Arc<ExtentIndex>>,
-    /// Byte ranges (e.g. live intact file data) to skip completely without reading from
-    /// disk or running signature detectors.
+    /// Byte ranges (e.g. live intact file data) to skip completely without running
+    /// signature detectors. Ranges at least [`Self::min_io_skip_bytes`] long are also
+    /// skipped at the I/O layer without reading them from disk; shorter ranges are read
+    /// straight through as part of the enclosing sequential chunk so fragmented small
+    /// live files never shatter multi-megabyte sequential reads into random HDD seeks.
     pub skip_extents: Option<Arc<ExtentIndex>>,
+    /// Shortest coalesced [`Self::skip_extents`] range worth seeking past at the I/O
+    /// layer. Defaults to 4 MiB (on spinning disks, seeking past smaller ranges is
+    /// dramatically slower than reading straight through sequentially and skipping in RAM).
+    pub min_io_skip_bytes: u64,
     /// What to do with hits overlapping [`Self::known_extents`].
     pub overlap_policy: OverlapPolicy,
     /// Size of each sequential read during the scan, in bytes. Rounded down to
@@ -98,6 +105,7 @@ impl Default for CarveConfig {
             skip_carved_regions: true,
             known_extents: None,
             skip_extents: None,
+            min_io_skip_bytes: 4 << 20,
             overlap_policy: OverlapPolicy::Retain,
             read_chunk_size: 8 << 20,
             custom_rules: Vec::new(),

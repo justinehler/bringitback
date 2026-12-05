@@ -97,6 +97,26 @@ impl ExtentIndex {
         self.ranges.get(i).copied()
     }
 
+    /// Returns the first coalesced `(start, end)` extent starting before `limit` with
+    /// `end > offset` and length `end - start >= min_len`, if any.
+    pub fn next_range_of_min_len_before(
+        &self,
+        offset: u64,
+        limit: u64,
+        min_len: u64,
+    ) -> Option<(u64, u64)> {
+        let first = self.ranges.partition_point(|&(_, e)| e <= offset);
+        for &(s, e) in self.ranges.get(first..)? {
+            if s >= limit {
+                break;
+            }
+            if e.saturating_sub(s) >= min_len {
+                return Some((s, e));
+            }
+        }
+        None
+    }
+
     /// Number of bytes of `[offset, offset + len)` covered by known extents.
     pub fn overlap_bytes(&self, offset: u64, len: u64) -> u64 {
         let end = offset.saturating_add(len);

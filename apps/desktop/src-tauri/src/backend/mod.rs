@@ -235,9 +235,14 @@ const PREVIEW_CACHE_MAX_BYTES: u64 = 4 << 20;
 const PREVIEW_CACHE_MAX_ENTRIES: usize = 8;
 
 /// How long background readers of a drive keep yielding after its last interactive read
-/// ended, so back-to-back preview / recovery reads aren't interleaved with multi-megabyte
-/// scan reads (which would make a spinning disk seek between them on every request).
-const INTERACTIVE_LINGER: Duration = Duration::from_millis(20);
+/// ended, so back-to-back preview steps (`get_preview` followed by WebKit's `bib-preview://`
+/// media request) and recovery reads aren't interleaved with multi-megabyte scan reads
+/// (which would make a spinning disk seek between them on every request).
+const INTERACTIVE_LINGER: Duration = Duration::from_millis(150);
+/// Largest single underlying read a background scan issues before re-checking the
+/// interactive priority gate and stop flag. 1 MiB keeps spinning-disk sequential
+/// throughput near hardware line rate while letting previews preempt within ~6–10 ms.
+const PACED_SLICE_BYTES: usize = 1 << 20;
 /// Longest a parked background reader sleeps before re-checking its stop flag.
 const GATE_POLL: Duration = Duration::from_millis(50);
 
@@ -287,6 +292,9 @@ impl IoPriority {
 #[derive(Default)]
 struct DeviceGate {
     interactive: AtomicUsize,
+    /// Fast-path hint: `true` while an interactive read is active or within its linger
+    /// window so idle background scans never acquire `last_exit`.
+    linger_active: AtomicBool,
     /// When the last interactive read of this drive ended (guarded by `cv`).
     last_exit: Mutex<Option<Instant>>,
     cv: Condvar,
@@ -294,6 +302,7 @@ struct DeviceGate {
 
 impl DeviceGate {
     fn enter(self: &Arc<Self>) -> InteractiveGuard {
+        self.linger_active.store(true, Ordering::Release);
         self.interactive.fetch_add(1, Ordering::AcqRel);
         InteractiveGuard {
             gate: Arc::clone(self),
@@ -304,6 +313,11 @@ impl DeviceGate {
     /// (or ended less than [`INTERACTIVE_LINGER`] ago). Returns at once when `stop` is
     /// set, so Cancel and Pause always respond immediately.
     fn wait_if_interactive(&self, stop: &AtomicBool) {
+        if self.interactive.load(Ordering::Acquire) == 0
+            && !self.linger_active.load(Ordering::Acquire)
+        {
+            return;
+        }
         let mut last = lock(&self.last_exit);
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -316,7 +330,12 @@ impl DeviceGate {
                     Some(t) if t.elapsed() < INTERACTIVE_LINGER => {
                         INTERACTIVE_LINGER.saturating_sub(t.elapsed())
                     }
-                    _ => return,
+                    _ => {
+                        if self.interactive.load(Ordering::Acquire) == 0 {
+                            self.linger_active.store(false, Ordering::Release);
+                        }
+                        return;
+                    }
                 }
             };
             last = self
@@ -341,7 +360,7 @@ impl Drop for InteractiveGuard {
     }
 }
 
-/// Wraps a background scan's block device so it yields cleanly between read requests
+/// Wraps a background scan's block device so it yields cleanly between read slices
 /// whenever an interactive preview or recovery operation is reading the same drive.
 struct PacedBlockDevice {
     inner: Arc<dyn BlockDevice>,
@@ -357,8 +376,35 @@ impl PacedBlockDevice {
 
 impl BlockDevice for PacedBlockDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.gate.wait_if_interactive(&self.stop);
-        self.inner.read_at(offset, buf)
+        if buf.len() <= PACED_SLICE_BYTES {
+            self.gate.wait_if_interactive(&self.stop);
+            return self.inner.read_at(offset, buf);
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            if done > 0 && self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            self.gate.wait_if_interactive(&self.stop);
+            if done > 0 && self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let end = (done + PACED_SLICE_BYTES).min(buf.len());
+            let Some(slice) = buf.get_mut(done..end) else {
+                break;
+            };
+            let n = self
+                .inner
+                .read_at(offset.saturating_add(done as u64), slice)?;
+            if n == 0 {
+                break;
+            }
+            done += n;
+            if n < slice.len() {
+                break;
+            }
+        }
+        Ok(done)
     }
 
     fn len(&self) -> u64 {
@@ -1524,6 +1570,10 @@ impl Backend {
         };
         let id = self.next_id("scan");
         let session_path = self.inner.work_dir.join(format!("{id}.bibscan"));
+        // Initialize the `.bibscan` SQLite database synchronously before returning the
+        // session snapshot to the UI, so immediate page pulls never race file creation
+        // or schema initialization while the worker discovers history points.
+        EngineSession::create(&session_path)?;
         let creds = req
             .partition_id
             .as_ref()
@@ -1538,7 +1588,7 @@ impl Backend {
             mode: req.mode,
             engine_mode,
             creds: Mutex::new(creds),
-            main: Arc::new(View::new(None, session_path)),
+            main: Arc::new(View::new(None, session_path.clone())),
             views: Mutex::new(BTreeMap::new()),
             active: Mutex::new(None),
             stop: Mutex::new(Arc::new(AtomicBool::new(false))),
@@ -1551,6 +1601,7 @@ impl Backend {
         lock(&self.inner.sessions).insert(id.clone(), Arc::clone(&h));
         if let Err(e) = self.spawn_worker(&h) {
             lock(&self.inner.sessions).remove(&id);
+            let _ = std::fs::remove_file(&session_path);
             return Err(e);
         }
         Ok(h.snapshot())
@@ -4243,5 +4294,70 @@ mod tests {
             std::fs::read_to_string(&manifest).unwrap(),
             format!("00  DCIM/a.jpg\n{digest}  DCIM/a.repaired.jpg\n")
         );
+    }
+
+    #[test]
+    fn paced_block_device_slices_large_reads_for_preemption() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct SliceCounter {
+            data: Vec<u8>,
+            calls: AtomicUsize,
+            max_call_len: AtomicUsize,
+        }
+        impl BlockDevice for SliceCounter {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.max_call_len.fetch_max(buf.len(), Ordering::Relaxed);
+                let start = offset as usize;
+                let n = buf.len().min(self.data.len().saturating_sub(start));
+                buf[..n].copy_from_slice(&self.data[start..start + n]);
+                Ok(n)
+            }
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+            fn block_size(&self) -> u32 {
+                4096
+            }
+        }
+
+        let inner = Arc::new(SliceCounter {
+            data: vec![0xA5u8; 4 << 20],
+            calls: AtomicUsize::new(0),
+            max_call_len: AtomicUsize::new(0),
+        });
+        let gate = Arc::new(DeviceGate::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let paced = PacedBlockDevice::new(Arc::clone(&inner) as Arc<dyn BlockDevice>, gate, stop);
+        let mut out = vec![0u8; 4 << 20];
+        let got = paced.read_at(0, &mut out).unwrap();
+        assert_eq!(got, 4 << 20);
+        assert!(out.iter().all(|&b| b == 0xA5));
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            inner.max_call_len.load(Ordering::Relaxed),
+            PACED_SLICE_BYTES
+        );
+    }
+
+    #[test]
+    fn start_scan_initializes_session_before_returning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("disk.img");
+        std::fs::write(&img, vec![0u8; 256 * 1024]).unwrap();
+        let backend = Backend::new_pull_mode(tmp.path().join("work"), Arc::new(NullSink));
+        let dev = backend.open_disk_image(img.to_str().unwrap()).unwrap();
+        let sess = backend
+            .start_scan(StartScanRequest {
+                device_id: dev.id,
+                partition_id: None,
+                mode: ScanMode::Deep,
+            })
+            .unwrap();
+        // Immediately pulling entries must never fail with NotFound or `no such table: meta`.
+        let page = backend.get_entries_page(&sess.id, 0, 100).unwrap();
+        assert!(page.entries.len() <= 100);
+        backend.close_session(&sess.id).unwrap();
     }
 }
