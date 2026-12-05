@@ -232,7 +232,8 @@ const RATE_SAMPLE_STEP: Duration = Duration::from_millis(250);
 /// Files up to this size are cached in RAM when previewed so `bib-preview://` serves
 /// them instantly without going back to a busy disk a second time.
 const PREVIEW_CACHE_MAX_BYTES: u64 = 4 << 20;
-const PREVIEW_CACHE_MAX_ENTRIES: usize = 8;
+const PREVIEW_CACHE_MAX_ENTRIES: usize = 64;
+const PREVIEW_CACHE_MAX_TOTAL_BYTES: usize = 32 << 20;
 
 /// How long background readers of a drive keep yielding after its last interactive read
 /// ended, so back-to-back preview steps (`get_preview` followed by WebKit's `bib-preview://`
@@ -272,10 +273,27 @@ impl IoPriority {
         Arc::clone(lock(&self.gates).entry(io_key(source)).or_default())
     }
 
-    /// Marks an interactive read of `source`'s drive until the guard drops. Hold it
-    /// only around the reads themselves (or one short request), never for a whole job.
+    /// Marks a high-priority interactive read (full preview, hex view, recovery) of
+    /// `source`'s drive until the guard drops. Hold it only around the reads themselves,
+    /// never across pure CPU decoding or whole jobs.
     fn enter(&self, source: &Path) -> InteractiveGuard {
         self.gate(source).enter()
+    }
+
+    /// Marks a low-priority thumbnail read of `source`'s drive. Waits briefly while a
+    /// high-priority interactive read is active so grid thumbnails don't steal the drive
+    /// head from a photo the user explicitly clicked, while background scans still yield.
+    fn enter_thumb(&self, source: &Path) -> InteractiveGuard {
+        self.gate(source).enter_thumb()
+    }
+
+    /// Dispatches to [`Self::enter_thumb`] or [`Self::enter`] according to `thumb`.
+    fn enter_for(&self, source: &Path, thumb: bool) -> InteractiveGuard {
+        if thumb {
+            self.enter_thumb(source)
+        } else {
+            self.enter(source)
+        }
     }
 
     /// Wakes every parked background reader so it re-checks its stop flag at once
@@ -291,7 +309,10 @@ impl IoPriority {
 
 #[derive(Default)]
 struct DeviceGate {
+    /// Total interactive readers (high-priority + thumbnails) currently reading the drive.
     interactive: AtomicUsize,
+    /// High-priority interactive readers (`get_preview`, `/file/...`, `read_hex`, recovery).
+    high_interactive: AtomicUsize,
     /// Fast-path hint: `true` while an interactive read is active or within its linger
     /// window so idle background scans never acquire `last_exit`.
     linger_active: AtomicBool,
@@ -303,9 +324,30 @@ struct DeviceGate {
 impl DeviceGate {
     fn enter(self: &Arc<Self>) -> InteractiveGuard {
         self.linger_active.store(true, Ordering::Release);
+        self.high_interactive.fetch_add(1, Ordering::AcqRel);
         self.interactive.fetch_add(1, Ordering::AcqRel);
         InteractiveGuard {
             gate: Arc::clone(self),
+            high: true,
+        }
+    }
+
+    fn enter_thumb(self: &Arc<Self>) -> InteractiveGuard {
+        if self.high_interactive.load(Ordering::Acquire) > 0 {
+            let mut last = lock(&self.last_exit);
+            while self.high_interactive.load(Ordering::Acquire) > 0 {
+                last = self
+                    .cv
+                    .wait_timeout(last, GATE_POLL)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+            }
+        }
+        self.linger_active.store(true, Ordering::Release);
+        self.interactive.fetch_add(1, Ordering::AcqRel);
+        InteractiveGuard {
+            gate: Arc::clone(self),
+            high: false,
         }
     }
 
@@ -349,12 +391,20 @@ impl DeviceGate {
 
 struct InteractiveGuard {
     gate: Arc<DeviceGate>,
+    high: bool,
 }
 
 impl Drop for InteractiveGuard {
     fn drop(&mut self) {
-        if self.gate.interactive.fetch_sub(1, Ordering::AcqRel) == 1 {
-            *lock(&self.gate.last_exit) = Some(Instant::now());
+        let high_dropped_to_zero =
+            self.high && self.gate.high_interactive.fetch_sub(1, Ordering::AcqRel) == 1;
+        let all_dropped_to_zero = self.gate.interactive.fetch_sub(1, Ordering::AcqRel) == 1;
+        if all_dropped_to_zero || high_dropped_to_zero {
+            let mut last = lock(&self.gate.last_exit);
+            if all_dropped_to_zero {
+                self.gate.linger_active.store(true, Ordering::Release);
+                *last = Some(Instant::now());
+            }
             self.gate.cv.notify_all();
         }
     }
@@ -439,16 +489,67 @@ impl BlockDevice for InteractiveBlockDevice {
     }
 }
 
+/// Concurrent SQLite WAL reader pool for a single `.bibscan` file so fast point lookups
+/// (`stream_info`, `get_entry`, `get_preview`) never queue behind a bulk `get_entries_page`
+/// scan, `refresh_from_db`, or `save_session` (`VACUUM INTO`).
+struct SessionPool {
+    path: PathBuf,
+    idle: Mutex<(u64, Vec<EngineSession>)>,
+}
+
+impl SessionPool {
+    const MAX_IDLE: usize = 6;
+
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            idle: Mutex::new((0, Vec::new())),
+        }
+    }
+
+    fn with_session<T>(
+        &self,
+        f: impl FnOnce(&EngineSession) -> BridgeResult<T>,
+    ) -> BridgeResult<T> {
+        let (gen, pooled) = {
+            let mut g = lock(&self.idle);
+            (g.0, g.1.pop())
+        };
+        let session = match pooled {
+            Some(s) => s,
+            None => EngineSession::open(&self.path)?,
+        };
+        let result = f(&session);
+        {
+            let mut g = lock(&self.idle);
+            if g.0 == gen && g.1.len() < Self::MAX_IDLE {
+                g.1.push(session);
+            }
+        }
+        result
+    }
+
+    fn reset(&self) {
+        let mut g = lock(&self.idle);
+        g.0 = g.0.wrapping_add(1);
+        g.1.clear();
+    }
+}
+
 /// One browsable tree of a scan: the main (merged) results, or one history point.
 struct View {
     xid: Option<u64>,
     path: PathBuf,
-    /// Dedicated SQLite connection for fast metadata/page queries so they never block
-    /// behind a slow disk preview read.
-    session_conn: Mutex<Option<EngineSession>>,
+    /// Concurrent SQLite WAL reader pool for metadata/page queries so they never block
+    /// behind slow disk preview reads or each other.
+    sessions: SessionPool,
     /// Cached volume metadata for this view so page pulls avoid repeated SQLite lookups.
     vol: Mutex<Option<VolumeCtx>>,
-    conn: Mutex<ViewConn>,
+    /// Dedicated recovery context for high-priority interactive requests (`get_preview`,
+    /// `/file/...`, `read_hex`) so they never queue behind a slow grid thumbnail read.
+    interactive_conn: Mutex<ViewConn>,
+    /// Dedicated recovery context for low-priority grid thumbnail reads (`/thumb/...`).
+    thumb_conn: Mutex<ViewConn>,
 }
 
 enum ViewConn {
@@ -463,10 +564,11 @@ impl View {
     fn new(xid: Option<u64>, path: PathBuf) -> Self {
         Self {
             xid,
+            sessions: SessionPool::new(path.clone()),
             path,
-            session_conn: Mutex::new(None),
             vol: Mutex::new(None),
-            conn: Mutex::new(ViewConn::Closed),
+            interactive_conn: Mutex::new(ViewConn::Closed),
+            thumb_conn: Mutex::new(ViewConn::Closed),
         }
     }
 
@@ -499,14 +601,7 @@ impl View {
         _creds: Option<&UnlockCredentials>,
         f: impl FnOnce(&EngineSession) -> BridgeResult<T>,
     ) -> BridgeResult<T> {
-        let mut guard = lock(&self.session_conn);
-        if guard.is_none() {
-            *guard = Some(EngineSession::open(&self.path)?);
-        }
-        match guard.as_ref() {
-            Some(s) => f(s),
-            None => Err(BridgeError::NotFound("The scan session is closed.".into())),
-        }
+        self.sessions.with_session(f)
     }
 
     fn with_ctx<T>(
@@ -515,7 +610,22 @@ impl View {
         creds: Option<&UnlockCredentials>,
         f: impl FnOnce(&RecoveryContext) -> BridgeResult<T>,
     ) -> BridgeResult<T> {
-        let mut conn = lock(&self.conn);
+        self.with_ctx_for(b, creds, false, f)
+    }
+
+    fn with_ctx_for<T>(
+        &self,
+        b: &Inner,
+        creds: Option<&UnlockCredentials>,
+        thumb: bool,
+        f: impl FnOnce(&RecoveryContext) -> BridgeResult<T>,
+    ) -> BridgeResult<T> {
+        let slot = if thumb {
+            &self.thumb_conn
+        } else {
+            &self.interactive_conn
+        };
+        let mut conn = lock(slot);
         self.open(b, creds, &mut conn, true)?;
         match &*conn {
             ViewConn::Ctx(ctx) => f(ctx),
@@ -528,8 +638,9 @@ impl View {
 
     /// Drops the connections so the next access reopens them (after an unlock).
     fn reset(&self) {
-        *lock(&self.session_conn) = None;
-        *lock(&self.conn) = ViewConn::Closed;
+        self.sessions.reset();
+        *lock(&self.interactive_conn) = ViewConn::Closed;
+        *lock(&self.thumb_conn) = ViewConn::Closed;
     }
 }
 
@@ -746,6 +857,7 @@ struct ScanHandle {
     stop: Mutex<Arc<AtomicBool>>,
     pause_requested: AtomicBool,
     cancel_requested: AtomicBool,
+    closed: AtomicBool,
     live: Mutex<Live>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -827,7 +939,16 @@ impl ScanHandle {
     }
 }
 
-type RawThumbEntry = ((String, String), Vec<u8>);
+#[derive(Clone)]
+struct RawThumbCacheEntry {
+    jpeg_bytes: Vec<u8>,
+    width: Option<u32>,
+    height: Option<u32>,
+    source_format: &'static str,
+}
+
+type RawThumbEntry = ((String, String), RawThumbCacheEntry);
+type PreviewBytesEntry = ((String, String), Vec<u8>);
 
 struct Inner {
     registry: DriverRegistry,
@@ -844,9 +965,9 @@ struct Inner {
     /// Small LRU of extracted camera RAW embedded JPEG previews so `get_preview` +
     /// `bib-preview://` don't extract the same 16 MiB RAW file twice.
     raw_thumb_cache: Mutex<Vec<RawThumbEntry>>,
-    /// Small LRU of recently previewed small files (<= 4 MiB) so `bib-preview://`
-    /// serves them straight from RAM instead of re-reading a busy disk.
-    preview_bytes_cache: Mutex<Vec<RawThumbEntry>>,
+    /// Byte-budgeted LRU of recently previewed small files (<= 4 MiB) so `bib-preview://`
+    /// and repeat `get_preview` calls serve them straight from RAM.
+    preview_bytes_cache: Mutex<Vec<PreviewBytesEntry>>,
     /// Priority gate so interactive previews and recovery preempt background scan reads.
     io_priority: Arc<IoPriority>,
     /// Small LRU of raster previews decoded to PNG (TIFF, PSD, EXR, HEIC, ...):
@@ -924,6 +1045,29 @@ fn open_recovery_ctx(
         .scan_meta()?
         .ok_or_else(|| BridgeError::InvalidInput("The scan session has no scan yet.".into()))?;
     let source = open_source_inner(inner, Path::new(&meta.source_path))?;
+    Ok(RecoveryContext::with_source(
+        &inner.registry,
+        session,
+        source,
+        creds,
+    )?)
+}
+
+/// Opens a [`RecoveryContext`] whose reads yield to interactive previews on the same
+/// drive via [`PacedBlockDevice`] (used by background post-scan finalize and duplicate scans).
+fn open_recovery_ctx_paced(
+    inner: &Inner,
+    session: EngineSession,
+    creds: Option<&UnlockCredentials>,
+    stop: Arc<AtomicBool>,
+) -> BridgeResult<RecoveryContext> {
+    let meta = session
+        .scan_meta()?
+        .ok_or_else(|| BridgeError::InvalidInput("The scan session has no scan yet.".into()))?;
+    let src_path = Path::new(&meta.source_path);
+    let gate = inner.io_priority.gate(src_path);
+    let source = open_source_inner(inner, src_path)?
+        .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop)));
     Ok(RecoveryContext::with_source(
         &inner.registry,
         session,
@@ -1168,9 +1312,13 @@ impl Backend {
         // global sessions lock meanwhile would stall every other command.
         let removed = lock(&self.inner.sessions).remove(session_id);
         if let Some(h) = removed {
-            h.cancel_requested.store(true, Ordering::Relaxed);
-            h.pause_requested.store(false, Ordering::Relaxed);
-            lock(&h.stop).store(true, Ordering::Relaxed);
+            h.closed.store(true, Ordering::Release);
+            {
+                let _live = lock(&h.live);
+                h.cancel_requested.store(true, Ordering::Release);
+                h.pause_requested.store(false, Ordering::Release);
+                lock(&h.stop).store(true, Ordering::Release);
+            }
             self.inner.io_priority.wake_all();
             Self::reset_views(&h);
             self.purge_preview_caches(session_id);
@@ -1594,14 +1742,46 @@ impl Backend {
             stop: Mutex::new(Arc::new(AtomicBool::new(false))),
             pause_requested: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             live: Mutex::new(Live::new(fs, target_len)),
             worker: Mutex::new(None),
         });
         drop(source);
-        lock(&self.inner.sessions).insert(id.clone(), Arc::clone(&h));
+        // Re-check under the sessions lock so two concurrent `start_scan` calls for the
+        // same drive/partition can never race past the initial check and spawn duplicates.
+        {
+            let mut sessions = lock(&self.inner.sessions);
+            if let Some(existing) = sessions
+                .values()
+                .find(|cur| {
+                    cur.device_id == req.device_id
+                        && cur.partition_id == req.partition_id
+                        && matches!(
+                            lock(&cur.live).state,
+                            ScanState::Running | ScanState::Paused
+                        )
+                })
+                .cloned()
+            {
+                drop(sessions);
+                let _ = std::fs::remove_file(&session_path);
+                for suffix in ["-wal", "-shm"] {
+                    let mut side = session_path.as_os_str().to_owned();
+                    side.push(suffix);
+                    let _ = std::fs::remove_file(PathBuf::from(side));
+                }
+                return Ok(existing.snapshot());
+            }
+            sessions.insert(id.clone(), Arc::clone(&h));
+        }
         if let Err(e) = self.spawn_worker(&h) {
             lock(&self.inner.sessions).remove(&id);
             let _ = std::fs::remove_file(&session_path);
+            for suffix in ["-wal", "-shm"] {
+                let mut side = session_path.as_os_str().to_owned();
+                side.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(side));
+            }
             return Err(e);
         }
         Ok(h.snapshot())
@@ -1640,6 +1820,9 @@ impl Backend {
     }
 
     fn run_scan_inner(&self, h: &Arc<ScanHandle>) {
+        if h.closed.load(Ordering::Acquire) {
+            return;
+        }
         let stop = Arc::clone(&lock(&h.stop));
         {
             let mut live = lock(&h.live);
@@ -1650,14 +1833,30 @@ impl Backend {
         }
         self.emit_progress(h, true);
         let result = self.scan_pass(h, &stop);
+        if h.closed.load(Ordering::Acquire) {
+            return;
+        }
         match result {
             Ok(status) => match status {
-                ScanStatus::Cancelled if h.pause_requested.load(Ordering::Relaxed) => {
-                    lock(&h.live).state = ScanState::Paused;
-                    self.checkpoint_recent(&h.main.path);
-                    self.emit_progress(h, true);
+                ScanStatus::Cancelled => {
+                    let paused = {
+                        let mut live = lock(&h.live);
+                        if h.pause_requested.load(Ordering::Acquire)
+                            && !h.cancel_requested.load(Ordering::Acquire)
+                        {
+                            live.state = ScanState::Paused;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if paused {
+                        self.checkpoint_recent(&h.main.path);
+                        self.emit_progress(h, true);
+                    } else {
+                        self.finalize(h, ScanState::Cancelled);
+                    }
                 }
-                ScanStatus::Cancelled => self.finalize(h, ScanState::Cancelled),
                 ScanStatus::Failed => self.finalize(h, ScanState::Failed),
                 ScanStatus::Completed | ScanStatus::Running => self.finalize(h, ScanState::Done),
             },
@@ -1676,6 +1875,9 @@ impl Backend {
 
     /// One run of the engine scanner over the main session.
     fn scan_pass(&self, h: &Arc<ScanHandle>, stop: &Arc<AtomicBool>) -> BridgeResult<ScanStatus> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(ScanStatus::Cancelled);
+        }
         // Wrap the background scan's block device so interactive previews and recovery
         // preempt sequential scan sweeps cleanly instead of queuing behind them.
         let gate = self.inner.io_priority.gate(&h.source_path);
@@ -1683,6 +1885,9 @@ impl Backend {
         let source = self
             .open_source(&h.source_path)?
             .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop_reads)));
+        if stop.load(Ordering::Acquire) {
+            return Ok(ScanStatus::Cancelled);
+        }
         // Discover history points (checkpoints/snapshots/journal) in the background so
         // clicking Scan returns immediately without blocking the UI thread.
         if lock(&h.live).history.is_empty() {
@@ -1695,11 +1900,36 @@ impl Backend {
                     .map(|(t, _)| t),
             };
             if let Some(target) = target {
+                struct StoppableDevice {
+                    inner: Arc<dyn BlockDevice>,
+                    stop: Arc<AtomicBool>,
+                }
+                impl BlockDevice for StoppableDevice {
+                    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                        if self.stop.load(Ordering::Relaxed) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "scan stopped",
+                            ));
+                        }
+                        self.inner.read_at(offset, buf)
+                    }
+                    fn len(&self) -> u64 {
+                        self.inner.len()
+                    }
+                    fn block_size(&self) -> u32 {
+                        self.inner.block_size()
+                    }
+                }
+                let stoppable: Arc<dyn BlockDevice> = Arc::new(StoppableDevice {
+                    inner: Arc::clone(&target.device),
+                    stop: Arc::clone(stop),
+                });
                 let history: Vec<EngineHistory> = self
                     .inner
                     .registry
-                    .best_match(target.device.as_ref())
-                    .and_then(|m| m.driver.open(Arc::clone(&target.device)).ok())
+                    .best_match(stoppable.as_ref())
+                    .and_then(|m| m.driver.open(Arc::clone(&stoppable)).ok())
                     .and_then(|fs| {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             fs.history_points()
@@ -1708,7 +1938,7 @@ impl Backend {
                         .and_then(Result::ok)
                     })
                     .unwrap_or_default();
-                if !history.is_empty() {
+                if !history.is_empty() && !stop.load(Ordering::Acquire) {
                     {
                         let mut live = lock(&h.live);
                         live.counts.checkpoints = history.len() as u64;
@@ -1717,6 +1947,9 @@ impl Backend {
                     self.emit_progress(h, true);
                 }
             }
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(ScanStatus::Cancelled);
         }
         let mut session = EngineSession::open_or_create(&h.main.path)?;
         let reader = EngineSession::open(&h.main.path)?;
@@ -1912,29 +2145,49 @@ impl Backend {
     /// After a scan pass: cross-tier deduplication, content verification (TRIM), exact
     /// counts, and a `reset` event with the clean entry list.
     fn finalize(&self, h: &Arc<ScanHandle>, state: ScanState) {
+        if h.closed.load(Ordering::Acquire) {
+            return;
+        }
         {
             let mut live = lock(&h.live);
             live.phase = PhaseKey::Finalizing;
             live.phase_label = "Checking file contents and removing duplicates".into();
         }
         self.emit_progress(h, true);
-        let creds = h.creds();
-        match EngineSession::open(&h.main.path)
-            .map_err(BridgeError::from)
-            .and_then(|s| open_recovery_ctx(&self.inner, s, creds.as_ref()))
-        {
-            Ok(ctx) => {
-                let _ = deduplicate(&ctx);
-                let cancel = || h.cancel_requested.load(Ordering::Relaxed);
-                let _ = bib_engine::verify::verify_deleted(&ctx, VERIFY_LIMIT, &cancel);
-                ctx.session().checkpoint_wal();
+        let cancelled = state == ScanState::Cancelled || h.cancel_requested.load(Ordering::Acquire);
+        if cancelled {
+            // Cancelled scans must stop promptly without reopening a slow drive or
+            // running disk-reading deduplication/verification passes.
+            if let Ok(s) = EngineSession::open(&h.main.path) {
+                let _ = deduplicate_session(&s);
+                s.checkpoint_wal();
             }
-            Err(_) => {
-                if let Ok(s) = EngineSession::open(&h.main.path) {
-                    let _ = deduplicate_session(&s);
-                    s.checkpoint_wal();
+        } else {
+            let creds = h.creds();
+            let stop = Arc::clone(&lock(&h.stop));
+            match EngineSession::open(&h.main.path)
+                .map_err(BridgeError::from)
+                .and_then(|s| open_recovery_ctx_paced(&self.inner, s, creds.as_ref(), stop))
+            {
+                Ok(ctx) => {
+                    let _ = deduplicate(&ctx);
+                    let cancel = || {
+                        h.cancel_requested.load(Ordering::Acquire)
+                            || h.closed.load(Ordering::Acquire)
+                    };
+                    let _ = bib_engine::verify::verify_deleted(&ctx, VERIFY_LIMIT, &cancel);
+                    ctx.session().checkpoint_wal();
+                }
+                Err(_) => {
+                    if let Ok(s) = EngineSession::open(&h.main.path) {
+                        let _ = deduplicate_session(&s);
+                        s.checkpoint_wal();
+                    }
                 }
             }
+        }
+        if h.closed.load(Ordering::Acquire) {
+            return;
         }
         self.refresh_from_db(h);
         if lock(&h.active).is_none() {
@@ -1974,7 +2227,7 @@ impl Backend {
             .name("bib-scan-final".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(1500));
-                if lock(&late.live).state == state {
+                if !late.closed.load(Ordering::Acquire) && lock(&late.live).state == state {
                     me.emit_progress(&late, true);
                 }
             });
@@ -2115,11 +2368,16 @@ impl Backend {
     /// Pauses a running scan at its next checkpoint (it can be resumed).
     pub fn pause_scan(&self, session_id: &str) -> BridgeResult<()> {
         let h = self.handle(session_id)?;
-        if lock(&h.live).state != ScanState::Running {
-            return Err(BridgeError::InvalidInput("This scan isn't running.".into()));
+        {
+            let live = lock(&h.live);
+            if live.state != ScanState::Running {
+                return Err(BridgeError::InvalidInput("This scan isn't running.".into()));
+            }
+            if !h.cancel_requested.load(Ordering::Acquire) {
+                h.pause_requested.store(true, Ordering::Release);
+            }
+            lock(&h.stop).store(true, Ordering::Release);
         }
-        h.pause_requested.store(true, Ordering::Relaxed);
-        lock(&h.stop).store(true, Ordering::Relaxed);
         self.inner.io_priority.wake_all();
         Ok(())
     }
@@ -2195,24 +2453,30 @@ impl Backend {
     /// Stops a scan for good; what it found stays browsable.
     pub fn cancel_scan(&self, session_id: &str) -> BridgeResult<()> {
         let h = self.handle(session_id)?;
-        let state = lock(&h.live).state;
-        match state {
-            ScanState::Running => {
-                h.cancel_requested.store(true, Ordering::Relaxed);
-                h.pause_requested.store(false, Ordering::Relaxed);
-                lock(&h.stop).store(true, Ordering::Relaxed);
-                self.inner.io_priority.wake_all();
-            }
-            ScanState::Paused => {
-                {
-                    let mut live = lock(&h.live);
+        let transitioned_from_paused = {
+            let mut live = lock(&h.live);
+            match live.state {
+                ScanState::Running => {
+                    h.cancel_requested.store(true, Ordering::Release);
+                    h.pause_requested.store(false, Ordering::Release);
+                    lock(&h.stop).store(true, Ordering::Release);
+                    false
+                }
+                ScanState::Paused => {
+                    h.cancel_requested.store(true, Ordering::Release);
+                    h.pause_requested.store(false, Ordering::Release);
                     live.state = ScanState::Cancelled;
                     live.finished_ms = Some(now_ms());
+                    true
                 }
-                self.checkpoint_recent(&h.main.path);
-                self.emit_progress(&h, true);
+                _ => false,
             }
-            _ => {}
+        };
+        if transitioned_from_paused {
+            self.checkpoint_recent(&h.main.path);
+            self.emit_progress(&h, true);
+        } else {
+            self.inner.io_priority.wake_all();
         }
         Ok(())
     }
@@ -2236,7 +2500,7 @@ impl Backend {
             if (state_done && worker_done) || start.elapsed() > timeout {
                 return Ok(h.snapshot());
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -2254,19 +2518,29 @@ impl Backend {
             .zip(std::fs::canonicalize(&h.main.path).ok())
             .is_some_and(|(a, b)| a == b);
         if !same {
-            if dest.exists() {
-                if !EngineSession::is_session_file(&dest) {
-                    return Err(BridgeError::InvalidInput(format!(
-                        "“{}” already exists and isn't a BringItBack scan; choose another name.",
-                        display_name(&dest)
-                    )));
-                }
-                // The save dialog already asked before replacing it.
-                std::fs::remove_file(&dest)?;
+            if dest.exists() && !EngineSession::is_session_file(&dest) {
+                return Err(BridgeError::InvalidInput(format!(
+                    "“{}” already exists and isn't a BringItBack scan; choose another name.",
+                    display_name(&dest)
+                )));
             }
-            let creds = h.creds();
-            h.main
-                .with_session(&self.inner, creds.as_ref(), |s| Ok(s.save_copy(&dest)?))?;
+            // Write VACUUM INTO to a unique same-directory temp file and rename atomically
+            // so concurrent saves never race `remove_file` or leave a truncated file, and
+            // run on a dedicated connection so `get_entries_page`/`stream_info` stay fast.
+            let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed);
+            let mut tmp = dest.as_os_str().to_owned();
+            tmp.push(format!(".tmp-{}-{seq}", std::process::id()));
+            let tmp = PathBuf::from(tmp);
+            let copied = (|| -> BridgeResult<()> {
+                let s = EngineSession::open(&h.main.path)?;
+                s.save_copy(&tmp)?;
+                std::fs::rename(&tmp, &dest)?;
+                Ok(())
+            })();
+            if copied.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            copied?;
         }
         lock(&h.live).saved_path = Some(dest.to_string_lossy().into_owned());
         self.checkpoint_recent(&h.main.path);
@@ -2388,6 +2662,7 @@ impl Backend {
             stop: Mutex::new(Arc::new(AtomicBool::new(false))),
             pause_requested: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             live: Mutex::new(live),
             worker: Mutex::new(None),
         });
@@ -2625,25 +2900,92 @@ impl Backend {
         offset: u64,
         len: usize,
     ) -> Option<Vec<u8>> {
-        let cache = lock(&self.inner.preview_bytes_cache);
-        let (_, bytes) = cache
+        let mut cache = lock(&self.inner.preview_bytes_cache);
+        let pos = cache
             .iter()
-            .find(|((s, e), _)| s == session_id && e == entry_id)?;
-        let start = usize::try_from(offset).ok()?;
-        if start >= bytes.len() {
-            return Some(Vec::new());
-        }
-        let end = start.saturating_add(len).min(bytes.len());
-        bytes.get(start..end).map(|s| s.to_vec())
+            .position(|((s, e), _)| s == session_id && e == entry_id)?;
+        let item = cache.remove(pos);
+        let bytes = &item.1;
+        let start = usize::try_from(offset).ok();
+        let slice = match start {
+            None => None,
+            Some(s) if s >= bytes.len() => Some(Vec::new()),
+            Some(s) => {
+                let end = s.saturating_add(len).min(bytes.len());
+                bytes.get(s..end).map(|b| b.to_vec())
+            }
+        };
+        cache.push(item);
+        slice
+    }
+
+    fn cached_preview_full(&self, session_id: &str, entry_id: &str) -> Option<Vec<u8>> {
+        let mut cache = lock(&self.inner.preview_bytes_cache);
+        let pos = cache
+            .iter()
+            .position(|((s, e), _)| s == session_id && e == entry_id)?;
+        let item = cache.remove(pos);
+        let out = item.1.clone();
+        cache.push(item);
+        Some(out)
     }
 
     fn cache_preview_bytes(&self, session_id: &str, entry_id: &str, bytes: Vec<u8>) {
+        if bytes.is_empty() || bytes.len() as u64 > PREVIEW_CACHE_MAX_BYTES {
+            return;
+        }
         let mut cache = lock(&self.inner.preview_bytes_cache);
         cache.retain(|((s, e), _)| !(s == session_id && e == entry_id));
-        if cache.len() >= PREVIEW_CACHE_MAX_ENTRIES {
-            cache.remove(0);
+        let mut total: usize = cache.iter().map(|(_, b)| b.len()).sum();
+        while !cache.is_empty()
+            && (cache.len() >= PREVIEW_CACHE_MAX_ENTRIES
+                || total.saturating_add(bytes.len()) > PREVIEW_CACHE_MAX_TOTAL_BYTES)
+        {
+            let evicted = cache.remove(0);
+            total = total.saturating_sub(evicted.1.len());
         }
         cache.push(((session_id.to_string(), entry_id.to_string()), bytes));
+    }
+
+    fn cached_transcode(&self, session_id: &str, entry_id: &str) -> Option<TranscodedPreview> {
+        let mut cache = lock(&self.inner.transcode_cache);
+        let pos = cache
+            .iter()
+            .position(|((s, e), _)| s == session_id && e == entry_id)?;
+        let item = cache.remove(pos);
+        let out = item.1.clone();
+        cache.push(item);
+        Some(out)
+    }
+
+    fn cache_transcode(&self, session_id: &str, entry_id: &str, v: TranscodedPreview) {
+        let mut cache = lock(&self.inner.transcode_cache);
+        cache.retain(|((s, e), _)| !(s == session_id && e == entry_id));
+        if cache.len() >= TRANSCODE_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(((session_id.to_string(), entry_id.to_string()), v));
+    }
+
+    fn cached_raw_thumb(&self, session_id: &str, entry_id: &str) -> Option<RawThumbCacheEntry> {
+        let mut cache = lock(&self.inner.raw_thumb_cache);
+        let pos = cache
+            .iter()
+            .position(|((s, e), _)| s == session_id && e == entry_id)?;
+        let item = cache.remove(pos);
+        let out = item.1.clone();
+        cache.push(item);
+        Some(out)
+    }
+
+    fn cache_raw_thumb(&self, session_id: &str, entry_id: &str, entry: RawThumbCacheEntry) {
+        const MAX_CACHED_RAW_THUMBS: usize = 16;
+        let mut cache = lock(&self.inner.raw_thumb_cache);
+        cache.retain(|((s, e), _)| !(s == session_id && e == entry_id));
+        if cache.len() >= MAX_CACHED_RAW_THUMBS {
+            cache.remove(0);
+        }
+        cache.push(((session_id.to_string(), entry_id.to_string()), entry));
     }
 
     /// Reads up to `len` bytes of an entry at `offset` (previews, the preview protocol).
@@ -2654,15 +2996,39 @@ impl Backend {
         offset: u64,
         len: usize,
     ) -> BridgeResult<Vec<u8>> {
+        self.read_entry_priority(session_id, entry_id, offset, len, false, 0)
+    }
+
+    /// Priority-aware entry read used by `bib-preview://` so grid thumbnails (`thumb=true`)
+    /// use the dedicated thumbnail context/gate and never block full `/file/...` previews.
+    pub(crate) fn read_entry_priority(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        offset: u64,
+        len: usize,
+        thumb: bool,
+        entry_size: u64,
+    ) -> BridgeResult<Vec<u8>> {
         if let Some(hit) = self.cached_preview_slice(session_id, entry_id, offset, len) {
             return Ok(hit);
         }
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
-        let _io = self.inner.io_priority.enter(&h.source_path);
         let creds = h.creds();
-        view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
-            Ok(ctx.read_entry_range(id, offset, len)?)
-        })
+        let bytes = {
+            let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
+            view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
+                Ok(ctx.read_entry_range(id, offset, len)?)
+            })?
+        };
+        if offset == 0
+            && entry_size > 0
+            && entry_size <= PREVIEW_CACHE_MAX_BYTES
+            && bytes.len() as u64 == entry_size
+        {
+            self.cache_preview_bytes(session_id, entry_id, bytes.clone());
+        }
+        Ok(bytes)
     }
 
     /// Size, MIME type and preview kind of an entry, for the preview protocol.
@@ -2700,52 +3066,52 @@ impl Backend {
         session_id: &str,
         entry_id: &str,
     ) -> BridgeResult<Option<TranscodedPreview>> {
-        {
-            let cache = lock(&self.inner.transcode_cache);
-            if let Some((_, hit)) = cache
-                .iter()
-                .find(|((s, e), _)| s == session_id && e == entry_id)
-            {
-                return Ok(Some(hit.clone()));
-            }
+        self.read_transcoded_preview_priority(session_id, entry_id, false)
+    }
+
+    pub(crate) fn read_transcoded_preview_priority(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<TranscodedPreview>> {
+        if let Some(hit) = self.cached_transcode(session_id, entry_id) {
+            return Ok(Some(hit));
         }
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
-        let _io = self.inner.io_priority.enter(&h.source_path);
         let creds = h.creds();
-        let decoded = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
-            let e = ctx
-                .session()
-                .get_entry(id)?
-                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))?;
-            let ext = e.extension.clone().unwrap_or_default();
-            if !convert::needs_raster_transcode(Some(&ext))
-                || e.size == 0
-                || e.size > TRANSCODE_MAX_SOURCE
-            {
-                return Ok(None);
-            }
-            let bytes = ctx.read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))?;
-            Ok(bib_carver::raster_preview::transcode_preview_to_png(
-                &ext,
-                &bytes,
-                TRANSCODE_MAX_DIM,
-            )
-            .map(|p| {
-                (
-                    p.mime,
-                    p.bytes,
-                    p.source_width.unwrap_or(p.width),
-                    p.source_height.unwrap_or(p.height),
-                )
-            }))
+        let e = view.with_session(&self.inner, creds.as_ref(), |s| {
+            s.get_entry(id)?
+                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))
         })?;
-        if let Some(d) = &decoded {
-            let mut cache = lock(&self.inner.transcode_cache);
-            cache.retain(|((s, e), _)| !(s == session_id && e == entry_id));
-            if cache.len() >= TRANSCODE_CACHE_ENTRIES {
-                cache.remove(0);
-            }
-            cache.push(((session_id.to_string(), entry_id.to_string()), d.clone()));
+        let ext = e.extension.clone().unwrap_or_default();
+        if !convert::needs_raster_transcode(Some(&ext))
+            || e.size == 0
+            || e.size > TRANSCODE_MAX_SOURCE
+        {
+            return Ok(None);
+        }
+        // Hold `DeviceGate` and `View`'s recovery context ONLY for the disk read; release
+        // both before CPU raster decoding and PNG encoding so other previews and the
+        // background scanner never stall behind pure CPU work.
+        let bytes = {
+            let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
+            view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
+                Ok(ctx.read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))?)
+            })?
+        };
+        let decoded =
+            bib_carver::raster_preview::transcode_preview_to_png(&ext, &bytes, TRANSCODE_MAX_DIM)
+                .map(|p| {
+                    (
+                        p.mime,
+                        p.bytes,
+                        p.source_width.unwrap_or(p.width),
+                        p.source_height.unwrap_or(p.height),
+                    )
+                });
+        if let Some(ref d) = decoded {
+            self.cache_transcode(session_id, entry_id, d.clone());
         }
         Ok(decoded)
     }
@@ -2757,43 +3123,77 @@ impl Backend {
         session_id: &str,
         entry_id: &str,
     ) -> BridgeResult<Option<Vec<u8>>> {
-        {
-            let cache = lock(&self.inner.raw_thumb_cache);
-            if let Some((_, bytes)) = cache
-                .iter()
-                .find(|((s, e), _)| s == session_id && e == entry_id)
-            {
-                return Ok(Some(bytes.clone()));
-            }
-        }
-        let (h, view, id) = self.entry_view(session_id, entry_id)?;
-        let _io = self.inner.io_priority.enter(&h.source_path);
-        let creds = h.creds();
-        let extracted = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
-            let e = ctx
-                .session()
-                .get_entry(id)?
-                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))?;
-            if !convert::is_camera_raw(e.extension.as_deref()) {
-                return Ok(None);
-            }
-            let reader = EntryReadAt::open(ctx, id)?;
-            Ok(bib_carver::raw_thumb::extract_raw_preview(&reader, 16 << 20).map(|p| p.jpeg_bytes))
-        })?;
-        if let Some(ref bytes) = extracted {
-            self.cache_raw_thumb(session_id, entry_id, bytes.clone());
-        }
-        Ok(extracted)
+        self.read_raw_preview_jpeg_priority(session_id, entry_id, false)
     }
 
-    fn cache_raw_thumb(&self, session_id: &str, entry_id: &str, bytes: Vec<u8>) {
-        const MAX_CACHED_RAW_THUMBS: usize = 8;
-        let mut cache = lock(&self.inner.raw_thumb_cache);
-        cache.retain(|((s, e), _)| !(s == session_id && e == entry_id));
-        if cache.len() >= MAX_CACHED_RAW_THUMBS {
-            cache.remove(0);
+    pub(crate) fn read_raw_preview_jpeg_priority(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<Vec<u8>>> {
+        if let Some(hit) = self.cached_raw_thumb(session_id, entry_id) {
+            return Ok(Some(hit.jpeg_bytes));
         }
-        cache.push(((session_id.to_string(), entry_id.to_string()), bytes));
+        let (h, view, id) = self.entry_view(session_id, entry_id)?;
+        let creds = h.creds();
+        let e = view.with_session(&self.inner, creds.as_ref(), |s| {
+            s.get_entry(id)?
+                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))
+        })?;
+        if !convert::is_camera_raw(e.extension.as_deref()) {
+            return Ok(None);
+        }
+        let extracted = {
+            let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
+            view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
+                let reader = EntryReadAt::open(ctx, id)?;
+                Ok(
+                    bib_carver::raw_thumb::extract_raw_preview(&reader, 16 << 20).map(|p| {
+                        RawThumbCacheEntry {
+                            jpeg_bytes: p.jpeg_bytes,
+                            width: p.width,
+                            height: p.height,
+                            source_format: p.source_format,
+                        }
+                    }),
+                )
+            })?
+        };
+        if let Some(ref entry) = extracted {
+            self.cache_raw_thumb(session_id, entry_id, entry.clone());
+        }
+        Ok(extracted.map(|p| p.jpeg_bytes))
+    }
+
+    /// Classifies content status from an already-read full buffer in RAM (avoiding
+    /// redundant head + tail disk seeks for deleted files during preview).
+    fn classify_from_full_bytes(entry: &SessionEntry, bytes: &[u8]) -> EngineContentStatus {
+        if bytes.is_empty() {
+            return EngineContentStatus::Unchecked;
+        }
+        let probe = bib_engine::verify::PROBE_LEN;
+        let head = bytes.get(..bytes.len().min(probe)).unwrap_or(bytes);
+        let tail = bytes
+            .get(bytes.len().saturating_sub(probe)..)
+            .unwrap_or(bytes);
+        bib_engine::verify::classify_content(entry.extension.as_deref(), entry.deleted, head, tail)
+    }
+
+    fn persist_content_status(
+        &self,
+        view: &View,
+        creds: Option<&UnlockCredentials>,
+        is_running: bool,
+        id: i64,
+        status: EngineContentStatus,
+    ) {
+        if !is_running {
+            let _ = view.with_session(&self.inner, creds, |s| {
+                let _ = s.set_content_statuses(&[(id, status)]);
+                Ok(())
+            });
+        }
     }
 
     /// What the preview pane shows for an entry. Media is streamed separately through
@@ -2802,39 +3202,92 @@ impl Backend {
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
         let creds = h.creds();
         let url = |kind: &str| format!("bib-preview:{kind}/{session_id}/{entry_id}");
-        let entry = view.with_session(&self.inner, creds.as_ref(), |s| {
-            s.get_entry(id)?
-                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))
+        let (entry, stored_status) = view.with_session(&self.inner, creds.as_ref(), |s| {
+            let e = s
+                .get_entry(id)?
+                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))?;
+            let st = s.content_status(id)?;
+            Ok((e, st))
         })?;
         if entry.kind == EntryKind::Directory {
             return Ok(PreviewPayload::None {
                 reason: "Folders don't have a preview. Open it to see what's inside.".into(),
             });
         }
-        let ext = entry.extension.clone();
-        let kind = preview_kind(entry.kind, ext.as_deref());
+        if entry.size == 0 {
+            return Ok(PreviewPayload::None {
+                reason: "This file is empty.".into(),
+            });
+        }
+        let ext = entry.extension.clone().unwrap_or_default();
+        let kind = preview_kind(entry.kind, entry.extension.as_deref());
         let is_running = lock(&h.live).state == ScanState::Running;
-        let _io = self.inner.io_priority.enter(&h.source_path);
-        let res = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
-            let status = match ctx.session().content_status(id)? {
-                Some(s) => s,
-                // Live files and signature-carved hits already passed header checks; avoid
-                // an extra disk seek/read before reading the preview bytes.
-                None if (!entry.deleted && is_running) || entry.carved.is_some() => {
-                    EngineContentStatus::Verified
-                }
-                None => {
-                    let s = verify_entry_content(ctx, &entry);
-                    // Best-effort write: never block or fail a live preview if the
-                    // background scanner currently holds the SQLite write lock.
-                    if !is_running {
-                        let _ = ctx.session().set_content_statuses(&[(id, s)]);
-                    }
-                    s
-                }
-            };
-            Ok(self.build_preview(ctx, session_id, entry_id, &entry, kind, status, &url))
+        let pre_status = stored_status.or_else(|| {
+            ((!entry.deleted && is_running) || entry.carved.is_some())
+                .then_some(EngineContentStatus::Verified)
         });
+        if let Some(early) = Self::early_reject_preview(pre_status, kind, &ext) {
+            return Ok(early);
+        }
+
+        // Fast-path RAM cache hits: zero disk I/O, zero `View` ctx lock, zero `DeviceGate`.
+        if kind == PreviewKind::Image {
+            if convert::is_camera_raw(Some(&ext)) {
+                if let Some(raw) = self.cached_raw_thumb(session_id, entry_id) {
+                    return Ok(PreviewPayload::Image {
+                        url: url("file"),
+                        width: raw.width.unwrap_or(0),
+                        height: raw.height.unwrap_or(0),
+                        format: format!("{} RAW", raw.source_format),
+                        exif: None,
+                        damaged_from_row: None,
+                    });
+                }
+            } else if convert::needs_raster_transcode(Some(&ext))
+                && entry.size <= TRANSCODE_MAX_SOURCE
+            {
+                if let Some((_, _, width, height)) = self.cached_transcode(session_id, entry_id) {
+                    return Ok(PreviewPayload::Image {
+                        url: url("file"),
+                        width,
+                        height,
+                        format: ext.to_ascii_uppercase(),
+                        exif: None,
+                        damaged_from_row: None,
+                    });
+                }
+            } else if entry.size <= PREVIEW_CACHE_MAX_BYTES {
+                if let Some(cached_bytes) = self.cached_preview_full(session_id, entry_id) {
+                    let status = pre_status.unwrap_or_else(|| {
+                        let s = Self::classify_from_full_bytes(&entry, &cached_bytes);
+                        self.persist_content_status(&view, creds.as_ref(), is_running, id, s);
+                        s
+                    });
+                    if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
+                        return Ok(early);
+                    }
+                    return Ok(Self::finalize_raster_preview(
+                        &cached_bytes,
+                        &ext,
+                        status,
+                        &url,
+                    ));
+                }
+            }
+        }
+
+        let res = self.build_preview_unlocked(
+            &h,
+            &view,
+            creds.as_ref(),
+            session_id,
+            entry_id,
+            &entry,
+            kind,
+            pre_status,
+            is_running,
+            &url,
+        );
         Ok(match res {
             Ok(p) => p,
             Err(BridgeError::Unsupported(m)) => PreviewPayload::None { reason: m },
@@ -2844,34 +3297,20 @@ impl Backend {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_preview(
-        &self,
-        ctx: &RecoveryContext,
-        session_id: &str,
-        entry_id: &str,
-        e: &SessionEntry,
+    fn early_reject_preview(
+        status: Option<EngineContentStatus>,
         kind: PreviewKind,
-        status: EngineContentStatus,
-        url: &dyn Fn(&str) -> String,
-    ) -> PreviewPayload {
-        let ext = e.extension.clone().unwrap_or_default();
+        ext: &str,
+    ) -> Option<PreviewPayload> {
+        let status = status?;
         if status == EngineContentStatus::ZeroedTrim {
-            return PreviewPayload::None {
+            return Some(PreviewPayload::None {
                 reason: "This file's blocks read back as zeros: the drive erased them after the \
                          file was deleted (TRIM). Its name and details are known, but its \
                          contents can't be recovered."
                     .into(),
-            };
+            });
         }
-        if e.size == 0 {
-            return PreviewPayload::None {
-                reason: "This file is empty.".into(),
-            };
-        }
-        let read = |off: u64, len: usize| ctx.read_entry_range(e.id, off, len).ok();
-        let head =
-            |len: u64| read(0, usize::try_from(e.size.min(len)).unwrap_or(0)).unwrap_or_default();
         // Best-effort previews for photos and text: even when `HeaderMismatch` is flagged
         // (e.g. a misnamed image, a partially damaged photo, or text with a few stray bytes),
         // still attempt to preview if the bytes look decodable; the detail pane shows a
@@ -2882,139 +3321,277 @@ impl Backend {
                 PreviewKind::None | PreviewKind::Image | PreviewKind::Text
             )
         {
-            return PreviewPayload::None {
+            return Some(PreviewPayload::None {
                 reason: format!(
                     "The data where this file was no longer looks like a .{ext} file; its \
                      blocks were probably reused. Recovering it may give a damaged file."
                 ),
+            });
+        }
+        None
+    }
+
+    fn finalize_raster_preview(
+        head_bytes: &[u8],
+        ext: &str,
+        status: EngineContentStatus,
+        url: &dyn Fn(&str) -> String,
+    ) -> PreviewPayload {
+        let parsed = media::image_info(head_bytes);
+        // If the header failed verification AND we don't recognize any raster image
+        // signature in the first 256 KiB, fall back cleanly instead of sending
+        // garbage to `<img>`.
+        if status == EngineContentStatus::HeaderMismatch
+            && parsed.is_none()
+            && media::sniff_image_mime(head_bytes).is_none()
+        {
+            return PreviewPayload::None {
+                reason: format!(
+                    "The data where this file was no longer looks like a .{ext} image; its \
+                     blocks were probably reused. You can still inspect raw bytes in Hex \
+                     view or try recovering it."
+                ),
             };
         }
+        let (width, height, format) = parsed.map(|(w, h, f)| (w, h, f.to_string())).unwrap_or((
+            0,
+            0,
+            ext.to_ascii_uppercase(),
+        ));
+        PreviewPayload::Image {
+            url: url("file"),
+            width,
+            height,
+            format,
+            exif: None,
+            damaged_from_row: None,
+        }
+    }
+
+    /// Reads the minimal bytes needed under `DeviceGate` + `View::interactive_conn`, then
+    /// drops both BEFORE running CPU-heavy decoding, PNG transcoding, or parsing.
+    #[allow(clippy::too_many_arguments)]
+    fn build_preview_unlocked(
+        &self,
+        h: &ScanHandle,
+        view: &View,
+        creds: Option<&UnlockCredentials>,
+        session_id: &str,
+        entry_id: &str,
+        e: &SessionEntry,
+        kind: PreviewKind,
+        pre_status: Option<EngineContentStatus>,
+        is_running: bool,
+        url: &dyn Fn(&str) -> String,
+    ) -> BridgeResult<PreviewPayload> {
+        let ext = e.extension.clone().unwrap_or_default();
+        let id = e.id;
+
         match kind {
             PreviewKind::Image => {
                 if convert::is_camera_raw(Some(&ext)) {
-                    if let Ok(reader) = EntryReadAt::open(ctx, e.id) {
-                        if let Some(raw) =
-                            bib_carver::raw_thumb::extract_raw_preview(&reader, 16 << 20)
-                        {
-                            self.cache_raw_thumb(session_id, entry_id, raw.jpeg_bytes);
-                            return PreviewPayload::Image {
-                                url: url("file"),
-                                width: raw.width.unwrap_or(0),
-                                height: raw.height.unwrap_or(0),
-                                format: format!("{} RAW", raw.source_format),
-                                exif: None,
-                                damaged_from_row: None,
-                            };
-                        }
+                    let (status, raw) = {
+                        let _io = self.inner.io_priority.enter(&h.source_path);
+                        view.with_ctx(&self.inner, creds, |ctx| {
+                            let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
+                            if st == EngineContentStatus::ZeroedTrim {
+                                return Ok((st, None));
+                            }
+                            let extracted = EntryReadAt::open(ctx, id).ok().and_then(|reader| {
+                                bib_carver::raw_thumb::extract_raw_preview(&reader, 16 << 20).map(
+                                    |p| RawThumbCacheEntry {
+                                        jpeg_bytes: p.jpeg_bytes,
+                                        width: p.width,
+                                        height: p.height,
+                                        source_format: p.source_format,
+                                    },
+                                )
+                            });
+                            Ok((st, extracted))
+                        })?
+                    };
+                    if pre_status.is_none() {
+                        self.persist_content_status(view, creds, is_running, id, status);
                     }
-                    return PreviewPayload::None {
+                    if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
+                        return Ok(early);
+                    }
+                    if let Some(raw) = raw {
+                        let width = raw.width.unwrap_or(0);
+                        let height = raw.height.unwrap_or(0);
+                        let format = format!("{} RAW", raw.source_format);
+                        self.cache_raw_thumb(session_id, entry_id, raw);
+                        return Ok(PreviewPayload::Image {
+                            url: url("file"),
+                            width,
+                            height,
+                            format,
+                            exif: None,
+                            damaged_from_row: None,
+                        });
+                    }
+                    return Ok(PreviewPayload::None {
                         reason: format!(
                             "No embedded JPEG preview was found in this .{} RAW file. Recover it to open it.",
                             ext.to_ascii_uppercase()
                         ),
-                    };
+                    });
                 }
+
                 if convert::needs_raster_transcode(Some(&ext)) && e.size <= TRANSCODE_MAX_SOURCE {
-                    let cached = lock(&self.inner.transcode_cache)
-                        .iter()
-                        .find(|((s, x), _)| s == session_id && x == entry_id)
-                        .map(|(_, v)| v.clone());
-                    let decoded = cached.or_else(|| {
-                        let bytes = read(0, usize::try_from(e.size).unwrap_or(0))?;
-                        let p = bib_carver::raster_preview::transcode_preview_to_png(
-                            &ext,
-                            &bytes,
-                            TRANSCODE_MAX_DIM,
-                        )?;
-                        let v = (
+                    // Single disk read under lock+gate, then release BOTH before CPU decode & PNG encode!
+                    let bytes = {
+                        let _io = self.inner.io_priority.enter(&h.source_path);
+                        view.with_ctx(&self.inner, creds, |ctx| {
+                            Ok(ctx
+                                .read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))
+                                .unwrap_or_default())
+                        })?
+                    };
+                    let status = pre_status.unwrap_or_else(|| {
+                        let s = Self::classify_from_full_bytes(e, &bytes);
+                        self.persist_content_status(view, creds, is_running, id, s);
+                        s
+                    });
+                    if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
+                        return Ok(early);
+                    }
+                    let decoded = bib_carver::raster_preview::transcode_preview_to_png(
+                        &ext,
+                        &bytes,
+                        TRANSCODE_MAX_DIM,
+                    )
+                    .map(|p| {
+                        (
                             p.mime,
                             p.bytes,
                             p.source_width.unwrap_or(p.width),
                             p.source_height.unwrap_or(p.height),
-                        );
-                        let mut cache = lock(&self.inner.transcode_cache);
-                        if cache.len() >= TRANSCODE_CACHE_ENTRIES {
-                            cache.remove(0);
-                        }
-                        cache.push(((session_id.to_string(), entry_id.to_string()), v.clone()));
-                        Some(v)
+                        )
                     });
-                    if let Some((_, _, width, height)) = decoded {
-                        return PreviewPayload::Image {
+                    if let Some(v) = decoded {
+                        let (_, _, width, height) = v;
+                        self.cache_transcode(session_id, entry_id, v);
+                        return Ok(PreviewPayload::Image {
                             url: url("file"),
                             width,
                             height,
                             format: ext.to_ascii_uppercase(),
                             exif: None,
                             damaged_from_row: None,
-                        };
+                        });
                     }
                     if !matches!(
                         ext.as_str(),
                         "webp" | "avif" | "heic" | "heif" | "tif" | "tiff"
                     ) {
-                        return PreviewPayload::None {
+                        return Ok(PreviewPayload::None {
                             reason: format!(
                                 "This .{ext} file couldn't be decoded for a preview; it may be \
                                  damaged or use an unsupported variant. Recover it to open it."
                             ),
-                        };
+                        });
                     }
+                    if e.size <= PREVIEW_CACHE_MAX_BYTES && bytes.len() as u64 == e.size {
+                        self.cache_preview_bytes(session_id, entry_id, bytes.clone());
+                    }
+                    return Ok(Self::finalize_raster_preview(&bytes, &ext, status, url));
                 }
-                // For small raster images (<= 4 MiB), read the whole file once and cache it
-                // in RAM so `bib-preview://` serves `<img>` in <1ms without re-reading the disk.
-                let h = if e.size <= PREVIEW_CACHE_MAX_BYTES {
-                    let full = head(e.size);
-                    if !full.is_empty() && full.len() as u64 == e.size {
-                        self.cache_preview_bytes(session_id, entry_id, full.clone());
-                    }
-                    full
-                } else {
-                    head(256 * 1024)
+
+                // Regular raster image (JPEG, PNG, GIF, BMP, WebP, ...):
+                // For files <= 4 MiB, read the whole file ONCE (classifying deleted files
+                // from the same buffer with ZERO extra head/tail seeks!) and cache it in RAM.
+                let read_full = e.size <= PREVIEW_CACHE_MAX_BYTES;
+                let (status, head_bytes) = {
+                    let _io = self.inner.io_priority.enter(&h.source_path);
+                    view.with_ctx(&self.inner, creds, |ctx| {
+                        if read_full {
+                            let full = ctx
+                                .read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))
+                                .unwrap_or_default();
+                            let st = pre_status
+                                .unwrap_or_else(|| Self::classify_from_full_bytes(e, &full));
+                            Ok((st, full))
+                        } else {
+                            let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
+                            if st == EngineContentStatus::ZeroedTrim {
+                                return Ok((st, Vec::new()));
+                            }
+                            let head = ctx
+                                .read_entry_range(
+                                    id,
+                                    0,
+                                    usize::try_from(e.size.min(256 * 1024)).unwrap_or(0),
+                                )
+                                .unwrap_or_default();
+                            Ok((st, head))
+                        }
+                    })?
                 };
-                let parsed = media::image_info(&h);
-                // If the header failed verification AND we don't recognize any raster image
-                // signature in the first 256 KiB, fall back cleanly instead of sending
-                // garbage to `<img>`.
-                if status == EngineContentStatus::HeaderMismatch
-                    && parsed.is_none()
-                    && media::sniff_image_mime(&h).is_none()
-                {
-                    return PreviewPayload::None {
-                        reason: format!(
-                            "The data where this file was no longer looks like a .{ext} image; its \
-                             blocks were probably reused. You can still inspect raw bytes in Hex \
-                             view or try recovering it."
-                        ),
-                    };
+                if pre_status.is_none() {
+                    self.persist_content_status(view, creds, is_running, id, status);
                 }
-                let (width, height, format) = parsed
-                    .map(|(w, h, f)| (w, h, f.to_string()))
-                    .unwrap_or((0, 0, ext.to_ascii_uppercase()));
-                PreviewPayload::Image {
-                    url: url("file"),
-                    width,
-                    height,
-                    format,
-                    exif: None,
-                    damaged_from_row: None,
+                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
+                    return Ok(early);
                 }
+                if read_full && !head_bytes.is_empty() && head_bytes.len() as u64 == e.size {
+                    self.cache_preview_bytes(session_id, entry_id, head_bytes.clone());
+                }
+                Ok(Self::finalize_raster_preview(
+                    &head_bytes,
+                    &ext,
+                    status,
+                    url,
+                ))
             }
+
             PreviewKind::Text => {
-                let h = head(MAX_TEXT_PREVIEW);
+                let read_full = e.size <= MAX_TEXT_PREVIEW;
+                let (status, bytes) = {
+                    let _io = self.inner.io_priority.enter(&h.source_path);
+                    view.with_ctx(&self.inner, creds, |ctx| {
+                        if read_full {
+                            let full = ctx
+                                .read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))
+                                .unwrap_or_default();
+                            let st = pre_status
+                                .unwrap_or_else(|| Self::classify_from_full_bytes(e, &full));
+                            Ok((st, full))
+                        } else {
+                            let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
+                            if st == EngineContentStatus::ZeroedTrim {
+                                return Ok((st, Vec::new()));
+                            }
+                            let head = ctx
+                                .read_entry_range(
+                                    id,
+                                    0,
+                                    usize::try_from(e.size.min(MAX_TEXT_PREVIEW)).unwrap_or(0),
+                                )
+                                .unwrap_or_default();
+                            Ok((st, head))
+                        }
+                    })?
+                };
+                if pre_status.is_none() {
+                    self.persist_content_status(view, creds, is_running, id, status);
+                }
+                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
+                    return Ok(early);
+                }
                 if status == EngineContentStatus::HeaderMismatch {
-                    let printable = h
+                    let printable = bytes
                         .iter()
                         .filter(|&&b| b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r'))
                         .count();
-                    if h.is_empty() || printable * 4 < h.len() * 3 {
-                        return PreviewPayload::None {
+                    if bytes.is_empty() || printable * 4 < bytes.len() * 3 {
+                        return Ok(PreviewPayload::None {
                             reason: format!(
                                 "The data where this file was no longer looks like a .{ext} text \
                                  file; its blocks were probably reused. Inspect it in Hex view or \
                                  recover it to check."
                             ),
-                        };
+                        });
                     }
                 }
                 let language = match ext.as_str() {
@@ -3025,24 +3602,57 @@ impl Backend {
                     "csv" | "tsv" => TextLanguage::Csv,
                     _ => TextLanguage::Plain,
                 };
-                PreviewPayload::Text {
+                Ok(PreviewPayload::Text {
                     language,
-                    text: String::from_utf8_lossy(&h).into_owned(),
+                    text: String::from_utf8_lossy(&bytes).into_owned(),
                     truncated: e.size > MAX_TEXT_PREVIEW,
-                }
+                })
             }
+
             PreviewKind::Pdf => {
                 // Probe only the first and last 256 KiB (not 8 MiB) so large PDFs open
                 // instantly; pdf.js streams exact pages via HTTP Range requests.
                 const PDF_PROBE: u64 = 256 * 1024;
-                let mut probe = head(PDF_PROBE);
-                if e.size > PDF_PROBE {
-                    let tail_off = e.size.saturating_sub(PDF_PROBE);
-                    if let Some(tail) = read(tail_off, PDF_PROBE as usize) {
-                        probe.extend_from_slice(&tail);
-                    }
+                let (status, probe) = {
+                    let _io = self.inner.io_priority.enter(&h.source_path);
+                    view.with_ctx(&self.inner, creds, |ctx| {
+                        let head_len = usize::try_from(e.size.min(PDF_PROBE)).unwrap_or(0);
+                        let mut buf = ctx.read_entry_range(id, 0, head_len).unwrap_or_default();
+                        let tail = if e.size > PDF_PROBE {
+                            let tail_off = e.size.saturating_sub(PDF_PROBE);
+                            ctx.read_entry_range(id, tail_off, PDF_PROBE as usize).ok()
+                        } else {
+                            None
+                        };
+                        let st = pre_status.unwrap_or_else(|| {
+                            let probe_n = bib_engine::verify::PROBE_LEN;
+                            let h_slice = buf.get(..buf.len().min(probe_n)).unwrap_or(&buf);
+                            let t_slice = match &tail {
+                                Some(t) => t.get(t.len().saturating_sub(probe_n)..).unwrap_or(t),
+                                None => {
+                                    buf.get(buf.len().saturating_sub(probe_n)..).unwrap_or(&buf)
+                                }
+                            };
+                            bib_engine::verify::classify_content(
+                                e.extension.as_deref(),
+                                e.deleted,
+                                h_slice,
+                                t_slice,
+                            )
+                        });
+                        if let Some(t) = tail {
+                            buf.extend_from_slice(&t);
+                        }
+                        Ok((st, buf))
+                    })?
+                };
+                if pre_status.is_none() {
+                    self.persist_content_status(view, creds, is_running, id, status);
                 }
-                PreviewPayload::Pdf {
+                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
+                    return Ok(early);
+                }
+                Ok(PreviewPayload::Pdf {
                     url: url("file"),
                     page_count: if e.size <= PDF_PROBE * 2 {
                         media::pdf_page_count(&probe)
@@ -3050,14 +3660,35 @@ impl Backend {
                         None
                     },
                     title: media::pdf_title(&probe),
-                }
+                })
             }
+
             PreviewKind::Video => {
-                let mut reader = |off: u64, len: usize| read(off, len);
-                let info = matches!(ext.as_str(), "mp4" | "m4v" | "mov")
-                    .then(|| media::movie_info(e.size, &mut reader))
-                    .flatten();
-                PreviewPayload::Video {
+                let (status, info) = {
+                    let _io = self.inner.io_priority.enter(&h.source_path);
+                    view.with_ctx(&self.inner, creds, |ctx| {
+                        let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
+                        if matches!(
+                            st,
+                            EngineContentStatus::ZeroedTrim | EngineContentStatus::HeaderMismatch
+                        ) {
+                            return Ok((st, None));
+                        }
+                        let mut reader =
+                            |off: u64, len: usize| ctx.read_entry_range(id, off, len).ok();
+                        let info = matches!(ext.as_str(), "mp4" | "m4v" | "mov")
+                            .then(|| media::movie_info(e.size, &mut reader))
+                            .flatten();
+                        Ok((st, info))
+                    })?
+                };
+                if pre_status.is_none() {
+                    self.persist_content_status(view, creds, is_running, id, status);
+                }
+                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
+                    return Ok(early);
+                }
+                Ok(PreviewPayload::Video {
                     url: Some(url("file")),
                     poster_url: url("thumb"),
                     duration_sec: info.as_ref().map_or(0.0, |i| i.duration_sec),
@@ -3067,13 +3698,46 @@ impl Backend {
                         .and_then(|i| i.video_codec)
                         .unwrap_or_else(|| ext.to_ascii_uppercase()),
                     damaged: Vec::new(),
-                }
+                })
             }
+
             PreviewKind::Audio => {
-                let h = head(1 << 20);
-                let (duration, codec) = if matches!(ext.as_str(), "m4a" | "aac" | "mp4") {
-                    let mut reader = |off: u64, len: usize| read(off, len);
-                    media::movie_info(e.size, &mut reader)
+                let is_mp4_audio = matches!(ext.as_str(), "m4a" | "aac" | "mp4");
+                let (status, head_bytes, movie) = {
+                    let _io = self.inner.io_priority.enter(&h.source_path);
+                    view.with_ctx(&self.inner, creds, |ctx| {
+                        let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
+                        if matches!(
+                            st,
+                            EngineContentStatus::ZeroedTrim | EngineContentStatus::HeaderMismatch
+                        ) {
+                            return Ok((st, Vec::new(), None));
+                        }
+                        let head = ctx
+                            .read_entry_range(
+                                id,
+                                0,
+                                usize::try_from(e.size.min(1 << 20)).unwrap_or(0),
+                            )
+                            .unwrap_or_default();
+                        let mv = if is_mp4_audio {
+                            let mut reader =
+                                |off: u64, len: usize| ctx.read_entry_range(id, off, len).ok();
+                            media::movie_info(e.size, &mut reader)
+                        } else {
+                            None
+                        };
+                        Ok((st, head, mv))
+                    })?
+                };
+                if pre_status.is_none() {
+                    self.persist_content_status(view, creds, is_running, id, status);
+                }
+                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
+                    return Ok(early);
+                }
+                let (duration, codec) = if is_mp4_audio {
+                    movie
                         .map(|i| {
                             (
                                 i.duration_sec,
@@ -3082,80 +3746,112 @@ impl Backend {
                         })
                         .unwrap_or((0.0, ext.to_ascii_uppercase()))
                 } else {
-                    media::audio_info(&h, e.size).unwrap_or((0.0, ext.to_ascii_uppercase()))
+                    media::audio_info(&head_bytes, e.size)
+                        .unwrap_or((0.0, ext.to_ascii_uppercase()))
                 };
-                PreviewPayload::Audio {
+                Ok(PreviewPayload::Audio {
                     url: Some(url("file")),
                     duration_sec: duration,
                     codec,
                     peaks: if ext == "wav" {
-                        media::wav_peaks(&h, 64)
+                        media::wav_peaks(&head_bytes, 64)
                     } else {
                         Vec::new()
                     },
                     damaged: Vec::new(),
-                }
+                })
             }
+
             PreviewKind::None => {
-                if let Ok(reader) = EntryReadAt::open(ctx, e.id) {
-                    if matches!(
-                        ext.as_str(),
-                        "zip"
-                            | "docx"
-                            | "xlsx"
-                            | "pptx"
-                            | "pages"
-                            | "numbers"
-                            | "key"
-                            | "epub"
-                            | "tar"
-                            | "tgz"
-                            | "gz"
-                    ) {
-                        if let Ok(summary) = bib_carver::archive_peek::peek_archive(&reader, 500) {
-                            return PreviewPayload::Text {
-                                language: TextLanguage::Plain,
-                                text: format_archive_preview(&summary),
-                                truncated: summary.truncated,
-                            };
+                let (status, payload) = {
+                    let _io = self.inner.io_priority.enter(&h.source_path);
+                    view.with_ctx(&self.inner, creds, |ctx| {
+                        let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
+                        if st == EngineContentStatus::ZeroedTrim {
+                            return Ok((st, None));
                         }
-                    }
-                    if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db") {
-                        // Cap preview scan to the first 16 MiB so previewing a 500 MB
-                        // database stays fast without holding the session lock.
-                        struct BoundedReadAt<'a, R>(&'a R, u64);
-                        impl<R: bib_carver::ReadAt> bib_carver::ReadAt for BoundedReadAt<'_, R> {
-                            fn len(&self) -> u64 {
-                                self.0.len().min(self.1)
-                            }
-                            fn read_at(
-                                &self,
-                                offset: u64,
-                                buf: &mut [u8],
-                            ) -> std::io::Result<usize> {
-                                let cap = self.len();
-                                if offset >= cap {
-                                    return Ok(0);
+                        if let Ok(reader) = EntryReadAt::open(ctx, id) {
+                            if matches!(
+                                ext.as_str(),
+                                "zip"
+                                    | "docx"
+                                    | "xlsx"
+                                    | "pptx"
+                                    | "pages"
+                                    | "numbers"
+                                    | "key"
+                                    | "epub"
+                                    | "tar"
+                                    | "tgz"
+                                    | "gz"
+                            ) {
+                                if let Ok(summary) =
+                                    bib_carver::archive_peek::peek_archive(&reader, 500)
+                                {
+                                    return Ok((
+                                        st,
+                                        Some(PreviewPayload::Text {
+                                            language: TextLanguage::Plain,
+                                            text: format_archive_preview(&summary),
+                                            truncated: summary.truncated,
+                                        }),
+                                    ));
                                 }
-                                let want = usize::try_from(cap - offset)
-                                    .unwrap_or(usize::MAX)
-                                    .min(buf.len());
-                                self.0.read_at(offset, &mut buf[..want])
+                            }
+                            if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db") {
+                                // Cap preview scan to the first 16 MiB so previewing a 500 MB
+                                // database stays fast without holding the session lock.
+                                struct BoundedReadAt<'a, R>(&'a R, u64);
+                                impl<R: bib_carver::ReadAt> bib_carver::ReadAt
+                                    for BoundedReadAt<'_, R>
+                                {
+                                    fn len(&self) -> u64 {
+                                        self.0.len().min(self.1)
+                                    }
+                                    fn read_at(
+                                        &self,
+                                        offset: u64,
+                                        buf: &mut [u8],
+                                    ) -> std::io::Result<usize> {
+                                        let cap = self.len();
+                                        if offset >= cap {
+                                            return Ok(0);
+                                        }
+                                        let want = usize::try_from(cap - offset)
+                                            .unwrap_or(usize::MAX)
+                                            .min(buf.len());
+                                        self.0.read_at(offset, &mut buf[..want])
+                                    }
+                                }
+                                let bounded = BoundedReadAt(&reader, 16 << 20);
+                                let res = bib_carver::sqlite_carve::carve_sqlite_deleted(
+                                    &bounded, None, 200,
+                                );
+                                if res.page_size > 0 {
+                                    return Ok((
+                                        st,
+                                        Some(PreviewPayload::Text {
+                                            language: TextLanguage::Plain,
+                                            text: format_sqlite_preview(&res),
+                                            truncated: res.truncated || e.size > 16 << 20,
+                                        }),
+                                    ));
+                                }
                             }
                         }
-                        let bounded = BoundedReadAt(&reader, 16 << 20);
-                        let res =
-                            bib_carver::sqlite_carve::carve_sqlite_deleted(&bounded, None, 200);
-                        if res.page_size > 0 {
-                            return PreviewPayload::Text {
-                                language: TextLanguage::Plain,
-                                text: format_sqlite_preview(&res),
-                                truncated: res.truncated || e.size > 16 << 20,
-                            };
-                        }
-                    }
+                        Ok((st, None))
+                    })?
+                };
+                if pre_status.is_none() {
+                    self.persist_content_status(view, creds, is_running, id, status);
                 }
-                PreviewPayload::None {
+                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
+                    return Ok(early);
+                }
+                if let Some(p) = payload {
+                    return Ok(p);
+                }
+                Ok(PreviewPayload::None {
                     reason: if ext.is_empty() {
                         "There's no built-in preview for this file. Recover it to open it.".into()
                     } else {
@@ -3164,7 +3860,7 @@ impl Backend {
                              with its app."
                         )
                     },
-                }
+                })
             }
         }
     }
@@ -4359,5 +5055,28 @@ mod tests {
         let page = backend.get_entries_page(&sess.id, 0, 100).unwrap();
         assert!(page.entries.len() <= 100);
         backend.close_session(&sess.id).unwrap();
+    }
+
+    #[test]
+    fn device_gate_yields_thumbs_while_high_interactive_is_active() {
+        let io = Arc::new(IoPriority::default());
+        let high = io.enter(Path::new("/dev/disk9"));
+        let io_bg = Arc::clone(&io);
+        let thumb_waiter = std::thread::spawn(move || {
+            let t = Instant::now();
+            let _thumb = io_bg.enter_thumb(Path::new("/dev/disk9"));
+            t.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        drop(high);
+        let waited = thumb_waiter.join().unwrap();
+        assert!(
+            waited >= Duration::from_millis(45),
+            "thumb should yield while high interactive read is active, waited {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_millis(500),
+            "thumb should wake promptly when high read finishes, waited {waited:?}"
+        );
     }
 }

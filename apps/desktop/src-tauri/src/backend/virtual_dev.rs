@@ -1169,6 +1169,30 @@ impl Backend {
         Ok(())
     }
 
+    /// Registers a custom [`BlockDevice`] (such as a simulated slow drive) as a virtual
+    /// device so integration tests can exercise full scan, preview, and recovery paths
+    /// against realistic I/O timing.
+    #[doc(hidden)]
+    pub fn open_block_device(
+        &self,
+        name: &str,
+        device: Arc<dyn BlockDevice>,
+    ) -> BridgeResult<DeviceInfo> {
+        let id = self.next_id("vdev");
+        let info = VirtualDeviceInfo {
+            kind: VirtualKind::ManualRaid,
+            detail: "Simulated block device".into(),
+            member_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        self.register_array(id.clone(), name.to_string(), device, Vec::new(), info)?;
+        let v = self
+            .virtual_by_id(&id)
+            .ok_or_else(|| BridgeError::NotFound("The virtual drive disappeared.".into()))?;
+        self.virtual_device_info(&v)
+            .ok_or_else(|| BridgeError::NotFound("The virtual drive disappeared.".into()))
+    }
+
     /// Removes a virtual array, or locks a decrypted container again (pass the
     /// encrypted partition's id). Scans and jobs reading it (or a recovered partition
     /// on it) are stopped, open scans of it become unavailable, and their cached

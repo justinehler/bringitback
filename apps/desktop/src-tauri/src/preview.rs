@@ -260,7 +260,7 @@ fn serve_unguarded(backend: &Backend, req: PreviewRequest<'_>) -> PreviewRespons
         return text(404, "Too large for a thumbnail");
     }
     if info.is_raw_image {
-        return match backend.read_raw_preview_jpeg(session, entry) {
+        return match backend.read_raw_preview_jpeg_priority(session, entry, thumb) {
             Ok(Some(jpeg)) => {
                 let mut headers = base_headers();
                 if thumb {
@@ -281,7 +281,7 @@ fn serve_unguarded(backend: &Backend, req: PreviewRequest<'_>) -> PreviewRespons
         };
     }
     if info.transcode {
-        match backend.read_transcoded_preview(session, entry) {
+        match backend.read_transcoded_preview_priority(session, entry, thumb) {
             Ok(Some((mime, bytes, _, _))) => {
                 let mut headers = base_headers();
                 if thumb {
@@ -351,7 +351,14 @@ fn serve_unguarded(backend: &Backend, req: PreviewRequest<'_>) -> PreviewRespons
     let body = if head_only || len == 0 {
         Vec::new()
     } else {
-        match backend.read_entry(session, entry, start, usize::try_from(len).unwrap_or(0)) {
+        match backend.read_entry_priority(
+            session,
+            entry,
+            start,
+            usize::try_from(len).unwrap_or(0),
+            thumb,
+            size,
+        ) {
             Ok(b) => b,
             Err(e) => return text(500, &e.to_string()),
         }
@@ -391,60 +398,189 @@ fn serve_unguarded(backend: &Backend, req: PreviewRequest<'_>) -> PreviewRespons
 /// they never run on the protocol thread; a burst of grid thumbnails queues for these
 /// workers instead of spawning (and parking) one OS thread per request.
 pub const MAX_CONCURRENT_PREVIEWS: usize = 6;
+/// Maximum queued low-priority grid thumbnails before the oldest off-screen requests
+/// are shed cleanly (with a 503 response) so scrolling past hundreds of tiles never
+/// builds an unbounded backlog behind slow drives.
+pub const MAX_QUEUED_THUMBS: usize = 64;
 
 type PoolJob = Box<dyn FnOnce() + Send + 'static>;
 
-/// A fixed set of worker threads fed by one FIFO queue. A panicking job never takes
-/// its worker down.
+struct LowTask {
+    job: PoolJob,
+    on_shed: Option<PoolJob>,
+}
+
+struct PoolState {
+    high: std::collections::VecDeque<PoolJob>,
+    low: std::collections::VecDeque<LowTask>,
+    active_low: usize,
+    max_low: usize,
+    closed: bool,
+}
+
+struct PoolShared {
+    state: std::sync::Mutex<PoolState>,
+    cv: std::sync::Condvar,
+}
+
+struct ActiveLowGuard<'a> {
+    shared: &'a PoolShared,
+}
+
+impl Drop for ActiveLowGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.active_low = st.active_low.saturating_sub(1);
+        self.shared.cv.notify_one();
+    }
+}
+
+/// A fixed set of worker threads fed by two priority lanes (`high` for full `/file/...`
+/// previews and metadata, `low` for `/thumb/...` grid tiles). At most a fraction of the
+/// workers execute low-priority thumbnails concurrently so interactive full previews
+/// start immediately even during a 50-thumbnail storm. A panicking job never takes its
+/// worker down.
 pub struct WorkerPool {
-    tx: std::sync::Mutex<std::sync::mpsc::Sender<PoolJob>>,
+    shared: std::sync::Arc<PoolShared>,
     workers: usize,
 }
 
 impl WorkerPool {
     /// Starts up to `workers` threads named `<name>-<n>`.
     pub fn new(workers: usize, name: &str) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<PoolJob>();
-        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let target = workers.max(1);
+        // Reserve the majority of workers for high-priority interactive requests when
+        // multiple workers exist so a clicked photo never waits for an in-flight thumb.
+        let max_low = if target <= 2 { 1 } else { (target / 2).min(2) };
+        let shared = std::sync::Arc::new(PoolShared {
+            state: std::sync::Mutex::new(PoolState {
+                high: std::collections::VecDeque::new(),
+                low: std::collections::VecDeque::new(),
+                active_low: 0,
+                max_low,
+                closed: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        });
         let mut started = 0;
-        for i in 0..workers.max(1) {
-            let rx = std::sync::Arc::clone(&rx);
+        for i in 0..target {
+            let shared = std::sync::Arc::clone(&shared);
             let spawned = std::thread::Builder::new()
                 .name(format!("{name}-{i}"))
                 .spawn(move || loop {
-                    let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
-                    match next {
-                        Ok(job) => {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    let next: Option<(PoolJob, bool)> = {
+                        let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            if let Some(job) = st.high.pop_front() {
+                                break Some((job, false));
+                            }
+                            if st.active_low < st.max_low {
+                                if let Some(low) = st.low.pop_front() {
+                                    st.active_low += 1;
+                                    break Some((low.job, true));
+                                }
+                            }
+                            if st.closed {
+                                break None;
+                            }
+                            st = shared.cv.wait(st).unwrap_or_else(|p| p.into_inner());
                         }
-                        // The pool was dropped.
-                        Err(_) => return,
-                    }
+                    };
+                    let Some((job, is_low)) = next else {
+                        return;
+                    };
+                    let _guard = is_low.then_some(ActiveLowGuard { shared: &shared });
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 });
             if spawned.is_ok() {
                 started += 1;
             }
         }
         Self {
-            tx: std::sync::Mutex::new(tx),
+            shared,
             workers: started,
         }
     }
 
-    /// Queues `job` (or runs it right here when no worker thread could be started).
+    /// Queues a high-priority `job` (full `/file/...` preview, `HEAD`, `OPTIONS`),
+    /// preempting queued thumbnails and running on reserved capacity.
     pub fn execute(&self, job: impl FnOnce() + Send + 'static) {
         if self.workers == 0 {
             job();
             return;
         }
-        let sent = self
-            .tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .send(Box::new(job));
-        if let Err(std::sync::mpsc::SendError(job)) = sent {
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.closed {
+            drop(st);
             job();
+            return;
         }
+        st.high.push_back(Box::new(job));
+        self.shared.cv.notify_one();
+    }
+
+    /// Queues a low-priority `job` (grid thumbnail) without shedding.
+    pub fn execute_low(&self, job: impl FnOnce() + Send + 'static) {
+        if self.workers == 0 {
+            job();
+            return;
+        }
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.closed {
+            drop(st);
+            job();
+            return;
+        }
+        st.low.push_back(LowTask {
+            job: Box::new(job),
+            on_shed: None,
+        });
+        self.shared.cv.notify_one();
+    }
+
+    /// Queues a low-priority `job` with a queue cap (`MAX_QUEUED_THUMBS`). When a rapid
+    /// scroll floods more than `MAX_QUEUED_THUMBS` queued thumbnails, the oldest queued
+    /// tile is evicted and its `on_shed` callback runs immediately so the caller never
+    /// hangs waiting for a response.
+    pub fn execute_low_bounded(
+        &self,
+        job: impl FnOnce() + Send + 'static,
+        on_shed: impl FnOnce() + Send + 'static,
+    ) {
+        if self.workers == 0 {
+            job();
+            return;
+        }
+        let evicted = {
+            let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed {
+                drop(st);
+                on_shed();
+                return;
+            }
+            let ev = if st.low.len() >= MAX_QUEUED_THUMBS {
+                st.low.pop_front().and_then(|old| old.on_shed)
+            } else {
+                None
+            };
+            st.low.push_back(LowTask {
+                job: Box::new(job),
+                on_shed: Some(Box::new(on_shed)),
+            });
+            self.shared.cv.notify_one();
+            ev
+        };
+        if let Some(shed) = evicted {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(shed));
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.closed = true;
+        self.shared.cv.notify_all();
     }
 }
 
@@ -452,12 +588,21 @@ impl WorkerPool {
 static PREVIEW_POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
 
 #[cfg(feature = "desktop")]
+fn send_response(responder: tauri::UriSchemeResponder, r: PreviewResponse) {
+    let mut b = tauri::http::Response::builder().status(r.status);
+    for (k, v) in r.headers {
+        b = b.header(k, v);
+    }
+    responder.respond(b.body(r.body).unwrap_or_default());
+}
+
+#[cfg(feature = "desktop")]
 pub fn handle<R: tauri::Runtime>(
     ctx: tauri::UriSchemeContext<'_, R>,
     request: tauri::http::Request<Vec<u8>>,
     responder: tauri::UriSchemeResponder,
 ) {
-    use tauri::http::{header, Response};
+    use tauri::http::header;
     use tauri::Manager;
 
     let Some(backend) = ctx
@@ -465,12 +610,7 @@ pub fn handle<R: tauri::Runtime>(
         .try_state::<Backend>()
         .map(|s| s.inner().clone())
     else {
-        let r = text(503, "BringItBack is still starting");
-        let mut b = Response::builder().status(r.status);
-        for (k, v) in r.headers {
-            b = b.header(k, v);
-        }
-        responder.respond(b.body(r.body).unwrap_or_default());
+        send_response(responder, text(503, "BringItBack is still starting"));
         return;
     };
     let method = request.method().as_str().to_string();
@@ -480,25 +620,56 @@ pub fn handle<R: tauri::Runtime>(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let is_thumb = method.eq_ignore_ascii_case("GET")
+        && matches!(
+            route(uri.path(), uri.query()),
+            Some(PreviewRoute::Thumb { .. })
+        );
     // Engine reads can be slow on failing drives; never block the protocol thread, and
-    // cap concurrent workers so a burst of grid thumbnails doesn't thrash the disk.
+    // prioritize full `/file/...` previews ahead of grid `/thumb/...` storms.
     let pool = PREVIEW_POOL.get_or_init(|| WorkerPool::new(MAX_CONCURRENT_PREVIEWS, "bib-preview"));
-    pool.execute(move || {
-        let r = serve(
-            &backend,
-            PreviewRequest {
-                method: &method,
-                path: uri.path(),
-                query: uri.query(),
-                range: range.as_deref(),
+    if is_thumb {
+        let responder = std::sync::Arc::new(std::sync::Mutex::new(Some(responder)));
+        let shed_responder = std::sync::Arc::clone(&responder);
+        pool.execute_low_bounded(
+            move || {
+                let r = serve(
+                    &backend,
+                    PreviewRequest {
+                        method: &method,
+                        path: uri.path(),
+                        query: uri.query(),
+                        range: range.as_deref(),
+                    },
+                );
+                if let Some(resp) = responder.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    send_response(resp, r);
+                }
+            },
+            move || {
+                if let Some(resp) = shed_responder
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    send_response(resp, text(503, "Thumbnail queue busy"));
+                }
             },
         );
-        let mut b = Response::builder().status(r.status);
-        for (k, v) in r.headers {
-            b = b.header(k, v);
-        }
-        responder.respond(b.body(r.body).unwrap_or_default());
-    });
+    } else {
+        pool.execute(move || {
+            let r = serve(
+                &backend,
+                PreviewRequest {
+                    method: &method,
+                    path: uri.path(),
+                    query: uri.query(),
+                    range: range.as_deref(),
+                },
+            );
+            send_response(responder, r);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -613,6 +784,49 @@ mod tests {
                 .expect("every queued job runs, even after a panicking one");
         }
         assert!(peak.load(Ordering::SeqCst) <= 3);
+    }
+
+    #[test]
+    fn worker_pool_prioritizes_high_over_low_and_sheds_overflow() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        let pool = WorkerPool::new(MAX_CONCURRENT_PREVIEWS, "test-prio");
+        let (high_tx, high_rx) = mpsc::channel();
+        let (low_tx, low_rx) = mpsc::channel();
+        let shed = Arc::new(AtomicUsize::new(0));
+        let total_low = MAX_QUEUED_THUMBS + 20;
+        for _ in 0..total_low {
+            let tx = low_tx.clone();
+            let shed_tx = low_tx.clone();
+            let shed_c = Arc::clone(&shed);
+            pool.execute_low_bounded(
+                move || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    let _ = tx.send(false);
+                },
+                move || {
+                    shed_c.fetch_add(1, Ordering::Relaxed);
+                    let _ = shed_tx.send(true);
+                },
+            );
+        }
+        let t0 = std::time::Instant::now();
+        pool.execute(move || {
+            let _ = high_tx.send(t0.elapsed());
+        });
+        let high_dt = high_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("high-priority job must run immediately");
+        assert!(
+            high_dt < std::time::Duration::from_millis(100),
+            "high job stalled behind low queue: {high_dt:?}"
+        );
+        for _ in 0..total_low {
+            low_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("every bounded low job must either run or shed");
+        }
+        assert!(shed.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
