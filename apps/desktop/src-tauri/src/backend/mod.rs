@@ -26,8 +26,8 @@ use std::time::{Duration, Instant};
 use bib_engine::{
     deduplicate, deduplicate_session, export_entries, verify_entry_content, ConflictPolicy,
     ContentStatus as EngineContentStatus, DriverRegistry, EngineEvent, EntryDetails, ExportOptions,
-    RecentSessions, RecoveryContext, ScanConfig, ScanSession as EngineSession, ScanStatus, Scanner,
-    SessionEntry, Source, SourceInfo, TargetChoice, UnlockCredentials,
+    RecentSessions, RecoveryContext, RecoveryTarget, ScanConfig, ScanSession as EngineSession,
+    ScanStatus, Scanner, SessionEntry, Source, SourceInfo, TargetChoice, UnlockCredentials,
 };
 use bib_fs::{EntryKind, FilesystemKind as EngineFs, HistoryKind, HistoryPoint as EngineHistory};
 use bib_io::{
@@ -545,6 +545,13 @@ struct View {
     sessions: SessionPool,
     /// Cached volume metadata for this view so page pulls avoid repeated SQLite lookups.
     vol: Mutex<Option<VolumeCtx>>,
+    /// Already-opened unpaced `Source` seeded by `scan_pass`, avoiding redundant partition
+    /// table reads on slow spinning drives when the first preview opens.
+    shared_source: Mutex<Option<Source>>,
+    /// Already-mounted `(Source, Target, MountedFs)` shared between `interactive_conn` and
+    /// `thumb_conn` so the filesystem is mounted at most once per session instead of twice
+    /// in parallel on cold start.
+    shared_target: Mutex<Option<RecoveryTarget>>,
     /// Dedicated recovery context for high-priority interactive requests (`get_preview`,
     /// `/file/...`, `read_hex`) so they never queue behind a slow grid thumbnail read.
     interactive_conn: Mutex<ViewConn>,
@@ -567,9 +574,15 @@ impl View {
             sessions: SessionPool::new(path.clone()),
             path,
             vol: Mutex::new(None),
+            shared_source: Mutex::new(None),
+            shared_target: Mutex::new(None),
             interactive_conn: Mutex::new(ViewConn::Closed),
             thumb_conn: Mutex::new(ViewConn::Closed),
         }
+    }
+
+    fn seed_source(&self, source: Source) {
+        *lock(&self.shared_source) = Some(source);
     }
 
     fn open(
@@ -588,8 +601,17 @@ impl View {
             return Ok(());
         }
         let session = EngineSession::open(&self.path)?;
-        *conn = match open_recovery_ctx(b, session, creds) {
-            Ok(ctx) => ViewConn::Ctx(Box::new(ctx)),
+        let mut shared = lock(&self.shared_target);
+        if let Some(target) = shared.clone() {
+            *conn = ViewConn::Ctx(Box::new(RecoveryContext::from_target(session, target)));
+            return Ok(());
+        }
+        let seeded_source = lock(&self.shared_source).clone();
+        *conn = match open_recovery_ctx_with_source(b, session, seeded_source, creds) {
+            Ok(ctx) => {
+                *shared = Some(ctx.share_target());
+                ViewConn::Ctx(Box::new(ctx))
+            }
             Err(e) => ViewConn::Unavailable(e.to_string()),
         };
         Ok(())
@@ -639,6 +661,8 @@ impl View {
     /// Drops the connections so the next access reopens them (after an unlock).
     fn reset(&self) {
         self.sessions.reset();
+        *lock(&self.shared_target) = None;
+        *lock(&self.shared_source) = None;
         *lock(&self.interactive_conn) = ViewConn::Closed;
         *lock(&self.thumb_conn) = ViewConn::Closed;
     }
@@ -1036,15 +1060,19 @@ fn open_source_inner(inner: &Inner, path: &Path) -> BridgeResult<Source> {
     }
 }
 
-fn open_recovery_ctx(
+fn open_recovery_ctx_with_source(
     inner: &Inner,
     session: EngineSession,
+    seeded_source: Option<Source>,
     creds: Option<&UnlockCredentials>,
 ) -> BridgeResult<RecoveryContext> {
     let meta = session
         .scan_meta()?
         .ok_or_else(|| BridgeError::InvalidInput("The scan session has no scan yet.".into()))?;
-    let source = open_source_inner(inner, Path::new(&meta.source_path))?;
+    let source = match seeded_source {
+        Some(s) if s.len() == meta.source_size => s,
+        _ => open_source_inner(inner, Path::new(&meta.source_path))?,
+    };
     Ok(RecoveryContext::with_source(
         &inner.registry,
         session,
@@ -1882,8 +1910,9 @@ impl Backend {
         // preempt sequential scan sweeps cleanly instead of queuing behind them.
         let gate = self.inner.io_priority.gate(&h.source_path);
         let stop_reads = Arc::clone(stop);
-        let source = self
-            .open_source(&h.source_path)?
+        let raw_source = self.open_source(&h.source_path)?;
+        h.main.seed_source(raw_source.clone());
+        let source = raw_source
             .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop_reads)));
         if stop.load(Ordering::Acquire) {
             return Ok(ScanStatus::Cancelled);

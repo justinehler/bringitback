@@ -69,7 +69,7 @@ pub use export::{
     check_destination, export_entries, ConflictPolicy, ExportIssue, ExportOptions, ExportProgress,
     ExportReport, RecoveredFile, MANIFEST_NAME, REPORT_NAME,
 };
-pub use preview::{EntryReader, RecoveryContext};
+pub use preview::{EntryReader, RecoveryContext, RecoveryTarget};
 pub use recent::{RecentSession, RecentSessions};
 pub use scanner::{
     EngineEvent, ScanConfig, ScanMode, ScanProgress, ScanStatus, ScanSummary, Scanner,

@@ -147,6 +147,7 @@ pub struct SourceInfo {
 }
 
 /// An opened, strictly read-only source (disk image or raw device).
+#[derive(Clone)]
 pub struct Source {
     origin: SourceOrigin,
     /// Physical origins behind a [`SourceOrigin::Provided`] device (RAID members, the

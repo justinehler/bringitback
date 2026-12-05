@@ -84,9 +84,10 @@ impl BlockDevice for SlowHddDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut head = self.head.lock().unwrap_or_else(|p| p.into_inner());
         let seek = head.last_end != offset;
+        let mut delay = Duration::ZERO;
         if seek && !self.seek_delay.is_zero() {
             self.seeks.fetch_add(1, Ordering::Relaxed);
-            std::thread::sleep(self.seek_delay);
+            delay += self.seek_delay;
         }
         let start = usize::try_from(offset).unwrap_or(self.data.len());
         let avail = self.data.len().saturating_sub(start);
@@ -94,10 +95,13 @@ impl BlockDevice for SlowHddDevice {
         if n > 0 && !self.transfer_per_mib.is_zero() {
             let nanos = (self.transfer_per_mib.as_nanos() * (n as u128)) / (1024 * 1024);
             if nanos > 0 {
-                std::thread::sleep(Duration::from_nanos(
-                    u64::try_from(nanos).unwrap_or(u64::MAX),
-                ));
+                delay += Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
             }
+        }
+        // Sleep once per read instead of twice so OS timer coalescing (e.g. macOS VM
+        // runners) doesn't double-penalize every small 4 KiB read.
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
         }
         if n > 0 {
             buf[..n].copy_from_slice(&self.data[start..start + n]);

@@ -20,12 +20,32 @@ pub const MAX_RANGE: usize = 64 << 20;
 /// Largest single [`RecoveryContext::read_hex_block`] (1 MiB).
 pub const MAX_HEX: usize = 1 << 20;
 
+/// Reusable opened source and mounted filesystem shared across multiple
+/// [`RecoveryContext`] handles (each with its own [`ScanSession`] SQLite connection),
+/// avoiding redundant partition discovery and filesystem mounts on slow drives.
+#[derive(Clone)]
+pub struct RecoveryTarget {
+    source: Source,
+    target: Target,
+    fs: Option<Arc<dyn MountedFs>>,
+    fs_error: Option<String>,
+}
+
+impl std::fmt::Debug for RecoveryTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryTarget")
+            .field("source", &self.source)
+            .field("target", &self.target)
+            .finish()
+    }
+}
+
 /// A scan session with its source reopened, ready to preview and export.
 pub struct RecoveryContext {
     session: ScanSession,
     source: Source,
     target: Target,
-    fs: Option<Box<dyn MountedFs>>,
+    fs: Option<Arc<dyn MountedFs>>,
     fs_error: Option<String>,
 }
 
@@ -83,7 +103,7 @@ impl RecoveryContext {
                 describe_target(&meta.target)
             )));
         }
-        let mut fs = None;
+        let mut fs: Option<Arc<dyn MountedFs>> = None;
         let mut fs_error = None;
         if let Some(vol) = session.volume()? {
             // Open the recorded driver directly instead of probing all 9 filesystem
@@ -96,7 +116,7 @@ impl RecoveryContext {
                                 f.unlock(c)?;
                             }
                         }
-                        fs = Some(f);
+                        fs = Some(Arc::from(f));
                     }
                     Err(e) => fs_error = Some(e.to_string()),
                 }
@@ -109,7 +129,7 @@ impl RecoveryContext {
                                     f.unlock(c)?;
                                 }
                             }
-                            fs = Some(f);
+                            fs = Some(Arc::from(f));
                         }
                         Err(e) => fs_error = Some(e),
                     },
@@ -124,6 +144,29 @@ impl RecoveryContext {
             fs,
             fs_error,
         })
+    }
+
+    /// Reuses an already-opened [`RecoveryTarget`] with a fresh [`ScanSession`] connection,
+    /// performing zero disk reads.
+    pub fn from_target(session: ScanSession, shared: RecoveryTarget) -> Self {
+        Self {
+            session,
+            source: shared.source,
+            target: shared.target,
+            fs: shared.fs,
+            fs_error: shared.fs_error,
+        }
+    }
+
+    /// Clones a cheap handle to this context's opened source and mounted filesystem so
+    /// additional [`RecoveryContext`] instances can share it without re-reading the drive.
+    pub fn share_target(&self) -> RecoveryTarget {
+        RecoveryTarget {
+            source: self.source.clone(),
+            target: self.target.clone(),
+            fs: self.fs.clone(),
+            fs_error: self.fs_error.clone(),
+        }
     }
 
     /// The session.
