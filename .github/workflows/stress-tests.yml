@@ -1,0 +1,169 @@
+name: Stress & Scale Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: "Workload scale (standard: ~1-2 GB / 4k-12k files, extreme: ~2-4 GB / 10k-25k files)"
+        type: choice
+        default: standard
+        options:
+          - standard
+          - extreme
+      suite:
+        description: "Which stress suite to run"
+        type: choice
+        default: all
+        options:
+          - all
+          - macos
+          - linux
+          - windows
+          - rust-stress
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-tests-${{ github.ref }}-${{ inputs.suite }}-${{ inputs.scale }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. macOS Real Kernel Matrix (4 parallel jobs)
+  # ---------------------------------------------------------------------------
+  macos-stress:
+    name: "macOS Stress: ${{ matrix.scenario }} (${{ inputs.scale }})"
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'macos' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - macos-apfs-fragmented
+          - macos-apfs-tiny-many
+          - macos-apfs-filevault-and-carve
+          - macos-hfsplus-exfat-fat32
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build bib CLI (release)
+        run: cargo build --release -p bib-cli
+      - name: Run macOS real-FS stress scenario (${{ matrix.scenario }})
+        shell: bash
+        run: |
+          bash scripts/stress-macos.sh \
+            --bib target/release/bib \
+            --scenario "${{ matrix.scenario }}" \
+            --scale "${{ inputs.scale }}"
+
+  # ---------------------------------------------------------------------------
+  # 2. Linux Real Kernel Matrix (5 parallel jobs)
+  # ---------------------------------------------------------------------------
+  linux-stress:
+    name: "Linux Stress: ${{ matrix.scenario }} (${{ inputs.scale }})"
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'linux' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - linux-ext4-fragmented
+          - linux-btrfs-snapshots
+          - linux-xfs-f2fs
+          - linux-ntfs-exfat-fat32
+          - linux-crypto-raid-e01
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install filesystem & storage tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            e2fsprogs btrfs-progs xfsprogs dosfstools exfatprogs ntfs-3g \
+            f2fs-tools cryptsetup mdadm ewf-tools
+      - name: Build bib CLI (release)
+        run: cargo build --release -p bib-cli
+      - name: Run Linux real-FS stress scenario (${{ matrix.scenario }})
+        shell: bash
+        run: |
+          bash scripts/stress-linux.sh \
+            --bib target/release/bib \
+            --scenario "${{ matrix.scenario }}" \
+            --scale "${{ inputs.scale }}"
+
+  # ---------------------------------------------------------------------------
+  # 3. Windows Real Kernel Matrix (3 parallel jobs)
+  # ---------------------------------------------------------------------------
+  windows-stress:
+    name: "Windows Stress: ${{ matrix.scenario }} (${{ inputs.scale }})"
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'windows' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - windows-ntfs-fragmented
+          - windows-ntfs-quickformat-carve
+          - windows-exfat-fat32
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build bib CLI (release)
+        run: cargo build --release -p bib-cli
+      - name: Run Windows real-FS stress scenario (${{ matrix.scenario }})
+        shell: pwsh
+        run: |
+          .\scripts\stress-windows.ps1 `
+            -BibPath target\release\bib.exe `
+            -Scenario "${{ matrix.scenario }}" `
+            -Scale "${{ inputs.scale }}"
+
+  # ---------------------------------------------------------------------------
+  # 4. Cross-OS Rust Stress Suites (3 parallel jobs)
+  # ---------------------------------------------------------------------------
+  rust-stress:
+    name: "Rust Stress Suites (${{ matrix.os }}, ${{ inputs.scale }})"
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'rust-stress' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run bib-engine drive_stress (if present)
+        shell: bash
+        env:
+          BIB_STRESS_SCALE: ${{ inputs.scale }}
+        run: |
+          if [[ -f crates/bib-engine/tests/drive_stress.rs ]]; then
+            cargo test --release -p bib-engine --test drive_stress -- --nocapture
+          else
+            echo "crates/bib-engine/tests/drive_stress.rs not present on this branch; skipping."
+          fi
+      - name: Run desktop chaos_stress (if present)
+        shell: bash
+        env:
+          BIB_STRESS_SCALE: ${{ inputs.scale }}
+        run: |
+          if [[ -f apps/desktop/src-tauri/tests/chaos_stress.rs ]]; then
+            cargo test --release --manifest-path apps/desktop/src-tauri/Cargo.toml --no-default-features --test chaos_stress -- --nocapture
+          else
+            echo "apps/desktop/src-tauri/tests/chaos_stress.rs not present on this branch; skipping."
+          fi
