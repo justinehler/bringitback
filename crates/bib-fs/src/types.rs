@@ -51,6 +51,14 @@ pub enum FilesystemKind {
     Iso9660,
     /// UFS1 / UFS2 (BSD Fast File System).
     Ufs,
+    /// Classic HFS (Mac OS Standard, pre-HFS+).
+    Hfs,
+    /// bcachefs.
+    Bcachefs,
+    /// ReiserFS v3 (3.5 and 3.6 formats).
+    ReiserFs,
+    /// IBM JFS / Linux JFS.
+    Jfs,
     /// No recognized filesystem: raw bytes (signature carving only).
     #[default]
     Raw,
@@ -77,6 +85,10 @@ impl FilesystemKind {
         FilesystemKind::Udf,
         FilesystemKind::Iso9660,
         FilesystemKind::Ufs,
+        FilesystemKind::Hfs,
+        FilesystemKind::Bcachefs,
+        FilesystemKind::ReiserFs,
+        FilesystemKind::Jfs,
         FilesystemKind::Raw,
     ];
 
@@ -101,6 +113,10 @@ impl FilesystemKind {
             FilesystemKind::Udf => "udf",
             FilesystemKind::Iso9660 => "iso9660",
             FilesystemKind::Ufs => "ufs",
+            FilesystemKind::Hfs => "hfs",
+            FilesystemKind::Bcachefs => "bcachefs",
+            FilesystemKind::ReiserFs => "reiserfs",
+            FilesystemKind::Jfs => "jfs",
             FilesystemKind::Raw => "raw",
         }
     }
@@ -126,6 +142,10 @@ impl FilesystemKind {
             FilesystemKind::Udf => "UDF",
             FilesystemKind::Iso9660 => "ISO 9660",
             FilesystemKind::Ufs => "UFS",
+            FilesystemKind::Hfs => "HFS",
+            FilesystemKind::Bcachefs => "bcachefs",
+            FilesystemKind::ReiserFs => "ReiserFS",
+            FilesystemKind::Jfs => "JFS",
             FilesystemKind::Raw => "Raw",
         }
     }
@@ -535,5 +555,9 @@ mod tests {
         }
         assert_eq!(FilesystemKind::ReFS.as_str(), "refs");
         assert_eq!(FilesystemKind::Iso9660.to_string(), "ISO 9660");
+        assert_eq!(FilesystemKind::ReiserFs.as_str(), "reiserfs");
+        assert_eq!(FilesystemKind::Bcachefs.as_str(), "bcachefs");
+        assert_eq!(FilesystemKind::Jfs.to_string(), "JFS");
+        assert_eq!(FilesystemKind::Hfs.to_string(), "HFS");
     }
 }

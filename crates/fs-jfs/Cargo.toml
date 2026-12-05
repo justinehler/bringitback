@@ -1,0 +1,20 @@
+[package]
+name = "fs-jfs"
+description = "Read-only, corruption-tolerant IBM JFS / Linux JFS recovery driver for BringItBack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bib-io.workspace = true
+bib-fs.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+miniz_oxide.workspace = true

@@ -96,6 +96,9 @@ pub fn default_registry() -> DriverRegistry {
         .with(Arc::new(fs_f2fs::F2fsDriver::new()))
         .with(Arc::new(fs_udf::UdfDriver::new()))
         .with(Arc::new(fs_ufs::UfsDriver::new()))
+        .with(Arc::new(fs_bcachefs::BcachefsDriver::new()))
+        .with(Arc::new(fs_reiserfs::ReiserDriver::new()))
+        .with(Arc::new(fs_jfs::JfsDriver::new()))
 }
 
 #[cfg(test)]
@@ -111,6 +114,9 @@ mod registry_tests {
             FilesystemKind::Udf,
             FilesystemKind::Iso9660,
             FilesystemKind::Ufs,
+            FilesystemKind::Bcachefs,
+            FilesystemKind::ReiserFs,
+            FilesystemKind::Jfs,
         ] {
             assert!(reg.driver_for(kind).is_some(), "{kind:?}");
         }

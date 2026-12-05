@@ -308,13 +308,16 @@ dependencies = [
  "bib-io",
  "bib-partitions",
  "fs-apfs",
+ "fs-bcachefs",
  "fs-btrfs",
  "fs-ext",
  "fs-f2fs",
  "fs-fat",
  "fs-hfsplus",
+ "fs-jfs",
  "fs-ntfs",
  "fs-refs",
+ "fs-reiserfs",
  "fs-udf",
  "fs-ufs",
  "fs-xfs",
@@ -1297,6 +1300,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-bcachefs"
+version = "0.0.7"
+dependencies = [
+ "bib-fs",
+ "bib-io",
+ "miniz_oxide 0.8.9",
+ "ruzstd",
+ "serde_json",
+]
+
+[[package]]
 name = "fs-btrfs"
 version = "0.0.7"
 dependencies = [
@@ -1347,6 +1361,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-jfs"
+version = "0.0.7"
+dependencies = [
+ "bib-fs",
+ "bib-io",
+ "serde_json",
+]
+
+[[package]]
 name = "fs-ntfs"
 version = "0.0.7"
 dependencies = [
@@ -1357,6 +1380,15 @@ dependencies = [
 
 [[package]]
 name = "fs-refs"
+version = "0.0.7"
+dependencies = [
+ "bib-fs",
+ "bib-io",
+ "serde_json",
+]
+
+[[package]]
+name = "fs-reiserfs"
 version = "0.0.7"
 dependencies = [
  "bib-fs",

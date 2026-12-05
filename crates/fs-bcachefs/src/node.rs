@@ -1,0 +1,205 @@
+//! Btree nodes (`struct btree_node`): header, key format and the bsets written into
+//! the node over time.
+//!
+//! The first bset follows the 136-byte header; each later one is a
+//! `btree_node_entry` (16-byte checksum + bset) starting at the next block boundary.
+//! Every bset of a node carries the node's sequence number; a bset with another
+//! sequence number, a bad checksum or no room ends the node (stale or torn writes).
+
+use crate::bkey::{keys, Bpos, Format, KeyVal};
+use crate::bytes::{le16, le32, le64};
+use crate::csum;
+
+/// Size of the node header before the first bset.
+pub const HEADER: usize = 136;
+/// Size of a bset header.
+pub const BSET_HEADER: usize = 24;
+
+/// One bset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bset {
+    /// First key byte within the node.
+    pub start: usize,
+    /// End of the keys.
+    pub end: usize,
+    /// Journal sequence of its newest key.
+    pub journal_seq: u64,
+    /// Checksum verified (`None`: not verifiable).
+    pub csum_ok: Option<bool>,
+}
+
+/// A parsed btree node.
+#[derive(Debug, Clone)]
+pub struct Node {
+    /// Byte offset on the device.
+    pub offset: u64,
+    /// Btree id.
+    pub btree_id: u32,
+    /// Level (0 = leaf).
+    pub level: u8,
+    /// Node sequence number (shared by its bsets).
+    pub seq: u64,
+    /// Smallest key.
+    pub min_key: Bpos,
+    /// Largest key.
+    pub max_key: Bpos,
+    /// Key format.
+    pub format: Format,
+    /// Bsets, oldest first.
+    pub bsets: Vec<Bset>,
+    /// The node image.
+    pub data: Vec<u8>,
+}
+
+/// Btree ids.
+pub mod id {
+    /// Extents.
+    pub const EXTENTS: u32 = 0;
+    /// Inodes.
+    pub const INODES: u32 = 1;
+    /// Directory entries.
+    pub const DIRENTS: u32 = 2;
+    /// Extended attributes.
+    pub const XATTRS: u32 = 3;
+    /// Subvolumes.
+    pub const SUBVOLUMES: u32 = 8;
+    /// Snapshots.
+    pub const SNAPSHOTS: u32 = 9;
+
+    /// Display name.
+    pub fn name(i: u32) -> &'static str {
+        match i {
+            0 => "extents",
+            1 => "inodes",
+            2 => "dirents",
+            3 => "xattrs",
+            4 => "alloc",
+            5 => "quotas",
+            6 => "stripes",
+            7 => "reflink",
+            8 => "subvolumes",
+            9 => "snapshots",
+            10 => "lru",
+            11 => "freespace",
+            12 => "need_discard",
+            13 => "backpointers",
+            14 => "bucket_gens",
+            15 => "snapshot_trees",
+            16 => "deleted_inodes",
+            17 => "logged_ops",
+            18 => "rebalance_work",
+            19 => "subvolume_children",
+            20 => "accounting",
+            _ => "unknown",
+        }
+    }
+}
+
+fn round_up(x: usize, to: usize) -> Option<usize> {
+    let to = to.max(1);
+    x.checked_add(to - 1).map(|v| v / to * to)
+}
+
+/// Whether `b` starts with a btree node header carrying `magic`.
+pub fn has_magic(b: &[u8], magic: u64) -> bool {
+    b.len() >= 24 && le64(b, 16) == magic
+}
+
+/// Parses the node image `b` read from byte `offset`; `block` is the filesystem
+/// block size in bytes.
+pub fn parse_node(b: Vec<u8>, offset: u64, magic: u64, block: usize) -> Option<Node> {
+    if !has_magic(&b, magic) || b.len() < HEADER + BSET_HEADER {
+        return None;
+    }
+    let flags = le64(&b, 24);
+    let btree_id = (flags & 0xF) as u32 | ((((flags >> 9) & 0xFFFF) as u32) << 4);
+    let level = ((flags >> 4) & 0xF) as u8;
+    let format = Format::parse(&b, 80);
+    if !format.is_valid() {
+        return None;
+    }
+    let seq = le64(&b, HEADER);
+    let mut bsets = Vec::new();
+    // First bset.
+    let first_flags = le32(&b, HEADER + 16);
+    if first_flags & (1 << 4) != 0 {
+        // Big-endian bsets are not supported.
+        return None;
+    }
+    let u64s = usize::from(le16(&b, HEADER + 22));
+    let end = HEADER + BSET_HEADER + u64s * 8;
+    if end > b.len() {
+        return None;
+    }
+    let ty = (first_flags & 0xF) as u8;
+    let csum_ok = csum::verify(
+        ty,
+        b.get(16..end).unwrap_or_default(),
+        le64(&b, 0),
+        le64(&b, 8),
+    );
+    bsets.push(Bset {
+        start: HEADER + BSET_HEADER,
+        end,
+        journal_seq: le64(&b, HEADER + 8),
+        csum_ok,
+    });
+    let mut off = round_up(end, block)?;
+    while off + 16 + BSET_HEADER <= b.len() && bsets.len() < 1024 {
+        let bs = off + 16;
+        if le64(&b, bs) != seq {
+            break;
+        }
+        let fl = le32(&b, bs + 16);
+        let n = usize::from(le16(&b, bs + 22));
+        let e = bs + BSET_HEADER + n * 8;
+        if e > b.len() || fl & (1 << 4) != 0 {
+            break;
+        }
+        let ok = csum::verify(
+            (fl & 0xF) as u8,
+            b.get(bs..e).unwrap_or_default(),
+            le64(&b, off),
+            le64(&b, off + 8),
+        );
+        if ok == Some(false) {
+            break;
+        }
+        bsets.push(Bset {
+            start: bs + BSET_HEADER,
+            end: e,
+            journal_seq: le64(&b, bs + 8),
+            csum_ok: ok,
+        });
+        off = round_up(e, block)?;
+    }
+    Some(Node {
+        offset,
+        btree_id,
+        level,
+        seq,
+        min_key: Bpos::parse(&b, 32),
+        max_key: Bpos::parse(&b, 52),
+        format,
+        bsets,
+        data: b,
+    })
+}
+
+impl Node {
+    /// The keys of bset `i`.
+    pub fn bset_keys(&self, i: usize) -> Vec<KeyVal<'_>> {
+        match self.bsets.get(i) {
+            Some(s) => keys(
+                self.data.get(s.start..s.end).unwrap_or_default(),
+                &self.format,
+            ),
+            None => Vec::new(),
+        }
+    }
+
+    /// `true` when the first bset's checksum failed.
+    pub fn first_csum_bad(&self) -> bool {
+        self.bsets.first().is_some_and(|s| s.csum_ok == Some(false))
+    }
+}
