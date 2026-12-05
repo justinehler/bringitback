@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-testgen"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -123,7 +123,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bib-carver"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-io",
  "image",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "bib-cli"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aes",
  "apfs-testgen",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "bib-crypto"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aes",
  "argon2",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "bib-engine"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aes",
  "apfs-testgen",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "bib-fs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-io",
  "serde",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "bib-io"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "lzfse_rust",
  "miniz_oxide 0.8.9",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "bib-partitions"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-io",
  "serde",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "bib-raid"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-io",
  "plist",
@@ -526,7 +526,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "fs-apfs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aes",
  "bib-fs",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "fs-bcachefs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "fs-btrfs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "fs-ext"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "fs-f2fs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "fs-fat"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "fs-hfsplus"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "fs-jfs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "fs-ntfs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "fs-refs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "fs-reiserfs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "fs-udf"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "fs-ufs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "fs-xfs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "fs-zfs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bib-fs",
  "bib-io",
