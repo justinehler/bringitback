@@ -1,0 +1,17 @@
+[package]
+name = "fs-reiserfs"
+description = "Read-only, corruption-tolerant ReiserFS v3 (3.5 / 3.6) recovery driver for BringItBack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bib-io.workspace = true
+bib-fs.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

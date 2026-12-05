@@ -1,0 +1,19 @@
+[package]
+name = "fs-bcachefs"
+description = "Read-only, corruption-tolerant bcachefs recovery driver for BringItBack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bib-io.workspace = true
+bib-fs.workspace = true
+miniz_oxide.workspace = true
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -70,6 +70,10 @@ pub fn fs_kind(k: EngineFs) -> FilesystemKind {
         EngineFs::Udf => FilesystemKind::Udf,
         EngineFs::Iso9660 => FilesystemKind::Iso9660,
         EngineFs::Ufs => FilesystemKind::Ufs,
+        EngineFs::Hfs => FilesystemKind::Hfs,
+        EngineFs::Bcachefs => FilesystemKind::Bcachefs,
+        EngineFs::ReiserFs => FilesystemKind::Reiserfs,
+        EngineFs::Jfs => FilesystemKind::Jfs,
         _ => FilesystemKind::Unknown,
     }
 }
@@ -91,6 +95,10 @@ pub fn fs_name(k: FilesystemKind) -> &'static str {
         FilesystemKind::Udf => "UDF",
         FilesystemKind::Iso9660 => "ISO 9660",
         FilesystemKind::Ufs => "UFS",
+        FilesystemKind::Hfs => "HFS",
+        FilesystemKind::Bcachefs => "bcachefs",
+        FilesystemKind::Reiserfs => "ReiserFS",
+        FilesystemKind::Jfs => "JFS",
         FilesystemKind::Unknown => "Unknown",
     }
 }
@@ -126,6 +134,10 @@ pub fn fs_from_hint(hint: &str) -> FilesystemKind {
         "udf" => FilesystemKind::Udf,
         "iso9660" | "iso 9660" | "iso" => FilesystemKind::Iso9660,
         "ufs" | "ufs1" | "ufs2" | "ffs" => FilesystemKind::Ufs,
+        "hfs classic" | "hfs standard" | "mac os standard" | "hfs-standard" => FilesystemKind::Hfs,
+        "bcachefs" => FilesystemKind::Bcachefs,
+        "reiserfs" | "reiser" | "reiserfs3" => FilesystemKind::Reiserfs,
+        "jfs" | "jfs2" => FilesystemKind::Jfs,
         _ => fs_from_os_name(&h),
     }
 }
@@ -133,7 +145,13 @@ pub fn fs_from_hint(hint: &str) -> FilesystemKind {
 /// Filesystem named by an operating system (`lsblk` FSTYPE, `diskutil` content, ...).
 pub fn fs_from_os_name(name: &str) -> FilesystemKind {
     let n = name.to_ascii_lowercase();
-    if n.contains("apfs") {
+    if n.contains("bcachefs") {
+        FilesystemKind::Bcachefs
+    } else if n.contains("reiserfs") {
+        FilesystemKind::Reiserfs
+    } else if n == "jfs" || n == "jfs2" {
+        FilesystemKind::Jfs
+    } else if n.contains("apfs") {
         FilesystemKind::Apfs
     } else if n.contains("hfs") || n.contains("apple_journaled") {
         FilesystemKind::Hfsplus

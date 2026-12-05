@@ -24,6 +24,10 @@ pub enum FilesystemKind {
     Udf,
     Iso9660,
     Ufs,
+    Hfs,
+    Bcachefs,
+    Reiserfs,
+    Jfs,
     Unknown,
 }
 

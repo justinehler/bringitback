@@ -25,6 +25,9 @@ fs-refs.workspace = true
 fs-f2fs.workspace = true
 fs-udf.workspace = true
 fs-ufs.workspace = true
+fs-bcachefs.workspace = true
+fs-reiserfs.workspace = true
+fs-jfs.workspace = true
 plist = { version = "1.7", default-features = false }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true

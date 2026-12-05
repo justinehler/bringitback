@@ -3,7 +3,7 @@
 //! **The locked contract between BringItBack's filesystem drivers and its engine.**
 //!
 //! Every filesystem (APFS, FAT, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, ZFS, ReFS, F2FS,
-//! UDF, ISO 9660, UFS) is implemented as a [`FilesystemDriver`] in its own crate and
+//! UDF, ISO 9660, UFS, HFS, bcachefs, ReiserFS, JFS) is implemented as a [`FilesystemDriver`] in its own crate and
 //! registered in a [`DriverRegistry`].
 //! The engine:
 //!
