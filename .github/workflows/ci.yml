@@ -72,10 +72,11 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
-      - name: Install & Build
+      - name: Install, Test & Build
         working-directory: apps/desktop
         run: |
           pnpm install --frozen-lockfile
+          pnpm run test
           pnpm run build
 
   msrv:
