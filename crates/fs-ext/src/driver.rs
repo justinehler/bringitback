@@ -36,9 +36,9 @@
 use std::sync::{Arc, Mutex};
 
 use bib_fs::{
-    read_from_extents, AllocationBitmap, BibFsError, EncryptionInfo, EntryKind, FilesystemDriver,
-    FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult,
-    ScanEvent, ScanMode, ScanOptions, UnlockCredentials,
+    read_from_extents, AllocationBitmap, BibFsError, BlockSweep, EncryptionInfo, EntryKind,
+    FilesystemDriver, FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs,
+    ProbeConfidence, ProbeResult, ScanEvent, ScanMode, ScanOptions, UnlockCredentials,
 };
 use bib_io::BlockDevice;
 use serde_json::json;
@@ -256,6 +256,80 @@ struct ExtMounted {
 }
 
 impl ExtMounted {
+    /// [`MountedFs::scan`] and [`MountedFs::scan_with_sweep`]: a deep scan of the
+    /// current state hunts free blocks inside `sweep` when one is offered.
+    fn scan_inner(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: Option<&mut dyn BlockSweep>,
+    ) -> Result<(), BibFsError> {
+        let mut em = Emitter::new(emit);
+        let cancelled = || opts.is_cancelled();
+        match opts.history_id.as_deref() {
+            None => {
+                for w in self.fs.warnings() {
+                    em.warn(w.clone());
+                }
+                if !self.foreign.is_empty() {
+                    em.warn(format!(
+                        "{} backup superblock(s) describe an earlier filesystem; scan their \
+                         history points to recover it",
+                        self.foreign.len()
+                    ));
+                }
+                let journal = if opts.mode != ScanMode::FastOnly && self.has_journal() {
+                    em.phase("journal");
+                    match self.journal(&cancelled) {
+                        Ok(j) => {
+                            for w in &j.warnings {
+                                em.warn(format!("journal: {w}"));
+                            }
+                            Some(j)
+                        }
+                        Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
+                        Err(e) => {
+                            em.warn(format!("journal unavailable: {e}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if opts.mode != ScanMode::FastOnly {
+                    em.event(ScanEvent::HistoryPoints(self.history_points()?));
+                }
+                scan::scan_current(&self.fs, opts, &mut em, journal.as_deref(), sweep)
+            }
+            Some(h) => {
+                if let Some(tid) = h
+                    .strip_prefix(JOURNAL_PREFIX)
+                    .and_then(|t| t.parse::<u32>().ok())
+                {
+                    let j = self.journal(&cancelled)?;
+                    if !j.transactions.get(&tid).is_some_and(|t| t.committed) {
+                        return Err(BibFsError::NotFound(format!("history point {h:?}")));
+                    }
+                    return scan::scan_journal_state(&self.fs, opts, &mut em, &j, tid);
+                }
+                if let Some(off) = h
+                    .strip_prefix(SUPERBLOCK_PREFIX)
+                    .and_then(|t| t.parse::<u64>().ok())
+                {
+                    let (index, (sb, src)) = self
+                        .foreign
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (_, s))| s.offset() == off)
+                        .ok_or_else(|| BibFsError::NotFound(format!("history point {h:?}")))?;
+                    let earlier = ExtFs::open_with(Arc::clone(self.fs.device()), sb.clone(), *src)?;
+                    return scan::scan_foreign(&self.fs, &earlier, index, opts, &mut em);
+                }
+                Err(BibFsError::NotFound(format!("history point {h:?}")))
+            }
+        }
+    }
+
     fn has_journal(&self) -> bool {
         let sb = self.fs.superblock();
         sb.has_compat(compat::HAS_JOURNAL) && sb.journal_inum != 0
@@ -347,70 +421,19 @@ impl MountedFs for ExtMounted {
     }
 
     fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
-        let mut em = Emitter::new(emit);
-        let cancelled = || opts.is_cancelled();
-        match opts.history_id.as_deref() {
-            None => {
-                for w in self.fs.warnings() {
-                    em.warn(w.clone());
-                }
-                if !self.foreign.is_empty() {
-                    em.warn(format!(
-                        "{} backup superblock(s) describe an earlier filesystem; scan their \
-                         history points to recover it",
-                        self.foreign.len()
-                    ));
-                }
-                let journal = if opts.mode != ScanMode::FastOnly && self.has_journal() {
-                    em.phase("journal");
-                    match self.journal(&cancelled) {
-                        Ok(j) => {
-                            for w in &j.warnings {
-                                em.warn(format!("journal: {w}"));
-                            }
-                            Some(j)
-                        }
-                        Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
-                        Err(e) => {
-                            em.warn(format!("journal unavailable: {e}"));
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                if opts.mode != ScanMode::FastOnly {
-                    em.event(ScanEvent::HistoryPoints(self.history_points()?));
-                }
-                scan::scan_current(&self.fs, opts, &mut em, journal.as_deref())
-            }
-            Some(h) => {
-                if let Some(tid) = h
-                    .strip_prefix(JOURNAL_PREFIX)
-                    .and_then(|t| t.parse::<u32>().ok())
-                {
-                    let j = self.journal(&cancelled)?;
-                    if !j.transactions.get(&tid).is_some_and(|t| t.committed) {
-                        return Err(BibFsError::NotFound(format!("history point {h:?}")));
-                    }
-                    return scan::scan_journal_state(&self.fs, opts, &mut em, &j, tid);
-                }
-                if let Some(off) = h
-                    .strip_prefix(SUPERBLOCK_PREFIX)
-                    .and_then(|t| t.parse::<u64>().ok())
-                {
-                    let (index, (sb, src)) = self
-                        .foreign
-                        .iter()
-                        .enumerate()
-                        .find(|(_, (_, s))| s.offset() == off)
-                        .ok_or_else(|| BibFsError::NotFound(format!("history point {h:?}")))?;
-                    let earlier = ExtFs::open_with(Arc::clone(self.fs.device()), sb.clone(), *src)?;
-                    return scan::scan_foreign(&self.fs, &earlier, index, opts, &mut em);
-                }
-                Err(BibFsError::NotFound(format!("history point {h:?}")))
-            }
+        self.scan_inner(opts, emit, None)
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        if opts.mode == ScanMode::FastOnly || opts.history_id.is_some() {
+            return self.scan(opts, emit);
         }
+        self.scan_inner(opts, emit, Some(sweep))
     }
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
