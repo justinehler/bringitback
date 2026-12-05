@@ -2,10 +2,14 @@
 //! rebuilding the directory tree.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bib_fs::{
-    score_extents, BibFsError, BlockBitmap, EntryKind, EntrySource, FsEntry, RecoveryHealth,
-    ScanEvent, ScanMode, ScanOptions, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
+    score_extents, BibFsError, BlockBitmap, BlockSweep, EntryKind, EntrySource, FsEntry,
+    RecoveryHealth, ScanEvent, ScanMode, ScanOptions, SweepObserver, DEFAULT_BATCH_SIZE,
+    ORPHAN_DIR,
 };
 use serde_json::{json, Map, Value};
 
@@ -81,6 +85,7 @@ pub(crate) fn scan(
     fs: &NtfsMounted,
     opts: &ScanOptions,
     emit: &mut dyn FnMut(ScanEvent),
+    sweep: Option<&mut dyn BlockSweep>,
 ) -> Result<()> {
     opts.check_cancelled()?;
     let journal_view = match opts.history_id.as_deref() {
@@ -135,14 +140,8 @@ pub(crate) fn scan(
         ));
     }
 
-    let sweep = if opts.mode != ScanMode::FastOnly && !journal_view {
-        em.phase("orphan sweep");
-        sweep_records(fs, &cat, opts, &mut em)?
-    } else {
-        Vec::new()
-    };
-
     opts.check_cancelled()?;
+    // The tree the MFT describes (live and deleted records) goes out before any sweep.
     em.phase("tree");
     let ctx = TreeContext {
         fs,
@@ -151,8 +150,28 @@ pub(crate) fn scan(
         include_live: opts.include_live,
         journal_view,
     };
-    let entries = build_tree(&ctx, &cat, &sweep);
+    let mut sent = Sent::default();
+    let entries = build_tree(&ctx, &cat, &[], &mut |_, _, _| true);
+    sent.record(&entries);
     em.entries(entries, opts)?;
+
+    if opts.mode != ScanMode::FastOnly && !journal_view {
+        em.phase("orphan sweep");
+        let mut hunt = RecordHunt::new(fs, &cat, &ctx, &mut em, opts, sent);
+        let outcome = match sweep {
+            Some(s) => match s.run(&mut hunt) {
+                Ok(r) if r.complete => Ok(()),
+                Ok(_) => Err(BibFsError::Cancelled),
+                Err(e) => Err(e),
+            },
+            None => hunt.read_device(),
+        };
+        // A stopped sweep still places what it found (the bytes already swept are not
+        // read again when the scan resumes).
+        hunt.flush(true);
+        hunt.summary();
+        outcome?;
+    }
     let found = em.found;
     em.progress("tree", found, found);
     Ok(())
@@ -270,68 +289,136 @@ fn catalog_mft(fs: &NtfsMounted, opts: &ScanOptions, em: &mut Emitter<'_>) -> Re
 /// Record number used for sweep records whose header does not carry one.
 const NO_RECORD: u64 = u64::MAX;
 
-/// Sweeps the whole device for valid `FILE` records outside the mounted MFT.
-fn sweep_records(
-    fs: &NtfsMounted,
-    cat: &Catalog,
-    opts: &ScanOptions,
-    em: &mut Emitter<'_>,
-) -> Result<Vec<FileInfo>> {
-    let dev = fs.dev.as_ref();
-    let rs = fs.boot.mft_record_size as usize;
-    let cs = u64::from(fs.boot.cluster_size);
-    let mut excluded: Vec<(u64, u64)> = fs
-        .mft
-        .physical_ranges()
-        .into_iter()
-        .map(|(o, l)| (o, o.saturating_add(l)))
-        .collect();
-    if let Some(mirr) = fs.boot.cluster_offset(fs.boot.mftmirr_lcn) {
-        excluded.push((mirr, mirr.saturating_add(cs.max(4 * rs as u64))));
-    }
-    excluded.sort_unstable();
-    // Merge overlaps so a binary search finds the one range covering an offset.
-    let mut merged_ranges: Vec<(u64, u64)> = Vec::with_capacity(excluded.len());
-    for (s0, e0) in excluded {
-        match merged_ranges.last_mut() {
-            Some(last) if s0 <= last.1 => last.1 = last.1.max(e0),
-            _ => merged_ranges.push((s0, e0)),
+/// First mid-sweep flush after this many new records.
+const FIRST_FLUSH_RECORDS: usize = 8;
+/// Later flushes after this many new records (or a quarter of those found, whichever
+/// is larger, so re-placing stays near `O(n log n)` overall).
+const SUBSEQUENT_FLUSH_RECORDS: usize = 2_048;
+/// Time after which new records are flushed before the first flush.
+const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Time after which new records are flushed later on.
+const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Placement signature of every entry sent so far, so a flush only sends entries that
+/// are new or whose place improved (the engine upgrades orphans in place).
+#[derive(Debug, Default)]
+struct Sent {
+    sigs: HashMap<u64, u64>,
+}
+
+fn place_sig(path: &str, parent: Option<u64>) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    path.hash(&mut h);
+    parent.hash(&mut h);
+    h.finish()
+}
+
+impl Sent {
+    fn record(&mut self, entries: &[FsEntry]) {
+        for e in entries {
+            self.sigs.insert(e.id, place_sig(&e.path, e.parent_id));
         }
     }
-    let excluded = merged_ranges;
-    let is_excluded = |o: u64| {
-        let i = excluded.partition_point(|&(s, _)| s <= o);
-        i > 0 && excluded.get(i - 1).is_some_and(|&(_, e)| o < e)
-    };
-    let end = dev.len();
-    let mut found: Vec<(u64, MftRecord)> = Vec::new();
-    let mut buf = vec![0u8; SWEEP_CHUNK_BYTES];
-    let mut read_errors = 0usize;
-    let mut off = 0u64;
-    while off < end {
-        opts.check_cancelled()?;
-        let n = usize::try_from((end - off).min(SWEEP_CHUNK_BYTES as u64)).unwrap_or(0);
-        let Some(chunk) = buf.get_mut(..n) else {
-            break;
-        };
-        if let Err(e) = dev.read_exact_at(off, chunk) {
-            read_errors += 1;
-            if read_errors <= WARN_SAMPLES {
-                em.warn(format!("sweep: {n} bytes at {off} unreadable: {e}"));
+
+    fn is_current(&self, id: u64, path: &str, parent: Option<u64>) -> bool {
+        self.sigs.get(&id) == Some(&place_sig(path, parent))
+    }
+}
+
+/// Finds `FILE` records outside the mounted MFT in the chunks of a sweep (the engine's
+/// fused sweep, or [`RecordHunt::read_device`]) and streams the hierarchies they
+/// rebuild in incremental flushes, re-sending orphans whose parent turned up later.
+struct RecordHunt<'a, 'e> {
+    fs: &'a NtfsMounted,
+    cat: &'a Catalog,
+    ctx: &'a TreeContext<'a>,
+    em: &'a mut Emitter<'e>,
+    opts: &'a ScanOptions,
+    sent: Sent,
+    excluded: Vec<(u64, u64)>,
+    record_size: usize,
+    found: Vec<(u64, MftRecord)>,
+    /// Merged base records by device offset, with the extension count they had.
+    merged: HashMap<u64, (usize, FileInfo)>,
+    new_records: usize,
+    flushes: u32,
+    last_flush: Instant,
+    read_errors: usize,
+    capped: bool,
+}
+
+impl<'a, 'e> RecordHunt<'a, 'e> {
+    fn new(
+        fs: &'a NtfsMounted,
+        cat: &'a Catalog,
+        ctx: &'a TreeContext<'a>,
+        em: &'a mut Emitter<'e>,
+        opts: &'a ScanOptions,
+        sent: Sent,
+    ) -> Self {
+        let rs = fs.boot.mft_record_size as usize;
+        let cs = u64::from(fs.boot.cluster_size);
+        let mut excluded: Vec<(u64, u64)> = fs
+            .mft
+            .physical_ranges()
+            .into_iter()
+            .map(|(o, l)| (o, o.saturating_add(l)))
+            .collect();
+        if let Some(mirr) = fs.boot.cluster_offset(fs.boot.mftmirr_lcn) {
+            excluded.push((mirr, mirr.saturating_add(cs.max(4 * rs as u64))));
+        }
+        excluded.sort_unstable();
+        // Merge overlaps so a binary search finds the one range covering an offset.
+        let mut merged_ranges: Vec<(u64, u64)> = Vec::with_capacity(excluded.len());
+        for (s0, e0) in excluded {
+            match merged_ranges.last_mut() {
+                Some(last) if s0 <= last.1 => last.1 = last.1.max(e0),
+                _ => merged_ranges.push((s0, e0)),
             }
-            off += n as u64;
-            continue;
         }
-        let chunk: &[u8] = chunk;
-        let mut i = 0usize;
+        Self {
+            fs,
+            cat,
+            ctx,
+            em,
+            opts,
+            sent,
+            excluded: merged_ranges,
+            record_size: rs,
+            found: Vec::new(),
+            merged: HashMap::new(),
+            new_records: 0,
+            flushes: 0,
+            last_flush: Instant::now(),
+            read_errors: 0,
+            capped: false,
+        }
+    }
+
+    fn is_excluded(&self, o: u64) -> bool {
+        let i = self.excluded.partition_point(|&(s, _)| s <= o);
+        i > 0 && self.excluded.get(i - 1).is_some_and(|&(_, e)| o < e)
+    }
+
+    /// Inspects one chunk at every 512-byte step.
+    fn inspect(&mut self, off: u64, chunk: &[u8]) {
+        let rs = self.record_size;
+        let n = chunk.len();
+        let rem = off % SWEEP_STEP as u64;
+        let mut i = if rem == 0 {
+            0
+        } else {
+            (SWEEP_STEP as u64 - rem) as usize
+        };
         while i + 4 <= n {
-            if chunk.get(i..i + 4) == Some(&FILE_MAGIC[..]) && !is_excluded(off + i as u64) {
+            if chunk.get(i..i + 4) == Some(&FILE_MAGIC[..]) && !self.is_excluded(off + i as u64) {
                 let phys = off + i as u64;
                 let mut rbuf = match chunk.get(i..i + rs) {
                     Some(r) => r.to_vec(),
                     None => {
+                        // A record straddling the chunk end: read it whole.
                         let mut r = vec![0u8; rs];
-                        if dev.read_exact_at(phys, &mut r).is_err() {
+                        if self.fs.dev.read_exact_at(phys, &mut r).is_err() {
                             i += SWEEP_STEP;
                             continue;
                         }
@@ -339,27 +426,127 @@ fn sweep_records(
                     }
                 };
                 if let Ok(r) = MftRecord::parse(&mut rbuf, ParseOptions::STRICT_LEAN) {
-                    if found.len() < MAX_SWEEP_RECORDS {
-                        found.push((phys, r));
+                    if self.found.len() < MAX_SWEEP_RECORDS {
+                        self.found.push((phys, r));
+                        self.new_records += 1;
+                    } else {
+                        self.capped = true;
                     }
                 }
             }
             i += SWEEP_STEP;
         }
-        off += n as u64;
-        em.progress("orphan sweep", off, end);
-    }
-    if read_errors > WARN_SAMPLES {
-        em.warn(format!("sweep: {read_errors} unreadable regions in total"));
-    }
-    if found.len() >= MAX_SWEEP_RECORDS {
-        em.warn(format!(
-            "sweep: stopped keeping records after {MAX_SWEEP_RECORDS}"
-        ));
     }
 
-    // Drop copies of records the mounted MFT already describes, and keep only the
-    // newest copy (highest LSN) of each (record number, sequence).
+    /// The driver's own sweep of the whole device (no fused sweep offered).
+    fn read_device(&mut self) -> Result<()> {
+        let dev = Arc::clone(&self.fs.dev);
+        let end = dev.len();
+        let mut buf = vec![0u8; SWEEP_CHUNK_BYTES];
+        let mut off = 0u64;
+        while off < end {
+            self.opts.check_cancelled()?;
+            let n = usize::try_from((end - off).min(SWEEP_CHUNK_BYTES as u64)).unwrap_or(0);
+            let Some(chunk) = buf.get_mut(..n) else {
+                break;
+            };
+            if let Err(e) = dev.read_exact_at(off, chunk) {
+                self.read_errors += 1;
+                if self.read_errors <= WARN_SAMPLES {
+                    self.em
+                        .warn(format!("sweep: {n} bytes at {off} unreadable: {e}"));
+                }
+                off += n as u64;
+                continue;
+            }
+            self.on_chunk(off, chunk);
+            off += n as u64;
+            self.em.progress("orphan sweep", off, end);
+        }
+        Ok(())
+    }
+
+    fn due(&self) -> bool {
+        if self.new_records == 0 {
+            return false;
+        }
+        let (n, t) = if self.flushes == 0 {
+            (FIRST_FLUSH_RECORDS, FIRST_FLUSH_INTERVAL)
+        } else {
+            (
+                SUBSEQUENT_FLUSH_RECORDS.max(self.found.len() / 4),
+                SUBSEQUENT_FLUSH_INTERVAL,
+            )
+        };
+        self.new_records >= n || self.last_flush.elapsed() >= t
+    }
+
+    /// Rebuilds the swept hierarchies and sends what is new or better placed.
+    fn flush(&mut self, last: bool) {
+        if self.new_records == 0 && !(last && self.flushes == 0) {
+            return;
+        }
+        let infos = merge_records(self.fs, self.cat, &self.found, &mut self.merged);
+        let sent = &self.sent;
+        let entries = build_tree(self.ctx, self.cat, &infos, &mut |id, path, parent| {
+            !sent.is_current(id, path, parent)
+        });
+        self.sent.record(&entries);
+        if last {
+            // Placed even when the scan was stopped.
+            for batch in entries.chunks(DEFAULT_BATCH_SIZE) {
+                self.em.found += batch.len() as u64;
+                (self.em.emit)(ScanEvent::EntriesBatch(batch.to_vec()));
+            }
+        } else {
+            let _ = self.em.entries(entries, self.opts);
+        }
+        self.new_records = 0;
+        self.flushes += 1;
+        self.last_flush = Instant::now();
+    }
+
+    fn summary(&mut self) {
+        if self.read_errors > WARN_SAMPLES {
+            self.em.warn(format!(
+                "sweep: {} unreadable regions in total",
+                self.read_errors
+            ));
+        }
+        if self.capped {
+            self.em.warn(format!(
+                "sweep: stopped keeping records after {MAX_SWEEP_RECORDS}"
+            ));
+        }
+        let n = self.merged.len();
+        if n > 0 {
+            self.em.warn(format!(
+                "sweep: {n} orphaned FILE records found outside the MFT ({} incremental flushes)",
+                self.flushes
+            ));
+        }
+    }
+}
+
+impl SweepObserver for RecordHunt<'_, '_> {
+    fn on_chunk(&mut self, offset: u64, data: &[u8]) {
+        self.inspect(offset, data);
+        if !self.opts.is_cancelled() && self.due() {
+            self.flush(false);
+        }
+    }
+}
+
+/// Turns swept records into files: drops copies of records the mounted MFT already
+/// describes, keeps the newest copy (highest LSN) of each (record number, sequence)
+/// and merges base records with their swept extensions. Merged bases are cached in
+/// `cache` (by device offset) and redone only when new extensions turned up.
+fn merge_records(
+    fs: &NtfsMounted,
+    cat: &Catalog,
+    found: &[(u64, MftRecord)],
+    cache: &mut HashMap<u64, (usize, FileInfo)>,
+) -> Vec<FileInfo> {
     let mut best: HashMap<(u64, u16), usize> = HashMap::new();
     let mut keep = vec![true; found.len()];
     for (i, (_, r)) in found.iter().enumerate() {
@@ -396,15 +583,13 @@ fn sweep_records(
             }
         }
     }
-    let found: Vec<(u64, MftRecord)> = found
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(f, k)| k.then_some(f))
+    let kept: Vec<usize> = (0..found.len())
+        .filter(|&i| keep.get(i).copied().unwrap_or(false))
         .collect();
-
     let mut exts: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut ext_by_base: HashMap<u64, Vec<u64>> = HashMap::new();
-    for (i, (_, r)) in found.iter().enumerate() {
+    for &i in &kept {
+        let Some((_, r)) = found.get(i) else { continue };
         if let (true, Some(num)) = (r.header.is_extension(), r.header.record_number) {
             exts.entry(u64::from(num)).or_default().push(i);
             ext_by_base
@@ -414,10 +599,15 @@ fn sweep_records(
         }
     }
     let mut out = Vec::new();
-    for (phys, r) in &found {
+    let mut live_keys: HashSet<u64> = HashSet::new();
+    for &i in &kept {
+        let Some((phys, r)) = found.get(i) else {
+            continue;
+        };
         if r.header.is_extension() {
             continue;
         }
+        live_keys.insert(*phys);
         let number = r.header.record_number.map_or(NO_RECORD, u64::from);
         let known = if number == NO_RECORD {
             &[][..]
@@ -427,6 +617,12 @@ fn sweep_records(
                 .map(Vec::as_slice)
                 .unwrap_or_default()
         };
+        if let Some((n, info)) = cache.get(phys) {
+            if *n == known.len() {
+                out.push(info.clone());
+                continue;
+            }
+        }
         let mut fetch = |n: u64| {
             exts.get(&n)?.iter().find_map(|&i| {
                 let (p, e) = found.get(i)?;
@@ -435,22 +631,19 @@ fn sweep_records(
             })
         };
         let mut read_list = |nr: &crate::record::NonResident| fs.read_small_non_resident(nr);
-        out.push(merge_file(
+        let info = merge_file(
             r,
             number,
             RecordLoc::Offset(*phys),
             &mut fetch,
             known,
             &mut read_list,
-        ));
+        );
+        cache.insert(*phys, (known.len(), info.clone()));
+        out.push(info);
     }
-    if !out.is_empty() {
-        em.warn(format!(
-            "sweep: {} orphaned FILE records found outside the MFT",
-            out.len()
-        ));
-    }
-    Ok(out)
+    cache.retain(|k, _| live_keys.contains(k));
+    out
 }
 
 /// Everything the tree builder needs besides the records.
@@ -498,7 +691,15 @@ fn has_content(f: &FileInfo) -> bool {
     !f.names.is_empty() || !f.streams.is_empty()
 }
 
-fn build_tree(ctx: &TreeContext<'_>, cat: &Catalog, sweep: &[FileInfo]) -> Vec<FsEntry> {
+/// Builds the entries of the tree the MFT and the swept records describe. `want(id,
+/// path, parent id)` selects the nodes whose entries are produced (all of them for a
+/// one-shot scan; new or re-placed ones for an incremental flush).
+fn build_tree(
+    ctx: &TreeContext<'_>,
+    cat: &Catalog,
+    sweep: &[FileInfo],
+    want: &mut dyn FnMut(u64, &str, Option<u64>) -> bool,
+) -> Vec<FsEntry> {
     // Node 0 is always the root directory.
     let synthetic_root = FileInfo {
         record: rec::ROOT,
@@ -684,6 +885,9 @@ fn build_tree(ctx: &TreeContext<'_>, cat: &Catalog, sweep: &[FileInfo]) -> Vec<F
             continue;
         };
         let parent_id = p.parent.and_then(|j| nodes.get(j)).map(|pn| pn.id);
+        if !want(n.id, &p.path, parent_id) {
+            continue;
+        }
         let streams = i != 0 && selected.get(i).copied().unwrap_or(false);
         for e in make_entries(ctx, n, p, parent_id, i == 0, streams) {
             out.push((p.depth, e));
