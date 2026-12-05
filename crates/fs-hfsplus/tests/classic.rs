@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bib_fs::{
-    conformance, BibFsError, BlockSweep, EntryKind, EntrySource, FilesystemDriver, FsEntry,
-    MountedFs, ProbeConfidence, ScanEvent, ScanMode, ScanOptions, SweepObserver, SweepReport,
-    ORPHAN_DIR,
+    conformance, BibFsError, BlockSweep, EntryKind, EntrySource, FilesystemDriver, FilesystemKind,
+    FsEntry, MountedFs, ProbeConfidence, ScanEvent, ScanMode, ScanOptions, SweepObserver,
+    SweepReport, ORPHAN_DIR,
 };
 use bib_io::{BlockDevice, MemoryBlockDevice};
 use fs_hfsplus::classic::encode_mac_roman;
@@ -583,6 +583,7 @@ fn probe_and_info() {
     let (img, _, _) = sample();
     let d = dev(img);
     let r = HfsPlusDriver.probe(d.as_ref()).expect("probe");
+    assert_eq!(r.kind, FilesystemKind::Hfs);
     assert_eq!(r.confidence, ProbeConfidence::High);
     assert_eq!(r.label.as_deref(), Some("Macintosh HD"));
     assert_eq!(r.block_size, 1024);

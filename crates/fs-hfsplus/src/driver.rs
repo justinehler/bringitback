@@ -84,7 +84,7 @@ impl HfsPlusDriver {
     }
 }
 
-const KINDS: &[FilesystemKind] = &[FilesystemKind::HfsPlus];
+const KINDS: &[FilesystemKind] = &[FilesystemKind::HfsPlus, FilesystemKind::Hfs];
 
 fn four_cc(v: u32) -> String {
     let b = v.to_be_bytes();

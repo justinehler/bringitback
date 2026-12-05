@@ -47,8 +47,7 @@ use crate::scan::{
 use crate::volume::{HeaderSource, VolumeHeader, SIG_HFS};
 
 /// The filesystem kind reported for classic HFS volumes.
-// TODO(merge): switch to FilesystemKind::Hfs once bib-fs gains it.
-pub const CLASSIC_KIND: FilesystemKind = FilesystemKind::HfsPlus;
+pub const CLASSIC_KIND: FilesystemKind = FilesystemKind::Hfs;
 
 /// Longest parent chain followed.
 const MAX_CHAIN: usize = 4096;
