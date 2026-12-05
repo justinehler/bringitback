@@ -211,3 +211,82 @@ fn bitmap_and_fallbacks() {
         find(&entries, "/docs/notes.txt", false);
     }
 }
+
+/// Feeds the device to a fused-sweep observer in chunks that metadata blocks
+/// straddle.
+struct ChunkSweep {
+    dev: Arc<dyn bib_fs::BlockDevice>,
+    chunk: usize,
+    chunks: usize,
+}
+
+impl bib_fs::BlockSweep for ChunkSweep {
+    fn run(
+        &mut self,
+        observer: &mut dyn bib_fs::SweepObserver,
+    ) -> Result<bib_fs::SweepReport, bib_fs::BibFsError> {
+        let len = self.dev.len();
+        let mut buf = vec![0u8; self.chunk];
+        let mut off = 0u64;
+        while off < len {
+            let n = (len - off).min(self.chunk as u64) as usize;
+            self.dev.read_exact_at(off, &mut buf[..n]).unwrap();
+            observer.on_chunk(off, &buf[..n]);
+            self.chunks += 1;
+            off += n as u64;
+        }
+        Ok(bib_fs::SweepReport {
+            start_offset: 0,
+            bytes_scanned: len,
+            complete: true,
+        })
+    }
+}
+
+#[test]
+fn fused_sweep_finds_orphaned_nodes() {
+    for v in VERS {
+        let f = fixture(v);
+        let dev: Arc<dyn bib_fs::BlockDevice> = Arc::new(MemoryBlockDevice::new(f.image.clone()));
+        let fs = RefsDriver.open(Arc::clone(&dev)).unwrap();
+        let own = scan(fs.as_ref(), ScanMode::FullWithCarve);
+        let mut sweep = ChunkSweep {
+            dev,
+            chunk: 40_000,
+            chunks: 0,
+        };
+        let mut log = Vec::new();
+        let mut live_first = None;
+        fs.scan_with_sweep(
+            &ScanOptions::new(ScanMode::FullWithCarve),
+            &mut |ev| {
+                if let ScanEvent::EntriesBatch(b) = ev {
+                    if live_first.is_none() {
+                        live_first = Some(b.iter().all(|e| !e.deleted));
+                    }
+                    log.extend(b);
+                }
+            },
+            &mut sweep,
+        )
+        .unwrap();
+        assert!(sweep.chunks > 0);
+        // The live tree streams out first.
+        assert_eq!(live_first, Some(true));
+        let mut last = std::collections::HashMap::new();
+        for e in log {
+            last.insert(e.id, e);
+        }
+        let fused: Vec<FsEntry> = last.into_values().collect();
+        let problems = bib_fs::conformance::check_entries(&fused);
+        assert!(problems.is_empty(), "{problems:#?}");
+        let swept = find(&fused, "/docs/swept.txt", true);
+        assert_eq!(swept.source, EntrySource::DeletedOrphan);
+        assert_eq!(read_all(fs.as_ref(), swept), b"swept");
+        let mut a: Vec<&str> = own.iter().map(|e| e.path.as_str()).collect();
+        let mut b: Vec<&str> = fused.iter().map(|e| e.path.as_str()).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b);
+    }
+}

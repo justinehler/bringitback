@@ -13,6 +13,13 @@
 //!   a sweep of invalid blocks in node segments for stale inode blocks (placed through
 //!   `i_pino` / `i_name`).
 //!
+//!
+//! Entries stream out phase by phase (live tree first) through a
+//! [`TreeStream`](crate::tree::TreeStream). The node-segment sweep is not fused with
+//! the engine's block sweep: it reads only node segments (a small part of the device)
+//! and its stale inodes must be known before deleted names are resolved, since the
+//! engine cannot upgrade a name-only deleted entry later.
+//!
 //! [`ScanMode::FastOnly`]: bib_fs::ScanMode::FastOnly
 //! [`ScanMode::DeepMetadata`]: bib_fs::ScanMode::DeepMetadata
 
@@ -30,7 +37,7 @@ use crate::dir::{self, ftype, Dentry, Layout};
 use crate::fs::{Chain, F2fsFs, View, MAX_SYMLINK};
 use crate::node::{map_blocks, Footer, Inode, NodeSource, F2FS_COMPR_FL, F2FS_ENCRYPT_FL};
 use crate::sb::{feature, BLOCK_SIZE};
-use crate::tree::{emit_nodes, fnv64, push_run, Emitter, Node, MAX_DEPTH};
+use crate::tree::{emit_nodes, fnv64, push_run, Emitter, Node, TreeStream, MAX_DEPTH};
 
 /// Id tag of deleted dentries.
 pub const TAG_DENTRY: u64 = 4 << 61;
@@ -481,6 +488,10 @@ pub fn scan_current(
             }
         }
     }
+    // The live tree goes out before the slower recovery phases.
+    let mut ts = TreeStream::default();
+    ts.add(std::mem::take(&mut nodes));
+    ts.flush(bitmap, opts, em, false)?;
     let live: HashMap<u32, u32> = w
         .found
         .iter()
@@ -511,7 +522,7 @@ pub fn scan_current(
         if steps & 0xFF == 0 {
             opts.check_cancelled()?;
         }
-        if nodes.len() >= MAX_ENTRIES {
+        if ts.len() + nodes.len() >= MAX_ENTRIES {
             em.warn("entry limit reached; remaining deleted names skipped");
             break;
         }
@@ -620,6 +631,9 @@ pub fn scan_current(
         }
     }
 
+    ts.add(std::mem::take(&mut nodes));
+    ts.flush(bitmap, opts, em, false)?;
+
     if deep {
         em.phase("orphans");
         let sb = fs.sb();
@@ -669,6 +683,8 @@ pub fn scan_current(
 
         // Older checkpoints: entries gone since.
         for v in &olds {
+            ts.add(std::mem::take(&mut nodes));
+            ts.flush(bitmap, opts, em, false)?;
             em.phase(&format!("checkpoint {}", v.cp.version));
             let ow = walk(v, false, opts)?;
             for f in &ow.found {
@@ -737,7 +753,8 @@ pub fn scan_current(
     }
 
     em.phase("emit");
-    emit_nodes(nodes, bitmap, opts, em)
+    ts.add(nodes);
+    ts.flush(bitmap, opts, em, true)
 }
 
 fn map_parent(

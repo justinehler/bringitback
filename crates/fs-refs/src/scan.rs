@@ -9,22 +9,28 @@
 //!   or in the older checkpoint.
 //! * [`ScanMode::DeepMetadata`]: the older checkpoint's tree (entries gone since then)
 //!   and a sweep of free clusters for orphaned `MSB+` directory nodes; their rows are
-//!   placed under the directory their table id names when it is live.
+//!   placed under the directory their table id names when it is live. The sweep runs
+//!   inside the engine's fused block sweep when offered
+//!   ([`MountedFs::scan_with_sweep`](bib_fs::MountedFs::scan_with_sweep)) and its rows
+//!   are flushed incrementally; every phase streams out as it completes (live tree
+//!   first).
 //!
 //! [`ScanMode::FastOnly`]: bib_fs::ScanMode::FastOnly
 //! [`ScanMode::DeepMetadata`]: bib_fs::ScanMode::DeepMetadata
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use bib_fs::{
-    AllocationBitmap, BibFsError, BlockBitmap, EntryKind, EntrySource, ScanMode, ScanOptions,
+    AllocationBitmap, BibFsError, BlockBitmap, BlockSweep, EntryKind, EntrySource, ScanMode,
+    ScanOptions, SweepObserver,
 };
 use serde_json::{json, Map};
 
 use crate::bytes::read_vec;
 use crate::meta::{BlockRef, Header};
 use crate::node::{Node, Row};
-use crate::tree::{emit_nodes, fnv64, push_run, Emitter, Node as Item, MAX_DEPTH};
+use crate::tree::{emit_nodes, fnv64, push_run, Emitter, Node as Item, TreeStream, MAX_DEPTH};
 use crate::volume::{parse_entry, Checkpoint, Data, Entry, RefsFs, Times, ROOT_DIR_OID};
 
 /// Id tag of directories (by object id).
@@ -253,7 +259,9 @@ pub fn scan_current(
     bitmap: Option<&BlockBitmap>,
     opts: &ScanOptions,
     em: &mut Emitter<'_>,
+    sweep: Option<&mut dyn BlockSweep>,
 ) -> Result<(), BibFsError> {
+    let bm = bitmap.map(|b| b as &dyn AllocationBitmap);
     let deep = opts.mode != ScanMode::FastOnly;
     let Some(cur) = fs.current() else {
         return Err(BibFsError::Corrupt("no checkpoint".into()));
@@ -291,6 +299,11 @@ pub fn scan_current(
         ));
     }
 
+    // The live tree goes out before the recovery phases.
+    let mut ts = TreeStream::default();
+    ts.add(std::mem::take(&mut items));
+    ts.flush(bm, opts, em, false)?;
+
     // Older checkpoints' object tables (deleted directories may still be listed).
     let olds: Vec<(&Checkpoint, HashMap<u64, BlockRef>)> = fs
         .checkpoints
@@ -308,7 +321,7 @@ pub fn scan_current(
         .collect();
     let mut listed: HashSet<u64> = HashSet::new();
     while let Some((parent, row, depth)) = pending.pop_front() {
-        if items.len() >= MAX_ENTRIES {
+        if ts.len() + items.len() >= MAX_ENTRIES {
             em.warn("entry limit reached; remaining deleted rows skipped");
             break;
         }
@@ -334,47 +347,150 @@ pub fn scan_current(
         items.push(item);
     }
 
-    if deep {
-        let mut known_blocks = w.blocks.clone();
-        for (cp, objs) in &olds {
-            em.phase(&format!("checkpoint {}", cp.sequence));
-            let ow = walk_tree(fs, objs, opts)?;
-            known_blocks.extend(ow.blocks.iter().copied());
-            let old_live: HashSet<Ident> = ow.found.iter().map(|f| ident(&f.entry)).collect();
-            for f in &ow.found {
-                let i = ident(&f.entry);
-                if live.contains(&i) || !recovered.insert(i) {
-                    continue;
-                }
-                let parent = map_parent(cp, f.dir, &live, &old_live);
-                let mut item = entry_item(
-                    fs,
-                    &f.entry,
-                    cp_id(cp, i),
-                    parent,
-                    true,
-                    EntrySource::DeletedCheckpoint,
-                );
-                item.meta.insert("checkpoint".into(), json!(cp.sequence));
-                items.push(item);
-            }
-        }
+    ts.add(std::mem::take(&mut items));
+    ts.flush(bm, opts, em, false)?;
 
-        em.phase("orphaned nodes");
-        let limit = if opts.mode == ScanMode::FullWithCarve {
-            u64::MAX
-        } else {
-            DEEP_SWEEP_LIMIT
-        };
-        for (table, row) in sweep(fs, bitmap, &known_blocks, limit, opts, em)? {
-            let Some(e) = parse_entry(&row) else { continue };
-            let i = ident(&e);
+    if !deep {
+        em.phase("emit");
+        return ts.flush(bm, opts, em, true);
+    }
+    let mut known_blocks = w.blocks.clone();
+    for (cp, objs) in &olds {
+        em.phase(&format!("checkpoint {}", cp.sequence));
+        let ow = walk_tree(fs, objs, opts)?;
+        known_blocks.extend(ow.blocks.iter().copied());
+        let old_live: HashSet<Ident> = ow.found.iter().map(|f| ident(&f.entry)).collect();
+        for f in &ow.found {
+            let i = ident(&f.entry);
             if live.contains(&i) || !recovered.insert(i) {
                 continue;
             }
-            let dir_live = table == ROOT_DIR_OID || live.contains(&Ident::Dir(table));
+            let parent = map_parent(cp, f.dir, &live, &old_live);
             let mut item = entry_item(
                 fs,
+                &f.entry,
+                cp_id(cp, i),
+                parent,
+                true,
+                EntrySource::DeletedCheckpoint,
+            );
+            item.meta.insert("checkpoint".into(), json!(cp.sequence));
+            items.push(item);
+        }
+        ts.add(std::mem::take(&mut items));
+        ts.flush(bm, opts, em, false)?;
+    }
+
+    // Orphaned directory-table nodes in free clusters, streamed as they turn up.
+    em.phase("orphaned nodes");
+    let mut hunt = RefsHunt {
+        fs,
+        bitmap,
+        known: &known_blocks,
+        live: &live,
+        recovered: &mut recovered,
+        ts: &mut ts,
+        em,
+        opts,
+        units: 0,
+        nodes: 0,
+        flushes: 0,
+        last_flush: Instant::now(),
+    };
+    let outcome = match sweep {
+        Some(s) => match s.run(&mut hunt) {
+            Ok(r) if r.complete => Ok(()),
+            Ok(_) => Err(BibFsError::Cancelled),
+            Err(e) => Err(e),
+        },
+        None => {
+            let limit = if opts.mode == ScanMode::FullWithCarve {
+                u64::MAX
+            } else {
+                DEEP_SWEEP_LIMIT
+            };
+            hunt.read_device(limit)
+        }
+    };
+    let found = hunt.nodes;
+    if found > 0 {
+        em.warn(format!(
+            "{found} orphaned directory-table nodes found in free clusters"
+        ));
+    }
+    // A stopped sweep still places what it found.
+    em.phase("emit");
+    let never = ScanOptions {
+        stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ..opts.clone()
+    };
+    ts.flush(bm, &never, em, true)?;
+    outcome
+}
+
+/// First mid-sweep flush after this many rows from orphaned nodes.
+const FIRST_FLUSH_UNITS: usize = 8;
+/// Later flushes after this many rows (or a quarter of the entries held).
+const SUBSEQUENT_FLUSH_UNITS: usize = 2_048;
+/// Time after which pending rows are flushed before the first flush.
+const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Time after which pending rows are flushed later on.
+const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The sweep of free clusters for orphaned `MSB+` directory-table nodes, fed by the
+/// engine's fused sweep or by [`RefsHunt::read_device`]. Their rows are placed under
+/// the directory their table id names when it is live, else under `/$Orphans`, and
+/// flushed incrementally.
+struct RefsHunt<'h, 'e> {
+    fs: &'h RefsFs,
+    bitmap: Option<&'h BlockBitmap>,
+    known: &'h HashSet<u64>,
+    live: &'h HashSet<Ident>,
+    recovered: &'h mut HashSet<Ident>,
+    ts: &'h mut TreeStream,
+    em: &'h mut Emitter<'e>,
+    opts: &'h ScanOptions,
+    units: usize,
+    nodes: usize,
+    flushes: u32,
+    last_flush: Instant,
+}
+
+impl RefsHunt<'_, '_> {
+    /// Inspects the metadata block at device byte `pos` (`b` holds it whole).
+    fn inspect_block(&mut self, pos: u64, b: &[u8]) {
+        let g = self.fs.geo;
+        let block = pos / g.unit;
+        if self.known.contains(&block)
+            || self
+                .bitmap
+                .is_some_and(|bm| bm.is_allocated(pos / g.cluster))
+        {
+            return;
+        }
+        let h = Header::parse(b, &g);
+        if h.block != block || (g.v3 && &h.signature != b"MSB+") {
+            return;
+        }
+        let Some(node) = Node::parse(b, g.header_len) else {
+            return;
+        };
+        if node.level != 0 {
+            return;
+        }
+        self.nodes += 1;
+        let table = h.table_lo;
+        let mut items = Vec::new();
+        for mut row in node.rows.into_iter().chain(node.slack) {
+            row.block = block;
+            let Some(e) = parse_entry(&row) else { continue };
+            let i = ident(&e);
+            if self.live.contains(&i) || !self.recovered.insert(i) {
+                continue;
+            }
+            let dir_live = table == ROOT_DIR_OID || self.live.contains(&Ident::Dir(table));
+            let mut item = entry_item(
+                self.fs,
                 &e,
                 row_id(TAG_ORPHAN, &row),
                 if dir_live { parent_of(table) } else { None },
@@ -386,11 +502,89 @@ pub fn scan_current(
             item.meta.insert("table_object_id".into(), json!(table));
             items.push(item);
         }
+        if self.ts.len() + items.len() <= MAX_ENTRIES {
+            self.units += items.len();
+            self.ts.add(items);
+        }
     }
 
-    em.phase("emit");
-    let bm = bitmap.map(|b| b as &dyn AllocationBitmap);
-    emit_nodes(items, bm, opts, em)
+    fn inspect(&mut self, offset: u64, data: &[u8]) {
+        let g = self.fs.geo;
+        let step = g.mblock.max(1);
+        let total = self.fs.dev().len().min(self.fs.vbr.total_bytes());
+        let end = offset.saturating_add(data.len() as u64).min(total);
+        let mut pos = offset.div_ceil(step) * step;
+        while pos < end {
+            if pos & (g.unit - 1) == 0 {
+                let rel = usize::try_from(pos - offset).unwrap_or(usize::MAX);
+                match data.get(rel..rel + step as usize) {
+                    Some(b) => self.inspect_block(pos, b),
+                    None if pos + step <= total => {
+                        // A block straddling the chunk end: read it whole.
+                        if let Some(b) = read_vec(self.fs.dev(), pos, step as usize, step as usize)
+                        {
+                            self.inspect_block(pos, &b);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            pos += step;
+        }
+    }
+
+    /// The driver's own sweep of the device (up to `limit` bytes).
+    fn read_device(&mut self, limit: u64) -> Result<(), BibFsError> {
+        let g = self.fs.geo;
+        let total = self.fs.dev().len().min(self.fs.vbr.total_bytes());
+        let window = (64 * g.mblock).max(1 << 20);
+        let mut at = 0u64;
+        while at < total {
+            self.opts.check_cancelled()?;
+            if at >= limit {
+                self.em.warn(format!(
+                    "orphaned-node sweep stopped after {} MiB",
+                    limit >> 20
+                ));
+                break;
+            }
+            let len = window.min(total - at);
+            if let Some(data) = read_vec(self.fs.dev(), at, len as usize, window as usize) {
+                self.on_chunk(at, &data);
+            }
+            at += len;
+            self.em.progress("orphaned nodes", at, total.min(limit));
+        }
+        Ok(())
+    }
+
+    fn due(&self) -> bool {
+        if self.units == 0 {
+            return false;
+        }
+        let (n, t) = if self.flushes == 0 {
+            (FIRST_FLUSH_UNITS, FIRST_FLUSH_INTERVAL)
+        } else {
+            (
+                SUBSEQUENT_FLUSH_UNITS.max(self.ts.len() / 4),
+                SUBSEQUENT_FLUSH_INTERVAL,
+            )
+        };
+        self.units >= n || self.last_flush.elapsed() >= t
+    }
+}
+
+impl SweepObserver for RefsHunt<'_, '_> {
+    fn on_chunk(&mut self, offset: u64, data: &[u8]) {
+        self.inspect(offset, data);
+        if !self.opts.is_cancelled() && self.due() {
+            let bm = self.bitmap.map(|b| b as &dyn AllocationBitmap);
+            let _ = self.ts.flush(bm, self.opts, self.em, false);
+            self.units = 0;
+            self.flushes += 1;
+            self.last_flush = Instant::now();
+        }
+    }
 }
 
 fn map_parent(
@@ -407,78 +601,6 @@ fn map_parent(
     } else {
         Some(cp_id(cp, d))
     }
-}
-
-/// Sweeps free clusters for `MSB+` nodes not in `known`; returns their rows (live
-/// and slack) with the table (directory object) id from the node header.
-fn sweep(
-    fs: &RefsFs,
-    bitmap: Option<&BlockBitmap>,
-    known: &HashSet<u64>,
-    limit: u64,
-    opts: &ScanOptions,
-    em: &mut Emitter<'_>,
-) -> Result<Vec<(u64, Row)>, BibFsError> {
-    let g = fs.geo;
-    let total = fs.dev().len().min(fs.vbr.total_bytes());
-    let step = g.mblock;
-    let mut out = Vec::new();
-    let mut done = 0u64;
-    let window = (64 * step).max(1 << 20);
-    let mut at = 0u64;
-    while at < total {
-        opts.check_cancelled()?;
-        if done >= limit {
-            em.warn(format!(
-                "orphaned-node sweep stopped after {} MiB",
-                limit >> 20
-            ));
-            break;
-        }
-        let len = window.min(total - at);
-        let Some(data) = read_vec(fs.dev(), at, len as usize, window as usize) else {
-            at += len;
-            continue;
-        };
-        done += len;
-        em.progress("orphaned nodes", done, total.min(limit));
-        let mut o = 0u64;
-        while o + step <= len {
-            let pos = at + o;
-            o += step;
-            if pos & (g.unit - 1) != 0 {
-                continue;
-            }
-            let block = pos / g.unit;
-            if known.contains(&block) {
-                continue;
-            }
-            if let Some(bm) = bitmap {
-                if bm.is_allocated(pos / g.cluster) {
-                    continue;
-                }
-            }
-            let Some(b) = data.get((o - step) as usize..o as usize) else {
-                continue;
-            };
-            let h = Header::parse(b, &g);
-            if h.block != block || (g.v3 && &h.signature != b"MSB+") {
-                continue;
-            }
-            let Some(node) = Node::parse(b, g.header_len) else {
-                continue;
-            };
-            if node.level != 0 {
-                continue;
-            }
-            for mut r in node.rows.into_iter().chain(node.slack) {
-                r.block = block;
-                out.push((h.table_lo, r));
-            }
-        }
-        at += len;
-    }
-    Ok(out)
 }
 
 /// Scans an older checkpoint: entries still live keep their live ids, the rest are

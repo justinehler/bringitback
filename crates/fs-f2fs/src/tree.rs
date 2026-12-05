@@ -235,113 +235,198 @@ pub fn emit_nodes(
     opts: &ScanOptions,
     em: &mut Emitter<'_>,
 ) -> Result<(), BibFsError> {
-    let mut seen = HashSet::new();
-    let mut nodes: Vec<Node> = nodes.into_iter().filter(|n| seen.insert(n.id)).collect();
-    for n in &mut nodes {
-        n.name = sanitize_name(&n.name, n.id);
+    let mut t = TreeStream::default();
+    t.add(nodes);
+    t.flush(bitmap, opts, em, true)
+}
+
+/// Incremental [`emit_nodes`]: nodes are added phase by phase (or while a sweep runs)
+/// and each [`flush`](Self::flush) sends what became placeable since, so large scans
+/// stream their results instead of holding every entry until the end. An entry is
+/// re-sent only when its placement improves (an orphan whose parent turned up later;
+/// the engine upgrades orphans in place), never when it would move back under
+/// [`ORPHAN_DIR`].
+#[derive(Debug, Default)]
+pub struct TreeStream {
+    nodes: Vec<Node>,
+    index: HashMap<u64, usize>,
+    /// Placement signature and "placed in the tree" per sent id.
+    sent: HashMap<u64, (u64, bool)>,
+}
+
+fn place_sig(path: &str, parent: Option<u64>) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(path, &mut h);
+    std::hash::Hash::hash(&parent, &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+impl TreeStream {
+    /// Nodes held so far.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
     }
-    let index: HashMap<u64, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
-    let mut res: Vec<Option<Resolved>> = (0..nodes.len()).map(|_| None).collect();
-    let mut live_paths: HashSet<String> = HashSet::new();
-    for start in 0..nodes.len() {
-        if res.get(start).is_some_and(Option::is_some) {
-            continue;
-        }
-        // Walk up until a resolved node, the root, a broken link or a cycle.
-        let mut chain: Vec<usize> = Vec::new();
-        let mut on_chain: HashSet<usize> = HashSet::new();
-        let mut cur = start;
-        // (base path, base parent id, base depth) for the top of `chain`.
-        let base: (String, Option<u64>, usize) = loop {
-            chain.push(cur);
-            on_chain.insert(cur);
-            let Some(n) = nodes.get(cur) else {
-                break (ORPHAN_DIR.to_string(), None, 0);
-            };
-            if n.orphan {
-                break (ORPHAN_DIR.to_string(), None, 0);
-            }
-            let Some(pid) = n.parent else {
-                break ("/".to_string(), None, 0);
-            };
-            let Some(&pi) = index.get(&pid) else {
-                break (ORPHAN_DIR.to_string(), None, 0);
-            };
-            let parent_is_dir = nodes
-                .get(pi)
-                .is_some_and(|p| p.kind == EntryKind::Directory);
-            if !parent_is_dir || on_chain.contains(&pi) || chain.len() >= MAX_DEPTH {
-                break (ORPHAN_DIR.to_string(), None, 0);
-            }
-            if let Some(Some(r)) = res.get(pi) {
-                break (r.path.clone(), Some(pid), r.depth + 1);
-            }
-            cur = pi;
-        };
-        let (mut parent_path, mut parent_id, mut depth) = base;
-        while let Some(i) = chain.pop() {
-            let Some(n) = nodes.get_mut(i) else {
+
+    /// `true` before any node was added.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// `true` if a node with `id` was added.
+    pub fn contains(&self, id: u64) -> bool {
+        self.index.contains_key(&id)
+    }
+
+    /// Adds nodes (a duplicate id after the first is dropped).
+    pub fn add(&mut self, nodes: Vec<Node>) {
+        for mut n in nodes {
+            if self.index.contains_key(&n.id) {
                 continue;
-            };
-            let mut path = join(&parent_path, &n.name);
-            if !n.deleted && !live_paths.insert(path.clone()) {
-                n.name = format!("{}~{}", n.name, n.id);
-                path = join(&parent_path, &n.name);
-                live_paths.insert(path.clone());
             }
-            if let Some(slot) = res.get_mut(i) {
-                *slot = Some(Resolved {
-                    path: path.clone(),
-                    parent: parent_id,
-                    depth,
-                });
-            }
-            parent_path = path;
-            parent_id = Some(n.id);
-            depth += 1;
+            n.name = sanitize_name(&n.name, n.id);
+            self.index.insert(n.id, self.nodes.len());
+            self.nodes.push(n);
         }
     }
 
-    // Which entries to emit.
-    let mut wanted = vec![opts.include_live; nodes.len()];
-    if !opts.include_live {
-        for (i, n) in nodes.iter().enumerate() {
-            if !n.deleted {
+    /// Resolves every node's path (colliding live paths get a `~id` suffix, kept from
+    /// then on).
+    fn resolve(&mut self) -> Vec<Option<Resolved>> {
+        let nodes = &mut self.nodes;
+        let index = &self.index;
+        let mut res: Vec<Option<Resolved>> = (0..nodes.len()).map(|_| None).collect();
+        let mut live_paths: HashSet<String> = HashSet::new();
+        for start in 0..nodes.len() {
+            if res.get(start).is_some_and(Option::is_some) {
                 continue;
             }
-            if let Some(w) = wanted.get_mut(i) {
-                *w = true;
-            }
-            let mut p = res.get(i).and_then(|r| r.as_ref()).and_then(|r| r.parent);
-            let mut guard = 0;
-            while let Some(pid) = p {
-                guard += 1;
-                let Some(&pi) = index.get(&pid) else { break };
-                if guard > MAX_DEPTH || wanted.get(pi).copied().unwrap_or(true) {
-                    break;
+            // Walk up until a resolved node, the root, a broken link or a cycle.
+            let mut chain: Vec<usize> = Vec::new();
+            let mut on_chain: HashSet<usize> = HashSet::new();
+            let mut cur = start;
+            // (base path, base parent id, base depth) for the top of `chain`.
+            let base: (String, Option<u64>, usize) = loop {
+                chain.push(cur);
+                on_chain.insert(cur);
+                let Some(n) = nodes.get(cur) else {
+                    break (ORPHAN_DIR.to_string(), None, 0);
+                };
+                if n.orphan {
+                    break (ORPHAN_DIR.to_string(), None, 0);
                 }
-                if let Some(w) = wanted.get_mut(pi) {
+                let Some(pid) = n.parent else {
+                    break ("/".to_string(), None, 0);
+                };
+                let Some(&pi) = index.get(&pid) else {
+                    break (ORPHAN_DIR.to_string(), None, 0);
+                };
+                let parent_is_dir = nodes
+                    .get(pi)
+                    .is_some_and(|p| p.kind == EntryKind::Directory);
+                if !parent_is_dir || on_chain.contains(&pi) || chain.len() >= MAX_DEPTH {
+                    break (ORPHAN_DIR.to_string(), None, 0);
+                }
+                if let Some(Some(r)) = res.get(pi) {
+                    break (r.path.clone(), Some(pid), r.depth + 1);
+                }
+                cur = pi;
+            };
+            let (mut parent_path, mut parent_id, mut depth) = base;
+            while let Some(i) = chain.pop() {
+                let Some(n) = nodes.get_mut(i) else {
+                    continue;
+                };
+                let mut path = join(&parent_path, &n.name);
+                if !n.deleted && !live_paths.insert(path.clone()) {
+                    n.name = format!("{}~{}", n.name, n.id);
+                    path = join(&parent_path, &n.name);
+                    live_paths.insert(path.clone());
+                }
+                if let Some(slot) = res.get_mut(i) {
+                    *slot = Some(Resolved {
+                        path: path.clone(),
+                        parent: parent_id,
+                        depth,
+                    });
+                }
+                parent_path = path;
+                parent_id = Some(n.id);
+                depth += 1;
+            }
+        }
+        res
+    }
+
+    /// Sends the entries that are new or better placed since the last flush, parents
+    /// first. Before the end (`last == false`) an entry whose chain is lost is held
+    /// back unless it is an orphan (the engine upgrades only orphans in place), and so
+    /// are its children.
+    pub fn flush(
+        &mut self,
+        bitmap: Option<&dyn AllocationBitmap>,
+        opts: &ScanOptions,
+        em: &mut Emitter<'_>,
+        last: bool,
+    ) -> Result<(), BibFsError> {
+        let res = self.resolve();
+        let nodes = &self.nodes;
+        let index = &self.index;
+        // Which entries to emit.
+        let mut wanted = vec![opts.include_live; nodes.len()];
+        if !opts.include_live {
+            for (i, n) in nodes.iter().enumerate() {
+                if !n.deleted {
+                    continue;
+                }
+                if let Some(w) = wanted.get_mut(i) {
                     *w = true;
                 }
-                p = res.get(pi).and_then(|r| r.as_ref()).and_then(|r| r.parent);
+                let mut p = res.get(i).and_then(|r| r.as_ref()).and_then(|r| r.parent);
+                let mut guard = 0;
+                while let Some(pid) = p {
+                    guard += 1;
+                    let Some(&pi) = index.get(&pid) else { break };
+                    if guard > MAX_DEPTH || wanted.get(pi).copied().unwrap_or(true) {
+                        break;
+                    }
+                    if let Some(w) = wanted.get_mut(pi) {
+                        *w = true;
+                    }
+                    p = res.get(pi).and_then(|r| r.as_ref()).and_then(|r| r.parent);
+                }
             }
         }
+        let mut order: Vec<usize> = (0..nodes.len())
+            .filter(|&i| wanted.get(i).copied().unwrap_or(false))
+            .collect();
+        order.sort_by_key(|&i| res.get(i).and_then(|r| r.as_ref()).map_or(0, |r| r.depth));
+        let mut held: HashSet<u64> = HashSet::new();
+        for i in order {
+            let (Some(n), Some(Some(r))) = (nodes.get(i), res.get(i)) else {
+                continue;
+            };
+            let in_tree = !r.path.starts_with(ORPHAN_DIR);
+            if !last {
+                let parent_held = r.parent.is_some_and(|p| held.contains(&p));
+                if parent_held || (!in_tree && n.source != EntrySource::DeletedOrphan) {
+                    held.insert(n.id);
+                    continue;
+                }
+            }
+            let sig = place_sig(&r.path, r.parent);
+            if self
+                .sent
+                .get(&n.id)
+                .is_some_and(|&(old, old_in_tree)| old == sig || (old_in_tree && !in_tree))
+            {
+                continue;
+            }
+            self.sent.insert(n.id, (sig, in_tree));
+            em.push(to_entry(n.clone(), r, bitmap), opts)?;
+        }
+        em.flush();
+        Ok(())
     }
-
-    let mut order: Vec<usize> = (0..nodes.len())
-        .filter(|&i| wanted.get(i).copied().unwrap_or(false))
-        .collect();
-    order.sort_by_key(|&i| res.get(i).and_then(|r| r.as_ref()).map_or(0, |r| r.depth));
-    let mut slots: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
-    for i in order {
-        let (Some(Some(n)), Some(Some(r))) = (slots.get_mut(i).map(Option::take), res.get(i))
-        else {
-            continue;
-        };
-        em.push(to_entry(n, r, bitmap), opts)?;
-    }
-    em.flush();
-    Ok(())
 }
 
 fn to_entry(n: Node, r: &Resolved, bitmap: Option<&dyn AllocationBitmap>) -> FsEntry {
@@ -464,6 +549,50 @@ mod tests {
         emit_nodes(nodes, None, &opts, &mut em).unwrap();
         drop(em);
         out
+    }
+
+    #[test]
+    fn tree_stream_sends_phases_and_upgrades_orphans() {
+        let mut out = Vec::new();
+        let mut cb = |ev: ScanEvent| {
+            if let ScanEvent::EntriesBatch(b) = ev {
+                out.extend(b);
+            }
+        };
+        let mut em = Emitter::new(&mut cb);
+        let opts = ScanOptions::default();
+        let mut t = TreeStream::default();
+        let orphan = |id, parent, name: &str| Node {
+            source: EntrySource::DeletedOrphan,
+            ..node(id, parent, name, EntryKind::File, true)
+        };
+        t.add(vec![node(1, None, "d", EntryKind::Directory, false)]);
+        t.flush(None, &opts, &mut em, false).unwrap();
+        // An orphan whose parent is unknown yet, and a deleted name in the same state
+        // (held back: the engine could not upgrade it later).
+        t.add(vec![
+            orphan(10, Some(20), "o.txt"),
+            node(11, Some(20), "fast.txt", EntryKind::File, true),
+        ]);
+        t.flush(None, &opts, &mut em, false).unwrap();
+        // The parent turns up.
+        t.add(vec![Node {
+            source: EntrySource::DeletedOrphan,
+            ..node(20, Some(1), "old", EntryKind::Directory, true)
+        }]);
+        t.flush(None, &opts, &mut em, true).unwrap();
+        drop(em);
+        let paths: Vec<(u64, &str)> = out.iter().map(|e| (e.id, e.path.as_str())).collect();
+        assert_eq!(
+            paths,
+            vec![
+                (1, "/d"),
+                (10, "/$Orphans/o.txt"),
+                (20, "/d/old"),
+                (10, "/d/old/o.txt"),
+                (11, "/d/old/fast.txt"),
+            ]
+        );
     }
 
     #[test]

@@ -11,6 +11,12 @@
 //!   freed inodes that still describe a file. Orphaned directories are listed to name
 //!   their children and find their parent through `..`.
 //!
+//!
+//! Entries stream out phase by phase (live tree first) through a
+//! [`TreeStream`](crate::tree::TreeStream). The inode-table pass reads only the
+//! cylinder groups' inode blocks (a small part of the device), so it is not fused with
+//! the engine's block sweep.
+//!
 //! [`ScanMode::FastOnly`]: bib_fs::ScanMode::FastOnly
 //! [`ScanMode::DeepMetadata`]: bib_fs::ScanMode::DeepMetadata
 
@@ -26,7 +32,7 @@ use crate::cg::CylGroup;
 use crate::dir::{dtype, parse_chunk, Direct, DIRBLKSIZ};
 use crate::fs::{UfsFs, MAX_DIR_BYTES, MAX_SYMLINK, ROOT_INO};
 use crate::inode::Dinode;
-use crate::tree::{emit_nodes, fnv64, Emitter, Node, MAX_DEPTH};
+use crate::tree::{fnv64, Emitter, Node, TreeStream, MAX_DEPTH};
 
 /// Id tag of deleted directory records.
 pub const TAG_DIRENT: u64 = 1 << 63;
@@ -257,6 +263,11 @@ pub fn scan(
         }
     }
 
+    // The live tree goes out before the recovery phases.
+    let mut ts = TreeStream::default();
+    ts.add(std::mem::take(&mut nodes));
+    ts.flush(bitmap, opts, em, false)?;
+
     // Deleted records (recursively into deleted directories).
     em.phase("deleted entries");
     let mut claimed: HashSet<u64> = HashSet::new();
@@ -266,7 +277,7 @@ pub fn scan(
         if steps & 0xFF == 0 {
             opts.check_cancelled()?;
         }
-        if nodes.len() >= MAX_ENTRIES {
+        if ts.len() + nodes.len() >= MAX_ENTRIES {
             em.warn("entry limit reached; remaining deleted names skipped");
             break;
         }
@@ -335,6 +346,9 @@ pub fn scan(
             }
         }
     }
+
+    ts.add(std::mem::take(&mut nodes));
+    ts.flush(bitmap, opts, em, false)?;
 
     if deep {
         em.phase("inode tables");
@@ -437,5 +451,6 @@ pub fn scan(
     }
 
     em.phase("emit");
-    emit_nodes(nodes, bitmap, opts, em)
+    ts.add(nodes);
+    ts.flush(bitmap, opts, em, true)
 }
