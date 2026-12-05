@@ -328,7 +328,7 @@ scenario_xfs_f2fs() {
   mkdir -p "$WORK/images" "$WORK/manifests" "$xfs_mnt"
 
   truncate -s "${size_mb}M" "$xfs_img"
-  mkfs.xfs -q -f -L BIB_XFS_STRESS "$xfs_img" >/dev/null
+  mkfs.xfs -q -f -L BIB_XFS_STR "$xfs_img" >/dev/null
   sudo mount -o loop "$xfs_img" "$xfs_mnt"
   MOUNTED+=("$xfs_mnt")
   sudo chmod 777 "$xfs_mnt"
@@ -423,7 +423,7 @@ scenario_ntfs_exfat_fat32() {
   mkdir -p "$exfat_mnt"
   truncate -s "${fat_mb}M" "$exfat_img"
   mkfs.exfat -q -L BIBEXFAT "$exfat_img" >/dev/null
-  sudo mount -o loop "$exfat_img" "$exfat_mnt"
+  sudo mount -o "loop,uid=$(id -u),gid=$(id -g)" "$exfat_img" "$exfat_mnt"
   MOUNTED+=("$exfat_mnt")
   python3 "$GEN" \
     --target "$exfat_mnt" \
@@ -445,7 +445,7 @@ scenario_ntfs_exfat_fat32() {
   mkdir -p "$fat_mnt"
   truncate -s "${fat_mb}M" "$fat_img"
   mkfs.fat -F 32 -n BIBFAT32 "$fat_img" >/dev/null
-  sudo mount -o loop "$fat_img" "$fat_mnt"
+  sudo mount -o "loop,uid=$(id -u),gid=$(id -g)" "$fat_img" "$fat_mnt"
   MOUNTED+=("$fat_mnt")
   python3 "$GEN" \
     --target "$fat_mnt" \

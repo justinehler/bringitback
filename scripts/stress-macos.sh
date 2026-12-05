@@ -53,11 +53,13 @@ WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-stress-macos.XXXXXX")"
 ATTACHED=()
 
 cleanup() {
+  local status=$?
   local d
-  for d in "${ATTACHED[@]+"${ATTACHED[@]}"}"; do
+  for d in ${ATTACHED[@]+"${ATTACHED[@]}"}; do
     [[ -n "$d" ]] && hdiutil detach -force "$d" >/dev/null 2>&1 || true
   done
   rm -rf "$WORK"
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -118,27 +120,27 @@ scan_recover_verify() {
   echo "  -> [$label] bib scan -m $scan_mode (scale=$SCALE)"
   local t0 t1 wall
   t0="$(now_secs)"
-  "$BIB" scan -m "$scan_mode" -s "$sess" --new --json "${extra_args[@]}" "$img" > "$scan_json"
+  "$BIB" scan -m "$scan_mode" -s "$sess" --new --json ${extra_args[@]+"${extra_args[@]}"} "$img" > "$scan_json"
   t1="$(now_secs)"
   wall="$(elapsed_secs "$t0" "$t1")"
 
   local rec_dirs=()
   if [[ "$verify_mode" == "carved-only" || "$verify_mode" == "deleted-only" ]]; then
     local rc=0
-    "$BIB" recover "$sess" --deleted-only --full-paths --allow-same-device "${extra_args[@]}" -o "$out_del" >/dev/null || rc=$?
+    "$BIB" recover "$sess" --deleted-only --full-paths --allow-same-device ${extra_args[@]+"${extra_args[@]}"} -o "$out_del" >/dev/null || rc=$?
     if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then exit "$rc"; fi
     rec_dirs=("$out_del")
   elif [[ "$verify_mode" == "live-only" ]]; then
     local rc=0
-    "$BIB" recover "$sess" --full-paths --allow-same-device "${extra_args[@]}" -o "$out_all" >/dev/null || rc=$?
+    "$BIB" recover "$sess" --full-paths --allow-same-device ${extra_args[@]+"${extra_args[@]}"} -o "$out_all" >/dev/null || rc=$?
     if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then exit "$rc"; fi
     rec_dirs=("$out_all")
   else
     local rc=0
-    "$BIB" recover "$sess" --full-paths --allow-same-device "${extra_args[@]}" -o "$out_all" >/dev/null || rc=$?
+    "$BIB" recover "$sess" --full-paths --allow-same-device ${extra_args[@]+"${extra_args[@]}"} -o "$out_all" >/dev/null || rc=$?
     if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then exit "$rc"; fi
     rc=0
-    "$BIB" recover "$sess" --deleted-only --full-paths --allow-same-device "${extra_args[@]}" -o "$out_del" >/dev/null || rc=$?
+    "$BIB" recover "$sess" --deleted-only --full-paths --allow-same-device ${extra_args[@]+"${extra_args[@]}"} -o "$out_del" >/dev/null || rc=$?
     if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then exit "$rc"; fi
     rec_dirs=("$out_all" "$out_del")
   fi
@@ -243,6 +245,7 @@ scenario_apfs_fragmented() {
   "$BIB" inspect "$img" >/dev/null
   scan_recover_verify "macos-apfs-frag" "$img" "fast" "$manifest" "live-only" 20.0 95.0 0.0 0.0
   scan_recover_verify "macos-apfs-frag" "$img" "deep" "$manifest" "live-and-deleted" 20.0 95.0 5.0 40.0
+  scan_recover_verify "macos-apfs-frag" "$img" "full" "$manifest" "live-and-deleted" 20.0 95.0 5.0 40.0
   test_scan_resume "macos-apfs-frag" "$img" "$manifest"
   rm -f "$img"
 }
@@ -287,6 +290,7 @@ scenario_apfs_tiny_many() {
   "$BIB" inspect "$img" >/dev/null
   scan_recover_verify "macos-apfs-tiny" "$img" "fast" "$manifest" "live-only" 20.0 95.0 0.0 0.0
   scan_recover_verify "macos-apfs-tiny" "$img" "deep" "$manifest" "live-and-deleted" 20.0 95.0 5.0 40.0
+  scan_recover_verify "macos-apfs-tiny" "$img" "full" "$manifest" "live-and-deleted" 20.0 95.0 5.0 40.0
   rm -f "$img"
 }
 
