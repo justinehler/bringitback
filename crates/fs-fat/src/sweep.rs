@@ -3,8 +3,12 @@
 //! boot sectors of earlier formats, then rebuilds the orphaned trees under `/$Orphans`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use bib_fs::{BibFsError, BlockSweep, FilesystemKind, ScanEvent, SweepObserver};
+use bib_fs::{
+    BibFsError, BlockSweep, FilesystemKind, FsEntry, ScanEvent, SweepObserver, DEFAULT_BATCH_SIZE,
+};
 use serde_json::json;
 
 use crate::bpb::parse_fat_boot;
@@ -109,106 +113,6 @@ fn free_runs(w: &Walker<'_>) -> Vec<(u32, u32)> {
         }
     }
     runs
-}
-
-fn read_free_space(w: &Walker<'_>, emit: &mut dyn FnMut(ScanEvent)) -> Result<Found, BibFsError> {
-    let geo = w.vol.geometry().clone();
-    let dev = w.vol.device();
-    let cs = u64::from(geo.cluster_size);
-    let bps = u64::from(geo.bytes_per_sector).max(512);
-    let mut found = Found::default();
-    // Reserved sectors (FAT) / sectors after the boot regions (exFAT).
-    let first = if geo.is_exfat() { 24 * bps } else { bps };
-    let mut off = first;
-    while off < geo.fat_offset.min(64 << 20) {
-        if let Ok((s, n)) = read_lenient(dev.as_ref(), off, 512) {
-            if n == 512 {
-                check_vbr(&s, off, &geo, &mut found);
-            }
-        }
-        off += bps;
-    }
-    let runs = free_runs(w);
-    let total: u64 = runs.iter().map(|r| u64::from(r.1) * cs).sum();
-    let mut done = 0u64;
-    let per_chunk = u32::try_from((CHUNK / cs).max(1)).unwrap_or(1);
-    let fat_opts = w.vol.fat_parse_options(&geo, true);
-    let ex_opts = exfat_dir::ParseOptions {
-        max_cluster: geo.max_cluster(),
-        include_deleted: true,
-        strict: true,
-    };
-    let mut last_progress = 0u64;
-    for (start, count) in runs {
-        let mut c = start;
-        let end = start + count;
-        while c < end {
-            w.opts.check_cancelled()?;
-            let n = per_chunk.min(end - c);
-            let Some(phys) = geo.cluster_offset(c) else {
-                break;
-            };
-            let len = usize::try_from(u64::from(n) * cs).unwrap_or(0);
-            let (buf, got) = match read_lenient(dev.as_ref(), phys, len) {
-                Ok(x) => x,
-                Err(e) => {
-                    emit(ScanEvent::Warning(format!(
-                        "orphan sweep: unreadable clusters {c}..{}: {e}",
-                        c + n
-                    )));
-                    c += n;
-                    continue;
-                }
-            };
-            let buf = buf.get(..got).unwrap_or_default();
-            for (k, sector) in buf.chunks(bps as usize).enumerate() {
-                let so = phys + k as u64 * bps;
-                if sector.len() < 512 {
-                    break;
-                }
-                check_vbr(sector, so, &geo, &mut found);
-                if let Some(dp) = fat_dir::dot_pair(sector, true) {
-                    found.dots.push(DotCandidate {
-                        offset: so,
-                        self_cluster: dp.self_cluster,
-                        parent_cluster: dp.parent_cluster,
-                    });
-                }
-            }
-            for (k, cl) in buf.chunks(cs as usize).enumerate() {
-                let cluster = c + k as u32;
-                if geo.is_exfat() {
-                    let p = exfat_dir::parse_dir(cl, &ex_opts, w.vol.upcase());
-                    if !p.sets.is_empty() {
-                        let kids = p
-                            .sets
-                            .iter()
-                            .filter(|s| s.is_dir())
-                            .map(|s| s.first_cluster)
-                            .collect();
-                        found.exfat.insert(cluster, kids);
-                    }
-                } else if fat_dir::dot_pair(cl, geo.uses_high_cluster()).is_none() {
-                    let (valid, invalid, _) = fat_dir::directory_likeness(cl, &fat_opts);
-                    if valid >= 2 && invalid == 0 {
-                        found.fragments.push(cluster);
-                    }
-                }
-            }
-            done += u64::from(n) * cs;
-            c += n;
-            if done - last_progress >= 64 << 20 || done == total {
-                last_progress = done;
-                emit(ScanEvent::Progress {
-                    phase: "orphan sweep".into(),
-                    bytes_done: done,
-                    bytes_total: total,
-                    entries_found: w.entries.len() as u64,
-                });
-            }
-        }
-    }
-    Ok(found)
 }
 
 /// Device offset of cluster `c` in `geo`, honouring FAT12/16's 16-bit cluster fields.
@@ -348,24 +252,147 @@ fn walk_fragment(w: &mut Walker<'_>, f: (u64, usize, u32, usize)) -> Result<(), 
     )
 }
 
-struct FatSweepObserver<'a> {
+/// First mid-sweep flush after this many directory clusters (or any lost boot
+/// sector).
+const FIRST_FLUSH_UNITS: usize = 8;
+/// Later flushes after this many directory clusters.
+const SUBSEQUENT_FLUSH_UNITS: usize = 2_048;
+/// Time after which pending clusters are flushed before the first flush.
+const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Time after which pending clusters are flushed later on.
+const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Incremental emission of the walker's entries: what is new since the last call,
+/// with the live ancestors deleted entries need (when live entries are not wanted),
+/// then entries changed since they were sent (adopted orphan subtrees).
+#[derive(Debug, Default)]
+pub(crate) struct Stream {
+    next: usize,
+    emitted: HashSet<u64>,
+    index: HashMap<u64, usize>,
+    indexed: usize,
+    include_live: bool,
+}
+
+impl Stream {
+    pub(crate) fn new(include_live: bool) -> Self {
+        Self {
+            include_live,
+            ..Self::default()
+        }
+    }
+
+    /// Records ids sent by the caller.
+    pub(crate) fn mark_emitted(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.emitted.extend(ids);
+    }
+
+    /// Entries to send now.
+    pub(crate) fn take(&mut self, w: &mut Walker<'_>) -> Vec<FsEntry> {
+        let len = w.entries.len();
+        for i in self.indexed..len {
+            if let Some(e) = w.entries.get(i) {
+                self.index.insert(e.id, i);
+            }
+        }
+        self.indexed = len;
+        let mut out = Vec::new();
+        let mut round: HashSet<u64> = HashSet::new();
+        for i in self.next..len {
+            let Some(e) = w.entries.get(i) else { break };
+            if !e.deleted || self.emitted.contains(&e.id) {
+                continue;
+            }
+            if !self.include_live {
+                let mut chain = Vec::new();
+                let mut cur = e.parent_id;
+                let mut guard = 0;
+                while let Some(p) = cur {
+                    guard += 1;
+                    if guard > 4096 || self.emitted.contains(&p) {
+                        break;
+                    }
+                    let Some(pe) = self.index.get(&p).and_then(|&x| w.entries.get(x)) else {
+                        break;
+                    };
+                    if pe.deleted {
+                        break;
+                    }
+                    chain.push(pe.clone());
+                    cur = pe.parent_id;
+                }
+                for a in chain.into_iter().rev() {
+                    if self.emitted.insert(a.id) {
+                        round.insert(a.id);
+                        out.push(a);
+                    }
+                }
+            }
+            self.emitted.insert(e.id);
+            round.insert(e.id);
+            out.push(e.clone());
+        }
+        self.next = len;
+        for i in std::mem::take(&mut w.dirty) {
+            let Some(e) = w.entries.get(i) else { continue };
+            if round.insert(e.id) && self.emitted.contains(&e.id) {
+                out.push(e.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Sends `list` in batches without checking the stop flag (a stopped sweep still
+/// places what it found).
+fn send(emit: &mut dyn FnMut(ScanEvent), list: Vec<FsEntry>) {
+    let mut it = list.into_iter().peekable();
+    while it.peek().is_some() {
+        let batch: Vec<FsEntry> = it.by_ref().take(DEFAULT_BATCH_SIZE).collect();
+        emit(ScanEvent::EntriesBatch(batch));
+    }
+}
+
+/// What the sweep found and has not walked yet.
+#[derive(Debug, Default)]
+struct Pending {
+    found: Found,
+    /// Dot candidates not walked yet (waiting for their parent or a geometry).
+    waiting: Vec<DotCandidate>,
+    /// exFAT entry-set clusters seen so far (with their subdirectory clusters).
+    exfat_all: BTreeMap<u32, Vec<u32>>,
+    /// Lost boot sectors reported so far.
+    vbrs_done: usize,
+}
+
+struct FatSweepObserver<'a, 'w> {
+    w: &'a mut Walker<'w>,
+    emit: &'a mut dyn FnMut(ScanEvent),
+    stream: &'a mut Stream,
     geo: Geometry,
-    alloc: Option<&'a bib_fs::BlockBitmap>,
-    seen: &'a HashSet<u64>,
-    upcase: Option<&'a crate::exfat_dir::Upcase>,
     fat_opts: fat_dir::ParseOptions,
     ex_opts: exfat_dir::ParseOptions,
     bps: u64,
     first_reserved: u64,
     fat_limit: u64,
-    found: Found,
+    pending: Pending,
+    /// Directory clusters found since the last flush.
+    units: usize,
+    /// End of the last chunk seen.
+    swept: u64,
+    last_flush: Instant,
+    flushes: u32,
     /// Pending partial cluster straddling the previous chunk's end when `data_offset`
     /// is not aligned to `cluster_size`.
     carry: Option<(u32, u64, Vec<u8>)>,
 }
 
-impl<'a> FatSweepObserver<'a> {
-    fn new(w: &'a Walker<'_>) -> Self {
+impl<'a, 'w> FatSweepObserver<'a, 'w> {
+    fn new(
+        w: &'a mut Walker<'w>,
+        emit: &'a mut dyn FnMut(ScanEvent),
+        stream: &'a mut Stream,
+    ) -> Self {
         let geo = w.vol.geometry().clone();
         let bps = u64::from(geo.bytes_per_sector).max(512);
         let first_reserved = if geo.is_exfat() { 24 * bps } else { bps };
@@ -377,16 +404,20 @@ impl<'a> FatSweepObserver<'a> {
             strict: true,
         };
         Self {
+            w,
+            emit,
+            stream,
             geo,
-            alloc: w.vol.allocation(),
-            seen: &w.seen,
-            upcase: w.vol.upcase(),
             fat_opts,
             ex_opts,
             bps,
             first_reserved,
             fat_limit,
-            found: Found::default(),
+            pending: Pending::default(),
+            units: 0,
+            swept: 0,
+            last_flush: Instant::now(),
+            flushes: 0,
             carry: None,
         }
     }
@@ -395,28 +426,32 @@ impl<'a> FatSweepObserver<'a> {
         cluster >= 2
             && cluster <= self.geo.max_cluster()
             && self
-                .alloc
+                .w
+                .vol
+                .allocation()
                 .is_none_or(|b| !b.is_allocated(u64::from(cluster - 2)))
-            && !self.seen.contains(&phys)
+            && !self.w.seen.contains(&phys)
     }
 
     fn inspect_free_cluster(&mut self, cluster: u32, phys: u64, cl: &[u8]) {
+        let found = &mut self.pending.found;
         for (k, sector) in cl.chunks(self.bps as usize).enumerate() {
             let so = phys + k as u64 * self.bps;
             if sector.len() < 512 {
                 break;
             }
-            check_vbr(sector, so, &self.geo, &mut self.found);
+            check_vbr(sector, so, &self.geo, found);
             if let Some(dp) = fat_dir::dot_pair(sector, true) {
-                self.found.dots.push(DotCandidate {
+                found.dots.push(DotCandidate {
                     offset: so,
                     self_cluster: dp.self_cluster,
                     parent_cluster: dp.parent_cluster,
                 });
+                self.units += 1;
             }
         }
         if self.geo.is_exfat() {
-            let p = exfat_dir::parse_dir(cl, &self.ex_opts, self.upcase);
+            let p = exfat_dir::parse_dir(cl, &self.ex_opts, self.w.vol.upcase());
             if !p.sets.is_empty() {
                 let kids = p
                     .sets
@@ -424,19 +459,81 @@ impl<'a> FatSweepObserver<'a> {
                     .filter(|s| s.is_dir())
                     .map(|s| s.first_cluster)
                     .collect();
-                self.found.exfat.insert(cluster, kids);
+                found.exfat.insert(cluster, kids);
+                self.units += 1;
             }
         } else if fat_dir::dot_pair(cl, self.geo.uses_high_cluster()).is_none() {
             let (valid, invalid, _) = fat_dir::directory_likeness(cl, &self.fat_opts);
             if valid >= 2 && invalid == 0 {
-                self.found.fragments.push(cluster);
+                found.fragments.push(cluster);
             }
+        }
+    }
+
+    /// `true` when a flush is due.
+    fn due(&self) -> bool {
+        let new_vbr = self.pending.found.vbrs.len() > self.pending.vbrs_done;
+        if new_vbr {
+            return true;
+        }
+        if self.units == 0 {
+            return false;
+        }
+        let (n, t) = if self.flushes == 0 {
+            (FIRST_FLUSH_UNITS, FIRST_FLUSH_INTERVAL)
+        } else {
+            (SUBSEQUENT_FLUSH_UNITS, SUBSEQUENT_FLUSH_INTERVAL)
+        };
+        self.units >= n || self.last_flush.elapsed() >= t
+    }
+
+    /// Walks what is ready and sends the new entries.
+    fn flush(&mut self, last: bool) {
+        let swept = if last { u64::MAX } else { self.swept };
+        // The last flush places everything found even when the scan was stopped (the
+        // bytes already swept are not read again when it resumes).
+        self.w.ignore_stop = last;
+        let r = rebuild(self.w, &mut self.pending, &mut *self.emit, swept, last);
+        self.w.ignore_stop = false;
+        if r.is_err() && !last {
+            return;
+        }
+        self.w.finalize();
+        for w in std::mem::take(&mut self.w.warnings) {
+            (self.emit)(ScanEvent::Warning(w));
+        }
+        let list = self.stream.take(self.w);
+        send(&mut *self.emit, list);
+        self.units = 0;
+        self.flushes += 1;
+        self.last_flush = Instant::now();
+    }
+
+    /// Reports sweep progress (own read loop only).
+    fn progress(&mut self, done: u64, total: u64) {
+        (self.emit)(ScanEvent::Progress {
+            phase: "orphan sweep".into(),
+            bytes_done: done,
+            bytes_total: total,
+            entries_found: self.w.entries.len() as u64,
+        });
+    }
+}
+
+impl SweepObserver for FatSweepObserver<'_, '_> {
+    fn on_chunk(&mut self, phys_offset: u64, data: &[u8]) {
+        self.observe(phys_offset, data);
+        self.swept = self
+            .swept
+            .max(phys_offset.saturating_add(data.len() as u64));
+        if !self.w.opts.is_cancelled() && self.due() {
+            self.flush(false);
         }
     }
 }
 
-impl SweepObserver for FatSweepObserver<'_> {
-    fn on_chunk(&mut self, phys_offset: u64, data: &[u8]) {
+impl FatSweepObserver<'_, '_> {
+    fn observe(&mut self, phys_offset: u64, data: &[u8]) {
         let chunk_start = phys_offset;
         let chunk_end = phys_offset.saturating_add(data.len() as u64);
         let cs = u64::from(self.geo.cluster_size);
@@ -472,7 +569,7 @@ impl SweepObserver for FatSweepObserver<'_> {
             while off + 512 <= hi {
                 let rel = (off - chunk_start) as usize;
                 if let Some(sec) = data.get(rel..rel + 512) {
-                    check_vbr(sec, off, &self.geo, &mut self.found);
+                    check_vbr(sec, off, &self.geo, &mut self.pending.found);
                 }
                 off = off.saturating_add(self.bps);
             }
@@ -512,35 +609,99 @@ impl SweepObserver for FatSweepObserver<'_> {
     }
 }
 
-/// Runs the sweep and walks every orphaned directory found.
-pub(crate) fn run(w: &mut Walker<'_>, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
-    let found = read_free_space(w, emit)?;
-    rebuild(w, found, emit)
+/// Reads the reserved sectors and the free clusters itself, feeding the observer
+/// (used when the engine offers no fused sweep).
+fn read_free_space(o: &mut FatSweepObserver<'_, '_>) -> Result<(), BibFsError> {
+    let geo = o.geo.clone();
+    let dev = Arc::clone(o.w.vol.device());
+    let cs = u64::from(geo.cluster_size);
+    // Reserved sectors (FAT) / sectors after the boot regions (exFAT).
+    if o.fat_limit > o.first_reserved {
+        let len = usize::try_from(o.fat_limit - o.first_reserved).unwrap_or(0);
+        if let Ok((buf, got)) = read_lenient(dev.as_ref(), o.first_reserved, len) {
+            o.observe(o.first_reserved, buf.get(..got).unwrap_or_default());
+        }
+    }
+    let runs = free_runs(o.w);
+    let total: u64 = runs.iter().map(|r| u64::from(r.1) * cs).sum();
+    let mut done = 0u64;
+    let per_chunk = u32::try_from((CHUNK / cs).max(1)).unwrap_or(1);
+    let mut last_progress = 0u64;
+    for (start, count) in runs {
+        let mut c = start;
+        let end = start + count;
+        while c < end {
+            o.w.opts.check_cancelled()?;
+            let n = per_chunk.min(end - c);
+            let Some(phys) = geo.cluster_offset(c) else {
+                break;
+            };
+            let len = usize::try_from(u64::from(n) * cs).unwrap_or(0);
+            match read_lenient(dev.as_ref(), phys, len) {
+                Ok((buf, got)) => {
+                    let buf = buf.get(..got).unwrap_or_default();
+                    o.on_chunk(phys, buf);
+                }
+                Err(e) => (o.emit)(ScanEvent::Warning(format!(
+                    "orphan sweep: unreadable clusters {c}..{}: {e}",
+                    c + n
+                ))),
+            }
+            done += u64::from(n) * cs;
+            c += n;
+            if done - last_progress >= 64 << 20 || done == total {
+                last_progress = done;
+                o.progress(done, total);
+            }
+        }
+    }
+    Ok(())
 }
 
-/// Runs the fused sweep shared with the carver, then rebuilds every orphaned directory
-/// observed. Returns `Ok(true)` if the sweep was cancelled before reaching the end.
+/// Runs the sweep itself, walking orphaned directories and streaming them as they are
+/// found.
+pub(crate) fn run(
+    w: &mut Walker<'_>,
+    emit: &mut dyn FnMut(ScanEvent),
+    stream: &mut Stream,
+) -> Result<(), BibFsError> {
+    let mut o = FatSweepObserver::new(w, emit, stream);
+    let r = read_free_space(&mut o);
+    o.flush(true);
+    r
+}
+
+/// Runs the engine's fused sweep shared with the carver, walking and streaming
+/// orphaned directories mid-sweep. Returns `Ok(true)` if the sweep was cancelled
+/// before reaching the end.
 pub(crate) fn run_with_sweep(
     w: &mut Walker<'_>,
     emit: &mut dyn FnMut(ScanEvent),
     sweep: &mut dyn BlockSweep,
+    stream: &mut Stream,
 ) -> Result<bool, BibFsError> {
-    let mut observer = FatSweepObserver::new(w);
-    let report = sweep.run(&mut observer)?;
-    let found = observer.found;
-    rebuild(w, found, emit)?;
-    Ok(!report.complete)
+    let mut o = FatSweepObserver::new(w, emit, stream);
+    let report = sweep.run(&mut o);
+    o.flush(true);
+    Ok(!report?.complete)
 }
 
+/// Walks what is ready of the pending finds. Dot candidates wait until their parent
+/// cluster can no longer turn up later in the sweep (`swept` is past it, or it is not
+/// free), so subtrees stay attached; fragments and unmatched candidates wait for the
+/// end (`last`). Folders walked before their parent are adopted by it later.
 fn rebuild(
     w: &mut Walker<'_>,
-    found: Found,
+    p: &mut Pending,
     emit: &mut dyn FnMut(ScanEvent),
+    swept: u64,
+    last: bool,
 ) -> Result<(), BibFsError> {
     let active = w.vol.geometry().clone();
     let dev_len = w.vol.device().len();
+    let found = std::mem::take(&mut p.found);
 
-    for v in &found.vbrs {
+    for v in found.vbrs.iter().skip(p.vbrs_done) {
         emit(ScanEvent::Warning(format!(
             "lost {} boot sector at byte {} (volume start {}, {} byte clusters)",
             v.geometry.kind, v.offset, v.geometry.base, v.geometry.cluster_size
@@ -552,6 +713,8 @@ fn rebuild(
             w.geo_labels.push(format!("lost_boot_sector@{}", v.offset));
         }
     }
+    p.vbrs_done = found.vbrs.len();
+    p.found.vbrs = found.vbrs;
 
     // ---- FAT `.`/`..` candidates: match each to a geometry.
     let mut matched: Vec<(DotCandidate, usize)> = Vec::new();
@@ -563,10 +726,12 @@ fn rebuild(
                 && dot_offset(g, d.self_cluster) == Some(d.offset)
         })
     };
-    for d in &found.dots {
-        match match_geo(w, d) {
-            Some(g) => matched.push((*d, g)),
-            None => unmatched.push(*d),
+    let mut all = std::mem::take(&mut p.waiting);
+    all.extend(found.dots);
+    for d in all {
+        match match_geo(w, &d) {
+            Some(g) => matched.push((d, g)),
+            None => unmatched.push(d),
         }
     }
     for _ in 0..4 {
@@ -596,18 +761,22 @@ fn rebuild(
         }
     }
 
-    // Directory clusters without `.`/`..` whose subdirectories validate (typically an
-    // earlier format's root directory) go first, so their subtrees stay attached.
-    let frags: Vec<(u64, usize, u32, usize)> = if active.is_exfat() {
+    let mut fragments = std::mem::take(&mut p.found.fragments);
+    fragments.extend(found.fragments);
+    let frags: Vec<(u64, usize, u32, usize)> = if !last || active.is_exfat() {
         Vec::new()
     } else {
-        found
-            .fragments
+        fragments
             .iter()
             .filter_map(|&c| active.cluster_offset(c))
             .filter_map(|off| fragment_geometry(w, off).map(|(g, gc, h)| (off, g, gc, h)))
             .collect()
     };
+    if !last {
+        p.found.fragments = fragments;
+    }
+    // Directory clusters without `.`/`..` whose subdirectories validate (typically an
+    // earlier format's root directory) go first, so their subtrees stay attached.
     for f in frags.iter().filter(|f| f.3 > 0) {
         walk_fragment(w, *f)?;
     }
@@ -619,12 +788,16 @@ fn rebuild(
             d.parent_cluster != d.self_cluster && keys.contains(&(*g, d.parent_cluster));
         (has_parent, d.offset)
     });
-    for (d, g) in &matched {
+    for (d, g) in matched {
         if w.seen.contains(&d.offset) {
             continue;
         }
-        let label = w.geo_labels.get(*g).cloned().unwrap_or_default();
-        let name = if *g == 0 {
+        if !last && !parent_settled(w, &d, g, swept, &keys) {
+            p.waiting.push(d);
+            continue;
+        }
+        let label = w.geo_labels.get(g).cloned().unwrap_or_default();
+        let name = if g == 0 {
             format!("Folder_{}", d.self_cluster)
         } else {
             format!("Folder_{}@{:x}", d.self_cluster, d.offset)
@@ -635,7 +808,7 @@ fn rebuild(
             DirLoc::FatRecovered {
                 first: d.self_cluster,
             },
-            *g,
+            g,
             true,
             json!({
                 "orphan": true,
@@ -646,50 +819,57 @@ fn rebuild(
             }),
         )?;
     }
-    // Directory starts with no usable geometry: list their first cluster only.
-    for d in &unmatched {
-        if w.seen.contains(&d.offset) {
-            continue;
+    if !last {
+        p.waiting.extend(unmatched);
+    } else {
+        // Directory starts with no usable geometry: list their first cluster only.
+        for d in &unmatched {
+            if w.seen.contains(&d.offset) {
+                continue;
+            }
+            w.walk_orphan(
+                &format!("Folder@{:x}", d.offset),
+                d.offset,
+                DirLoc::Raw {
+                    offset: d.offset,
+                    len: active.cluster_size.max(512),
+                },
+                0,
+                false,
+                json!({
+                    "orphan": true,
+                    "first_cluster": d.self_cluster,
+                    "parent_cluster": d.parent_cluster,
+                    "offset": d.offset,
+                    "geometry": "unknown",
+                }),
+            )?;
         }
-        w.walk_orphan(
-            &format!("Folder@{:x}", d.offset),
-            d.offset,
-            DirLoc::Raw {
-                offset: d.offset,
-                len: active.cluster_size.max(512),
-            },
-            0,
-            false,
-            json!({
-                "orphan": true,
-                "first_cluster": d.self_cluster,
-                "parent_cluster": d.parent_cluster,
-                "offset": d.offset,
-                "geometry": "unknown",
-            }),
-        )?;
-    }
-    // Directory clusters without `.`/`..` (continuations whose start is gone).
-    for f in frags.iter().filter(|f| f.3 == 0) {
-        walk_fragment(w, *f)?;
+        // Directory clusters without `.`/`..` (continuations whose start is gone).
+        for f in frags.iter().filter(|f| f.3 == 0) {
+            walk_fragment(w, *f)?;
+        }
     }
 
-    // ---- exFAT entry-set clusters.
+    // ---- exFAT entry-set clusters: unreferenced ones (roots) as they turn up, the
+    // rest (normally reached through their parent) at the end.
     if active.is_exfat() {
-        let referenced: HashSet<u32> = found.exfat.values().flatten().copied().collect();
-        let mut order: Vec<u32> = found
-            .exfat
+        p.exfat_all.extend(found.exfat);
+        let referenced: HashSet<u32> = p.exfat_all.values().flatten().copied().collect();
+        let mut order: Vec<u32> = p
+            .exfat_all
             .keys()
             .copied()
             .filter(|c| !referenced.contains(c))
             .collect();
-        order.extend(
-            found
-                .exfat
-                .keys()
-                .copied()
-                .filter(|c| referenced.contains(c)),
-        );
+        if last {
+            order.extend(
+                p.exfat_all
+                    .keys()
+                    .copied()
+                    .filter(|c| referenced.contains(c)),
+            );
+        }
         for c in order {
             let Some(off) = active.cluster_offset(c) else {
                 continue;
@@ -708,4 +888,36 @@ fn rebuild(
         }
     }
     Ok(())
+}
+
+/// `true` when the parent directory of candidate `d` can no longer be found later in
+/// the sweep: it is the root, itself, already walked, a candidate of this round, not
+/// free in the active volume, or already swept past.
+fn parent_settled(
+    w: &Walker<'_>,
+    d: &DotCandidate,
+    g: usize,
+    swept: u64,
+    keys: &HashSet<(usize, u32)>,
+) -> bool {
+    if d.parent_cluster < 2 || d.parent_cluster == d.self_cluster {
+        return true;
+    }
+    if keys.contains(&(g, d.parent_cluster)) {
+        return true;
+    }
+    let Some(geo) = w.geos.get(g) else {
+        return true;
+    };
+    let Some(off) = dot_offset(geo, d.parent_cluster) else {
+        return true;
+    };
+    if off < swept || w.seen.contains(&off) {
+        return true;
+    }
+    if g == 0 {
+        let alloc = w.vol.allocation();
+        return alloc.is_some_and(|b| b.is_allocated(u64::from(d.parent_cluster - 2)));
+    }
+    false
 }

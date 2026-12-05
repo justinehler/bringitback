@@ -19,7 +19,6 @@
 //! 3. `orphan sweep` ([`ScanMode::DeepMetadata`] and above): free clusters are searched
 //!    for orphaned directories and lost boot sectors ([`bib_fs::EntrySource::DeletedOrphan`]).
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bib_fs::{
@@ -222,7 +221,7 @@ impl FatMounted {
 
         out.phase("live tree");
         walker.walk_live()?;
-        let mut emitted: HashSet<u64> = HashSet::new();
+        let mut stream = sweep::Stream::new(opts.include_live);
         if opts.include_live {
             let live: Vec<FsEntry> = walker
                 .entries
@@ -230,67 +229,45 @@ impl FatMounted {
                 .filter(|e| !e.deleted)
                 .cloned()
                 .collect();
-            emitted.extend(live.iter().map(|e| e.id));
+            stream.mark_emitted(live.iter().map(|e| e.id));
             out.entries(live, opts)?;
         }
         out.progress("live tree", opts)?;
 
+        // Deleted entries the live metadata still describes, sent before the sweep.
         out.phase("deleted entries");
         walker.walk_deleted()?;
+        walker.finalize();
+        for w in std::mem::take(&mut walker.warnings) {
+            (out.emit)(ScanEvent::Warning(w));
+        }
+        let first = stream.take(&mut walker);
+        out.entries(first, opts)?;
+
+        // Orphaned directories in free space, streamed while the sweep runs.
         let mut sweep_cancelled = false;
         if opts.mode != ScanMode::FastOnly {
             if let Some(sweep) = sweep {
-                sweep_cancelled = sweep::run_with_sweep(&mut walker, out.emit, sweep)?;
+                sweep_cancelled = sweep::run_with_sweep(&mut walker, out.emit, sweep, &mut stream)?;
             } else {
                 out.phase("orphan sweep");
-                sweep::run(&mut walker, out.emit)?;
+                sweep::run(&mut walker, out.emit, &mut stream)?;
             }
         }
         walker.finalize();
         for w in std::mem::take(&mut walker.warnings) {
             (out.emit)(ScanEvent::Warning(w));
         }
-
-        // Remaining entries: deleted ones, plus (when live entries are not wanted) the
-        // live directories needed to place them.
-        let entries = std::mem::take(&mut walker.entries);
-        let mut needed: HashSet<u64> = HashSet::new();
-        if !opts.include_live {
-            let by_id: HashMap<u64, &FsEntry> = entries.iter().map(|e| (e.id, e)).collect();
-            for e in entries.iter().filter(|e| e.deleted) {
-                let mut cur = e.parent_id;
-                let mut guard = 0;
-                while let Some(p) = cur {
-                    guard += 1;
-                    if guard > 4096 || !needed.insert(p) {
-                        break;
-                    }
-                    cur = by_id.get(&p).and_then(|x| x.parent_id);
-                }
-            }
-        }
-        let rest: Vec<FsEntry> = entries
-            .into_iter()
-            .filter(|e| !emitted.contains(&e.id) && (e.deleted || needed.contains(&e.id)))
-            .collect();
-        // Needed live ancestors come first (they precede their deleted children in
-        // discovery order already, but deleted entries of the live phase may precede
-        // later live directories).
-        let (live, deleted): (Vec<FsEntry>, Vec<FsEntry>) =
-            rest.into_iter().partition(|e| !e.deleted);
+        let rest = stream.take(&mut walker);
         if sweep_cancelled {
             // Emit whatever was discovered before cancellation without checking the
             // stop flag again, then report Cancelled so the metadata pass is not marked done.
-            for batch in live.chunks(DEFAULT_BATCH_SIZE) {
-                (out.emit)(ScanEvent::EntriesBatch(batch.to_vec()));
-            }
-            for batch in deleted.chunks(DEFAULT_BATCH_SIZE) {
+            for batch in rest.chunks(DEFAULT_BATCH_SIZE) {
                 (out.emit)(ScanEvent::EntriesBatch(batch.to_vec()));
             }
             return Err(BibFsError::Cancelled);
         }
-        out.entries(live, opts)?;
-        out.entries(deleted, opts)?;
+        out.entries(rest, opts)?;
         out.progress("complete", opts)
     }
 }
