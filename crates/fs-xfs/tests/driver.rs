@@ -388,3 +388,75 @@ fn absurd_superblock_geometry_never_panics() {
     let _ = sb.make_ino(u32::MAX, 1);
     let _ = sb.inode_offset(u64::MAX);
 }
+
+/// Feeds the device to a fused-sweep observer in chunks that do not line up with
+/// filesystem blocks.
+struct ChunkSweep {
+    dev: Arc<dyn BlockDevice>,
+    chunk: usize,
+    chunks: usize,
+}
+
+impl bib_fs::BlockSweep for ChunkSweep {
+    fn run(
+        &mut self,
+        observer: &mut dyn bib_fs::SweepObserver,
+    ) -> Result<bib_fs::SweepReport, BibFsError> {
+        let len = self.dev.len();
+        let mut buf = vec![0u8; self.chunk];
+        let mut off = 0u64;
+        while off < len {
+            let n = (len - off).min(self.chunk as u64) as usize;
+            self.dev.read_exact_at(off, &mut buf[..n]).unwrap();
+            observer.on_chunk(off, &buf[..n]);
+            self.chunks += 1;
+            off += n as u64;
+        }
+        Ok(bib_fs::SweepReport {
+            start_offset: 0,
+            bytes_scanned: len,
+            complete: true,
+        })
+    }
+}
+
+#[test]
+fn fused_sweep_matches_own_sweep() {
+    for ver in [Ver::V4, Ver::V5] {
+        let f = fixture(ver);
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(f.image.clone()));
+        let fs = XfsDriver.open(Arc::clone(&dev)).unwrap();
+        let own = scan(fs.as_ref(), ScanMode::FullWithCarve);
+        let mut sweep = ChunkSweep {
+            dev,
+            chunk: 3 * BS as usize + 100,
+            chunks: 0,
+        };
+        let mut log = Vec::new();
+        fs.scan_with_sweep(
+            &ScanOptions::new(ScanMode::FullWithCarve),
+            &mut |ev| {
+                if let ScanEvent::EntriesBatch(b) = ev {
+                    log.extend(b);
+                }
+            },
+            &mut sweep,
+        )
+        .unwrap();
+        assert!(sweep.chunks > 0);
+        let mut last = std::collections::HashMap::new();
+        for e in log {
+            last.insert(e.id, e);
+        }
+        let fused: Vec<FsEntry> = last.into_values().collect();
+        let problems = conformance::check_entries(&fused);
+        assert!(problems.is_empty(), "{problems:#?}");
+        let mut a: Vec<(&str, bool)> = own.iter().map(|e| (e.path.as_str(), e.deleted)).collect();
+        let mut b: Vec<(&str, bool)> = fused.iter().map(|e| (e.path.as_str(), e.deleted)).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "{ver:?}");
+        let unreach = format!("{ORPHAN_DIR}/inode-{}", f.ino["unreachable"]);
+        assert!(fused.iter().any(|e| e.path == unreach));
+    }
+}

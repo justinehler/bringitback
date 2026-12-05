@@ -30,8 +30,8 @@
 use std::sync::{Arc, OnceLock};
 
 use bib_fs::{
-    read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, EntryKind,
-    FilesystemDriver, FilesystemKind, FsEntry, HistoryPoint, MountedFs, ProbeConfidence,
+    read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, BlockSweep,
+    EntryKind, FilesystemDriver, FilesystemKind, FsEntry, HistoryPoint, MountedFs, ProbeConfidence,
     ProbeResult, RecoveryHealth, ScanEvent, ScanOptions, UnlockCredentials,
 };
 use serde_json::json;
@@ -168,6 +168,25 @@ impl XfsMounted {
     }
 }
 
+impl XfsMounted {
+    fn scan_inner(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: Option<&mut dyn BlockSweep>,
+    ) -> Result<(), BibFsError> {
+        let bm = self.bitmap().ok();
+        if let Some((_, failed)) = bm {
+            if !failed.is_empty() {
+                emit(ScanEvent::Warning(format!(
+                    "free-space btrees unreadable in AG(s) {failed:?}; their blocks count as in use"
+                )));
+            }
+        }
+        crate::scan::scan(&self.fs, bm.map(|(b, _)| b.as_ref()), opts, emit, sweep)
+    }
+}
+
 impl MountedFs for XfsMounted {
     fn info(&self) -> ProbeResult {
         let f = FoundSuperblock {
@@ -187,15 +206,19 @@ impl MountedFs for XfsMounted {
     }
 
     fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
-        let bm = self.bitmap().ok();
-        if let Some((_, failed)) = bm {
-            if !failed.is_empty() {
-                emit(ScanEvent::Warning(format!(
-                    "free-space btrees unreadable in AG(s) {failed:?}; their blocks count as in use"
-                )));
-            }
+        self.scan_inner(opts, emit, None)
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        if opts.mode == bib_fs::ScanMode::FastOnly || opts.history_id.is_some() {
+            return self.scan(opts, emit);
         }
-        crate::scan::scan(&self.fs, bm.map(|(b, _)| b.as_ref()), opts, emit)
+        self.scan_inner(opts, emit, Some(sweep))
     }
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {

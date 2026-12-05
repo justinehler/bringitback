@@ -3,10 +3,13 @@
 //! and directory blocks), deleted-directory reconstruction and orphan placement.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use bib_fs::{
-    score_extents, BibFsError, BlockBitmap, EntryKind, EntrySource, FsEntry, RecoveryHealth,
-    ScanEvent, ScanMode, ScanOptions, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
+    score_extents, BibFsError, BlockBitmap, BlockSweep, EntryKind, EntrySource, FsEntry,
+    RecoveryHealth, ScanEvent, ScanMode, ScanOptions, SweepObserver, DEFAULT_BATCH_SIZE,
+    ORPHAN_DIR,
 };
 use serde_json::{json, Map, Value};
 
@@ -466,6 +469,7 @@ struct Recovery<'a> {
     /// Directory blocks found by the sweep: (owner dir, block).
     swept_dirs: Vec<(Option<u64>, DirBlock)>,
     swept_bytes: u64,
+    swept_inodes: usize,
     sweep_truncated: bool,
 }
 
@@ -490,6 +494,7 @@ impl<'a> Recovery<'a> {
             unreadable: HashSet::new(),
             swept_dirs: Vec::new(),
             swept_bytes: 0,
+            swept_inodes: 0,
             sweep_truncated: false,
         };
         for n in &walk.names {
@@ -795,107 +800,299 @@ impl<'a> Recovery<'a> {
         Ok(())
     }
 
-    /// Sweeps the free space of every AG for inode chunks and directory blocks left
-    /// by deleted files and directories.
-    fn sweep(
-        &mut self,
-        opts: &ScanOptions,
-        em: &mut Emitter<'_>,
-        limit: Option<u64>,
-    ) -> Result<(), BibFsError> {
-        let fs = self.fs;
-        let sb = fs.sb().clone();
+    /// Free space of every AG as device byte ranges `(start, end)`, in order (a whole
+    /// AG when its free-space btrees are unreadable).
+    fn free_ranges(&self) -> Vec<(u64, u64)> {
+        let sb = self.fs.sb();
         let bs = u64::from(sb.blocksize);
-        let dbs = sb.dir_blksize() as usize;
-        let isize = usize::from(sb.inodesize);
-        let total_free: u64 = sb.fdblocks.saturating_mul(bs);
-        let mut buf = vec![0u8; SWEEP_WINDOW as usize];
-        let mut dbuf = vec![0u8; dbs];
-        const MAX_SWEPT_INODES: usize = 250_000;
-        const MAX_SWEPT_DIRS: usize = 50_000;
-        let mut found_inodes: Vec<(u64, Vec<u8>)> = Vec::new();
-        'outer: for agno in 0..sb.agcount {
-            let free = ag::free_extents(fs.dev(), &sb, agno)
+        let mut out = Vec::new();
+        for agno in 0..sb.agcount {
+            let free = ag::free_extents(self.fs.dev(), sb, agno)
                 .unwrap_or_else(|| vec![(0, sb.ag_length(agno))]);
             for (start, count) in free {
-                let mut agbno = u64::from(start);
-                let end = u64::from(start) + u64::from(count);
-                while agbno < end {
-                    opts.check_cancelled()?;
-                    if let Some(l) = limit {
-                        if self.swept_bytes >= l {
-                            self.sweep_truncated = true;
-                            break 'outer;
-                        }
-                    }
-                    let nblocks = (end - agbno).min(SWEEP_WINDOW / bs);
-                    let Some(off) = sb.agb_offset(agno, agbno as u32) else {
-                        break;
-                    };
-                    let len = (nblocks * bs) as usize;
-                    let Some(win) = buf.get_mut(..len) else {
-                        break;
-                    };
-                    let n = fs.dev().read_at(off, win).unwrap_or(0);
-                    let data = win.get(..n).unwrap_or_default();
-                    for b in 0..(n as u64 / bs) {
-                        let boff = (b * bs) as usize;
-                        let Some(blk) = data.get(boff..boff + bs as usize) else {
-                            continue;
-                        };
-                        if dir::is_data_block(blk, &sb) {
-                            if self.swept_dirs.len() >= MAX_SWEPT_DIRS {
-                                continue;
-                            }
-                            let full = if dbs as u64 <= bs {
-                                Some(blk)
-                            } else if fs.dev().read_exact_at(off + b * bs, &mut dbuf).is_ok() {
-                                Some(dbuf.as_slice())
-                            } else {
-                                None
-                            };
-                            if let Some(d) = full.and_then(|f| dir::parse_data_block(f, &sb)) {
-                                let owner = d.owner.or(d.dot);
-                                self.swept_dirs.push((owner, d));
-                            }
-                            continue;
-                        }
-                        if found_inodes.len() >= MAX_SWEPT_INODES {
-                            continue;
-                        }
-                        for slot in 0..usize::from(sb.inopblock) {
-                            let s = slot * isize;
-                            let Some(raw) = blk.get(s..s + isize) else {
-                                continue;
-                            };
-                            if be16(raw, 0) != XFS_DINODE_MAGIC {
-                                continue;
-                            }
-                            let agino = ((agbno + b) << sb.inopblog) | slot as u64;
-                            let ino = sb.make_ino(agno, agino as u32);
-                            found_inodes.push((ino, raw.to_vec()));
-                            if found_inodes.len() >= MAX_SWEPT_INODES {
-                                break;
-                            }
-                        }
-                    }
-                    self.swept_bytes += nblocks * bs;
-                    agbno += nblocks;
-                    if self.swept_bytes % (64 << 20) < nblocks * bs {
-                        em.progress("free-space sweep", self.swept_bytes, total_free);
-                    }
+                if let Some(off) = sb.agb_offset(agno, start) {
+                    out.push((off, off.saturating_add(u64::from(count) * bs)));
                 }
             }
         }
-        for (owner, d) in std::mem::take(&mut self.swept_dirs) {
-            self.add_names(owner, &d, "swept_directory_block");
-            self.swept_dirs.push((owner, d));
+        out.sort_unstable();
+        out
+    }
+
+    /// Inspects one free filesystem block at device byte `off`: a directory data block,
+    /// or inode slots of a freed inode chunk (kept in `inodes`).
+    fn sweep_block(&mut self, off: u64, blk: &[u8], inodes: &mut Vec<(u64, Vec<u8>)>) {
+        const MAX_SWEPT_INODES: usize = 250_000;
+        const MAX_SWEPT_DIRS: usize = 50_000;
+        let fs = self.fs;
+        let sb = fs.sb();
+        let bs = u64::from(sb.blocksize);
+        let dbs = sb.dir_blksize() as usize;
+        if dir::is_data_block(blk, sb) {
+            if self.swept_dirs.len() >= MAX_SWEPT_DIRS {
+                return;
+            }
+            let mut dbuf;
+            let full = if dbs as u64 <= bs {
+                Some(blk)
+            } else {
+                dbuf = vec![0u8; dbs];
+                fs.dev()
+                    .read_exact_at(off, &mut dbuf)
+                    .is_ok()
+                    .then_some(dbuf.as_slice())
+            };
+            if let Some(d) = full.and_then(|f| dir::parse_data_block(f, sb)) {
+                let owner = d.owner.or(d.dot);
+                self.swept_dirs.push((owner, d));
+            }
+            return;
         }
-        for (ino, raw) in found_inodes {
+        if self.swept_inodes >= MAX_SWEPT_INODES {
+            return;
+        }
+        let isize = usize::from(sb.inodesize);
+        let dblock = off / bs.max(1);
+        let agblocks = u64::from(sb.agblocks).max(1);
+        let (agno, agbno) = (dblock / agblocks, dblock % agblocks);
+        let Ok(agno) = u32::try_from(agno) else {
+            return;
+        };
+        for slot in 0..usize::from(sb.inopblock) {
+            let s = slot * isize;
+            let Some(raw) = blk.get(s..s + isize) else {
+                continue;
+            };
+            if be16(raw, 0) != XFS_DINODE_MAGIC {
+                continue;
+            }
+            let agino = (agbno << sb.inopblog) | slot as u64;
+            let ino = sb.make_ino(agno, agino as u32);
+            inodes.push((ino, raw.to_vec()));
+            self.swept_inodes += 1;
+            if self.swept_inodes >= MAX_SWEPT_INODES {
+                break;
+            }
+        }
+    }
+
+    /// Takes in swept directory blocks (from index `from`) and inodes.
+    fn ingest(&mut self, from: usize, inodes: Vec<(u64, Vec<u8>)>) {
+        let dirs: Vec<(Option<u64>, DirBlock)> =
+            self.swept_dirs.get(from..).unwrap_or_default().to_vec();
+        for (owner, d) in &dirs {
+            self.add_names(*owner, d, "swept_directory_block");
+        }
+        for (ino, raw) in inodes {
             let named = self.is_named(ino);
             self.examine(ino, Some(&raw), "free_space_sweep", named);
         }
+    }
+}
+
+/// First mid-sweep flush after this many directory blocks / inode slots.
+const FIRST_FLUSH_UNITS: usize = 8;
+/// Later flushes after this many (or a quarter of the candidates, whichever is
+/// larger).
+const SUBSEQUENT_FLUSH_UNITS: usize = 2_048;
+/// Time after which pending finds are flushed before the first flush.
+const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Time after which pending finds are flushed later on.
+const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// What has been sent: placement signature per id, live directories sent as
+/// ancestors.
+#[derive(Debug, Default)]
+struct Sent {
+    /// Placement signature and "placed in the tree" (not under `/$Orphans`) per id.
+    sigs: HashMap<u64, (u64, bool)>,
+    live_dirs: HashSet<u64>,
+}
+
+impl Sent {
+    /// `true` when sending `id` at `path` under `parent` would not improve on what was
+    /// sent (same place, or a move back under `/$Orphans`).
+    fn holds(&self, id: u64, path: &str, parent: Option<u64>) -> bool {
+        match self.sigs.get(&id) {
+            None => false,
+            Some(&(sig, in_tree)) => {
+                sig == place_sig(path, parent) || (in_tree && path.starts_with(ORPHAN_DIR))
+            }
+        }
+    }
+
+    fn record(&mut self, id: u64, path: &str, parent: Option<u64>) {
+        self.sigs
+            .insert(id, (place_sig(path, parent), !path.starts_with(ORPHAN_DIR)));
+    }
+}
+
+fn place_sig(path: &str, parent: Option<u64>) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    path.hash(&mut h);
+    parent.hash(&mut h);
+    h.finish()
+}
+
+/// The free-space sweep, fed by the engine's fused sweep or by
+/// [`XfsHunt::read_free_space`], streaming recovered entries in incremental flushes.
+struct XfsHunt<'h, 'a, 'e> {
+    fs: &'a XfsFs,
+    walk: &'a Walk,
+    bitmap: Option<&'h BlockBitmap>,
+    rec: &'h mut Recovery<'a>,
+    sent: &'h mut Sent,
+    em: &'h mut Emitter<'e>,
+    opts: &'h ScanOptions,
+    ranges: Vec<(u64, u64)>,
+    cursor: usize,
+    inodes: Vec<(u64, Vec<u8>)>,
+    dirs_done: usize,
+    carry: Option<(u64, Vec<u8>)>,
+    units: usize,
+    flushes: u32,
+    last_flush: Instant,
+}
+
+impl XfsHunt<'_, '_, '_> {
+    /// `true` if the block at device byte `off` lies in free space (blocks arrive in
+    /// increasing order, so a cursor walks the ranges).
+    fn is_free(&mut self, off: u64) -> bool {
+        while let Some(&(_, e)) = self.ranges.get(self.cursor) {
+            if e > off {
+                break;
+            }
+            self.cursor += 1;
+        }
+        if self.ranges.get(self.cursor).is_none_or(|&(s, _)| s > off) {
+            // Out-of-order chunk (a resumed sweep): search.
+            let i = self.ranges.partition_point(|&(s, _)| s <= off);
+            return i > 0 && self.ranges.get(i - 1).is_some_and(|&(_, e)| off < e);
+        }
+        true
+    }
+
+    fn inspect(&mut self, offset: u64, data: &[u8]) {
+        let bs = u64::from(self.fs.sb().blocksize);
+        if bs == 0 || data.is_empty() {
+            return;
+        }
+        let before = self.rec.swept_dirs.len() + self.inodes.len();
+        if let Some((b, mut buf)) = self.carry.take() {
+            if b.saturating_mul(bs).saturating_add(buf.len() as u64) == offset {
+                let need = (bs as usize).saturating_sub(buf.len()).min(data.len());
+                buf.extend_from_slice(data.get(..need).unwrap_or_default());
+                if buf.len() as u64 == bs {
+                    if self.is_free(b * bs) {
+                        self.rec.sweep_block(b * bs, &buf, &mut self.inodes);
+                    }
+                } else {
+                    self.carry = Some((b, buf));
+                }
+            }
+        }
+        let end = offset.saturating_add(data.len() as u64);
+        let mut b = offset.div_ceil(bs);
+        while b.saturating_mul(bs) < end {
+            let start = b * bs;
+            let rel = usize::try_from(start - offset).unwrap_or(usize::MAX);
+            match data.get(rel..rel + bs as usize) {
+                Some(blk) => {
+                    if self.is_free(start) {
+                        self.rec.sweep_block(start, blk, &mut self.inodes);
+                    }
+                }
+                None => {
+                    self.carry = Some((b, data.get(rel..).unwrap_or_default().to_vec()));
+                    break;
+                }
+            }
+            b += 1;
+        }
+        self.units += (self.rec.swept_dirs.len() + self.inodes.len()).saturating_sub(before);
+    }
+
+    /// The driver's own sweep: reads the free space (up to `limit` bytes).
+    fn read_free_space(&mut self, limit: Option<u64>) -> Result<(), BibFsError> {
+        let total: u64 = self.ranges.iter().map(|r| r.1 - r.0).sum();
+        let ranges = self.ranges.clone();
+        let mut buf = vec![0u8; SWEEP_WINDOW as usize];
+        let mut done = 0u64;
+        for (start, end) in ranges {
+            let mut pos = start;
+            while pos < end {
+                self.opts.check_cancelled()?;
+                if limit.is_some_and(|l| done >= l) {
+                    self.rec.sweep_truncated = true;
+                    return Ok(());
+                }
+                let n = usize::try_from((end - pos).min(SWEEP_WINDOW)).unwrap_or(0);
+                let Some(win) = buf.get_mut(..n) else { break };
+                let got = self.fs.dev().read_at(pos, win).unwrap_or(0);
+                if let Some(rest) = win.get_mut(got..) {
+                    rest.fill(0);
+                }
+                self.on_chunk(pos, win);
+                pos += n as u64;
+                done += n as u64;
+                self.rec.swept_bytes = done;
+                if done % (64 << 20) < n as u64 {
+                    self.em.progress("free-space sweep", done, total);
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn due(&self) -> bool {
+        if self.units == 0 {
+            return false;
+        }
+        let (n, t) = if self.flushes == 0 {
+            (FIRST_FLUSH_UNITS, FIRST_FLUSH_INTERVAL)
+        } else {
+            (
+                SUBSEQUENT_FLUSH_UNITS.max(self.rec.cands.len() / 4),
+                SUBSEQUENT_FLUSH_INTERVAL,
+            )
+        };
+        self.units >= n || self.last_flush.elapsed() >= t
+    }
+
+    /// Takes in what was found and sends what is new or re-placed.
+    fn flush(&mut self, last: bool) {
+        let never = ScanOptions {
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ..self.opts.clone()
+        };
+        let inodes = std::mem::take(&mut self.inodes);
+        let from = self.dirs_done;
+        self.rec.ingest(from, inodes);
+        self.dirs_done = self.rec.swept_dirs.len();
+        let _ = self.rec.resolve_names(&never);
+        let opts = if last { &never } else { self.opts };
+        let _ = emit_recovered(
+            self.fs,
+            self.walk,
+            self.rec,
+            self.bitmap,
+            self.sent,
+            opts,
+            self.em,
+        );
+        self.em.flush();
+        self.units = 0;
+        self.flushes += 1;
+        self.last_flush = Instant::now();
+    }
+}
+
+impl SweepObserver for XfsHunt<'_, '_, '_> {
+    fn on_chunk(&mut self, offset: u64, data: &[u8]) {
+        self.inspect(offset, data);
+        if !self.opts.is_cancelled() && self.due() {
+            self.flush(false);
+        }
     }
 }
 
@@ -1037,12 +1234,13 @@ fn ensure_live_dirs(
     Ok(())
 }
 
-/// Runs a full scan.
+/// Runs a full scan. A deep scan sweeps free space inside `sweep` when offered.
 pub(crate) fn scan(
     fs: &XfsFs,
     bitmap: Option<&BlockBitmap>,
     opts: &ScanOptions,
     emit: &mut dyn FnMut(ScanEvent),
+    sweep: Option<&mut dyn BlockSweep>,
 ) -> Result<(), BibFsError> {
     if let Some(h) = &opts.history_id {
         return Err(BibFsError::NotFound(format!(
@@ -1071,29 +1269,65 @@ pub(crate) fn scan(
     rec.scan_unlinked(opts)?;
     rec.scan_inobt(opts, &mut em)?;
     rec.resolve_names(opts)?;
-    if deep {
-        em.phase("free-space sweep");
-        let limit = (opts.mode == ScanMode::DeepMetadata).then_some(DEEP_SWEEP_LIMIT);
-        rec.sweep(opts, &mut em, limit)?;
-        if rec.sweep_truncated {
-            em.warn(format!(
-                "free-space sweep stopped after {} bytes; run a full scan to sweep all free space",
-                rec.swept_bytes
-            ));
-        }
-        rec.resolve_names(opts)?;
-    }
+    let mut sent = Sent::default();
+    // What the inode btrees and directories give goes out before any sweep.
     em.phase("orphans");
-    emit_recovered(fs, &walk, &rec, bitmap, opts, &mut em)?;
+    emit_recovered(fs, &walk, &rec, bitmap, &mut sent, opts, &mut em)?;
     em.flush();
-    Ok(())
+    if !deep {
+        return Ok(());
+    }
+    em.phase("free-space sweep");
+    let ranges = rec.free_ranges();
+    let mut hunt = XfsHunt {
+        fs,
+        walk: &walk,
+        bitmap,
+        rec: &mut rec,
+        sent: &mut sent,
+        em: &mut em,
+        opts,
+        ranges,
+        cursor: 0,
+        inodes: Vec::new(),
+        dirs_done: 0,
+        carry: None,
+        units: 0,
+        flushes: 0,
+        last_flush: Instant::now(),
+    };
+    let outcome = match sweep {
+        Some(s) => match s.run(&mut hunt) {
+            Ok(r) if r.complete => Ok(()),
+            Ok(_) => Err(BibFsError::Cancelled),
+            Err(e) => Err(e),
+        },
+        None => {
+            let limit = (opts.mode == ScanMode::DeepMetadata).then_some(DEEP_SWEEP_LIMIT);
+            hunt.read_free_space(limit)
+        }
+    };
+    // A stopped sweep still places what it found.
+    hunt.flush(true);
+    drop(hunt);
+    if rec.sweep_truncated {
+        em.warn(format!(
+            "free-space sweep stopped after {} bytes; run a full scan to sweep all free space",
+            rec.swept_bytes
+        ));
+    }
+    em.flush();
+    outcome
 }
 
+/// Sends the recovered entries that are new or re-placed since the last call, parents
+/// first.
 fn emit_recovered(
     fs: &XfsFs,
     walk: &Walk,
     rec: &Recovery<'_>,
     bitmap: Option<&BlockBitmap>,
+    sent: &mut Sent,
     opts: &ScanOptions,
     em: &mut Emitter<'_>,
 ) -> Result<(), BibFsError> {
@@ -1133,6 +1367,9 @@ fn emit_recovered(
         };
         if let Some(lp) = p.live_parent {
             live_parents.insert(lp);
+        }
+        if sent.holds(ino, &p.path, p.parent_id) {
+            continue;
         }
         let name_ref = placer.best.get(&ino);
         let mut extra = vec![("recovered_from", json!(c.origin))];
@@ -1183,7 +1420,7 @@ fn emit_recovered(
         out.push(e);
     }
     // Deleted names whose inode is gone or unreadable: name-only entries.
-    let mut used: HashSet<u64> = out.iter().map(|e| e.id).collect();
+    let mut used: HashSet<u64> = rec.cands.keys().copied().collect();
     let mut seen_names: HashSet<(Option<u64>, String)> = HashSet::new();
     for n in &rec.names {
         if !n.deleted
@@ -1258,10 +1495,10 @@ fn emit_recovered(
             },
         ));
     }
+    out.retain(|e| !sent.holds(e.id, &e.path, e.parent_id));
     if !opts.include_live {
-        let mut emitted = HashSet::new();
         for d in live_parents {
-            ensure_live_dirs(fs, walk, d, &mut emitted, em, opts)?;
+            ensure_live_dirs(fs, walk, d, &mut sent.live_dirs, em, opts)?;
         }
     }
     // Parents before children.
@@ -1273,6 +1510,7 @@ fn emit_recovered(
             .then_with(|| a.path.cmp(&b.path))
     });
     for e in out {
+        sent.record(e.id, &e.path, e.parent_id);
         em.push(e, opts)?;
     }
     Ok(())

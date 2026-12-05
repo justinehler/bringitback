@@ -69,6 +69,18 @@ fn exercise(image: Vec<u8>, deep: bool) {
                     entries.extend(b);
                 }
             });
+            // Deep scans re-send an orphan when its placement improves: keep the last
+            // version of each id (as the engine does).
+            let mut last = std::collections::HashMap::new();
+            for (i, e) in entries.iter().enumerate() {
+                last.insert(e.id, i);
+            }
+            let entries: Vec<_> = entries
+                .into_iter()
+                .enumerate()
+                .filter(|(i, e)| last.get(&e.id) == Some(i))
+                .map(|(_, e)| e)
+                .collect();
             let problems = conformance::check_entries(&entries);
             assert!(problems.is_empty(), "{problems:#?}");
             let mut buf = vec![0u8; 70_000];
