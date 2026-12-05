@@ -259,6 +259,14 @@ trait PreviewStore {
         entry: &str,
         thumb: bool,
     ) -> BridgeResult<Option<TranscodedPreview>>;
+    fn read_video_embedded_thumb_priority(
+        &self,
+        _session: &str,
+        _entry: &str,
+        _thumb: bool,
+    ) -> BridgeResult<Option<(&'static str, Vec<u8>)>> {
+        Ok(None)
+    }
     fn read_entry_priority(
         &self,
         session: &str,
@@ -291,6 +299,15 @@ impl PreviewStore for Backend {
         thumb: bool,
     ) -> BridgeResult<Option<TranscodedPreview>> {
         Backend::read_transcoded_preview_priority(self, session, entry, thumb)
+    }
+
+    fn read_video_embedded_thumb_priority(
+        &self,
+        session: &str,
+        entry: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<(&'static str, Vec<u8>)>> {
+        Backend::read_video_embedded_thumb_priority(self, session, entry, thumb)
     }
 
     fn read_entry_priority(
@@ -401,6 +418,18 @@ fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> Previ
                 // images never exhaust webview memory when scrolling a photo grid).
                 PreviewKind::Image => {}
                 PreviewKind::Video => {
+                    if let Ok(Some((mime, bytes))) =
+                        backend.read_video_embedded_thumb_priority(session, entry, true)
+                    {
+                        let mut headers = base_headers();
+                        headers.push(("Content-Type", mime.into()));
+                        headers.push(("Content-Length", bytes.len().to_string()));
+                        return PreviewResponse {
+                            status: 200,
+                            headers,
+                            body: if head_only { Vec::new() } else { bytes },
+                        };
+                    }
                     let mut headers = base_headers();
                     if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
                         cc.1 = "private, max-age=300".into();

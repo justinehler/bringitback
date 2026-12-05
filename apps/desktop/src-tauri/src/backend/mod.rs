@@ -1912,8 +1912,8 @@ impl Backend {
         let stop_reads = Arc::clone(stop);
         let raw_source = self.open_source(&h.source_path)?;
         h.main.seed_source(raw_source.clone());
-        let source = raw_source
-            .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop_reads)));
+        let source =
+            raw_source.map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop_reads)));
         if stop.load(Ordering::Acquire) {
             return Ok(ScanStatus::Cancelled);
         }
@@ -2102,14 +2102,65 @@ impl Backend {
             EngineEvent::EntriesBatch(batch) | EngineEvent::CarvedBatch(batch) => {
                 if self.inner.pull_mode {
                     // In pull mode (desktop webview), update lightweight counters and emit
-                    // only throttled Progress events; the UI pulls pages on demand via
-                    // `get_entries_page` with natural backpressure and zero IPC queue bloat.
-                    let mut live = lock(&h.live);
-                    let empty = EntryDetails::default();
-                    for e in &batch {
-                        live.count(e, &empty);
+                    // only throttled Progress events for newly inserted rows (which the UI
+                    // pulls monotonically via `get_entries_page`). Already-seen IDs in an
+                    // `EntriesBatch` are in-place orphan upgrades or newly resolved parent
+                    // links whose row id <= pullCursor, so push targeted `ScanEvent::Entries`
+                    // upserts for them.
+                    let updated_ids: Vec<i64> = {
+                        let mut live = lock(&h.live);
+                        let empty = EntryDetails::default();
+                        let mut updated = Vec::new();
+                        for e in &batch {
+                            if e.carved.is_none() && live.seen.contains(&e.id) {
+                                updated.push(e.id);
+                            } else {
+                                live.count(e, &empty);
+                            }
+                        }
+                        updated
+                    };
+                    if !updated_ids.is_empty() {
+                        const UPSERT_CHUNK: usize = 1024;
+                        for chunk in updated_ids.chunks(UPSERT_CHUNK) {
+                            let Ok(rows) = reader.entries_by_ids(chunk) else {
+                                break;
+                            };
+                            let entries = {
+                                let mut live = lock(&h.live);
+                                let vol = live.vol.unwrap_or(VolumeCtx {
+                                    fs: EngineFs::Raw,
+                                    target_offset: 0,
+                                });
+                                let mut out = Vec::with_capacity(rows.len());
+                                for (e, d) in &rows {
+                                    if convert::is_hidden_duplicate(e, d) {
+                                        continue;
+                                    }
+                                    if let Some(i) =
+                                        d.fs_meta.get("inode").and_then(serde_json::Value::as_u64)
+                                    {
+                                        live.inode_of.insert(e.id, i);
+                                    }
+                                    let parent = e
+                                        .parent_id
+                                        .and_then(|p| live.inode_of.get(&p).copied())
+                                        .unwrap_or(0);
+                                    out.push(fs_entry(e, d, vol, None, parent));
+                                }
+                                out
+                            };
+                            if !entries.is_empty() {
+                                self.inner.sink.scan_event(
+                                    &h.id,
+                                    &ScanEvent::Entries {
+                                        session_id: h.id.clone(),
+                                        entries,
+                                    },
+                                );
+                            }
+                        }
                     }
-                    drop(live);
                     self.emit_progress(h, false);
                     return;
                 }
@@ -3193,6 +3244,36 @@ impl Backend {
             self.cache_raw_thumb(session_id, entry_id, entry.clone());
         }
         Ok(extracted.map(|p| p.jpeg_bytes))
+    }
+
+    /// Extracts an embedded JPEG/PNG cover-art or camera thumbnail atom from an MP4/M4V/MOV
+    /// entry without writing anything to disk. Returns `Ok(None)` when the file is another
+    /// container or carries no embedded thumbnail.
+    pub(crate) fn read_video_embedded_thumb_priority(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<(&'static str, Vec<u8>)>> {
+        let (h, view, id) = self.entry_view(session_id, entry_id)?;
+        let creds = h.creds();
+        let e = view.with_session(&self.inner, creds.as_ref(), |s| {
+            s.get_entry(id)?
+                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))
+        })?;
+        let ext = e
+            .extension
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "mp4" | "m4v" | "mov") || e.size == 0 {
+            return Ok(None);
+        }
+        let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
+        view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
+            let mut reader = |off: u64, len: usize| ctx.read_entry_range(id, off, len).ok();
+            Ok(media::movie_thumbnail(e.size, &mut reader))
+        })
     }
 
     /// Classifies content status from an already-read full buffer in RAM (avoiding
