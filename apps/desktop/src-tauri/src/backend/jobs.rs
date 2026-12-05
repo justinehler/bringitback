@@ -20,7 +20,10 @@ use serde::Serialize;
 
 use super::convert::{self, entry_wire_id, iso_ms, now_ms};
 use super::virtual_dev::parse_slice_path;
-use super::{absolute, lock, open_recovery_ctx, Backend, DeviceGate, PacedBlockDevice};
+use super::{
+    absolute, lock, open_recovery_ctx_paced, Backend, DeviceGate, PacedBlockDevice,
+    PACED_SLICE_BYTES,
+};
 use crate::error::{BridgeError, BridgeResult};
 use crate::models::*;
 
@@ -87,8 +90,36 @@ struct JobReader<'a> {
 
 impl bib_carver::ReadAt for JobReader<'_> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.gate.wait_if_interactive(self.stop);
-        let n = self.dev.read_at(offset, buf)?;
+        let n = if buf.len() <= PACED_SLICE_BYTES {
+            self.gate.wait_if_interactive(self.stop);
+            self.dev.read_at(offset, buf)?
+        } else {
+            let mut done = 0usize;
+            while done < buf.len() {
+                if done > 0 && self.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                self.gate.wait_if_interactive(self.stop);
+                if done > 0 && self.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let end = (done + PACED_SLICE_BYTES).min(buf.len());
+                let Some(slice) = buf.get_mut(done..end) else {
+                    break;
+                };
+                let got = self
+                    .dev
+                    .read_at(offset.saturating_add(done as u64), slice)?;
+                if got == 0 {
+                    break;
+                }
+                done += got;
+                if got < slice.len() {
+                    break;
+                }
+            }
+            done
+        };
         let end = offset.saturating_add(n as u64);
         let prev = self.high_water.fetch_max(end, Ordering::Relaxed);
         if end > prev {
@@ -855,8 +886,12 @@ impl Backend {
                 let creds = h.creds();
                 let result = (|| -> BridgeResult<Vec<bib_engine::DuplicateGroup>> {
                     let session = EngineSession::open(&h.main.path)?;
-                    let ctx: RecoveryContext =
-                        open_recovery_ctx(&me.inner, session, creds.as_ref())?;
+                    let ctx: RecoveryContext = open_recovery_ctx_paced(
+                        &me.inner,
+                        session,
+                        creds.as_ref(),
+                        Arc::clone(stop),
+                    )?;
                     let mut ids = Vec::new();
                     let mut after = 0i64;
                     loop {
