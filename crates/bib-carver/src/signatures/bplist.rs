@@ -65,19 +65,29 @@ fn trailer_at(src: &mut Src<'_>, t: u64) -> bool {
     true
 }
 
-/// Position of the first non-zero byte in `[from, to)`.
+/// Position of the first non-zero byte in `[from, to)` within the shared search budget.
 fn first_nonzero(src: &mut Src<'_>, from: u64, to: u64) -> Option<u64> {
+    let want = to.min(src.limit()).saturating_sub(from);
+    let granted = src.take_budget(want);
+    if granted == 0 {
+        return None;
+    }
+    let bound = from + granted;
     let mut pos = from;
-    while pos < to {
+    while pos < bound {
         if src.cancelled() {
+            src.return_budget(bound - pos);
             return None;
         }
-        let v = src.view(pos, (to - pos).min(1 << 20) as usize);
+        let v = src.view(pos, (bound - pos).min(1 << 20) as usize);
         if v.is_empty() {
+            src.return_budget(bound - pos);
             return None;
         }
         if let Some(i) = v.iter().position(|&b| b != 0) {
-            return Some(pos + i as u64);
+            let at = pos + i as u64;
+            src.return_budget(bound - at.saturating_add(1).min(bound));
+            return Some(at);
         }
         pos += v.len() as u64;
     }
@@ -114,7 +124,7 @@ impl Detector for Bplist {
         let limit = src.limit();
         let mut from = 9u64;
         let mut checks = 0u64;
-        while let Some(t) = src.find(from, limit, &[0u8; 6]) {
+        while let Some(t) = src.find_budgeted(from, limit, &[0u8; 6]) {
             checks += 1;
             if checks.is_multiple_of(65_536) && src.cancelled() {
                 return None;

@@ -342,6 +342,46 @@ pub fn serve(
     output: &mut dyn Write,
     policy: &HelperPolicy,
 ) -> std::io::Result<()> {
+    serve_with_opener(input, output, |path| {
+        let p = Path::new(path);
+        let allowed = is_disk_device_path(p)
+            || (policy.allow_regular_files
+                && std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false));
+        if !allowed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("not_allowed:{path} is not a disk device"),
+            ));
+        }
+        let preferred = preferred_device_path(p);
+        let files = policy.allow_regular_files;
+        if preferred != p {
+            match open_for_helper(&preferred, files) {
+                Ok(dev) => Ok(dev),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    open_for_helper(p, files)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            open_for_helper(p, files)
+        }
+    })
+}
+
+/// Like [`serve`], but opens targets through `opener` instead of the host filesystem
+/// (useful for serving synthetic or simulated [`BlockDevice`]s over the real framed IPC
+/// protocol in tests).
+pub fn serve_with_opener(
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    mut opener: impl FnMut(&str) -> std::io::Result<Arc<dyn BlockDevice>>,
+) -> std::io::Result<()> {
     let mut reader = BufReader::with_capacity(64 << 10, input);
     let mut handles: HashMap<u64, Arc<dyn BlockDevice>> = HashMap::new();
     let mut next_handle = 1u64;
@@ -373,34 +413,10 @@ pub fn serve(
                 ..Response::default()
             },
             Request::Open { path } => {
-                let p = Path::new(&path);
-                let allowed = is_disk_device_path(p)
-                    || (policy.allow_regular_files
-                        && std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false));
-                if !allowed {
-                    fail(id, "not_allowed", format!("{path} is not a disk device"))
-                } else if handles.len() >= MAX_HANDLES {
+                if handles.len() >= MAX_HANDLES {
                     fail(id, "limit", "too many open devices")
                 } else {
-                    let preferred = preferred_device_path(p);
-                    let files = policy.allow_regular_files;
-                    let opened = if preferred != p {
-                        match open_for_helper(&preferred, files) {
-                            Ok(dev) => Ok(dev),
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::NotFound
-                                ) =>
-                            {
-                                open_for_helper(p, files)
-                            }
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        open_for_helper(p, files)
-                    };
-                    match opened {
+                    match opener(&path) {
                         Ok(dev) => {
                             let handle = next_handle;
                             next_handle += 1;
@@ -415,7 +431,14 @@ pub fn serve(
                             handles.insert(handle, dev);
                             resp
                         }
-                        Err(e) => fail(id, io_error_code(&e), e.to_string()),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if let Some(rest) = msg.strip_prefix("not_allowed:") {
+                                fail(id, "not_allowed", rest)
+                            } else {
+                                fail(id, io_error_code(&e), msg)
+                            }
+                        }
                     }
                 }
             }

@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
@@ -486,8 +486,17 @@ impl Carver {
                 break;
             };
             cand = chunk_start;
-            let (filled, unreadable) =
-                read_chunk(rd, chunk_start, &mut buf[..want], main_len, block);
+            let (filled, unreadable) = read_chunk(
+                rd,
+                chunk_start,
+                &mut buf[..want],
+                main_len,
+                block,
+                &config.stop_flag,
+            )?;
+            if chunk_start > start {
+                search_budget.fetch_add((main_len as u64) / 2, Ordering::Relaxed);
+            }
             summary.unreadable_bytes += unreadable;
             let data = &buf[..filled];
             if let Some(observe) = on_chunk.as_mut() {
@@ -606,33 +615,36 @@ impl Carver {
             buf: Vec<u8>,
         }
         struct ReadDone {
-            filled: usize,
-            unreadable: u64,
+            result: io::Result<(usize, u64)>,
             buf: Vec<u8>,
         }
 
+        let mut fatal_err: Option<io::Error> = None;
         std::thread::scope(|scope| {
             let (req_tx, req_rx) = sync_channel::<ReadReq>(2);
             let (done_tx, done_rx) = sync_channel::<ReadDone>(2);
+            let stop_flag = &config.stop_flag;
 
             scope.spawn(move || {
                 let r_adapter = DynReader(reader);
                 let r_rd: &dyn ReadAt = &r_adapter;
                 while let Ok(mut req) = req_rx.recv() {
-                    let (filled, unreadable) = read_chunk(
+                    let result = read_chunk(
                         r_rd,
                         req.chunk_start,
                         &mut req.buf[..req.want],
                         req.main_len,
                         block,
+                        stop_flag,
                     );
+                    let is_err = result.is_err();
                     if done_tx
                         .send(ReadDone {
-                            filled,
-                            unreadable,
+                            result,
                             buf: req.buf,
                         })
                         .is_err()
+                        || is_err
                     {
                         break;
                     }
@@ -749,8 +761,18 @@ impl Carver {
                     }
                 }
 
-                summary.unreadable_bytes += done.unreadable;
-                let data = &done.buf[..done.filled];
+                let (filled, unreadable) = match done.result {
+                    Ok(v) => v,
+                    Err(e) => {
+                        fatal_err = Some(e);
+                        break;
+                    }
+                };
+                if chunk_start > start {
+                    search_budget.fetch_add((main_len as u64) / 2, Ordering::Relaxed);
+                }
+                summary.unreadable_bytes += unreadable;
+                let data = &done.buf[..filled];
                 if let Some(observe) = on_chunk.as_mut() {
                     observe(chunk_start, &data[..main_len.min(data.len())]);
                 }
@@ -796,6 +818,9 @@ impl Carver {
             drop(done_rx);
         });
 
+        if let Some(err) = fatal_err {
+            return Err(err);
+        }
         if !reported || summary.cancelled {
             on_progress(progress(&summary));
         }
@@ -909,42 +934,154 @@ fn progress(summary: &CarveSummary) -> CarveProgress {
     }
 }
 
-/// Reads a scan chunk. On an I/O error the chunk is re-read in block-sized
-/// pieces; unreadable pieces are zero-filled. Returns the number of bytes
-/// filled and the unreadable byte count within the first `main_len` bytes.
+/// Returns `true` for fatal device errors (disconnect, revocation, missing device,
+/// permission loss) that must abort carving immediately rather than being zero-filled.
+fn is_fatal_io_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(6 | 9 | 19)) {
+        // ENXIO (6), EBADF (9), ENODEV (19)
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(21 | 433 | 1167)) {
+        // ERROR_NOT_READY, ERROR_NO_SUCH_DEVICE, ERROR_DEVICE_NOT_CONNECTED
+        return true;
+    }
+    false
+}
+
+/// Cap consecutive unreadable pieces inside a single chunk before zero-filling the
+/// remainder of the failing span to prevent multi-minute timeout storms.
+const MAX_CONSECUTIVE_BAD_PIECES: usize = 32;
+
+/// Reads a scan chunk. On a fatal device disconnect, returns `Err(e)` immediately.
+/// On localized media errors, binary-subdivides down to block-sized pieces and
+/// zero-fills unreadable pieces. Returns `(bytes_filled, unreadable_bytes_in_main_len)`.
 fn read_chunk(
     rd: &dyn ReadAt,
     offset: u64,
     buf: &mut [u8],
     main_len: usize,
     block: u64,
-) -> (usize, u64) {
-    if let Ok(n) = read_full_at(rd, offset, buf) {
-        return (n, 0);
+    stop: &std::sync::atomic::AtomicBool,
+) -> io::Result<(usize, u64)> {
+    match read_full_at(rd, offset, buf) {
+        Ok(n) => return Ok((n, 0)),
+        Err(e) if is_fatal_io_error(&e) => return Err(e),
+        Err(_) => {}
     }
     let piece = block.clamp(512, 1 << 20) as usize;
-    let mut filled = 0;
+    let mut filled = 0usize;
     let mut bad = 0u64;
-    let mut i = 0;
-    while i < buf.len() {
-        let n = (buf.len() - i).min(piece);
-        match read_full_at(rd, offset + i as u64, &mut buf[i..i + n]) {
-            Ok(got) if got < n => {
-                filled = i + got;
-                break;
+    let mut consecutive_bad = 0usize;
+    let mut eof_hit = false;
+
+    #[allow(clippy::too_many_arguments)]
+    fn subdivide(
+        rd: &dyn ReadAt,
+        base: u64,
+        rel: usize,
+        dst: &mut [u8],
+        main_len: usize,
+        piece: usize,
+        already_failed: bool,
+        stop: &std::sync::atomic::AtomicBool,
+        filled: &mut usize,
+        bad: &mut u64,
+        consecutive_bad: &mut usize,
+        eof_hit: &mut bool,
+    ) -> io::Result<()> {
+        if dst.is_empty() || *eof_hit || stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if *consecutive_bad >= MAX_CONSECUTIVE_BAD_PIECES {
+            dst.fill(0);
+            if rel < main_len {
+                *bad += dst.len().min(main_len - rel) as u64;
             }
-            Ok(_) => filled = i + n,
-            Err(_) => {
-                buf[i..i + n].fill(0);
-                if i < main_len {
-                    bad += (n.min(main_len - i)) as u64;
+            *filled = (*filled).max(rel + dst.len());
+            return Ok(());
+        }
+        if !already_failed {
+            match read_full_at(rd, base + rel as u64, dst) {
+                Ok(got) => {
+                    *consecutive_bad = 0;
+                    *filled = (*filled).max(rel + got);
+                    if got < dst.len() {
+                        *eof_hit = true;
+                    }
+                    return Ok(());
                 }
-                filled = i + n;
+                Err(e) if is_fatal_io_error(&e) => return Err(e),
+                Err(_) => {}
             }
         }
-        i += n;
+        if dst.len() <= piece {
+            dst.fill(0);
+            if rel < main_len {
+                *bad += dst.len().min(main_len - rel) as u64;
+            }
+            *filled = (*filled).max(rel + dst.len());
+            *consecutive_bad += 1;
+            return Ok(());
+        }
+        let half = ((dst.len() / 2) / piece).max(1) * piece;
+        let split = half.min(dst.len() - 1);
+        let (left, right) = dst.split_at_mut(split);
+        subdivide(
+            rd,
+            base,
+            rel,
+            left,
+            main_len,
+            piece,
+            false,
+            stop,
+            filled,
+            bad,
+            consecutive_bad,
+            eof_hit,
+        )?;
+        subdivide(
+            rd,
+            base,
+            rel + split,
+            right,
+            main_len,
+            piece,
+            false,
+            stop,
+            filled,
+            bad,
+            consecutive_bad,
+            eof_hit,
+        )
     }
-    (filled, bad)
+
+    subdivide(
+        rd,
+        offset,
+        0,
+        buf,
+        main_len,
+        piece,
+        true,
+        stop,
+        &mut filled,
+        &mut bad,
+        &mut consecutive_bad,
+        &mut eof_hit,
+    )?;
+    Ok((filled, bad))
 }
 
 /// Scans `reader` with the default detector set. See

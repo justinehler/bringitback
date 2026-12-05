@@ -279,7 +279,7 @@ fn find_descriptor_end(src: &mut Src<'_>, data_start: u64, zip64: bool) -> Optio
     let body = 4 + 2 * size_len;
     let mut from = data_start;
     loop {
-        let p = src.find(from, limit, b"PK")?;
+        let p = src.find_budgeted(from, limit, b"PK")?;
         let sig = src.array::<4>(p)?;
         let read_size = |src: &mut Src<'_>, at: u64| -> Option<u64> {
             if zip64 {

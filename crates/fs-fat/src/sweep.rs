@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use bib_fs::{BibFsError, FilesystemKind, ScanEvent};
+use bib_fs::{BibFsError, BlockSweep, FilesystemKind, ScanEvent, SweepObserver};
 use serde_json::json;
 
 use crate::bpb::parse_fat_boot;
@@ -348,9 +348,195 @@ fn walk_fragment(w: &mut Walker<'_>, f: (u64, usize, u32, usize)) -> Result<(), 
     )
 }
 
+struct FatSweepObserver<'a> {
+    geo: Geometry,
+    alloc: Option<&'a bib_fs::BlockBitmap>,
+    seen: &'a HashSet<u64>,
+    upcase: Option<&'a crate::exfat_dir::Upcase>,
+    fat_opts: fat_dir::ParseOptions,
+    ex_opts: exfat_dir::ParseOptions,
+    bps: u64,
+    first_reserved: u64,
+    fat_limit: u64,
+    found: Found,
+    /// Pending partial cluster straddling the previous chunk's end when `data_offset`
+    /// is not aligned to `cluster_size`.
+    carry: Option<(u32, u64, Vec<u8>)>,
+}
+
+impl<'a> FatSweepObserver<'a> {
+    fn new(w: &'a Walker<'_>) -> Self {
+        let geo = w.vol.geometry().clone();
+        let bps = u64::from(geo.bytes_per_sector).max(512);
+        let first_reserved = if geo.is_exfat() { 24 * bps } else { bps };
+        let fat_limit = geo.fat_offset.min(64 << 20);
+        let fat_opts = w.vol.fat_parse_options(&geo, true);
+        let ex_opts = exfat_dir::ParseOptions {
+            max_cluster: geo.max_cluster(),
+            include_deleted: true,
+            strict: true,
+        };
+        Self {
+            geo,
+            alloc: w.vol.allocation(),
+            seen: &w.seen,
+            upcase: w.vol.upcase(),
+            fat_opts,
+            ex_opts,
+            bps,
+            first_reserved,
+            fat_limit,
+            found: Found::default(),
+            carry: None,
+        }
+    }
+
+    fn is_free_unvisited(&self, cluster: u32, phys: u64) -> bool {
+        cluster >= 2
+            && cluster <= self.geo.max_cluster()
+            && self
+                .alloc
+                .is_none_or(|b| !b.is_allocated(u64::from(cluster - 2)))
+            && !self.seen.contains(&phys)
+    }
+
+    fn inspect_free_cluster(&mut self, cluster: u32, phys: u64, cl: &[u8]) {
+        for (k, sector) in cl.chunks(self.bps as usize).enumerate() {
+            let so = phys + k as u64 * self.bps;
+            if sector.len() < 512 {
+                break;
+            }
+            check_vbr(sector, so, &self.geo, &mut self.found);
+            if let Some(dp) = fat_dir::dot_pair(sector, true) {
+                self.found.dots.push(DotCandidate {
+                    offset: so,
+                    self_cluster: dp.self_cluster,
+                    parent_cluster: dp.parent_cluster,
+                });
+            }
+        }
+        if self.geo.is_exfat() {
+            let p = exfat_dir::parse_dir(cl, &self.ex_opts, self.upcase);
+            if !p.sets.is_empty() {
+                let kids = p
+                    .sets
+                    .iter()
+                    .filter(|s| s.is_dir())
+                    .map(|s| s.first_cluster)
+                    .collect();
+                self.found.exfat.insert(cluster, kids);
+            }
+        } else if fat_dir::dot_pair(cl, self.geo.uses_high_cluster()).is_none() {
+            let (valid, invalid, _) = fat_dir::directory_likeness(cl, &self.fat_opts);
+            if valid >= 2 && invalid == 0 {
+                self.found.fragments.push(cluster);
+            }
+        }
+    }
+}
+
+impl SweepObserver for FatSweepObserver<'_> {
+    fn on_chunk(&mut self, phys_offset: u64, data: &[u8]) {
+        let chunk_start = phys_offset;
+        let chunk_end = phys_offset.saturating_add(data.len() as u64);
+        let cs = u64::from(self.geo.cluster_size);
+        if cs == 0 || data.is_empty() {
+            return;
+        }
+
+        // Complete any boundary-straddling cluster from the immediately preceding chunk.
+        if let Some((c, c_phys, mut buf)) = self.carry.take() {
+            let expected = c_phys + buf.len() as u64;
+            if expected == chunk_start {
+                let need = (cs as usize).saturating_sub(buf.len());
+                let take = need.min(data.len());
+                if let Some(head) = data.get(..take) {
+                    buf.extend_from_slice(head);
+                }
+                if buf.len() == cs as usize {
+                    self.inspect_free_cluster(c, c_phys, &buf);
+                } else {
+                    self.carry = Some((c, c_phys, buf));
+                }
+            }
+        }
+
+        // Reserved sectors (FAT) / sectors after boot regions (exFAT) for lost VBRs.
+        if chunk_start < self.fat_limit && chunk_end > self.first_reserved {
+            let mut off = chunk_start.max(self.first_reserved);
+            let rem = off % self.bps;
+            if rem != 0 {
+                off = off.saturating_add(self.bps - rem);
+            }
+            let hi = chunk_end.min(self.fat_limit);
+            while off + 512 <= hi {
+                let rel = (off - chunk_start) as usize;
+                if let Some(sec) = data.get(rel..rel + 512) {
+                    check_vbr(sec, off, &self.geo, &mut self.found);
+                }
+                off = off.saturating_add(self.bps);
+            }
+        }
+
+        // Free, unvisited data-area clusters overlapping this chunk.
+        if chunk_end <= self.geo.data_offset {
+            return;
+        }
+        let lo = chunk_start.max(self.geo.data_offset);
+        let first_idx = (lo - self.geo.data_offset).div_ceil(cs);
+        let max_c = self.geo.max_cluster();
+        let mut c = match u32::try_from(first_idx).ok().and_then(|x| x.checked_add(2)) {
+            Some(v) => v,
+            None => return,
+        };
+        while c <= max_c {
+            let Some(c_phys) = self.geo.cluster_offset(c) else {
+                break;
+            };
+            if c_phys >= chunk_end {
+                break;
+            }
+            let rel = (c_phys - chunk_start) as usize;
+            let avail = data.len().saturating_sub(rel);
+            if self.is_free_unvisited(c, c_phys) {
+                if avail >= cs as usize {
+                    if let Some(cl) = data.get(rel..rel + cs as usize) {
+                        self.inspect_free_cluster(c, c_phys, cl);
+                    }
+                } else if let Some(tail) = data.get(rel..) {
+                    self.carry = Some((c, c_phys, tail.to_vec()));
+                }
+            }
+            c += 1;
+        }
+    }
+}
+
 /// Runs the sweep and walks every orphaned directory found.
 pub(crate) fn run(w: &mut Walker<'_>, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
     let found = read_free_space(w, emit)?;
+    rebuild(w, found, emit)
+}
+
+/// Runs the fused sweep shared with the carver, then rebuilds every orphaned directory
+/// observed. Returns `Ok(true)` if the sweep was cancelled before reaching the end.
+pub(crate) fn run_with_sweep(
+    w: &mut Walker<'_>,
+    emit: &mut dyn FnMut(ScanEvent),
+    sweep: &mut dyn BlockSweep,
+) -> Result<bool, BibFsError> {
+    let mut observer = FatSweepObserver::new(w);
+    let report = sweep.run(&mut observer)?;
+    let found = observer.found;
+    rebuild(w, found, emit)?;
+    Ok(!report.complete)
+}
+
+fn rebuild(
+    w: &mut Walker<'_>,
+    found: Found,
+    emit: &mut dyn FnMut(ScanEvent),
+) -> Result<(), BibFsError> {
     let active = w.vol.geometry().clone();
     let dev_len = w.vol.device().len();
 

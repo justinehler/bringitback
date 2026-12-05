@@ -891,6 +891,16 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(50);
 
 /// Destination write errors that affect every remaining file and should stop the export
 /// immediately rather than generating thousands of identical failures.
+fn is_fatal_source_error(err: &EngineError) -> bool {
+    match err {
+        EngineError::Io(io_err) => bib_io::device::is_fatal_device_error(io_err),
+        EngineError::Fs(bib_fs::BibFsError::Io(io_err)) => {
+            bib_io::device::is_fatal_device_error(io_err)
+        }
+        _ => false,
+    }
+}
+
 fn is_fatal_dest_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
@@ -1046,10 +1056,14 @@ pub fn export_entries(
                 }
                 Ok(n) => n,
                 Err(err) => {
+                    let fatal = is_fatal_source_error(&err);
                     out.discard();
                     report.bytes_written = report.bytes_written.saturating_sub(offset);
                     report.errors.push(issue(err.to_string()));
                     prog.files_done += 1;
+                    if fatal {
+                        break 'items;
+                    }
                     continue 'items;
                 }
             };

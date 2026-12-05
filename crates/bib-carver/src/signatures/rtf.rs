@@ -33,12 +33,20 @@ impl Detector for Rtf {
         let mut depth = 0u64;
         let mut escaped = false;
         let mut pos = 0u64;
-        loop {
+        let granted = src.take_budget(src.limit());
+        if granted == 0 {
+            return None;
+        }
+        let bound = granted;
+        while pos < bound {
             if src.cancelled() {
+                src.return_budget(bound - pos);
                 return None;
             }
-            let v = src.view(pos, WINDOW_SIZE);
+            let want = (bound - pos).min(WINDOW_SIZE as u64) as usize;
+            let v = src.view(pos, want);
             if v.is_empty() {
+                src.return_budget(bound - pos);
                 return FORMAT.partial(src.limit());
             }
             let mut close = None;
@@ -67,6 +75,7 @@ impl Detector for Rtf {
             let len = v.len() as u64;
             match close {
                 Some(Ok(mut end)) => {
+                    src.return_budget(bound.saturating_sub(end));
                     if src.u8(end) == Some(b'\r') {
                         end += 1;
                     }
@@ -75,9 +84,13 @@ impl Detector for Rtf {
                     }
                     return FORMAT.validated(end, Confidence::High);
                 }
-                Some(Err(at)) => return FORMAT.partial(at),
+                Some(Err(at)) => {
+                    src.return_budget(bound.saturating_sub(at + 1));
+                    return FORMAT.partial(at);
+                }
                 None => pos += len,
             }
         }
+        FORMAT.partial(bound)
     }
 }

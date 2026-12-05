@@ -454,33 +454,17 @@ impl RaidArrayDevice {
         ParityRow { data, p, q, slot }
     }
 
-    /// Reads `buf.len()` bytes at `off` of data chunk `disk` of `row`, reconstructing from
-    /// the other chunks of the stripe if the member is missing or unreadable.
-    fn read_parity_chunk(
-        &self,
+    /// Reconstructs `disk` in `row` into `buf` from the already-read sibling `chunks`.
+    fn reconstruct_parity_chunk(
         row: &ParityRow,
+        n: usize,
         disk: usize,
-        off: u64,
+        chunks: &[Option<&[u8]>],
         buf: &mut [u8],
+        first_err: std::io::Error,
     ) -> std::io::Result<()> {
-        let first_err = match self.read_member(disk, off, buf) {
-            Ok(()) => return Ok(()),
-            Err(e) => e,
-        };
-        let n = self.geom.raid_disks as usize;
-        let len = buf.len();
-        // Read every other member of the stripe; remember which ones failed.
-        let mut chunks: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
-        for d in 0..n {
-            if d == disk {
-                chunks.push(None);
-                continue;
-            }
-            let mut v = vec![0u8; len];
-            chunks.push(self.read_member(d, off, &mut v).ok().map(|()| v));
-        }
         let lost: Vec<usize> = (0..n)
-            .filter(|&d| chunks.get(d).is_some_and(Option::is_none))
+            .filter(|&d| chunks.get(d).is_none_or(Option::is_none))
             .collect();
         let data_lost: Vec<usize> = lost
             .iter()
@@ -489,7 +473,7 @@ impl RaidArrayDevice {
             .collect();
         let p_ok = !lost.contains(&row.p);
         let q_ok = row.q.is_some_and(|q| !lost.contains(&q));
-        let get = |d: usize| chunks.get(d).and_then(Option::as_ref);
+        let get = |d: usize| chunks.get(d).copied().flatten();
 
         // Single missing data chunk with P available: XOR.
         if data_lost.len() == 1 && p_ok {
@@ -510,8 +494,8 @@ impl RaidArrayDevice {
         let qbuf = get(q).ok_or_else(|| unrecoverable(disk, std::io::Error::other("Q")))?;
         let slot_of = |d: usize| row.slot.get(d).copied().unwrap_or(usize::MAX);
         // Q' = Q xor sum of g^slot * D over the surviving data chunks.
-        let mut qx = qbuf.clone();
-        let mut px = get(row.p).cloned();
+        let mut qx = qbuf.to_vec();
+        let mut px = get(row.p).map(<[u8]>::to_vec);
         for &d in &row.data {
             if data_lost.contains(&d) {
                 continue;
@@ -537,7 +521,7 @@ impl RaidArrayDevice {
                 let a = gf::exp(slot_of(disk));
                 let b = gf::exp(slot_of(other));
                 // D_disk = (Qxy ^ g^b * Pxy) / (g^a ^ g^b)
-                let mut t = pxy.clone();
+                let mut t = pxy;
                 gf::scale(&mut t, b);
                 gf::xor_into(&mut t, &qx);
                 gf::scale(&mut t, gf::inv(a ^ b));
@@ -546,6 +530,95 @@ impl RaidArrayDevice {
             }
             _ => Err(unrecoverable(disk, first_err)),
         }
+    }
+
+    /// Reads `buf.len()` bytes at `off` of data chunk `disk` of `row`, reconstructing from
+    /// the other chunks of the stripe if the member is missing or unreadable.
+    fn read_parity_chunk(
+        &self,
+        row: &ParityRow,
+        disk: usize,
+        off: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<()> {
+        let first_err = match self.read_member(disk, off, buf) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let n = self.geom.raid_disks as usize;
+        let len = buf.len();
+        // Read every other member of the stripe; remember which ones failed.
+        let mut chunks: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
+        for d in 0..n {
+            if d == disk {
+                chunks.push(None);
+                continue;
+            }
+            let mut v = vec![0u8; len];
+            chunks.push(self.read_member(d, off, &mut v).ok().map(|()| v));
+        }
+        let refs: Vec<Option<&[u8]>> = chunks.iter().map(|c| c.as_deref()).collect();
+        Self::reconstruct_parity_chunk(row, n, disk, &refs, buf, first_err)
+    }
+
+    /// Coalesced single-pass read across `num_stripes` full stripes for a degraded
+    /// RAID 4/5/6 array: each surviving member disk is read once for the whole batch
+    /// instead of re-reading sibling chunks per missing chunk.
+    fn read_degraded_parity_stripes(
+        &self,
+        start_stripe: u64,
+        num_stripes: usize,
+        buf: &mut [u8],
+    ) -> std::io::Result<()> {
+        let n = self.geom.raid_disks as usize;
+        let nd = n - self.geom.parity_disks() as usize;
+        let csz = self.geom.chunk_size as usize;
+        let batch_member_bytes = num_stripes * csz;
+        let member_off = start_stripe * self.geom.chunk_size;
+
+        let mut member_bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
+        for d in 0..n {
+            if self.members.get(d).is_none_or(Option::is_none) {
+                member_bufs.push(None);
+                continue;
+            }
+            let mut v = vec![0u8; batch_member_bytes];
+            match self.read_member(d, member_off, &mut v) {
+                Ok(()) => member_bufs.push(Some(v)),
+                Err(_) => member_bufs.push(None),
+            }
+        }
+
+        let mut out_off = 0usize;
+        let mut slice_refs: Vec<Option<&[u8]>> = vec![None; n];
+        for s in 0..num_stripes {
+            let stripe = start_stripe + s as u64;
+            let row = self.parity_row(stripe);
+            let m_lo = s * csz;
+            let m_hi = m_lo + csz;
+            for (slot, mb) in slice_refs.iter_mut().zip(member_bufs.iter()) {
+                *slot = mb.as_deref().and_then(|v| v.get(m_lo..m_hi));
+            }
+            for &disk in row.data.get(..nd).unwrap_or(&row.data) {
+                let Some(dst) = buf.get_mut(out_off..out_off + csz) else {
+                    return Err(std::io::Error::other("short stripe destination buffer"));
+                };
+                if let Some(src) = slice_refs.get(disk).copied().flatten() {
+                    dst.copy_from_slice(src);
+                } else {
+                    Self::reconstruct_parity_chunk(
+                        &row,
+                        n,
+                        disk,
+                        &slice_refs,
+                        dst,
+                        missing_err(disk),
+                    )?;
+                }
+                out_off += csz;
+            }
+        }
+        Ok(())
     }
 
     fn raid10_copies(&self, chunk: u64) -> Vec<(usize, u64)> {
@@ -649,9 +722,36 @@ impl BlockDevice for RaidArrayDevice {
             return Err(last);
         }
         let csz = self.geom.chunk_size;
+        let is_degraded_parity = matches!(
+            self.geom.level,
+            RaidLevel::Raid4 | RaidLevel::Raid5 | RaidLevel::Raid6
+        ) && self.members.iter().any(Option::is_none);
+        let nd =
+            u64::from(self.geom.raid_disks).saturating_sub(u64::from(self.geom.parity_disks()));
+        let stripe_bytes = nd.saturating_mul(csz);
+        let max_batch_stripes = ((1u64 << 20) / csz.max(1)).max(1) as usize;
         let mut done = 0usize;
         while done < want {
             let pos = offset + done as u64;
+            #[allow(clippy::manual_is_multiple_of)]
+            if is_degraded_parity
+                && stripe_bytes > 0
+                && pos % stripe_bytes == 0
+                && (want - done) as u64 >= stripe_bytes
+            {
+                let full_stripes =
+                    (((want - done) as u64 / stripe_bytes) as usize).min(max_batch_stripes);
+                let batch_len = full_stripes * stripe_bytes as usize;
+                if let Some(part) = buf.get_mut(done..done + batch_len) {
+                    if self
+                        .read_degraded_parity_stripes(pos / stripe_bytes, full_stripes, part)
+                        .is_ok()
+                    {
+                        done += batch_len;
+                        continue;
+                    }
+                }
+            }
             let lchunk = pos / csz;
             let within = pos % csz;
             let n = ((csz - within) as usize).min(want - done);

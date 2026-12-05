@@ -315,7 +315,7 @@ fn xz_stream(src: &mut Src<'_>, pos: u64) -> Result<u64, bool> {
     let needle = [flags[0], flags[1], b'Y', b'Z'];
     let limit = src.limit();
     loop {
-        let Some(at) = src.find(search, limit, &needle) else {
+        let Some(at) = src.find_budgeted(search, limit, &needle) else {
             return Err(true);
         };
         search = at + 1;
@@ -435,30 +435,36 @@ fn shifted(magic: u64, s: u32) -> [u8; 8] {
 /// Finds the next block or end-of-stream magic starting at or after bit
 /// `from`. Returns `(bit position, is_eos)`.
 fn next_magic(src: &mut Src<'_>, from: u64) -> Option<(u64, bool)> {
-    let limit = src.limit().min(from / 8 + MAX_BLOCK_SPAN);
+    let raw_limit = src.limit().min(from / 8 + MAX_BLOCK_SPAN);
     let mut byte = from / 8;
-    let patterns: Vec<([u8; 8], u32, bool)> = (0..8)
-        .flat_map(|s| {
-            [
-                (shifted(BLOCK_MAGIC, s), s, false),
-                (shifted(EOS_MAGIC, s), s, true),
-            ]
-        })
-        .collect();
+    let want_total = raw_limit.saturating_sub(byte);
+    let granted = src.take_budget(want_total);
+    if granted == 0 {
+        return None;
+    }
+    let limit = byte + granted;
+    let patterns: [([u8; 8], u32, bool); 16] = std::array::from_fn(|idx| {
+        let s = (idx / 2) as u32;
+        let eos = idx % 2 == 1;
+        let magic = if eos { EOS_MAGIC } else { BLOCK_MAGIC };
+        (shifted(magic, s), s, eos)
+    });
     while byte < limit {
         if src.cancelled() {
+            src.return_budget(limit - byte);
             return None;
         }
         let want = (limit - byte).min(WINDOW_SIZE as u64) as usize;
-        let window = src.view(byte, want.max(8)).to_vec();
+        let window = src.view(byte, want.max(8));
         if window.len() < 8 {
+            src.return_budget(limit - byte);
             return None;
         }
         let mut best: Option<(u64, bool)> = None;
         for (pat, s, eos) in &patterns {
             // Bytes 1..6 of the pattern are fully determined by the magic.
             let needle = &pat[1..6];
-            for i in memmem::find_iter(&window, needle) {
+            for i in memmem::find_iter(window, needle) {
                 let Some(start) = i.checked_sub(1) else {
                     continue;
                 };
@@ -466,19 +472,30 @@ fn next_magic(src: &mut Src<'_>, from: u64) -> Option<(u64, bool)> {
                 if bit < from || best.is_some_and(|(b, _)| b <= bit) {
                     continue;
                 }
-                if bits(src, bit, 48) == Some(if *eos { EOS_MAGIC } else { BLOCK_MAGIC }) {
+                let need_bytes = (*s + 48).div_ceil(8) as usize;
+                if start + need_bytes > window.len() {
+                    continue;
+                }
+                let mut raw = [0u8; 8];
+                let copy = (window.len() - start).min(8);
+                raw[..copy].copy_from_slice(&window[start..start + copy]);
+                let val = (u64::from_be_bytes(raw) << *s) >> 16;
+                if val == if *eos { EOS_MAGIC } else { BLOCK_MAGIC } {
                     best = Some((bit, *eos));
                     break;
                 }
             }
         }
-        if best.is_some() {
-            return best;
+        if let Some((b, eos)) = best {
+            let consumed_end = (b / 8 + 7).min(limit);
+            src.return_budget(limit.saturating_sub(consumed_end));
+            return Some((b, eos));
         }
-        if window.len() < want || byte + window.len() as u64 >= limit {
+        let wlen = window.len();
+        if wlen < want || byte + wlen as u64 >= limit {
             return None;
         }
-        byte += (window.len() - 8) as u64;
+        byte += (wlen - 8) as u64;
     }
     None
 }
@@ -558,7 +575,8 @@ impl Detector for Bzip2 {
                     pos = end;
                     streams += 1;
                 }
-                Err(_) if streams == 0 => return BZIP2.partial(limit),
+                Err(false) if streams == 0 => return None,
+                Err(true) if streams == 0 => return BZIP2.partial(limit),
                 Err(_) => break,
             }
             // pbzip2 and `cat a.bz2 b.bz2` produce concatenated streams.

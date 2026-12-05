@@ -23,9 +23,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bib_fs::{
-    read_from_extents, AllocationBitmap, BibFsError, EntryKind, FilesystemDriver, FilesystemKind,
-    FsEntry, HistoryPoint, MountedFs, ProbeResult, ScanEvent, ScanMode, ScanOptions,
-    UnlockCredentials, DEFAULT_BATCH_SIZE,
+    read_from_extents, AllocationBitmap, BibFsError, BlockSweep, EntryKind, FilesystemDriver,
+    FilesystemKind, FsEntry, HistoryPoint, MountedFs, ProbeResult, ScanEvent, ScanMode,
+    ScanOptions, UnlockCredentials, DEFAULT_BATCH_SIZE,
 };
 use bib_io::BlockDevice;
 use serde_json::json;
@@ -202,20 +202,13 @@ impl Emitter<'_> {
     }
 }
 
-impl MountedFs for FatMounted {
-    fn info(&self) -> ProbeResult {
-        self.info.clone()
-    }
-
-    fn unlock(&mut self, _creds: &UnlockCredentials) -> Result<(), BibFsError> {
-        Ok(())
-    }
-
-    fn history_points(&self) -> Result<Vec<HistoryPoint>, BibFsError> {
-        Ok(Vec::new())
-    }
-
-    fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
+impl FatMounted {
+    fn scan_inner(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: Option<&mut dyn BlockSweep>,
+    ) -> Result<(), BibFsError> {
         if let Some(h) = &opts.history_id {
             return Err(BibFsError::NotFound(format!(
                 "history point {h:?} (FAT and exFAT keep no history)"
@@ -244,9 +237,14 @@ impl MountedFs for FatMounted {
 
         out.phase("deleted entries");
         walker.walk_deleted()?;
+        let mut sweep_cancelled = false;
         if opts.mode != ScanMode::FastOnly {
-            out.phase("orphan sweep");
-            sweep::run(&mut walker, out.emit)?;
+            if let Some(sweep) = sweep {
+                sweep_cancelled = sweep::run_with_sweep(&mut walker, out.emit, sweep)?;
+            } else {
+                out.phase("orphan sweep");
+                sweep::run(&mut walker, out.emit)?;
+            }
         }
         walker.finalize();
         for w in std::mem::take(&mut walker.warnings) {
@@ -280,9 +278,47 @@ impl MountedFs for FatMounted {
         // later live directories).
         let (live, deleted): (Vec<FsEntry>, Vec<FsEntry>) =
             rest.into_iter().partition(|e| !e.deleted);
+        if sweep_cancelled {
+            // Emit whatever was discovered before cancellation without checking the
+            // stop flag again, then report Cancelled so the metadata pass is not marked done.
+            for batch in live.chunks(DEFAULT_BATCH_SIZE) {
+                (out.emit)(ScanEvent::EntriesBatch(batch.to_vec()));
+            }
+            for batch in deleted.chunks(DEFAULT_BATCH_SIZE) {
+                (out.emit)(ScanEvent::EntriesBatch(batch.to_vec()));
+            }
+            return Err(BibFsError::Cancelled);
+        }
         out.entries(live, opts)?;
         out.entries(deleted, opts)?;
         out.progress("complete", opts)
+    }
+}
+
+impl MountedFs for FatMounted {
+    fn info(&self) -> ProbeResult {
+        self.info.clone()
+    }
+
+    fn unlock(&mut self, _creds: &UnlockCredentials) -> Result<(), BibFsError> {
+        Ok(())
+    }
+
+    fn history_points(&self) -> Result<Vec<HistoryPoint>, BibFsError> {
+        Ok(Vec::new())
+    }
+
+    fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
+        self.scan_inner(opts, emit, None)
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        self.scan_inner(opts, emit, Some(sweep))
     }
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {

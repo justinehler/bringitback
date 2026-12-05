@@ -452,12 +452,62 @@ impl<D: BlockDevice> TolerantBlockDevice<D> {
         &self.inner
     }
 
-    fn is_known_bad(&self, sector_offset: u64) -> bool {
+    fn next_known_bad_overlap(&self, start: u64, end: u64) -> Option<(u64, u64)> {
         let Ok(ranges) = self.bad.lock() else {
-            return false;
+            return None;
         };
-        let idx = ranges.partition_point(|&(s, _)| s <= sector_offset);
-        idx > 0 && ranges.get(idx - 1).is_some_and(|&(_, e)| sector_offset < e)
+        let idx = ranges.partition_point(|&(_, e)| e <= start);
+        ranges.get(idx).copied().filter(|&(s, _)| s < end)
+    }
+
+    fn read_subdivide(
+        &self,
+        pos: u64,
+        dst: &mut [u8],
+        sector: u64,
+        already_failed: bool,
+        consecutive_bad: &mut usize,
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = pos + dst.len() as u64;
+        let sector_start = pos - pos % sector;
+        if *consecutive_bad >= MAX_CONSECUTIVE_BAD_SECTORS {
+            // Avoid thousands of consecutive hardware timeouts inside one dead region.
+            dst.fill(0);
+            let rem_end = end.div_ceil(sector).saturating_mul(sector);
+            self.mark_bad_range(sector_start, rem_end);
+            return Ok(());
+        }
+        if !already_failed {
+            match self.inner.read_exact_at(pos, dst) {
+                Ok(()) => {
+                    *consecutive_bad = 0;
+                    return Ok(());
+                }
+                Err(e) if is_fatal_device_error(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let first_boundary = sector_start.saturating_add(sector);
+        if first_boundary >= end {
+            // Isolated single bad sector.
+            dst.fill(0);
+            self.mark_bad_range(sector_start, first_boundary);
+            *consecutive_bad += 1;
+            return Ok(());
+        }
+        let mid_raw = pos + (dst.len() as u64) / 2;
+        let mut split = mid_raw - mid_raw % sector;
+        if split <= pos {
+            split = first_boundary;
+        }
+        let left_len = (split - pos) as usize;
+        let (left, right) = dst.split_at_mut(left_len);
+        self.read_subdivide(pos, left, sector, false, consecutive_bad)?;
+        self.read_subdivide(split, right, sector, false, consecutive_bad)?;
+        Ok(())
     }
 
     fn mark_bad_range(&self, start: u64, end: u64) {
@@ -518,52 +568,47 @@ impl<D: BlockDevice> BlockDevice for TolerantBlockDevice<D> {
         let sector = u64::from(self.sector_size);
         let first_sector = offset - offset % sector;
         let end = offset + n as u64;
-        if !self.range_has_known_bad(first_sector, end) {
+        let has_known_bad = self.range_has_known_bad(first_sector, end);
+        let mut top_failed = false;
+        if !has_known_bad {
             match self.inner.read_at(offset, buf) {
                 Ok(got) if got == n => return Ok(n),
                 Ok(_) => {}
                 Err(e) if is_fatal_device_error(&e) => return Err(e),
-                Err(_) => {}
+                Err(_) => top_failed = true,
             }
         }
-        // Slow path: sector by sector, zero-filling localized media failures while
+        // Slow path: skip already-known bad ranges and binary-subdivide failing spans
+        // down to individual sectors, zero-filling localized media failures while
         // propagating fatal disconnect errors immediately.
         let mut pos = offset;
         let mut consecutive_bad = 0usize;
         while pos < end {
-            let sector_start = pos - pos % sector;
-            let chunk_end = (sector_start + sector).min(end);
-            let len = (chunk_end - pos) as usize;
             let dst_off = (pos - offset) as usize;
-            let Some(dst) = buf.get_mut(dst_off..dst_off + len) else {
-                break;
-            };
-            if self.is_known_bad(sector_start) {
-                dst.fill(0);
-                pos = chunk_end;
+            if let Some((bad_start, bad_end)) = self.next_known_bad_overlap(pos, end) {
+                if bad_start > pos {
+                    let span_end = bad_start.min(end);
+                    let span_len = (span_end - pos) as usize;
+                    if let Some(dst) = buf.get_mut(dst_off..dst_off + span_len) {
+                        self.read_subdivide(pos, dst, sector, false, &mut consecutive_bad)?;
+                    }
+                    pos = span_end;
+                    continue;
+                }
+                let zero_end = bad_end.min(end);
+                let zero_len = (zero_end - pos) as usize;
+                if let Some(dst) = buf.get_mut(dst_off..dst_off + zero_len) {
+                    dst.fill(0);
+                }
+                pos = zero_end;
                 continue;
             }
-            if consecutive_bad >= MAX_CONSECUTIVE_BAD_SECTORS {
-                // Avoid thousands of consecutive hardware timeouts inside one dead region.
-                if let Some(rest) = buf.get_mut(dst_off..) {
-                    rest.fill(0);
-                }
-                let rem_end = end.div_ceil(sector).saturating_mul(sector);
-                self.mark_bad_range(sector_start, rem_end);
-                break;
+            let span_len = (end - pos) as usize;
+            let already_failed = top_failed && pos == offset && span_len == n;
+            if let Some(dst) = buf.get_mut(dst_off..dst_off + span_len) {
+                self.read_subdivide(pos, dst, sector, already_failed, &mut consecutive_bad)?;
             }
-            match self.inner.read_exact_at(pos, dst) {
-                Ok(()) => {
-                    consecutive_bad = 0;
-                }
-                Err(e) if is_fatal_device_error(&e) => return Err(e),
-                Err(_) => {
-                    dst.fill(0);
-                    self.mark_bad_range(sector_start, sector_start.saturating_add(sector));
-                    consecutive_bad += 1;
-                }
-            }
-            pos = chunk_end;
+            pos = end;
         }
         Ok(n)
     }

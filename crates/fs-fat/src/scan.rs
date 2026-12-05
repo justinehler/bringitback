@@ -399,14 +399,17 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        let first_data = self.vol.read_clusters(&geo, &[first], cs as u64).ok()?;
-        if !self.looks_like_fat_dir(&first_data.bytes, &geo, first) {
+        let mut acc = self.vol.read_clusters(&geo, &[first], cs as u64).ok()?;
+        if !self.looks_like_fat_dir(&acc.bytes, &geo, first) {
             return None;
         }
-        let mut clusters = vec![first];
-        let (_, _, mut ended) = fat_dir::directory_likeness(&first_data.bytes, &opts);
-        while !ended && clusters.len() < MAX_RECOVERED_DIR_CLUSTERS {
-            let Some(next) = clusters.last().and_then(|c| c.checked_add(1)) else {
+        let max_bytes = usize::try_from(MAX_DIR_BYTES).unwrap_or(usize::MAX);
+        let (_, _, mut ended) = fat_dir::directory_likeness(&acc.bytes, &opts);
+        while !ended
+            && acc.clusters.len() < MAX_RECOVERED_DIR_CLUSTERS
+            && acc.bytes.len() < max_bytes
+        {
+            let Some(next) = acc.clusters.last().and_then(|c| c.checked_add(1)) else {
                 break;
             };
             let Some(off) = geo.cluster_offset(next) else {
@@ -425,10 +428,15 @@ impl<'a> Walker<'a> {
             if valid == 0 || invalid > 0 {
                 break;
             }
-            clusters.push(next);
+            let base = acc.bytes.len();
+            acc.bytes.extend_from_slice(&d.bytes);
+            for (rel, phys, len) in d.runs {
+                acc.runs.push((base + rel, phys, len));
+            }
+            acc.clusters.push(next);
             ended = end;
         }
-        self.vol.read_clusters(&geo, &clusters, MAX_DIR_BYTES).ok()
+        Some(acc)
     }
 
     fn looks_like_fat_dir(&self, bytes: &[u8], geo: &Geometry, first: u32) -> bool {
@@ -730,15 +738,19 @@ impl<'a> Walker<'a> {
     fn recover_ex_orphan(&self, first: u32) -> Option<DirData> {
         let geo = self.geo(0);
         let cs = u64::from(geo.cluster_size);
-        let mut clusters = vec![first];
         let d = self.vol.read_clusters(&geo, &[first], cs).ok()?;
         let p = exfat_dir::parse_dir(&d.bytes, &self.ex_opts(true), self.vol.upcase());
         if p.sets.is_empty() {
             return None;
         }
+        let mut acc = d;
+        let max_bytes = usize::try_from(MAX_DIR_BYTES).unwrap_or(usize::MAX);
         let mut ended = p.end_offset.is_some();
-        while !ended && clusters.len() < MAX_RECOVERED_DIR_CLUSTERS {
-            let Some(next) = clusters.last().and_then(|c| c.checked_add(1)) else {
+        while !ended
+            && acc.clusters.len() < MAX_RECOVERED_DIR_CLUSTERS
+            && acc.bytes.len() < max_bytes
+        {
+            let Some(next) = acc.clusters.last().and_then(|c| c.checked_add(1)) else {
                 break;
             };
             let Some(off) = geo.cluster_offset(next) else {
@@ -754,10 +766,15 @@ impl<'a> Walker<'a> {
             if p.sets.is_empty() || p.invalid_slots > p.sets.len() {
                 break;
             }
-            clusters.push(next);
+            let base = acc.bytes.len();
+            acc.bytes.extend_from_slice(&nd.bytes);
+            for (rel, phys, len) in nd.runs {
+                acc.runs.push((base + rel, phys, len));
+            }
+            acc.clusters.push(next);
             ended = p.end_offset.is_some();
         }
-        self.vol.read_clusters(&geo, &clusters, MAX_DIR_BYTES).ok()
+        Some(acc)
     }
 
     fn process_exfat(&mut self, task: &DirTask) -> Vec<DirTask> {

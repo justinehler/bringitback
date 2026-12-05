@@ -20,10 +20,11 @@
 //! Scans are resumable: the metadata pass is idempotent (entries already stored are
 //! skipped) and carving restarts from the last saved checkpoint.
 
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bib_carver::{
@@ -258,6 +259,137 @@ pub enum EngineEvent {
     Warning(String),
     /// The scan ended (also on cancellation and failure).
     Completed(ScanSummary),
+}
+
+/// Short-lived 256 KiB page cache + fatal-disconnect guard used during multi-driver
+/// filesystem probing (`DriverRegistry::best_match`).
+///
+/// Without this, probing 15 filesystem drivers issues ~60 small reads bouncing ~40 times
+/// between the start and end of a spinning HDD — and keeps issuing reads through every
+/// remaining driver even after a fatal device disconnect (`ENXIO`/`BrokenPipe`).
+struct ProbeCacheDevice<'a> {
+    inner: &'a dyn BlockDevice,
+    pages: Mutex<HashMap<u64, Arc<[u8]>>>,
+    fatal: Mutex<Option<String>>,
+}
+
+const PROBE_PAGE_SIZE: u64 = 256 << 10;
+const MAX_PROBE_PAGES: usize = 8;
+
+impl<'a> ProbeCacheDevice<'a> {
+    fn new(inner: &'a dyn BlockDevice) -> Self {
+        Self {
+            inner,
+            pages: Mutex::new(HashMap::new()),
+            fatal: Mutex::new(None),
+        }
+    }
+
+    fn fatal_error(&self) -> Option<String> {
+        self.fatal.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn record_if_fatal(&self, err: &std::io::Error) {
+        if bib_io::device::is_fatal_device_error(err) {
+            if let Ok(mut f) = self.fatal.lock() {
+                if f.is_none() {
+                    *f = Some(err.to_string());
+                }
+            }
+        }
+    }
+}
+
+impl BlockDevice for ProbeCacheDevice<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
+        if let Some(msg) = self.fatal_error() {
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, msg));
+        }
+        let total = self.inner.len();
+        if offset >= total || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (buf.len() as u64).min(total - offset) as usize;
+        let Some(buf) = buf.get_mut(..want) else {
+            return Ok(0);
+        };
+        if want as u64 > PROBE_PAGE_SIZE {
+            let res = self.inner.read_at(offset, buf);
+            if let Err(ref e) = res {
+                self.record_if_fatal(e);
+            }
+            return res;
+        }
+        let mut done = 0usize;
+        while done < want {
+            let pos = offset + done as u64;
+            let page_idx = pos / PROBE_PAGE_SIZE;
+            let in_page = (pos % PROBE_PAGE_SIZE) as usize;
+            let cached = self
+                .pages
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&page_idx).cloned());
+            let page = if let Some(p) = cached {
+                p
+            } else {
+                let page_off = page_idx * PROBE_PAGE_SIZE;
+                let page_len = PROBE_PAGE_SIZE.min(total - page_off) as usize;
+                let mut raw = vec![0u8; page_len];
+                match self.inner.read_exact_at(page_off, &mut raw) {
+                    Ok(()) => {
+                        let arc: Arc<[u8]> = raw.into();
+                        if let Ok(mut m) = self.pages.lock() {
+                            if m.len() < MAX_PROBE_PAGES {
+                                m.insert(page_idx, Arc::clone(&arc));
+                            }
+                        }
+                        arc
+                    }
+                    Err(e) => {
+                        self.record_if_fatal(&e);
+                        if bib_io::device::is_fatal_device_error(&e) {
+                            return Err(e);
+                        }
+                        // Localized bad sector inside the 256 KiB page: fall back to the
+                        // exact caller read so probing still works around bad sectors.
+                        let Some(rem) = buf.get_mut(done..) else {
+                            return Ok(done);
+                        };
+                        let res = self.inner.read_at(pos, rem);
+                        if let Err(ref e2) = res {
+                            self.record_if_fatal(e2);
+                        }
+                        return match res {
+                            Ok(got) => Ok(done + got),
+                            Err(e2) => Err(e2),
+                        };
+                    }
+                }
+            };
+            let take = (page.len().saturating_sub(in_page)).min(want - done);
+            if take == 0 {
+                break;
+            }
+            let (Some(dst), Some(src)) = (
+                buf.get_mut(done..done + take),
+                page.get(in_page..in_page + take),
+            ) else {
+                break;
+            };
+            dst.copy_from_slice(src);
+            done += take;
+        }
+        Ok(done)
+    }
+
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
 }
 
 /// Runs scans with a set of filesystem drivers.
@@ -663,9 +795,56 @@ impl Scanner {
         let want_carve = config.mode.carves() && !existing.as_ref().is_some_and(|m| m.carve_done);
 
         // Probe and open the filesystem (needed for metadata, and for the block size,
-        // volume details and health scoring otherwise).
+        // volume details and health scoring otherwise). Cache 256 KiB probe pages so all
+        // drivers share start/end reads without seeking ~40 times, and abort immediately
+        // if a fatal device disconnect occurs during probing.
         let mut early_warnings: Vec<String> = Vec::new();
-        let best = self.registry.best_match(target.device.as_ref());
+        let probe_dev = ProbeCacheDevice::new(target.device.as_ref());
+        let best = self.registry.best_match(&probe_dev);
+        if let Some(err_msg) = probe_dev.fatal_error() {
+            let now = now_ms();
+            let mut meta = existing.unwrap_or(ScanMeta {
+                source_path: source.origin().display(),
+                source_size: source.len(),
+                target: target.spec,
+                mode: config.mode,
+                history_id: config.history_id.clone(),
+                status: ScanStatus::Failed,
+                started_at: now,
+                updated_at: now,
+                finished_at: Some(now),
+                metadata_mode: None,
+                carve_done: false,
+                carve_checkpoint: 0,
+                carve_total: target.spec.len_bytes,
+                error: Some(err_msg.clone()),
+            });
+            meta.mode = config.mode;
+            meta.status = ScanStatus::Failed;
+            meta.updated_at = now;
+            meta.finished_at = Some(now);
+            meta.error = Some(err_msg.clone());
+            session.put_scan_meta(&meta)?;
+            let summary = ScanSummary {
+                status: ScanStatus::Failed,
+                mode: config.mode,
+                target: target.spec,
+                filesystem: None,
+                entries_found: 0,
+                deleted_found: 0,
+                carved_found: 0,
+                carved_duplicates: 0,
+                warnings: 0,
+                carve_bytes_scanned: 0,
+                unreadable_bytes: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                resumed,
+                error: Some(err_msg),
+                session_path: session.path().map(|p| p.display().to_string()),
+            };
+            emit(EngineEvent::Completed(summary.clone()));
+            return Ok(summary);
+        }
         let mut fs: Option<Box<dyn MountedFs>> = None;
         match &best {
             Some(m) => match open_volume(m, Arc::clone(&target.device)) {

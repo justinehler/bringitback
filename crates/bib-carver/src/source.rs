@@ -14,8 +14,13 @@ use crate::reader::{ReadAt, read_best_effort};
 
 /// Size of the read-ahead window and of scanning views.
 pub(crate) const WINDOW_SIZE: usize = 1024 * 1024;
-/// Smallest window refill, so small structured reads still read ahead.
+/// Smallest window refill for sequential scans, so streaming reads still read ahead.
 const MIN_REFILL: usize = 256 * 1024;
+/// Smallest window refill for small random header/structure probes, avoiding
+/// 256 KiB read amplification when a false positive jumps to a random offset.
+const MIN_PROBE_REFILL: usize = 32 * 1024;
+/// Threshold separating small random probes from large sequential scan views.
+const PROBE_READ_THRESHOLD: usize = 16 * 1024;
 /// A view served from the scan chunk must offer at least this many bytes (or
 /// the full request); shorter chunk tails are re-served from the window so
 /// scanning views do not become pathologically small.
@@ -64,10 +69,14 @@ pub(crate) struct SrcEnv<'a> {
     pub search_budget: &'a AtomicU64,
 }
 
-/// The [`SrcEnv::search_budget`] of a run over `scan_len` bytes: twice the scan plus
-/// 1 GiB.
+/// Initial [`SrcEnv::search_budget`] of a run over `scan_len` bytes.
+///
+/// The scanner also replenishes the bucket by half of each chunk scanned, keeping
+/// total open-ended searching strictly linear in the scan size (`<= 1.5x` for large
+/// scans) while preventing early false positives from starving valid files later on
+/// the disk.
 pub(crate) fn search_budget_for(scan_len: u64) -> u64 {
-    scan_len.saturating_mul(2).saturating_add(1 << 30)
+    scan_len.clamp(4 << 20, 32 << 20)
 }
 
 impl<'a> Src<'a> {
@@ -130,9 +139,12 @@ impl<'a> Src<'a> {
             }
         }
         let win_end = self.win.base + self.win.len as u64;
+        let win_avail = win_end.saturating_sub(abs);
         let hit = abs >= self.win.base
             && abs < win_end
-            && (abs + n as u64 <= win_end || win_end >= self.dev_len);
+            && (win_avail >= n as u64
+                || win_avail >= MIN_CACHE_VIEW as u64
+                || win_end >= self.dev_len);
         if !hit {
             self.refill(abs, n);
         }
@@ -151,7 +163,12 @@ impl<'a> Src<'a> {
         let base = abs - (abs % align);
         let lead = (abs - base) as usize;
         let need = lead.saturating_add(want);
-        let size = need.clamp(MIN_REFILL, WINDOW_SIZE);
+        let min_refill = if want <= PROBE_READ_THRESHOLD {
+            MIN_PROBE_REFILL
+        } else {
+            MIN_REFILL
+        };
+        let size = need.clamp(min_refill, WINDOW_SIZE);
         let size = ((size as u64).div_ceil(align) * align).min(WINDOW_SIZE as u64);
         let size = size.min(self.dev_len.saturating_sub(base)) as usize;
         let mut got = read_best_effort(self.reader, base, &mut self.win.buf[..size]);
@@ -257,16 +274,16 @@ impl<'a> Src<'a> {
         None
     }
 
-    /// [`Src::find`] charged to the run's shared search budget: only as many bytes as
-    /// the budget still allows are searched (`None` once it is spent), and the unused
-    /// part is returned to it.
-    pub(crate) fn find_budgeted(&mut self, from: u64, to: u64, needle: &[u8]) -> Option<u64> {
-        let to = to.min(self.limit);
-        let want = to.checked_sub(from).filter(|w| *w > 0)?;
+    /// Reserves up to `want` bytes from the shared search budget, returning the
+    /// number of bytes granted.
+    pub(crate) fn take_budget(&self, want: u64) -> u64 {
+        if want == 0 {
+            return 0;
+        }
         let mut left = self.search_budget.load(Ordering::Relaxed);
-        let granted = loop {
+        loop {
             if left == 0 {
-                return None;
+                return 0;
             }
             let take = left.min(want);
             match self.search_budget.compare_exchange_weak(
@@ -275,16 +292,34 @@ impl<'a> Src<'a> {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => break take,
+                Ok(_) => return take,
                 Err(now) => left = now,
             }
-        };
+        }
+    }
+
+    /// Returns unspent bytes previously reserved with [`Src::take_budget`].
+    pub(crate) fn return_budget(&self, unused: u64) {
+        if unused > 0 {
+            self.search_budget.fetch_add(unused, Ordering::Relaxed);
+        }
+    }
+
+    /// [`Src::find`] charged to the run's shared search budget: only as many bytes as
+    /// the budget still allows are searched (`None` once it is spent), and the unused
+    /// part is returned to it.
+    pub(crate) fn find_budgeted(&mut self, from: u64, to: u64, needle: &[u8]) -> Option<u64> {
+        let to = to.min(self.limit);
+        let want = to.checked_sub(from).filter(|w| *w > 0)?;
+        let granted = self.take_budget(want);
+        if granted == 0 {
+            return None;
+        }
         let found = self.find(from, from + granted, needle);
         let used = found.map_or(granted, |at| {
             (at - from).saturating_add(needle.len() as u64).min(granted)
         });
-        self.search_budget
-            .fetch_add(granted - used, Ordering::Relaxed);
+        self.return_budget(granted - used);
         found
     }
 
