@@ -190,6 +190,29 @@ pub fn carve_with_skip(
     skip_blocks: &[(u64, u64)],
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<CarveResult> {
+    carve_with_skip_streaming(
+        dev,
+        block_size,
+        opts,
+        skip_blocks,
+        &mut |_, done, total, report| {
+            if report {
+                progress(done, total);
+            }
+        },
+    )
+}
+
+/// Like [`carve_with_skip`], but calls `on_chunk(&mut res, done, total, report_progress)`
+/// after every chunk so callers can drain `leaves`, `extent_refs`, and `superblocks`
+/// incrementally instead of buffering the entire disk's metadata in RAM.
+pub fn carve_with_skip_streaming(
+    dev: &dyn BlockDevice,
+    block_size: u32,
+    opts: &CarveOptions<'_>,
+    skip_blocks: &[(u64, u64)],
+    on_chunk: &mut dyn FnMut(&mut CarveResult, u64, u64, bool),
+) -> Result<CarveResult> {
     let bs = block_size as usize;
     let bs64 = u64::from(block_size);
     let units_per_block = bs64 / XTS_UNIT as u64;
@@ -199,7 +222,7 @@ pub fn carve_with_skip(
     let total_blocks = end_block.saturating_sub(start_block);
     let mut res = CarveResult::default();
     if total_blocks == 0 {
-        progress(0, 0);
+        on_chunk(&mut res, 0, 0, true);
         return Ok(res);
     }
 
@@ -269,13 +292,12 @@ pub fn carve_with_skip(
             let done = cursor.saturating_sub(start_block);
             res.blocks_scanned = done;
             chunks_seen += 1;
-            if chunks_seen.is_multiple_of(PROGRESS_EVERY) || cursor >= end_block {
-                progress(done, total_blocks);
-            }
+            let report = chunks_seen.is_multiple_of(PROGRESS_EVERY) || cursor >= end_block;
+            on_chunk(&mut res, done, total_blocks, report);
         }
         if res.blocks_scanned < total_blocks && !res.cancelled {
             res.blocks_scanned = total_blocks;
-            progress(total_blocks, total_blocks);
+            on_chunk(&mut res, total_blocks, total_blocks, true);
         }
         return Ok(res);
     }
@@ -345,9 +367,8 @@ pub fn carve_with_skip(
             let done = (item.first + item.n).saturating_sub(start_block);
             res.blocks_scanned = done;
             chunks_seen += 1;
-            if chunks_seen.is_multiple_of(PROGRESS_EVERY) || done >= total_blocks {
-                progress(done, total_blocks);
-            }
+            let report = chunks_seen.is_multiple_of(PROGRESS_EVERY) || done >= total_blocks;
+            on_chunk(&mut res, done, total_blocks, report);
             if (opts.should_stop)() {
                 stop.store(true, Ordering::Relaxed);
                 res.cancelled = true;
@@ -361,7 +382,7 @@ pub fn carve_with_skip(
 
     if res.blocks_scanned < total_blocks && !res.cancelled {
         res.blocks_scanned = total_blocks;
-        progress(total_blocks, total_blocks);
+        on_chunk(&mut res, total_blocks, total_blocks, true);
     }
     Ok(res)
 }
@@ -663,6 +684,39 @@ impl BlockSweepCollector {
         &self.res
     }
 
+    /// Number of buffered carved leaves waiting to be drained.
+    pub fn pending_leaves(&self) -> usize {
+        self.res.leaves.len()
+    }
+
+    /// Number of buffered extent-reference records waiting to be drained.
+    pub fn pending_extent_refs(&self) -> usize {
+        self.res.extent_refs.len()
+    }
+
+    /// Number of buffered volume superblocks waiting to be drained.
+    pub fn pending_superblocks(&self) -> usize {
+        self.res.superblocks.len()
+    }
+
+    /// Drains all buffered carved leaves, extent references, and superblocks found since
+    /// the last drain, keeping cumulative block and error counters intact.
+    pub fn take_pending(
+        &mut self,
+    ) -> (Vec<CarvedLeaf>, Vec<CarvedExtentRef>, Vec<CarvedSuperblock>) {
+        (
+            std::mem::take(&mut self.res.leaves),
+            std::mem::take(&mut self.res.extent_refs),
+            std::mem::take(&mut self.res.superblocks),
+        )
+    }
+
+    /// Discards buffered superblocks (e.g. when every buffered superblock belongs to an
+    /// already-opened or live readable volume).
+    pub fn clear_superblocks(&mut self) {
+        self.res.superblocks.clear();
+    }
+
     /// Everything found; `cancelled` is set as given.
     pub fn finish(mut self, cancelled: bool) -> CarveResult {
         self.res.cancelled = cancelled;
@@ -716,6 +770,32 @@ fn next_unskipped_run(
     None
 }
 
+/// Extracts physical extent-reference records from a `BLOCKREFTREE` leaf node.
+pub(crate) fn extract_extent_refs_from_leaf(node: &BTreeNode) -> Vec<CarvedExtentRef> {
+    if !node.is_leaf() {
+        return Vec::new();
+    }
+    let xid = node.header().xid;
+    let mut out = Vec::new();
+    for i in 0..node.len() {
+        let Ok((k, Some(v))) = node.entry(i) else {
+            continue;
+        };
+        let (Ok(h), Ok(val)) = (JKey::parse(k), PhysExtVal::parse(v)) else {
+            continue;
+        };
+        if h.kind == j_type::EXTENT && val.len > 0 && val.owning_obj_id != 0 {
+            out.push(CarvedExtentRef {
+                start: h.obj_id,
+                blocks: val.len,
+                owner: val.owning_obj_id,
+                xid,
+            });
+        }
+    }
+    out
+}
+
 fn take(
     res: &mut CarveResult,
     kind: Candidate,
@@ -737,6 +817,10 @@ fn take(
             if !node.is_leaf() {
                 return;
             }
+            if kind == Candidate::ExtentRefNode {
+                res.extent_refs.extend(extract_extent_refs_from_leaf(&node));
+                return;
+            }
             let mut records = Vec::with_capacity(node.len());
             for i in 0..node.len() {
                 if let Ok((k, Some(v))) = node.entry(i) {
@@ -744,22 +828,6 @@ fn take(
                 }
             }
             let o = *node.header();
-            if kind == Candidate::ExtentRefNode {
-                for (k, v) in &records {
-                    let (Ok(h), Ok(val)) = (JKey::parse(k), PhysExtVal::parse(v)) else {
-                        continue;
-                    };
-                    if h.kind == j_type::EXTENT && val.len > 0 && val.owning_obj_id != 0 {
-                        res.extent_refs.push(CarvedExtentRef {
-                            start: h.obj_id,
-                            blocks: val.len,
-                            owner: val.owning_obj_id,
-                            xid: o.xid,
-                        });
-                    }
-                }
-                return;
-            }
             let stale_inodes = stale_inodes(&node);
             if live {
                 if stale_inodes.is_empty() {

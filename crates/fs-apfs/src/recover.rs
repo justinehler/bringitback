@@ -8,10 +8,10 @@
 //! historical or itself recovered), or under [`bib_fs::ORPHAN_DIR`] when the chain is
 //! lost.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::carve::{CarvedExtentRef, CarvedLeaf};
-use crate::types::{FsRecord, InodeVal, XattrData};
+use crate::types::{FsRecord, InodeVal, XattrData, RESOURCE_FORK_EA_NAME};
 use crate::volume::FileExtent;
 
 /// One recovered inode version.
@@ -68,25 +68,60 @@ pub struct OrphanPool {
     pub extent_refs: HashMap<u64, BTreeMap<u64, (u64, u64)>>,
 }
 
+/// Summary of inodes and data streams updated when ingesting carved leaves into an
+/// [`OrphanPool`], used for incremental O(delta) orphan placement.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PoolDelta {
+    /// Inodes whose inode record, directory record, or xattr was inserted or upgraded.
+    pub inodes: Vec<u64>,
+    /// Data stream ids whose file extents were inserted or upgraded.
+    pub streams: Vec<u64>,
+    /// `(stream_id, inode)` links where `stream_id != inode` (cloned files or
+    /// compressed resource-fork xattr streams).
+    pub stream_links: Vec<(u64, u64)>,
+}
+
 impl OrphanPool {
     /// Adds the records of a carved leaf. `hashed` selects the directory-record key
     /// layout (`None` infers it per record).
     pub fn add_leaf(&mut self, leaf: &CarvedLeaf, hashed: Option<bool>) {
+        self.add_leaf_tracked(leaf, hashed, None);
+    }
+
+    /// Like [`Self::add_leaf`], recording every newly added or upgraded inode and data
+    /// stream into `delta`.
+    pub(crate) fn add_leaf_tracked(
+        &mut self,
+        leaf: &CarvedLeaf,
+        hashed: Option<bool>,
+        mut delta: Option<&mut PoolDelta>,
+    ) {
         for (k, v) in &leaf.records {
             let Ok(rec) = FsRecord::parse(k, v, hashed) else {
                 continue;
             };
             match rec {
-                FsRecord::Inode(key, val) => self.add_inode(
-                    key.hdr.obj_id,
-                    PoolInode {
-                        val,
-                        xid: leaf.xid,
-                        paddr: leaf.paddr,
-                        stale: false,
-                        parent_reliable: true,
-                    },
-                ),
+                FsRecord::Inode(key, val) => {
+                    let private_id = val.private_id;
+                    let changed = self.add_inode(
+                        key.hdr.obj_id,
+                        PoolInode {
+                            val,
+                            xid: leaf.xid,
+                            paddr: leaf.paddr,
+                            stale: false,
+                            parent_reliable: true,
+                        },
+                    );
+                    if changed {
+                        if let Some(d) = delta.as_deref_mut() {
+                            d.inodes.push(key.hdr.obj_id);
+                            if private_id != key.hdr.obj_id {
+                                d.stream_links.push((private_id, key.hdr.obj_id));
+                            }
+                        }
+                    }
+                }
                 FsRecord::DirRec(key, val) => {
                     let d = PoolDrec {
                         parent: key.parent_id(),
@@ -97,6 +132,9 @@ impl OrphanPool {
                         Some(old) if old.xid >= d.xid => {}
                         _ => {
                             self.drecs.insert(val.file_id, d);
+                            if let Some(dt) = delta.as_deref_mut() {
+                                dt.inodes.push(val.file_id);
+                            }
                         }
                     }
                 }
@@ -113,15 +151,30 @@ impl OrphanPool {
                         Some((_, x)) if *x >= leaf.xid => {}
                         _ => {
                             slot.insert(key.logical_addr, (e, leaf.xid));
+                            if let Some(dt) = delta.as_deref_mut() {
+                                dt.streams.push(key.hdr.obj_id);
+                            }
                         }
                     }
                 }
                 FsRecord::Xattr(key, val) => {
-                    let id = (key.hdr.obj_id, key.name);
+                    let ino = key.hdr.obj_id;
+                    let is_rsrc = key.name == RESOURCE_FORK_EA_NAME;
+                    let rsrc_stream = match &val.data {
+                        XattrData::Stream(s) if is_rsrc => Some(s.xattr_obj_id),
+                        _ => None,
+                    };
+                    let id = (ino, key.name);
                     match self.xattrs.get(&id) {
                         Some((_, x)) if *x >= leaf.xid => {}
                         _ => {
                             self.xattrs.insert(id, (val.data, leaf.xid));
+                            if let Some(dt) = delta.as_deref_mut() {
+                                dt.inodes.push(ino);
+                                if let Some(stream_id) = rsrc_stream {
+                                    dt.stream_links.push((stream_id, ino));
+                                }
+                            }
                         }
                     }
                 }
@@ -129,8 +182,9 @@ impl OrphanPool {
             }
         }
         for s in &leaf.stale_inodes {
-            self.add_inode(
-                s.val.private_id,
+            let id = s.val.private_id;
+            let changed = self.add_inode(
+                id,
                 PoolInode {
                     val: s.val.clone(),
                     xid: leaf.xid,
@@ -139,26 +193,45 @@ impl OrphanPool {
                     parent_reliable: s.parent_reliable,
                 },
             );
+            if changed {
+                if let Some(d) = delta.as_deref_mut() {
+                    d.inodes.push(id);
+                }
+            }
         }
     }
 
-    fn add_inode(&mut self, id: u64, p: PoolInode) {
+    fn add_inode(&mut self, id: u64, p: PoolInode) -> bool {
         match self.inodes.get(&id) {
-            Some(old) if old.rank() >= p.rank() => {}
+            Some(old) if old.rank() >= p.rank() => false,
             _ => {
                 self.inodes.insert(id, p);
+                true
             }
         }
     }
 
     /// Adds extent-reference records.
     pub fn add_extent_refs<'a>(&mut self, refs: impl IntoIterator<Item = &'a CarvedExtentRef>) {
+        self.add_extent_refs_tracked(refs, None);
+    }
+
+    /// Like [`Self::add_extent_refs`], recording owning stream ids whose extent set
+    /// changed into `touched_streams`.
+    pub(crate) fn add_extent_refs_tracked<'a>(
+        &mut self,
+        refs: impl IntoIterator<Item = &'a CarvedExtentRef>,
+        mut touched_streams: Option<&mut HashSet<u64>>,
+    ) {
         for r in refs {
             let slot = self.extent_refs.entry(r.owner).or_default();
             match slot.get(&r.start) {
                 Some((_, x)) if *x >= r.xid => {}
                 _ => {
                     slot.insert(r.start, (r.blocks, r.xid));
+                    if let Some(ts) = touched_streams.as_deref_mut() {
+                        ts.insert(r.owner);
+                    }
                 }
             }
         }

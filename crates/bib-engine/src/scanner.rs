@@ -542,11 +542,22 @@ impl RunState<'_> {
         }
     }
 
+    fn resolve_parents_and_emit(&mut self) -> Result<()> {
+        let reparented = self.session.resolve_parents_returning()?;
+        if !reparented.is_empty() {
+            (self.emit)(EngineEvent::EntriesBatch(reparented));
+        }
+        Ok(())
+    }
+
     fn flush_fs_entries(&mut self) -> Result<()> {
         if self.pending_fs.is_empty() {
             return Ok(());
         }
         let mut batch = std::mem::take(&mut self.pending_fs);
+        let has_orphan = batch
+            .iter()
+            .any(|e| e.source == bib_fs::EntrySource::DeletedOrphan);
         for e in &mut batch {
             if e.deleted && e.health == RecoveryHealth::Unknown {
                 if let Some(b) = &self.bitmap {
@@ -571,11 +582,30 @@ impl RunState<'_> {
         if self.track_extents {
             self.merge_pending(false);
         }
-        let stored = self.session.insert_fs_entries(&batch)?;
-        self.entries += stored.len() as u64;
-        self.deleted += stored.iter().filter(|e| e.deleted).count() as u64;
-        if !stored.is_empty() {
-            (self.emit)(EngineEvent::EntriesBatch(stored));
+        let outcome = self.session.insert_fs_entries_detailed(&batch)?;
+        self.entries += outcome.inserted;
+        self.deleted += outcome.inserted_deleted;
+        let mut to_emit = outcome.entries;
+        if has_orphan && outcome.needs_parent_resolve {
+            let reparented = self.session.resolve_parents_returning()?;
+            if !reparented.is_empty() {
+                let mut by_id: HashMap<i64, usize> = HashMap::with_capacity(to_emit.len());
+                for (i, e) in to_emit.iter().enumerate() {
+                    by_id.insert(e.id, i);
+                }
+                for r in reparented {
+                    if let Some(&idx) = by_id.get(&r.id) {
+                        if let Some(slot) = to_emit.get_mut(idx) {
+                            *slot = r;
+                        }
+                    } else {
+                        to_emit.push(r);
+                    }
+                }
+            }
+        }
+        if !to_emit.is_empty() {
+            (self.emit)(EngineEvent::EntriesBatch(to_emit));
         }
         Ok(())
     }
@@ -670,7 +700,7 @@ impl RunState<'_> {
                 // Every entry the driver emitted before the sweep has been stored (the
                 // channel is FIFO): link live folders now and hand over the live extents.
                 self.merge_pending(true);
-                self.session.resolve_parents()?;
+                self.resolve_parents_and_emit()?;
                 let skip = (self.track_live_extents && !self.live_pending.is_empty())
                     .then(|| Arc::new(ExtentIndex::new(std::mem::take(&mut self.live_pending))));
                 (self.emit)(EngineEvent::PhaseChanged {
@@ -1082,7 +1112,7 @@ impl Scanner {
                 }
             });
             if first_error.is_none() {
-                if let Err(e) = state.session.resolve_parents() {
+                if let Err(e) = state.resolve_parents_and_emit() {
                     first_error = Some(e);
                 }
             }
@@ -1180,7 +1210,7 @@ impl Scanner {
 
         let mut error: Option<String> = None;
         if run_metadata {
-            state.session.resolve_parents()?;
+            state.resolve_parents_and_emit()?;
             match outcome.metadata.take() {
                 Some(Ok(())) => {
                     let prev = meta.metadata_mode.map_or(0, ScanMode::metadata_rank);

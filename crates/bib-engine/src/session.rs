@@ -755,6 +755,116 @@ fn category_dir(c: EntryCategory) -> &'static str {
     }
 }
 
+/// Result of [`ScanSession::insert_fs_entries_detailed`].
+#[derive(Debug, Default)]
+pub(crate) struct InsertFsOutcome {
+    /// Newly inserted rows plus any `deleted_orphan` rows upgraded in place.
+    pub entries: Vec<SessionEntry>,
+    /// Number of brand-new rows inserted (excludes in-place upgrades).
+    pub inserted: u64,
+    /// Number of brand-new deleted rows inserted.
+    pub inserted_deleted: u64,
+    /// `true` if any inserted or upgraded entry is a directory or has an unresolved parent.
+    pub needs_parent_resolve: bool,
+}
+
+struct ExistingRow {
+    id: i64,
+    source: String,
+    parent_fs_id: Option<u64>,
+    name: String,
+    path: String,
+    extents: String,
+    fs_meta: String,
+}
+
+fn meta_bool(v: &serde_json::Value, key: &str) -> bool {
+    v.get(key).and_then(serde_json::Value::as_bool) == Some(true)
+}
+
+fn meta_u64(v: &serde_json::Value, key: &str) -> u64 {
+    v.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0)
+}
+
+/// Returns `true` when incoming `e` is strictly better than an existing `deleted_orphan`
+/// row and should upgrade it in place.
+fn should_upgrade_orphan(existing: &ExistingRow, e: &FsEntry) -> bool {
+    // Any non-orphan tier (live, deleted record, checkpoint, snapshot) always wins.
+    if e.source != EntrySource::DeletedOrphan {
+        return true;
+    }
+    let existing_meta = if existing.fs_meta == "null" {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&existing.fs_meta).unwrap_or(serde_json::Value::Null)
+    };
+    let ex_syn = meta_bool(&existing_meta, "synthetic");
+    let in_syn = meta_bool(&e.fs_meta, "synthetic");
+    if !ex_syn && in_syn {
+        return false;
+    }
+    if ex_syn && !in_syn {
+        return true;
+    }
+    let ex_stale = meta_bool(&existing_meta, "stale_record");
+    let in_stale = meta_bool(&e.fs_meta, "stale_record");
+    if !ex_stale && in_stale {
+        return false;
+    }
+    if ex_stale && !in_stale {
+        return true;
+    }
+    if meta_u64(&e.fs_meta, "xid") > meta_u64(&existing_meta, "xid") {
+        return true;
+    }
+    let ex_has_ext = existing.extents != "[]";
+    let in_has_ext = !e.extents.is_empty();
+    if !ex_has_ext && in_has_ext {
+        return true;
+    }
+    let ex_lost = meta_bool(&existing_meta, "content_lost");
+    let in_lost = meta_bool(&e.fs_meta, "content_lost");
+    if ex_lost && !in_lost {
+        return true;
+    }
+    if ex_has_ext && in_has_ext {
+        if let Ok(ex_runs) = serde_json::from_str::<Vec<ExtentRun>>(&existing.extents) {
+            let ex_bytes: u64 = ex_runs.iter().map(|r| r.len).sum();
+            let in_bytes: u64 = e.extents.iter().map(|r| r.len).sum();
+            if in_bytes > ex_bytes || (in_bytes == ex_bytes && e.extents.len() > ex_runs.len()) {
+                return true;
+            }
+        }
+    }
+    let ex_real_name = !existing.name.starts_with('#');
+    let in_real_name = !e.name.starts_with('#');
+    if !ex_real_name && in_real_name {
+        return true;
+    }
+    let ex_has_parent = existing.parent_fs_id.is_some();
+    let in_has_parent = e.parent_id.is_some();
+    if !ex_has_parent && in_has_parent {
+        return true;
+    }
+    let ex_in_tree = !existing.path.starts_with(bib_fs::ORPHAN_DIR);
+    let in_in_tree = !e.path.starts_with(bib_fs::ORPHAN_DIR);
+    if !ex_in_tree && in_in_tree {
+        return true;
+    }
+    if in_in_tree >= ex_in_tree && in_has_parent >= ex_has_parent && in_real_name >= ex_real_name {
+        let ex_placeholders = existing.path.matches("/#").count();
+        let in_placeholders = e.path.matches("/#").count();
+        if in_placeholders < ex_placeholders
+            || (in_placeholders == ex_placeholders
+                && (e.path.len() > existing.path.len()
+                    || (e.parent_id.is_some() && e.parent_id != existing.parent_fs_id)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl ScanSession {
     /// Creates a new session file. Fails if `path` already exists.
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
@@ -1117,9 +1227,25 @@ impl ScanSession {
     // ------------------------------------------------------------------ writing entries
 
     /// Stores a batch of filesystem entries. Entries already in the session (same driver
-    /// id, e.g. when a scan is resumed) are skipped. Returns the newly stored entries.
+    /// id) are skipped unless the existing row is a `deleted_orphan` and the incoming
+    /// entry is strictly better (in which case it is upgraded in place). Returns all
+    /// newly inserted and in-place upgraded entries.
+    #[cfg(test)]
     pub(crate) fn insert_fs_entries(&mut self, entries: &[FsEntry]) -> Result<Vec<SessionEntry>> {
+        Ok(self.insert_fs_entries_detailed(entries)?.entries)
+    }
+
+    /// Like [`Self::insert_fs_entries`], also reporting how many rows were newly inserted
+    /// (so callers don't double-count in-place orphan upgrades) and whether any directory
+    /// or unresolved parent was touched.
+    pub(crate) fn insert_fs_entries_detailed(
+        &mut self,
+        entries: &[FsEntry],
+    ) -> Result<InsertFsOutcome> {
         let mut out = Vec::with_capacity(entries.len());
+        let mut inserted = 0u64;
+        let mut inserted_deleted = 0u64;
+        let mut needs_parent_resolve = false;
         let Self { conn, fs_ids, .. } = self;
         let tx = conn.transaction()?;
         {
@@ -1131,6 +1257,18 @@ impl ScanSession {
                  ON CONFLICT(fs_id) DO NOTHING",
             )?;
             let mut sel = tx.prepare_cached("SELECT id FROM entries WHERE fs_id = ?1")?;
+            let mut sel_conflict = tx.prepare_cached(
+                "SELECT id, source, parent_fs_id, name, path, extents, fs_meta \
+                 FROM entries WHERE fs_id = ?1",
+            )?;
+            let mut upd = tx.prepare_cached(
+                "UPDATE entries \
+                 SET parent_fs_id = ?2, parent_id = ?3, name = ?4, path = ?5, kind = ?6, \
+                     category = ?7, extension = ?8, size = ?9, created = ?10, modified = ?11, \
+                     accessed = ?12, deleted = ?13, source = ?14, health = ?15, \
+                     health_ratio = ?16, extents = ?17, fs_meta = ?18 \
+                 WHERE id = ?1",
+            )?;
             let mut missing_parents: HashSet<u64> = HashSet::new();
             let mut ext_buf: Vec<u8> = Vec::with_capacity(256);
             let mut meta_buf: Vec<u8> = Vec::with_capacity(512);
@@ -1196,9 +1334,17 @@ impl ScanSession {
                 ])?;
                 if n == 1 {
                     let id = tx.last_insert_rowid();
+                    inserted += 1;
+                    if e.deleted {
+                        inserted_deleted += 1;
+                    }
                     if e.kind == EntryKind::Directory {
                         fs_ids.insert(e.id, id);
                         missing_parents.remove(&e.id);
+                        needs_parent_resolve = true;
+                    }
+                    if e.parent_id.is_some() && parent_id.is_none() {
+                        needs_parent_resolve = true;
                     }
                     out.push(SessionEntry {
                         id,
@@ -1217,28 +1363,116 @@ impl ScanSession {
                         health: e.health,
                         carved: None,
                     });
-                } else if e.kind == EntryKind::Directory {
-                    if let Some(id) = sel
-                        .query_row([u64_to_db(e.id)], |r| r.get::<_, i64>(0))
-                        .optional()?
-                    {
-                        fs_ids.insert(e.id, id);
+                } else if let Some(existing) = sel_conflict
+                    .query_row([u64_to_db(e.id)], |r| {
+                        Ok(ExistingRow {
+                            id: r.get(0)?,
+                            source: r.get(1)?,
+                            parent_fs_id: r.get::<_, Option<i64>>(2)?.map(db_to_u64),
+                            name: r.get(3)?,
+                            path: r.get(4)?,
+                            extents: r.get(5)?,
+                            fs_meta: r.get(6)?,
+                        })
+                    })
+                    .optional()?
+                {
+                    if e.kind == EntryKind::Directory {
+                        fs_ids.insert(e.id, existing.id);
+                        missing_parents.remove(&e.id);
+                    }
+                    if existing.source == "deleted_orphan" && should_upgrade_orphan(&existing, e) {
+                        upd.execute(params![
+                            existing.id,
+                            e.parent_id.map(u64_to_db),
+                            parent_id,
+                            e.name,
+                            e.path,
+                            kind_str(e.kind),
+                            category.as_str(),
+                            extension,
+                            size_to_db(e.size),
+                            e.created,
+                            e.modified,
+                            e.accessed,
+                            i64::from(e.deleted),
+                            source_str(e.source),
+                            health_state_str(HealthState::of(&e.health)),
+                            e.health.ratio().map(f64::from),
+                            extents_str,
+                            meta_str,
+                        ])?;
+                        if e.kind == EntryKind::Directory
+                            || (e.parent_id.is_some() && parent_id.is_none())
+                        {
+                            needs_parent_resolve = true;
+                        }
+                        out.push(SessionEntry {
+                            id: existing.id,
+                            parent_id,
+                            name: e.name.clone(),
+                            path: e.path.clone(),
+                            kind: e.kind,
+                            category,
+                            extension,
+                            size: e.size,
+                            created: e.created,
+                            modified: e.modified,
+                            accessed: e.accessed,
+                            deleted: e.deleted,
+                            source: e.source,
+                            health: e.health,
+                            carved: None,
+                        });
                     }
                 }
             }
         }
         tx.commit()?;
-        Ok(out)
+        Ok(InsertFsOutcome {
+            entries: out,
+            inserted,
+            inserted_deleted,
+            needs_parent_resolve,
+        })
     }
 
     /// Links entries whose parent arrived after them. Run after a metadata pass.
+    #[cfg(test)]
     pub(crate) fn resolve_parents(&mut self) -> Result<u64> {
-        let n = self.conn.execute(
-            "UPDATE entries SET parent_id = (SELECT p.id FROM entries p WHERE p.fs_id = entries.parent_fs_id) \
-             WHERE parent_id IS NULL AND parent_fs_id IS NOT NULL",
-            [],
-        )?;
-        Ok(n as u64)
+        Ok(self.resolve_parents_returning()?.len() as u64)
+    }
+
+    /// Links entries whose parent arrived after them, returning every row whose
+    /// `parent_id` was newly populated so live listeners can refresh re-parented entries.
+    pub(crate) fn resolve_parents_returning(&mut self) -> Result<Vec<SessionEntry>> {
+        let tx = self.conn.transaction()?;
+        let links: Vec<(i64, i64)> = {
+            let mut st = tx.prepare_cached(
+                "SELECT e.id, p.id FROM entries e \
+                 JOIN entries p ON p.fs_id = e.parent_fs_id \
+                 WHERE e.parent_id IS NULL AND e.parent_fs_id IS NOT NULL",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if links.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut updated = Vec::with_capacity(links.len());
+        {
+            let mut upd = tx.prepare_cached("UPDATE entries SET parent_id = ?2 WHERE id = ?1")?;
+            let mut sel =
+                tx.prepare_cached(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"))?;
+            for (entry_id, parent_id) in links {
+                upd.execute(params![entry_id, parent_id])?;
+                if let Some(entry) = sel.query_row([entry_id], row_to_entry).optional()? {
+                    updated.push(entry);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     fn synthetic_dir(
@@ -2223,5 +2457,223 @@ mod tests {
         s.mark_recovered(&[1]).unwrap();
         assert_eq!(s.recovered_entry_ids().unwrap(), HashSet::from([1]));
         assert_eq!(s.found_counts().unwrap(), (0, 0));
+    }
+
+    fn make_fs_entry(
+        id: u64,
+        parent_id: Option<u64>,
+        name: &str,
+        path: &str,
+        kind: EntryKind,
+        source: EntrySource,
+    ) -> FsEntry {
+        FsEntry {
+            id,
+            parent_id,
+            name: name.to_string(),
+            path: path.to_string(),
+            kind,
+            size: if kind == EntryKind::Directory {
+                0
+            } else {
+                4096
+            },
+            created: None,
+            modified: None,
+            accessed: None,
+            deleted: source != EntrySource::Live,
+            source,
+            health: if source == EntrySource::Live {
+                RecoveryHealth::Intact
+            } else {
+                RecoveryHealth::Unknown
+            },
+            extents: Vec::new(),
+            fs_meta: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn insert_fs_entries_upgrades_orphans_in_place_without_duplicating_or_downgrading_live() {
+        let mut s = ScanSession::in_memory().unwrap();
+
+        let live_root = make_fs_entry(
+            10,
+            None,
+            "Vol",
+            "/Vol",
+            EntryKind::Directory,
+            EntrySource::Live,
+        );
+        let mut live_file = make_fs_entry(
+            11,
+            Some(10),
+            "keep.txt",
+            "/Vol/keep.txt",
+            EntryKind::File,
+            EntrySource::Live,
+        );
+        live_file.extents = vec![ExtentRun {
+            logical_offset: 0,
+            phys_offset: Some(8192),
+            len: 4096,
+        }];
+        let mut syn_dir = make_fs_entry(
+            100,
+            None,
+            "#100",
+            "/$Orphans/Vol/#100",
+            EntryKind::Directory,
+            EntrySource::DeletedOrphan,
+        );
+        syn_dir.fs_meta = serde_json::json!({"orphan": true, "synthetic": true});
+        let mut extentless_file = make_fs_entry(
+            200,
+            Some(100),
+            "doc.bin",
+            "/$Orphans/Vol/#100/doc.bin",
+            EntryKind::File,
+            EntrySource::DeletedOrphan,
+        );
+        extentless_file.fs_meta =
+            serde_json::json!({"orphan": true, "content_lost": true, "xid": 5});
+
+        let first = s
+            .insert_fs_entries_detailed(&[
+                live_root,
+                live_file,
+                syn_dir.clone(),
+                extentless_file.clone(),
+            ])
+            .unwrap();
+        assert_eq!(first.inserted, 4);
+        assert_eq!(first.inserted_deleted, 2);
+        let root_row_id = first.entries[0].id;
+        let live_file_row_id = first.entries[1].id;
+        let dir_row_id = first.entries[2].id;
+        let file_row_id = first.entries[3].id;
+
+        // Now send:
+        // 1) A deleted_orphan colliding with live_file -> MUST be ignored!
+        // 2) Real folder replacing synthetic #100 -> MUST upgrade in place keeping dir_row_id!
+        // 3) Extent-bearing doc.bin -> MUST upgrade in place keeping file_row_id!
+        let mut orphan_vs_live = make_fs_entry(
+            11,
+            Some(10),
+            "keep.txt",
+            "/Vol/keep.txt",
+            EntryKind::File,
+            EntrySource::DeletedOrphan,
+        );
+        orphan_vs_live.fs_meta = serde_json::json!({"orphan": true, "xid": 999});
+
+        let mut real_dir = make_fs_entry(
+            100,
+            Some(10),
+            "Vacation",
+            "/Vol/Vacation",
+            EntryKind::Directory,
+            EntrySource::DeletedOrphan,
+        );
+        real_dir.fs_meta = serde_json::json!({"orphan": true, "xid": 5});
+
+        let mut upgraded_file = make_fs_entry(
+            200,
+            Some(100),
+            "doc.bin",
+            "/Vol/Vacation/doc.bin",
+            EntryKind::File,
+            EntrySource::DeletedOrphan,
+        );
+        upgraded_file.health = RecoveryHealth::Intact;
+        upgraded_file.extents = vec![ExtentRun {
+            logical_offset: 0,
+            phys_offset: Some(16384),
+            len: 4096,
+        }];
+        upgraded_file.fs_meta =
+            serde_json::json!({"orphan": true, "xid": 5, "extents_from": "file_extent"});
+
+        let second = s
+            .insert_fs_entries_detailed(&[orphan_vs_live, real_dir, upgraded_file])
+            .unwrap();
+        assert_eq!(second.inserted, 0, "upgrades must not count as new inserts");
+        assert_eq!(second.inserted_deleted, 0);
+        assert_eq!(
+            second.entries.len(),
+            2,
+            "only the two upgraded orphans should return"
+        );
+        assert_eq!(second.entries[0].id, dir_row_id);
+        assert_eq!(second.entries[0].name, "Vacation");
+        assert_eq!(second.entries[0].path, "/Vol/Vacation");
+        assert_eq!(second.entries[0].parent_id, Some(root_row_id));
+        assert_eq!(second.entries[1].id, file_row_id);
+        assert_eq!(second.entries[1].path, "/Vol/Vacation/doc.bin");
+        assert_eq!(second.entries[1].health, RecoveryHealth::Intact);
+
+        // Total row count stays 4 (zero duplicates).
+        let stats = s.get_stats().unwrap();
+        assert_eq!(stats.total_entries, 4);
+
+        // Live entry was NOT overwritten.
+        let kept = s.get_entry(live_file_row_id).unwrap().unwrap();
+        assert_eq!(kept.source, EntrySource::Live);
+        assert!(!kept.deleted);
+
+        // Upgraded file has persisted extents in DB.
+        let details = s.entry_details(file_row_id).unwrap().unwrap();
+        assert_eq!(details.extents.len(), 1);
+        assert_eq!(details.extents[0].phys_offset, Some(16384));
+
+        // Sending the older synthetic dir or extentless file again must NEVER downgrade.
+        let downgrade = s
+            .insert_fs_entries_detailed(&[syn_dir, extentless_file])
+            .unwrap();
+        assert!(downgrade.entries.is_empty());
+        assert_eq!(s.get_entry(dir_row_id).unwrap().unwrap().name, "Vacation");
+    }
+
+    #[test]
+    fn resolve_parents_returning_links_late_arriving_parents() {
+        let mut s = ScanSession::in_memory().unwrap();
+
+        // Child arrives BEFORE parent folder 100 exists in the session.
+        let child = make_fs_entry(
+            200,
+            Some(100),
+            "late.txt",
+            "/Vol/Docs/late.txt",
+            EntryKind::File,
+            EntrySource::DeletedOrphan,
+        );
+        let c_stored = s.insert_fs_entries(&[child]).unwrap();
+        assert_eq!(c_stored.len(), 1);
+        assert_eq!(c_stored[0].parent_id, None);
+        let child_id = c_stored[0].id;
+
+        // Parent folder arrives in a later batch.
+        let parent = make_fs_entry(
+            100,
+            None,
+            "Docs",
+            "/Vol/Docs",
+            EntryKind::Directory,
+            EntrySource::DeletedOrphan,
+        );
+        let p_stored = s.insert_fs_entries(&[parent]).unwrap();
+        let parent_id = p_stored[0].id;
+
+        let reparented = s.resolve_parents_returning().unwrap();
+        assert_eq!(reparented.len(), 1);
+        assert_eq!(reparented[0].id, child_id);
+        assert_eq!(reparented[0].parent_id, Some(parent_id));
+
+        // Calling again is a no-op.
+        assert_eq!(s.resolve_parents().unwrap(), 0);
+        assert_eq!(
+            s.get_entry(child_id).unwrap().unwrap().parent_id,
+            Some(parent_id)
+        );
     }
 }

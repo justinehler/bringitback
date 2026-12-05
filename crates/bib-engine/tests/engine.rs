@@ -1004,7 +1004,8 @@ fn apfs_full_scan_carves_and_finds_orphans_in_a_single_sweep() {
         );
     }
 
-    // Order: live folders first, then the fused sweep streaming raw hits, then orphans.
+    // Order: live folders first, then the fused sweep streaming BOTH raw hits and
+    // incremental orphans during the sweep (before the final carving progress / completion).
     let pos = |pred: &dyn Fn(&EngineEvent) -> bool| events.iter().position(pred);
     let first_live =
         pos(&|e| matches!(e, EngineEvent::EntriesBatch(b) if b.iter().any(|x| !x.deleted)))
@@ -1015,6 +1016,10 @@ fn apfs_full_scan_carves_and_finds_orphans_in_a_single_sweep() {
     .expect("fused sweep phase");
     let first_carving = pos(&|e| matches!(e, EngineEvent::Progress(p) if p.phase == "carving"))
         .expect("carving progress");
+    let last_carving = events
+        .iter()
+        .rposition(|e| matches!(e, EngineEvent::Progress(p) if p.phase == "carving"))
+        .expect("last carving progress");
     let first_hit =
         pos(&|e| matches!(e, EngineEvent::CarvedBatch(b) if !b.is_empty())).expect("carved hits");
     let first_orphan = pos(&|e| {
@@ -1025,8 +1030,8 @@ fn apfs_full_scan_carves_and_finds_orphans_in_a_single_sweep() {
     assert!(first_live < sweep, "live entries must precede the sweep");
     assert!(sweep < first_carving && first_carving < first_hit);
     assert!(
-        first_hit < first_orphan,
-        "raw hits must stream during the sweep, before orphans are placed after it"
+        sweep < first_orphan && first_orphan < last_carving,
+        "orphans must stream incrementally during the fused sweep, not wait until 100%"
     );
     assert!(
         !events.iter().any(|e| matches!(e,
@@ -1118,4 +1123,131 @@ fn apfs_fused_sweep_stops_and_resumes_cleanly() {
     for (off, _) in &f.raw {
         assert!(carved_at.contains(off), "raw hit at {off}");
     }
+}
+
+/// End-to-end `Scanner::run` check: an APFS container with deleted folders and files in
+/// orphaned leaves streams recovered folders mid-sweep and produces the exact same
+/// complete, parent-linked tree in both `FullWithCarve` and `DeepMetadata` modes.
+#[test]
+fn apfs_incremental_orphans_stream_mid_sweep_and_match_final_tree() {
+    let f = fused_fixture();
+
+    let run_mode = |mode: ScanMode| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (source, _) = counting_source(&f.image, u64::MAX, &stop);
+        let mut session = ScanSession::in_memory().unwrap();
+        let (summary, events) = scan(&source, &cfg(mode), &mut session);
+        assert_eq!(summary.status, ScanStatus::Completed, "{:?}", summary.error);
+        (session, summary, events)
+    };
+
+    let (full_session, full_summary, full_events) = run_mode(ScanMode::FullWithCarve);
+    let (deep_session, _, deep_events) = run_mode(ScanMode::DeepMetadata);
+
+    // Mid-sweep folder streaming in FullWithCarve: orphan folders arrive strictly after
+    // FUSED_SWEEP_PHASE and strictly before the final carving progress event.
+    let sweep_idx = full_events
+        .iter()
+        .position(|e| {
+            matches!(e, EngineEvent::PhaseChanged { phase } if phase == bib_engine::FUSED_SWEEP_PHASE)
+        })
+        .expect("fused sweep phase");
+    let last_carve_idx = full_events
+        .iter()
+        .rposition(|e| matches!(e, EngineEvent::Progress(p) if p.phase == "carving"))
+        .expect("final carving progress");
+    let first_orphan_dir = full_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                EngineEvent::EntriesBatch(b)
+                    if b.iter().any(|x| x.source == EntrySource::DeletedOrphan && x.kind == EntryKind::Directory)
+            )
+        })
+        .expect("orphan directory emitted");
+    assert!(
+        sweep_idx < first_orphan_dir && first_orphan_dir < last_carve_idx,
+        "orphan folder must emit mid-sweep (sweep={sweep_idx}, dir={first_orphan_dir}, last_carve={last_carve_idx})"
+    );
+
+    // Mid-sweep folder streaming in standalone DeepMetadata too!
+    let deep_scan_phase = deep_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                EngineEvent::PhaseChanged { phase } if phase.contains("scanning container blocks")
+            )
+        })
+        .expect("container scan phase");
+    let deep_last_progress = deep_events
+        .iter()
+        .rposition(|e| {
+            matches!(
+                e,
+                EngineEvent::Progress(p) if p.phase.contains("scanning container blocks")
+            )
+        })
+        .expect("final container progress");
+    let deep_first_orphan_dir = deep_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                EngineEvent::EntriesBatch(b)
+                    if b.iter().any(|x| x.source == EntrySource::DeletedOrphan && x.kind == EntryKind::Directory)
+            )
+        })
+        .expect("orphan directory emitted in deep mode");
+    assert!(
+        deep_scan_phase < deep_first_orphan_dir && deep_first_orphan_dir < deep_last_progress,
+        "orphan folder must emit mid-sweep in DeepMetadata too"
+    );
+
+    // Exact same complete orphan tree in both modes, with every child linked to its parent.
+    let orphan_tree = |s: &ScanSession| -> BTreeMap<String, (EntryKind, Option<String>)> {
+        let page = s
+            .query_entries(&SessionFilter {
+                source: Some(EntrySource::DeletedOrphan),
+                ..SessionFilter::default()
+            })
+            .unwrap();
+        let mut map = BTreeMap::new();
+        for e in page.entries {
+            let parent_path = e
+                .parent_id
+                .map(|pid| s.get_entry(pid).unwrap().expect("parent row exists").path);
+            assert!(
+                map.insert(e.path.clone(), (e.kind, parent_path)).is_none(),
+                "duplicate orphan row for {}",
+                e.path
+            );
+        }
+        map
+    };
+
+    let full_tree = orphan_tree(&full_session);
+    let deep_tree = orphan_tree(&deep_session);
+    assert_eq!(full_tree, deep_tree);
+    assert_eq!(
+        full_tree.get(&format!("/{}/Doomed", f.volume)),
+        Some(&(EntryKind::Directory, Some(format!("/{}", f.volume))))
+    );
+    assert_eq!(
+        full_tree.get(&format!("/{}/Doomed/Sub", f.volume)),
+        Some(&(EntryKind::Directory, Some(format!("/{}/Doomed", f.volume))))
+    );
+    for p in &f.doomed {
+        let full_path = format!("/{}/{p}", f.volume);
+        let (kind, parent_path) = full_tree.get(&full_path).expect("doomed file present");
+        assert_eq!(*kind, EntryKind::File);
+        assert!(parent_path.is_some(), "{full_path} must be parent-linked");
+    }
+    // Verify summary counts match SQLite (no double-counting from upgrades).
+    let stats = full_session.get_stats().unwrap();
+    assert_eq!(
+        full_summary.entries_found,
+        stats.total_entries - stats.carved_files - 3 // exclude /$Carved, /$Carved/Photos, /$Carved/Documents
+    );
 }
