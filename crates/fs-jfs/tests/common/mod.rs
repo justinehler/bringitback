@@ -279,9 +279,7 @@ impl Img {
         self.b[n * BS..n * BS + data.len()].copy_from_slice(data);
     }
     fn mark(&mut self, from: usize, count: usize) {
-        for b in from..from + count {
-            self.alloc[b] = true;
-        }
+        self.alloc[from..from + count].fill(true);
     }
 }
 
