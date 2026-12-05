@@ -314,6 +314,8 @@ pub struct Writer {
     pub tag: Tag,
     pub allocs: Vec<(u64, u64, Tag)>,
     pub fuzzable: bool,
+    /// Mark level-0 file data block pointers as encrypted (`BP_USES_CRYPT`).
+    pub crypt: bool,
     data_cache: HashMap<(u64, u64, u64), Vec<BlkPtr>>,
 }
 
@@ -331,6 +333,7 @@ impl Writer {
             tag: Tag::Meta(0, 0),
             allocs: Vec::new(),
             fuzzable: false,
+            crypt: false,
             data_cache: HashMap::new(),
         }
     }
@@ -403,7 +406,7 @@ impl Writer {
                 gang: false,
             };
         }
-        BpSpec {
+        let mut bp = BpSpec {
             dvas,
             lsize: logical.len() as u64,
             psize,
@@ -416,7 +419,11 @@ impl Writer {
             fill: 1,
             cksum: checksum::compute(cksum, &phys, self.e).unwrap_or([0; 4]),
         }
-        .build()
+        .build();
+        if self.crypt && typ == ot::PLAIN_FILE_CONTENTS && level == 0 {
+            bp.words[6] |= 1 << 61; // BP_USES_CRYPT
+        }
+        bp
     }
 
     /// Writes `logical` (uncompressed) as a gang block of two children.
@@ -922,7 +929,9 @@ fn write_txg(
     });
     let secret_bp = st.secret.as_ref().map(|s| {
         w.tag = Tag::Meta(mos::SECRET_DIR, txg);
+        w.crypt = true;
         let mut bp = write_fs(w, mos::SECRET_DIR, s);
+        w.crypt = false;
         bp.words[6] |= 1 << 61; // BP_USES_CRYPT
         bp
     });

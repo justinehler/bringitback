@@ -21,8 +21,13 @@
 //! - [`driver`]: the [`bib_fs`] driver ([`ZfsDriver`]) with `txg` uberblock
 //!   time-travel, snapshot diffs and orphan / dnode sweeps.
 //!
-//! Single-vdev pools (one disk, or one side of a mirror) are supported; blocks on other
-//! top-level vdevs and RAID-Z layouts are reported as unsupported.
+//! - [`vdev`]: vdev geometry from the label (`disk`, `mirror`, `raidz1-3` column maps,
+//!   multi-vdev pools) with actionable diagnostics when other member disks are needed.
+//!
+//! A single disk, any side of a mirror, and the blocks a lone RAID-Z member holds whole
+//! (all data columns on it, or single-column blocks whose parity is a copy) are read;
+//! blocks on other top-level vdevs or striped across missing members are reported with
+//! the member disks to attach.
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -47,6 +52,8 @@ pub mod nvlist;
 pub mod pool;
 pub mod sa;
 pub mod spacemap;
+pub mod sweep;
+pub mod vdev;
 pub mod zap;
 pub mod zpl;
 
