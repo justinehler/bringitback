@@ -141,8 +141,8 @@ jobs:
             echo "  Running: bib inspect / scan -m full / recover ($fs)"
             "$BIB" inspect "$img"
             "$BIB" scan -m full -s "$sess" "$img"
-            "$BIB" recover "$sess" --full-paths -o "$all"
-            "$BIB" recover "$sess" --deleted-only --full-paths -o "$del" || rc=$?
+            "$BIB" recover "$sess" --full-paths --allow-same-device -o "$all"
+            "$BIB" recover "$sess" --deleted-only --full-paths --allow-same-device -o "$del" || rc=$?
             if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then exit "$rc"; fi
             check_sha strict "$all" "$(sha "$src/live.txt")" "$fs live text"
             check_sha strict "$all" "$(sha "$src/live.bin")" "$fs live 96 KiB binary"

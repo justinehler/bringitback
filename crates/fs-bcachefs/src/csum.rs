@@ -119,13 +119,13 @@ pub fn xxh64(data: &[u8], seed: u64) -> u64 {
             seed,
             seed.wrapping_sub(P1),
         ];
-        let mut stripes = data.chunks_exact(32);
-        for stripe in &mut stripes {
-            for (acc, lane) in v.iter_mut().zip(stripe.chunks_exact(8)) {
+        let (stripes, rem) = data.as_chunks::<32>();
+        for stripe in stripes {
+            for (acc, lane) in v.iter_mut().zip(stripe.as_chunks::<8>().0) {
                 *acc = xxh_round(*acc, le64(lane));
             }
         }
-        rest = stripes.remainder();
+        rest = rem;
         let [v1, v2, v3, v4] = v;
         let mut h = v1
             .rotate_left(1)
@@ -140,14 +140,13 @@ pub fn xxh64(data: &[u8], seed: u64) -> u64 {
         seed.wrapping_add(P5)
     };
     h = h.wrapping_add(len);
-    let mut words = rest.chunks_exact(8);
-    for w in &mut words {
+    let (words, mut rest) = rest.as_chunks::<8>();
+    for w in words {
         h = (h ^ xxh_round(0, le64(w)))
             .rotate_left(27)
             .wrapping_mul(P1)
             .wrapping_add(P4);
     }
-    let mut rest = words.remainder();
     if rest.len() >= 4 {
         let (w, r) = rest.split_at(4);
         h = (h ^ le64(w).wrapping_mul(P1))

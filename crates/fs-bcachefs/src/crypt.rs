@@ -355,4 +355,20 @@ mod tests {
         bad.scrypt = (40, 3, 0);
         assert!(user_key(&bad, "x").is_err());
     }
+
+    #[test]
+    fn matches_upstream_bcachefs_tools_scrypt_vector() {
+        // Vector from koverstreet/bcachefs-tools fs/data/checksum.rs::tests::derive_passphrase
+        let mut c = crypt_field([0; 40]);
+        c.scrypt = (10, 3, 1);
+        let key = user_key(&c, "bcachefs").unwrap();
+        assert_eq!(
+            *key,
+            [
+                0x4d, 0xb6, 0x7a, 0x7e, 0x9b, 0x9e, 0x94, 0x6f, 0xfc, 0xa4, 0xde, 0xcb, 0x72, 0x20,
+                0x05, 0xed, 0x3a, 0x76, 0xac, 0xcd, 0x35, 0x19, 0x56, 0xa3, 0x34, 0x73, 0x5b, 0x9f,
+                0x74, 0x45, 0xf8, 0x1e,
+            ]
+        );
+    }
 }

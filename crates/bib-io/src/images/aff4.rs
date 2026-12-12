@@ -186,7 +186,9 @@ impl Stream {
             let raw = zip::read_member(self.inner.as_ref(), entry(index)?, MAX_TABLE_BYTES)?;
             let chunks = match kind {
                 IndexKind::Standard => raw
-                    .chunks_exact(12)
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
                     .map(|c| {
                         let off = le_u64(c, 0).unwrap_or(0);
                         let len = super::util::le_u32(c, 8).unwrap_or(0);

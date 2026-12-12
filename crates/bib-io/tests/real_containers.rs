@@ -107,8 +107,8 @@ fn sha1(data: &[u8]) -> String {
     tail.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
     for block in data[..whole].chunks(64).chain(tail.chunks(64)) {
         let mut w = [0u32; 80];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(word.try_into().unwrap());
+        for (i, &word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);

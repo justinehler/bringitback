@@ -103,7 +103,7 @@ fn block_mix(input: &[u32], out: &mut [u32], r: usize) {
     if let Some(last) = input.get((2 * r - 1) * 16..2 * r * 16) {
         x.copy_from_slice(last);
     }
-    for (i, blk) in input.chunks_exact(16).enumerate() {
+    for (i, blk) in input.as_chunks::<16>().0.iter().enumerate() {
         for (a, b) in x.iter_mut().zip(blk) {
             *a ^= b;
         }
@@ -177,12 +177,12 @@ pub fn scrypt(
     let mut words = Zeroizing::new(vec![0u32; block / 4]);
     let mut v = Zeroizing::new(vec![0u32; n * block / 4]);
     for chunk in b.chunks_exact_mut(block) {
-        for (w, c) in words.iter_mut().zip(chunk.chunks_exact(4)) {
-            *w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        for (w, &c) in words.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *w = u32::from_le_bytes(c);
         }
         ro_mix(&mut words, r, n, &mut v);
-        for (w, c) in words.iter().zip(chunk.chunks_exact_mut(4)) {
-            c.copy_from_slice(&w.to_le_bytes());
+        for (w, c) in words.iter().zip(chunk.as_chunks_mut::<4>().0) {
+            *c = w.to_le_bytes();
         }
     }
     let mut out = Zeroizing::new(vec![0u8; out_len]);
