@@ -150,3 +150,18 @@ export const FS_LABEL: Record<string, string> = {
   ufs: "UFS",
   unknown: "Unknown",
 };
+
+/** Product names of encryption schemes (not translated). */
+export const ENCRYPTION_LABEL: Record<string, string> = {
+  filevault: "FileVault",
+  bitlocker: "BitLocker",
+  luks: "LUKS",
+  veracrypt: "VeraCrypt",
+  zfs: "ZFS Native",
+  bcachefs: "bcachefs",
+};
+
+/** The container's own name when the header gives one, else the scheme's product name. */
+export function encryptionLabel(enc: { kind: string; scheme?: string }): string {
+  return enc.scheme ?? ENCRYPTION_LABEL[enc.kind] ?? enc.kind;
+}

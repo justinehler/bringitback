@@ -64,6 +64,7 @@ function RecoveryModalInner() {
   const [includePartial, setIncludePartial] = useState(true);
   const [writeManifest, setWriteManifest] = useState(true);
   const [repairMedia, setRepairMedia] = useState(false);
+  const [resume, setResume] = useState(false);
   const [referencePath, setReferencePath] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -259,6 +260,7 @@ function RecoveryModalInner() {
           writeManifest,
           repairMedia,
           referenceVideoPath: repairMedia && hasVideo ? referencePath : null,
+          resume,
         },
         files: recoverFiles.map((f) => ({ id: f.id, name: f.name })),
         bytesTotal: stats.bytes,
@@ -448,6 +450,7 @@ function RecoveryModalInner() {
             <Switch checked={timestamps} onChange={setTimestamps} label={t("recovery.keepTimestamps")} />
             <Switch checked={includePartial} onChange={setIncludePartial} label={t("recovery.includePartial")} />
             <Switch checked={writeManifest} onChange={setWriteManifest} label={t("recovery.writeManifest")} description={t("recovery.writeManifestDesc")} />
+            <Switch checked={resume} onChange={setResume} label={t("recovery.resume")} description={t("recovery.resumeDesc")} />
             <Switch checked={repairMedia} onChange={setRepairMedia} label={t("recovery.repairMedia")} description={t("recovery.repairMediaDesc")} />
             {repairMedia && hasVideo && (
               <div className="flex flex-col gap-2 rounded-[9px] border border-line bg-sunken/60 px-3 py-2.5">
@@ -514,7 +517,12 @@ function ProgressView({ p }: { p: RecoveryProgress }) {
           </div>
           <Stat label={t("recovery.failedStat")} value={p.failed.length} tone="overwritten" />
         </div>
-        {p.repaired > 0 && <p className="-mt-1 text-[12px] text-muted">{t("recovery.repairedSummary", { count: p.repaired })}</p>}
+        {(p.repaired > 0 || (p.resumed ?? 0) > 0) && (
+          <div className="-mt-1 flex flex-col gap-0.5 text-[12px] text-muted">
+            {p.resumed > 0 && <p>{t("recovery.resumedSummary", { count: p.resumed })}</p>}
+            {p.repaired > 0 && <p>{t("recovery.repairedSummary", { count: p.repaired })}</p>}
+          </div>
+        )}
         {p.failed.length > 0 && (
           <div className="scroll-quiet max-h-32 overflow-y-auto rounded-[8px] border border-line">
             {p.failed.slice(0, MAX_FAILURES_SHOWN).map((f, i) => (
@@ -545,6 +553,7 @@ function ProgressView({ p }: { p: RecoveryProgress }) {
       <div className="truncate text-[12px] text-subtle" dir="ltr">
         {p.currentFile ?? t("common.preparing")}
       </div>
+      {(p.resumed ?? 0) > 0 && <p className="text-[12px] text-muted">{t("recovery.resumedProgress", { count: p.resumed })}</p>}
       <p className="mt-1 text-[12px] leading-snug text-muted">{t("recovery.backgroundHint")}</p>
     </div>
   );

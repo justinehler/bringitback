@@ -9,8 +9,10 @@ import { getRevealLabel } from "@/lib/platform";
 import { useApp } from "@/state/store";
 import { sourceLabel } from "@/screens/workspace/FileBrowser";
 import { Inspector } from "@/screens/workspace/inspector/Inspector";
+import { ArchivePreview } from "@/screens/workspace/preview/ArchivePreview";
 import { ImagePreview } from "@/screens/workspace/preview/ImagePreview";
 import { AudioPreview, VideoPreview } from "@/screens/workspace/preview/MediaPreview";
+import { OfficePreview } from "@/screens/workspace/preview/OfficePreview";
 import { PdfPreview } from "@/screens/workspace/preview/PdfPreview";
 import { TextPreview } from "@/screens/workspace/preview/TextPreview";
 
@@ -208,6 +210,10 @@ export function PreviewWindow({ sessionId, entryId }: { sessionId: string; entry
           <div className="my-auto">
             <AudioPreview p={payload} />
           </div>
+        ) : payload.kind === "archive" ? (
+          <ArchivePreview p={payload} fullViewport />
+        ) : payload.kind === "office" ? (
+          <OfficePreview p={payload} fullViewport />
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-[9px] border border-dashed border-line-strong px-5 py-8 text-center">
             <FileX2 size={24} className="text-subtle" />

@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowLeft, Binary, Clapperboard, Copy, Disc3, FileCode2, FileDown, Files, FolderOpen, Layers, LayoutGrid, ListRestart, Monitor, Moon, PanelRightOpen, RefreshCw, RotateCcw, Save, ScanSearch, Search, Settings, Sun, Trash2 } from "lucide-react";
+import { ArrowLeft, Binary, Clapperboard, Copy, DatabaseBackup, Disc3, FileCode2, FileDown, FileText, Files, FolderOpen, HardDriveUpload, Layers, LayoutGrid, ListRestart, Monitor, Moon, PackageOpen, PanelRightOpen, RefreshCw, RotateCcw, Save, ScanSearch, Search, Settings, Sun, Trash2 } from "lucide-react";
 import { DeviceIcon, EntryIcon } from "@/components/common";
 import { useRecoveryJobs } from "@/components/RecoveryTray";
 import { HealthBadge, Kbd, cx, isTopModal, popModal, pushModal } from "@/components/ui";
 import { openSettings } from "@/modals/SettingsModal";
 import { FS_LABEL, formatBytes } from "@/lib/format";
 import { displayPath } from "@/state/derived";
-import { loadSavedScan, openDiskImage, saveCurrentSession } from "@/state/actions";
+import { exportRecoveryReport, loadSavedScan, openDiskImage, saveCurrentSession } from "@/state/actions";
 import { useApp } from "@/state/store";
 
 /** Power tools live in their own panels; they listen for this event. */
-const openTool = (tool: "partitions" | "raid" | "raw-search" | "video-rebuild" | "duplicates" | "custom-rules") =>
+const openTool = (tool: "partitions" | "raid" | "raw-search" | "video-rebuild" | "duplicates" | "custom-rules" | "backup-diff" | "mount") =>
   window.dispatchEvent(new CustomEvent("bib:open-tool", { detail: tool }));
 
 interface Item {
@@ -199,6 +199,7 @@ function usePaletteItems(q: string, close: () => void, focusInput: () => void): 
         });
     }
     actions.push({ id: "image", group: gActions, label: t("palette.openDiskImage"), icon: <Disc3 size={15} />, run: run(() => void openDiskImage()) });
+    actions.push({ id: "sparsebundle", group: gActions, label: t("palette.openSparseBundle"), icon: <PackageOpen size={15} />, run: run(() => void openDiskImage("bundle")) });
     actions.push({ id: "load", group: gActions, label: t("palette.loadSavedScan"), icon: <FolderOpen size={15} />, run: run(() => void loadSavedScan()) });
     actions.push({ id: "imager", group: gActions, label: t("palette.createDiskImage"), icon: <Copy size={15} />, run: run(() => st.setImagerOpen(true)) });
     if (trayJobs > 0)
@@ -208,6 +209,8 @@ function usePaletteItems(q: string, close: () => void, focusInput: () => void): 
       actions.push({ id: "tool-raw-search", group: gTools, label: t("palette.searchRawBytes"), icon: <Binary size={15} />, run: run(() => openTool("raw-search")) });
       actions.push({ id: "tool-video-rebuild", group: gTools, label: t("palette.rebuildVideos"), icon: <Clapperboard size={15} />, run: run(() => openTool("video-rebuild")) });
       actions.push({ id: "tool-duplicates", group: gTools, label: t("palette.findDuplicates"), icon: <Files size={15} />, run: run(() => openTool("duplicates")) });
+      actions.push({ id: "tool-backup-diff", group: gTools, label: t("palette.compareWithBackup"), icon: <DatabaseBackup size={15} />, run: run(() => openTool("backup-diff")) });
+      actions.push({ id: "tool-mount", group: gTools, label: t("palette.mountReadOnly"), icon: <HardDriveUpload size={15} />, run: run(() => openTool("mount")) });
     } else {
       actions.push({ id: "tool-partitions", group: gTools, label: t("palette.findLostPartitions"), icon: <ListRestart size={15} />, run: run(() => openTool("partitions")) });
       actions.push({ id: "tool-raid", group: gTools, label: t("palette.assembleRaid"), icon: <Layers size={15} />, run: run(() => openTool("raid")) });
@@ -217,6 +220,7 @@ function usePaletteItems(q: string, close: () => void, focusInput: () => void): 
     actions.push({ id: "settings", group: gApp, label: t("palette.settingsAndUpdates"), icon: <Settings size={15} />, run: run(() => openSettings()) });
     actions.push({ id: "check-updates", group: gApp, label: t("palette.checkForUpdates"), icon: <RefreshCw size={15} />, run: run(() => openSettings("check-updates")) });
     actions.push({ id: "diagnostics", group: gApp, label: t("palette.exportDiagnostics"), icon: <FileDown size={15} />, run: run(() => openSettings("export-diagnostics")) });
+    if (ws) actions.push({ id: "recovery-report", group: gApp, label: t("palette.exportRecoveryReport"), icon: <FileText size={15} />, run: run(() => void exportRecoveryReport()) });
     for (const th of ["system", "light", "dark"] as const) {
       if (th !== theme)
         actions.push({

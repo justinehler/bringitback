@@ -30,15 +30,19 @@ export type FilesystemKind =
 export type MediaKind = "ssd" | "hdd" | "flash" | "image";
 export type BusKind = "usb" | "thunderbolt" | "nvme" | "sata" | "sd" | "image";
 
-export type EncryptionKind = "filevault" | "bitlocker" | "luks" | "veracrypt";
+export type EncryptionKind = "filevault" | "bitlocker" | "luks" | "veracrypt" | "zfs" | "bcachefs";
 
 export interface EncryptionInfo {
   kind: EncryptionKind;
   locked: boolean;
-  /** Which secrets the volume accepts, e.g. a password or a FileVault Personal Recovery Key. */
+  /**
+   * Which secrets the volume accepts, e.g. a password or a FileVault Personal Recovery Key.
+   * ZFS: `["password", "recoveryKey"]` (the key is 64 hex digits, spaces allowed) or just
+   * `["recoveryKey"]` for a raw-key dataset. bcachefs: `["password"]`.
+   */
   accepts: Array<"password" | "recoveryKey">;
   hint?: string;
-  /** Exact container format: "LUKS1", "LUKS2", "BitLocker", "VeraCrypt", "FileVault". */
+  /** Exact container format: "LUKS1", "LUKS2", "BitLocker", "VeraCrypt", "FileVault", "ZFS Native", "bcachefs". */
   scheme?: string;
   /** Payload cipher named by the header, e.g. "aes-xts-plain64". */
   cipher?: string;
@@ -50,7 +54,7 @@ export interface EncryptionInfo {
   uncertain?: boolean;
 }
 
-export type AdvisoryCode = "trim" | "quickFormatted" | "smartWarning" | "imageReadOnly" | "systemVolume";
+export type AdvisoryCode = "trim" | "quickFormatted" | "smartWarning" | "imageReadOnly" | "systemVolume" | "degradedPool";
 
 export interface Advisory {
   code: AdvisoryCode;
@@ -114,7 +118,16 @@ export interface DeviceInfo {
   virtualInfo?: VirtualDeviceInfo;
 }
 
-export type VirtualKind = "md" | "lvm" | "appleRaid" | "coreStorage" | "ldm" | "storageSpaces" | "manualRaid";
+export type VirtualKind =
+  | "md"
+  | "lvm"
+  | "appleRaid"
+  | "coreStorage"
+  | "ldm"
+  | "storageSpaces"
+  | "manualRaid"
+  | "btrfsPool"
+  | "zfsPool";
 
 export interface VirtualDeviceInfo {
   kind: VirtualKind;
@@ -298,7 +311,47 @@ export type PreviewPayload =
       damaged: Array<[number, number]>;
     }
   | { kind: "audio"; url: string | null; durationSec: number; codec: string; peaks: number[]; damaged: Array<[number, number]> }
+  | {
+      kind: "archive";
+      format: "zip" | "tar" | "tgz" | "gzip";
+      entries: ArchivePreviewEntry[];
+      /** Every member in the archive (may exceed `entries.length` when truncated). */
+      totalEntries: number;
+      /** Sum of the members' uncompressed sizes. */
+      totalSize: number;
+      truncated: boolean;
+      warnings: string[];
+    }
+  | {
+      kind: "office";
+      format: "document" | "spreadsheet" | "presentation";
+      title?: string;
+      sections: OfficePreviewSection[];
+      truncated: boolean;
+      warnings: string[];
+    }
   | { kind: "none"; reason: string };
+
+/** One member of an archive preview. `path` is display text only (never a file path). */
+export interface ArchivePreviewEntry {
+  path: string;
+  size: number;
+  compressedSize?: number;
+  isDir: boolean;
+  /** ISO timestamp. */
+  modified?: string;
+  encrypted: boolean;
+}
+
+/** A Word heading or slide with its paragraphs, or an Excel sheet with its cell rows. */
+export interface OfficePreviewSection {
+  title?: string;
+  paragraphs: string[];
+  /** Spreadsheet cells, row by row (spreadsheets only). */
+  rows?: string[][];
+  /** The sheet had more rows than shown. */
+  truncated?: boolean;
+}
 
 export type ConflictStrategy = "keepBoth" | "skip" | "overwrite";
 
@@ -315,6 +368,8 @@ export interface RecoveryPlan {
   repairMedia?: boolean;
   /** A healthy video from the same camera, used to rebuild a missing MP4 index. */
   referenceVideoPath?: string | null;
+  /** Skip files a previous export to the same folder already wrote and verified (default false). */
+  resume?: boolean;
 }
 
 export interface RecoveryProgress {
@@ -332,6 +387,8 @@ export interface RecoveryProgress {
   destination: string;
   /** Damaged photos and videos repaired after export (`repairMedia`). */
   repaired: number;
+  /** Files skipped because a previous export already wrote and verified them (`resume`). */
+  resumed: number;
 }
 
 export interface DestinationInfo {
@@ -630,7 +687,7 @@ export interface RecentSessionInfo {
 
 /* ---------------------- Jobs, duplicates, updates ------------------------ */
 
-export type JobKind = "recovery" | "imaging" | "partitionScan" | "rawSearch" | "videoRebuild" | "duplicateScan";
+export type JobKind = "recovery" | "imaging" | "partitionScan" | "rawSearch" | "videoRebuild" | "duplicateScan" | "backupDiff";
 
 export interface JobInfo {
   jobId: string;
@@ -670,6 +727,69 @@ export interface UpdateCheckResult {
   updateAvailable: boolean;
   notes?: string;
   /** Set when the check couldn't complete (offline, GitHub unreachable). */
+  error?: string;
+}
+
+/** The signed in-app updater (`check_native_update`). Never fails: problems come back in `reason`. */
+export interface NativeUpdateInfo {
+  /** In-app install is possible for this build and platform. */
+  supported: boolean;
+  available: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  notes: string | null;
+  /** Why in-app updates aren't possible, or why the check failed. */
+  reason: string | null;
+}
+
+/* ------------------------- Read-only virtual mount ------------------------ */
+
+export interface MountStatus {
+  sessionId: string;
+  /** The read-only loopback server is running. */
+  active: boolean;
+  /** TCP port on 127.0.0.1. */
+  port: number;
+  /** Where the scan is (or should be) mounted. */
+  mountpoint: string | null;
+  /** The operating system mounted it at `mountpoint`. */
+  mounted: boolean;
+  /** The exact command to mount it by hand, when it isn't mounted. */
+  manualCommand: string | null;
+  /** A short plain-language explanation. */
+  note: string | null;
+}
+
+/* ------------------------------ Backup diff ------------------------------- */
+
+export type BackupDiffPhase = "walking" | "hashing" | "classifying" | "done";
+
+/** Emitted on `bib://backup-diff` and `bib://backup-diff/<jobId>`. */
+export interface BackupDiffProgress {
+  jobId: string;
+  sessionId: string;
+  backupDir: string;
+  state: JobState;
+  phase: BackupDiffPhase;
+  /** Scan files compared so far. */
+  filesChecked: number;
+  filesTotal: number;
+  /** Backup files looked at. */
+  backupFilesWalked: number;
+  bytesHashed: number;
+  /** Missing files with no file of the same size in the backup. */
+  onlyInSession: number;
+  /** Files whose exact content is already in the backup. */
+  alreadyInBackup: number;
+  /** Missing files whose size matches a backup file but whose content differs. */
+  sizeOrHashMismatch: number;
+  /** Total size of the missing files. */
+  missingBytes: number;
+  /** Entry ids of every missing file. */
+  missingEntryIds: string[];
+  unreadableEntries: number;
+  /** The backup had more files than the walk limit. */
+  walkTruncated: boolean;
   error?: string;
 }
 

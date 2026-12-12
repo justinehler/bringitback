@@ -8,8 +8,12 @@ import { useApp } from "@/state/store";
 type Method = "password" | "recoveryKey";
 type Kind = EncryptionInfo["kind"];
 
-/** Formats a FileVault PRK (6×4 alphanumeric) or a BitLocker recovery password (8×6 digits). */
+/** Formats a FileVault PRK (6×4 alphanumeric), a BitLocker recovery password (8×6 digits) or a ZFS raw key (64 hex digits, 8×8). */
 function formatRecoveryKey(v: string, kind: Kind) {
+  if (kind === "zfs") {
+    const hexDigits = v.toLowerCase().replace(/[^0-9a-f]/g, "").slice(0, 64);
+    return hexDigits.match(/.{1,8}/g)?.join(" ") ?? "";
+  }
   if (kind === "bitlocker") {
     const digits = v.replace(/\D/g, "").slice(0, 48);
     return digits.match(/.{1,6}/g)?.join("-") ?? "";
@@ -18,8 +22,29 @@ function formatRecoveryKey(v: string, kind: Kind) {
   return raw.match(/.{1,4}/g)?.join("-") ?? "";
 }
 
+interface KindMeta {
+  name: string;
+  aboutKey: string;
+  passwordKey: string;
+  keyLabelKey: string;
+  keyPlaceholder: string;
+  keyHintKey: string;
+  /** Digits a complete recovery key has (counted as the user types). */
+  keyDigits?: number;
+}
+
+/** Used for a scheme this build doesn't know by name: plain wording, no guessed format. */
+const GENERIC_META: KindMeta = {
+  name: "",
+  aboutKey: "unlock.genericAbout",
+  passwordKey: "unlock.password",
+  keyLabelKey: "unlock.recoveryKey",
+  keyPlaceholder: "",
+  keyHintKey: "",
+};
+
 /** Human name, a one-line explanation, and the wording for each secret, per encryption kind. */
-const KIND_META: Record<Kind, { name: string; aboutKey: string; passwordKey: string; keyLabelKey: string; keyPlaceholder: string; keyHintKey: string }> = {
+const KIND_META: Record<Kind, KindMeta> = {
   filevault: {
     name: "FileVault",
     aboutKey: "unlock.filevaultAbout",
@@ -35,6 +60,7 @@ const KIND_META: Record<Kind, { name: string; aboutKey: string; passwordKey: str
     keyLabelKey: "unlock.recoveryPassword",
     keyPlaceholder: "XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX",
     keyHintKey: "unlock.bitlockerKeyHint",
+    keyDigits: 48,
   },
   luks: {
     name: "LUKS",
@@ -52,6 +78,23 @@ const KIND_META: Record<Kind, { name: string; aboutKey: string; passwordKey: str
     keyPlaceholder: "",
     keyHintKey: "",
   },
+  zfs: {
+    name: "ZFS Native",
+    aboutKey: "unlock.zfsAbout",
+    passwordKey: "unlock.passphrase",
+    keyLabelKey: "unlock.zfsRawKey",
+    keyPlaceholder: "xxxxxxxx xxxxxxxx xxxxxxxx xxxxxxxx xxxxxxxx xxxxxxxx xxxxxxxx xxxxxxxx",
+    keyHintKey: "unlock.zfsKeyHint",
+    keyDigits: 64,
+  },
+  bcachefs: {
+    name: "bcachefs",
+    aboutKey: "unlock.bcachefsAbout",
+    passwordKey: "unlock.passphrase",
+    keyLabelKey: "unlock.recoveryKey",
+    keyPlaceholder: "",
+    keyHintKey: "",
+  },
 };
 
 export function UnlockModal() {
@@ -64,10 +107,11 @@ export function UnlockModal() {
   const mode = useApp((s) => s.mode);
   const partition = devices.flatMap((d) => d.partitions).find((p) => p.id === pid);
   const enc = partition?.encryption ?? null;
-  const kind: Kind = enc?.kind ?? "filevault";
-  const meta = KIND_META[kind];
-  // LUKS and VeraCrypt only take a passphrase, whatever the header claims.
-  const accepts: Method[] = kind === "luks" || kind === "veracrypt" ? ["password"] : enc?.accepts.length ? enc.accepts : ["password"];
+  const kind = enc?.kind;
+  const meta: KindMeta = (kind && KIND_META[kind]) || GENERIC_META;
+  // LUKS, VeraCrypt and bcachefs only take a passphrase, whatever the header claims.
+  const passphraseOnly = kind === "luks" || kind === "veracrypt" || kind === "bcachefs";
+  const accepts: Method[] = passphraseOnly ? ["password"] : enc?.accepts.length ? enc.accepts : ["password"];
   const isVeraCrypt = kind === "veracrypt";
   const showPim = isVeraCrypt && enc?.supportsPim !== false;
   const showHidden = isVeraCrypt && enc?.supportsHidden !== false;
@@ -109,10 +153,11 @@ export function UnlockModal() {
     openUnlock(null);
   };
 
-  const keyDigits = method === "recoveryKey" && kind === "bitlocker" ? secret.replace(/\D/g, "").length : null;
+  const keyTarget = method === "recoveryKey" ? (meta.keyDigits ?? null) : null;
+  const keyDigits = keyTarget === null ? null : kind === "zfs" ? secret.replace(/[^0-9a-fA-F]/g, "").length : secret.replace(/\D/g, "").length;
   const pimValue = pim.trim() === "" ? null : Number(pim);
   const pimInvalid = pimValue !== null && (!Number.isInteger(pimValue) || pimValue < 0 || pimValue > 2_147_483_647);
-  const canSubmit = !!secret && !busy && !pimInvalid && (keyDigits === null || keyDigits === 48);
+  const canSubmit = !!secret && !busy && !pimInvalid && (keyDigits === null || keyDigits === keyTarget);
 
   const submit = async () => {
     if (!partition || !canSubmit) return;
@@ -143,7 +188,7 @@ export function UnlockModal() {
     }
   };
 
-  const schemeLabel = enc?.scheme ?? meta.name;
+  const schemeLabel = enc?.scheme ?? (meta.name || t("unlock.encryptedVolume"));
   const fieldLabel = method === "password" ? t(meta.passwordKey) : t(meta.keyLabelKey);
 
   return (
@@ -208,7 +253,11 @@ export function UnlockModal() {
         <label className="flex flex-col gap-1.5">
           <span className="flex items-baseline justify-between gap-2 text-[12px] font-medium">
             {fieldLabel}
-            {keyDigits !== null && <span className={cx("font-mono text-[11px] font-normal", keyDigits === 48 ? "text-intact" : "text-subtle")}>{t("unlock.digitsProgress", { count: keyDigits })}</span>}
+            {keyDigits !== null && keyTarget !== null && (
+              <span className={cx("font-mono text-[11px] font-normal", keyDigits === keyTarget ? "text-intact" : "text-subtle")}>
+                {keyTarget === 48 ? t("unlock.digitsProgress", { count: keyDigits }) : t("unlock.hexDigitsProgress", { count: keyDigits, total: keyTarget })}
+              </span>
+            )}
           </span>
           <div className="flex h-9 items-center gap-1 rounded-[8px] border border-line-strong bg-surface px-2.5 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
             {method === "recoveryKey" && <KeyRound size={14} className="shrink-0 text-subtle" />}
@@ -223,7 +272,7 @@ export function UnlockModal() {
               autoCapitalize="off"
               spellCheck={false}
               value={secret}
-              onChange={(e) => setSecret(method === "recoveryKey" ? formatRecoveryKey(e.target.value, kind) : e.target.value)}
+              onChange={(e) => setSecret(method === "recoveryKey" && kind ? formatRecoveryKey(e.target.value, kind) : e.target.value)}
               placeholder={method === "recoveryKey" ? meta.keyPlaceholder : ""}
               className={
                 method === "recoveryKey"
@@ -293,7 +342,7 @@ export function UnlockModal() {
 
         {mode === "mock" && (
           <p className="rounded-[7px] bg-active-soft px-2.5 py-1.5 text-[11.5px] text-active">
-            {kind === "bitlocker" ? t("unlock.demoHintBitlocker") : t("unlock.demoHint")}
+            {kind === "bitlocker" ? t("unlock.demoHintBitlocker") : kind === "zfs" ? t("unlock.demoHintZfs") : t("unlock.demoHint")}
           </p>
         )}
       </form>

@@ -9,8 +9,10 @@ import { descendantFiles, displayPath, useFolderSelection } from "@/state/derive
 import { useApp } from "@/state/store";
 import { sourceLabel } from "./FileBrowser";
 import { Inspector } from "./inspector/Inspector";
+import { ArchivePreview } from "./preview/ArchivePreview";
 import { ImagePreview } from "./preview/ImagePreview";
 import { AudioPreview, VideoPreview } from "./preview/MediaPreview";
+import { OfficePreview } from "./preview/OfficePreview";
 import { PdfPreview } from "./preview/PdfPreview";
 import { TextPreview } from "./preview/TextPreview";
 
@@ -286,6 +288,10 @@ function FilePreview({ entry }: { entry: FsEntry }) {
         <VideoPreview p={payload} />
       ) : payload.kind === "audio" ? (
         <AudioPreview p={payload} />
+      ) : payload.kind === "archive" ? (
+        <ArchivePreview p={payload} />
+      ) : payload.kind === "office" ? (
+        <OfficePreview p={payload} />
       ) : (
         <div className="flex flex-col items-center gap-2 rounded-[9px] border border-dashed border-line-strong px-5 py-8 text-center">
           <FileX2 size={22} className="text-subtle" />
