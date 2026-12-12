@@ -7,7 +7,7 @@
 //!
 //! Two modes are offered ([`ScanMode`]):
 //!
-//! * **Smart** reads only small probe windows (24 KiB) at every 1 MiB boundary, at the
+//! * **Smart** reads only small probe windows (28 KiB) at every 1 MiB boundary, at the
 //!   offsets named by any surviving primary/backup GPT or MBR entry, at the classic
 //!   63-sector/2048-sector starts, and right after the end of every partition found so far
 //!   (aligned to the sector, 4 KiB and 1 MiB). This finds nearly every partition created
@@ -16,8 +16,9 @@
 //!   (512 by default). It also finds backup structures (NTFS backup boot sector, FAT32 and
 //!   exFAT backup boot regions, HFS+ alternate volume header, ext backup superblocks, Btrfs
 //!   mirror superblocks, XFS secondary superblocks, ZFS labels L1–L3, the LUKS2 secondary
-//!   header, F2FS's second superblock), so a filesystem whose first sectors were destroyed
-//!   is still located at its true start.
+//!   header, F2FS's second superblock, the classic HFS alternate MDB, bcachefs layout
+//!   superblock copies, the JFS secondary superblock), so a filesystem whose first
+//!   sectors were destroyed is still located at its true start.
 //!
 //! Every hit is cross-checked before it is reported (for example the `$MFT` record of an
 //! NTFS boot sector, the FAT media byte, a second superblock copy, the APFS checkpoint
@@ -91,6 +92,15 @@ pub enum RecoveredFsKind {
     Luks2,
     /// BitLocker encrypted volume.
     BitLocker,
+    /// Classic HFS ("Mac OS Standard", `BD` master directory block without an embedded
+    /// HFS+ volume; an HFS wrapper around HFS+ is reported as [`HfsPlus`](Self::HfsPlus)).
+    Hfs,
+    /// bcachefs member device.
+    Bcachefs,
+    /// ReiserFS (3.5 or 3.6 format).
+    ReiserFs,
+    /// IBM JFS.
+    Jfs,
     /// A surviving partition-table entry whose contents carry no known signature.
     Unknown,
 }
@@ -100,7 +110,7 @@ impl RecoveredFsKind {
     pub fn type_hint(self) -> PartitionTypeHint {
         match self {
             Self::Apfs => PartitionTypeHint::Apfs,
-            Self::HfsPlus => PartitionTypeHint::HfsPlus,
+            Self::HfsPlus | Self::Hfs => PartitionTypeHint::HfsPlus,
             Self::Ntfs | Self::ExFat | Self::ReFs | Self::BitLocker => {
                 PartitionTypeHint::MicrosoftBasicData
             }
@@ -117,7 +127,10 @@ impl RecoveredFsKind {
             | Self::Ufs1
             | Self::Ufs2
             | Self::Luks1
-            | Self::Luks2 => PartitionTypeHint::LinuxFilesystem,
+            | Self::Luks2
+            | Self::Bcachefs
+            | Self::ReiserFs
+            | Self::Jfs => PartitionTypeHint::LinuxFilesystem,
             Self::Iso9660 | Self::Udf | Self::Unknown => PartitionTypeHint::Unknown,
         }
     }
@@ -147,6 +160,10 @@ impl RecoveredFsKind {
             Self::Luks1 => "LUKS1",
             Self::Luks2 => "LUKS2",
             Self::BitLocker => "BitLocker",
+            Self::Hfs => "HFS",
+            Self::Bcachefs => "bcachefs",
+            Self::ReiserFs => "ReiserFS",
+            Self::Jfs => "JFS",
             Self::Unknown => "unknown",
         }
     }
@@ -362,6 +379,10 @@ enum Probe {
     Ufs,
     Luks,
     Luks2Secondary,
+    Hfs,
+    Bcachefs,
+    Reiser,
+    Jfs,
 }
 
 /// A magic value at `rel` bytes from a candidate offset; the probe receives the candidate
@@ -410,6 +431,25 @@ const SIGS: &[Sig] = &[
     sig(65_536 + 1372, &[0x19, 0x54, 0x01, 0x19], Probe::Ufs, 0),
     sig(0, b"LUKS\xBA\xBE", Probe::Luks, 0),
     sig(0, b"SKUL\xBA\xBE", Probe::Luks2Secondary, 0),
+    // Classic HFS master directory block (primary at +1024, alternate 1024 bytes before
+    // the end of the volume).
+    sig(1024, b"BD", Probe::Hfs, 1024),
+    sig(0, b"BD", Probe::Hfs, 0),
+    // bcachefs superblock magic (byte 24 of `bch_sb`; primary at sector 8, layout
+    // copies elsewhere carry their own sector number).
+    sig(4096 + 24, &BCACHE_MAGIC, Probe::Bcachefs, 4096),
+    sig(4096 + 24, &BCHFS_MAGIC, Probe::Bcachefs, 4096),
+    sig(24, &BCACHE_MAGIC, Probe::Bcachefs, 0),
+    sig(24, &BCHFS_MAGIC, Probe::Bcachefs, 0),
+    // ReiserFS superblock magic (byte 52; superblock at 64 KiB, old 3.5 at 8 KiB).
+    sig(65_536 + 52, b"ReIsEr2Fs", Probe::Reiser, 65_536),
+    sig(65_536 + 52, b"ReIsEr3Fs", Probe::Reiser, 65_536),
+    sig(65_536 + 52, b"ReIsErFs", Probe::Reiser, 65_536),
+    sig(8192 + 52, b"ReIsErFs", Probe::Reiser, 8192),
+    // JFS aggregate superblock (primary at 32 KiB, secondary at 60 KiB).
+    sig(0x8000, b"JFS1", Probe::Jfs, 0x8000),
+    sig(0xF000, b"JFS1", Probe::Jfs, 0xF000),
+    sig(0, b"JFS1", Probe::Jfs, 0),
 ];
 
 /// Bytes after a candidate offset that the signature table looks at.
@@ -419,7 +459,7 @@ const WINDOW_SPAN: usize = 132 * 1024;
 const SMART_REGIONS: &[(usize, usize)] = &[
     (0, 12 * 1024),
     (32 * 1024, 4096),
-    (64 * 1024, 4096),
+    (60 * 1024, 8192),
     (128 * 1024, 4096),
 ];
 
@@ -501,6 +541,9 @@ fn run_probe(dev: &dyn BlockDevice, probe: Probe, at: u64) -> Vec<RecoveredParti
         Probe::HfsPlus => Some(probe_hfsplus),
         Probe::Zfs => Some(probe_zfs),
         Probe::F2fs => Some(probe_f2fs),
+        Probe::Hfs => Some(probe_hfs),
+        Probe::Reiser => Some(probe_reiser),
+        Probe::Jfs => Some(probe_jfs),
         _ => None,
     };
     if let Some(f) = ranked {
@@ -525,6 +568,7 @@ fn run_probe(dev: &dyn BlockDevice, probe: Probe, at: u64) -> Vec<RecoveredParti
         Probe::Ufs => probe_ufs(dev, at),
         Probe::Luks => probe_luks(dev, at, false),
         Probe::Luks2Secondary => probe_luks(dev, at, true),
+        Probe::Bcachefs => probe_bcachefs(dev, at),
         _ => None,
     };
     single.into_iter().collect()
@@ -1720,18 +1764,7 @@ fn probe_ext(dev: &dyn BlockDevice, sb_off: u64) -> Option<RecoveredPartition> {
 
 /// CRC-32C (Castagnoli), as used by Btrfs.
 fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0x82F6_3B78
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    !crc32c_update(!0, data)
 }
 
 fn probe_btrfs(dev: &dyn BlockDevice, sb_off: u64) -> Option<RecoveredPartition> {
@@ -2225,4 +2258,674 @@ fn probe_luks(dev: &dyn BlockDevice, at: u64, secondary: bool) -> Option<Recover
         }
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Classic HFS
+// ---------------------------------------------------------------------------------------
+
+/// `'H+'`: an HFS wrapper embedding an HFS+ volume.
+const HFS_EMBED_PLUS: u16 = 0x482B;
+/// `'HX'`: an HFS wrapper embedding an HFSX volume.
+const HFS_EMBED_X: u16 = 0x4858;
+/// Most 512-byte steps tried when looking for the alternate MDB past the last
+/// allocation block (the unused tail of a volume is shorter than one block).
+const HFS_MAX_SLACK_STEPS: u64 = 128;
+
+/// The parts of a classic HFS master directory block the scanner uses.
+struct HfsMdb {
+    create_date: u32,
+    total_blocks: u64,
+    block_size: u64,
+    alloc_start: u64,
+    embed_sig: u16,
+    embed_start: u64,
+    ct_start: u64,
+    name: String,
+    volume_id: Option<String>,
+}
+
+impl HfsMdb {
+    /// Parses and validates an MDB: either a pure HFS volume (with a catalog and an
+    /// extents overflow file) or a wrapper around an embedded HFS+ / HFSX volume.
+    fn parse(b: &[u8]) -> Option<Self> {
+        if b.get(0..2)? != b"BD" {
+            return None;
+        }
+        let vbm_start = u64::from(be16(b, 14)?);
+        let total_blocks = u64::from(be16(b, 18)?);
+        let block_size = u64::from(be32(b, 20)?);
+        let alloc_start = u64::from(be16(b, 28)?);
+        let next_cnid = be32(b, 30)?;
+        let free = u64::from(be16(b, 34)?);
+        let name_len = usize::from(byte(b, 36)?);
+        let embed_sig = be16(b, 124)?;
+        let embed_start = u64::from(be16(b, 126)?);
+        let embed_count = u64::from(be16(b, 128)?);
+        if block_size == 0
+            || !block_size.is_multiple_of(512)
+            || block_size > 1 << 24
+            || total_blocks < 4
+            || free > total_blocks
+            || vbm_start < 3
+            || alloc_start <= vbm_start
+            || vbm_start + total_blocks.div_ceil(4096) > alloc_start
+            || !(1..=27).contains(&name_len)
+            || next_cnid < 16
+        {
+            return None;
+        }
+        // Extent records: three (start, count) pairs after a 32-bit file size.
+        let file_ok = |size_at: usize| -> Option<(bool, u64)> {
+            let size = u64::from(be32(b, size_at)?);
+            let mut blocks = 0u64;
+            for i in 0..3 {
+                let start = u64::from(be16(b, size_at + 4 + i * 4)?);
+                let count = u64::from(be16(b, size_at + 6 + i * 4)?);
+                if start + count > total_blocks {
+                    return Some((false, 0));
+                }
+                blocks += count;
+            }
+            let first = u64::from(be16(b, size_at + 6)?);
+            let ok = size > 0 && first > 0 && size <= blocks * block_size;
+            Some((ok, u64::from(be16(b, size_at + 4)?)))
+        };
+        let (xt_ok, _) = file_ok(130)?;
+        let (ct_ok, ct_start) = file_ok(146)?;
+        match embed_sig {
+            0 if xt_ok && ct_ok => {}
+            HFS_EMBED_PLUS | HFS_EMBED_X
+                if embed_count > 0 && embed_start + embed_count <= total_blocks => {}
+            _ => return None,
+        }
+        let id = b.get(116..124)?;
+        Some(Self {
+            create_date: be32(b, 2)?,
+            total_blocks,
+            block_size,
+            alloc_start,
+            embed_sig,
+            embed_start,
+            ct_start,
+            name: text(b.get(37..37 + name_len)?),
+            volume_id: id.iter().any(|&x| x != 0).then(|| hex(id)),
+        })
+    }
+
+    fn is_wrapper(&self) -> bool {
+        self.embed_sig != 0
+    }
+
+    /// Smallest volume size: boot blocks, MDB, bitmap, the allocation blocks and the two
+    /// trailing sectors holding the alternate MDB.
+    fn min_len(&self) -> Option<u64> {
+        self.alloc_start
+            .checked_mul(512)?
+            .checked_add(self.total_blocks.checked_mul(self.block_size)?)?
+            .checked_add(1024)
+    }
+
+    /// Device offset of allocation block `blk` for a volume starting at `start`.
+    fn block_at(&self, start: u64, blk: u64) -> Option<u64> {
+        start
+            .checked_add(self.alloc_start.checked_mul(512)?)?
+            .checked_add(blk.checked_mul(self.block_size)?)
+    }
+
+    /// The structure the MDB points at is in place for a volume starting at `start`: the
+    /// catalog B-tree header node of a pure volume, or the embedded HFS+ volume header of
+    /// a wrapper (returned so its identifier and block size can be reported).
+    fn inner_ok(&self, dev: &dyn BlockDevice, start: u64) -> Option<Option<Vec<u8>>> {
+        if self.is_wrapper() {
+            let vh = read(
+                dev,
+                self.block_at(start, self.embed_start)?.checked_add(1024)?,
+                512,
+            )?;
+            let want: &[u8] = if self.embed_sig == HFS_EMBED_PLUS {
+                b"H+\0\x04"
+            } else {
+                b"HX\0\x05"
+            };
+            let bs = u64::from(be32(&vh, 40)?);
+            return (vh.get(0..4)? == want && is_pow2_in(bs, 512, 1 << 20)).then_some(Some(vh));
+        }
+        let n = read(dev, self.block_at(start, self.ct_start)?, 64)?;
+        (byte(&n, 8)? == 1 && byte(&n, 9)? == 0 && be16(&n, 10)? == 3 && be16(&n, 32)? == 512)
+            .then_some(None)
+    }
+}
+
+fn probe_hfs(dev: &dyn BlockDevice, mdb_off: u64, alt: usize) -> Option<RecoveredPartition> {
+    let b = read(dev, mdb_off, 512)?;
+    let m = HfsMdb::parse(&b)?;
+    let min_len = m.min_len()?;
+    let steps = match m.block_size / 512 {
+        n if n <= HFS_MAX_SLACK_STEPS => n,
+        _ => 1,
+    };
+    let same = |off: Option<u64>| -> bool {
+        off.and_then(|o| read(dev, o, 512)).is_some_and(|c| {
+            c.get(0..2) == Some(b"BD")
+                && be32(&c, 2) == Some(m.create_date)
+                && c.get(14..16) == b.get(14..16)
+                && c.get(18..24) == b.get(18..24)
+                && c.get(28..30) == b.get(28..30)
+        })
+    };
+    // (start, score, (length, evidence, embedded volume header)).
+    type Cand<'a> = (u64, u32, (u64, &'a str, Option<Vec<u8>>));
+    let mut cands: Vec<Cand<'_>> = Vec::new();
+    // This is the primary MDB (1024 bytes into the volume).
+    if let Some(s) = mdb_off.checked_sub(1024) {
+        let mut score = 0;
+        let mut len = min_len;
+        for k in 0..steps {
+            let l = min_len + k * 512;
+            if same(s.checked_add(l - 1024)) {
+                score = 2;
+                len = l;
+                break;
+            }
+        }
+        let inner = m.inner_ok(dev, s);
+        if inner.is_some() {
+            score += 1;
+        }
+        cands.push((s, score, (len, "master directory block", inner.flatten())));
+    }
+    // This is the alternate MDB (1024 bytes before the end of the volume).
+    let mut best_alt: Option<Cand<'_>> = None;
+    for k in 0..steps {
+        let l = min_len + k * 512;
+        let Some(s) = mdb_off.checked_add(1024).and_then(|e| e.checked_sub(l)) else {
+            break;
+        };
+        let mut score = 0;
+        if same(s.checked_add(1024)) {
+            score += 2;
+        }
+        let inner = m.inner_ok(dev, s);
+        if inner.is_some() {
+            score += 1;
+        }
+        if score > best_alt.as_ref().map_or(0, |c| c.1) {
+            best_alt = Some((
+                s,
+                score,
+                (l, "alternate master directory block", inner.flatten()),
+            ));
+        }
+        if score == 3 {
+            break;
+        }
+    }
+    cands.extend(best_alt);
+    let (start, score, (len, ev, vh)) = best(cands, alt)?;
+    let mut p = if m.is_wrapper() {
+        // The partition holds an HFS+ volume behind an HFS wrapper; HFS+ tools mount it.
+        let vh = vh?;
+        let id = vh.get(104..112)?;
+        let mut p = RecoveredPartition::new(
+            RecoveredFsKind::HfsPlus,
+            start,
+            len,
+            // At least as confident as the embedded volume header alone, so the
+            // wrapper (the real partition start) absorbs it.
+            if score >= 3 { 97 } else { 95 },
+            ev,
+        )
+        .with_uuid(id.iter().any(|&x| x != 0).then(|| hex(id)))
+        .with_block(u64::from(be32(&vh, 40)?));
+        p.evidence.push("HFS wrapper".into());
+        p.evidence.push("embedded volume header".into());
+        p
+    } else {
+        let confidence = match score {
+            3 => 92,
+            2 => 85,
+            1 => 80,
+            _ => 50,
+        };
+        let mut p = RecoveredPartition::new(RecoveredFsKind::Hfs, start, len, confidence, ev)
+            .with_uuid(m.volume_id.clone())
+            .with_block(m.block_size);
+        if score % 2 == 1 {
+            p.evidence.push("catalog header node".into());
+        }
+        p
+    };
+    if score >= 2 {
+        p.evidence.push("both master directory blocks".into());
+    }
+    Some(p.with_label(Some(m.name)))
+}
+
+// ---------------------------------------------------------------------------------------
+// bcachefs
+// ---------------------------------------------------------------------------------------
+
+/// Original bcache / bcachefs superblock magic (`c68573f6-4e1a-45ca-8265-f57f48ba6d81`).
+const BCACHE_MAGIC: [u8; 16] = [
+    0xc6, 0x85, 0x73, 0xf6, 0x4e, 0x1a, 0x45, 0xca, 0x82, 0x65, 0xf5, 0x7f, 0x48, 0xba, 0x6d, 0x81,
+];
+/// bcachefs-specific magic (`c68573f6-66ce-90a9-d96a-60cf803df7ef`).
+const BCHFS_MAGIC: [u8; 16] = [
+    0xc6, 0x85, 0x73, 0xf6, 0x66, 0xce, 0x90, 0xa9, 0xd9, 0x6a, 0x60, 0xcf, 0x80, 0x3d, 0xf7, 0xef,
+];
+/// Offset of the variable-length fields in `struct bch_sb`.
+const BCH_SB_FIELDS: usize = 752;
+/// Largest superblock the scanner reads.
+const BCH_SB_MAX: usize = 1 << 20;
+
+/// Raw CRC-32C update (no pre / post inversion).
+fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+/// Raw CRC-64 (ECMA-182, MSB first) update, like the kernel's `crc64_be()`.
+fn crc64_be_update(mut crc: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        crc ^= u64::from(b) << 56;
+        for _ in 0..8 {
+            crc = if crc & (1 << 63) != 0 {
+                (crc << 1) ^ 0x42F0_E1EB_A9EA_3693
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// `bch2_checksum` for the CRC types (`None`: no checksum, or MAC / xxHash types that
+/// cannot be verified here).
+fn bch_checksum(ty: u64, data: &[u8]) -> Option<(u64, u64)> {
+    match ty {
+        1 => Some((u64::from(!crc32c_update(u32::MAX, data)), 0)),
+        2 => Some((!crc64_be_update(u64::MAX, data), 0)),
+        5 => Some((u64::from(crc32c_update(0, data)), 0)),
+        6 => Some((crc64_be_update(0, data), 0)),
+        _ => None,
+    }
+}
+
+/// Size in bytes of member device `idx` from the members field (v2 or v1).
+fn bch_member_bytes(sb: &[u8], idx: usize) -> Option<u64> {
+    let mut o = BCH_SB_FIELDS;
+    for _ in 0..256 {
+        let n = usize::try_from(le32(sb, o)?).ok()?.checked_mul(8)?;
+        let ty = le32(sb, o + 4)?;
+        if n < 8 {
+            return None;
+        }
+        let f = sb.get(o..o.checked_add(n)?)?;
+        let layout = match ty {
+            1 => Some((8usize, 56usize)),
+            11 => Some((16, usize::from(le16(f, 8)?))),
+            _ => None,
+        };
+        if let Some((first, stride)) = layout.filter(|l| l.1 >= 40) {
+            let m = first.checked_add(idx.checked_mul(stride)?)?;
+            let nbuckets = le64(f, m + 16)?;
+            let bucket = u64::from(le16(f, m + 26)?);
+            return nbuckets.checked_mul(bucket)?.checked_mul(512);
+        }
+        o += n;
+    }
+    None
+}
+
+fn probe_bcachefs(dev: &dyn BlockDevice, at: u64) -> Option<RecoveredPartition> {
+    let head = read(dev, at, BCH_SB_FIELDS)?;
+    let magic = head.get(24..40)?;
+    let is_magic = |m: &[u8]| m == BCACHE_MAGIC || m == BCHFS_MAGIC;
+    if !is_magic(magic) {
+        return None;
+    }
+    let version = le16(&head, 16)?;
+    let version_min = le16(&head, 18)?;
+    let sector = le64(&head, 104)?;
+    let block = u64::from(le16(&head, 120)?);
+    let dev_idx = byte(&head, 122)?;
+    let nr_devices = byte(&head, 123)?;
+    let u64s = usize::try_from(le32(&head, 124)?).ok()?;
+    // The superblock layout copy (`bch_sb_layout` at byte 240).
+    let layout_type = byte(&head, 256)?;
+    let size_bits = u32::from(byte(&head, 257)?);
+    let nr_sb = usize::from(byte(&head, 258)?);
+    if version == 0
+        || version_min > version
+        || !is_pow2_in(block, 1, 128)
+        || nr_devices == 0
+        || dev_idx >= nr_devices
+        || !is_magic(head.get(240..256)?)
+        || layout_type != 0
+        || !(1..=16).contains(&size_bits)
+        || !(1..=61).contains(&nr_sb)
+    {
+        return None;
+    }
+    let size = BCH_SB_FIELDS.checked_add(u64s.checked_mul(8)?)?;
+    if size > BCH_SB_MAX || size as u64 > 512u64 << size_bits {
+        return None;
+    }
+    let offsets: Vec<u64> = (0..nr_sb)
+        .map(|i| le64(&head, 264 + 8 * i))
+        .collect::<Option<_>>()?;
+    if !offsets.contains(&sector) {
+        return None;
+    }
+    let start = at.checked_sub(sector.checked_mul(512)?)?;
+    let sb = read(dev, at, size)?;
+    let csum_ty = (le64(&sb, 144)? >> 2) & 0x3F;
+    let csum_ok = bch_checksum(csum_ty, sb.get(16..)?)
+        .map(|(lo, hi)| le64(&sb, 0) == Some(lo) && le64(&sb, 8) == Some(hi));
+    let uuid = sb.get(40..56)?;
+    let copies = offsets
+        .iter()
+        .filter(|&&o| o != sector)
+        .take(8)
+        .filter(|&&o| {
+            o.checked_mul(512)
+                .and_then(|r| start.checked_add(r))
+                .and_then(|off| read(dev, off, 56))
+                .is_some_and(|c| c.get(24..40) == Some(magic) && c.get(40..56) == Some(uuid))
+        })
+        .count();
+    if csum_ok == Some(false) && copies == 0 {
+        return None;
+    }
+    let len = bch_member_bytes(&sb, usize::from(dev_idx)).unwrap_or(0);
+    let confidence = match (csum_ok, copies) {
+        (Some(true), _) => 92,
+        (None, 0) => 70,
+        (None, _) => 85,
+        (Some(false), _) => 55,
+    };
+    let ev = if sector == 8 {
+        "primary superblock"
+    } else {
+        "backup superblock"
+    };
+    let mut p = RecoveredPartition::new(RecoveredFsKind::Bcachefs, start, len, confidence, ev)
+        .with_label(Some(text(sb.get(72..104)?)))
+        .with_uuid(uuid_text(sb.get(56..72)?))
+        .with_block(block * 512);
+    if csum_ok == Some(true) {
+        p.evidence.push("superblock checksum".into());
+    }
+    if copies > 0 {
+        p.evidence
+            .push(format!("{copies} more superblock copy(ies)"));
+    }
+    Some(p)
+}
+
+// ---------------------------------------------------------------------------------------
+// ReiserFS
+// ---------------------------------------------------------------------------------------
+
+fn probe_reiser(dev: &dyn BlockDevice, sb_off: u64, alt: usize) -> Option<RecoveredPartition> {
+    let b = read(dev, sb_off, 512)?;
+    let m = b.get(52..62)?;
+    let old = if m.starts_with(b"ReIsEr2Fs") || m.starts_with(b"ReIsEr3Fs") {
+        false
+    } else if m.starts_with(b"ReIsErFs") {
+        true
+    } else {
+        return None;
+    };
+    let block_count = u64::from(le32(&b, 0)?);
+    let free = u64::from(le32(&b, 4)?);
+    let root = u64::from(le32(&b, 8)?);
+    let j_start = u64::from(le32(&b, 12)?);
+    let j_dev = le32(&b, 16)?;
+    let j_size = u64::from(le32(&b, 20)?);
+    let bs = u64::from(le16(&b, 44)?);
+    let umount_state = le16(&b, 50)?;
+    let hash = le32(&b, 64)?;
+    let height = le16(&b, 68)?;
+    let bmap_nr = u64::from(le16(&b, 70)?);
+    let version = le16(&b, 72)?;
+    let bitmaps = block_count.div_ceil(bs.max(1) * 8);
+    if !is_pow2_in(bs, 512, 32_768)
+        || block_count == 0
+        || free > block_count
+        || root == 0
+        || root >= block_count
+        || !(1..=8).contains(&height)
+        || !(1..=2).contains(&umount_state)
+        || hash > 3
+        || version > 2
+        || (bmap_nr != 0 && bmap_nr != bitmaps)
+        || (j_dev == 0 && (j_start == 0 || j_size == 0 || j_start + j_size + 1 > block_count))
+    {
+        return None;
+    }
+    let new = !old || version >= 2;
+    let mut hyps = vec![(65_536u64, "superblock")];
+    if old {
+        hyps.push((8192, "superblock (3.5 location)"));
+    }
+    let mut cands = Vec::new();
+    for (rel, ev) in hyps {
+        if !rel.is_multiple_of(bs) || bs.checked_mul(block_count)? <= rel {
+            continue;
+        }
+        let Some(s) = sb_off.checked_sub(rel) else {
+            continue;
+        };
+        let at_block = |blk: u64, n: usize| {
+            blk.checked_mul(bs)
+                .and_then(|o| s.checked_add(o))
+                .and_then(|o| read(dev, o, n))
+        };
+        let mut score = 0u32;
+        let mut what = Vec::new();
+        // Root node: its level is the tree height and it holds at least one item.
+        if at_block(root, 24).is_some_and(|n| {
+            le16(&n, 0) == Some(height)
+                && le16(&n, 2).is_some_and(|c| c >= 1)
+                && le16(&n, 4).is_some_and(|f| u64::from(f) + 24 <= bs)
+        }) {
+            score += 2;
+            what.push("root node");
+        }
+        // Journal header (after the journal): its parameters repeat the superblock's.
+        if j_dev == 0
+            && at_block(j_start + j_size, 44).is_some_and(|h| {
+                h.get(12..16) == b.get(12..16)
+                    && h.get(20..24) == b.get(20..24)
+                    && h.get(28..32) == b.get(28..32)
+            })
+        {
+            score += 2;
+            what.push("journal header");
+        }
+        if score == 0 {
+            continue;
+        }
+        // First bitmap block: the blocks up to and including itself are in use.
+        let bm_blk = rel / bs + 1;
+        let used = usize::try_from(bm_blk + 1).ok()?;
+        if at_block(bm_blk, used.div_ceil(8)).is_some_and(|m| {
+            (0..used).all(|i| m.get(i / 8).is_some_and(|x| x & (1 << (i % 8)) != 0))
+        }) {
+            score += 1;
+            what.push("bitmap");
+        }
+        cands.push((s, score, (ev, what)));
+    }
+    let (start, score, (ev, what)) = best(cands, alt)?;
+    let mut p = RecoveredPartition::new(
+        RecoveredFsKind::ReiserFs,
+        start,
+        block_count.checked_mul(bs)?,
+        if score >= 4 { 92 } else { 80 },
+        ev,
+    )
+    .with_block(bs);
+    p.evidence.extend(what.into_iter().map(String::from));
+    if new {
+        p = p
+            .with_label(Some(text(b.get(100..116)?)))
+            .with_uuid(uuid_text(b.get(84..100)?));
+    }
+    Some(p)
+}
+
+// ---------------------------------------------------------------------------------------
+// JFS
+// ---------------------------------------------------------------------------------------
+
+const JFS_SUPER1: u64 = 0x8000;
+const JFS_SUPER2: u64 = 0xF000;
+/// Primary aggregate inode table.
+const JFS_AITBL: u64 = 0xB000;
+/// `s_flag`: the log is inside the aggregate.
+const JFS_INLINELOG: u32 = 0x0000_0800;
+
+/// Validated JFS superblock geometry: `(bsize, size in bytes, used length in bytes)`.
+fn jfs_geometry(b: &[u8]) -> Option<(u64, u64, u64)> {
+    if b.get(0..4)? != b"JFS1" {
+        return None;
+    }
+    let version = le32(b, 4)?;
+    let size_pb = le64(b, 8)?;
+    let bsize = le32(b, 16)?;
+    let l2bsize = u32::from(le16(b, 20)?);
+    let l2bfactor = u32::from(le16(b, 22)?);
+    let pbsize = le32(b, 24)?;
+    let l2pbsize = u32::from(le16(b, 28)?);
+    let agsize = le32(b, 32)?;
+    let flag = le32(b, 36)?;
+    let state = le32(b, 40)?;
+    if !(1..=2).contains(&version)
+        || !bsize.is_power_of_two()
+        || !(512..=4096).contains(&bsize)
+        || l2bsize != bsize.trailing_zeros()
+        || !pbsize.is_power_of_two()
+        || !(512..=bsize).contains(&pbsize)
+        || l2pbsize != pbsize.trailing_zeros()
+        || l2bfactor != l2bsize - l2pbsize
+        || size_pb == 0
+        || !agsize.is_power_of_two()
+        || state > 0xF
+    {
+        return None;
+    }
+    let bs = u64::from(bsize);
+    let size = size_pb.checked_mul(u64::from(pbsize))?;
+    // The inline log and the fsck work area sit after `s_size`.
+    let pxd_end = |o: usize| -> Option<u64> {
+        let la = le32(b, o)?;
+        let addr = (u64::from(la >> 24) << 32) | u64::from(le32(b, o + 4)?);
+        addr.checked_add(u64::from(la & 0x00FF_FFFF))?
+            .checked_mul(bs)
+    };
+    let limit = size.saturating_add(size / 4).saturating_add(64 * MIB);
+    let mut len = size;
+    let log = if flag & JFS_INLINELOG != 0 {
+        pxd_end(72)
+    } else {
+        None
+    };
+    for end in [log, pxd_end(80)].into_iter().flatten() {
+        if end <= limit {
+            len = len.max(end);
+        }
+    }
+    Some((bs, size, len))
+}
+
+/// Aggregate inodes 1 and 2 (fileset 1) are in place in the table at `off`.
+fn jfs_ait_ok(dev: &dyn BlockDevice, off: Option<u64>) -> bool {
+    off.and_then(|o| read(dev, o, 3 * 512)).is_some_and(|t| {
+        (1..=2u32).all(|i| {
+            let o = i as usize * 512;
+            le32(&t, o + 4) == Some(1) && le32(&t, o + 8) == Some(i)
+        })
+    })
+}
+
+fn probe_jfs(dev: &dyn BlockDevice, sb_off: u64, alt: usize) -> Option<RecoveredPartition> {
+    let b = read(dev, sb_off, 512)?;
+    let (bs, size, len) = jfs_geometry(&b)?;
+    let uuid = b.get(136..152)?;
+    let same = |off: Option<u64>| {
+        off.and_then(|o| read(dev, o, 512))
+            .is_some_and(|c| c.get(0..32) == b.get(0..32) && c.get(136..152) == Some(uuid))
+    };
+    // Secondary aggregate inode table (`s_ait2`).
+    let ait2 = {
+        let la = le32(&b, 48)?;
+        let addr = (u64::from(la >> 24) << 32) | u64::from(le32(&b, 52)?);
+        (la & 0x00FF_FFFF != 0 && addr != 0)
+            .then(|| addr.checked_mul(bs))
+            .flatten()
+            .filter(|&o| o < size)
+    };
+    let mut cands = Vec::new();
+    for (rel, other, ev) in [
+        (JFS_SUPER1, JFS_SUPER2, "primary superblock"),
+        (JFS_SUPER2, JFS_SUPER1, "secondary superblock"),
+    ] {
+        let Some(s) = sb_off.checked_sub(rel) else {
+            continue;
+        };
+        let mut score = 0u32;
+        let mut what = Vec::new();
+        if same(s.checked_add(other)) {
+            score += 2;
+            what.push(if other == JFS_SUPER1 {
+                "primary superblock"
+            } else {
+                "secondary superblock"
+            });
+        }
+        let ait = jfs_ait_ok(dev, s.checked_add(JFS_AITBL))
+            || jfs_ait_ok(dev, ait2.and_then(|a| s.checked_add(a)));
+        if ait {
+            score += 1;
+            what.push("aggregate inode table");
+        }
+        // Without corroboration only the usual (primary) placement is reported.
+        if score > 0 || rel == JFS_SUPER1 {
+            cands.push((s, score, (ev, what)));
+        }
+    }
+    let (start, score, (ev, what)) = best(cands, alt)?;
+    let mut label = text(b.get(152..168)?);
+    if label.is_empty() {
+        label = text(b.get(101..112)?);
+    }
+    let mut p = RecoveredPartition::new(
+        RecoveredFsKind::Jfs,
+        start,
+        len,
+        match score {
+            3 => 92,
+            2 => 85,
+            1 => 75,
+            _ => 50,
+        },
+        ev,
+    )
+    .with_label(Some(label))
+    .with_uuid(uuid_text(uuid))
+    .with_block(bs);
+    p.evidence.extend(what.into_iter().map(String::from));
+    Some(p)
 }
