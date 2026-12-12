@@ -79,8 +79,10 @@ pub use devices::{
 };
 pub use error::{EngineError, Result};
 pub use export::{
-    check_destination, export_entries, ConflictPolicy, ExportIssue, ExportOptions, ExportProgress,
-    ExportReport, RecoveredFile, MANIFEST_NAME, REPORT_NAME,
+    check_destination, check_destination_for_source_path, export_entries, guard_output_file,
+    guard_output_file_for_source_path, open_output_file, ConflictPolicy, ExportIssue,
+    ExportOptions, ExportProgress, ExportReport, OutputMode, RecoveredFile, MANIFEST_NAME,
+    REPORT_NAME,
 };
 pub use preview::{
     extract_document_preview, DocumentPreview, EntryReader, RecoveryContext, RecoveryTarget,
@@ -91,8 +93,9 @@ pub use scanner::{
     TargetChoice, FUSED_SWEEP_PHASE,
 };
 pub use session::{
-    scan_lock_path, CarvedCategoryCount, EntryDetails, FolderNode, HealthState, ScanLock, ScanMeta,
-    ScanSession, SessionEntry, SessionFilter, SessionPage, SessionStats, SortKey,
+    scan_lock_path, EntryDetails, FolderNode, HealthState, ScanLock, ScanMeta, ScanSession,
+    SessionEntry, SessionFilter, SessionPage, SessionStats, SortKey, TimelineBucket,
+    ViewCategoryCount, ViewScope, ViewSortKey, ViewSummaryCounts, ViewportPage, ViewportQuery,
 };
 pub use verify::{verify_entry_content, ContentStatus, VerifyReport};
 

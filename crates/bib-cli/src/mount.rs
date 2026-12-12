@@ -31,6 +31,10 @@ pub struct MountArgs {
     /// mount folder, and the administrator)
     #[arg(long)]
     allow_other: bool,
+    /// Allow the mount folder to be on the source drive (creating it writes to the
+    /// drive being recovered; unsafe)
+    #[arg(long)]
+    allow_same_device: bool,
     /// TCP port on 127.0.0.1 (default: any free port)
     #[arg(long, default_value_t = 0)]
     port: u16,
@@ -90,15 +94,29 @@ fn folder_owner(_p: &std::path::Path) -> Option<(u32, u32)> {
 }
 
 pub fn mount_cmd(a: MountArgs) -> CliResult {
-    match std::fs::symlink_metadata(&a.mountpoint) {
-        Ok(m) if m.is_dir() => {}
+    // Cheap checks first, so a scan is not run for a mount that cannot happen.
+    let existed = match std::fs::symlink_metadata(&a.mountpoint) {
+        Ok(m) if m.is_dir() => true,
         Ok(_) => {
             return Err(EngineError::InvalidArgument(format!(
                 "{} exists and is not a folder",
                 a.mountpoint.display()
             )))
         }
-        Err(_) => std::fs::create_dir_all(&a.mountpoint)?,
+        Err(_) => false,
+    };
+    if existed && std::fs::read_dir(&a.mountpoint)?.next().is_some() {
+        return Err(EngineError::InvalidArgument(format!(
+            "{} is not empty: mount on an empty folder",
+            a.mountpoint.display()
+        )));
+    }
+    let ctx = open(&a)?;
+    // Before anything is created: making the mount folder on the source drive would
+    // write to the drive being recovered.
+    bib_engine::check_destination(ctx.source(), &a.mountpoint, a.allow_same_device)?;
+    if !existed {
+        std::fs::create_dir_all(&a.mountpoint)?;
     }
     let mountpoint = std::fs::canonicalize(&a.mountpoint)?;
     if std::fs::read_dir(&mountpoint)?.next().is_some() {
@@ -107,7 +125,6 @@ pub fn mount_cmd(a: MountArgs) -> CliResult {
             mountpoint.display()
         )));
     }
-    let ctx = open(&a)?;
     let opts = MountOptions {
         bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), a.port),
         owner: if a.allow_other {

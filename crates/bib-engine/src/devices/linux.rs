@@ -296,6 +296,24 @@ pub(crate) fn mount_table(text: &str) -> Vec<(PathBuf, String)> {
     v
 }
 
+/// Like [`mount_table`], with each mount's filesystem type: `(mount point, source,
+/// fstype)`, longest mount point first.
+pub(crate) fn mount_table_with_types(text: &str) -> Vec<(PathBuf, String, String)> {
+    let mut v: Vec<(PathBuf, String, String)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            let dev = unescape_mount(it.next()?);
+            let mp = PathBuf::from(unescape_mount(it.next()?));
+            let fstype = it.next().unwrap_or_default().to_string();
+            Some((mp, dev, fstype))
+        })
+        .collect();
+    v.reverse();
+    v.sort_by_key(|(mp, _, _)| std::cmp::Reverse(mp.components().count()));
+    v
+}
+
 /// Decodes the octal escapes (`\040` for space) used in `/proc/mounts`.
 fn unescape_mount(s: &str) -> String {
     let b = s.as_bytes();

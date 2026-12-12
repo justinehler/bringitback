@@ -92,6 +92,85 @@ pub fn format_bytes(n: u64) -> String {
     }
 }
 
+/// `N` bytes of secret randomness without `unsafe`: `/dev/urandom` on Unix, always
+/// mixed (SHA-256) with the standard library's OS-seeded `RandomState` keys, the
+/// process id and high-resolution clocks, so a missing `/dev/urandom` (or Windows,
+/// where std seeds `RandomState` from the OS generator) still yields unpredictable
+/// output.
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+    use sha2::{Digest, Sha256};
+    use std::hash::{BuildHasher, Hasher};
+    #[cfg(unix)]
+    let (os, have_os) = {
+        let mut os = [0u8; 64];
+        let ok = std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut os))
+            .is_ok();
+        (os, ok)
+    };
+    #[cfg(not(unix))]
+    let (os, have_os) = ([0u8; 64], false);
+    let mut out = [0u8; N];
+    let mut counter = 0u64;
+    let mut filled = 0usize;
+    while filled < N {
+        let mut h = Sha256::new();
+        h.update(b"bib-random-v1");
+        if have_os {
+            h.update(os);
+        }
+        // Each `RandomState` draws fresh OS-seeded keys (per thread, incremented).
+        for _ in 0..4 {
+            let mut s = std::collections::hash_map::RandomState::new().build_hasher();
+            s.write_u64(counter);
+            h.update(s.finish().to_le_bytes());
+        }
+        h.update(std::process::id().to_le_bytes());
+        h.update(counter.to_le_bytes());
+        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            h.update(d.as_nanos().to_le_bytes());
+        }
+        let local = 0u8;
+        h.update((std::ptr::addr_of!(local) as usize).to_le_bytes());
+        h.update(format!("{:?}", std::thread::current().id()).as_bytes());
+        let d = h.finalize();
+        for b in d.iter() {
+            if let Some(slot) = out.get_mut(filled) {
+                *slot = *b;
+                filled += 1;
+            } else {
+                break;
+            }
+        }
+        counter += 1;
+    }
+    out
+}
+
+/// Lowercase hex of `bytes`.
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// Constant-time equality of two byte slices of the same length (`false` when the
+/// lengths differ).
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

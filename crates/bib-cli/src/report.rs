@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use bib_engine::{write_report, EngineError, ReportOptions, ScanSession, Source};
+use bib_engine::{write_report, EngineError, ReportOptions, ScanSession};
 use bib_io::read_smart_health;
 use clap::Args;
 use serde::Serialize;
@@ -64,14 +64,14 @@ pub fn report_cmd(a: ReportArgs) -> CliResult {
             out.display()
         )));
     }
-    // Never write onto the drive being recovered when it can be checked.
-    if let Ok(src) = Source::open(&meta.source_path) {
-        let dir = out
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        bib_engine::check_destination(&src, dir, a.allow_same_device)?;
-    }
+    // Never write onto the drive being recovered. Checked from the recorded source
+    // path's metadata alone (the source is not opened, and a container suffix such as
+    // `::luks2@p1` is stripped), so the check is never silently skipped.
+    bib_engine::guard_output_file_for_source_path(
+        Path::new(&meta.source_path),
+        &out,
+        a.allow_same_device,
+    )?;
     let smart = a.smart.then(|| read_smart_health(&meta.source_path));
     let opts = ReportOptions {
         title: a.title.clone(),

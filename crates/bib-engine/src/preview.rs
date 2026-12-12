@@ -201,64 +201,29 @@ impl RecoveryContext {
         self.session
     }
 
-    /// Reads up to `buf.len()` bytes of entry `entry_id` at `offset`. Returns `0` at the
-    /// end of the entry.
-    pub fn read_entry_into(&self, entry_id: i64, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let loc = self.session.content_location(entry_id)?;
-        self.read_location(&loc, offset, buf)
-    }
-
     pub(crate) fn read_location(
         &self,
         loc: &ContentLocation,
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize> {
-        match loc {
-            ContentLocation::Carved {
-                offset: start,
-                size,
-            } => {
-                if offset >= *size || buf.is_empty() {
-                    return Ok(0);
-                }
-                let pos = start
-                    .checked_add(offset)
-                    .ok_or_else(|| EngineError::InvalidArgument("offset overflows".into()))?;
-                let dev_avail = self.target.device.len().saturating_sub(pos);
-                let want = (*size - offset).min(buf.len() as u64).min(dev_avail);
-                let n = usize::try_from(want).unwrap_or(0);
-                if n == 0 {
-                    return Ok(0);
-                }
-                let Some(dst) = buf.get_mut(..n) else {
-                    return Ok(0);
-                };
-                let mut done = 0usize;
-                while done < n {
-                    let Some(rem) = dst.get_mut(done..) else {
-                        break;
-                    };
-                    let k = self
-                        .target
-                        .device
-                        .read_at(pos.saturating_add(done as u64), rem)?;
-                    if k == 0 {
-                        break;
-                    }
-                    done += k;
-                }
-                Ok(done)
-            }
-            ContentLocation::Fs(entry) => {
-                let fs = self.fs.as_ref().ok_or_else(|| {
-                    EngineError::Unsupported(format!(
-                        "the filesystem cannot be read: {}",
-                        self.fs_error.as_deref().unwrap_or("not opened")
-                    ))
-                })?;
-                Ok(fs.read_entry_at(entry, offset, buf)?)
-            }
+        read_location_with(
+            &self.target.device,
+            self.fs.as_ref(),
+            self.fs_error.as_deref(),
+            loc,
+            offset,
+            buf,
+        )
+    }
+
+    /// A thread-safe reader of this context's content (no session access), so content
+    /// can be read without holding a lock around the whole context.
+    pub(crate) fn content_reader(&self) -> ContentReader {
+        ContentReader {
+            device: Arc::clone(&self.target.device),
+            fs: self.fs.clone(),
+            fs_error: self.fs_error.clone(),
         }
     }
 
@@ -317,6 +282,98 @@ impl RecoveryContext {
             size: entry.size,
             pos: 0,
         })
+    }
+}
+
+/// Reads entry content from an already-resolved [`ContentLocation`]: the scanned
+/// target and mounted filesystem of a [`RecoveryContext`], without its (single-thread)
+/// session connection. Cheap to clone and `Send + Sync`.
+#[derive(Clone)]
+pub(crate) struct ContentReader {
+    device: Arc<dyn bib_io::BlockDevice>,
+    fs: Option<Arc<dyn MountedFs>>,
+    fs_error: Option<String>,
+}
+
+impl std::fmt::Debug for ContentReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentReader")
+            .field("len", &self.device.len())
+            .field("fs", &self.fs.is_some())
+            .finish()
+    }
+}
+
+impl ContentReader {
+    /// Reads up to `buf.len()` bytes of the content at `loc` from `offset` (`0` at the
+    /// end).
+    pub(crate) fn read_location(
+        &self,
+        loc: &ContentLocation,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        read_location_with(
+            &self.device,
+            self.fs.as_ref(),
+            self.fs_error.as_deref(),
+            loc,
+            offset,
+            buf,
+        )
+    }
+}
+
+fn read_location_with(
+    device: &Arc<dyn bib_io::BlockDevice>,
+    fs: Option<&Arc<dyn MountedFs>>,
+    fs_error: Option<&str>,
+    loc: &ContentLocation,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize> {
+    match loc {
+        ContentLocation::Carved {
+            offset: start,
+            size,
+        } => {
+            if offset >= *size || buf.is_empty() {
+                return Ok(0);
+            }
+            let pos = start
+                .checked_add(offset)
+                .ok_or_else(|| EngineError::InvalidArgument("offset overflows".into()))?;
+            let dev_avail = device.len().saturating_sub(pos);
+            let want = (*size - offset).min(buf.len() as u64).min(dev_avail);
+            let n = usize::try_from(want).unwrap_or(0);
+            if n == 0 {
+                return Ok(0);
+            }
+            let Some(dst) = buf.get_mut(..n) else {
+                return Ok(0);
+            };
+            let mut done = 0usize;
+            while done < n {
+                let Some(rem) = dst.get_mut(done..) else {
+                    break;
+                };
+                let k = device.read_at(pos.saturating_add(done as u64), rem)?;
+                if k == 0 {
+                    break;
+                }
+                done += k;
+            }
+            Ok(done)
+        }
+        ContentLocation::Fs(entry) => {
+            let fs = fs.ok_or_else(|| {
+                EngineError::Unsupported(format!(
+                    "the filesystem cannot be read: {}",
+                    fs_error.unwrap_or("not opened")
+                ))
+            })?;
+            Ok(fs.read_entry_at(entry, offset, buf)?)
+        }
     }
 }
 

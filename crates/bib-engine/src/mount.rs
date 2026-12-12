@@ -6,38 +6,51 @@
 //! extension, macFUSE or FUSE-T needed on macOS, no FUSE on Linux.
 //!
 //! * **Loopback only.** The listener refuses to bind anything but a loopback address
-//!   and drops connections from any other peer.
+//!   and drops connections from any other peer. With an [owner](MountOptions::owner)
+//!   restriction, connections must also come from a reserved (privileged) source port,
+//!   as the kernel NFS client's do, so an unprivileged local process cannot forge an
+//!   `AUTH_SYS` credential (see [`MountOptions::require_reserved_port`]).
 //! * **Read-only.** Only the read subset of NFSv3 is implemented (`NULL`, `GETATTR`,
 //!   `LOOKUP`, `ACCESS`, `READ`, `READDIR`, `READDIRPLUS`, `FSSTAT`, `FSINFO`,
 //!   `PATHCONF`); every procedure that would change something answers `NFS3ERR_ROFS`.
 //!   MOUNTv3 offers `NULL`, `MNT`, `DUMP`, `UMNT`, `UMNTALL` and `EXPORT`. Both programs
 //!   share one port, so no portmapper is needed (`port=` and `mountport=` are equal).
-//! * **Content on demand.** File handles are the 8-byte big-endian session entry id
-//!   (`0` is the virtual root holding the session's top-level entries). Reads go
-//!   straight to the source through the mounted filesystem driver or, for carved hits,
-//!   the raw target, exactly as previews do. Nothing is cached on disk.
+//! * **Unforgeable handles.** A file handle is 16 bytes: the big-endian session entry id
+//!   (`0` is the virtual root holding the session's top-level entries) followed by a
+//!   64-bit MAC keyed with a random per-server secret. Every call verifies it, so
+//!   handles cannot be guessed or carried over from another server instance.
+//! * **Content on demand.** Reads go straight to the source through the mounted
+//!   filesystem driver or, for carved hits, the raw target, exactly as previews do,
+//!   without holding the server's session lock during the disk I/O. Nothing is cached
+//!   on disk.
+//! * **Bounded.** Records, fragments, directory replies and idle or stalled
+//!   connections are all capped, so a misbehaving client cannot exhaust memory or keep
+//!   every connection slot.
 //! * **Safe names.** Names from disk metadata are made valid NFS names (no `/` or NUL,
 //!   never `.` or `..`, at most 255 bytes) and colliding siblings (a live file and its
-//!   deleted versions, carved hits) get deterministic ` (n)` suffixes.
+//!   deleted versions, carved hits) get deterministic ` (n)` suffixes. A scan whose
+//!   only top-level entry is the volume root folder `/` is served flattened: its
+//!   children appear directly at the mount root.
 //! * Symbolic links and special files are not exposed (as in exports).
+//! * Served on macOS and Linux only (their NFS clients mount it).
 //!
 //! [`MountHandle::shutdown`] (or dropping the handle) stops the server; unmount first
 //! with [`unmount`] so the client does not wait for a server that is gone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bib_fs::EntryKind;
 
 use crate::error::{EngineError, Result};
-use crate::preview::RecoveryContext;
-use crate::session::{SessionEntry, SessionFilter};
+use crate::preview::{ContentReader, RecoveryContext};
+use crate::session::{ContentLocation, SessionEntry, SessionFilter};
 
 /// ONC RPC program number of NFS.
 pub const NFS_PROGRAM: u32 = 100_003;
@@ -58,6 +71,25 @@ const MAX_CACHED_ENTRIES: usize = 2_000_000;
 const MAX_DIR_ENTRIES: usize = 2_000_000;
 /// How often blocked threads look at the stop flag.
 const POLL: Duration = Duration::from_millis(100);
+/// A record that stops arriving midway is dropped after this long.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// An idle connection (no call at all) is closed after this long; the kernel client
+/// reconnects transparently.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Writing one reply may block at most this long.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Consecutive empty non-final fragments tolerated in one record.
+const MAX_EMPTY_FRAGMENTS: u32 = 16;
+/// Largest READDIR / READDIRPLUS reply built, whatever the client asks for.
+const MAX_DIR_REPLY: u32 = 1 << 20;
+/// Bytes of a file handle: entry id + MAC.
+const FH_LEN: usize = 16;
+/// Content locations of recently read files kept resolved (per server).
+const LOC_CACHE: usize = 64;
+/// ` (n)` suffixes tried for a colliding name before falling back to the entry id.
+const MAX_SUFFIX_TRIES: u64 = 4096;
+/// Longest name served (bytes).
+const NAME_MAX: usize = 255;
 
 // NFSv3 status codes (RFC 1813).
 const NFS3_OK: u32 = 0;
@@ -98,6 +130,12 @@ pub struct MountOptions {
     pub owner: Option<(u32, u32)>,
     /// Concurrent client connections served at most.
     pub max_connections: usize,
+    /// With an [`owner`](Self::owner) restriction, refuse connections whose source
+    /// port is not reserved (below 1024) on Unix. The kernel NFS client always uses a
+    /// reserved port (`resvport`); an unprivileged process cannot bind one on Linux, so
+    /// it cannot impersonate another user with a forged `AUTH_SYS` credential. Default
+    /// `true`; only tests without privileges turn it off.
+    pub require_reserved_port: bool,
 }
 
 impl Default for MountOptions {
@@ -107,6 +145,7 @@ impl Default for MountOptions {
             export_path: "/".into(),
             owner: None,
             max_connections: 32,
+            require_reserved_port: true,
         }
     }
 }
@@ -202,8 +241,14 @@ impl Drop for MountHandle {
 
 impl MountServer {
     /// Starts serving `ctx` read-only on a loopback TCP port. See the
-    /// [module documentation](self).
+    /// [module documentation](self). Fails on platforms whose NFS client cannot mount
+    /// it (anything but macOS and Linux).
     pub fn start(ctx: RecoveryContext, opts: MountOptions) -> Result<MountHandle> {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            return Err(EngineError::Unsupported(
+                "the read-only mount is available on macOS and Linux only".into(),
+            ));
+        }
         if !opts.bind.ip().is_loopback() {
             return Err(EngineError::InvalidArgument(format!(
                 "the mount server only listens on loopback addresses, not {}",
@@ -218,6 +263,8 @@ impl MountServer {
             .unwrap_or(0);
         let total_entries = ctx.session().get_stats()?.total_entries;
         let target_bytes = ctx.target().spec.len_bytes;
+        let root_alias = root_alias(&ctx)?;
+        let reader = ctx.content_reader();
         let listener = TcpListener::bind(opts.bind)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -239,9 +286,14 @@ impl MountServer {
                 ctx,
                 cache: HashMap::new(),
                 cached_entries: 0,
+                root_alias,
             }),
+            reader,
+            locs: Mutex::new(LocCache::default()),
+            secret: crate::util::random_bytes::<32>(),
             export_path: export_path.clone(),
             owner: opts.owner,
+            require_reserved_port: opts.require_reserved_port && opts.owner.is_some(),
             fsid,
             default_time,
             total_entries,
@@ -262,6 +314,26 @@ impl MountServer {
             acceptor: Some(acceptor),
         })
     }
+}
+
+/// The session id of the volume root folder when it is the scan's only top-level
+/// entry (named `/` or empty): its children are then served at the mount root.
+fn root_alias(ctx: &RecoveryContext) -> Result<Option<u64>> {
+    let page = ctx.session().query_entries(&SessionFilter {
+        roots_only: true,
+        limit: 2,
+        ..SessionFilter::default()
+    })?;
+    if page.total != 1 {
+        return Ok(None);
+    }
+    Ok(page
+        .entries
+        .first()
+        .filter(|e| e.kind == EntryKind::Directory)
+        .filter(|e| e.name.is_empty() || e.name.chars().all(|c| c == '/'))
+        .and_then(|e| u64::try_from(e.id).ok())
+        .filter(|&id| id > 0))
 }
 
 fn normalize_export(p: &str) -> String {
@@ -289,7 +361,7 @@ pub fn mount_command(addr: SocketAddr, export: &str, mountpoint: &Path) -> Resul
             "/sbin/mount_nfs".into(),
             "-o".into(),
             format!(
-                "rdonly,nolocks,vers=3,tcp,soft,intr,timeo=10,retrans=3,\
+                "rdonly,nolocks,vers=3,tcp,resvport,soft,intr,timeo=10,retrans=3,\
                  rsize={RTPREF},port={port},mountport={port}"
             ),
             remote,
@@ -402,18 +474,121 @@ struct Backend {
     ctx: RecoveryContext,
     cache: HashMap<u64, Arc<Listing>>,
     cached_entries: usize,
+    /// The volume root folder served as the mount root (see [`root_alias`]).
+    root_alias: Option<u64>,
+}
+
+/// Resolved content locations of the files read most recently (bounded LRU), so
+/// streaming a large file does not look its location up in SQLite for every READ.
+#[derive(Debug, Default)]
+struct LocCache {
+    entries: VecDeque<(u64, Arc<ContentLocation>)>,
+}
+
+impl LocCache {
+    fn get(&mut self, id: u64) -> Option<Arc<ContentLocation>> {
+        let pos = self.entries.iter().position(|(i, _)| *i == id)?;
+        let hit = self.entries.remove(pos)?;
+        let loc = Arc::clone(&hit.1);
+        self.entries.push_front(hit);
+        Some(loc)
+    }
+
+    fn put(&mut self, id: u64, loc: Arc<ContentLocation>) {
+        self.entries.retain(|(i, _)| *i != id);
+        self.entries.push_front((id, loc));
+        self.entries.truncate(LOC_CACHE);
+    }
 }
 
 struct Shared {
     backend: Mutex<Backend>,
+    /// Reads content without the backend lock.
+    reader: ContentReader,
+    locs: Mutex<LocCache>,
+    /// Key of the file handle MACs (random per server).
+    secret: [u8; 32],
     export_path: String,
     owner: Option<(u32, u32)>,
+    require_reserved_port: bool,
     fsid: u64,
     default_time: i64,
     total_entries: u64,
     target_bytes: u64,
     verifier: [u8; 8],
     stats: Arc<MountStats>,
+}
+
+impl Shared {
+    fn mac(&self, id: u64) -> [u8; 8] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"bib-nfs-fh-v1");
+        h.update(self.secret);
+        h.update(id.to_be_bytes());
+        let d = h.finalize();
+        let mut out = [0u8; 8];
+        out.copy_from_slice(d.get(..8).unwrap_or(&[0u8; 8]));
+        out
+    }
+
+    /// The opaque handle of node `id`.
+    fn handle(&self, id: u64) -> [u8; FH_LEN] {
+        let mut fh = [0u8; FH_LEN];
+        let (head, tail) = fh.split_at_mut(8);
+        head.copy_from_slice(&id.to_be_bytes());
+        tail.copy_from_slice(&self.mac(id));
+        fh
+    }
+
+    /// The node id of handle `fh`: `Err(BADHANDLE)` for a malformed handle,
+    /// `Err(STALE)` for one this server did not issue.
+    fn decode_handle(&self, fh: &[u8]) -> std::result::Result<u64, u32> {
+        if fh.len() != FH_LEN {
+            return Err(NFS3ERR_BADHANDLE);
+        }
+        let (head, tail) = fh.split_at(8);
+        let id = u64::from_be_bytes(<[u8; 8]>::try_from(head).map_err(|_| NFS3ERR_BADHANDLE)?);
+        if crate::util::ct_eq(tail, &self.mac(id)) {
+            Ok(id)
+        } else {
+            Err(NFS3ERR_STALE)
+        }
+    }
+
+    /// The content location of file `id`, from the LRU or looked up (briefly holding
+    /// the backend lock).
+    fn location(&self, id: u64) -> Option<Arc<ContentLocation>> {
+        if let Some(loc) = lock(&self.locs).get(id) {
+            return Some(loc);
+        }
+        let loc = Arc::new(lock(&self.backend).location(id).ok()?);
+        lock(&self.locs).put(id, Arc::clone(&loc));
+        Some(loc)
+    }
+}
+
+/// Removes trailing bytes so that `s` is at most `max` bytes, on a char boundary.
+fn truncate_bytes(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut cut = max;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+}
+
+/// A short extension of `name` (`.ext`, at most 16 bytes after the dot) worth keeping
+/// when the name must be shortened, and the stem before it.
+fn split_ext(name: &str) -> (&str, &str) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 => {
+            let dot = stem.len();
+            (stem, name.get(dot..).unwrap_or_default())
+        }
+        _ => (name, ""),
+    }
 }
 
 /// An NFS-safe single name component.
@@ -425,28 +600,53 @@ fn safe_name(name: &str) -> String {
     if s.is_empty() || s == "." || s == ".." {
         s = "_".into();
     }
-    if s.len() > 255 {
-        let ext = s
-            .rsplit_once('.')
-            .map(|(_, e)| e)
-            .filter(|e| !e.is_empty() && e.len() <= 16)
-            .map(|e| format!(".{e}"))
-            .unwrap_or_default();
-        let mut cut = 255 - ext.len();
-        while !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-        s.push_str(&ext);
+    if s.len() > NAME_MAX {
+        s = with_suffix(&s, "");
     }
     s
 }
 
+/// `name` with `suffix` inserted before its extension, the stem shortened first so the
+/// result fits in [`NAME_MAX`] bytes with the suffix and extension intact.
+fn with_suffix(name: &str, suffix: &str) -> String {
+    let (stem, ext) = split_ext(name);
+    let room = NAME_MAX.saturating_sub(ext.len() + suffix.len());
+    let mut out = stem.to_string();
+    truncate_bytes(&mut out, room);
+    out.push_str(suffix);
+    out.push_str(ext);
+    // Only possible with an absurdly long suffix: keep the bound regardless.
+    truncate_bytes(&mut out, NAME_MAX);
+    out
+}
+
+/// `name` numbered ` (n)` (before the extension), always within [`NAME_MAX`] bytes.
 fn numbered(name: &str, n: u64) -> String {
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
-        _ => format!("{name} ({n})"),
+    with_suffix(name, &format!(" ({n})"))
+}
+
+/// A sibling name not in `taken`, derived from `base`: `base` itself, then ` (n)`
+/// suffixes from `next` on, then (after [`MAX_SUFFIX_TRIES`]) a suffix built from the
+/// entry id. Always terminates; `None` only if even those are taken.
+fn unique_name(
+    base: &str,
+    next: &mut u64,
+    id: i64,
+    taken: &HashMap<String, usize>,
+) -> Option<String> {
+    if !taken.contains_key(base) {
+        return Some(base.to_string());
     }
+    for _ in 0..MAX_SUFFIX_TRIES {
+        let cand = numbered(base, *next);
+        *next = next.saturating_add(1);
+        if !taken.contains_key(&cand) {
+            return Some(cand);
+        }
+    }
+    (0..16u32)
+        .map(|k| with_suffix(base, &format!(" (#{id}-{k})")))
+        .find(|c| !taken.contains_key(c))
 }
 
 fn node_of(e: &SessionEntry, parent: u64, name: String) -> Option<Node> {
@@ -481,9 +681,18 @@ impl Backend {
         }
     }
 
+    /// The served id of session folder `id` (the aliased volume root is the root).
+    fn served(&self, id: u64) -> u64 {
+        if Some(id) == self.root_alias {
+            0
+        } else {
+            id
+        }
+    }
+
     /// The node behind a handle id (`Ok(None)`: stale or not served).
     fn node(&self, id: u64) -> Result<Option<Node>> {
-        if id == 0 {
+        if id == 0 || Some(id) == self.root_alias {
             return Ok(Some(self.root()));
         }
         let Ok(eid) = i64::try_from(id) else {
@@ -492,8 +701,17 @@ impl Backend {
         let Some(e) = self.ctx.session().get_entry(eid)? else {
             return Ok(None);
         };
-        let parent = e.parent_id.and_then(|p| u64::try_from(p).ok()).unwrap_or(0);
+        let parent = e
+            .parent_id
+            .and_then(|p| u64::try_from(p).ok())
+            .map_or(0, |p| self.served(p));
         Ok(node_of(&e, parent, e.name.clone()))
+    }
+
+    /// The resolved content location of file `id`.
+    fn location(&self, id: u64) -> Result<ContentLocation> {
+        let eid = i64::try_from(id).map_err(|_| EngineError::NotFound(format!("entry {id}")))?;
+        self.ctx.session().content_location(eid)
     }
 
     /// The (cached) listing of folder `id`.
@@ -502,49 +720,48 @@ impl Backend {
             return Ok(Arc::clone(l));
         }
         let session = self.ctx.session();
-        let raw: Vec<SessionEntry> = if id == 0 {
-            let mut out = Vec::new();
-            let mut filter = SessionFilter {
-                roots_only: true,
-                limit: crate::session::MAX_PAGE,
-                ..SessionFilter::default()
-            };
-            loop {
-                let page = session.query_entries(&filter)?;
-                let n = page.entries.len() as u64;
-                out.extend(page.entries);
-                filter.offset += n;
-                if n == 0 || filter.offset >= page.total || out.len() >= MAX_DIR_ENTRIES {
-                    break;
+        let source_id = if id == 0 { self.root_alias } else { Some(id) };
+        let raw: Vec<SessionEntry> = match source_id {
+            None => {
+                let mut out = Vec::new();
+                let mut filter = SessionFilter {
+                    roots_only: true,
+                    limit: crate::session::MAX_PAGE,
+                    ..SessionFilter::default()
+                };
+                loop {
+                    let page = session.query_entries(&filter)?;
+                    let n = page.entries.len() as u64;
+                    out.extend(page.entries);
+                    filter.offset += n;
+                    if n == 0 || filter.offset >= page.total || out.len() >= MAX_DIR_ENTRIES {
+                        break;
+                    }
                 }
+                out
             }
-            out
-        } else {
-            let eid =
-                i64::try_from(id).map_err(|_| EngineError::NotFound(format!("folder {id}")))?;
-            session.children(eid)?
+            Some(dir) => {
+                let eid = i64::try_from(dir)
+                    .map_err(|_| EngineError::NotFound(format!("folder {dir}")))?;
+                session.children(eid)?
+            }
         };
         let mut entries = Vec::with_capacity(raw.len().min(MAX_DIR_ENTRIES));
         let mut by_name: HashMap<String, usize> = HashMap::with_capacity(raw.len());
         let mut next_suffix: HashMap<String, u64> = HashMap::new();
         for e in raw.iter().take(MAX_DIR_ENTRIES) {
-            // A folder listing itself (corrupt metadata) would loop clients.
-            if u64::try_from(e.id).ok() == Some(id) {
+            let eid = u64::try_from(e.id).ok();
+            // A folder listing itself or the root (corrupt metadata) would loop clients.
+            if eid == Some(id) || eid == source_id || (eid.is_some() && eid == self.root_alias) {
                 continue;
             }
             let base = safe_name(&e.name);
-            let mut name = base.clone();
-            if by_name.contains_key(&name) {
-                let mut n = next_suffix.get(&base).copied().unwrap_or(1);
-                loop {
-                    let cand = safe_name(&numbered(&base, n));
-                    n += 1;
-                    if !by_name.contains_key(&cand) {
-                        name = cand;
-                        break;
-                    }
-                }
-                next_suffix.insert(base, n);
+            let mut next = next_suffix.get(&base).copied().unwrap_or(1);
+            let Some(name) = unique_name(&base, &mut next, e.id, &by_name) else {
+                continue;
+            };
+            if name != base {
+                next_suffix.insert(base, next);
             }
             if let Some(node) = node_of(e, id, name.clone()) {
                 by_name.insert(name, entries.len());
@@ -659,8 +876,17 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: Arc<AtomicBool>
         match listener.accept() {
             Ok((stream, peer)) => {
                 workers.retain(|w| !w.is_finished());
-                if !peer.ip().is_loopback() || active.load(Ordering::Relaxed) >= max {
+                if !peer.ip().is_loopback()
+                    || !port_allowed(&shared, peer)
+                    || active.load(Ordering::Relaxed) >= max
+                {
                     drop(stream);
+                    continue;
+                }
+                // macOS (BSD) hands out accepted sockets with the listener's
+                // O_NONBLOCK; the connection loop relies on blocking reads with a
+                // timeout.
+                if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
                 let shared = Arc::clone(&shared);
@@ -690,11 +916,28 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: Arc<AtomicBool>
     }
 }
 
-/// Reads exactly `buf.len()` bytes; `Ok(false)` on end of stream or stop.
-fn read_full(s: &mut TcpStream, buf: &mut [u8], stop: &AtomicBool) -> std::io::Result<bool> {
+/// With an owner restriction (Unix), only reserved source ports may connect.
+fn port_allowed(shared: &Shared, peer: SocketAddr) -> bool {
+    !(cfg!(unix) && shared.require_reserved_port && peer.port() >= 1024)
+}
+
+/// Reads exactly `buf.len()` bytes; `Ok(false)` at end of stream, stop or timeout.
+/// `idle` is the time allowed before the first byte arrives, after which
+/// [`STALL_TIMEOUT`] applies between bytes.
+fn read_full(
+    s: &mut TcpStream,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    idle: Duration,
+) -> std::io::Result<bool> {
     let mut done = 0usize;
+    let mut last = Instant::now();
     while done < buf.len() {
         if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let limit = if done == 0 { idle } else { STALL_TIMEOUT };
+        if last.elapsed() >= limit {
             return Ok(false);
         }
         let Some(dst) = buf.get_mut(done..) else {
@@ -702,7 +945,10 @@ fn read_full(s: &mut TcpStream, buf: &mut [u8], stop: &AtomicBool) -> std::io::R
         };
         match s.read(dst) {
             Ok(0) => return Ok(false),
-            Ok(n) => done += n,
+            Ok(n) => {
+                done += n;
+                last = Instant::now();
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -716,16 +962,29 @@ fn read_full(s: &mut TcpStream, buf: &mut [u8], stop: &AtomicBool) -> std::io::R
     Ok(true)
 }
 
-/// One RPC record (all fragments); `Ok(None)` at end of stream or stop.
+/// One RPC record (all fragments); `Ok(None)` at end of stream, stop or timeout.
 fn read_record(s: &mut TcpStream, stop: &AtomicBool) -> std::io::Result<Option<Vec<u8>>> {
     let mut rec = Vec::new();
+    let mut empty = 0u32;
+    let mut first = true;
     loop {
         let mut hdr = [0u8; 4];
-        if !read_full(s, &mut hdr, stop)? {
+        let idle = if first { IDLE_TIMEOUT } else { STALL_TIMEOUT };
+        first = false;
+        if !read_full(s, &mut hdr, stop, idle)? {
             return Ok(None);
         }
         let h = u32::from_be_bytes(hdr);
         let len = usize::try_from(h & 0x7FFF_FFFF).unwrap_or(usize::MAX);
+        let last = h & 0x8000_0000 != 0;
+        if len == 0 && !last {
+            empty += 1;
+            if empty > MAX_EMPTY_FRAGMENTS {
+                return Err(std::io::Error::other("too many empty RPC fragments"));
+            }
+            continue;
+        }
+        empty = 0;
         let start = rec.len();
         if start.saturating_add(len) > MAX_RECORD {
             return Err(std::io::Error::other("RPC record too large"));
@@ -734,10 +993,10 @@ fn read_record(s: &mut TcpStream, stop: &AtomicBool) -> std::io::Result<Option<V
         let Some(dst) = rec.get_mut(start..) else {
             return Ok(None);
         };
-        if !read_full(s, dst, stop)? {
+        if !read_full(s, dst, stop, STALL_TIMEOUT)? {
             return Ok(None);
         }
-        if h & 0x8000_0000 != 0 {
+        if last {
             return Ok(Some(rec));
         }
     }
@@ -745,14 +1004,21 @@ fn read_record(s: &mut TcpStream, stop: &AtomicBool) -> std::io::Result<Option<V
 
 fn serve_connection(mut s: TcpStream, shared: &Shared, stop: &AtomicBool) {
     let _ = s.set_read_timeout(Some(POLL));
+    let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
     let _ = s.set_nodelay(true);
     while let Ok(Some(rec)) = read_record(&mut s, stop) {
         let Some(reply) = handle_call(shared, &rec) else {
             break;
         };
         shared.stats.calls.fetch_add(1, Ordering::Relaxed);
+        // Replies are bounded well below the 31-bit record-marking limit.
+        let Ok(len) = u32::try_from(reply.len()) else {
+            break;
+        };
+        if len > 0x7FFF_FFFF {
+            break;
+        }
         let mut out = Vec::with_capacity(reply.len() + 4);
-        let len = u32::try_from(reply.len()).unwrap_or(0x7FFF_FFFF) & 0x7FFF_FFFF;
         out.extend_from_slice(&(0x8000_0000 | len).to_be_bytes());
         out.extend_from_slice(&reply);
         if s.write_all(&out).is_err() {
@@ -850,7 +1116,7 @@ fn mount_proc(shared: &Shared, proc_: u32, args: &[u8], _caller: Caller) -> Opti
             let p = normalize_export(&path);
             if p == "/" || p == shared.export_path {
                 w.u32(MNT3_OK);
-                w.opaque(&0u64.to_be_bytes());
+                w.opaque(&shared.handle(0));
                 w.u32(1); // one flavor
                 w.u32(1); // AUTH_SYS
             } else {
@@ -947,13 +1213,10 @@ impl Shared {
     }
 }
 
-/// A file handle: exactly 8 bytes.
-fn read_fh(r: &mut XdrReader<'_>) -> Option<std::result::Result<u64, u32>> {
+/// A file handle (see [`Shared::decode_handle`]).
+fn read_fh(shared: &Shared, r: &mut XdrReader<'_>) -> Option<std::result::Result<u64, u32>> {
     let fh = r.opaque(64)?;
-    Some(match <[u8; 8]>::try_from(fh) {
-        Ok(b) => Ok(u64::from_be_bytes(b)),
-        Err(_) => Err(NFS3ERR_BADHANDLE),
-    })
+    Some(shared.decode_handle(fh))
 }
 
 fn empty_wcc(w: &mut XdrWriter) {
@@ -990,7 +1253,7 @@ fn nfs_proc(shared: &Shared, proc_: u32, args: &[u8], caller: Caller) -> Option<
         1 | 3..=6 | 16..=20 => {}
         _ => return None,
     }
-    let fh = read_fh(&mut r)?;
+    let fh = read_fh(shared, &mut r)?;
     let id = match fh {
         Ok(id) => id,
         Err(code) => {
@@ -1023,6 +1286,10 @@ fn nfs_proc(shared: &Shared, proc_: u32, args: &[u8], caller: Caller) -> Option<
     match proc_ {
         1 => {
             // GETATTR
+            if denied {
+                w.u32(NFS3ERR_ACCES);
+                return Some(w);
+            }
             w.u32(NFS3_OK);
             shared.put_fattr(&mut w, &node, caller);
         }
@@ -1063,7 +1330,7 @@ fn nfs_proc(shared: &Shared, proc_: u32, args: &[u8], caller: Caller) -> Option<
             match found {
                 Some(obj) => {
                     w.u32(NFS3_OK);
-                    w.opaque(&obj.id.to_be_bytes());
+                    w.opaque(&shared.handle(obj.id));
                     shared.post_op_attr(&mut w, Some(&obj), caller);
                     shared.post_op_attr(&mut w, Some(&node), caller);
                 }
@@ -1107,28 +1374,36 @@ fn nfs_proc(shared: &Shared, proc_: u32, args: &[u8], caller: Caller) -> Option<
                 shared.post_op_attr(&mut w, Some(&node), caller);
                 return Some(w);
             }
+            drop(be);
             let want = node.size.saturating_sub(offset).min(u64::from(count));
             let mut data = vec![0u8; usize::try_from(want).unwrap_or(0)];
             let mut done = 0usize;
-            let eid = i64::try_from(node.id).unwrap_or(0);
             let mut failed = false;
-            while done < data.len() {
-                let Some(dst) = data.get_mut(done..) else {
-                    break;
-                };
-                match be
-                    .ctx
-                    .read_entry_into(eid, offset.saturating_add(done as u64), dst)
-                {
-                    Ok(0) => break,
-                    Ok(n) => done += n,
-                    Err(_) => {
-                        failed = true;
-                        break;
+            if !data.is_empty() {
+                match shared.location(node.id) {
+                    Some(loc) => {
+                        // The disk I/O runs without any server lock held.
+                        while done < data.len() {
+                            let Some(dst) = data.get_mut(done..) else {
+                                break;
+                            };
+                            match shared.reader.read_location(
+                                &loc,
+                                offset.saturating_add(done as u64),
+                                dst,
+                            ) {
+                                Ok(0) => break,
+                                Ok(n) => done += n,
+                                Err(_) => {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
+                    None => failed = true,
                 }
             }
-            drop(be);
             if failed && done == 0 {
                 w.u32(NFS3ERR_IO);
                 shared.post_op_attr(&mut w, Some(&node), caller);
@@ -1153,9 +1428,9 @@ fn nfs_proc(shared: &Shared, proc_: u32, args: &[u8], caller: Caller) -> Option<
             let verf = r.fixed(8)?;
             let (dircount, maxcount) = if plus {
                 let d = r.u32()?;
-                (d, r.u32()?)
+                (d.min(MAX_DIR_REPLY), r.u32()?.min(MAX_DIR_REPLY))
             } else {
-                let c = r.u32()?;
+                let c = r.u32()?.min(MAX_DIR_REPLY);
                 (c, c)
             };
             if node.kind != NodeKind::Dir {
@@ -1220,7 +1495,7 @@ fn nfs_proc(shared: &Shared, proc_: u32, args: &[u8], caller: Caller) -> Option<
                 };
                 let base = 4 + 8 + opaque_len(name.len()) + 8;
                 let need = if plus {
-                    base + 4 + 84 + 4 + opaque_len(8)
+                    base + 4 + 84 + 4 + opaque_len(FH_LEN)
                 } else {
                     base
                 };
@@ -1236,7 +1511,7 @@ fn nfs_proc(shared: &Shared, proc_: u32, args: &[u8], caller: Caller) -> Option<
                 if plus {
                     shared.post_op_attr(&mut w, Some(entry), caller);
                     w.bool(true);
-                    w.opaque(&entry.id.to_be_bytes());
+                    w.opaque(&shared.handle(entry.id));
                 }
                 emitted += 1;
                 pos += 1;
@@ -1378,22 +1653,22 @@ mod tests {
             body
         }
 
-        fn mnt(&mut self) -> u64 {
+        fn mnt(&mut self) -> Vec<u8> {
             let mut a = XdrWriter::default();
             a.opaque(b"/");
             let (stat, body) = self.call(MOUNT_PROGRAM, 3, 1, &a.buf);
             assert_eq!(stat, 0);
             let mut r = XdrReader::new(&body);
             assert_eq!(r.u32(), Some(MNT3_OK));
-            let fh = r.opaque(64).unwrap();
+            let fh = r.opaque(64).unwrap().to_vec();
             assert_eq!(r.u32(), Some(1));
             assert_eq!(r.u32(), Some(1));
-            u64::from_be_bytes(fh.try_into().unwrap())
+            fh
         }
 
-        fn lookup(&mut self, dir: u64, name: &str) -> std::result::Result<(u64, Fattr), u32> {
+        fn lookup(&mut self, dir: &[u8], name: &str) -> std::result::Result<(Vec<u8>, Fattr), u32> {
             let mut a = XdrWriter::default();
-            a.opaque(&dir.to_be_bytes());
+            a.opaque(dir);
             a.opaque(name.as_bytes());
             let body = self.nfs(3, &a.buf);
             let mut r = XdrReader::new(&body);
@@ -1401,24 +1676,24 @@ mod tests {
             if status != NFS3_OK {
                 return Err(status);
             }
-            let fh = u64::from_be_bytes(r.opaque(64).unwrap().try_into().unwrap());
+            let fh = r.opaque(64).unwrap().to_vec();
             assert_eq!(r.u32(), Some(1));
             let attr = Fattr::read(&mut r);
             Ok((fh, attr))
         }
 
-        fn getattr(&mut self, fh: u64) -> Fattr {
+        fn getattr(&mut self, fh: &[u8]) -> Fattr {
             let mut a = XdrWriter::default();
-            a.opaque(&fh.to_be_bytes());
+            a.opaque(fh);
             let body = self.nfs(1, &a.buf);
             let mut r = XdrReader::new(&body);
             assert_eq!(r.u32(), Some(NFS3_OK));
             Fattr::read(&mut r)
         }
 
-        fn read(&mut self, fh: u64, offset: u64, count: u32) -> (Vec<u8>, bool) {
+        fn read(&mut self, fh: &[u8], offset: u64, count: u32) -> (Vec<u8>, bool) {
             let mut a = XdrWriter::default();
-            a.opaque(&fh.to_be_bytes());
+            a.opaque(fh);
             a.u64(offset);
             a.u32(count);
             let body = self.nfs(6, &a.buf);
@@ -1433,7 +1708,7 @@ mod tests {
             (data, eof)
         }
 
-        fn read_all(&mut self, fh: u64, size: u64) -> Vec<u8> {
+        fn read_all(&mut self, fh: &[u8], size: u64) -> Vec<u8> {
             let mut out = Vec::new();
             loop {
                 let (d, eof) = self.read(fh, out.len() as u64, 7000);
@@ -1447,13 +1722,13 @@ mod tests {
         }
 
         /// READDIRPLUS through every page: (name, fileid, handle, attr).
-        fn readdirplus(&mut self, dir: u64, maxcount: u32) -> Vec<(String, u64, u64, Fattr)> {
+        fn readdirplus(&mut self, dir: &[u8], maxcount: u32) -> Vec<(String, u64, Vec<u8>, Fattr)> {
             let mut out = Vec::new();
             let mut cookie = 0u64;
             let mut verf = [0u8; 8];
             loop {
                 let mut a = XdrWriter::default();
-                a.opaque(&dir.to_be_bytes());
+                a.opaque(dir);
                 a.u64(cookie);
                 a.fixed(&verf);
                 a.u32(maxcount);
@@ -1471,7 +1746,7 @@ mod tests {
                     assert_eq!(r.u32(), Some(1));
                     let attr = Fattr::read(&mut r);
                     assert_eq!(r.u32(), Some(1));
-                    let fh = u64::from_be_bytes(r.opaque(64).unwrap().try_into().unwrap());
+                    let fh = r.opaque(64).unwrap().to_vec();
                     out.push((name, fileid, fh, attr));
                 }
                 if r.u32() == Some(1) {
@@ -1566,34 +1841,35 @@ mod tests {
         assert_eq!(r.opaque(1024), Some(&b"/"[..]));
 
         let root = c.mnt();
-        assert_eq!(root, 0);
-        let ra = c.getattr(root);
+        assert_eq!(root.len(), FH_LEN);
+        assert_eq!(&root[..8], &0u64.to_be_bytes());
+        let ra = c.getattr(&root);
         assert_eq!(ra.ftype, 2);
         assert_eq!(ra.mode, 0o555);
         assert_eq!(ra.uid, 501);
 
         // Walk to a known file component by component.
-        let (vol, va) = c.lookup(root, &f.volume_name).unwrap();
+        let (vol, va) = c.lookup(&root, &f.volume_name).unwrap();
         assert_eq!(va.ftype, 2);
-        let (docs, _) = c.lookup(vol, "Documents").unwrap();
+        let (docs, _) = c.lookup(&vol, "Documents").unwrap();
         let want = f.files.get("Documents/readme.txt").expect("fixture file");
-        let (fh, fa) = c.lookup(docs, "readme.txt").unwrap();
+        let (fh, fa) = c.lookup(&docs, "readme.txt").unwrap();
         assert_eq!(fa.ftype, 1);
         assert_eq!(fa.mode, 0o444);
         assert_eq!(fa.size, want.len() as u64);
         assert!(fa.fileid > 1);
         assert!(fa.mtime > 0);
-        assert_eq!(c.getattr(fh).size, want.len() as u64);
-        assert_eq!(&c.read_all(fh, fa.size), want);
+        assert_eq!(c.getattr(&fh).size, want.len() as u64);
+        assert_eq!(&c.read_all(&fh, fa.size), want);
         // Reads past the end are empty with eof set.
-        let (d, eof) = c.read(fh, fa.size + 10, 100);
+        let (d, eof) = c.read(&fh, fa.size + 10, 100);
         assert!(d.is_empty() && eof);
-        assert_eq!(c.lookup(docs, "no-such-file").unwrap_err(), NFS3ERR_NOENT);
-        assert_eq!(c.lookup(fh, "x").unwrap_err(), NFS3ERR_NOTDIR);
-        assert_eq!(c.lookup(docs, "..").unwrap().0, vol);
+        assert_eq!(c.lookup(&docs, "no-such-file").unwrap_err(), NFS3ERR_NOENT);
+        assert_eq!(c.lookup(&fh, "x").unwrap_err(), NFS3ERR_NOTDIR);
+        assert_eq!(c.lookup(&docs, "..").unwrap().0, vol);
 
         // READDIRPLUS (small pages force several round trips) matches the session.
-        let listed = c.readdirplus(docs, 600);
+        let listed = c.readdirplus(&docs, 600);
         let names: Vec<&str> = listed.iter().map(|(n, ..)| n.as_str()).collect();
         assert_eq!(names[0], ".");
         assert_eq!(names[1], "..");
@@ -1606,32 +1882,32 @@ mod tests {
         let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
         assert_eq!(unique.len(), names.len());
         for (name, fileid, child, attr) in &listed[2..] {
-            let (looked, la) = c.lookup(docs, name).unwrap();
-            assert_eq!(looked, *child, "{name}");
+            let (looked, la) = c.lookup(&docs, name).unwrap();
+            assert_eq!(&looked, child, "{name}");
             assert_eq!(la.fileid, *fileid, "{name}");
             if attr.ftype == 1 {
                 if let Some(bytes) = f.files.get(&format!("Documents/{name}")) {
-                    assert_eq!(&c.read_all(*child, attr.size), bytes, "{name}");
+                    assert_eq!(&c.read_all(child, attr.size), bytes, "{name}");
                 }
             }
         }
 
         // Writes are refused as a read-only filesystem.
         let mut a = XdrWriter::default();
-        a.opaque(&docs.to_be_bytes());
+        a.opaque(&docs);
         a.opaque(b"new.txt");
         a.u32(0); // UNCHECKED
         a.buf.extend([0u8; 24]); // empty sattr3
         let body = c.nfs(8, &a.buf);
         assert_eq!(&body[..4], &NFS3ERR_ROFS.to_be_bytes());
         let mut a = XdrWriter::default();
-        a.opaque(&docs.to_be_bytes());
+        a.opaque(&docs);
         a.opaque(b"readme.txt");
         let body = c.nfs(12, &a.buf);
         assert_eq!(&body[..4], &NFS3ERR_ROFS.to_be_bytes());
         assert_eq!(body.len(), 12);
         // The file is untouched.
-        assert_eq!(c.lookup(docs, "readme.txt").unwrap().0, fh);
+        assert_eq!(c.lookup(&docs, "readme.txt").unwrap().0, fh);
         assert!(h.stats().rofs_refusals.load(Ordering::Relaxed) >= 2);
 
         // Bad and stale handles.
@@ -1639,19 +1915,31 @@ mod tests {
         a.opaque(&[1, 2, 3]);
         let body = c.nfs(1, &a.buf);
         assert_eq!(&body[..4], &NFS3ERR_BADHANDLE.to_be_bytes());
+        // A bare entry id (the old 8-byte format) is malformed...
         let mut a = XdrWriter::default();
         a.opaque(&(1u64 << 40).to_be_bytes());
         let body = c.nfs(1, &a.buf);
+        assert_eq!(&body[..4], &NFS3ERR_BADHANDLE.to_be_bytes());
+        // ...and a guessed or tampered 16-byte handle fails its MAC.
+        let mut forged = fh.clone();
+        forged[7] ^= 1;
+        let mut a = XdrWriter::default();
+        a.opaque(&forged);
+        let body = c.nfs(1, &a.buf);
+        assert_eq!(&body[..4], &NFS3ERR_STALE.to_be_bytes());
+        let mut a = XdrWriter::default();
+        a.opaque(&[0u8; FH_LEN]);
+        let body = c.nfs(6, &a.buf[..]);
         assert_eq!(&body[..4], &NFS3ERR_STALE.to_be_bytes());
 
         // FSINFO / FSSTAT / PATHCONF / ACCESS answer.
         for p in [18, 19, 20] {
             let mut a = XdrWriter::default();
-            a.opaque(&root.to_be_bytes());
+            a.opaque(&root);
             assert_eq!(&c.nfs(p, &a.buf)[..4], &[0, 0, 0, 0]);
         }
         let mut a = XdrWriter::default();
-        a.opaque(&fh.to_be_bytes());
+        a.opaque(&fh);
         a.u32(0x3F);
         let body = c.nfs(4, &a.buf);
         let mut r = XdrReader::new(&body);
@@ -1733,6 +2021,8 @@ mod tests {
             ctx,
             MountOptions {
                 owner: Some((501, 20)),
+                // The test client cannot bind a reserved port.
+                require_reserved_port: false,
                 ..MountOptions::default()
             },
         )
@@ -1742,41 +2032,45 @@ mod tests {
         // Find the folder holding the carved files.
         let mut dir = root;
         loop {
-            let l = c.readdirplus(dir, 8192);
+            let l = c.readdirplus(&dir, 8192);
             let sub = l.iter().skip(2).find(|(_, _, _, a)| a.ftype == 2);
             match sub {
-                Some((_, _, fh, _)) => dir = *fh,
+                Some((_, _, fh, _)) => dir = fh.clone(),
                 None => break,
             }
         }
-        let listed = c.readdirplus(dir, 8192);
+        let listed = c.readdirplus(&dir, 8192);
         let mut names: Vec<&str> = listed.iter().skip(2).map(|(n, ..)| n.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, vec!["same (1).jpg", "same.jpg", "we_ird.jpg"]);
-        let (a, aa) = c.lookup(dir, "same.jpg").unwrap();
-        let (b, _) = c.lookup(dir, "same (1).jpg").unwrap();
+        let (a, aa) = c.lookup(&dir, "same.jpg").unwrap();
+        let (b, _) = c.lookup(&dir, "same (1).jpg").unwrap();
         assert_ne!(a, b);
         assert_eq!(aa.mode, 0o400);
         assert_eq!(aa.uid, 501);
-        let ca = c.read_all(a, 4096);
-        let cb = c.read_all(b, 4096);
+        let ca = c.read_all(&a, 4096);
+        let cb = c.read_all(&b, 4096);
         assert!(ca.iter().all(|&x| x == ca[0]) && cb.iter().all(|&x| x == cb[0]));
         assert_ne!(ca[0], cb[0]);
         // Another user is refused.
         c.uid = 777;
-        assert_eq!(c.lookup(dir, "same.jpg").unwrap_err(), NFS3ERR_ACCES);
+        assert_eq!(c.lookup(&dir, "same.jpg").unwrap_err(), NFS3ERR_ACCES);
+        // GETATTR is refused too.
+        let mut g = XdrWriter::default();
+        g.opaque(&a);
+        assert_eq!(&c.nfs(1, &g.buf)[..4], &NFS3ERR_ACCES.to_be_bytes());
         let mut a2 = XdrWriter::default();
-        a2.opaque(&a.to_be_bytes());
+        a2.opaque(&a);
         a2.u64(0);
         a2.u32(10);
         assert_eq!(&c.nfs(6, &a2.buf)[..4], &NFS3ERR_ACCES.to_be_bytes());
         // Root is allowed.
         c.uid = 0;
-        assert!(c.lookup(dir, "same.jpg").is_ok());
+        assert!(c.lookup(&dir, "same.jpg").is_ok());
 
         // TOOSMALL when not even one entry fits.
         let mut a3 = XdrWriter::default();
-        a3.opaque(&dir.to_be_bytes());
+        a3.opaque(&dir);
         a3.u64(0);
         a3.fixed(&[0u8; 8]);
         a3.u32(50);
@@ -1825,6 +2119,30 @@ mod tests {
         let s = safe_name(&long);
         assert!(s.len() <= 255 && s.ends_with(".jpeg"));
         assert_eq!(numbered("x.tar.gz", 2), "x.tar (2).gz");
+        // Numbering a maximal name keeps the suffix (it used to be cut off again, so
+        // the de-duplication loop never found a free name).
+        for base in [
+            "a".repeat(255),
+            format!("{}.jpeg", "b".repeat(250)),
+            "é".repeat(127),
+        ] {
+            let base = safe_name(&base);
+            let n1 = numbered(&base, 1);
+            assert!(n1.len() <= 255, "{}", n1.len());
+            assert_ne!(n1, base);
+            assert!(n1.contains(" (1)"));
+            assert_ne!(numbered(&base, 2), n1);
+        }
+        // unique_name always terminates, even when every numbered name is taken.
+        let base = "x".repeat(255);
+        let mut taken: HashMap<String, usize> = HashMap::new();
+        taken.insert(base.clone(), 0);
+        for n in 1..=MAX_SUFFIX_TRIES + 1 {
+            taken.insert(numbered(&base, n), 0);
+        }
+        let mut next = 1;
+        let got = unique_name(&base, &mut next, 42, &taken).unwrap();
+        assert!(!taken.contains_key(&got) && got.len() <= 255 && got.contains("#42"));
         assert_eq!(normalize_export("bib/"), "/bib");
         assert_eq!(ms_to_nfstime(1500), (1, 500_000_000));
         assert_eq!(ms_to_nfstime(-5), (0, 0));
@@ -1835,6 +2153,26 @@ mod tests {
         let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
         let h = MountServer::start(ctx, MountOptions::default()).unwrap();
         let mut c = Client::connect(&h);
+        // A long run of empty non-final fragments closes the connection.
+        let mut s0 = TcpStream::connect(h.local_addr()).unwrap();
+        s0.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        for _ in 0..(MAX_EMPTY_FRAGMENTS + 2) {
+            let _ = s0.write_all(&0u32.to_be_bytes());
+        }
+        let mut b0 = [0u8; 4];
+        assert!(matches!(s0.read(&mut b0), Ok(0) | Err(_)));
+        // A READDIR asking for a 4 GiB reply is answered within the cap.
+        let root = c.mnt();
+        let mut a = XdrWriter::default();
+        a.opaque(&root);
+        a.u64(0);
+        a.fixed(&[0u8; 8]);
+        a.u32(u32::MAX);
+        a.u32(u32::MAX);
+        let (stat, body) = c.call(NFS_PROGRAM, 3, 17, &a.buf);
+        assert_eq!(stat, 0);
+        assert_eq!(&body[..4], &[0, 0, 0, 0]);
+        assert!(body.len() <= MAX_DIR_REPLY as usize);
         // Truncated GETATTR arguments: GARBAGE_ARGS.
         assert_eq!(c.call(NFS_PROGRAM, 3, 1, &[0, 0]).0, 4);
         // Unknown procedure: PROC_UNAVAIL.
@@ -1848,6 +2186,94 @@ mod tests {
         assert!(matches!(s.read(&mut b), Ok(0) | Err(_)));
         // The server still answers others.
         assert_eq!(c.call(NFS_PROGRAM, 3, 0, &[]).0, 0);
+        h.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_restricted_servers_refuse_unprivileged_source_ports() {
+        let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
+        let h = MountServer::start(
+            ctx,
+            MountOptions {
+                owner: Some((501, 20)),
+                ..MountOptions::default()
+            },
+        )
+        .unwrap();
+        // This test process binds an ephemeral (unreserved) port: the server drops it
+        // before reading anything, so no forged AUTH_SYS credential is ever looked at.
+        let mut s = TcpStream::connect(h.local_addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = s.write_all(&(0x8000_0000u32 | 40).to_be_bytes());
+        let mut b = [0u8; 4];
+        assert!(matches!(s.read(&mut b), Ok(0) | Err(_)));
+        h.shutdown();
+    }
+
+    #[test]
+    fn a_lone_volume_root_folder_is_flattened_into_the_mount_root() {
+        use bib_fs::{EntrySource, FsEntry, RecoveryHealth};
+        let img = vec![0u8; 64 << 10];
+        let source =
+            Source::from_device("mem", Arc::new(bib_io::MemoryBlockDevice::new(img))).unwrap();
+        let mut session = ScanSession::in_memory().unwrap();
+        let spec = source.target(None).unwrap().spec;
+        session
+            .put_scan_meta(&ScanMeta {
+                source_path: "mem".into(),
+                source_size: source.len(),
+                target: spec,
+                mode: ScanMode::FastOnly,
+                history_id: None,
+                status: ScanStatus::Completed,
+                started_at: 1_700_000_000_000,
+                updated_at: 0,
+                finished_at: None,
+                metadata_mode: None,
+                carve_done: false,
+                carve_checkpoint: 0,
+                carve_total: 0,
+                error: None,
+            })
+            .unwrap();
+        let e = |id: u64, parent: Option<u64>, name: &str, path: &str, kind: EntryKind| FsEntry {
+            id,
+            parent_id: parent,
+            name: name.into(),
+            path: path.into(),
+            kind,
+            size: 0,
+            created: None,
+            modified: None,
+            accessed: None,
+            deleted: false,
+            source: EntrySource::Live,
+            health: RecoveryHealth::Intact,
+            extents: Vec::new(),
+            fs_meta: serde_json::Value::Null,
+        };
+        session
+            .insert_fs_entries(&[
+                e(2, None, "/", "/", EntryKind::Directory),
+                e(10, Some(2), "Users", "/Users", EntryKind::Directory),
+                e(11, Some(2), "notes.txt", "/notes.txt", EntryKind::File),
+            ])
+            .unwrap();
+        let ctx = RecoveryContext::with_source(&crate::default_registry(), session, source, None)
+            .unwrap();
+        let h = MountServer::start(ctx, MountOptions::default()).unwrap();
+        let mut c = Client::connect(&h);
+        let root = c.mnt();
+        let listed = c.readdirplus(&root, 8192);
+        let mut names: Vec<&str> = listed.iter().skip(2).map(|(n, ..)| n.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["Users", "notes.txt"]);
+        let (users, _) = c.lookup(&root, "Users").unwrap();
+        // ".." of a top-level folder is the mount root itself.
+        assert_eq!(c.lookup(&users, "..").unwrap().0, root);
+        assert_eq!(c.lookup(&root, "_").unwrap_err(), NFS3ERR_NOENT);
+        drop(c);
         h.shutdown();
     }
 }

@@ -120,21 +120,21 @@ pub fn progress_line(p: &ImagingProgress) -> String {
 
 /// Opens the destination: a new file, or the existing image of a resumed job.
 fn open_dest(dest: &Path, resume: bool, overwrite: bool) -> CliResult<File> {
-    let mut oo = std::fs::OpenOptions::new();
-    oo.write(true);
-    if resume {
+    let mode = if resume {
         if !dest.is_file() {
             return Err(EngineError::NotFound(format!(
                 "cannot resume: the mapfile exists but the image {} does not",
                 dest.display()
             )));
         }
+        bib_engine::OutputMode::Existing
     } else if overwrite {
-        oo.create(true).truncate(true);
+        bib_engine::OutputMode::Truncate
     } else {
-        oo.create_new(true);
-    }
-    oo.open(dest).map_err(|e| {
+        bib_engine::OutputMode::CreateNew
+    };
+    // Never follows a symbolic link and only ever writes a regular file.
+    bib_engine::open_output_file(dest, mode).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             EngineError::InvalidArgument(format!(
                 "{} already exists (pass --overwrite to replace it, or --mapfile to resume)",
@@ -318,18 +318,9 @@ impl RescueJob<'_> {
 
 pub fn image(a: ImageArgs) -> CliResult {
     let source = Source::open(&a.source)?;
-    let dest_dir = a
-        .dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    bib_engine::check_destination(&source, dest_dir, a.allow_same_device)?;
+    bib_engine::guard_output_file(&source, &a.dest, a.allow_same_device)?;
     for extra in [&a.mapfile, &a.map].into_iter().flatten() {
-        let dir = extra
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        bib_engine::check_destination(&source, dir, a.allow_same_device)?;
+        bib_engine::guard_output_file(&source, extra, a.allow_same_device)?;
     }
     let defaults = ImagingOptions::default();
     let opts = ImagingOptions {

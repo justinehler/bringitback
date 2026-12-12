@@ -184,18 +184,10 @@ pub fn is_disk_device_path(path: &Path) -> bool {
         let Ok(canonical) = std::fs::canonicalize(path) else {
             return false;
         };
-        let name = canonical
-            .strip_prefix("/dev")
-            .ok()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        let disk = name
-            .strip_prefix("rdisk")
-            .or_else(|| name.strip_prefix("disk"))
-            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-        disk && std::fs::metadata(&canonical)
-            .map(|m| m.file_type().is_block_device() || m.file_type().is_char_device())
-            .unwrap_or(false)
+        is_macos_disk_node_name(&canonical)
+            && std::fs::symlink_metadata(&canonical)
+                .map(|m| m.file_type().is_block_device() || m.file_type().is_char_device())
+                .unwrap_or(false)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -223,6 +215,26 @@ pub fn is_disk_device_path(path: &Path) -> bool {
         let _ = path;
         false
     }
+}
+
+/// `true` when `path` is exactly a macOS disk or partition node name:
+/// `/dev/diskN`, `/dev/rdiskN`, optionally with `sM` slice suffixes (`/dev/disk4s2`,
+/// `/dev/rdisk4s2s1`). A pure name check: callers resolve the path once and open that
+/// exact path.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn is_macos_disk_node_name(path: &Path) -> bool {
+    let Some(name) = path.to_str().and_then(|p| p.strip_prefix("/dev/")) else {
+        return false;
+    };
+    let Some(rest) = name
+        .strip_prefix("rdisk")
+        .or_else(|| name.strip_prefix("disk"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('s');
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    parts.next().is_some_and(digits) && parts.all(digits)
 }
 
 /// `true` when `path` names a block or character device rather than a regular file.
@@ -477,7 +489,7 @@ impl Source {
                 (
                     SourceOrigin::RawDevice(path.clone()),
                     descriptor,
-                    Arc::new(bib_io::CachedBlockDevice::new(file)),
+                    Arc::new(file),
                 )
             } else if path.is_dir() {
                 let mut descriptor = DeviceDescriptor::for_image_file(&path)?;
@@ -527,7 +539,7 @@ impl Source {
                 path.display()
             )));
         }
-        Self::build(origin, descriptor, raw, warnings)
+        Self::build(origin, descriptor, raw, warnings, true)
     }
 
     /// Wraps a raw device opened through an elevated read-only helper while preserving
@@ -549,17 +561,22 @@ impl Source {
                 path.display()
             )));
         }
+        // The helper client already caches its reads.
         Self::build(
             SourceOrigin::RawDevice(path),
             descriptor,
             device,
             Vec::new(),
+            false,
         )
     }
 
     /// Wraps a caller-supplied device (in-memory image, helper-process device, ...).
     pub fn from_device(name: impl Into<String>, device: Arc<dyn BlockDevice>) -> Result<Self> {
-        let name = name.into();
+        Self::from_device_inner(name.into(), device, false)
+    }
+
+    fn from_device_inner(name: String, device: Arc<dyn BlockDevice>, cache: bool) -> Result<Self> {
         let descriptor = DeviceDescriptor {
             id: name.clone(),
             path: name.clone(),
@@ -569,7 +586,13 @@ impl Source {
             bus_type: BusType::Image,
             ..DeviceDescriptor::default()
         };
-        Self::build(SourceOrigin::Provided(name), descriptor, device, Vec::new())
+        Self::build(
+            SourceOrigin::Provided(name),
+            descriptor,
+            device,
+            Vec::new(),
+            cache,
+        )
     }
 
     /// Like [`Source::from_device`], for a device assembled or decoded from other
@@ -582,7 +605,8 @@ impl Source {
         device: Arc<dyn BlockDevice>,
         backing: impl IntoIterator<Item = SourceOrigin>,
     ) -> Result<Self> {
-        let mut source = Self::from_device(name, device)?;
+        // Assembled and decoded devices (RAID, decryption) are costly to read twice.
+        let mut source = Self::from_device_inner(name.into(), device, true)?;
         source.backing = backing
             .into_iter()
             .filter(|o| !matches!(o, SourceOrigin::Provided(_)))
@@ -596,12 +620,25 @@ impl Source {
         &self.backing
     }
 
+    /// Builds the source over `raw`. With `cache`, reads go through the source's one
+    /// [`bib_io::CachedBlockDevice`] (32 MiB): the only engine-level cache between the
+    /// device and the filesystem drivers (the helper client caches on its own side, so
+    /// its devices are not cached twice).
     fn build(
         origin: SourceOrigin,
         descriptor: DeviceDescriptor,
         raw: Arc<dyn BlockDevice>,
         mut warnings: Vec<String>,
+        cache: bool,
     ) -> Result<Self> {
+        let raw: Arc<dyn BlockDevice> = if cache {
+            Arc::new(bib_io::CachedBlockDevice::with_capacity(
+                raw,
+                bib_io::DEFAULT_CACHE_BYTES,
+            ))
+        } else {
+            raw
+        };
         // Match the underlying device's alignment/block size (4 KiB on raw macOS/Windows
         // devices) so bad-sector retries don't amplify 8x on the same failing 4 KiB block.
         let retry_granularity = raw.block_size().max(512);

@@ -26,6 +26,8 @@ pub const MAX_SHEETS: usize = 16;
 pub const MAX_SLIDES: usize = 200;
 /// Largest XML part inflated (16 MiB).
 const MAX_PART: usize = 16 << 20;
+/// Most bytes inflated from one document, all parts together (64 MiB).
+const MAX_INFLATED: usize = 64 << 20;
 /// Most members read from the package directory.
 const MAX_MEMBERS: usize = 10_000;
 /// Most shared strings kept.
@@ -179,11 +181,13 @@ pub(crate) fn attr(attrs: &str, key: &str) -> Option<String> {
         let body = after.get(1..)?;
         let close = body.find(quote)?;
         let value = body.get(..close)?;
-        // `"r:id"` matches any prefixed `id` (the relationship namespace prefix is not
-        // fixed), never an unprefixed one; a bare key matches on the local name.
-        let hit = match key.split_once(':') {
-            Some((_, k)) => name.contains(':') && local(name) == k,
-            None => local(name) == key,
+        // A prefixed key (`r:id`) matches exactly that attribute, so another
+        // namespace's `id` (`foo:id`) can never stand in for the relationship id; a
+        // bare key matches on the local name.
+        let hit = if key.contains(':') {
+            name == key
+        } else {
+            local(name) == key
         };
         if hit {
             return Some(unescape(value));
@@ -324,6 +328,10 @@ impl Budget {
 struct Package<'a> {
     zip: ZipArchive<'a>,
     warnings: Vec<String>,
+    /// Bytes inflated so far (bounded by [`MAX_INFLATED`]).
+    inflated: usize,
+    /// The budget-exhausted warning was given.
+    budget_warned: bool,
 }
 
 impl<'a> Package<'a> {
@@ -333,7 +341,12 @@ impl<'a> Package<'a> {
         }
         let zip = ZipArchive::parse(data, 0, MAX_MEMBERS)?;
         let warnings = zip.warnings.clone();
-        Ok(Self { zip, warnings })
+        Ok(Self {
+            zip,
+            warnings,
+            inflated: 0,
+            budget_warned: false,
+        })
     }
 
     fn has(&self, name: &str) -> bool {
@@ -343,8 +356,22 @@ impl<'a> Package<'a> {
     /// A part as text (UTF-8, or UTF-16 with a BOM); `None` when missing.
     fn part(&mut self, name: &str) -> Option<String> {
         let m = self.zip.find(name)?.clone();
-        match self.zip.read(&m, MAX_PART) {
-            Ok(bytes) => Some(decode_text(&bytes)),
+        let budget = MAX_INFLATED.saturating_sub(self.inflated);
+        if budget == 0 {
+            if !self.budget_warned {
+                self.budget_warned = true;
+                self.warnings.push(format!(
+                    "preview stopped after inflating {} MiB of document parts",
+                    MAX_INFLATED >> 20
+                ));
+            }
+            return None;
+        }
+        match self.zip.read(&m, MAX_PART.min(budget)) {
+            Ok(bytes) => {
+                self.inflated = self.inflated.saturating_add(bytes.len());
+                Some(decode_text(&bytes))
+            }
             Err(e) => {
                 self.warnings.push(e.to_string());
                 None
@@ -724,7 +751,7 @@ fn sheet_rows(name: String, xml: &str, shared: &[String], budget: &mut Budget) -
                         .and_then(|r| r.checked_sub(1))
                         .unwrap_or(next_row);
                     row_idx = Some(r);
-                    next_row = r + 1;
+                    next_row = r.saturating_add(1);
                     next_col = 0;
                     row.clear();
                     if empty {
@@ -964,6 +991,12 @@ pub(crate) mod tests {
             Some("Heading1")
         );
         assert_eq!(attr(r#" x='2'"#, "x").as_deref(), Some("2"));
+        // A prefixed key is matched exactly: another namespace's `id` never wins.
+        assert_eq!(
+            attr(r#" foo:id="evil" r:id="rId1""#, "r:id").as_deref(),
+            Some("rId1")
+        );
+        assert_eq!(attr(r#" id="7""#, "r:id"), None);
         assert_eq!(unescape("&#0;&#xFFFFFFFF;&bogus"), "&#0;&#xFFFFFFFF;&bogus");
         // Unterminated markup ends the scan without panicking.
         assert_eq!(XmlScanner::new("<a").count(), 0);

@@ -1,7 +1,7 @@
 //! `bib raid`: software RAID, LVM2, AppleRAID/Core Storage and Windows LDM/Storage
 //! Spaces members, probed and assembled read-only.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -88,12 +88,14 @@ impl From<LayoutArg> for ParityLayout {
 /// `n2`, `f2`, `o2` (md RAID 10 near/far/offset copies).
 fn parse_raid10(s: &str) -> Result<Raid10Layout, String> {
     let bad = || format!("invalid RAID 10 layout {s:?} (use n2, f2 or o2)");
-    let (kind, n) = s.split_at(1.min(s.len()));
-    let n: u32 = n.parse().map_err(|_| bad())?;
+    // Split after the first character (not byte: `"é2"` must not panic).
+    let mut chars = s.chars();
+    let kind = chars.next().map(String::from).unwrap_or_default();
+    let n: u32 = chars.as_str().parse().map_err(|_| bad())?;
     if n < 2 {
         return Err(bad());
     }
-    Ok(match kind {
+    Ok(match kind.as_str() {
         "n" => Raid10Layout {
             near: n,
             far: 1,
@@ -651,12 +653,6 @@ struct AssembleReport {
     image: Option<ImageJsonOwned>,
 }
 
-fn dest_dir(p: &Path) -> &Path {
-    p.parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
-
 fn assemble(a: AssembleArgs) -> CliResult {
     let (sources, vol) = match a.level {
         Some(level) => manual(&a, level)?,
@@ -668,9 +664,9 @@ fn assemble(a: AssembleArgs) -> CliResult {
     let mut image = None;
     if let Some(out) = &a.output {
         for s in &sources {
-            bib_engine::check_destination(s, dest_dir(out), a.allow_same_device)?;
+            bib_engine::guard_output_file(s, out, a.allow_same_device)?;
             if let Some(m) = &a.mapfile {
-                bib_engine::check_destination(s, dest_dir(m), a.allow_same_device)?;
+                bib_engine::guard_output_file(s, m, a.allow_same_device)?;
             }
         }
         let outcome = RescueJob {

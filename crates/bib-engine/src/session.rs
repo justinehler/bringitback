@@ -135,8 +135,10 @@ fn lock_holder(lock: &Path, text: &str) -> Option<u32> {
     Some(pid)
 }
 
-/// When process `pid` started (Linux: clock ticks since boot, from `/proc`), or `"0"`
-/// when unknown. Distinguishes a reused PID from the original process.
+/// When process `pid` started, as a single whitespace-free token, or `"0"` when
+/// unknown. Distinguishes a reused PID from the original process, so a stale lock never
+/// blocks a session for good. Linux: clock ticks since boot (`/proc`); macOS and other
+/// Unix systems: `ps -o lstart=`; Windows: the process start time from PowerShell.
 fn process_start_marker(pid: u32) -> String {
     #[cfg(target_os = "linux")]
     {
@@ -147,10 +149,49 @@ fn process_start_marker(pid: u32) -> String {
             .unwrap_or("0")
             .to_string()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let out = crate::util::run_command(
+            "ps",
+            &["-o", "lstart=", "-p", &pid.to_string()],
+            std::time::Duration::from_secs(2),
+        );
+        marker_token(out.as_deref())
+    }
+    #[cfg(windows)]
+    {
+        let script =
+            format!("(Get-Process -Id {pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks");
+        let out = crate::util::run_command(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", &script],
+            std::time::Duration::from_secs(10),
+        );
+        marker_token(out.as_deref())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         "0".to_string()
+    }
+}
+
+/// A command's output as one lock-file token (`"0"` when empty or unavailable).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn marker_token(out: Option<&[u8]>) -> String {
+    let text = out.map(String::from_utf8_lossy).unwrap_or_default();
+    let token: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .chars()
+        .filter(|c| c.is_ascii_graphic())
+        .take(64)
+        .collect();
+    if token.is_empty() {
+        "0".into()
+    } else {
+        token
     }
 }
 
@@ -255,12 +296,6 @@ CREATE TABLE IF NOT EXISTS entries (
     fs_meta TEXT NOT NULL DEFAULT 'null'
 );
 CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(parent_id, kind, name);
-CREATE INDEX IF NOT EXISTS idx_entries_path ON entries(path);
-CREATE INDEX IF NOT EXISTS idx_entries_name ON entries(name COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_entries_deleted ON entries(deleted, kind);
-CREATE INDEX IF NOT EXISTS idx_entries_health ON entries(health);
-CREATE INDEX IF NOT EXISTS idx_entries_source ON entries(source);
-CREATE INDEX IF NOT EXISTS idx_entries_category ON entries(category);
 CREATE INDEX IF NOT EXISTS idx_entries_unresolved ON entries(parent_fs_id) WHERE parent_id IS NULL;
 CREATE TABLE IF NOT EXISTS history_points (
     id TEXT PRIMARY KEY,
@@ -271,6 +306,26 @@ CREATE TABLE IF NOT EXISTS history_points (
     entry_count INTEGER
 );
 CREATE TABLE IF NOT EXISTS warnings (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
+";
+
+/// Secondary indexes for browsing and filtering. They slow bulk ingest down, so a new
+/// session is created without them and they are built once a scan ends
+/// ([`ScanSession::ensure_query_indexes`]); sessions from older versions already have
+/// them.
+const QUERY_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS idx_entries_path ON entries(path);
+CREATE INDEX IF NOT EXISTS idx_entries_name ON entries(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_entries_deleted ON entries(deleted, kind);
+CREATE INDEX IF NOT EXISTS idx_entries_health ON entries(health);
+CREATE INDEX IF NOT EXISTS idx_entries_source ON entries(source);
+CREATE INDEX IF NOT EXISTS idx_entries_category ON entries(category);
+CREATE INDEX IF NOT EXISTS idx_entries_view ON entries(parent_id, (kind = 'directory') DESC, name COLLATE NOCASE ASC, id ASC);
+";
+
+/// The trigram full-text index of entry names (external content: `entries`), used by
+/// [`ScanSession::query_viewport`] searches once built and up to date.
+const FTS_SCHEMA: &str = "
+CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(name, content='entries', content_rowid='id', tokenize='trigram');
 ";
 
 /// Tables added after schema version 1. They are additive (older readers ignore them),
@@ -317,6 +372,17 @@ pub enum HealthState {
     /// Not known.
     #[default]
     Unknown,
+}
+
+impl ContentLocation {
+    /// Target offset of the first byte of content, when known (for reading in disk
+    /// order).
+    pub(crate) fn first_phys(&self) -> Option<u64> {
+        match self {
+            ContentLocation::Carved { offset, .. } => Some(*offset),
+            ContentLocation::Fs(e) => e.extents.iter().find_map(|x| x.phys_offset),
+        }
+    }
 }
 
 impl HealthState {
@@ -540,6 +606,133 @@ pub struct SessionStats {
     pub warnings: u64,
 }
 
+/// What a [`ViewportQuery`] lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ViewScope {
+    /// Every file (folders left out).
+    #[default]
+    All,
+    /// Deleted files, carved hits included (folders left out).
+    Deleted,
+    /// Raw carved hits.
+    Carved,
+    /// Direct children of one folder (`None`: the top level), folders first.
+    Folder {
+        /// Session id of the folder.
+        parent_id: Option<i64>,
+    },
+}
+
+/// Sort order of a [`ViewportQuery`]; ties are broken by name, then id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewSortKey {
+    /// By name (case-insensitive).
+    #[default]
+    Name,
+    /// By size.
+    Size,
+    /// By modification time.
+    Modified,
+    /// By health: intact, partial, unknown, overwritten.
+    Health,
+    /// By category.
+    Category,
+}
+
+/// A page request of [`ScanSession::query_viewport`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewportQuery {
+    /// What to list.
+    pub scope: ViewScope,
+    /// Case-insensitive substring of the name (of the path when it contains `/`).
+    pub search: Option<String>,
+    /// Only these categories (empty: all).
+    pub categories: Vec<EntryCategory>,
+    /// Only these health states (empty: all).
+    pub health: Vec<HealthState>,
+    /// Hide carved copies of named files and folded content duplicates.
+    pub hide_duplicates: bool,
+    /// Sort key.
+    pub sort: ViewSortKey,
+    /// Sort descending.
+    pub descending: bool,
+    /// Rows to skip.
+    pub offset: u64,
+    /// Rows to return (`0` = [`DEFAULT_PAGE`], capped at [`MAX_PAGE`]).
+    pub limit: u64,
+}
+
+/// One page of [`ScanSession::query_viewport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewportPage {
+    /// Matching rows in total.
+    pub total: u64,
+    /// Offset of this page.
+    pub offset: u64,
+    /// Page size used.
+    pub limit: u64,
+    /// The rows.
+    pub entries: Vec<SessionEntry>,
+    /// `true` when the search used the trigram index (`false`: no search, a query
+    /// shorter than three characters, or the index is not built yet).
+    pub search_indexed: bool,
+}
+
+/// Files of one category in [`ViewSummaryCounts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCategoryCount {
+    /// Category.
+    pub category: EntryCategory,
+    /// Files.
+    pub files: u64,
+    /// Deleted files.
+    pub deleted_files: u64,
+    /// Bytes in those files.
+    pub bytes: u64,
+}
+
+/// Files last modified in one calendar month (UTC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineBucket {
+    /// `YYYY-MM`.
+    pub month: String,
+    /// Files.
+    pub files: u64,
+    /// Deleted files.
+    pub deleted_files: u64,
+    /// Bytes in those files.
+    pub bytes: u64,
+}
+
+/// Counts of [`ScanSession::view_summary_counts`] (folders are counted separately;
+/// every other number is about non-folder entries).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ViewSummaryCounts {
+    /// Files (carved hits included).
+    pub files: u64,
+    /// Bytes in all files.
+    pub bytes: u64,
+    /// Deleted files (carved hits included).
+    pub deleted_files: u64,
+    /// Bytes in deleted files.
+    pub deleted_bytes: u64,
+    /// Carved hits.
+    pub carved_files: u64,
+    /// Bytes in carved hits.
+    pub carved_bytes: u64,
+    /// Folders.
+    pub folders: u64,
+    /// Per category, most files first.
+    pub by_category: Vec<ViewCategoryCount>,
+    /// Files per health state (`intact`, `partial`, `overwritten`, `unknown`).
+    pub by_health: HashMap<String, u64>,
+    /// Files per modification month, oldest first.
+    pub timeline: Vec<TimelineBucket>,
+}
+
 /// Where an entry's content lives and what the engine learned about it after the scan.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct EntryDetails {
@@ -571,17 +764,6 @@ pub(crate) struct DedupCandidate {
     pub extents: Option<String>,
 }
 
-/// Carved hits of one category.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CarvedCategoryCount {
-    /// Category.
-    pub category: EntryCategory,
-    /// Hits.
-    pub count: u64,
-    /// Bytes in those hits.
-    pub bytes: u64,
-}
-
 /// Grouping of [`ScanSession::health_tallies`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TallyGroup {
@@ -608,6 +790,10 @@ pub struct ScanSession {
     path: Option<PathBuf>,
     fs_ids: HashMap<u64, i64>,
     dirs: HashMap<String, i64>,
+    /// Driver ids of folders stored since the last parent resolution.
+    pending_dirs: Vec<u64>,
+    /// Resolve every unresolved row once (sessions opened from disk).
+    full_resolve_pending: bool,
 }
 
 impl std::fmt::Debug for ScanSession {
@@ -781,12 +967,13 @@ pub(crate) struct InsertFsOutcome {
 
 struct ExistingRow {
     id: i64,
-    source: String,
     parent_fs_id: Option<u64>,
+    parent_id: Option<i64>,
     name: String,
     path: String,
     extents: String,
     fs_meta: String,
+    health: RecoveryHealth,
 }
 
 fn meta_bool(v: &serde_json::Value, key: &str) -> bool {
@@ -797,83 +984,184 @@ fn meta_u64(v: &serde_json::Value, key: &str) -> u64 {
     v.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0)
 }
 
+/// How good a `deleted_orphan` version of an entry is, compared lexicographically:
+/// real (non-synthetic) before synthetic, fresh before stale records, newer
+/// transaction, content located (extents) and not lost, more content bytes and runs, a
+/// real name, a known parent, a place in the tree, fewer placeholder components and a
+/// longer path. A total preorder, so "strictly better" can never cycle (`A < B < A`).
+type OrphanRank = (
+    bool,
+    bool,
+    u64,
+    bool,
+    bool,
+    u64,
+    usize,
+    bool,
+    bool,
+    bool,
+    std::cmp::Reverse<usize>,
+    usize,
+);
+
+fn orphan_rank(
+    meta: &serde_json::Value,
+    extents: &[ExtentRun],
+    name: &str,
+    has_parent: bool,
+    path: &str,
+) -> OrphanRank {
+    (
+        !meta_bool(meta, "synthetic"),
+        !meta_bool(meta, "stale_record"),
+        meta_u64(meta, "xid"),
+        !extents.is_empty(),
+        !meta_bool(meta, "content_lost"),
+        extents.iter().map(|r| r.len).sum(),
+        extents.len(),
+        !name.starts_with('#'),
+        has_parent,
+        !path.starts_with(bib_fs::ORPHAN_DIR),
+        std::cmp::Reverse(path.matches("/#").count()),
+        path.len(),
+    )
+}
+
+fn parse_meta(s: &str) -> serde_json::Value {
+    if s == "null" {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+fn parse_extents(s: &str) -> Vec<ExtentRun> {
+    if s == "[]" {
+        Vec::new()
+    } else {
+        serde_json::from_str(s).unwrap_or_default()
+    }
+}
+
 /// Returns `true` when incoming `e` is strictly better than an existing `deleted_orphan`
-/// row and should upgrade it in place.
+/// row and should upgrade it in place (see [`OrphanRank`]). Any other tier (live,
+/// deleted record, checkpoint, snapshot) always wins over an orphan.
 fn should_upgrade_orphan(existing: &ExistingRow, e: &FsEntry) -> bool {
-    // Any non-orphan tier (live, deleted record, checkpoint, snapshot) always wins.
     if e.source != EntrySource::DeletedOrphan {
         return true;
     }
-    let existing_meta = if existing.fs_meta == "null" {
-        serde_json::Value::Null
-    } else {
-        serde_json::from_str(&existing.fs_meta).unwrap_or(serde_json::Value::Null)
-    };
-    let ex_syn = meta_bool(&existing_meta, "synthetic");
-    let in_syn = meta_bool(&e.fs_meta, "synthetic");
-    if !ex_syn && in_syn {
-        return false;
-    }
-    if ex_syn && !in_syn {
-        return true;
-    }
-    let ex_stale = meta_bool(&existing_meta, "stale_record");
-    let in_stale = meta_bool(&e.fs_meta, "stale_record");
-    if !ex_stale && in_stale {
-        return false;
-    }
-    if ex_stale && !in_stale {
-        return true;
-    }
-    if meta_u64(&e.fs_meta, "xid") > meta_u64(&existing_meta, "xid") {
-        return true;
-    }
-    let ex_has_ext = existing.extents != "[]";
-    let in_has_ext = !e.extents.is_empty();
-    if !ex_has_ext && in_has_ext {
-        return true;
-    }
-    let ex_lost = meta_bool(&existing_meta, "content_lost");
-    let in_lost = meta_bool(&e.fs_meta, "content_lost");
-    if ex_lost && !in_lost {
-        return true;
-    }
-    if ex_has_ext && in_has_ext {
-        if let Ok(ex_runs) = serde_json::from_str::<Vec<ExtentRun>>(&existing.extents) {
-            let ex_bytes: u64 = ex_runs.iter().map(|r| r.len).sum();
-            let in_bytes: u64 = e.extents.iter().map(|r| r.len).sum();
-            if in_bytes > ex_bytes || (in_bytes == ex_bytes && e.extents.len() > ex_runs.len()) {
-                return true;
+    let ex = orphan_rank(
+        &parse_meta(&existing.fs_meta),
+        &parse_extents(&existing.extents),
+        &existing.name,
+        existing.parent_fs_id.is_some(),
+        &existing.path,
+    );
+    let inc = orphan_rank(
+        &e.fs_meta,
+        &e.extents,
+        &e.name,
+        e.parent_id.is_some(),
+        &e.path,
+    );
+    inc > ex
+}
+
+/// The incoming version `e` merged over the existing orphan row: fields the newcomer
+/// lacks (located content, a real name and its path, a parent, a newer transaction
+/// id) are kept from the existing row instead of being overwritten with empty or
+/// placeholder values.
+fn merge_orphan(existing: &ExistingRow, e: &FsEntry) -> FsEntry {
+    let mut m = e.clone();
+    if m.extents.is_empty() && existing.extents != "[]" {
+        let ext = parse_extents(&existing.extents);
+        if !ext.is_empty() {
+            m.extents = ext;
+            m.health = existing.health;
+            // The content was located after all: it is not lost.
+            if let Some(obj) = m.fs_meta.as_object_mut() {
+                obj.remove("content_lost");
             }
         }
     }
-    let ex_real_name = !existing.name.starts_with('#');
-    let in_real_name = !e.name.starts_with('#');
-    if !ex_real_name && in_real_name {
-        return true;
+    if m.name.starts_with('#') && !existing.name.starts_with('#') {
+        m.name = existing.name.clone();
+        m.path = existing.path.clone();
     }
-    let ex_has_parent = existing.parent_fs_id.is_some();
-    let in_has_parent = e.parent_id.is_some();
-    if !ex_has_parent && in_has_parent {
-        return true;
+    if m.parent_id.is_none() && existing.parent_fs_id.is_some() {
+        m.parent_id = existing.parent_fs_id;
     }
-    let ex_in_tree = !existing.path.starts_with(bib_fs::ORPHAN_DIR);
-    let in_in_tree = !e.path.starts_with(bib_fs::ORPHAN_DIR);
-    if !ex_in_tree && in_in_tree {
-        return true;
-    }
-    if in_in_tree >= ex_in_tree && in_has_parent >= ex_has_parent && in_real_name >= ex_real_name {
-        let ex_placeholders = existing.path.matches("/#").count();
-        let in_placeholders = e.path.matches("/#").count();
-        if in_placeholders < ex_placeholders
-            || (in_placeholders == ex_placeholders
-                && (e.path.len() > existing.path.len()
-                    || (e.parent_id.is_some() && e.parent_id != existing.parent_fs_id)))
-        {
-            return true;
+    let ex_xid = meta_u64(&parse_meta(&existing.fs_meta), "xid");
+    if ex_xid > meta_u64(&m.fs_meta, "xid") {
+        if let Some(obj) = m.fs_meta.as_object_mut() {
+            obj.insert("xid".into(), serde_json::Value::from(ex_xid));
         }
     }
-    false
+    m
+}
+
+/// The session id of the folder with driver id `p`, from the cache or the database
+/// (`missing` remembers ids not stored yet).
+fn resolve_parent(
+    fs_ids: &mut HashMap<u64, i64>,
+    missing: &mut HashSet<u64>,
+    sel: &mut rusqlite::CachedStatement<'_>,
+    p: u64,
+) -> rusqlite::Result<Option<i64>> {
+    if let Some(id) = fs_ids.get(&p) {
+        return Ok(Some(*id));
+    }
+    if missing.contains(&p) {
+        return Ok(None);
+    }
+    match sel
+        .query_row([u64_to_db(p)], |r| r.get::<_, i64>(0))
+        .optional()?
+    {
+        Some(id) => {
+            fs_ids.insert(p, id);
+            Ok(Some(id))
+        }
+        None => {
+            missing.insert(p);
+            Ok(None)
+        }
+    }
+}
+
+/// Records that the name search index no longer matches `entries`.
+fn mark_fts_dirty(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES ('fts_dirty', '1')")?
+        .execute([])?;
+    Ok(())
+}
+
+/// The FTS5 phrase query matching `q` anywhere in a name (trigram tokenizer), or
+/// `None` when `q` is too short for trigrams (fewer than 3 characters).
+fn fts_phrase(q: &str) -> Option<String> {
+    (q.chars().count() >= 3).then(|| format!("\"{}\"", q.replace('"', "\"\"")))
+}
+
+/// Folder levels walked at most when checking a new parent link for a cycle.
+const MAX_CYCLE_WALK: usize = 100_000;
+
+/// `true` when making `parent` the parent of `child` would create a cycle (`parent` is
+/// `child` or one of its descendants), or the chain is too deep to tell.
+fn would_cycle(tx: &Transaction<'_>, child: i64, parent: i64) -> rusqlite::Result<bool> {
+    if child == parent {
+        return Ok(true);
+    }
+    let mut st = tx.prepare_cached("SELECT parent_id FROM entries WHERE id = ?1")?;
+    let mut cur = parent;
+    for _ in 0..MAX_CYCLE_WALK {
+        let up: Option<Option<i64>> = st.query_row([cur], |r| r.get(0)).optional()?;
+        match up.flatten() {
+            None => return Ok(false),
+            Some(p) if p == child => return Ok(true),
+            Some(p) => cur = p,
+        }
+    }
+    Ok(true)
 }
 
 impl ScanSession {
@@ -908,7 +1196,9 @@ impl ScanSession {
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        Self::init(conn, Some(path.to_path_buf()), false)
+        let session = Self::init(conn, Some(path.to_path_buf()), false)?;
+        session.ensure_indexes_if_idle();
+        Ok(session)
     }
 
     /// Opens `path` if it exists, otherwise creates it.
@@ -1046,6 +1336,8 @@ impl ScanSession {
             path,
             fs_ids: HashMap::new(),
             dirs: HashMap::new(),
+            pending_dirs: Vec::new(),
+            full_resolve_pending: !new,
         })
     }
 
@@ -1257,7 +1549,12 @@ impl ScanSession {
         let mut inserted = 0u64;
         let mut inserted_deleted = 0u64;
         let mut needs_parent_resolve = false;
-        let Self { conn, fs_ids, .. } = self;
+        let Self {
+            conn,
+            fs_ids,
+            pending_dirs,
+            ..
+        } = self;
         let tx = conn.transaction()?;
         {
             let mut ins = tx.prepare_cached(
@@ -1267,10 +1564,16 @@ impl ScanSession {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) \
                  ON CONFLICT(fs_id) DO NOTHING",
             )?;
-            let mut sel = tx.prepare_cached("SELECT id FROM entries WHERE fs_id = ?1")?;
+            // Only folders can be parents.
+            let mut sel = tx
+                .prepare_cached("SELECT id FROM entries WHERE fs_id = ?1 AND kind = 'directory'")?;
+            // Cheap conflict check first: most re-emitted entries are not orphans and
+            // are skipped without serializing anything.
+            let mut sel_light =
+                tx.prepare_cached("SELECT id, source, kind FROM entries WHERE fs_id = ?1")?;
             let mut sel_conflict = tx.prepare_cached(
-                "SELECT id, source, parent_fs_id, name, path, extents, fs_meta \
-                 FROM entries WHERE fs_id = ?1",
+                "SELECT id, parent_fs_id, parent_id, name, path, extents, fs_meta, health, \
+                 health_ratio FROM entries WHERE id = ?1",
             )?;
             let mut upd = tx.prepare_cached(
                 "UPDATE entries \
@@ -1284,118 +1587,40 @@ impl ScanSession {
             let mut ext_buf: Vec<u8> = Vec::with_capacity(256);
             let mut meta_buf: Vec<u8> = Vec::with_capacity(512);
             for e in entries {
-                let parent_id = match e.parent_id {
-                    Some(p) => match fs_ids.get(&p) {
-                        Some(id) => Some(*id),
-                        None if missing_parents.contains(&p) => None,
-                        None => match sel
-                            .query_row([u64_to_db(p)], |r| r.get::<_, i64>(0))
-                            .optional()?
-                        {
-                            Some(id) => {
-                                fs_ids.insert(p, id);
-                                Some(id)
-                            }
-                            None => {
-                                missing_parents.insert(p);
-                                None
-                            }
-                        },
-                    },
-                    None => None,
-                };
-                let category = EntryCategory::for_entry(e.kind, &e.name);
-                let extension = match e.kind {
-                    EntryKind::File => extension_of(&e.name),
-                    _ => None,
-                };
-                let extents_str = if e.extents.is_empty() {
-                    "[]"
-                } else {
-                    ext_buf.clear();
-                    serde_json::to_writer(&mut ext_buf, &e.extents)?;
-                    std::str::from_utf8(&ext_buf).unwrap_or("[]")
-                };
-                let meta_str = if e.fs_meta.is_null() {
-                    "null"
-                } else {
-                    meta_buf.clear();
-                    serde_json::to_writer(&mut meta_buf, &e.fs_meta)?;
-                    std::str::from_utf8(&meta_buf).unwrap_or("null")
-                };
-                let n = ins.execute(params![
-                    u64_to_db(e.id),
-                    e.parent_id.map(u64_to_db),
-                    parent_id,
-                    e.name,
-                    e.path,
-                    kind_str(e.kind),
-                    category.as_str(),
-                    extension,
-                    size_to_db(e.size),
-                    e.created,
-                    e.modified,
-                    e.accessed,
-                    i64::from(e.deleted),
-                    source_str(e.source),
-                    health_state_str(HealthState::of(&e.health)),
-                    e.health.ratio().map(f64::from),
-                    extents_str,
-                    meta_str,
-                ])?;
-                if n == 1 {
-                    let id = tx.last_insert_rowid();
-                    inserted += 1;
-                    if e.deleted {
-                        inserted_deleted += 1;
-                    }
-                    if e.kind == EntryKind::Directory {
-                        fs_ids.insert(e.id, id);
-                        missing_parents.remove(&e.id);
-                        needs_parent_resolve = true;
-                    }
-                    if e.parent_id.is_some() && parent_id.is_none() {
-                        needs_parent_resolve = true;
-                    }
-                    out.push(SessionEntry {
-                        id,
-                        parent_id,
-                        name: e.name.clone(),
-                        path: e.path.clone(),
-                        kind: e.kind,
-                        category,
-                        extension,
-                        size: e.size,
-                        created: e.created,
-                        modified: e.modified,
-                        accessed: e.accessed,
-                        deleted: e.deleted,
-                        source: e.source,
-                        health: e.health,
-                        carved: None,
-                    });
-                } else if let Some(existing) = sel_conflict
-                    .query_row([u64_to_db(e.id)], |r| {
-                        Ok(ExistingRow {
-                            id: r.get(0)?,
-                            source: r.get(1)?,
-                            parent_fs_id: r.get::<_, Option<i64>>(2)?.map(db_to_u64),
-                            name: r.get(3)?,
-                            path: r.get(4)?,
-                            extents: r.get(5)?,
-                            fs_meta: r.get(6)?,
-                        })
-                    })
-                    .optional()?
-                {
-                    if e.kind == EntryKind::Directory {
-                        fs_ids.insert(e.id, existing.id);
-                        missing_parents.remove(&e.id);
-                    }
-                    if existing.source == "deleted_orphan" && should_upgrade_orphan(&existing, e) {
-                        upd.execute(params![
-                            existing.id,
-                            e.parent_id.map(u64_to_db),
+                let existing: Option<(i64, String, String)> = sel_light
+                    .query_row([u64_to_db(e.id)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?;
+                // An entry that names itself as its parent has none.
+                let self_parent = e.parent_id == Some(e.id);
+                match existing {
+                    None => {
+                        let parent_fs = e.parent_id.filter(|_| !self_parent);
+                        let parent_id = match parent_fs {
+                            Some(p) => resolve_parent(fs_ids, &mut missing_parents, &mut sel, p)?,
+                            None => None,
+                        };
+                        let category = EntryCategory::for_entry(e.kind, &e.name);
+                        let extension = match e.kind {
+                            EntryKind::File => extension_of(&e.name),
+                            _ => None,
+                        };
+                        let extents_str = if e.extents.is_empty() {
+                            "[]"
+                        } else {
+                            ext_buf.clear();
+                            serde_json::to_writer(&mut ext_buf, &e.extents)?;
+                            std::str::from_utf8(&ext_buf).unwrap_or("[]")
+                        };
+                        let meta_str = if e.fs_meta.is_null() {
+                            "null"
+                        } else {
+                            meta_buf.clear();
+                            serde_json::to_writer(&mut meta_buf, &e.fs_meta)?;
+                            std::str::from_utf8(&meta_buf).unwrap_or("null")
+                        };
+                        let n = ins.execute(params![
+                            u64_to_db(e.id),
+                            parent_fs.map(u64_to_db),
                             parent_id,
                             e.name,
                             e.path,
@@ -1413,13 +1638,25 @@ impl ScanSession {
                             extents_str,
                             meta_str,
                         ])?;
-                        if e.kind == EntryKind::Directory
-                            || (e.parent_id.is_some() && parent_id.is_none())
-                        {
+                        if n != 1 {
+                            continue;
+                        }
+                        let id = tx.last_insert_rowid();
+                        inserted += 1;
+                        if e.deleted {
+                            inserted_deleted += 1;
+                        }
+                        if e.kind == EntryKind::Directory {
+                            fs_ids.insert(e.id, id);
+                            missing_parents.remove(&e.id);
+                            pending_dirs.push(e.id);
+                            needs_parent_resolve = true;
+                        }
+                        if parent_fs.is_some() && parent_id.is_none() {
                             needs_parent_resolve = true;
                         }
                         out.push(SessionEntry {
-                            id: existing.id,
+                            id,
                             parent_id,
                             name: e.name.clone(),
                             path: e.path.clone(),
@@ -1436,7 +1673,115 @@ impl ScanSession {
                             carved: None,
                         });
                     }
+                    Some((row_id, source, kind)) => {
+                        if kind == "directory" {
+                            fs_ids.insert(e.id, row_id);
+                            missing_parents.remove(&e.id);
+                        }
+                        if source != "deleted_orphan" {
+                            continue;
+                        }
+                        let Some(ex) = sel_conflict
+                            .query_row([row_id], |r| {
+                                let health: String = r.get(7)?;
+                                Ok(ExistingRow {
+                                    id: r.get(0)?,
+                                    parent_fs_id: r.get::<_, Option<i64>>(1)?.map(db_to_u64),
+                                    parent_id: r.get(2)?,
+                                    name: r.get(3)?,
+                                    path: r.get(4)?,
+                                    extents: r.get(5)?,
+                                    fs_meta: r.get(6)?,
+                                    health: health_from_db(&health, r.get(8)?),
+                                })
+                            })
+                            .optional()?
+                        else {
+                            continue;
+                        };
+                        if !should_upgrade_orphan(&ex, e) {
+                            continue;
+                        }
+                        let m = merge_orphan(&ex, e);
+                        let parent_fs = m.parent_id.filter(|&p| p != m.id);
+                        let mut parent_id = match parent_fs {
+                            Some(p) => resolve_parent(fs_ids, &mut missing_parents, &mut sel, p)?,
+                            None => None,
+                        };
+                        // Never drop a parent link already resolved for the same parent.
+                        if parent_id.is_none() && parent_fs == ex.parent_fs_id {
+                            parent_id = ex.parent_id;
+                        }
+                        if let Some(p) = parent_id {
+                            if m.kind == EntryKind::Directory && would_cycle(&tx, ex.id, p)? {
+                                parent_id = ex.parent_id.filter(|&q| q != p);
+                            }
+                        }
+                        let category = EntryCategory::for_entry(m.kind, &m.name);
+                        let extension = match m.kind {
+                            EntryKind::File => extension_of(&m.name),
+                            _ => None,
+                        };
+                        let extents_str = if m.extents.is_empty() {
+                            "[]".to_string()
+                        } else {
+                            serde_json::to_string(&m.extents)?
+                        };
+                        let meta_str = if m.fs_meta.is_null() {
+                            "null".to_string()
+                        } else {
+                            serde_json::to_string(&m.fs_meta)?
+                        };
+                        upd.execute(params![
+                            ex.id,
+                            parent_fs.map(u64_to_db),
+                            parent_id,
+                            m.name,
+                            m.path,
+                            kind_str(m.kind),
+                            category.as_str(),
+                            extension,
+                            size_to_db(m.size),
+                            m.created,
+                            m.modified,
+                            m.accessed,
+                            i64::from(m.deleted),
+                            source_str(m.source),
+                            health_state_str(HealthState::of(&m.health)),
+                            m.health.ratio().map(f64::from),
+                            extents_str,
+                            meta_str,
+                        ])?;
+                        if m.kind == EntryKind::Directory {
+                            fs_ids.insert(m.id, ex.id);
+                            pending_dirs.push(m.id);
+                            needs_parent_resolve = true;
+                        }
+                        if parent_fs.is_some() && parent_id.is_none() {
+                            needs_parent_resolve = true;
+                        }
+                        out.push(SessionEntry {
+                            id: ex.id,
+                            parent_id,
+                            name: m.name,
+                            path: m.path,
+                            kind: m.kind,
+                            category,
+                            extension,
+                            size: m.size,
+                            created: m.created,
+                            modified: m.modified,
+                            accessed: m.accessed,
+                            deleted: m.deleted,
+                            source: m.source,
+                            health: m.health,
+                            carved: None,
+                        });
+                    }
                 }
+            }
+            if !entries.is_empty() {
+                mark_fts_dirty(&tx)?;
             }
         }
         tx.commit()?;
@@ -1456,28 +1801,79 @@ impl ScanSession {
 
     /// Links entries whose parent arrived after them, returning every row whose
     /// `parent_id` was newly populated so live listeners can refresh re-parented entries.
+    ///
+    /// Only children of folders stored since the last call are looked at (plus, once
+    /// per opened session, every unresolved row, in case an earlier process stopped
+    /// before linking them), so the work per batch is proportional to the batch, not
+    /// to the number of permanently unresolved orphans. A parent must be a folder,
+    /// never the entry itself or one of its descendants.
     pub(crate) fn resolve_parents_returning(&mut self) -> Result<Vec<SessionEntry>> {
+        let full = std::mem::take(&mut self.full_resolve_pending);
+        let mut pending = std::mem::take(&mut self.pending_dirs);
+        if pending.is_empty() && !full {
+            return Ok(Vec::new());
+        }
+        pending.sort_unstable();
+        pending.dedup();
         let tx = self.conn.transaction()?;
-        let links: Vec<(i64, i64)> = {
-            let mut st = tx.prepare_cached(
-                "SELECT e.id, p.id FROM entries e \
-                 JOIN entries p ON p.fs_id = e.parent_fs_id \
-                 WHERE e.parent_id IS NULL AND e.parent_fs_id IS NOT NULL",
-            )?;
-            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
+        let mut links: Vec<(i64, i64, bool)> = Vec::new();
+        {
+            let collect = |st: &mut rusqlite::CachedStatement<'_>,
+                           arg: &dyn ToSql,
+                           links: &mut Vec<(i64, i64, bool)>|
+             -> rusqlite::Result<()> {
+                let rows = st.query_map([arg], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    links.push(row?);
+                }
+                Ok(())
+            };
+            if full {
+                let mut st = tx.prepare_cached(
+                    "SELECT e.id, p.id, e.kind = 'directory' FROM entries e \
+                     JOIN entries p ON p.fs_id = e.parent_fs_id AND p.kind = 'directory' \
+                     WHERE e.parent_id IS NULL AND e.parent_fs_id IS NOT NULL AND p.id != e.id \
+                     AND ?1 = 1",
+                )?;
+                collect(&mut st, &1i64, &mut links)?;
+            } else {
+                let mut st = tx.prepare_cached(
+                    "SELECT e.id, p.id, e.kind = 'directory' FROM entries e \
+                     JOIN entries p ON p.fs_id = e.parent_fs_id AND p.kind = 'directory' \
+                     WHERE e.parent_id IS NULL \
+                     AND e.parent_fs_id IN (SELECT value FROM json_each(?1)) AND p.id != e.id",
+                )?;
+                for chunk in pending.chunks(4096) {
+                    let ids: Vec<i64> = chunk.iter().map(|&f| u64_to_db(f)).collect();
+                    let json = serde_json::to_string(&ids)?;
+                    collect(&mut st, &json, &mut links)?;
+                }
+            }
+        }
         if links.is_empty() {
+            tx.commit()?;
             return Ok(Vec::new());
         }
         let mut updated = Vec::with_capacity(links.len());
         {
-            let mut upd = tx.prepare_cached("UPDATE entries SET parent_id = ?2 WHERE id = ?1")?;
-            let mut sel =
-                tx.prepare_cached(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"))?;
-            for (entry_id, parent_id) in links {
-                upd.execute(params![entry_id, parent_id])?;
-                if let Some(entry) = sel.query_row([entry_id], row_to_entry).optional()? {
+            let mut upd = tx.prepare_cached(&format!(
+                "UPDATE entries SET parent_id = ?2 WHERE id = ?1 AND parent_id IS NULL \
+                 RETURNING {ENTRY_COLS}"
+            ))?;
+            for (entry_id, parent_id, is_dir) in links {
+                if is_dir && would_cycle(&tx, entry_id, parent_id)? {
+                    continue;
+                }
+                if let Some(entry) = upd
+                    .query_row(params![entry_id, parent_id], row_to_entry)
+                    .optional()?
+                {
                     updated.push(entry);
                 }
             }
@@ -1514,6 +1910,7 @@ impl ScanSession {
                     params![parent, name, path],
                 )?;
                 let id = tx.last_insert_rowid();
+                mark_fts_dirty(tx)?;
                 created.push(SessionEntry {
                     id,
                     parent_id: parent,
@@ -1580,8 +1977,10 @@ impl ScanSession {
                     size_to_db(*overlap),
                 ])?;
                 if n == 1 {
+                    let id = tx.last_insert_rowid();
+                    mark_fts_dirty(&tx)?;
                     out.push(SessionEntry {
-                        id: tx.last_insert_rowid(),
+                        id,
                         parent_id: Some(dir),
                         name: hit.suggested_name.clone(),
                         path,
@@ -1950,22 +2349,47 @@ impl ScanSession {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Up to `limit` deleted non-empty files with id > `after_id`. Avoids scanning
-    /// millions of live entries during post-scan content verification.
-    pub fn verify_deleted_candidates(
+    /// Up to `limit` deleted non-empty files with id > `after_id` (live entries are
+    /// never scanned), each with its content location (`None`: no content to read).
+    pub(crate) fn verify_deleted_locations(
         &self,
         after_id: i64,
         limit: u64,
-    ) -> Result<Vec<(SessionEntry, EntryDetails)>> {
-        let mut st = self.conn.prepare_cached(&Self::details_sql(
-            "WHERE e.id > ?1 AND e.deleted = 1 AND e.kind = 'file' AND e.size > 0 \
-             ORDER BY e.id LIMIT ?2",
+    ) -> Result<Vec<(SessionEntry, Option<ContentLocation>)>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {ENTRY_COLS}, fs_id, parent_fs_id, extents, fs_meta FROM entries \
+             WHERE id > ?1 AND deleted = 1 AND kind = 'file' AND size > 0 \
+             ORDER BY id LIMIT ?2"
         ))?;
         let rows = st.query_map(params![after_id, size_to_db(limit.min(MAX_PAGE))], |r| {
-            Ok((
-                row_to_entry(r)?,
-                Self::details_from_row(r, ENTRY_COL_COUNT)?,
-            ))
+            let e = row_to_entry(r)?;
+            let loc = if let Some(c) = &e.carved {
+                Some(ContentLocation::Carved {
+                    offset: c.offset,
+                    size: e.size,
+                })
+            } else {
+                match r.get::<_, Option<i64>>(ENTRY_COL_COUNT)? {
+                    None => None,
+                    Some(fs_id) => Some(ContentLocation::Fs(Box::new(FsEntry {
+                        id: db_to_u64(fs_id),
+                        parent_id: r.get::<_, Option<i64>>(ENTRY_COL_COUNT + 1)?.map(db_to_u64),
+                        name: e.name.clone(),
+                        path: e.path.clone(),
+                        kind: e.kind,
+                        size: e.size,
+                        created: e.created,
+                        modified: e.modified,
+                        accessed: e.accessed,
+                        deleted: e.deleted,
+                        source: e.source,
+                        health: e.health,
+                        extents: parse_extents(r.get_ref(ENTRY_COL_COUNT + 2)?.as_str()?),
+                        fs_meta: parse_meta(r.get_ref(ENTRY_COL_COUNT + 3)?.as_str()?),
+                    }))),
+                }
+            };
+            Ok((e, loc))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -2181,44 +2605,6 @@ impl ScanSession {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Carved hits per category (duplicates of recovered files left out).
-    pub fn carved_summary(&self) -> Result<Vec<CarvedCategoryCount>> {
-        let mut st = self.conn.prepare(
-            "SELECT category, COUNT(*), COALESCE(SUM(size), 0) FROM entries \
-             WHERE carved_offset IS NOT NULL AND overlap_bytes = 0 \
-             AND id NOT IN (SELECT entry_id FROM duplicates) GROUP BY category ORDER BY category",
-        )?;
-        let rows = st.query_map([], |r| {
-            let c: String = r.get(0)?;
-            Ok(CarvedCategoryCount {
-                category: EntryCategory::parse(&c).unwrap_or_default(),
-                count: db_to_size(r.get(1)?),
-                bytes: db_to_size(r.get(2)?),
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Target offsets of every carved hit and of the first extent of every file
-    /// recovered from metadata, for a coverage map.
-    pub fn content_offsets(&self) -> Result<Vec<u64>> {
-        let mut out: Vec<u64> = self.carved_ranges()?.into_iter().map(|c| c.1).collect();
-        let mut st = self.conn.prepare_cached(
-            "SELECT extents FROM entries WHERE fs_id IS NOT NULL AND kind = 'file' AND extents != '[]'",
-        )?;
-        let mut rows = st.query([])?;
-        while let Some(r) = rows.next()? {
-            let s = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
-            if let Some(p) = serde_json::from_str::<Vec<ExtentRun>>(s)
-                .ok()
-                .and_then(|e| e.into_iter().find_map(|x| x.phys_offset))
-            {
-                out.push(p);
-            }
-        }
-        Ok(out)
-    }
-
     /// Writes a consistent, standalone copy of the session to `dest` (which must not
     /// exist). Safe while a scan is still writing through another connection.
     pub fn save_copy(&self, dest: impl AsRef<Path>) -> Result<()> {
@@ -2405,56 +2791,55 @@ impl ScanSession {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// `(id, size)` of every regular file (only deleted ones with `deleted_only`).
-    pub(crate) fn file_sizes(&self, deleted_only: bool) -> Result<Vec<(i64, u64)>> {
-        let sql = if deleted_only {
-            "SELECT id, size FROM entries WHERE kind = 'file' AND deleted = 1"
-        } else {
-            "SELECT id, size FROM entries WHERE kind = 'file'"
-        };
-        let mut st = self.conn.prepare(sql)?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, db_to_size(r.get(1)?))))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Aggregate numbers for the UI and CLI summaries.
+    /// Aggregate numbers for the UI and CLI summaries (one pass over the entries).
     pub fn get_stats(&self) -> Result<SessionStats> {
         let mut s = SessionStats::default();
-        self.conn.query_row(
-            "SELECT COUNT(*), \
-             COALESCE(SUM(kind = 'directory'), 0), \
-             COALESCE(SUM(kind != 'directory' AND carved_offset IS NULL), 0), \
-             COALESCE(SUM(kind != 'directory' AND carved_offset IS NULL AND deleted = 1), 0), \
-             COALESCE(SUM(CASE WHEN kind != 'directory' THEN size ELSE 0 END), 0), \
-             COALESCE(SUM(CASE WHEN kind != 'directory' AND deleted = 1 THEN size ELSE 0 END), 0), \
-             COALESCE(SUM(carved_offset IS NOT NULL), 0), \
-             COALESCE(SUM(carved_offset IS NOT NULL AND overlap_bytes > 0), 0) \
-             FROM entries",
-            [],
-            |r| {
-                s.total_entries = db_to_size(r.get(0)?);
-                s.folders = db_to_size(r.get(1)?);
-                s.files = db_to_size(r.get(2)?);
-                s.deleted_files = db_to_size(r.get(3)?);
-                s.total_bytes = db_to_size(r.get(4)?);
-                s.deleted_bytes = db_to_size(r.get(5)?);
-                s.carved_files = db_to_size(r.get(6)?);
-                s.carved_duplicates = db_to_size(r.get(7)?);
-                Ok(())
-            },
+        let mut st = self.conn.prepare(
+            "SELECT kind = 'directory', carved_offset IS NOT NULL, \
+             carved_offset IS NOT NULL AND overlap_bytes > 0, deleted, category, source, health, \
+             COUNT(*), TOTAL(size) \
+             FROM entries GROUP BY 1, 2, 3, 4, 5, 6, 7",
         )?;
-        let group = |sql: &str| -> Result<HashMap<String, u64>> {
-            let mut st = self.conn.prepare(sql)?;
-            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, db_to_size(r.get(1)?))))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        };
-        s.by_category = group(
-            "SELECT category, COUNT(*) FROM entries WHERE kind != 'directory' GROUP BY category",
-        )?;
-        s.by_source = group("SELECT source, COUNT(*) FROM entries GROUP BY source")?;
-        s.by_health = group(
-            "SELECT health, COUNT(*) FROM entries WHERE kind != 'directory' GROUP BY health",
-        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let dir: bool = r.get(0)?;
+            let carved: bool = r.get(1)?;
+            let carved_dup: bool = r.get(2)?;
+            let deleted: bool = r.get(3)?;
+            let category: String = r.get(4)?;
+            let source: String = r.get(5)?;
+            let health: String = r.get(6)?;
+            let n = db_to_size(r.get(7)?);
+            let total: f64 = r.get(8)?;
+            let bytes = if total.is_finite() && total > 0.0 {
+                total as u64
+            } else {
+                0
+            };
+            s.total_entries += n;
+            *s.by_source.entry(source).or_default() += n;
+            if dir {
+                s.folders += n;
+                continue;
+            }
+            s.total_bytes = s.total_bytes.saturating_add(bytes);
+            if deleted {
+                s.deleted_bytes = s.deleted_bytes.saturating_add(bytes);
+            }
+            if carved {
+                s.carved_files += n;
+                if carved_dup {
+                    s.carved_duplicates += n;
+                }
+            } else {
+                s.files += n;
+                if deleted {
+                    s.deleted_files += n;
+                }
+            }
+            *s.by_category.entry(category).or_default() += n;
+            *s.by_health.entry(health).or_default() += n;
+        }
         s.history_points = db_to_size(self.conn.query_row(
             "SELECT COUNT(*) FROM history_points",
             [],
@@ -2465,6 +2850,336 @@ impl ScanSession {
                 .query_row("SELECT COUNT(*) FROM warnings", [], |r| r.get(0))?,
         );
         Ok(s)
+    }
+
+    // ------------------------------------------------------------------ indexes
+
+    /// Builds the browsing indexes and the trigram name-search index (`entries_fts`) if
+    /// they are missing or out of date. A scan calls this when it ends; call it before
+    /// browsing a session whose scan was interrupted (opening one with no live scan
+    /// does the b-tree part automatically). Idempotent and cheap once built.
+    pub fn ensure_query_indexes(&self) -> Result<()> {
+        self.conn.execute_batch(QUERY_INDEXES)?;
+        self.ensure_fts();
+        Ok(())
+    }
+
+    /// `true` when the name search index exists and matches the entries.
+    pub fn search_index_ready(&self) -> bool {
+        self.fts_ready().unwrap_or(false)
+    }
+
+    fn fts_ready(&self) -> Result<bool> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'entries_fts')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        let dirty: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'fts_dirty'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(dirty.as_deref() == Some("0"))
+    }
+
+    /// (Re)builds `entries_fts` when stale. Best effort: without FTS5 searches fall
+    /// back to `LIKE`.
+    fn ensure_fts(&self) -> bool {
+        if self.fts_ready().unwrap_or(false) {
+            return true;
+        }
+        let build = || -> rusqlite::Result<()> {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(FTS_SCHEMA)?;
+            tx.execute(
+                "INSERT INTO entries_fts(entries_fts) VALUES ('rebuild')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('fts_dirty', '0')",
+                [],
+            )?;
+            tx.commit()
+        };
+        build().is_ok()
+    }
+
+    /// Creates missing browsing indexes of a session no live process is scanning (an
+    /// interrupted scan never reached [`Self::ensure_query_indexes`]). Best effort.
+    fn ensure_indexes_if_idle(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let have: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'idx_entries_view')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if !have && Self::scan_lock_holder(path).is_none() {
+            let _ = self.conn.execute_batch(QUERY_INDEXES);
+        }
+    }
+
+    // ------------------------------------------------------------------ physical order
+
+    /// Target offset of the first byte of each entry's content (carved offset, or the
+    /// first extent's physical offset), for reading in disk order. Entries without a
+    /// known location are left out.
+    pub(crate) fn first_phys_offsets(&self, ids: &[i64]) -> Result<HashMap<i64, u64>> {
+        let mut out = HashMap::with_capacity(ids.len());
+        let mut st = self.conn.prepare_cached(
+            "SELECT id, COALESCE(carved_offset, json_extract(extents, '$[0].phys_offset')) \
+             FROM entries WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+        for chunk in ids.chunks(8192) {
+            let json = serde_json::to_string(chunk)?;
+            let rows = st.query_map([json], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+            })?;
+            for row in rows {
+                if let (id, Some(off)) = row? {
+                    out.insert(id, db_to_size(off));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `(id, size, first physical offset)` of every regular file (only deleted ones
+    /// with `deleted_only`).
+    pub(crate) fn file_sizes_with_phys(
+        &self,
+        deleted_only: bool,
+    ) -> Result<Vec<(i64, u64, Option<u64>)>> {
+        let sql = format!(
+            "SELECT id, size, COALESCE(carved_offset, json_extract(extents, '$[0].phys_offset')) \
+             FROM entries WHERE kind = 'file'{}",
+            if deleted_only { " AND deleted = 1" } else { "" }
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                db_to_size(r.get(1)?),
+                r.get::<_, Option<i64>>(2)?.map(db_to_size),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ------------------------------------------------------------------ viewport
+
+    /// One page of a browsing view: a flat list (every file, deleted files, carved
+    /// hits) or one folder's children (folders first), optionally narrowed by a name
+    /// search (trigram index when built, `LIKE` otherwise), categories and health
+    /// states. Built for virtualized lists: `total` sizes the scrollbar and only
+    /// `limit` rows are read.
+    pub fn query_viewport(&self, q: &ViewportQuery) -> Result<ViewportPage> {
+        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        let folder = match q.scope {
+            ViewScope::All => {
+                clauses.push("kind != 'directory'".into());
+                false
+            }
+            ViewScope::Deleted => {
+                clauses.push("kind != 'directory' AND deleted = 1".into());
+                false
+            }
+            ViewScope::Carved => {
+                clauses.push("carved_offset IS NOT NULL".into());
+                false
+            }
+            ViewScope::Folder { parent_id: Some(p) } => {
+                args.push(Box::new(p));
+                clauses.push(format!("parent_id = ?{}", args.len()));
+                true
+            }
+            ViewScope::Folder { parent_id: None } => {
+                clauses.push("parent_id IS NULL".into());
+                true
+            }
+        };
+        let mut search_indexed = false;
+        if let Some(text) = q.search.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            let phrase = (!text.contains('/'))
+                .then(|| fts_phrase(text))
+                .flatten()
+                .filter(|_| self.fts_ready().unwrap_or(false));
+            if let Some(phrase) = phrase {
+                args.push(Box::new(phrase));
+                clauses.push(format!(
+                    "id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?{})",
+                    args.len()
+                ));
+                search_indexed = true;
+            } else {
+                let col = if text.contains('/') { "path" } else { "name" };
+                args.push(Box::new(escape_like(text)));
+                clauses.push(format!("{col} LIKE ?{} ESCAPE '\\'", args.len()));
+            }
+        }
+        if !q.categories.is_empty() {
+            let list: Vec<&str> = q.categories.iter().map(|c| c.as_str()).collect();
+            args.push(Box::new(serde_json::to_string(&list)?));
+            clauses.push(format!(
+                "category IN (SELECT value FROM json_each(?{}))",
+                args.len()
+            ));
+        }
+        if !q.health.is_empty() {
+            let list: Vec<&str> = q.health.iter().map(|h| health_state_str(*h)).collect();
+            args.push(Box::new(serde_json::to_string(&list)?));
+            clauses.push(format!(
+                "health IN (SELECT value FROM json_each(?{}))",
+                args.len()
+            ));
+        }
+        if q.hide_duplicates {
+            clauses.push("NOT (carved_offset IS NOT NULL AND overlap_bytes > 0)".into());
+            clauses.push("id NOT IN (SELECT entry_id FROM duplicates)".into());
+        }
+        let where_sql = format!(" WHERE {}", clauses.join(" AND "));
+        let total: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM entries{where_sql}"),
+            rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
+            |r| r.get(0),
+        )?;
+        let dir = if q.descending { "DESC" } else { "ASC" };
+        let key = match q.sort {
+            ViewSortKey::Name => format!("name COLLATE NOCASE {dir}"),
+            ViewSortKey::Size => format!("size {dir}, name COLLATE NOCASE ASC"),
+            ViewSortKey::Modified => format!("modified {dir}, name COLLATE NOCASE ASC"),
+            ViewSortKey::Health => format!(
+                "CASE health WHEN 'intact' THEN 0 WHEN 'partial' THEN 1 WHEN 'unknown' THEN 2 \
+                 ELSE 3 END {dir}, name COLLATE NOCASE ASC"
+            ),
+            ViewSortKey::Category => format!("category {dir}, name COLLATE NOCASE ASC"),
+        };
+        let folders_first = if folder {
+            "(kind = 'directory') DESC, "
+        } else {
+            ""
+        };
+        let limit = match q.limit {
+            0 => DEFAULT_PAGE,
+            n => n.min(MAX_PAGE),
+        };
+        args.push(Box::new(size_to_db(limit)));
+        let li = args.len();
+        args.push(Box::new(size_to_db(q.offset)));
+        let oi = args.len();
+        let sql = format!(
+            "SELECT {ENTRY_COLS} FROM entries{where_sql} \
+             ORDER BY {folders_first}{key}, id ASC LIMIT ?{li} OFFSET ?{oi}"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(
+            rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
+            row_to_entry,
+        )?;
+        Ok(ViewportPage {
+            total: db_to_size(total),
+            offset: q.offset,
+            limit,
+            entries: rows.collect::<rusqlite::Result<_>>()?,
+            search_indexed,
+        })
+    }
+
+    /// Counts for the browsing sidebar and timeline, in two passes over the entries:
+    /// files, deleted files and carved hits with their bytes, per category, per health
+    /// state, and modification months.
+    pub fn view_summary_counts(&self) -> Result<ViewSummaryCounts> {
+        let mut out = ViewSummaryCounts::default();
+        let to_u64 = |v: f64| -> u64 {
+            if v.is_finite() && v > 0.0 {
+                v as u64
+            } else {
+                0
+            }
+        };
+        {
+            let mut st = self.conn.prepare(
+                "SELECT deleted, carved_offset IS NOT NULL, category, health, COUNT(*), \
+                 TOTAL(size) FROM entries WHERE kind != 'directory' GROUP BY 1, 2, 3, 4",
+            )?;
+            let mut rows = st.query([])?;
+            let mut cats: HashMap<String, ViewCategoryCount> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let deleted: bool = r.get(0)?;
+                let carved: bool = r.get(1)?;
+                let category: String = r.get(2)?;
+                let health: String = r.get(3)?;
+                let n = db_to_size(r.get(4)?);
+                let bytes = to_u64(r.get(5)?);
+                out.files += n;
+                out.bytes = out.bytes.saturating_add(bytes);
+                if deleted {
+                    out.deleted_files += n;
+                    out.deleted_bytes = out.deleted_bytes.saturating_add(bytes);
+                }
+                if carved {
+                    out.carved_files += n;
+                    out.carved_bytes = out.carved_bytes.saturating_add(bytes);
+                }
+                *out.by_health.entry(health).or_default() += n;
+                let c = cats
+                    .entry(category.clone())
+                    .or_insert_with(|| ViewCategoryCount {
+                        category: EntryCategory::parse(&category).unwrap_or_default(),
+                        files: 0,
+                        deleted_files: 0,
+                        bytes: 0,
+                    });
+                c.files += n;
+                c.bytes = c.bytes.saturating_add(bytes);
+                if deleted {
+                    c.deleted_files += n;
+                }
+            }
+            let mut cats: Vec<ViewCategoryCount> = cats.into_values().collect();
+            cats.sort_by(|a, b| {
+                b.files
+                    .cmp(&a.files)
+                    .then(a.category.as_str().cmp(b.category.as_str()))
+            });
+            out.by_category = cats;
+        }
+        out.folders = db_to_size(self.conn.query_row(
+            "SELECT COUNT(*) FROM entries WHERE kind = 'directory'",
+            [],
+            |r| r.get(0),
+        )?);
+        let mut st = self.conn.prepare(
+            "SELECT strftime('%Y-%m', modified / 1000, 'unixepoch') AS month, COUNT(*), \
+             TOTAL(deleted), TOTAL(size) FROM entries \
+             WHERE kind != 'directory' AND modified IS NOT NULL AND modified > 0 \
+             GROUP BY month ORDER BY month",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(TimelineBucket {
+                month: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                files: db_to_size(r.get(1)?),
+                deleted_files: to_u64(r.get(2)?),
+                bytes: to_u64(r.get(3)?),
+            })
+        })?;
+        for b in rows {
+            let b = b?;
+            if !b.month.is_empty() {
+                out.timeline.push(b);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -2770,5 +3485,306 @@ mod tests {
             s.get_entry(child_id).unwrap().unwrap().parent_id,
             Some(parent_id)
         );
+    }
+
+    fn file_at(id: u64, parent: Option<u64>, name: &str, phys: u64, modified: i64) -> FsEntry {
+        let mut e = make_fs_entry(
+            id,
+            parent,
+            name,
+            &format!("/Vol/{name}"),
+            EntryKind::File,
+            EntrySource::Live,
+        );
+        e.size = 4096;
+        e.modified = Some(modified);
+        e.extents = vec![ExtentRun {
+            logical_offset: 0,
+            phys_offset: Some(phys),
+            len: 4096,
+        }];
+        e
+    }
+
+    #[test]
+    fn viewport_queries_page_filter_and_search_by_trigram() {
+        let mut s = ScanSession::in_memory().unwrap();
+        let root = make_fs_entry(
+            1,
+            None,
+            "Vol",
+            "/Vol",
+            EntryKind::Directory,
+            EntrySource::Live,
+        );
+        let mut entries = vec![root];
+        // 2024-01-15 and 2024-03-10 (ms since the epoch).
+        let (jan, mar) = (1_705_276_800_000i64, 1_710_028_800_000i64);
+        for i in 0..30u64 {
+            let name = if i % 3 == 0 {
+                format!("Holiday-{i:02}.jpg")
+            } else {
+                format!("report-{i:02}.pdf")
+            };
+            let mut e = file_at(
+                10 + i,
+                Some(1),
+                &name,
+                4096 * (100 - i),
+                if i < 10 { jan } else { mar },
+            );
+            e.deleted = i % 2 == 0;
+            if e.deleted {
+                e.source = EntrySource::DeletedFast;
+            }
+            entries.push(e);
+        }
+        s.insert_fs_entries(&entries).unwrap();
+        let root_id = s.find_by_path("/Vol").unwrap()[0].id;
+
+        // Without the search index, searches fall back to LIKE.
+        assert!(!s.search_index_ready());
+        let q = ViewportQuery {
+            search: Some("holiday".into()),
+            ..ViewportQuery::default()
+        };
+        let like = s.query_viewport(&q).unwrap();
+        assert_eq!(like.total, 10);
+        assert!(!like.search_indexed);
+
+        s.ensure_query_indexes().unwrap();
+        assert!(s.search_index_ready());
+        let fts = s.query_viewport(&q).unwrap();
+        assert!(fts.search_indexed);
+        assert_eq!(fts.total, 10);
+        assert_eq!(
+            fts.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            like.entries.iter().map(|e| e.id).collect::<Vec<_>>()
+        );
+        // Middle-of-name, case-insensitive; quotes cannot break the query.
+        let mid = s
+            .query_viewport(&ViewportQuery {
+                search: Some("DAY-0".into()),
+                ..ViewportQuery::default()
+            })
+            .unwrap();
+        assert_eq!(mid.total, 4);
+        let quoted = s
+            .query_viewport(&ViewportQuery {
+                search: Some("\"x\" OR name".into()),
+                ..ViewportQuery::default()
+            })
+            .unwrap();
+        assert_eq!(quoted.total, 0);
+        // Two characters: LIKE fallback.
+        let short = s
+            .query_viewport(&ViewportQuery {
+                search: Some("df".into()),
+                ..ViewportQuery::default()
+            })
+            .unwrap();
+        assert!(!short.search_indexed);
+        assert_eq!(short.total, 20);
+
+        // New rows make the index stale until rebuilt.
+        s.insert_fs_entries(&[file_at(99, Some(1), "holiday-new.jpg", 1 << 30, mar)])
+            .unwrap();
+        assert!(!s.search_index_ready());
+        assert_eq!(s.query_viewport(&q).unwrap().total, 11);
+        s.ensure_query_indexes().unwrap();
+        assert_eq!(s.query_viewport(&q).unwrap().total, 11);
+
+        // Scopes, filters, sorting and paging.
+        let deleted = s
+            .query_viewport(&ViewportQuery {
+                scope: ViewScope::Deleted,
+                categories: vec![EntryCategory::Photo],
+                sort: ViewSortKey::Name,
+                descending: true,
+                limit: 3,
+                offset: 1,
+                ..ViewportQuery::default()
+            })
+            .unwrap();
+        assert_eq!(deleted.total, 5);
+        let names: Vec<&str> = deleted.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Holiday-18.jpg", "Holiday-12.jpg", "Holiday-06.jpg"]
+        );
+        let folder = s
+            .query_viewport(&ViewportQuery {
+                scope: ViewScope::Folder { parent_id: None },
+                ..ViewportQuery::default()
+            })
+            .unwrap();
+        assert_eq!(folder.total, 1);
+        assert_eq!(folder.entries[0].id, root_id);
+        let children = s
+            .query_viewport(&ViewportQuery {
+                scope: ViewScope::Folder {
+                    parent_id: Some(root_id),
+                },
+                sort: ViewSortKey::Size,
+                limit: 5,
+                ..ViewportQuery::default()
+            })
+            .unwrap();
+        assert_eq!(children.total, 31);
+        assert_eq!(children.entries.len(), 5);
+
+        let counts = s.view_summary_counts().unwrap();
+        assert_eq!(counts.files, 31);
+        assert_eq!(counts.deleted_files, 15);
+        assert_eq!(counts.folders, 1);
+        assert_eq!(counts.bytes, 31 * 4096);
+        let photos = counts
+            .by_category
+            .iter()
+            .find(|c| c.category == EntryCategory::Photo)
+            .unwrap();
+        assert_eq!(photos.files, 11);
+        let months: Vec<(&str, u64)> = counts
+            .timeline
+            .iter()
+            .map(|b| (b.month.as_str(), b.files))
+            .collect();
+        assert_eq!(months, [("2024-01", 10), ("2024-03", 21)]);
+
+        // Disk order of the content.
+        let ids: Vec<i64> = children.entries.iter().map(|e| e.id).collect();
+        let phys = s.first_phys_offsets(&ids).unwrap();
+        assert_eq!(phys.len(), ids.len());
+    }
+
+    #[test]
+    fn parents_must_be_folders_and_never_create_cycles() {
+        let mut s = ScanSession::in_memory().unwrap();
+        // A file that names itself as its parent has none.
+        let selfish = make_fs_entry(
+            5,
+            Some(5),
+            "loop",
+            "/loop",
+            EntryKind::File,
+            EntrySource::Live,
+        );
+        let stored = s.insert_fs_entries(&[selfish]).unwrap();
+        assert_eq!(stored[0].parent_id, None);
+        // A file is never a parent.
+        let child = make_fs_entry(
+            6,
+            Some(5),
+            "c",
+            "/loop/c",
+            EntryKind::File,
+            EntrySource::Live,
+        );
+        let stored = s.insert_fs_entries(&[child]).unwrap();
+        assert_eq!(stored[0].parent_id, None);
+        assert!(s.resolve_parents_returning().unwrap().is_empty());
+
+        // Folders A (fs 20) and B (fs 21) claim each other as parent: only one link
+        // is made, so the tree stays acyclic.
+        let a = make_fs_entry(
+            20,
+            Some(21),
+            "A",
+            "/A",
+            EntryKind::Directory,
+            EntrySource::DeletedOrphan,
+        );
+        let b = make_fs_entry(
+            21,
+            Some(20),
+            "B",
+            "/B",
+            EntryKind::Directory,
+            EntrySource::DeletedOrphan,
+        );
+        s.insert_fs_entries(&[a, b]).unwrap();
+        s.resolve_parents_returning().unwrap();
+        let a = s.find_by_path("/A").unwrap()[0].clone();
+        let b = s.find_by_path("/B").unwrap()[0].clone();
+        assert!(
+            !(a.parent_id == Some(b.id) && b.parent_id == Some(a.id)),
+            "cycle between {a:?} and {b:?}"
+        );
+        assert!(a.parent_id == Some(b.id) || b.parent_id == Some(a.id));
+        // The folder tree still terminates.
+        s.get_folder_tree().unwrap();
+    }
+
+    #[test]
+    fn orphan_versions_never_flip_flop_and_keep_located_content() {
+        let mut s = ScanSession::in_memory().unwrap();
+        let mut located = make_fs_entry(
+            300,
+            None,
+            "photo.jpg",
+            "/$Orphans/photo.jpg",
+            EntryKind::File,
+            EntrySource::DeletedOrphan,
+        );
+        located.fs_meta = serde_json::json!({"orphan": true, "xid": 7});
+        located.extents = vec![ExtentRun {
+            logical_offset: 0,
+            phys_offset: Some(65536),
+            len: 4096,
+        }];
+        let mut newer_lost = located.clone();
+        newer_lost.extents.clear();
+        newer_lost.fs_meta = serde_json::json!({"orphan": true, "xid": 9, "content_lost": true});
+        newer_lost.name = "#300".into();
+        newer_lost.path = "/$Orphans/#300".into();
+
+        s.insert_fs_entries(&[located.clone()]).unwrap();
+        // The newer transaction wins, but keeps the located content and real name.
+        let up = s.insert_fs_entries_detailed(&[newer_lost.clone()]).unwrap();
+        assert_eq!(up.entries.len(), 1);
+        let id = up.entries[0].id;
+        assert_eq!(up.entries[0].name, "photo.jpg");
+        let loc = s.content_location(id).unwrap();
+        assert_eq!(loc.first_phys(), Some(65536));
+        // Re-offering either version changes nothing (no ping-pong).
+        assert!(s
+            .insert_fs_entries_detailed(&[located])
+            .unwrap()
+            .entries
+            .is_empty());
+        assert!(s
+            .insert_fs_entries_detailed(&[newer_lost])
+            .unwrap()
+            .entries
+            .is_empty());
+    }
+
+    #[test]
+    fn stats_are_computed_in_one_pass() {
+        let mut s = ScanSession::in_memory().unwrap();
+        let root = make_fs_entry(
+            1,
+            None,
+            "Vol",
+            "/Vol",
+            EntryKind::Directory,
+            EntrySource::Live,
+        );
+        let mut gone = file_at(3, Some(1), "b.txt", 8192, 0);
+        gone.deleted = true;
+        gone.source = EntrySource::DeletedFast;
+        s.insert_fs_entries(&[root, file_at(2, Some(1), "a.jpg", 4096, 0), gone])
+            .unwrap();
+        let st = s.get_stats().unwrap();
+        assert_eq!(st.total_entries, 3);
+        assert_eq!(st.folders, 1);
+        assert_eq!(st.files, 2);
+        assert_eq!(st.deleted_files, 1);
+        assert_eq!(st.total_bytes, 8192);
+        assert_eq!(st.deleted_bytes, 4096);
+        assert_eq!(st.carved_files, 0);
+        assert_eq!(st.by_source.get("live"), Some(&2));
+        assert_eq!(st.by_category.values().sum::<u64>(), 2);
+        assert_eq!(st.by_health.values().sum::<u64>(), 2);
     }
 }

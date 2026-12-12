@@ -252,14 +252,143 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn read_and_unlink_token(token_file: &Path) -> std::io::Result<String> {
-    let raw = std::fs::read_to_string(token_file)?;
+/// Largest token file read (the token itself is 32+ hex digits).
+const MAX_TOKEN_FILE: u64 = 4096;
+/// Bytes of the desktop app's secret proven to a mutually authenticating helper.
+pub const APP_SECRET_LEN: usize = 32;
+
+/// Mutual authentication of a reverse-connected helper (see
+/// [`connect_and_serve_unix_mutual`]): the helper proves it read the one-time token,
+/// and the app then proves it is the process that launched the helper by revealing a
+/// secret whose SHA-256 (`app_commit`) was handed to the helper at launch. The secret
+/// itself never touches the disk or the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelperMutualAuth {
+    /// SHA-256 of the app's in-memory secret ([`app_commit_for`]).
+    pub app_commit: [u8; 32],
+    /// When known, the user id that must own the token file (Unix).
+    pub token_owner_uid: Option<u32>,
+}
+
+/// A fresh random app secret for [`HelperMutualAuth`] (keep it in memory only).
+pub fn generate_app_secret() -> [u8; APP_SECRET_LEN] {
+    crate::util::random_bytes::<APP_SECRET_LEN>()
+}
+
+/// The commitment to `secret` given to the helper (`--app-commit <hex>`).
+pub fn app_commit_for(secret: &[u8; APP_SECRET_LEN]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"bib-helper-app-secret-v1");
+    h.update(secret);
+    h.finalize().into()
+}
+
+/// Parses a 64-digit hex commitment (as passed on the helper's command line).
+pub fn parse_app_commit(hex: &str) -> Option<[u8; 32]> {
+    let hex = hex.trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pair = hex.get(i * 2..i * 2 + 2)?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Reads the one-time token file and deletes it. On Unix it is opened without
+/// following a symbolic link, must be a regular file (not a FIFO or device) that no
+/// other user can write, and, when `owner_uid` is given, owned by that user.
+fn read_and_unlink_token(token_file: &Path, owner_uid: Option<u32>) -> std::io::Result<String> {
+    let result = read_token_checked(token_file, owner_uid);
     let _ = std::fs::remove_file(token_file);
+    let raw = result?;
     let token = raw.trim().to_string();
     if token.len() < 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(bib_io::invalid_input("invalid helper auth token"));
     }
     Ok(token)
+}
+
+fn read_token_checked(token_file: &Path, owner_uid: Option<u32>) -> std::io::Result<String> {
+    let denied = |why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("helper token file rejected: {why}"),
+        )
+    };
+    let mut oo = std::fs::OpenOptions::new();
+    oo.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK: opening a FIFO planted in its place must not hang.
+        oo.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = oo.open(token_file)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(denied("not a regular file"));
+    }
+    if meta.len() > MAX_TOKEN_FILE {
+        return Err(denied("too large"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o002 != 0 {
+            return Err(denied("writable by every user"));
+        }
+        if let Some(uid) = owner_uid {
+            if meta.uid() != uid {
+                return Err(denied("owned by another user"));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = owner_uid;
+    let mut raw = String::new();
+    file.take(MAX_TOKEN_FILE).read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+/// Sends the token line, then (with `auth`) reads the app's secret line and verifies it
+/// against the commitment before anything is served.
+fn helper_handshake(
+    stream: &mut (impl Read + Write),
+    token: &str,
+    auth: Option<&HelperMutualAuth>,
+) -> std::io::Result<()> {
+    stream.write_all(token.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    // `<64 hex digits>\n`, read byte by byte so nothing past it is consumed.
+    let mut line = Vec::with_capacity(APP_SECRET_LEN * 2 + 1);
+    let mut b = [0u8; 1];
+    while line.len() <= APP_SECRET_LEN * 2 {
+        stream.read_exact(&mut b)?;
+        if b[0] == b'\n' {
+            break;
+        }
+        line.push(b[0]);
+    }
+    let fail = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the app did not prove its identity to the helper",
+        )
+    };
+    let text = std::str::from_utf8(&line).map_err(|_| fail())?;
+    let secret: [u8; APP_SECRET_LEN] = parse_app_commit(text).ok_or_else(fail)?;
+    if !constant_time_eq(&app_commit_for(&secret), &auth.app_commit) {
+        return Err(fail());
+    }
+    Ok(())
 }
 
 /// Connects to a Unix domain socket created by the desktop app, authenticates with the
@@ -271,12 +400,32 @@ pub fn connect_and_serve_unix(
     token_file: &Path,
     policy: &HelperPolicy,
 ) -> std::io::Result<()> {
+    connect_unix(socket_path, token_file, policy, None)
+}
+
+/// Like [`connect_and_serve_unix`], and also requires the app to prove it launched the
+/// helper ([`HelperMutualAuth`]) before serving anything.
+#[cfg(unix)]
+pub fn connect_and_serve_unix_mutual(
+    socket_path: &Path,
+    token_file: &Path,
+    policy: &HelperPolicy,
+    auth: &HelperMutualAuth,
+) -> std::io::Result<()> {
+    connect_unix(socket_path, token_file, policy, Some(auth))
+}
+
+#[cfg(unix)]
+fn connect_unix(
+    socket_path: &Path,
+    token_file: &Path,
+    policy: &HelperPolicy,
+    auth: Option<&HelperMutualAuth>,
+) -> std::io::Result<()> {
     use std::os::unix::net::UnixStream;
-    let token = read_and_unlink_token(token_file)?;
+    let token = read_and_unlink_token(token_file, auth.and_then(|a| a.token_owner_uid))?;
     let mut stream = UnixStream::connect(socket_path)?;
-    stream.write_all(token.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
+    helper_handshake(&mut stream, &token, auth)?;
     let mut reader = stream.try_clone()?;
     serve(&mut reader, &mut stream, policy)
 }
@@ -289,6 +438,26 @@ pub fn connect_and_serve_tcp(
     token_file: &Path,
     policy: &HelperPolicy,
 ) -> std::io::Result<()> {
+    connect_tcp(addr, token_file, policy, None)
+}
+
+/// Like [`connect_and_serve_tcp`], and also requires the app to prove it launched the
+/// helper ([`HelperMutualAuth`]) before serving anything.
+pub fn connect_and_serve_tcp_mutual(
+    addr: &str,
+    token_file: &Path,
+    policy: &HelperPolicy,
+    auth: &HelperMutualAuth,
+) -> std::io::Result<()> {
+    connect_tcp(addr, token_file, policy, Some(auth))
+}
+
+fn connect_tcp(
+    addr: &str,
+    token_file: &Path,
+    policy: &HelperPolicy,
+    auth: Option<&HelperMutualAuth>,
+) -> std::io::Result<()> {
     use std::net::{SocketAddr, TcpStream};
     let parsed: SocketAddr = addr
         .parse()
@@ -298,12 +467,10 @@ pub fn connect_and_serve_tcp(
             "helper TCP connections are restricted to loopback",
         ));
     }
-    let token = read_and_unlink_token(token_file)?;
+    let token = read_and_unlink_token(token_file, auth.and_then(|a| a.token_owner_uid))?;
     let mut stream = TcpStream::connect(parsed)?;
     let _ = stream.set_nodelay(true);
-    stream.write_all(token.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
+    helper_handshake(&mut stream, &token, auth)?;
     let mut reader = stream.try_clone()?;
     serve(&mut reader, &mut stream, policy)
 }
@@ -311,9 +478,38 @@ pub fn connect_and_serve_tcp(
 /// Reads the initial one-time authentication line from a reverse-connected helper stream
 /// and returns a [`HelperClient`] if it matches `expected_token`.
 pub fn accept_authenticated<R, W>(
-    mut reader: R,
+    reader: R,
     writer: W,
     expected_token: &str,
+) -> Result<HelperClient>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    accept_inner(reader, writer, expected_token, None)
+}
+
+/// Like [`accept_authenticated`], then proves the app's identity to a helper started
+/// with [`HelperMutualAuth`] by sending `app_secret` (whose [`app_commit_for`] the
+/// helper was given).
+pub fn accept_authenticated_mutual<R, W>(
+    reader: R,
+    writer: W,
+    expected_token: &str,
+    app_secret: &[u8; APP_SECRET_LEN],
+) -> Result<HelperClient>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    accept_inner(reader, writer, expected_token, Some(app_secret))
+}
+
+fn accept_inner<R, W>(
+    mut reader: R,
+    mut writer: W,
+    expected_token: &str,
+    app_secret: Option<&[u8; APP_SECRET_LEN]>,
 ) -> Result<HelperClient>
 where
     R: Read + Send + 'static,
@@ -331,6 +527,12 @@ where
             std::io::ErrorKind::PermissionDenied,
             "helper authentication failed",
         )));
+    }
+    if let Some(secret) = app_secret {
+        let mut line = crate::util::hex_lower(secret).into_bytes();
+        line.push(b'\n');
+        writer.write_all(&line)?;
+        writer.flush()?;
     }
     HelperClient::new(reader, writer)
 }
@@ -773,21 +975,26 @@ fn wait_bounded(child: &mut Child, limit: Duration) -> bool {
 }
 
 /// Opens `path` read-only for the helper and checks what was actually opened: a disk
-/// device, or (with `allow_files`) a regular file. On Unix the path is resolved first
-/// and the result opened with `O_NOFOLLOW`, so a symbolic link swapped in after the
-/// policy check cannot redirect the open; the opened file's own type is then verified.
+/// device, or (with `allow_files`) a regular file. On Unix the path is resolved ONCE;
+/// that exact canonical path is what is validated (on macOS it must name a
+/// `/dev/diskN…` or `/dev/rdiskN…` node) and what is opened, with `O_NOFOLLOW`, so a
+/// symbolic link swapped in after the check cannot redirect the open; the opened
+/// file's own type is then verified.
 fn open_for_helper(path: &Path, allow_files: bool) -> std::io::Result<Arc<dyn BlockDevice>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
         let canonical = std::fs::canonicalize(path)?;
+        let disk_name =
+            !cfg!(target_os = "macos") || crate::devices::is_macos_disk_node_name(&canonical);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&canonical)?;
         let meta = file.metadata()?;
         let ft = meta.file_type();
-        let device = ft.is_block_device() || (cfg!(target_os = "macos") && ft.is_char_device());
+        let device = disk_name
+            && (ft.is_block_device() || (cfg!(target_os = "macos") && ft.is_char_device()));
         if !(device || (allow_files && ft.is_file())) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -1135,5 +1342,128 @@ mod tests {
         drop(dev);
         drop(client);
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutual_auth_requires_the_apps_secret() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("disk.img");
+        let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&img, &data).unwrap();
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let secret = generate_app_secret();
+        assert_ne!(secret, generate_app_secret());
+        let auth = HelperMutualAuth {
+            app_commit: app_commit_for(&secret),
+            token_owner_uid: None,
+        };
+        let commit_hex = crate::util::hex_lower(&auth.app_commit);
+        assert_eq!(parse_app_commit(&commit_hex), Some(auth.app_commit));
+        assert_eq!(parse_app_commit("zz"), None);
+
+        for (n, good) in [(0, true), (1, false)] {
+            let sock = dir.path().join(format!("h{n}.sock"));
+            let tok_file = dir.path().join(format!("tok{n}"));
+            std::fs::write(&tok_file, token).unwrap();
+            let listener = UnixListener::bind(&sock).unwrap();
+            let (sock_bg, tok_bg) = (sock.clone(), tok_file.clone());
+            let server = std::thread::spawn(move || {
+                connect_and_serve_unix_mutual(
+                    &sock_bg,
+                    &tok_bg,
+                    &HelperPolicy {
+                        allow_regular_files: true,
+                    },
+                    &auth,
+                )
+            });
+            let (stream, _) = listener.accept().unwrap();
+            let reader = stream.try_clone().unwrap();
+            let sent = if good { secret } else { [7u8; APP_SECRET_LEN] };
+            let accepted = accept_authenticated_mutual(reader, stream, token, &sent);
+            if good {
+                let client = Arc::new(accepted.unwrap());
+                let dev = client.open_device(&img.to_string_lossy()).unwrap();
+                let mut buf = vec![0u8; 4096];
+                dev.read_exact_at(0, &mut buf).unwrap();
+                assert_eq!(&buf[..], &data[..4096]);
+                drop(dev);
+                drop(client);
+                server.join().unwrap().unwrap();
+            } else {
+                // The helper refuses before serving anything.
+                let err = server.join().unwrap().unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                // The app side may already see the connection closed.
+                if let Ok(client) = accepted {
+                    assert!(Arc::new(client)
+                        .open_device(&img.to_string_lossy())
+                        .is_err());
+                }
+            }
+            assert!(!tok_file.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_files_must_be_private_regular_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        let real = dir.path().join("real");
+        std::fs::write(&real, token).unwrap();
+        // A symbolic link is never followed (and is removed).
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_and_unlink_token(&link, None).is_err());
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(real.exists());
+        // World-writable: rejected.
+        let ww = dir.path().join("ww");
+        std::fs::write(&ww, token).unwrap();
+        std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(read_and_unlink_token(&ww, None).is_err());
+        // Wrong owner: rejected; right owner: accepted.
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(&real).unwrap().uid();
+        let other = dir.path().join("other");
+        std::fs::write(&other, token).unwrap();
+        assert!(read_and_unlink_token(&other, Some(uid.wrapping_add(1))).is_err());
+        assert_eq!(read_and_unlink_token(&real, Some(uid)).unwrap(), token);
+        assert!(!real.exists());
+    }
+
+    #[test]
+    fn macos_disk_node_names_are_exact() {
+        for ok in [
+            "/dev/disk4",
+            "/dev/rdisk4",
+            "/dev/disk4s2",
+            "/dev/rdisk10s2s1",
+        ] {
+            assert!(
+                crate::devices::is_macos_disk_node_name(Path::new(ok)),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "/dev/mem",
+            "/dev/disk",
+            "/dev/disks",
+            "/dev/disk4s",
+            "/dev/disk4x",
+            "/dev/rdisk/../mem",
+            "/tmp/dev/disk4",
+            "/dev/disk4/..",
+            "/dev/klog",
+        ] {
+            assert!(
+                !crate::devices::is_macos_disk_node_name(Path::new(bad)),
+                "{bad}"
+            );
+        }
     }
 }

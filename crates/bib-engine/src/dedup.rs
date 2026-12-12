@@ -54,8 +54,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{EngineError, Result};
-use crate::preview::{EntryReader, RecoveryContext};
-use crate::session::{DedupCandidate, HealthState, ScanSession};
+use crate::preview::RecoveryContext;
+use crate::session::{ContentLocation, DedupCandidate, HealthState, ScanSession};
 use crate::verify::PROBE_LEN;
 
 /// A content fingerprint: SHA-256 of the size and the first and last 4 KiB.
@@ -87,22 +87,23 @@ pub fn tier_rank(source: EntrySource) -> u8 {
 
 /// The fingerprint of entry `id` (`size` bytes), or `None` when it cannot be read.
 pub fn fingerprint(ctx: &RecoveryContext, id: i64, size: u64) -> Option<Fingerprint> {
+    // One location lookup for both ends.
+    let loc = ctx.session().content_location(id).ok()?;
+    let mut read = |_: i64, offset: u64, dst: &mut [u8]| ctx.read_location(&loc, offset, dst);
     let head_len = usize::try_from(size.min(PROBE_LEN as u64)).ok()?;
-    let head = ctx.read_entry_range(id, 0, head_len).ok()?;
-    if head.len() != head_len {
+    let mut buf = vec![0u8; head_len];
+    if !read_full(&mut read, id, 0, &mut buf).ok()? {
         return None;
     }
     let mut h = Sha256::new();
     h.update(size.to_le_bytes());
-    h.update(&head);
+    h.update(&buf);
     if size > PROBE_LEN as u64 {
-        let tail = ctx
-            .read_entry_range(id, size - PROBE_LEN as u64, PROBE_LEN)
-            .ok()?;
-        if tail.len() != PROBE_LEN {
+        buf.resize(PROBE_LEN, 0);
+        if !read_full(&mut read, id, size - PROBE_LEN as u64, &mut buf).ok()? {
             return None;
         }
-        h.update(&tail);
+        h.update(&buf);
     }
     Some(h.finalize().into())
 }
@@ -120,9 +121,9 @@ pub fn deduplicate(ctx: &RecoveryContext) -> Result<DedupReport> {
                 if buf.is_empty() {
                     buf = vec![0u8; FULL_HASH_BUF];
                 }
-                let reader = ctx.open_entry_reader(c.id).ok()?;
+                let loc = ctx.session().content_location(c.id).ok()?;
                 let mut read = |_: i64, offset: u64, dst: &mut [u8]| -> Result<usize> {
-                    reader.read_at(offset, dst)
+                    ctx.read_location(&loc, offset, dst)
                 };
                 full_hash(c.id, c.size, &mut read, &mut buf, &never).ok()?
             }
@@ -223,6 +224,16 @@ fn run(session: &ScanSession, mut fp: Option<FingerprintFn<'_>>) -> Result<Dedup
         if g.len() >= 2 && spans_tiers(&g) {
             groups.push((format!("path:{size}:{path}"), g, true));
         }
+    }
+    // Groups (and the copies inside them) are fingerprinted in on-disk order, so a
+    // spinning disk reads forward instead of seeking at random.
+    let first_phys = |g: &[DedupCandidate]| g.iter().filter_map(|c| c.primary_phys).min();
+    groups.sort_by(|a, b| {
+        (first_phys(&a.1).unwrap_or(u64::MAX), &a.0)
+            .cmp(&(first_phys(&b.1).unwrap_or(u64::MAX), &b.0))
+    });
+    for (_, g, _) in &mut groups {
+        g.sort_by_key(|c| (c.primary_phys.unwrap_or(u64::MAX), c.id));
     }
     let mut full: HashMap<i64, Option<Fingerprint>> = HashMap::new();
     for (key, group, needs_fp) in groups {
@@ -421,14 +432,18 @@ pub fn find_content_duplicates(
             path: e.path,
         });
     }
-    // Keep one reader open so streaming a file does not re-query its location.
-    let mut current: Option<(i64, EntryReader<'_>)> = None;
+    // Hash in on-disk order (unknown locations last).
+    let ids: Vec<i64> = candidates.iter().map(|c| c.id).collect();
+    let phys = session.first_phys_offsets(&ids)?;
+    candidates.sort_by_key(|c| (phys.get(&c.id).copied().unwrap_or(u64::MAX), c.id));
+    // Keep the current file's location so streaming it does not re-query SQLite.
+    let mut current: Option<(i64, ContentLocation)> = None;
     let mut read = |id: i64, offset: u64, buf: &mut [u8]| -> Result<usize> {
         if current.as_ref().is_none_or(|(cid, _)| *cid != id) {
-            current = Some((id, ctx.open_entry_reader(id)?));
+            current = Some((id, session.content_location(id)?));
         }
         match &current {
-            Some((_, r)) => r.read_at(offset, buf),
+            Some((_, loc)) => ctx.read_location(loc, offset, buf),
             None => Ok(0),
         }
     };
@@ -443,60 +458,58 @@ pub fn group_content_duplicates(
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<DuplicateGroup>> {
     // Stage 1: exact size, no I/O.
-    let mut by_size: HashMap<u64, Vec<&ContentCandidate>> = HashMap::new();
+    let mut size_count: HashMap<u64, usize> = HashMap::new();
     for c in candidates.iter().filter(|c| c.size > 0) {
-        by_size.entry(c.size).or_default().push(c);
+        *size_count.entry(c.size).or_default() += 1;
     }
-    let mut same_size: Vec<Vec<&ContentCandidate>> =
-        by_size.into_values().filter(|g| g.len() >= 2).collect();
-    same_size.sort_by_key(|g| g.first().map_or(0, |c| c.size));
-    let mut total: u64 = same_size.iter().map(|g| g.len() as u64).sum();
+    // Stages 2 and 3 read files in the order given (callers pass them in disk order).
+    let same_size: Vec<&ContentCandidate> = candidates
+        .iter()
+        .filter(|c| c.size > 0 && size_count.get(&c.size).copied().unwrap_or(0) >= 2)
+        .collect();
+    let mut total = same_size.len() as u64;
     let mut done = 0u64;
     on_progress(done, total);
 
     // Stage 2: head + tail hash (the full hash for files up to 2 x PARTIAL_HASH_LEN).
-    let mut full: HashMap<(u64, [u8; 32]), Vec<&ContentCandidate>> = HashMap::new();
-    let mut partial: Vec<Vec<&ContentCandidate>> = Vec::new();
+    let mut split: HashMap<(u64, [u8; 32]), Vec<usize>> = HashMap::new();
     let mut head = vec![0u8; PARTIAL_HASH_LEN * 2];
-    for group in same_size {
-        let mut split: HashMap<[u8; 32], Vec<&ContentCandidate>> = HashMap::new();
-        let mut small = false;
-        for c in group {
-            if stop.load(Ordering::Relaxed) {
-                return Err(EngineError::Cancelled);
-            }
-            small = c.size <= (PARTIAL_HASH_LEN * 2) as u64;
-            if let Some(h) = partial_hash(c, read, &mut head)? {
-                split.entry(h).or_default().push(c);
-            }
-            done += 1;
-            on_progress(done, total);
+    for (i, c) in same_size.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
         }
-        for (h, g) in split {
-            if g.len() < 2 {
-                continue;
-            }
-            match g.first() {
-                Some(first) if small => {
-                    full.entry((first.size, h)).or_default().extend(g);
-                }
-                _ => partial.push(g),
-            }
+        if let Some(h) = partial_hash(c, read, &mut head)? {
+            split.entry((c.size, h)).or_default().push(i);
+        }
+        done += 1;
+        on_progress(done, total);
+    }
+    let mut full: HashMap<(u64, [u8; 32]), Vec<&ContentCandidate>> = HashMap::new();
+    let mut needs_full: Vec<usize> = Vec::new();
+    for ((size, h), g) in split {
+        if g.len() < 2 {
+            continue;
+        }
+        if size <= (PARTIAL_HASH_LEN * 2) as u64 {
+            full.entry((size, h))
+                .or_default()
+                .extend(g.iter().filter_map(|&i| same_size.get(i).copied()));
+        } else {
+            needs_full.extend(g);
         }
     }
+    needs_full.sort_unstable();
 
     // Stage 3: full hash, only where the partial hashes collide.
-    total += partial.iter().map(|g| g.len() as u64).sum::<u64>();
+    total += needs_full.len() as u64;
     on_progress(done, total);
     let mut buf = vec![0u8; FULL_HASH_BUF];
-    for group in partial {
-        for c in group {
-            if let Some(h) = full_hash(c.id, c.size, read, &mut buf, stop)? {
-                full.entry((c.size, h)).or_default().push(c);
-            }
-            done += 1;
-            on_progress(done, total);
+    for c in needs_full.iter().filter_map(|&i| same_size.get(i).copied()) {
+        if let Some(h) = full_hash(c.id, c.size, read, &mut buf, stop)? {
+            full.entry((c.size, h)).or_default().push(c);
         }
+        done += 1;
+        on_progress(done, total);
     }
 
     let mut out: Vec<DuplicateGroup> = full

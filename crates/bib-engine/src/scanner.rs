@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -497,8 +497,11 @@ fn carve_config(
 
 /// Carved hits are written in batches of this size.
 const CARVE_BATCH: usize = 128;
-/// Maximum consecutive queued metadata entries coalesced into one SQLite transaction.
-const FS_BATCH_MAX: usize = 4096;
+/// Queued metadata entries are committed in one SQLite transaction once this many are
+/// pending...
+const FS_BATCH_MAX: usize = 8192;
+/// ...or once the oldest pending one waited this long.
+const FS_FLUSH_EVERY: Duration = Duration::from_millis(500);
 /// Maximum interval between flushing pending carved hits to SQLite.
 const HIT_FLUSH_EVERY: Duration = Duration::from_secs(1);
 /// Minimum interval between carving checkpoint writes.
@@ -524,6 +527,9 @@ struct RunState<'a> {
     carve_scanned: u64,
     last_checkpoint: Instant,
     last_hit_flush: Instant,
+    last_fs_flush: Instant,
+    /// `pending_fs` holds orphans found by a block sweep.
+    pending_orphans: bool,
 }
 
 impl RunState<'_> {
@@ -550,10 +556,23 @@ impl RunState<'_> {
         Ok(())
     }
 
+    /// Commits pending metadata entries when the batch is full or due.
+    fn maybe_flush_fs_entries(&mut self) -> Result<()> {
+        if !self.pending_fs.is_empty()
+            && (self.pending_fs.len() >= FS_BATCH_MAX
+                || self.last_fs_flush.elapsed() >= FS_FLUSH_EVERY)
+        {
+            self.flush_fs_entries()?;
+        }
+        Ok(())
+    }
+
     fn flush_fs_entries(&mut self) -> Result<()> {
         if self.pending_fs.is_empty() {
             return Ok(());
         }
+        self.last_fs_flush = Instant::now();
+        self.pending_orphans = false;
         let mut batch = std::mem::take(&mut self.pending_fs);
         let has_orphan = batch
             .iter()
@@ -642,16 +661,30 @@ impl RunState<'_> {
         }));
     }
 
+    /// Handles one message from the driver or carver. Metadata entries are committed
+    /// in batches ([`FS_BATCH_MAX`] rows or [`FS_FLUSH_EVERY`]), and always before a
+    /// phase change, the sweep hand-over and the end of a pass, so events that refer
+    /// to stored entries never overtake them.
     fn handle(&mut self, msg: Msg, out: &mut Outcome) -> Result<()> {
-        if !matches!(msg, Msg::Fs(ScanEvent::EntriesBatch(_))) {
+        // Carving progress only flows during a carving pass or fused sweep, where the
+        // driver's entries (orphans found by the sweep) are sparse: committing them at
+        // each progress step streams them while the sweep runs, at little cost.
+        if matches!(
+            msg,
+            Msg::Fs(ScanEvent::PhaseChanged { .. })
+                | Msg::FsDone(_)
+                | Msg::SweepStart(_)
+                | Msg::Carve(_)
+                | Msg::CarveDone(_)
+        ) {
             self.flush_fs_entries()?;
         }
         match msg {
             Msg::Fs(ScanEvent::EntriesBatch(batch)) => {
+                self.pending_orphans |= batch
+                    .iter()
+                    .any(|e| e.source == bib_fs::EntrySource::DeletedOrphan);
                 self.pending_fs.extend(batch);
-                if self.pending_fs.len() >= FS_BATCH_MAX {
-                    self.flush_fs_entries()?;
-                }
             }
             Msg::Fs(ScanEvent::PhaseChanged { phase }) => {
                 (self.emit)(EngineEvent::PhaseChanged { phase });
@@ -661,7 +694,14 @@ impl RunState<'_> {
                 bytes_done,
                 bytes_total,
                 ..
-            }) => self.progress(phase, bytes_done, bytes_total),
+            }) => {
+                // Orphans found by a block sweep are sparse and stream as the sweep
+                // advances; the dense tree passes keep their batches.
+                if self.pending_orphans {
+                    self.flush_fs_entries()?;
+                }
+                self.progress(phase, bytes_done, bytes_total);
+            }
             Msg::Fs(ScanEvent::HistoryPoints(points)) => {
                 self.session.add_history_points(&points)?;
                 (self.emit)(EngineEvent::HistoryPoints(points));
@@ -720,7 +760,7 @@ impl RunState<'_> {
                 out.carve = Some(r);
             }
         }
-        Ok(())
+        self.maybe_flush_fs_entries()
     }
 }
 
@@ -1001,6 +1041,8 @@ impl Scanner {
             carve_scanned: 0,
             last_checkpoint: Instant::now(),
             last_hit_flush: Instant::now(),
+            last_fs_flush: Instant::now(),
+            pending_orphans: false,
         };
         for w in early_warnings {
             state.warn(w)?;
@@ -1073,21 +1115,7 @@ impl Scanner {
                     if config.stop_flag.load(Ordering::Relaxed) {
                         stop.store(true, Ordering::Relaxed);
                     }
-                    let next = if !state.pending_fs.is_empty() && first_error.is_none() {
-                        match rx.try_recv() {
-                            Ok(msg) => Ok(msg),
-                            Err(TryRecvError::Empty) => {
-                                if let Err(e) = state.flush_fs_entries() {
-                                    stop.store(true, Ordering::Relaxed);
-                                    first_error = Some(e);
-                                }
-                                continue;
-                            }
-                            Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
-                        }
-                    } else {
-                        rx.recv_timeout(Duration::from_millis(100))
-                    };
+                    let next = rx.recv_timeout(Duration::from_millis(100));
                     match next {
                         Ok(msg) => {
                             if first_error.is_none() {
@@ -1098,7 +1126,15 @@ impl Scanner {
                                 }
                             }
                         }
-                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Timeout) => {
+                            if first_error.is_none() {
+                                if let Err(e) = state.maybe_flush_fs_entries() {
+                                    stop.store(true, Ordering::Relaxed);
+                                    state.pending_fs.clear();
+                                    first_error = Some(e);
+                                }
+                            }
+                        }
                         Err(RecvTimeoutError::Disconnected) => {
                             if first_error.is_none() {
                                 if let Err(e) = state.flush_fs_entries() {
@@ -1157,21 +1193,7 @@ impl Scanner {
                     if config.stop_flag.load(Ordering::Relaxed) {
                         stop.store(true, Ordering::Relaxed);
                     }
-                    let next = if !state.pending_fs.is_empty() && first_error.is_none() {
-                        match rx.try_recv() {
-                            Ok(msg) => Ok(msg),
-                            Err(TryRecvError::Empty) => {
-                                if let Err(e) = state.flush_fs_entries() {
-                                    stop.store(true, Ordering::Relaxed);
-                                    first_error = Some(e);
-                                }
-                                continue;
-                            }
-                            Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
-                        }
-                    } else {
-                        rx.recv_timeout(Duration::from_millis(100))
-                    };
+                    let next = rx.recv_timeout(Duration::from_millis(100));
                     match next {
                         Ok(msg) => {
                             if first_error.is_none() {
@@ -1182,7 +1204,15 @@ impl Scanner {
                                 }
                             }
                         }
-                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Timeout) => {
+                            if first_error.is_none() {
+                                if let Err(e) = state.maybe_flush_fs_entries() {
+                                    stop.store(true, Ordering::Relaxed);
+                                    state.pending_fs.clear();
+                                    first_error = Some(e);
+                                }
+                            }
+                        }
                         Err(RecvTimeoutError::Disconnected) => {
                             if first_error.is_none() {
                                 if let Err(e) = state.flush_fs_entries() {
@@ -1298,6 +1328,10 @@ impl Scanner {
         meta.updated_at = now_ms();
         meta.finished_at = Some(meta.updated_at);
         state.session.put_scan_meta(&meta)?;
+        // Browsing and search indexes are built once, after the bulk inserts.
+        if let Err(e) = state.session.ensure_query_indexes() {
+            state.warn(format!("could not build the browsing indexes: {e}"))?;
+        }
 
         let summary = ScanSummary {
             status: meta.status,
@@ -1387,6 +1421,8 @@ mod tests {
             carve_scanned: 0,
             last_checkpoint: long_ago,
             last_hit_flush: Instant::now(),
+            last_fs_flush: Instant::now(),
+            pending_orphans: false,
         };
         let mut out = Outcome::default();
         state.handle(Msg::Hit(hit(1, 8192)), &mut out).unwrap();

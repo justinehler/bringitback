@@ -266,6 +266,10 @@ struct ScanArgs {
     /// Start over instead of resuming an existing session
     #[arg(long)]
     new: bool,
+    /// Allow the --session file to be on the drive being scanned (writing there can
+    /// overwrite the deleted files being recovered; unsafe)
+    #[arg(long, requires = "session")]
+    allow_same_device: bool,
     /// Probe deleted files to detect TRIM-zeroed or overwritten blocks
     #[arg(long)]
     verify: bool,
@@ -834,11 +838,7 @@ fn unlock_cmd(a: UnlockCmdArgs) -> CliResult {
     let sel = Selection::new(a.partition, a.whole);
     let outer = Source::open(&a.source)?;
     if let Some(out) = &a.output {
-        let dir = out
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        bib_engine::check_destination(&outer, dir, a.allow_same_device)?;
+        bib_engine::guard_output_file(&outer, out, a.allow_same_device)?;
     }
     let OpenedSource {
         source, container, ..
@@ -988,17 +988,29 @@ fn default_session_path(outer: &Source, source_path: &Path) -> CliResult<PathBuf
     )))
 }
 
-/// Warns when an explicit `--session` file lies on the drive being scanned.
-fn warn_session_on_source(outer: &Source, session: &Path) {
-    if matches!(outer.origin(), bib_engine::SourceOrigin::RawDevice(_))
-        && bib_engine::check_destination(outer, session, false).is_err()
-    {
+/// Refuses an explicit `--session` file on the drive being scanned (a raw device;
+/// sessions next to an image file are fine), unless `allow` is set, which only warns.
+fn check_session_location(outer: &Source, session: &Path, allow: bool) -> CliResult<()> {
+    if !matches!(outer.origin(), bib_engine::SourceOrigin::RawDevice(_)) {
+        return Ok(());
+    }
+    let Err(e) = bib_engine::check_destination(outer, session, false) else {
+        return Ok(());
+    };
+    if allow {
         eprintln!(
             "bib: warning: the session file {} may be on the drive being scanned; writing \
-             there can overwrite deleted files. Prefer a session on another drive",
+             there can overwrite deleted files",
             session.display()
         );
+        return Ok(());
     }
+    Err(EngineError::SameDevice(format!(
+        "refusing to save the scan session at {}: {e}. Writing to the drive being scanned \
+         can overwrite the files you are trying to get back; choose a session file on \
+         another drive (or pass --allow-same-device)",
+        session.display()
+    )))
 }
 
 fn remove_session(path: &Path) -> CliResult<()> {
@@ -1105,7 +1117,7 @@ fn scan(a: ScanArgs) -> CliResult {
     let outer = Source::open(&a.source)?;
     let path = match &a.session {
         Some(p) => {
-            warn_session_on_source(&outer, p);
+            check_session_location(&outer, p, a.allow_same_device)?;
             p.clone()
         }
         None => default_session_path(&outer, &a.source)?,

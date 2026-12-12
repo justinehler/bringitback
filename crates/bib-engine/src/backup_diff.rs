@@ -8,9 +8,11 @@
 //!    followed, cancellable); only regular files whose size equals some session file's
 //!    size are kept as candidates. Nothing else is read.
 //! 3. For each size shared by both sides, a SHA-256 of the first 64 KiB is computed for
-//!    the backup candidates and, only when such a bucket exists, for the session files
-//!    (read from the source). Files of at most 64 KiB are then decided; larger ones get
-//!    a full SHA-256 only when their prefix hash collides.
+//!    the backup candidates and then for the session files of those sizes (read from
+//!    the source in on-disk order, whatever their size, so a spinning disk reads
+//!    forward). Files of at most 64 KiB are then decided; larger ones get a full SHA-256
+//!    only when their prefix hash collides, continuing the prefix hash instead of
+//!    reading the prefix again.
 //!
 //! A session file is "matched" when a backup file has byte-identical content; every
 //! other file (including ones that cannot be read) is "missing" and can be recovered
@@ -30,6 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{EngineError, Result};
 use crate::preview::RecoveryContext;
+use crate::session::ContentLocation;
 
 /// Bytes hashed for the quick prefix comparison.
 pub const PREFIX_BYTES: usize = 64 << 10;
@@ -117,6 +120,10 @@ pub struct BackupDiffResult {
     pub backup_errors: u64,
     /// `true` when the walk hit `max_files` or `max_depth` (some backup files unseen).
     pub walk_truncated: bool,
+    /// Session files read because a backup file had the same size (the others were
+    /// decided without reading anything).
+    #[serde(default)]
+    pub same_size_candidates: u64,
 }
 
 type Digest32 = [u8; 32];
@@ -234,39 +241,65 @@ fn hash_file(
     (total == limit.min(expect)).then(|| h.finalize().into())
 }
 
-/// SHA-256 of a session entry's first `limit` bytes, read from the source.
-fn hash_entry(
+/// Feeds bytes `from..to` of a session entry's content (read from the source) into
+/// `h`. `Ok(false)` when the content ends early (it cannot equal a complete backup
+/// file).
+#[allow(clippy::too_many_arguments)]
+fn hash_entry_range(
     ctx: &RecoveryContext,
-    id: i64,
-    limit: u64,
+    loc: &ContentLocation,
+    from: u64,
+    to: u64,
+    h: &mut Sha256,
+    buf: &mut [u8],
     stop: &AtomicBool,
     hashed: &mut u64,
-) -> Result<Option<Digest32>> {
-    let reader = ctx.open_entry_reader(id)?;
-    let want = limit.min(reader.len());
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; CHUNK.min(usize::try_from(want).unwrap_or(CHUNK)).max(1)];
-    let mut off = 0u64;
-    while off < want {
+) -> Result<bool> {
+    let mut off = from;
+    while off < to {
         if stop.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
         }
-        let take = usize::try_from(want - off)
+        let take = usize::try_from(to - off)
             .unwrap_or(usize::MAX)
             .min(buf.len());
         let Some(dst) = buf.get_mut(..take) else {
-            break;
+            return Ok(false);
         };
-        let n = reader.read_at(off, dst)?;
+        let n = ctx.read_location(loc, off, dst)?;
         if n == 0 {
-            // Content ends early: it cannot equal a complete backup file.
-            return Ok(None);
+            return Ok(false);
         }
         h.update(dst.get(..n).unwrap_or_default());
         off += n as u64;
+        *hashed += n as u64;
     }
-    *hashed += off;
-    Ok(Some(h.finalize().into()))
+    Ok(true)
+}
+
+/// A session file whose prefix hash matched a backup file's: the hash state after the
+/// prefix, to be continued over the rest of the content.
+struct Collision {
+    id: i64,
+    size: u64,
+    prefix: Digest32,
+    state: Sha256,
+}
+
+/// Counts size buckets as their last session file is decided.
+struct BucketTally {
+    remaining: HashMap<u64, usize>,
+}
+
+impl BucketTally {
+    fn done_one(&mut self, size: u64, prog: &mut BackupDiffProgress) {
+        if let Some(n) = self.remaining.get_mut(&size) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                prog.buckets_done += 1;
+            }
+        }
+    }
 }
 
 /// Compares the session behind `ctx` with the backup folder `backup_dir`. See the
@@ -287,9 +320,9 @@ pub fn diff_backup(
         )));
     }
     let stop = Arc::clone(&opts.stop_flag);
-    let files = ctx.session().file_sizes(opts.deleted_only)?;
+    let files = ctx.session().file_sizes_with_phys(opts.deleted_only)?;
     let mut by_size: HashMap<u64, Vec<i64>> = HashMap::new();
-    for &(id, size) in &files {
+    for &(id, size, _) in &files {
         by_size.entry(size).or_default().push(id);
     }
     let sizes: HashSet<u64> = by_size.keys().copied().collect();
@@ -316,7 +349,7 @@ pub fn diff_backup(
         ..
     } = walker;
 
-    // 2. Hash bucket by bucket, in size order (deterministic).
+    // 2a. Prefix hashes of the backup candidates, bucket by bucket in size order.
     let mut buckets: Vec<(u64, Vec<PathBuf>)> = candidates.into_iter().collect();
     buckets.sort_by_key(|(size, _)| *size);
     prog.phase = BackupDiffPhase::Hashing;
@@ -326,6 +359,10 @@ pub fn diff_backup(
     let mut matched: HashSet<i64> = HashSet::new();
     let mut unreadable = 0u64;
     let mut hashed = 0u64;
+    let mut backup_prefix: HashMap<u64, HashMap<Digest32, Vec<PathBuf>>> = HashMap::new();
+    let mut tally = BucketTally {
+        remaining: HashMap::new(),
+    };
     for (size, paths) in buckets {
         if stop.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
@@ -340,11 +377,18 @@ pub fn diff_backup(
             continue;
         }
         let prefix_len = (PREFIX_BYTES as u64).min(size);
-        // Backup prefixes.
-        let mut backup_prefix: HashMap<Digest32, Vec<&PathBuf>> = HashMap::new();
-        for p in &paths {
-            match hash_file(p, prefix_len, size, &stop, &mut hashed) {
-                Some(d) => backup_prefix.entry(d).or_default().push(p),
+        let mut bucket: HashMap<Digest32, Vec<PathBuf>> = HashMap::new();
+        for p in paths {
+            match hash_file(&p, prefix_len, size, &stop, &mut hashed) {
+                Some(d) => {
+                    if last.elapsed() >= PROGRESS_EVERY {
+                        prog.bytes_hashed = hashed;
+                        prog.current = p.to_string_lossy().into_owned();
+                        progress(&prog);
+                        last = Instant::now();
+                    }
+                    bucket.entry(d).or_default().push(p);
+                }
                 None => {
                     if stop.load(Ordering::Relaxed) {
                         return Err(EngineError::Cancelled);
@@ -352,67 +396,130 @@ pub fn diff_backup(
                     backup_errors += 1;
                 }
             }
-            if last.elapsed() >= PROGRESS_EVERY {
-                prog.bytes_hashed = hashed;
-                prog.current = p.to_string_lossy().into_owned();
-                progress(&prog);
-                last = Instant::now();
-            }
         }
-        if backup_prefix.is_empty() {
+        if bucket.is_empty() {
             prog.buckets_done += 1;
             continue;
         }
-        // Full hashes of backup files, computed lazily and once.
-        let mut backup_full: HashMap<&PathBuf, Option<Digest32>> = HashMap::new();
-        for &id in ids {
-            let prefix = match hash_entry(ctx, id, prefix_len, &stop, &mut hashed) {
-                Ok(Some(d)) => d,
-                Ok(None) => {
-                    unreadable += 1;
-                    continue;
-                }
-                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                Err(_) => {
-                    unreadable += 1;
-                    continue;
-                }
-            };
-            let Some(same_prefix) = backup_prefix.get(&prefix) else {
+        tally.remaining.insert(size, ids.len());
+        backup_prefix.insert(size, bucket);
+    }
+
+    // 2b. Prefix hashes of the session files of those sizes, in on-disk order.
+    let mut work: Vec<(u64, i64, u64)> = files
+        .iter()
+        .filter(|(_, size, _)| backup_prefix.contains_key(size))
+        .map(|&(id, size, phys)| (phys.unwrap_or(u64::MAX), id, size))
+        .collect();
+    work.sort_unstable();
+    let same_size_candidates = work.len() as u64;
+    let mut buf = vec![0u8; CHUNK];
+    let mut collisions: Vec<Collision> = Vec::new();
+    for &(_, id, size) in &work {
+        let prefix_len = (PREFIX_BYTES as u64).min(size);
+        let mut state = Sha256::new();
+        let read = ctx.session().content_location(id).and_then(|loc| {
+            hash_entry_range(
+                ctx,
+                &loc,
+                0,
+                prefix_len,
+                &mut state,
+                &mut buf,
+                &stop,
+                &mut hashed,
+            )
+        });
+        match read {
+            Ok(true) => {}
+            Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+            Ok(false) | Err(_) => {
+                unreadable += 1;
+                tally.done_one(size, &mut prog);
                 continue;
-            };
-            if size <= PREFIX_BYTES as u64 {
-                matched.insert(id);
-                continue;
-            }
-            // Prefix collision on a larger file: compare full hashes.
-            let full = match hash_entry(ctx, id, size, &stop, &mut hashed) {
-                Ok(Some(d)) => d,
-                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                Ok(None) | Err(_) => {
-                    unreadable += 1;
-                    continue;
-                }
-            };
-            for p in same_prefix {
-                let bf = *backup_full
-                    .entry(*p)
-                    .or_insert_with(|| hash_file(p, size, size, &stop, &mut hashed));
-                if stop.load(Ordering::Relaxed) {
-                    return Err(EngineError::Cancelled);
-                }
-                if bf == Some(full) {
-                    matched.insert(id);
-                    break;
-                }
-            }
-            if last.elapsed() >= PROGRESS_EVERY {
-                prog.bytes_hashed = hashed;
-                progress(&prog);
-                last = Instant::now();
             }
         }
-        prog.buckets_done += 1;
+        let prefix: Digest32 = state.clone().finalize().into();
+        let collides = backup_prefix
+            .get(&size)
+            .is_some_and(|b| b.contains_key(&prefix));
+        if collides && size <= PREFIX_BYTES as u64 {
+            matched.insert(id);
+        } else if collides {
+            collisions.push(Collision {
+                id,
+                size,
+                prefix,
+                state,
+            });
+            continue;
+        }
+        tally.done_one(size, &mut prog);
+        if last.elapsed() >= PROGRESS_EVERY {
+            prog.bytes_hashed = hashed;
+            progress(&prog);
+            last = Instant::now();
+        }
+    }
+
+    // 2c. Prefix collisions on larger files: full hashes (session side continuing the
+    // prefix state; backup side computed lazily and once per file).
+    let mut backup_full: HashMap<PathBuf, Option<Digest32>> = HashMap::new();
+    for c in collisions {
+        let Collision {
+            id,
+            size,
+            prefix,
+            mut state,
+        } = c;
+        let prefix_len = (PREFIX_BYTES as u64).min(size);
+        let read = ctx.session().content_location(id).and_then(|loc| {
+            hash_entry_range(
+                ctx,
+                &loc,
+                prefix_len,
+                size,
+                &mut state,
+                &mut buf,
+                &stop,
+                &mut hashed,
+            )
+        });
+        match read {
+            Ok(true) => {
+                let full: Digest32 = state.finalize().into();
+                let same_prefix = backup_prefix
+                    .get(&size)
+                    .and_then(|b| b.get(&prefix))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                for p in same_prefix {
+                    let bf = match backup_full.get(p) {
+                        Some(d) => *d,
+                        None => {
+                            let d = hash_file(p, size, size, &stop, &mut hashed);
+                            backup_full.insert(p.clone(), d);
+                            d
+                        }
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(EngineError::Cancelled);
+                    }
+                    if bf == Some(full) {
+                        matched.insert(id);
+                        break;
+                    }
+                }
+            }
+            Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+            Ok(false) | Err(_) => unreadable += 1,
+        }
+        tally.done_one(size, &mut prog);
+        if last.elapsed() >= PROGRESS_EVERY {
+            prog.bytes_hashed = hashed;
+            progress(&prog);
+            last = Instant::now();
+        }
     }
 
     // 3. Tally.
@@ -423,9 +530,10 @@ pub fn diff_backup(
         unreadable_entries: unreadable,
         backup_errors,
         walk_truncated,
+        same_size_candidates,
         ..BackupDiffResult::default()
     };
-    for &(id, size) in &files {
+    for &(id, size, _) in &files {
         if matched.contains(&id) {
             result.matched_entry_ids.push(id);
             result.matched_bytes = result.matched_bytes.saturating_add(size);
@@ -566,6 +674,8 @@ mod tests {
         assert_eq!(r.backup_files_indexed, 4);
         assert_eq!(r.backup_candidates, 3);
         assert_eq!(r.unreadable_entries, 0);
+        // `small`, `big`, `big_twin` and `missing` share a size with a backup file.
+        assert_eq!(r.same_size_candidates, 4);
         assert!(!r.walk_truncated);
         assert_eq!(phases.last(), Some(&BackupDiffPhase::Done));
     }

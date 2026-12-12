@@ -24,7 +24,7 @@ use bib_fs::EntryKind;
 use crate::category::extension_of;
 use crate::error::Result;
 use crate::preview::RecoveryContext;
-use crate::session::SessionEntry;
+use crate::session::{ContentLocation, SessionEntry};
 
 /// Bytes probed at each end of a file.
 pub const PROBE_LEN: usize = 4096;
@@ -306,12 +306,47 @@ pub fn verify_entry_content(ctx: &RecoveryContext, entry: &SessionEntry) -> Cont
     if entry.kind != EntryKind::File || entry.size == 0 {
         return ContentStatus::Unchecked;
     }
+    match ctx.session().content_location(entry.id) {
+        Ok(loc) => verify_location(ctx, entry, &loc),
+        Err(_) => ContentStatus::Unchecked,
+    }
+}
+
+/// Reads `len` bytes (fewer at the end) of `loc` at `offset`.
+fn read_probe(
+    ctx: &RecoveryContext,
+    loc: &ContentLocation,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; len];
+    let mut done = 0usize;
+    while let Some(dst) = out.get_mut(done..).filter(|d| !d.is_empty()) {
+        let n = ctx.read_location(loc, offset.saturating_add(done as u64), dst)?;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    out.truncate(done);
+    Ok(out)
+}
+
+/// [`verify_entry_content`] for an already-resolved content location.
+fn verify_location(
+    ctx: &RecoveryContext,
+    entry: &SessionEntry,
+    loc: &ContentLocation,
+) -> ContentStatus {
+    if entry.kind != EntryKind::File || entry.size == 0 {
+        return ContentStatus::Unchecked;
+    }
     let head_len = usize::try_from(entry.size.min(PROBE_LEN as u64)).unwrap_or(PROBE_LEN);
-    let Ok(head) = ctx.read_entry_range(entry.id, 0, head_len) else {
+    let Ok(head) = read_probe(ctx, loc, 0, head_len) else {
         return ContentStatus::Unchecked;
     };
     let tail = if entry.size > PROBE_LEN as u64 {
-        match ctx.read_entry_range(entry.id, entry.size - PROBE_LEN as u64, PROBE_LEN) {
+        match read_probe(ctx, loc, entry.size - PROBE_LEN as u64, PROBE_LEN) {
             Ok(t) => t,
             Err(_) => return ContentStatus::Unchecked,
         }
@@ -338,8 +373,13 @@ pub fn verify_entries(ctx: &RecoveryContext, ids: &[i64]) -> Result<Vec<(i64, Co
     Ok(out)
 }
 
+/// Deleted files read per page of [`verify_deleted`] (in disk order within a page).
+const VERIFY_PAGE: u64 = 1000;
+
 /// Verifies up to `limit` deleted files of the session (filesystem entries and carved
-/// hits), records the results and returns the totals. `stop` is checked between files.
+/// hits), records the results and returns the totals. Each page of files is probed in
+/// on-disk order, so a spinning disk reads forward instead of seeking back and forth.
+/// `stop` is checked between files.
 pub fn verify_deleted(
     ctx: &RecoveryContext,
     limit: u64,
@@ -351,18 +391,30 @@ pub fn verify_deleted(
         if report.checked >= limit || stop() {
             break;
         }
-        let page = ctx.session().verify_deleted_candidates(after, 1000)?;
+        let want = VERIFY_PAGE.min(limit - report.checked);
+        let mut page = ctx.session().verify_deleted_locations(after, want)?;
         let Some(last) = page.last() else {
             break;
         };
         after = last.0.id;
-        let mut batch = Vec::new();
-        for (e, _) in &page {
+        page.sort_by_key(|(e, loc)| {
+            (
+                loc.as_ref()
+                    .and_then(ContentLocation::first_phys)
+                    .unwrap_or(u64::MAX),
+                e.id,
+            )
+        });
+        let mut batch = Vec::with_capacity(page.len());
+        for (e, loc) in &page {
             if report.checked >= limit || stop() {
                 ctx.session().set_content_statuses(&batch)?;
                 break 'pages;
             }
-            let s = verify_entry_content(ctx, e);
+            let s = match loc {
+                Some(loc) => verify_location(ctx, e, loc),
+                None => ContentStatus::Unchecked,
+            };
             report.add(s);
             batch.push((e.id, s));
         }

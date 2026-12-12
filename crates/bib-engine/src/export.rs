@@ -8,19 +8,28 @@
 //! * **Never onto the source.** [`check_destination`] refuses a destination on the same
 //!   physical disk as a raw-device source (resolved through partitions, device-mapper,
 //!   md and APFS containers), or inside the folder holding a source image, unless
-//!   [`ExportOptions::allow_same_device`] is set. When the check cannot be completed for
-//!   a raw device, the export is refused too.
+//!   [`ExportOptions::allow_same_device`] is set. Symbolic links on the way, even
+//!   dangling ones, are resolved first. When the check cannot be completed for a raw
+//!   device (FUSE, bind mounts, shares served by this machine, ...), the export is
+//!   refused too. Single output files go through [`guard_output_file`] and
+//!   [`open_output_file`].
 //! * **Untrusted names.** Every path component comes from on-disk metadata and is
 //!   sanitized (no separators, `..`, control or reserved characters, Windows device
 //!   names); paths are built component by component under the destination, so nothing
 //!   can escape it. Existing symbolic links in the way are never followed.
 //! * Symbolic links in the scan are reported as skipped rather than recreated.
-//! * **No clobbering.** With [`ConflictPolicy::Overwrite`], content is written to a new
-//!   temporary file next to the destination and renamed over it only once it is
-//!   complete, so a read error or a cancel leaves an existing file untouched (and the
-//!   rename replaces a symbolic link planted in the way instead of following it). Two
-//!   entries of the same export that map to the same name are never written over each
-//!   other: the second gets a numbered name, as with [`ConflictPolicy::KeepBoth`].
+//! * **Atomic files.** Every file is written to a new temporary sibling, flushed to
+//!   disk (`fsync`) and only then published under its name, so a crash, a quit or a
+//!   read error never leaves a truncated file behind. With
+//!   [`ConflictPolicy::Overwrite`] the published file replaces an existing one by
+//!   rename (replacing a symbolic link planted in the way instead of following it);
+//!   otherwise it is linked in without ever replacing anything.
+//! * **No clobbering.** Two entries of the same export that map to the same name, even
+//!   differing only in case (APFS, NTFS and exFAT ignore case), are never written over
+//!   each other: the second gets a numbered name, as with [`ConflictPolicy::KeepBoth`].
+//! * **Source order.** Files are read in the order their content lies on the source
+//!   (fewer seeks on hard disks), and reading the next file overlaps with hashing and
+//!   writing the current one.
 //!
 //! With [`ExportOptions::write_manifest`], every recovered file is hashed while it is
 //! written and the destination receives `recovery-manifest.sha256` (`sha256sum -c`
@@ -30,19 +39,19 @@
 //! With [`ExportOptions::resume`], an interrupted export into the same folder carries
 //! on where it stopped: a file already at its destination is kept (and counted in
 //! [`ExportReport::resumed`]) only once verified, against the SHA-256 recorded by the
-//! earlier run's `recovery-report.json` / manifest (or a `SHA256SUMS.txt`), or, when
-//! nothing was recorded (a crash before the manifest was written), by its exact size
-//! plus its first and last 64 KiB compared with the source. A truncated or corrupted
-//! file left by the earlier run is rewritten through a temporary file and an atomic
-//! rename; a file that was not written by an export is never replaced because of
-//! `resume` (the conflict policy still applies to it).
+//! earlier run's own `recovery-report.json` / `recovery-manifest.sha256` (other
+//! checksum lists are never trusted), or, when nothing was recorded, by comparing its
+//! entire content with the source. A file the earlier run recorded that no longer
+//! matches is rewritten (atomically); any other existing file, whether empty, a prefix
+//! of the content or something else of the user's, is never replaced because of
+//! `resume`: the conflict policy applies to it as usual.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bib_fs::{EntryKind, EntrySource, RecoveryHealth};
@@ -51,8 +60,8 @@ use sha2::{Digest, Sha256};
 
 use crate::devices::{Source, SourceOrigin};
 use crate::error::{EngineError, Result};
-use crate::preview::RecoveryContext;
-use crate::session::SessionEntry;
+use crate::preview::{ContentReader, RecoveryContext};
+use crate::session::{ContentLocation, SessionEntry};
 
 /// What to do when a destination file already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -260,8 +269,6 @@ fn write_manifest_files(
     names: &mut DestNames,
     policy: ConflictPolicy,
 ) -> std::io::Result<()> {
-    let out = create_file(root, MANIFEST_NAME, policy, names)?
-        .ok_or_else(|| std::io::Error::other("manifest name unavailable"))?;
     let mut text = String::new();
     for r in &report.files {
         text.push_str(&r.sha256);
@@ -269,7 +276,9 @@ fn write_manifest_files(
         text.push_str(&r.path);
         text.push('\n');
     }
-    let manifest = out.write_all_and_commit(text.as_bytes(), names)?;
+    let manifest = TmpFile::create(root, names)?
+        .write_and_publish(text.as_bytes(), MANIFEST_NAME, policy, names)?
+        .ok_or_else(|| std::io::Error::other("manifest name unavailable"))?;
     report.manifest_path = Some(manifest.to_string_lossy().into_owned());
     let manifest_name = manifest
         .file_name()
@@ -295,9 +304,9 @@ fn write_manifest_files(
         errors: &report.errors,
     };
     let json = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
-    let out = create_file(root, REPORT_NAME, policy, names)?
+    let path = TmpFile::create(root, names)?
+        .write_and_publish(&json, REPORT_NAME, policy, names)?
         .ok_or_else(|| std::io::Error::other("report name unavailable"))?;
-    let path = out.write_all_and_commit(&json, names)?;
     report.report_path = Some(path.to_string_lossy().into_owned());
     Ok(())
 }
@@ -382,8 +391,14 @@ fn ms_to_time(ms: i64) -> Option<SystemTime> {
 
 // ---------------------------------------------------------------------- same-device guard
 
-/// Canonical form of `p`, which may not exist yet: its nearest existing ancestor is
-/// canonicalized and the rest appended (`..` in the missing part is rejected).
+/// Most symbolic links followed while resolving one destination.
+const MAX_SYMLINKS: u32 = 40;
+
+/// Canonical form of `p`, which may not exist yet. Every existing component is
+/// resolved one at a time with `symlink_metadata` / `read_link`, so a symbolic link,
+/// even a dangling one (`/other/link -> /mnt/source/newdir`), resolves to where a
+/// write would actually land. The deepest existing folder is then canonicalized and
+/// the missing rest appended (`..` in the missing part is rejected).
 fn canonical_destination(p: &Path) -> Result<PathBuf> {
     // Join with cwd directly instead of calling `std::path::absolute`, because Windows's
     // `GetFullPathNameW` collapses `missing/..` lexically before we can reject it.
@@ -392,35 +407,67 @@ fn canonical_destination(p: &Path) -> Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(p)
     };
+    let owned = |c: Component<'_>| c.as_os_str().to_os_string();
+    let mut pending: std::collections::VecDeque<std::ffi::OsString> =
+        raw.components().map(owned).collect();
     let mut existing = PathBuf::new();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    let mut missing = false;
-    for comp in raw.components() {
+    let mut links = 0u32;
+    while let Some(raw_comp) = pending.pop_front() {
+        let comp_path = PathBuf::from(&raw_comp);
+        let Some(comp) = comp_path.components().next() else {
+            continue;
+        };
         match comp {
             Component::Prefix(_) | Component::RootDir => {
-                existing.push(comp.as_os_str());
+                if rest.is_empty() {
+                    existing.push(comp.as_os_str());
+                }
                 continue;
             }
-            _ => {}
-        }
-        if !missing {
-            let candidate = existing.join(comp.as_os_str());
-            if candidate.exists() {
-                existing = candidate;
-                continue;
-            }
-            missing = true;
-        }
-        match comp {
+            Component::CurDir => continue,
             Component::ParentDir => {
-                return Err(EngineError::InvalidArgument(format!(
-                    "destination {} contains '..' in a folder that does not exist yet",
-                    p.display()
-                )));
+                if !rest.is_empty() {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "destination {} contains '..' in a folder that does not exist yet",
+                        p.display()
+                    )));
+                }
+                // `existing` is fully resolved (no links), so its parent is the real one.
+                existing.pop();
+                continue;
             }
-            Component::CurDir => {}
-            Component::Normal(name) => rest.push(name.to_os_string()),
-            Component::RootDir | Component::Prefix(_) => {}
+            Component::Normal(name) => {
+                if !rest.is_empty() {
+                    rest.push(name.to_os_string());
+                    continue;
+                }
+                let candidate = existing.join(name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        links += 1;
+                        if links > MAX_SYMLINKS {
+                            return Err(EngineError::InvalidArgument(format!(
+                                "destination {} has too many levels of symbolic links",
+                                p.display()
+                            )));
+                        }
+                        let target = std::fs::read_link(&candidate)?;
+                        // Resolve the link's target in place of this component.
+                        if target.is_absolute() {
+                            existing = PathBuf::new();
+                        }
+                        for c in target.components().rev() {
+                            pending.push_front(owned(c));
+                        }
+                    }
+                    Ok(_) => existing = candidate,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        rest.push(name.to_os_string());
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
     }
     let mut out = std::fs::canonicalize(&existing)?;
@@ -452,9 +499,135 @@ fn same_physical_device(dev: &Path, dest: &Path) -> Option<bool> {
     }
 }
 
+/// `true` for host names that designate this machine (`localhost`, loopback
+/// addresses, `local_names` such as the computer name), compared case-insensitively.
+#[cfg_attr(
+    not(any(windows, target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+fn is_local_host(host: &str, local_names: &[String]) -> bool {
+    let h = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    // `user@host`, `host@SSL`, `host@8080` (WebDAV) and `host$` variants.
+    let h = h.rsplit_once('@').map_or(h.as_str(), |(u, rest)| {
+        if rest.chars().all(|c| c.is_ascii_digit()) || rest == "ssl" {
+            u
+        } else {
+            rest
+        }
+    });
+    let h = h.trim_end_matches('$');
+    let short = h.split('.').next().unwrap_or(h);
+    h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "."
+        || h == "?"
+        || h == "::1"
+        || h == "0:0:0:0:0:0:0:1"
+        || h == "0.0.0.0"
+        || h.starts_with("127.")
+        || h.starts_with("::ffff:127.")
+        || local_names
+            .iter()
+            .any(|n| !n.is_empty() && (n.eq_ignore_ascii_case(h) || n.eq_ignore_ascii_case(short)))
+}
+
+/// What the filesystem source of a mount (`/proc/self/mounts` device field or the
+/// first `df` column) says about where its data lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+enum MountSourceKind {
+    /// A share served by another machine: never on the source disk.
+    Remote,
+    /// Memory-backed (tmpfs, ramfs, ...): never on a disk.
+    Memory,
+    /// Unknown or possibly local (FUSE, bind mounts, ZFS datasets, loopback shares).
+    Unknown,
+}
+
+/// Classifies a mount source that is not a `/dev/` node. `fstype` is the filesystem
+/// type when known (Linux). Only clearly remote shares (NFS `host:/path`, SMB
+/// `//host/share`, a network filesystem type) and memory filesystems are trusted;
+/// shares served by this machine, FUSE, ZFS datasets and anything else are unknown.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+fn classify_mount_source(
+    src: &str,
+    fstype: Option<&str>,
+    local_names: &[String],
+) -> MountSourceKind {
+    const MEMORY: [&str; 6] = ["tmpfs", "ramfs", "proc", "sysfs", "devtmpfs", "devfs"];
+    const NETWORK: [&str; 10] = [
+        "nfs", "nfs4", "cifs", "smb3", "smbfs", "afpfs", "webdav", "9p", "ncpfs", "ceph",
+    ];
+    if fstype.is_some_and(|t| MEMORY.contains(&t)) || (fstype.is_none() && MEMORY.contains(&src)) {
+        return MountSourceKind::Memory;
+    }
+    if fstype.is_some_and(|t| t.starts_with("fuse") || t == "zfs" || t == "overlay") {
+        return MountSourceKind::Unknown;
+    }
+    // `//[user@]host/share` (SMB, AFP, WebDAV on macOS).
+    let host = if let Some(rest) = src.strip_prefix("//") {
+        rest.split('/').next()
+    } else if let Some((host, path)) = src
+        .strip_prefix('[')
+        .and_then(|r| r.split_once("]:"))
+        .or_else(|| src.split_once(':'))
+    {
+        // NFS `host:/export` (IPv6 hosts are bracketed); anything else with a colon
+        // (`fuse:foo`, `pool:data`) is not a recognizable share.
+        (path.starts_with('/') && !host.is_empty() && !host.contains('/')).then_some(host)
+    } else {
+        None
+    };
+    let network_type = fstype.is_none_or(|t| NETWORK.contains(&t));
+    match host {
+        Some(h) if network_type && !is_local_host(h, local_names) => MountSourceKind::Remote,
+        _ => MountSourceKind::Unknown,
+    }
+}
+
+/// This machine's names (for recognizing shares it serves to itself).
+#[cfg_attr(
+    not(any(windows, target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
+fn local_host_names() -> Vec<String> {
+    let mut out = Vec::new();
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(v) = std::env::var(var) {
+            out.push(v.trim().to_string());
+        }
+    }
+    #[cfg(unix)]
+    for file in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+        if let Ok(v) = std::fs::read_to_string(file) {
+            out.push(v.trim().to_string());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for key in ["ComputerName", "LocalHostName", "HostName"] {
+        if let Some(v) =
+            crate::util::run_command("/usr/sbin/scutil", &["--get", key], Duration::from_secs(5))
+        {
+            out.push(String::from_utf8_lossy(&v).trim().to_string());
+        }
+    }
+    out.retain(|n| !n.is_empty());
+    out
+}
+
 #[cfg(target_os = "linux")]
 fn linux_same_device(dev: &Path, dest: &Path) -> Option<bool> {
-    use crate::devices::linux::{backing_disks, mount_table, split_dev};
+    use crate::devices::linux::{backing_disks, mount_table_with_types, split_dev};
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let sys = Path::new("/sys/dev/block");
     let disks_of = |p: &Path| -> Option<Vec<PathBuf>> {
@@ -468,14 +641,13 @@ fn linux_same_device(dev: &Path, dest: &Path) -> Option<bool> {
     };
     let src = disks_of(dev)?;
     let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
-    let table = mount_table(&mounts);
-    let (_, mount_src) = table.iter().find(|(mp, _)| dest.starts_with(mp))?;
+    let table = mount_table_with_types(&mounts);
+    let (_, mount_src, fstype) = table.iter().find(|(mp, _, _)| dest.starts_with(mp))?;
     if !mount_src.starts_with("/dev/") {
-        // tmpfs, network shares and other non-disk filesystems cannot be on `dev`;
-        // anything else (overlay, fuse, ...) is unknown.
-        let virtual_fs = ["tmpfs", "ramfs", "proc", "sysfs", "devtmpfs"];
-        let network = mount_src.contains(':') || mount_src.starts_with("//");
-        return (virtual_fs.contains(&mount_src.as_str()) || network).then_some(false);
+        return match classify_mount_source(mount_src, Some(fstype), &local_host_names()) {
+            MountSourceKind::Remote | MountSourceKind::Memory => Some(false),
+            MountSourceKind::Unknown => None,
+        };
     }
     let dst = disks_of(Path::new(mount_src))?;
     Some(src.iter().any(|d| dst.contains(d)))
@@ -498,13 +670,73 @@ fn macos_same_device(dev: &Path, dest: &Path) -> Option<bool> {
     let text = String::from_utf8_lossy(&out);
     let mount_dev = text.lines().nth(1)?.split_whitespace().next()?.to_string();
     if !mount_dev.starts_with("/dev/") {
-        return Some(false);
+        // FUSE, bindfs, `map auto_home` and shares served by this Mac itself may all
+        // sit on the source disk: only a clearly remote share is trusted.
+        return match classify_mount_source(&mount_dev, None, &local_host_names()) {
+            MountSourceKind::Remote | MountSourceKind::Memory => Some(false),
+            MountSourceKind::Unknown => None,
+        };
     }
     let dst = physical_disks(&id_of(&mount_dev)?);
     if src.is_empty() || dst.is_empty() {
         return None;
     }
     Some(src.iter().any(|d| dst.contains(d)))
+}
+
+/// Where a Windows destination path lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+enum WinDest {
+    /// On drive letter `X:`.
+    Letter(char),
+    /// A share on another machine.
+    Remote,
+    /// Unknown (volume GUID paths, `\\?\GLOBALROOT`, shares served by this machine).
+    Unknown,
+}
+
+/// The drive letter of `X:` / `X:\...` (exactly a letter and a colon), if any.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn drive_letter_of(rest: &str) -> Option<char> {
+    let b = rest.as_bytes();
+    match (b.first(), b.get(1)) {
+        (Some(&c), Some(&b':'))
+            if c.is_ascii_alphabetic() && matches!(b.get(2), None | Some(b'\\') | Some(b'/')) =>
+        {
+            Some(char::from(c).to_ascii_uppercase())
+        }
+        _ => None,
+    }
+}
+
+/// Classifies an (uppercased) Windows destination path.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn classify_windows_dest(s: &str, local_names: &[String]) -> WinDest {
+    let s = s.replace('/', "\\");
+    let unc_host = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        Some(rest)
+    } else if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        None
+    } else {
+        s.strip_prefix(r"\\")
+    };
+    if let Some(rest) = unc_host {
+        let host = rest.split('\\').next().unwrap_or_default();
+        return if is_local_host(host, local_names) {
+            WinDest::Unknown
+        } else {
+            WinDest::Remote
+        };
+    }
+    let rest = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\\.\"))
+        .unwrap_or(&s);
+    match drive_letter_of(rest) {
+        Some(c) => WinDest::Letter(c),
+        None => WinDest::Unknown,
+    }
 }
 
 #[cfg(windows)]
@@ -517,15 +749,15 @@ fn windows_same_device(dev: &Path, dest: &Path) -> Option<bool> {
         let rest = d
             .strip_prefix(r"\\.\")
             .or_else(|| d.strip_prefix(r"\\?\"))?;
-        disk_number_for_letter(rest.chars().next()?)?
+        // `\\?\Volume{...}` and `\\?\GLOBALROOT\...` carry no drive letter.
+        disk_number_for_letter(drive_letter_of(rest)?)?
     };
     let s = dest.to_string_lossy().to_ascii_uppercase();
-    if s.starts_with(r"\\?\UNC\") || (s.starts_with(r"\\") && !s.starts_with(r"\\?\")) {
-        return Some(false);
+    match classify_windows_dest(&s, &local_host_names()) {
+        WinDest::Remote => Some(false),
+        WinDest::Unknown => None,
+        WinDest::Letter(letter) => Some(disk_number_for_letter(letter)? == src),
     }
-    let rest = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let letter = rest.chars().next().filter(|c| c.is_ascii_alphabetic())?;
-    Some(disk_number_for_letter(letter)? == src)
 }
 
 /// Refuses destinations that could overwrite the source: on the same physical disk as
@@ -536,15 +768,174 @@ pub fn check_destination(source: &Source, dest: &Path, allow_same_device: bool) 
         return Ok(());
     }
     let dest_c = canonical_destination(dest)?;
+    origins_of(source)
+        .iter()
+        .try_for_each(|o| check_origin(o, &dest_c))
+}
+
+/// The physical origins of `source` to protect.
+fn origins_of(source: &Source) -> Vec<SourceOrigin> {
     match source.origin() {
         // A caller-supplied device (RAID, decrypted volume, ...) is checked against the
         // physical origins it was built from, when the caller named them.
-        SourceOrigin::Provided(_) => source
-            .backing()
-            .iter()
-            .try_for_each(|o| check_origin(o, &dest_c)),
-        origin => check_origin(origin, &dest_c),
+        SourceOrigin::Provided(_) => source.backing().to_vec(),
+        origin => vec![origin.clone()],
     }
+}
+
+/// Like [`check_destination`] for a source known only by the path a session recorded,
+/// without opening it: `stat` decides whether it is a raw device (block or character
+/// node) or an image file, so an unprivileged process, or a session of an unlocked
+/// container (`<outer>::luks2@p1`, checked against `<outer>`), is still guarded. A
+/// source that no longer exists at that path cannot be written to through it and is
+/// not checked.
+pub fn check_destination_for_source_path(
+    source_path: &Path,
+    dest: &Path,
+    allow_same_device: bool,
+) -> Result<()> {
+    if allow_same_device {
+        return Ok(());
+    }
+    let text = source_path.to_string_lossy();
+    let outer = match text.rsplit_once("::") {
+        Some((outer, tag)) if tag.contains('@') => Path::new(outer).to_path_buf(),
+        _ => source_path.to_path_buf(),
+    };
+    let dest_c = canonical_destination(dest)?;
+    let Ok(meta) = std::fs::metadata(&outer) else {
+        return Ok(());
+    };
+    let origin = if crate::devices::is_raw_device_path(&outer) {
+        SourceOrigin::RawDevice(outer)
+    } else if meta.is_file() || meta.is_dir() {
+        SourceOrigin::ImageFile(outer)
+    } else {
+        return Err(EngineError::SameDevice(format!(
+            "could not verify that {} is on a different disk than {}",
+            dest_c.display(),
+            outer.display()
+        )));
+    };
+    check_origin(&origin, &dest_c)
+}
+
+/// Guards a single output FILE (an image, a decrypted volume, a report): its folder
+/// must pass [`check_destination`], it must not be (or replace) a source image itself,
+/// and anything already at `dest_file` must be a plain regular file, never a symbolic
+/// link, device or folder. Open it with [`open_output_file`] afterwards.
+pub fn guard_output_file(source: &Source, dest_file: &Path, allow_same_device: bool) -> Result<()> {
+    let parent = dest_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    check_destination(source, parent, allow_same_device)?;
+    guard_output_target(&origins_of(source), dest_file)
+}
+
+/// [`guard_output_file`] for a source known only by its recorded path (see
+/// [`check_destination_for_source_path`]).
+pub fn guard_output_file_for_source_path(
+    source_path: &Path,
+    dest_file: &Path,
+    allow_same_device: bool,
+) -> Result<()> {
+    let parent = dest_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    check_destination_for_source_path(source_path, parent, allow_same_device)?;
+    let text = source_path.to_string_lossy();
+    let outer = match text.rsplit_once("::") {
+        Some((outer, tag)) if tag.contains('@') => PathBuf::from(outer),
+        _ => source_path.to_path_buf(),
+    };
+    guard_output_target(&[SourceOrigin::ImageFile(outer)], dest_file)
+}
+
+fn guard_output_target(origins: &[SourceOrigin], dest_file: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dest_file) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(EngineError::InvalidArgument(format!(
+                "{} is a symbolic link; refusing to write through it",
+                dest_file.display()
+            )))
+        }
+        Ok(m) if !m.is_file() => {
+            return Err(EngineError::InvalidArgument(format!(
+                "{} exists and is not a regular file",
+                dest_file.display()
+            )))
+        }
+        _ => {}
+    }
+    let dest_c = canonical_destination(dest_file)?;
+    for o in origins {
+        let p = match o {
+            SourceOrigin::ImageFile(p) | SourceOrigin::RawDevice(p) => p,
+            SourceOrigin::Provided(_) => continue,
+        };
+        if std::fs::canonicalize(p).is_ok_and(|c| c == dest_c) {
+            return Err(EngineError::SameDevice(format!(
+                "refusing to write over the source {} itself",
+                p.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// How [`open_output_file`] treats an existing file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputMode {
+    /// Fail if anything exists at the path.
+    CreateNew,
+    /// Create, or truncate an existing regular file.
+    Truncate,
+    /// Open an existing regular file for writing (resuming), never creating one.
+    Existing,
+}
+
+/// Opens an output file for writing without ever following a symbolic link at its
+/// last component (`O_NOFOLLOW` on Unix) and checks that what was opened is a regular
+/// file (not a device or FIFO swapped in).
+pub fn open_output_file(path: &Path, mode: OutputMode) -> std::io::Result<File> {
+    let mut oo = OpenOptions::new();
+    oo.write(true);
+    match mode {
+        OutputMode::CreateNew => {
+            oo.create_new(true);
+        }
+        OutputMode::Truncate => {
+            oo.create(true);
+        }
+        OutputMode::Existing => {}
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if mode != OutputMode::CreateNew
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(std::io::Error::other(format!(
+            "{} is a symbolic link; not following it",
+            path.display()
+        )));
+    }
+    let file = oo.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if mode == OutputMode::Truncate {
+        file.set_len(0)?;
+    }
+    Ok(file)
 }
 
 fn check_origin(origin: &SourceOrigin, dest_c: &Path) -> Result<()> {
@@ -754,8 +1145,9 @@ fn ensure_dir(
 /// Destination names handed out during one export run.
 #[derive(Debug, Default)]
 struct DestNames {
-    /// Final paths written in this run: never overwritten by a later entry.
-    written: HashSet<PathBuf>,
+    /// Final paths written in this run, case-folded (APFS, NTFS and exFAT are case
+    /// insensitive): never overwritten by a later entry.
+    written: HashSet<String>,
     /// Next ` (n)` suffix to try per destination path, so N same-named files cost O(N)
     /// probes in total instead of O(N²).
     next_suffix: HashMap<PathBuf, u32>,
@@ -763,170 +1155,245 @@ struct DestNames {
     tmp_seq: u64,
 }
 
-/// A destination file being written.
-#[derive(Debug)]
-struct OutFile {
-    file: File,
-    /// Where the content ends up.
-    path: PathBuf,
-    /// The temporary sibling written instead of `path` (overwrite), renamed over it by
-    /// [`OutFile::commit`].
-    tmp: Option<PathBuf>,
+/// Case-folded key of a destination path.
+fn fold(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
 }
 
-impl OutFile {
-    /// Drops the partial content. An existing file at `path` is left untouched when a
-    /// temporary file was used.
-    fn discard(self) {
-        let OutFile { file, path, tmp } = self;
-        drop(file);
-        let _ = std::fs::remove_file(tmp.as_ref().unwrap_or(&path));
+impl DestNames {
+    fn is_written(&self, p: &Path) -> bool {
+        self.written.contains(&fold(p))
     }
 
-    /// Finishes the file (renaming a temporary file over the destination) and returns
-    /// its final path.
-    fn commit(self, names: &mut DestNames) -> std::io::Result<PathBuf> {
-        let OutFile { file, path, tmp } = self;
-        // Close before renaming: Windows cannot rename an open file.
-        drop(file);
-        if let Some(t) = tmp {
-            if let Err(e) = std::fs::rename(&t, &path) {
-                let _ = std::fs::remove_file(&t);
-                return Err(e);
+    fn mark_written(&mut self, p: &Path) {
+        self.written.insert(fold(p));
+    }
+}
+
+/// Prefix of the temporary files an export writes before publishing them.
+const TMP_PREFIX: &str = ".bib-recover-";
+
+/// A file being written: always a new temporary sibling, published under its final
+/// name only once complete and flushed to disk, so a crash, a quit or a read error never
+/// leaves a truncated file under a real name.
+#[derive(Debug)]
+struct TmpFile {
+    file: File,
+    dir: PathBuf,
+    tmp: PathBuf,
+}
+
+impl TmpFile {
+    fn create(dir: &Path, names: &mut DestNames) -> std::io::Result<Self> {
+        loop {
+            names.tmp_seq += 1;
+            let tmp = dir.join(format!(
+                "{TMP_PREFIX}{}-{}.tmp",
+                std::process::id(),
+                names.tmp_seq
+            ));
+            // `create_new` (O_EXCL) never follows a link planted at that name.
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => {
+                    return Ok(Self {
+                        file,
+                        dir: dir.to_path_buf(),
+                        tmp,
+                    })
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
             }
         }
-        names.written.insert(path.clone());
-        Ok(path)
     }
 
-    fn write_all_and_commit(
+    /// Drops the partial content.
+    fn discard(self) {
+        let TmpFile { file, tmp, .. } = self;
+        drop(file);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    /// Flushes the content to stable storage (restoring `mtime` first).
+    fn finish(&mut self, mtime: Option<SystemTime>) -> std::io::Result<()> {
+        self.file.flush()?;
+        if let Some(t) = mtime {
+            let _ = self.file.set_modified(t);
+        }
+        self.file.sync_all()
+    }
+
+    /// Publishes the finished file as `name` according to `policy`; `Ok(None)` when it
+    /// was skipped (`Skip` and the name exists). A failure leaves nothing behind.
+    fn publish(
+        self,
+        name: &str,
+        policy: ConflictPolicy,
+        names: &mut DestNames,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let path = self.dir.join(name);
+        let res = match policy {
+            // A name already written by this export is never replaced: the second entry
+            // gets a numbered name instead.
+            ConflictPolicy::Overwrite if names.is_written(&path) => {
+                self.publish_numbered(name, names).map(Some)
+            }
+            ConflictPolicy::Overwrite => {
+                if let Ok(m) = std::fs::symlink_metadata(&path) {
+                    if !m.is_file() && !m.file_type().is_symlink() {
+                        self.discard();
+                        return Err(std::io::Error::other(format!(
+                            "{} exists and is not a regular file",
+                            path.display()
+                        )));
+                    }
+                }
+                // Close before renaming: Windows cannot rename an open file. The rename
+                // replaces whatever is at `path` (even a symbolic link) without
+                // following it.
+                let TmpFile { file, tmp, .. } = self;
+                drop(file);
+                match std::fs::rename(&tmp, &path) {
+                    Ok(()) => Ok(Some(path)),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        Err(e)
+                    }
+                }
+            }
+            ConflictPolicy::Skip => {
+                if names.is_written(&path) {
+                    self.discard();
+                    return Ok(None);
+                }
+                let TmpFile { file, tmp, .. } = self;
+                drop(file);
+                match link_no_replace(&tmp, &path) {
+                    Ok(()) => Ok(Some(path)),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            Ok(None)
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            }
+            ConflictPolicy::KeepBoth => self.publish_numbered(name, names).map(Some),
+        };
+        if let Ok(Some(p)) = &res {
+            names.mark_written(p);
+        }
+        res
+    }
+
+    /// Publishes as `name`, or the first free `name (n)`, never replacing anything.
+    fn publish_numbered(self, name: &str, names: &mut DestNames) -> std::io::Result<PathBuf> {
+        let TmpFile { file, dir, tmp } = self;
+        drop(file);
+        let key = dir.join(name);
+        let start = names.next_suffix.get(&key).copied().unwrap_or(0);
+        for n in start..=u32::MAX {
+            let candidate = if n == 0 {
+                key.clone()
+            } else {
+                dir.join(numbered(name, n))
+            };
+            if names.is_written(&candidate) {
+                continue;
+            }
+            match link_no_replace(&tmp, &candidate) {
+                Ok(()) => {
+                    names.next_suffix.insert(key, n.saturating_add(1));
+                    return Ok(candidate);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(std::io::Error::other(format!(
+            "too many files named {name} in {}",
+            dir.display()
+        )))
+    }
+
+    /// Writes `data` and publishes it (manifest and report files).
+    fn write_and_publish(
         mut self,
         data: &[u8],
+        name: &str,
+        policy: ConflictPolicy,
         names: &mut DestNames,
-    ) -> std::io::Result<PathBuf> {
-        if let Err(e) = self.file.write_all(data).and_then(|()| self.file.flush()) {
+    ) -> std::io::Result<Option<PathBuf>> {
+        if let Err(e) = self.file.write_all(data).and_then(|()| self.finish(None)) {
             self.discard();
             return Err(e);
         }
-        self.commit(names)
+        self.publish(name, policy, names)
     }
 }
 
-/// Opens the destination file according to `policy`; `None` means skip.
-fn create_file(
-    dir: &Path,
-    name: &str,
-    policy: ConflictPolicy,
-    names: &mut DestNames,
-) -> std::io::Result<Option<OutFile>> {
-    let path = dir.join(name);
-    let plain = |file: File, path: PathBuf| {
-        Some(OutFile {
-            file,
-            path,
-            tmp: None,
-        })
+/// Moves the complete file `tmp` to `dest` unless something already exists there
+/// (`AlreadyExists`), atomically where the filesystem supports hard links (no window in
+/// which another writer's file could be replaced). On success `tmp` is gone.
+fn link_no_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(tmp, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            // FAT/exFAT and some network shares have no hard links: reserve the name
+            // with an exclusive create, then rename the complete file over the
+            // reservation (ours, just created).
+            OpenOptions::new().write(true).create_new(true).open(dest)?;
+            std::fs::rename(tmp, dest).inspect_err(|_| {
+                let _ = std::fs::remove_file(dest);
+            })
+        }
+    }
+}
+
+/// Removes temporary files an earlier, interrupted export left in `dir`.
+fn remove_stale_tmp(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
     };
-    match policy {
-        // A name already written by this export is never replaced: the second entry
-        // gets a numbered name instead.
-        ConflictPolicy::Overwrite if names.written.contains(&path) => {
-            create_numbered(dir, name, names).map(|(f, p)| plain(f, p))
-        }
-        ConflictPolicy::Overwrite => {
-            if let Ok(m) = std::fs::symlink_metadata(&path) {
-                if !m.is_file() {
-                    return Err(std::io::Error::other(format!(
-                        "{} exists and is not a regular file",
-                        path.display()
-                    )));
-                }
-            }
-            // Write a new sibling and rename it over `path` once complete. Creating it
-            // with `create_new` never follows a link, and the rename replaces whatever
-            // is at `path` (even a symbolic link swapped in meanwhile) without
-            // following it.
-            loop {
-                names.tmp_seq += 1;
-                let tmp = dir.join(format!(
-                    ".bib-recover-{}-{}.tmp",
-                    std::process::id(),
-                    names.tmp_seq
-                ));
-                match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-                    Ok(file) => {
-                        return Ok(Some(OutFile {
-                            file,
-                            path,
-                            tmp: Some(tmp),
-                        }))
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        ConflictPolicy::Skip => match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(f) => Ok(plain(f, path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-            Err(e) => Err(e),
-        },
-        ConflictPolicy::KeepBoth => create_numbered(dir, name, names).map(|(f, p)| plain(f, p)),
-    }
-}
-
-/// Creates `name`, or the first free `name (n)`, in `dir`.
-fn create_numbered(
-    dir: &Path,
-    name: &str,
-    names: &mut DestNames,
-) -> std::io::Result<(File, PathBuf)> {
-    let key = dir.join(name);
-    let start = names.next_suffix.get(&key).copied().unwrap_or(0);
-    for n in start..=u32::MAX {
-        let candidate = if n == 0 {
-            key.clone()
-        } else {
-            dir.join(numbered(name, n))
-        };
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(TMP_PREFIX)
+            && name.ends_with(".tmp")
+            && ent.file_type().is_ok_and(|t| t.is_file())
         {
-            Ok(f) => {
-                names.next_suffix.insert(key, n.saturating_add(1));
-                return Ok((f, candidate));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+            let _ = std::fs::remove_file(ent.path());
         }
     }
-    Err(std::io::Error::other(format!(
-        "too many files named {name} in {}",
-        dir.display()
-    )))
 }
 
 const CHUNK: usize = 4 << 20;
+/// Content buffers in flight between the reader thread and the writer.
+const PIPELINE_BUFFERS: usize = 3;
 const PROGRESS_EVERY: Duration = Duration::from_millis(50);
 
 // ---------------------------------------------------------------------- resume
 
-/// Checksum list written by common tools (`sha256sum > SHA256SUMS.txt`), also read
-/// when resuming.
-const SHA256SUMS_NAMES: [&str; 2] = ["SHA256SUMS.txt", "SHA256SUMS"];
 /// Largest manifest or report read back when resuming.
 const MAX_PRIOR_FILE: u64 = 1 << 30;
-/// Bytes compared at each end of a file when no hash was recorded.
-const SAMPLE: usize = 64 << 10;
 /// Numbered variants (`name (n)`) of a destination name looked at when resuming.
 const MAX_RESUME_VARIANTS: u32 = 10_000;
 
-/// What an earlier export into the same folder recorded.
+/// What an earlier export into the same folder recorded (only BringItBack's own
+/// [`MANIFEST_NAME`] and [`REPORT_NAME`] are trusted, never other checksum lists).
 #[derive(Debug, Default)]
 struct PriorExport {
-    /// Relative path → lowercase SHA-256 (manifests and checksum lists).
+    /// Relative path → lowercase SHA-256 (from the manifest).
     hashes: HashMap<String, String>,
     /// Entry id → (relative path, original path, lowercase SHA-256) from the report.
     by_entry: HashMap<i64, (String, String, String)>,
@@ -934,6 +1401,8 @@ struct PriorExport {
 
 #[derive(Deserialize)]
 struct PriorReportDoc {
+    #[serde(default)]
+    tool: String,
     #[serde(default)]
     files: Vec<RecoveredFile>,
 }
@@ -954,11 +1423,7 @@ fn is_sha256_hex(s: &str) -> bool {
 
 fn load_prior(root: &Path) -> PriorExport {
     let mut prior = PriorExport::default();
-    let lists = std::iter::once(MANIFEST_NAME).chain(SHA256SUMS_NAMES);
-    for name in lists {
-        let Some(text) = read_prior(root, name) else {
-            continue;
-        };
+    if let Some(text) = read_prior(root, MANIFEST_NAME) {
         for line in String::from_utf8_lossy(&text).lines() {
             // `<hash>  <path>` (text mode) or `<hash> *<path>` (binary mode).
             let Some((hash, rest)) = line.split_once(' ') else {
@@ -978,12 +1443,14 @@ fn load_prior(root: &Path) -> PriorExport {
     }
     if let Some(json) = read_prior(root, REPORT_NAME) {
         if let Ok(doc) = serde_json::from_slice::<PriorReportDoc>(&json) {
-            for f in doc.files {
-                if is_sha256_hex(&f.sha256) {
-                    prior.by_entry.insert(
-                        f.entry_id,
-                        (f.path, f.original_path, f.sha256.to_ascii_lowercase()),
-                    );
+            if doc.tool == "BringItBack" {
+                for f in doc.files {
+                    if is_sha256_hex(&f.sha256) {
+                        prior.by_entry.insert(
+                            f.entry_id,
+                            (f.path, f.original_path, f.sha256.to_ascii_lowercase()),
+                        );
+                    }
                 }
             }
         }
@@ -1033,31 +1500,54 @@ fn read_source_exact(
     Ok(true)
 }
 
-/// Compares `len` bytes of `file` at `offset` with the entry's content.
-fn window_matches(
+/// Compares the whole of `path` (exactly `size` bytes) with the entry's content,
+/// returning the file's SHA-256 when they are identical.
+fn full_content_matches(
     ctx: &RecoveryContext,
     loc: &crate::session::ContentLocation,
-    file: &mut File,
-    offset: u64,
-    len: usize,
-) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut ours = vec![0u8; len];
-    let mut theirs = vec![0u8; len];
-    if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut ours).is_err() {
-        return false;
+    path: &Path,
+    size: u64,
+    buf: &mut [u8],
+) -> Option<String> {
+    use std::io::Read;
+    let mut file = File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
     }
-    matches!(read_source_exact(ctx, loc, offset, &mut theirs), Ok(true)) && ours == theirs
+    let half = buf.len() / 2;
+    let (ours, theirs) = buf.split_at_mut(half.max(1));
+    let mut h = Sha256::new();
+    let mut off = 0u64;
+    while off < size {
+        let n = usize::try_from(size - off)
+            .unwrap_or(usize::MAX)
+            .min(ours.len())
+            .min(theirs.len());
+        let (a, b) = (ours.get_mut(..n)?, theirs.get_mut(..n)?);
+        file.read_exact(a).ok()?;
+        if !matches!(read_source_exact(ctx, loc, off, b), Ok(true)) || a != b {
+            return None;
+        }
+        h.update(&*a);
+        off += n as u64;
+    }
+    // Nothing may follow.
+    let mut one = [0u8; 1];
+    if file.read(&mut one).ok()? != 0 {
+        return None;
+    }
+    Some(hex(&h.finalize()))
 }
 
 /// How an existing destination file relates to the entry being resumed.
 #[derive(Debug)]
 enum ResumeCheck {
-    /// Complete and verified: keep it (`sha256` filled when it was hashed).
+    /// Complete and verified: keep it (with its SHA-256).
     Verified { sha256: String },
-    /// Written by an earlier run of this export but truncated or corrupt: rewrite it.
+    /// Recorded by an earlier run's manifest but no longer matching it: rewrite it.
     Stale,
-    /// Nothing there, or a file this export did not write.
+    /// Nothing there, or a file this export cannot prove it wrote: never replaced
+    /// because of `resume`.
     Absent,
 }
 
@@ -1103,7 +1593,6 @@ fn resume_check(
     e: &SessionEntry,
     path: &Path,
     recorded: Option<&str>,
-    want_hash: bool,
     buf: &mut [u8],
 ) -> ResumeCheck {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -1113,7 +1602,12 @@ fn resume_check(
         return ResumeCheck::Absent;
     }
     if let Some(sha) = recorded {
-        // Recorded by an earlier run: its hash decides.
+        // Recorded by an earlier run: its hash decides. Exports publish only complete
+        // files, so an empty file where content was recorded was emptied by someone
+        // else: leave it alone.
+        if meta.len() == 0 && e.size > 0 {
+            return ResumeCheck::Absent;
+        }
         if meta.len() != e.size {
             return ResumeCheck::Stale;
         }
@@ -1122,41 +1616,18 @@ fn resume_check(
             _ => ResumeCheck::Stale,
         };
     }
-    // Nothing recorded (interrupted before the manifest was written): compare the
-    // size and both ends with the source.
+    // Nothing recorded: only a byte-for-byte identical copy counts. Anything else
+    // (empty, a prefix, a different file of the user's) is left untouched.
+    if meta.len() != e.size {
+        return ResumeCheck::Absent;
+    }
     let Ok(loc) = ctx.session().content_location(e.id) else {
         return ResumeCheck::Absent;
     };
-    let Ok(mut file) = File::open(path) else {
-        return ResumeCheck::Absent;
-    };
-    let len = meta.len();
-    if len > e.size {
-        return ResumeCheck::Absent;
+    match full_content_matches(ctx, &loc, path, e.size, buf) {
+        Some(sha256) => ResumeCheck::Verified { sha256 },
+        None => ResumeCheck::Absent,
     }
-    let head = usize::try_from(len.min(SAMPLE as u64)).unwrap_or(SAMPLE);
-    let head_ok = window_matches(ctx, &loc, &mut file, 0, head);
-    if len < e.size {
-        // A prefix of the content: the earlier run was cut off while writing it.
-        return if head_ok {
-            ResumeCheck::Stale
-        } else {
-            ResumeCheck::Absent
-        };
-    }
-    let tail = usize::try_from(len.min(SAMPLE as u64)).unwrap_or(SAMPLE);
-    if !head_ok || !window_matches(ctx, &loc, &mut file, len - tail as u64, tail) {
-        return ResumeCheck::Absent;
-    }
-    let sha256 = if want_hash {
-        match hash_dest(path, buf) {
-            Some((h, n)) if n == e.size => h,
-            _ => return ResumeCheck::Absent,
-        }
-    } else {
-        String::new()
-    };
-    ResumeCheck::Verified { sha256 }
 }
 
 /// Destination write errors that affect every remaining file and should stop the export
@@ -1178,6 +1649,507 @@ fn is_fatal_dest_error(err: &std::io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(28 | 30 | 112 | 39))
 }
 
+/// Orders files by where their content starts on the source (directories first, in
+/// plan order), so a spinning disk reads them in one sweep instead of seeking back
+/// and forth. Ties and files without a known location keep the plan order.
+fn sort_by_lba(ctx: &RecoveryContext, items: &mut [Item]) -> Result<()> {
+    let ids: Vec<i64> = items
+        .iter()
+        .filter(|i| i.entry.kind == EntryKind::File)
+        .map(|i| i.entry.id)
+        .collect();
+    if ids.len() < 2 {
+        return Ok(());
+    }
+    let phys = ctx.session().first_phys_offsets(&ids)?;
+    items.sort_by_key(|i| match i.entry.kind {
+        EntryKind::Directory => (0u8, 0u64),
+        _ => (1, phys.get(&i.entry.id).copied().unwrap_or(u64::MAX)),
+    });
+    Ok(())
+}
+
+/// A content read for the reader thread.
+struct ReadJob {
+    seq: u64,
+    loc: Arc<ContentLocation>,
+    size: u64,
+}
+
+/// What the reader thread sends back, in order, for each job.
+enum Chunk {
+    /// `len` bytes of job `seq` in `buf` (`0`: the content ended early).
+    Data { seq: u64, buf: Vec<u8>, len: usize },
+    /// The read failed.
+    Failed {
+        seq: u64,
+        buf: Vec<u8>,
+        err: EngineError,
+    },
+    /// No more chunks for job `seq`.
+    End { seq: u64 },
+}
+
+/// Reads jobs' content ahead of the writer (overlapping source reads with hashing and
+/// destination writes). Stops reading a job once `abandon >= seq`.
+fn reader_loop(
+    reader: &ContentReader,
+    jobs: mpsc::Receiver<ReadJob>,
+    out: mpsc::SyncSender<Chunk>,
+    pool: mpsc::Receiver<Vec<u8>>,
+    abandon: &AtomicU64,
+    stop: &AtomicBool,
+) {
+    for job in jobs {
+        let mut off = 0u64;
+        while off < job.size {
+            if stop.load(Ordering::Relaxed) || abandon.load(Ordering::Relaxed) >= job.seq {
+                break;
+            }
+            let Ok(mut buf) = pool.recv() else {
+                return;
+            };
+            let want = usize::try_from(job.size - off)
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            let res = match buf.get_mut(..want) {
+                Some(dst) => reader.read_location(&job.loc, off, dst),
+                None => Ok(0),
+            };
+            match res {
+                Ok(n) => {
+                    off += n as u64;
+                    let ended = n == 0;
+                    if out
+                        .send(Chunk::Data {
+                            seq: job.seq,
+                            buf,
+                            len: n,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if ended {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if out
+                        .send(Chunk::Failed {
+                            seq: job.seq,
+                            buf,
+                            err,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        if out.send(Chunk::End { seq: job.seq }).is_err() {
+            return;
+        }
+    }
+}
+
+/// A file whose content is being read ahead.
+struct Prepared {
+    entry: SessionEntry,
+    tmp: TmpFile,
+    name: String,
+    policy: ConflictPolicy,
+    seq: u64,
+}
+
+/// What a [`Prepared`] file's export ended with.
+enum Consumed {
+    Done,
+    /// Stop the export (cancelled or a fatal error).
+    Stop,
+}
+
+struct Exporter<'a, 'p> {
+    ctx: &'a RecoveryContext,
+    opts: &'a ExportOptions,
+    root: PathBuf,
+    report: ExportReport,
+    prog: ExportProgress,
+    progress: &'a mut (dyn FnMut(&ExportProgress) + 'p),
+    last_progress: Instant,
+    created: Vec<(PathBuf, Option<i64>)>,
+    verified_dirs: HashSet<PathBuf>,
+    cleaned_dirs: HashSet<PathBuf>,
+    names: DestNames,
+    prior: Option<PriorExport>,
+    buf: Vec<u8>,
+    seq: u64,
+    jobs: Option<mpsc::Sender<ReadJob>>,
+    chunks: &'a mpsc::Receiver<Chunk>,
+    pool: &'a mpsc::Sender<Vec<u8>>,
+    abandon: &'a AtomicU64,
+}
+
+impl Exporter<'_, '_> {
+    fn tick(&mut self, current: &str) {
+        if self.last_progress.elapsed() >= PROGRESS_EVERY {
+            self.prog.current = current.to_string();
+            (self.progress)(&self.prog);
+            self.last_progress = Instant::now();
+        }
+    }
+
+    fn issue(e: &SessionEntry, reason: String) -> ExportIssue {
+        ExportIssue {
+            entry_id: e.id,
+            path: e.path.clone(),
+            reason,
+        }
+    }
+
+    /// One file finished without content being written (skipped, failed, resumed).
+    fn file_done(&mut self, e: &SessionEntry) {
+        self.prog.files_done += 1;
+        self.tick(&e.path);
+    }
+
+    /// Decides where file `e` goes and starts reading it; `Ok(None)` when it needs no
+    /// content (resumed, skipped or failed). `Err(())` stops the export.
+    fn prepare(
+        &mut self,
+        e: SessionEntry,
+        rel: &[String],
+    ) -> std::result::Result<Option<Prepared>, ()> {
+        let Some((name, parent)) = rel.split_last() else {
+            return Ok(None);
+        };
+        let dir = match ensure_dir(
+            &self.root,
+            parent,
+            &mut self.created,
+            &mut self.verified_dirs,
+            None,
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                let fatal = is_fatal_dest_error(&err);
+                self.report.errors.push(Self::issue(&e, err.to_string()));
+                self.file_done(&e);
+                return if fatal { Err(()) } else { Ok(None) };
+            }
+        };
+        if self.opts.resume && self.cleaned_dirs.insert(dir.clone()) {
+            remove_stale_tmp(&dir);
+        }
+        // Resume: keep a verified file, rewrite one the earlier run recorded but that no
+        // longer matches its manifest.
+        let mut target_name = name.clone();
+        let mut policy = self.opts.conflict;
+        if let Some(prior) = self.prior.as_ref() {
+            let targets = prior_targets(&self.root, &dir, name, &e, prior);
+            if self.buf.is_empty() {
+                self.buf = vec![0u8; CHUNK];
+            }
+            for (path, recorded) in targets {
+                if self.names.is_written(&path) {
+                    continue;
+                }
+                match resume_check(self.ctx, &e, &path, recorded.as_deref(), &mut self.buf) {
+                    ResumeCheck::Verified { sha256 } => {
+                        self.names.mark_written(&path);
+                        self.report.resumed += 1;
+                        self.report.files.push(RecoveredFile {
+                            path: relative(&self.root, &path),
+                            sha256: if self.opts.write_manifest {
+                                sha256
+                            } else {
+                                String::new()
+                            },
+                            size: e.size,
+                            entry_id: e.id,
+                            original_path: e.path.clone(),
+                            source: e.source,
+                            health: health_name(&e.health),
+                        });
+                        self.prog.bytes_done += e.size;
+                        self.file_done(&e);
+                        return Ok(None);
+                    }
+                    ResumeCheck::Stale => {
+                        target_name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| name.clone());
+                        policy = ConflictPolicy::Overwrite;
+                        break;
+                    }
+                    ResumeCheck::Absent => {}
+                }
+            }
+        }
+        // `Skip`: do not read content that cannot be written.
+        if policy == ConflictPolicy::Skip {
+            let path = dir.join(&target_name);
+            if self.names.is_written(&path) || std::fs::symlink_metadata(&path).is_ok() {
+                self.report
+                    .skipped
+                    .push(Self::issue(&e, "already exists".into()));
+                self.file_done(&e);
+                return Ok(None);
+            }
+        }
+        let loc = match self.ctx.session().content_location(e.id) {
+            Ok(l) => Arc::new(l),
+            Err(err) => {
+                self.report.errors.push(Self::issue(&e, err.to_string()));
+                self.file_done(&e);
+                return Ok(None);
+            }
+        };
+        let tmp = match TmpFile::create(&dir, &mut self.names) {
+            Ok(t) => t,
+            Err(err) => {
+                let fatal = is_fatal_dest_error(&err);
+                self.report.errors.push(Self::issue(&e, err.to_string()));
+                self.file_done(&e);
+                return if fatal { Err(()) } else { Ok(None) };
+            }
+        };
+        self.seq += 1;
+        let seq = self.seq;
+        let sent = self.jobs.as_ref().is_some_and(|j| {
+            j.send(ReadJob {
+                seq,
+                loc,
+                size: e.size,
+            })
+            .is_ok()
+        });
+        if !sent {
+            tmp.discard();
+            self.report
+                .errors
+                .push(Self::issue(&e, "the content reader stopped".into()));
+            self.file_done(&e);
+            return Err(());
+        }
+        Ok(Some(Prepared {
+            entry: e,
+            tmp,
+            name: target_name,
+            policy,
+            seq,
+        }))
+    }
+
+    /// Writes (and hashes) the content of `p` as the reader delivers it, then publishes
+    /// the file.
+    fn consume(&mut self, p: Prepared) -> Consumed {
+        let Prepared {
+            entry: e,
+            mut tmp,
+            name,
+            policy,
+            seq,
+        } = p;
+        let mut hasher = self.opts.write_manifest.then(Sha256::new);
+        let mut offset = 0u64;
+        let mut failure: Option<(String, bool)> = None;
+        let mut short = false;
+        loop {
+            let Ok(chunk) = self.chunks.recv() else {
+                failure.get_or_insert(("the content reader stopped".into(), true));
+                break;
+            };
+            match chunk {
+                Chunk::End { seq: s } if s == seq => break,
+                Chunk::End { .. } => {}
+                // Leftovers of an earlier, abandoned job.
+                Chunk::Data { seq: s, buf, .. } | Chunk::Failed { seq: s, buf, .. } if s != seq => {
+                    let _ = self.pool.send(buf);
+                }
+                Chunk::Data { buf, len, .. } => {
+                    if len == 0 {
+                        short = true;
+                    } else if failure.is_none() {
+                        let data = buf.get(..len).unwrap_or_default();
+                        match tmp.file.write_all(data) {
+                            Ok(()) => {
+                                if let Some(h) = hasher.as_mut() {
+                                    h.update(data);
+                                }
+                                offset += len as u64;
+                                self.prog.bytes_done += len as u64;
+                                self.report.bytes_written += len as u64;
+                                self.tick(&e.path);
+                            }
+                            Err(err) => {
+                                let fatal = is_fatal_dest_error(&err);
+                                failure = Some((err.to_string(), fatal));
+                                self.abandon.fetch_max(seq, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    let _ = self.pool.send(buf);
+                }
+                Chunk::Failed { buf, err, .. } => {
+                    let _ = self.pool.send(buf);
+                    if failure.is_none() {
+                        failure = Some((err.to_string(), is_fatal_source_error(&err)));
+                    }
+                }
+            }
+        }
+        if self.opts.stop_flag.load(Ordering::Relaxed) && offset < e.size && failure.is_none() {
+            tmp.discard();
+            self.report.bytes_written = self.report.bytes_written.saturating_sub(offset);
+            self.report.cancelled = true;
+            return Consumed::Stop;
+        }
+        if failure.is_none() && (short || offset < e.size) {
+            failure = Some((
+                format!("content ended at byte {offset} of {}", e.size),
+                false,
+            ));
+        }
+        if let Some((reason, fatal)) = failure {
+            tmp.discard();
+            self.report.bytes_written = self.report.bytes_written.saturating_sub(offset);
+            self.report.errors.push(Self::issue(&e, reason));
+            self.file_done(&e);
+            return if fatal {
+                Consumed::Stop
+            } else {
+                Consumed::Done
+            };
+        }
+        let mtime = if self.opts.set_times {
+            e.modified.and_then(ms_to_time)
+        } else {
+            None
+        };
+        let published = match tmp.finish(mtime) {
+            Ok(()) => tmp.publish(&name, policy, &mut self.names),
+            Err(err) => {
+                tmp.discard();
+                Err(err)
+            }
+        };
+        let mut stop = false;
+        match published {
+            Err(err) => {
+                stop = is_fatal_dest_error(&err);
+                self.report.bytes_written = self.report.bytes_written.saturating_sub(offset);
+                self.report.errors.push(Self::issue(&e, err.to_string()));
+            }
+            Ok(None) => {
+                self.report.bytes_written = self.report.bytes_written.saturating_sub(offset);
+                self.report
+                    .skipped
+                    .push(Self::issue(&e, "already exists".into()));
+            }
+            Ok(Some(path)) => {
+                self.report.files_recovered += 1;
+                if matches!(e.health, RecoveryHealth::Partial { .. }) {
+                    self.report.partial_recovered += 1;
+                }
+                // Every written file is listed (callers mark them recovered or
+                // post-process them); the hash is only computed for the manifest.
+                self.report.files.push(RecoveredFile {
+                    path: relative(&self.root, &path),
+                    sha256: hasher.map(|h| hex(&h.finalize())).unwrap_or_default(),
+                    size: offset,
+                    entry_id: e.id,
+                    original_path: e.path.clone(),
+                    source: e.source,
+                    health: health_name(&e.health),
+                });
+            }
+        }
+        self.file_done(&e);
+        if stop {
+            Consumed::Stop
+        } else {
+            Consumed::Done
+        }
+    }
+
+    /// Runs the plan. Returns when every item is done or the export stops.
+    fn run(&mut self, items: Vec<Item>) {
+        let mut queue: VecDeque<Prepared> = VecDeque::new();
+        let mut stopped = false;
+        for item in items {
+            if self.opts.stop_flag.load(Ordering::Relaxed) {
+                self.report.cancelled = true;
+                break;
+            }
+            let Item { entry: e, rel } = item;
+            match e.kind {
+                EntryKind::Directory => {
+                    if let Err(err) = ensure_dir(
+                        &self.root,
+                        &rel,
+                        &mut self.created,
+                        &mut self.verified_dirs,
+                        e.modified,
+                    ) {
+                        self.report.errors.push(Self::issue(&e, err.to_string()));
+                    }
+                    continue;
+                }
+                EntryKind::Symlink | EntryKind::Other => {
+                    let reason = match e.kind {
+                        EntryKind::Symlink => "symbolic link (not recreated)".into(),
+                        _ => "special file (device, FIFO or socket)".into(),
+                    };
+                    self.report.skipped.push(Self::issue(&e, reason));
+                    self.file_done(&e);
+                    continue;
+                }
+                EntryKind::File => {}
+            }
+            match self.prepare(e, &rel) {
+                Ok(Some(p)) => queue.push_back(p),
+                Ok(None) => {}
+                Err(()) => {
+                    stopped = true;
+                    break;
+                }
+            }
+            // One file being written while the next one is read ahead.
+            if queue.len() >= 2 {
+                if let Some(p) = queue.pop_front() {
+                    if let Consumed::Stop = self.consume(p) {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !stopped {
+            while let Some(p) = queue.pop_front() {
+                if self.opts.stop_flag.load(Ordering::Relaxed) {
+                    self.report.cancelled = true;
+                    queue.push_front(p);
+                    break;
+                }
+                if let Consumed::Stop = self.consume(p) {
+                    break;
+                }
+            }
+        }
+        if self.opts.stop_flag.load(Ordering::Relaxed) {
+            self.report.cancelled = true;
+        }
+        // Whatever was read ahead but not written is dropped.
+        for p in queue {
+            p.tmp.discard();
+        }
+    }
+}
+
 /// Recovers entries `ids` (files, or folders with all their descendants) into
 /// `out_dir`. See the [module documentation](self) for the safety rules.
 ///
@@ -1197,8 +2169,9 @@ pub fn export_entries(
         out_dir: root.to_string_lossy().into_owned(),
         ..ExportReport::default()
     };
-    let items = plan(ctx, ids, opts, &mut report)?;
-    let mut prog = ExportProgress {
+    let mut items = plan(ctx, ids, opts, &mut report)?;
+    sort_by_lba(ctx, &mut items)?;
+    let prog = ExportProgress {
         files_total: items
             .iter()
             .filter(|i| i.entry.kind != EntryKind::Directory)
@@ -1211,260 +2184,57 @@ pub fn export_entries(
         ..ExportProgress::default()
     };
     progress(&prog);
-    let mut last_progress = Instant::now();
-    let mut created: Vec<(PathBuf, Option<i64>)> = Vec::new();
-    let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut verified_dirs = HashSet::new();
     verified_dirs.insert(root.clone());
-    let mut names = DestNames::default();
-    let mut buf = vec![0u8; CHUNK];
     let prior = opts.resume.then(|| load_prior(&root));
-    'items: for item in items {
-        if opts.stop_flag.load(Ordering::Relaxed) {
-            report.cancelled = true;
-            break;
-        }
-        let e = &item.entry;
-        let issue = |reason: String| ExportIssue {
-            entry_id: e.id,
-            path: e.path.clone(),
-            reason,
-        };
-        match e.kind {
-            EntryKind::Directory => {
-                if let Err(err) = ensure_dir(
-                    &root,
-                    &item.rel,
-                    &mut created,
-                    &mut verified_dirs,
-                    e.modified,
-                ) {
-                    report.errors.push(issue(err.to_string()));
-                }
-                continue;
-            }
-            EntryKind::Symlink | EntryKind::Other => {
-                report.skipped.push(issue(match e.kind {
-                    EntryKind::Symlink => "symbolic link (not recreated)".into(),
-                    _ => "special file (device, FIFO or socket)".into(),
-                }));
-                prog.files_done += 1;
-                if last_progress.elapsed() >= PROGRESS_EVERY {
-                    prog.current = e.path.clone();
-                    progress(&prog);
-                    last_progress = Instant::now();
-                }
-                continue;
-            }
-            EntryKind::File => {}
-        }
-        let (parent, name) = match item.rel.split_last() {
-            Some((name, parent)) => (parent, name),
-            None => continue,
-        };
-        let dir = match ensure_dir(&root, parent, &mut created, &mut verified_dirs, None) {
-            Ok(d) => d,
-            Err(err) => {
-                let fatal = is_fatal_dest_error(&err);
-                report.errors.push(issue(err.to_string()));
-                prog.files_done += 1;
-                if fatal {
-                    break 'items;
-                }
-                continue;
-            }
-        };
-        // Resume: keep a verified file, rewrite one the earlier run left incomplete.
-        let mut target_name = name.as_str();
-        let mut policy = opts.conflict;
-        let resume_name;
-        if let Some(prior) = prior.as_ref() {
-            for (path, recorded) in prior_targets(&root, &dir, name, e, prior) {
-                if names.written.contains(&path) {
-                    continue;
-                }
-                match resume_check(
-                    ctx,
-                    e,
-                    &path,
-                    recorded.as_deref(),
-                    opts.write_manifest,
-                    &mut buf,
-                ) {
-                    ResumeCheck::Verified { sha256 } => {
-                        names.written.insert(path.clone());
-                        report.resumed += 1;
-                        report.files.push(RecoveredFile {
-                            path: relative(&root, &path),
-                            sha256: if opts.write_manifest {
-                                sha256
-                            } else {
-                                String::new()
-                            },
-                            size: e.size,
-                            entry_id: e.id,
-                            original_path: e.path.clone(),
-                            source: e.source,
-                            health: health_name(&e.health),
-                        });
-                        prog.files_done += 1;
-                        prog.bytes_done += e.size;
-                        if last_progress.elapsed() >= PROGRESS_EVERY {
-                            prog.current = e.path.clone();
-                            progress(&prog);
-                            last_progress = Instant::now();
-                        }
-                        continue 'items;
-                    }
-                    ResumeCheck::Stale => {
-                        resume_name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| name.clone());
-                        target_name = resume_name.as_str();
-                        policy = ConflictPolicy::Overwrite;
-                        break;
-                    }
-                    ResumeCheck::Absent => {}
-                }
-            }
-        }
-        let mut out = match create_file(&dir, target_name, policy, &mut names) {
-            Ok(Some(f)) => f,
-            Ok(None) => {
-                report.skipped.push(issue("already exists".into()));
-                prog.files_done += 1;
-                if last_progress.elapsed() >= PROGRESS_EVERY {
-                    prog.current = e.path.clone();
-                    progress(&prog);
-                    last_progress = Instant::now();
-                }
-                continue;
-            }
-            Err(err) => {
-                let fatal = is_fatal_dest_error(&err);
-                report.errors.push(issue(err.to_string()));
-                prog.files_done += 1;
-                if fatal {
-                    break 'items;
-                }
-                continue;
-            }
-        };
-        let loc = match ctx.session().content_location(e.id) {
-            Ok(l) => l,
-            Err(err) => {
-                out.discard();
-                report.errors.push(issue(err.to_string()));
-                prog.files_done += 1;
-                continue;
-            }
-        };
-        let mut hasher = opts.write_manifest.then(Sha256::new);
-        let mut offset = 0u64;
-        while offset < e.size {
-            if opts.stop_flag.load(Ordering::Relaxed) {
-                out.discard();
-                report.bytes_written = report.bytes_written.saturating_sub(offset);
-                report.cancelled = true;
-                break 'items;
-            }
-            let read_res = ctx.read_location(&loc, offset, &mut buf);
-            let n = match read_res {
-                Ok(0) => {
-                    out.discard();
-                    report.bytes_written = report.bytes_written.saturating_sub(offset);
-                    report.errors.push(issue(format!(
-                        "content ended at byte {offset} of {}",
-                        e.size
-                    )));
-                    prog.files_done += 1;
-                    continue 'items;
-                }
-                Ok(n) => n,
-                Err(err) => {
-                    let fatal = is_fatal_source_error(&err);
-                    out.discard();
-                    report.bytes_written = report.bytes_written.saturating_sub(offset);
-                    report.errors.push(issue(err.to_string()));
-                    prog.files_done += 1;
-                    if fatal {
-                        break 'items;
-                    }
-                    continue 'items;
-                }
-            };
-            let chunk = buf.get(..n).unwrap_or_default();
-            if let Err(err) = out.file.write_all(chunk) {
-                let fatal = is_fatal_dest_error(&err);
-                out.discard();
-                report.bytes_written = report.bytes_written.saturating_sub(offset);
-                report.errors.push(issue(err.to_string()));
-                prog.files_done += 1;
-                if fatal {
-                    break 'items;
-                }
-                continue 'items;
-            }
-            if let Some(h) = hasher.as_mut() {
-                h.update(chunk);
-            }
-            offset += n as u64;
-            prog.bytes_done += n as u64;
-            report.bytes_written += n as u64;
-            if last_progress.elapsed() >= PROGRESS_EVERY {
-                prog.current = e.path.clone();
-                progress(&prog);
-                last_progress = Instant::now();
-            }
-        }
-        if opts.set_times {
-            if let Some(t) = e.modified.and_then(ms_to_time) {
-                let _ = out.file.set_modified(t);
-            }
-        }
-        let committed = match out.file.flush() {
-            Ok(()) => out.commit(&mut names),
-            Err(err) => {
-                out.discard();
-                Err(err)
-            }
-        };
-        match committed {
-            Err(err) => {
-                let fatal = is_fatal_dest_error(&err);
-                report.bytes_written = report.bytes_written.saturating_sub(offset);
-                report.errors.push(issue(err.to_string()));
-                if fatal {
-                    prog.files_done += 1;
-                    break 'items;
-                }
-            }
-            Ok(path) => {
-                report.files_recovered += 1;
-                if matches!(e.health, RecoveryHealth::Partial { .. }) {
-                    report.partial_recovered += 1;
-                }
-                // Every written file is listed (callers mark them recovered or post-process
-                // them); the hash is only computed for the manifest.
-                report.files.push(RecoveredFile {
-                    path: relative(&root, &path),
-                    sha256: hasher.map(|h| hex(&h.finalize())).unwrap_or_default(),
-                    size: offset,
-                    entry_id: e.id,
-                    original_path: e.path.clone(),
-                    source: e.source,
-                    health: health_name(&e.health),
-                });
-            }
-        }
-        prog.files_done += 1;
-        if last_progress.elapsed() >= PROGRESS_EVERY {
-            prog.current = e.path.clone();
-            progress(&prog);
-            last_progress = Instant::now();
-        }
+    let reader = ctx.content_reader();
+    let abandon = AtomicU64::new(0);
+    let (job_tx, job_rx) = mpsc::channel::<ReadJob>();
+    let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Chunk>(PIPELINE_BUFFERS);
+    let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>();
+    for _ in 0..PIPELINE_BUFFERS {
+        let _ = pool_tx.send(vec![0u8; CHUNK]);
     }
-    progress(&prog);
+    let (mut report, created, mut names) = std::thread::scope(|s| {
+        let reader_ref = &reader;
+        let abandon_ref = &abandon;
+        let stop = &opts.stop_flag;
+        s.spawn(move || reader_loop(reader_ref, job_rx, chunk_tx, pool_rx, abandon_ref, stop));
+        let mut ex = Exporter {
+            ctx,
+            opts,
+            root: root.clone(),
+            report,
+            prog,
+            progress,
+            last_progress: Instant::now(),
+            created: Vec::new(),
+            verified_dirs,
+            cleaned_dirs: HashSet::new(),
+            names: DestNames::default(),
+            prior,
+            buf: Vec::new(),
+            seq: 0,
+            jobs: Some(job_tx),
+            chunks: &chunk_rx,
+            pool: &pool_tx,
+            abandon: &abandon,
+        };
+        ex.run(items);
+        // Stop the reader and drain what it already sent, so it can finish.
+        abandon.store(u64::MAX, Ordering::Relaxed);
+        ex.jobs = None;
+        for c in chunk_rx.iter() {
+            match c {
+                Chunk::Data { buf, .. } | Chunk::Failed { buf, .. } => {
+                    let _ = pool_tx.send(buf);
+                }
+                Chunk::End { .. } => {}
+            }
+        }
+        (ex.progress)(&ex.prog);
+        (ex.report, ex.created, ex.names)
+    });
     report.dirs_created = created.len() as u64;
     if opts.write_manifest {
         // A resumed export replaces the earlier run's manifest and report (they now
@@ -1704,7 +2474,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut names = DestNames::default();
         for n in 0..50u32 {
-            let out = create_file(dir.path(), "x.txt", ConflictPolicy::KeepBoth, &mut names)
+            let path = TmpFile::create(dir.path(), &mut names)
+                .unwrap()
+                .write_and_publish(b"x", "x.txt", ConflictPolicy::KeepBoth, &mut names)
                 .unwrap()
                 .unwrap();
             let want = if n == 0 {
@@ -1712,11 +2484,41 @@ mod tests {
             } else {
                 numbered("x.txt", n)
             };
-            assert_eq!(out.path, dir.path().join(want));
-            out.commit(&mut names).unwrap();
+            assert_eq!(path, dir.path().join(want));
         }
         // The next free suffix is remembered: no re-probing from (1).
         assert_eq!(names.next_suffix.get(&dir.path().join("x.txt")), Some(&50));
+        // Only the published files: no temporary files are left.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 50);
+    }
+
+    /// Two names differing only in case never overwrite each other under `Overwrite`
+    /// (they are one file on case-insensitive volumes), and `Skip` keeps what exists.
+    #[test]
+    fn same_run_collisions_ignore_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut names = DestNames::default();
+        let first = TmpFile::create(dir.path(), &mut names)
+            .unwrap()
+            .write_and_publish(b"A", "Photo.JPG", ConflictPolicy::Overwrite, &mut names)
+            .unwrap()
+            .unwrap();
+        let second = TmpFile::create(dir.path(), &mut names)
+            .unwrap()
+            .write_and_publish(b"B", "photo.jpg", ConflictPolicy::Overwrite, &mut names)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, dir.path().join("Photo.JPG"));
+        assert_eq!(second, dir.path().join("photo (1).jpg"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"A");
+        std::fs::write(dir.path().join("keep.txt"), b"mine").unwrap();
+        let skipped = TmpFile::create(dir.path(), &mut names)
+            .unwrap()
+            .write_and_publish(b"new", "keep.txt", ConflictPolicy::Skip, &mut names)
+            .unwrap();
+        assert!(skipped.is_none());
+        assert_eq!(std::fs::read(dir.path().join("keep.txt")).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     /// C-M2: a provided device (RAID, decrypted volume) is checked against the image
@@ -1847,7 +2649,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_without_a_manifest_samples_content_and_keeps_foreign_files() {
+    fn resume_without_a_manifest_compares_content_and_keeps_foreign_files() {
         let (img, hits) = resume_image();
         let (ctx, ids) = carved_ctx(img.clone(), &hits);
         let out = tempfile::tempdir().unwrap();
@@ -1860,12 +2662,16 @@ mod tests {
         assert_eq!(first.files_recovered, 4);
         assert!(!out.path().join(MANIFEST_NAME).exists());
 
-        // A crash mid-write left a prefix of b.jpg; c.jpg is a file of the user's.
+        // A prefix of b.jpg, an empty a-like file and a middle-corrupted copy are
+        // nothing an export leaves behind (it publishes complete files only): they are
+        // the user's and must survive; c.jpg is a file of the user's too.
         let b = out.path().join("b.jpg");
         let full_b = std::fs::read(&b).unwrap();
         std::fs::write(&b, &full_b[..1000]).unwrap();
         let c = out.path().join("c.jpg");
         std::fs::write(&c, b"the user's own c.jpg").unwrap();
+        // A leftover temporary file of an interrupted run is cleaned up.
+        std::fs::write(out.path().join(".bib-recover-1-1.tmp"), b"partial").unwrap();
 
         let resume = ExportOptions {
             resume: true,
@@ -1874,15 +2680,20 @@ mod tests {
         };
         let second = export_entries(&ctx, &ids, out.path(), &resume, &mut |_| {}).unwrap();
         assert!(second.errors.is_empty(), "{:?}", second.errors);
-        // a.jpg and "a (1).jpg" verified by size and content samples.
+        // a.jpg and "a (1).jpg" verified by their entire content.
         assert_eq!(second.resumed, 2);
         assert_eq!(second.files_recovered, 2);
-        assert_eq!(std::fs::read(&b).unwrap(), full_b, "rewritten in place");
+        assert_eq!(
+            std::fs::read(&b).unwrap(),
+            &full_b[..1000],
+            "never replaced"
+        );
         assert_eq!(std::fs::read(&c).unwrap(), b"the user's own c.jpg");
+        assert!(!out.path().join(".bib-recover-1-1.tmp").exists());
         let names: HashSet<&str> = second.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(
             names,
-            HashSet::from(["a.jpg", "a (1).jpg", "b.jpg", "c (1).jpg"])
+            HashSet::from(["a.jpg", "a (1).jpg", "b (1).jpg", "c (1).jpg"])
         );
         // Resumed files are hashed for the new manifest too: 100% parity.
         assert!(second.files.iter().all(|f| f.sha256.len() == 64));
@@ -1890,11 +2701,19 @@ mod tests {
     }
 
     #[test]
-    fn resume_reads_sha256sums_lists() {
+    fn resume_ignores_foreign_checksum_lists() {
         let dir = tempfile::tempdir().unwrap();
         let h = "ab".repeat(32);
         std::fs::write(
             dir.path().join("SHA256SUMS.txt"),
+            format!("{h}  ./x/a.jpg\n{h} *b.jpg\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("SHA256SUMS"), format!("{h}  c.jpg\n")).unwrap();
+        assert!(load_prior(dir.path()).hashes.is_empty());
+        // Our own manifest is read (both text and binary forms).
+        std::fs::write(
+            dir.path().join(MANIFEST_NAME),
             format!("{h}  ./x/a.jpg\n{h} *b.jpg\nnot-a-hash  c.jpg\n"),
         )
         .unwrap();
@@ -1902,6 +2721,40 @@ mod tests {
         assert_eq!(p.hashes.get("x/a.jpg"), Some(&h));
         assert_eq!(p.hashes.get("b.jpg"), Some(&h));
         assert_eq!(p.hashes.len(), 2);
+        // A report not written by BringItBack is ignored.
+        std::fs::write(
+            dir.path().join(REPORT_NAME),
+            format!(r#"{{"tool":"other","files":[{{"path":"z","sha256":"{h}","size":1,"entry_id":7,"original_path":"/z","source":"live","health":"intact"}}]}}"#),
+        )
+        .unwrap();
+        assert!(load_prior(dir.path()).by_entry.is_empty());
+    }
+
+    /// A middle-corrupted file of the right size is not taken as already recovered.
+    #[test]
+    fn resume_without_a_manifest_rejects_middle_corruption() {
+        let (img, hits) = resume_image();
+        let (ctx, ids) = carved_ctx(img.clone(), &hits);
+        let out = tempfile::tempdir().unwrap();
+        let plain = ExportOptions {
+            allow_same_device: true,
+            set_times: false,
+            ..ExportOptions::default()
+        };
+        export_entries(&ctx, &ids, out.path(), &plain, &mut |_| {}).unwrap();
+        let b = out.path().join("b.jpg");
+        let mut bad = std::fs::read(&b).unwrap();
+        bad[75_000] ^= 0x55; // far from both 64 KiB ends
+        std::fs::write(&b, &bad).unwrap();
+        let resume = ExportOptions {
+            resume: true,
+            ..plain
+        };
+        let second = export_entries(&ctx, &ids, out.path(), &resume, &mut |_| {}).unwrap();
+        assert_eq!(second.resumed, 3);
+        assert_eq!(second.files_recovered, 1);
+        assert!(second.files.iter().any(|f| f.path == "b (1).jpg"));
+        assert_eq!(std::fs::read(&b).unwrap(), bad, "the user's file is kept");
     }
 
     #[test]
@@ -1911,5 +2764,155 @@ mod tests {
         let c = canonical_destination(&p).unwrap();
         assert!(c.ends_with("a/b/c"));
         assert!(canonical_destination(&tmp.path().join("x/../y")).is_err());
+    }
+
+    /// A destination reached through a symbolic link (even a dangling one) resolves to
+    /// where the write would land, so it is checked against the real folder.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_destination_follows_dangling_links() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(src_dir.path()).unwrap();
+        let link = other.path().join("link");
+        std::os::unix::fs::symlink(real.join("newdir"), &link).unwrap();
+        let c = canonical_destination(&link).unwrap();
+        assert_eq!(c, real.join("newdir"));
+        let c = canonical_destination(&link.join("deeper")).unwrap();
+        assert_eq!(c, real.join("newdir/deeper"));
+        // A relative link through an existing folder.
+        std::fs::create_dir(real.join("sub")).unwrap();
+        let rel = other.path().join("rel");
+        std::os::unix::fs::symlink("../", &rel).unwrap();
+        let c = canonical_destination(&rel.join("x")).unwrap();
+        assert_eq!(
+            c,
+            std::fs::canonicalize(other.path().join(".."))
+                .unwrap()
+                .join("x")
+        );
+        // Loops are bounded.
+        let a = other.path().join("a");
+        let b = other.path().join("b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert!(canonical_destination(&a.join("x")).is_err());
+
+        // The image guard sees through the link.
+        let img = real.join("disk.img");
+        std::fs::write(&img, vec![0u8; 4096]).unwrap();
+        let source = Source::open(&img).unwrap();
+        assert!(matches!(
+            check_destination(&source, &link, false),
+            Err(EngineError::SameDevice(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_files_are_guarded() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let img = src_dir.path().join("disk.img");
+        std::fs::write(&img, vec![0u8; 4096]).unwrap();
+        let source = Source::open(&img).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("out.img");
+        assert!(guard_output_file(&source, &target, false).is_ok());
+        // Into the image's folder: refused (allowed with allow_same_device).
+        assert!(guard_output_file(&source, &src_dir.path().join("x.img"), false).is_err());
+        assert!(guard_output_file(&source, &src_dir.path().join("x.img"), true).is_ok());
+        // Over the source image itself: refused even with allow_same_device.
+        assert!(matches!(
+            guard_output_file(&source, &img, true),
+            Err(EngineError::SameDevice(_))
+        ));
+        // A symbolic link at the target is refused, and never opened through.
+        let victim = out.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        assert!(guard_output_file(&source, &target, false).is_err());
+        assert!(open_output_file(&target, OutputMode::Truncate).is_err());
+        assert!(open_output_file(&target, OutputMode::Existing).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        // A folder is not a file.
+        assert!(guard_output_file(&source, out.path(), false).is_err());
+        // Regular files open; CreateNew refuses an existing one.
+        let plain = out.path().join("plain");
+        open_output_file(&plain, OutputMode::CreateNew).unwrap();
+        assert!(open_output_file(&plain, OutputMode::CreateNew).is_err());
+        std::fs::write(&plain, b"12345").unwrap();
+        open_output_file(&plain, OutputMode::Truncate).unwrap();
+        assert_eq!(std::fs::metadata(&plain).unwrap().len(), 0);
+
+        // The path-only guard (bib report) works without opening the source, and
+        // strips a container suffix.
+        let recorded = format!("{}::luks2@p1", img.display());
+        assert!(matches!(
+            check_destination_for_source_path(Path::new(&recorded), src_dir.path(), false),
+            Err(EngineError::SameDevice(_))
+        ));
+        assert!(check_destination_for_source_path(Path::new(&recorded), out.path(), false).is_ok());
+        assert!(guard_output_file_for_source_path(Path::new(&recorded), &img, true).is_err());
+        assert!(
+            check_destination_for_source_path(Path::new("/no/such/source"), out.path(), false)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn mount_sources_fail_closed() {
+        let local = vec!["mybox".to_string()];
+        use MountSourceKind::*;
+        let c = |s: &str, t: Option<&str>| classify_mount_source(s, t, &local);
+        assert_eq!(c("server:/export", Some("nfs")), Remote);
+        assert_eq!(c("[fe80::1]:/export", Some("nfs4")), Remote);
+        assert_eq!(c("127.0.0.1:/export", Some("nfs")), Unknown);
+        assert_eq!(c("localhost:/export", Some("nfs")), Unknown);
+        assert_eq!(c("mybox.lan:/export", Some("nfs")), Unknown);
+        assert_eq!(c("//server/share", Some("cifs")), Remote);
+        assert_eq!(c("//user@localhost/share", None), Unknown);
+        assert_eq!(c("//user@server/share", None), Remote);
+        assert_eq!(c("fuse:foo", Some("fuse")), Unknown);
+        assert_eq!(c("pool/data", Some("zfs")), Unknown);
+        assert_eq!(c("pool:data", Some("zfs")), Unknown);
+        assert_eq!(c("user@host:/home", Some("fuse.sshfs")), Unknown);
+        assert_eq!(c("bindfs", None), Unknown);
+        assert_eq!(c("map auto_home", None), Unknown);
+        assert_eq!(c("tmpfs", Some("tmpfs")), Memory);
+        assert_eq!(c("overlay", Some("overlay")), Unknown);
+    }
+
+    #[test]
+    fn windows_destinations_are_classified_strictly() {
+        let local = vec!["MYPC".to_string()];
+        let c = |s: &str| classify_windows_dest(&s.to_ascii_uppercase(), &local);
+        assert_eq!(c(r"D:\Recovered"), WinDest::Letter('D'));
+        assert_eq!(c(r"\\?\E:\x"), WinDest::Letter('E'));
+        assert_eq!(c(r"\\server\share\x"), WinDest::Remote);
+        assert_eq!(c(r"\\?\UNC\server\share"), WinDest::Remote);
+        for local_share in [
+            r"\\localhost\C$\x",
+            r"\\127.0.0.1\c$",
+            r"\\[::1]\share",
+            r"\\::1\share",
+            r"\\MYPC\share",
+            r"\\mypc.corp.example\share",
+            r"\\?\UNC\localhost\C$",
+        ] {
+            assert_eq!(c(local_share), WinDest::Unknown, "{local_share}");
+        }
+        // Volume GUID and GLOBALROOT paths are not drive letters.
+        assert_eq!(
+            c(r"\\?\Volume{0b4b6a2d-0000-0000-0000-100000000000}\x"),
+            WinDest::Unknown
+        );
+        assert_eq!(
+            c(r"\\?\GLOBALROOT\Device\HarddiskVolume3\x"),
+            WinDest::Unknown
+        );
+        assert_eq!(drive_letter_of("C:"), Some('C'));
+        assert_eq!(drive_letter_of("VOLUME{"), None);
+        assert_eq!(drive_letter_of("GLOBALROOT"), None);
+        assert_eq!(drive_letter_of("CC:"), None);
     }
 }
