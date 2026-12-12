@@ -13,13 +13,16 @@
     clippy::unimplemented
 )]
 
+mod backup;
 mod crypto;
 mod dedup;
 mod fmt;
 mod imaging;
+mod mount;
 mod partitions;
 mod raid;
 mod repair;
+mod report;
 mod sessions;
 
 use std::io::Write;
@@ -51,7 +54,7 @@ use crate::crypto::{ContainerReport, OpenedSource, Selection, UnlockArgs};
     version,
     about = "BringItBack — read-only file, partition, RAID, and disk recovery",
     long_about = "BringItBack (bib) recovers deleted files, lost partitions, encrypted volumes, and software RAID arrays across APFS, HFS+, NTFS, exFAT, FAT, ext2/3/4, Btrfs, XFS, ZFS, ReFS, F2FS, UDF/ISO 9660, and UFS.\n\nEvery command opens source drives and disk images strictly read-only. Recovery refuses to write back onto the source drive unless explicitly overridden.",
-    after_long_help = "AUTOMATION & SCRIPTING:\n  --json              Emit machine-readable JSON on stdout (progress stays on stderr)\n  BIB_PASSWORD        Passphrase for FileVault, LUKS, BitLocker, or VeraCrypt (or use --password-file)\n  BIB_RECOVERY_KEY    Recovery key for FileVault or 48-digit BitLocker recovery password\n\nEXIT CODES:\n  0  Success\n  1  Error (I/O error, unreadable source, bad credentials, same-device guard)\n  2  Invalid command-line arguments (usage error)\n  3  Partial or no-op outcome (e.g. scan stopped early, some files skipped/failed, or nothing to repair)\n\nWith --json, an error is also reported on stdout as {\"error\": \"...\", \"exitCode\": N}.\n\nEXAMPLES:\n  bib devices --smart --json\n  bib inspect /dev/disk4 --json\n  bib scan /dev/disk4 -m full -s drive.bibscan\n  bib list drive.bibscan --deleted-only --category photo --json\n  bib recover drive.bibscan --deleted-only --manifest -o /Volumes/Backup/Recovered\n  bib image /dev/disk4 /Volumes/Backup/failing.img --mapfile failing.map\n\nRun `bib <command> --help` for full options on any subcommand.",
+    after_long_help = "AUTOMATION & SCRIPTING:\n  --json              Emit machine-readable JSON on stdout (progress stays on stderr)\n  BIB_PASSWORD        Passphrase for FileVault, LUKS, BitLocker, or VeraCrypt (or use --password-file)\n  BIB_RECOVERY_KEY    Recovery key for FileVault or 48-digit BitLocker recovery password\n\nEXIT CODES:\n  0  Success\n  1  Error (I/O error, unreadable source, bad credentials, same-device guard)\n  2  Invalid command-line arguments (usage error)\n  3  Partial or no-op outcome (e.g. scan stopped early, some files skipped/failed, or nothing to repair)\n\nWith --json, an error is also reported on stdout as {\"error\": \"...\", \"exitCode\": N}.\n\nEXAMPLES:\n  bib devices --smart --json\n  bib inspect /dev/disk4 --json\n  bib scan /dev/disk4 -m full -s drive.bibscan\n  bib list drive.bibscan --deleted-only --category photo --json\n  bib recover drive.bibscan --deleted-only --manifest -o /Volumes/Backup/Recovered\n  bib recover drive.bibscan --manifest --resume -o /Volumes/Backup/Recovered\n  bib mount drive.bibscan ~/Recovered-view\n  bib diff-backup drive.bibscan /Volumes/TimeMachine/Latest -o /Volumes/Backup/Missing\n  bib report drive.bibscan --smart -o drive-report.html\n  bib image /dev/disk4 /Volumes/Backup/failing.img --mapfile failing.map\n\nRun `bib <command> --help` for full options on any subcommand.",
     propagate_version = true
 )]
 struct Cli {
@@ -81,7 +84,14 @@ enum Cmd {
     /// List the contents of a saved session
     List(ListArgs),
     /// Recover files from a session (or scan a source and recover in one step)
+    #[command(visible_alias = "export")]
     Recover(RecoverArgs),
+    /// Browse a scan as a read-only folder (loopback NFS: no kernel extension needed)
+    Mount(mount::MountArgs),
+    /// Compare a session with a backup folder by content; recover only what is missing
+    DiffBackup(backup::DiffBackupArgs),
+    /// Write an offline HTML health and recoverability report of a session
+    Report(report::ReportArgs),
     /// Copy a failing drive to an image with resumable multi-pass bad-sector rescue
     Image(imaging::ImageArgs),
     /// Search raw disk bytes for UTF-8, UTF-16 or hex patterns
@@ -378,6 +388,11 @@ struct RecoverArgs {
     /// Write recovery-manifest.sha256 and recovery-report.json to the output folder
     #[arg(long)]
     manifest: bool,
+    /// Resume an interrupted recovery into the same folder: files already there are
+    /// kept once verified (recorded SHA-256, or size and content samples), partial
+    /// ones are rewritten
+    #[arg(long)]
+    resume: bool,
     #[command(flatten)]
     target: TargetArgs,
     #[command(flatten)]
@@ -481,6 +496,9 @@ fn main() -> ExitCode {
         Cmd::Scan(a) => scan(a),
         Cmd::List(a) => list(a),
         Cmd::Recover(a) => recover(a),
+        Cmd::Mount(a) => mount::mount_cmd(a),
+        Cmd::DiffBackup(a) => backup::diff_backup_cmd(a),
+        Cmd::Report(a) => report::report_cmd(a),
         Cmd::Image(a) => imaging::image(a),
         Cmd::Search(a) => search_cmd(a),
         Cmd::Raid(c) => raid::raid(c),
@@ -1371,6 +1389,7 @@ fn recover(a: RecoverArgs) -> CliResult {
         preserve_paths,
         deleted_only: a.filter.deleted_only,
         write_manifest: a.manifest,
+        resume: a.resume,
         ..ExportOptions::default()
     };
     let mut progress = fmt::Progress::new(a.json);
@@ -1402,6 +1421,12 @@ fn recover(a: RecoverArgs) -> CliResult {
         fmt::bytes(report.bytes_written),
         report.out_dir
     );
+    if report.resumed > 0 {
+        println!(
+            "  {} already there from an earlier run (verified)",
+            fmt::count(report.resumed)
+        );
+    }
     if !report.skipped.is_empty() {
         println!("  {} skipped", fmt::count(report.skipped.len() as u64));
     }

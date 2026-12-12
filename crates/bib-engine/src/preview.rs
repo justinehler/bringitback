@@ -4,11 +4,23 @@
 //! filesystem. Reads go straight to the source: filesystem entries through the driver's
 //! [`MountedFs::read_entry_at`] (decompressing as needed), carved hits from the scanned
 //! target at the hit's offset. Nothing is copied to a cache first.
+//!
+//! [`RecoveryContext::document_preview`] (and [`extract_document_preview`] for bytes
+//! already in memory) turns archives and Office documents into structured, bounded
+//! previews: ZIP / TAR / gzip listings ([`archive`]) and Word paragraphs, Excel sheet
+//! tables or PowerPoint slide text ([`office`]).
+
+pub mod archive;
+pub mod office;
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-use bib_fs::{BlockDevice, DriverRegistry, MountedFs, UnlockCredentials};
+use bib_fs::{BlockDevice, DriverRegistry, EntryKind, MountedFs, UnlockCredentials};
+use serde::{Deserialize, Serialize};
+
+use self::archive::{list_gzip, list_tar, list_zip, looks_like_tar, ArchivePreview, MAX_INPUT};
+use self::office::{extract_office, is_office_package, OfficePreview};
 
 use crate::devices::{open_volume, Source, Target};
 use crate::error::{EngineError, Result};
@@ -305,6 +317,128 @@ impl RecoveryContext {
             size: entry.size,
             pos: 0,
         })
+    }
+}
+
+/// A structured inline preview of an archive or an Office document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DocumentPreview {
+    /// The listing of a ZIP, TAR, `.tar.gz` or `.gz` archive.
+    Archive(ArchivePreview),
+    /// The text of a Word, Excel or PowerPoint document.
+    Office(OfficePreview),
+}
+
+const OFFICE_EXTS: [&str; 9] = [
+    "docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm", "potx",
+];
+const ZIP_EXTS: [&str; 6] = ["zip", "jar", "apk", "epub", "odt", "ods"];
+
+fn extension(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_zip_magic(data: &[u8]) -> bool {
+    matches!(data.get(..4), Some(b"PK\x03\x04" | b"PK\x05\x06"))
+}
+
+fn is_gzip_magic(data: &[u8]) -> bool {
+    data.get(..2) == Some([0x1f, 0x8b].as_slice())
+}
+
+/// Builds the preview of a whole archive or document held in `data` (at most
+/// [`archive::MAX_INPUT`] bytes); `name` picks the format when the magic bytes do not.
+/// `Ok(None)` means the content is neither an archive nor an Office document.
+pub fn extract_document_preview(name: &str, data: &[u8]) -> Result<Option<DocumentPreview>> {
+    if data.len() > MAX_INPUT {
+        return Err(EngineError::InvalidArgument(format!(
+            "{} bytes exceeds the {MAX_INPUT}-byte preview limit",
+            data.len()
+        )));
+    }
+    let ext = extension(name);
+    let lower = name.to_ascii_lowercase();
+    let zip_like = is_zip_magic(data);
+    if zip_like && (OFFICE_EXTS.contains(&ext.as_str()) || is_office_package(data)) {
+        match extract_office(data) {
+            Ok(p) => return Ok(Some(DocumentPreview::Office(p))),
+            Err(e) => {
+                // Still show what the package holds.
+                let mut listing = list_zip(data, 0)?;
+                listing
+                    .warnings
+                    .push(format!("the document text cannot be read: {e}"));
+                return Ok(Some(DocumentPreview::Archive(listing)));
+            }
+        }
+    }
+    if zip_like || (ZIP_EXTS.contains(&ext.as_str()) && !data.is_empty()) {
+        return list_zip(data, 0).map(|p| Some(DocumentPreview::Archive(p)));
+    }
+    if is_gzip_magic(data) {
+        return list_gzip(data, name).map(|p| Some(DocumentPreview::Archive(p)));
+    }
+    if ext == "tar" || looks_like_tar(data) {
+        return list_tar(data).map(|p| Some(DocumentPreview::Archive(p)));
+    }
+    if lower.ends_with(".tgz") || lower.ends_with(".gz") {
+        return Err(EngineError::InvalidArgument(
+            "the content is not a gzip stream".into(),
+        ));
+    }
+    Ok(None)
+}
+
+impl RecoveryContext {
+    /// A structured preview of entry `entry_id` when it is an archive (ZIP, TAR,
+    /// `.tar.gz`, `.gz`) or an Office Open XML document; `Ok(None)` for anything else.
+    ///
+    /// At most [`archive::MAX_INPUT`] bytes are read from the source. A larger ZIP is
+    /// listed from its central directory at the end of the file; a larger TAR or
+    /// gzip is listed as far as its first 16 MiB go (marked truncated).
+    pub fn document_preview(&self, entry_id: i64) -> Result<Option<DocumentPreview>> {
+        let entry = self
+            .session
+            .get_entry(entry_id)?
+            .ok_or_else(|| EngineError::NotFound(format!("entry {entry_id}")))?;
+        if entry.kind != EntryKind::File || entry.size == 0 {
+            return Ok(None);
+        }
+        let cap = MAX_INPUT as u64;
+        if entry.size <= cap {
+            let data = self.read_entry_range(entry_id, 0, MAX_INPUT)?;
+            return extract_document_preview(&entry.name, &data);
+        }
+        let head = self.read_entry_range(entry_id, 0, 512)?;
+        let ext = extension(&entry.name);
+        if is_zip_magic(&head)
+            || OFFICE_EXTS.contains(&ext.as_str())
+            || ZIP_EXTS.contains(&ext.as_str())
+        {
+            let base = entry.size - cap;
+            let tail = self.read_entry_range(entry_id, base, MAX_INPUT)?;
+            let mut listing = list_zip(&tail, base)?;
+            if OFFICE_EXTS.contains(&ext.as_str()) {
+                listing
+                    .warnings
+                    .push("the document is too large for a text preview".into());
+            }
+            return Ok(Some(DocumentPreview::Archive(listing)));
+        }
+        if is_gzip_magic(&head) || ext == "tar" || looks_like_tar(&head) {
+            let data = self.read_entry_range(entry_id, 0, MAX_INPUT)?;
+            let mut preview = if is_gzip_magic(&data) {
+                list_gzip(&data, &entry.name)?
+            } else {
+                list_tar(&data)?
+            };
+            preview.truncated = true;
+            return Ok(Some(DocumentPreview::Archive(preview)));
+        }
+        Ok(None)
     }
 }
 

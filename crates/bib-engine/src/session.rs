@@ -582,6 +582,17 @@ pub struct CarvedCategoryCount {
     pub bytes: u64,
 }
 
+/// Grouping of [`ScanSession::health_tallies`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TallyGroup {
+    /// One row for the whole session.
+    All,
+    /// Per [`EntryCategory`].
+    Category,
+    /// Per parent folder (`None`: top level).
+    Folder,
+}
+
 /// What a session entry's content is read from.
 #[derive(Debug, Clone)]
 pub(crate) enum ContentLocation {
@@ -2320,6 +2331,89 @@ impl ScanSession {
             built.insert(*id, f.node);
         }
         Ok(tops.into_iter().filter_map(|t| built.remove(&t)).collect())
+    }
+
+    /// Recoverability tallies of files (carved copies of named files and folded content
+    /// duplicates left out), one row per `group` key (category name or parent folder
+    /// id), largest byte total first, at most `limit` rows.
+    pub(crate) fn health_tallies(
+        &self,
+        group: TallyGroup,
+        limit: u64,
+    ) -> Result<Vec<(Option<String>, Option<i64>, crate::report::HealthTally)>> {
+        let (col, group_by) = match group {
+            TallyGroup::Category => ("category", " GROUP BY category"),
+            TallyGroup::Folder => ("parent_id", " GROUP BY parent_id"),
+            // One aggregate row (also for an empty session).
+            TallyGroup::All => ("NULL", ""),
+        };
+        let sql = format!(
+            "SELECT {col}, COUNT(*), TOTAL(size), \
+             TOTAL(health = 'intact'), TOTAL(CASE WHEN health = 'intact' THEN size ELSE 0 END), \
+             TOTAL(health = 'partial'), TOTAL(CASE WHEN health = 'partial' THEN size ELSE 0 END), \
+             TOTAL(health = 'overwritten'), \
+             TOTAL(CASE WHEN health = 'overwritten' THEN size ELSE 0 END), \
+             TOTAL(deleted), TOTAL(CASE WHEN deleted = 1 THEN size ELSE 0 END) \
+             FROM entries WHERE kind = 'file' \
+             AND NOT (carved_offset IS NOT NULL AND overlap_bytes > 0) \
+             AND id NOT IN (SELECT entry_id FROM duplicates) \
+             {group_by} ORDER BY TOTAL(size) DESC LIMIT ?1"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let f = |v: f64| -> u64 {
+            if v.is_finite() && v > 0.0 {
+                v as u64
+            } else {
+                0
+            }
+        };
+        let rows = st.query_map([size_to_db(limit)], |r| {
+            let key = r.get_ref(0)?;
+            let (name, id) = match key {
+                rusqlite::types::ValueRef::Integer(i) => (None, Some(i)),
+                rusqlite::types::ValueRef::Text(t) => {
+                    (Some(String::from_utf8_lossy(t).into_owned()), None)
+                }
+                _ => (None, None),
+            };
+            let files = db_to_size(r.get(1)?);
+            let mut t = crate::report::HealthTally {
+                files,
+                bytes: f(r.get(2)?),
+                intact_files: f(r.get(3)?),
+                intact_bytes: f(r.get(4)?),
+                partial_files: f(r.get(5)?),
+                partial_bytes: f(r.get(6)?),
+                overwritten_files: f(r.get(7)?),
+                overwritten_bytes: f(r.get(8)?),
+                deleted_files: f(r.get(9)?),
+                deleted_bytes: f(r.get(10)?),
+                ..Default::default()
+            };
+            t.unknown_files = files
+                .saturating_sub(t.intact_files)
+                .saturating_sub(t.partial_files)
+                .saturating_sub(t.overwritten_files);
+            t.unknown_bytes = t
+                .bytes
+                .saturating_sub(t.intact_bytes)
+                .saturating_sub(t.partial_bytes)
+                .saturating_sub(t.overwritten_bytes);
+            Ok((name, id, t))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `(id, size)` of every regular file (only deleted ones with `deleted_only`).
+    pub(crate) fn file_sizes(&self, deleted_only: bool) -> Result<Vec<(i64, u64)>> {
+        let sql = if deleted_only {
+            "SELECT id, size FROM entries WHERE kind = 'file' AND deleted = 1"
+        } else {
+            "SELECT id, size FROM entries WHERE kind = 'file'"
+        };
+        let mut st = self.conn.prepare(sql)?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, db_to_size(r.get(1)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Aggregate numbers for the UI and CLI summaries.
