@@ -34,14 +34,14 @@ jobs:
       - name: Install optional legacy filesystem tools & kernel modules
         # Each is optional: an unavailable package is logged and its case is skipped.
         run: |
-          for pkg in "linux-modules-extra-$(uname -r)" hfsutils reiserfsprogs bcachefs-tools; do
+          for pkg in "linux-modules-extra-$(uname -r)" hfsutils reiserfsprogs bcachefs-tools zfsutils-linux nfs-common; do
             if sudo apt-get install -y -qq "$pkg" >/dev/null 2>&1; then
               echo "installed: $pkg"
             else
               echo "NOTE: package '$pkg' is not available on this runner; dependent cases will be skipped"
             fi
           done
-          for mod in jfs reiserfs bcachefs hfs; do
+          for mod in jfs reiserfs bcachefs hfs zfs nfs; do
             sudo modprobe "$mod" 2>/dev/null && echo "kernel module: $mod" \
               || echo "NOTE: kernel module '$mod' is not available"
           done
@@ -222,6 +222,215 @@ jobs:
             echo "Skipped (tools or kernel driver unavailable on this runner): ${SKIPPED[*]}"
           fi
           echo "REAL LEGACY FILESYSTEM TESTS PASSED"
+      - name: Run real OpenZFS native encryption, Linux NFSv3 mount, Backup Diff, Resume & HTML report
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIB="$PWD/target/release/bib"
+          WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-wave1-real.XXXXXX")"
+          MNT_EXT=""
+          MNT_NFS=""
+          ZPOOL=""
+          MOUNT_PID=""
+          cleanup() {
+            if [[ -n "$MOUNT_PID" ]]; then kill "$MOUNT_PID" >/dev/null 2>&1 || true; fi
+            if [[ -n "$MNT_NFS" ]]; then sudo umount -lf "$MNT_NFS" >/dev/null 2>&1 || true; fi
+            if [[ -n "$MNT_EXT" ]]; then sudo umount -lf "$MNT_EXT" >/dev/null 2>&1 || true; fi
+            if [[ -n "$ZPOOL" ]]; then sudo zpool destroy -f "$ZPOOL" >/dev/null 2>&1 || true; fi
+            rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+
+          sha() { sha256sum "$1" | awk '{print $1}'; }
+          payload() {
+            python3 -c 'import hashlib, sys
+          s = sys.argv[1].encode(); n = int(sys.argv[2])
+          d = b"".join(hashlib.sha256(s + i.to_bytes(4, "little")).digest() for i in range(n // 32 + 1))
+          open(sys.argv[3], "wb").write(d[:n])' "$1" "$2" "$3"
+          }
+
+          # --- 1. Real Linux ext4 -> bib mount (real kernel NFSv3), diff-backup, recover --resume, report ---
+          echo "==> Building real ext4 image for NFS mount, diff-backup, resume & report"
+          IMG="$WORK/ext4.img"
+          MNT_EXT="$WORK/mnt-ext4"
+          mkdir -p "$MNT_EXT" "$WORK/src"
+          truncate -s 64M "$IMG"
+          mkfs.ext4 -q -L BIB_EXT4 "$IMG"
+          sudo mount -o loop "$IMG" "$MNT_EXT"
+          printf 'Live text file for NFS and resume checks.\n' > "$WORK/src/live.txt"
+          payload "ext4-live-bin" 131072 "$WORK/src/live.bin"
+          printf 'Deleted text file for diff-backup.\n' > "$WORK/src/del.txt"
+          sudo mkdir -p "$MNT_EXT/Docs"
+          sudo cp "$WORK/src/live.txt" "$MNT_EXT/Docs/live.txt"
+          sudo cp "$WORK/src/live.bin" "$MNT_EXT/Docs/live.bin"
+          sudo cp "$WORK/src/del.txt" "$MNT_EXT/Docs/deleted.txt"
+          sync
+          sudo rm -f "$MNT_EXT/Docs/deleted.txt"
+          sync
+          sudo umount "$MNT_EXT"
+          MNT_EXT=""
+
+          SESS="$WORK/ext4.bibscan"
+          "$BIB" scan -m full -s "$SESS" "$IMG"
+
+          echo "==> Testing bib recover --manifest, --resume, diff-backup, and report"
+          REC="$WORK/rec"
+          mkdir -p "$REC" "$WORK/backup"
+          "$BIB" recover "$SESS" --full-paths --manifest --allow-same-device -o "$REC"
+          LIVE_TXT_SHA="$(sha "$WORK/src/live.txt")"
+          LIVE_BIN_SHA="$(sha "$WORK/src/live.bin")"
+          test "$(sha "$REC/Docs/live.txt")" = "$LIVE_TXT_SHA"
+          test "$(sha "$REC/Docs/live.bin")" = "$LIVE_BIN_SHA"
+
+          # Backup diff: put live.txt in backup, leave live.bin missing
+          cp "$WORK/src/live.txt" "$WORK/backup/live.txt"
+          "$BIB" diff-backup "$SESS" "$WORK/backup" --json > "$WORK/diff.json"
+          python3 - "$WORK/diff.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          assert d["already_in_backup"] >= 1, f"expected >=1 backed up: {d}"
+          assert d["only_in_session"] >= 1, f"expected >=1 missing: {d}"
+          print(f"  OK [diff-backup]: backed_up={d['already_in_backup']} missing={d['only_in_session']}")
+          PY
+
+          # Resumable export: delete live.txt, corrupt live.bin by truncating, keep intact files to resume
+          rm -f "$REC/Docs/live.txt"
+          truncate -s 1024 "$REC/Docs/live.bin"
+          # Add an untouched intact copy from a second file? live.bin is corrupted so it gets rewritten,
+          # while any other intact recovered file is resumed; let's re-run twice to confirm resumed > 0!
+          "$BIB" recover "$SESS" --full-paths --manifest --resume --allow-same-device --json -o "$REC" > "$WORK/res1.json"
+          test "$(sha "$REC/Docs/live.txt")" = "$LIVE_TXT_SHA"
+          test "$(sha "$REC/Docs/live.bin")" = "$LIVE_BIN_SHA"
+          "$BIB" recover "$SESS" --full-paths --manifest --resume --allow-same-device --json -o "$REC" > "$WORK/res2.json"
+          python3 - "$WORK/res2.json" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          assert r["resumed"] >= 2, f"expected >=2 resumed files on second pass: {r}"
+          print(f"  OK [recover --resume]: resumed={r['resumed']} written={r['files_recovered']}")
+          PY
+
+          # Offline HTML report
+          "$BIB" report "$SESS" -o "$WORK/report.html"
+          python3 - "$WORK/report.html" <<'PY'
+          import sys
+          html = open(sys.argv[1], encoding="utf-8").read()
+          assert "Content-Security-Policy" in html and "script-src 'none'" in html
+          assert "BIB_EXT4" in html or "BringItBack" in html
+          print(f"  OK [bib report]: {len(html)} bytes self-contained CSP HTML")
+          PY
+
+          # Real Linux kernel NFSv3 mount test
+          if command -v mount.nfs >/dev/null 2>&1 || [[ -x /sbin/mount.nfs ]]; then
+            echo "==> Testing real Linux kernel mount -t nfs against bib mount"
+            MNT_NFS="$WORK/nfs-mnt"
+            mkdir -p "$MNT_NFS"
+            FIFO="$WORK/mount.fifo"
+            mkfifo "$FIFO"
+            exec 3<>"$FIFO"
+            sudo "$BIB" mount "$SESS" "$MNT_NFS" --allow-other --json < "$FIFO" > "$WORK/mount.json" 2> "$WORK/mount.err" &
+            MOUNT_PID=$!
+            for _ in $(seq 1 40); do
+              if [[ -s "$WORK/mount.json" ]]; then break; fi
+              sleep 0.25
+            done
+            cat "$WORK/mount.json"
+            python3 - "$WORK/mount.json" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          assert m.get("mounted") is True, f"mount failed: {m}"
+          print(f"  OK [Linux mount -t nfs]: mounted on port {m['port']}")
+          PY
+            test "$(sha "$MNT_NFS/Docs/live.txt")" = "$LIVE_TXT_SHA"
+            test "$(sha "$MNT_NFS/Docs/live.bin")" = "$LIVE_BIN_SHA"
+            echo "  OK [Linux NFS readback]: SHA-256 verified through kernel NFSv3 client"
+            if sudo touch "$MNT_NFS/should-fail-ro" 2>/dev/null; then
+              echo "FAIL: write succeeded on read-only NFS mount!" >&2
+              exit 1
+            fi
+            echo "  OK [Linux NFS read-only]: write refused with EROFS"
+            exec 3>&-
+            wait "$MOUNT_PID" || true
+            MOUNT_PID=""
+            MNT_NFS=""
+          else
+            echo "SKIP [Linux NFS mount]: mount.nfs not installed on this runner"
+          fi
+
+          # --- 2. Real OpenZFS native encryption (AES-256-GCM passphrase + AES-128-CCM raw key) ---
+          if command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1 && lsmod | grep -q '^zfs'; then
+            echo ""
+            echo "==> Testing real OpenZFS native encryption (AES-256-GCM passphrase + AES-128-CCM raw)"
+            ZIMG="$WORK/zfs-enc.img"
+            truncate -s 256M "$ZIMG"
+            ZPOOL="bibenc$$"
+            ZROOT="$WORK/zmnt"
+            mkdir -p "$ZROOT"
+            sudo zpool create -f -R "$ZROOT" "$ZPOOL" "$ZIMG"
+
+            PASS="bringitback-real-zfs-pass"
+            printf '%s\n' "$PASS" | sudo zfs create \
+              -o encryption=aes-256-gcm -o keyformat=passphrase -o keylocation=prompt \
+              "$ZPOOL/secret"
+
+            RAW_KEY_HEX="00112233445566778899aabbccddeeff102030405060708090a0b0c0d0e0f001"
+            python3 -c 'import sys; open(sys.argv[1], "wb").write(bytes.fromhex(sys.argv[2]))' "$WORK/raw.key" "$RAW_KEY_HEX"
+            sudo zfs create \
+              -o encryption=aes-128-ccm -o keyformat=raw -o keylocation="file://$WORK/raw.key" \
+              "$ZPOOL/vault"
+
+            printf 'Real OpenZFS AES-256-GCM live file.\n' > "$WORK/src/zfs-secret-live.txt"
+            payload "zfs-secret-bin" 98304 "$WORK/src/zfs-secret-live.bin"
+            printf 'Real OpenZFS AES-128-CCM vault file.\n' > "$WORK/src/zfs-vault-live.txt"
+            printf 'Real OpenZFS deleted secret file.\n' > "$WORK/src/zfs-secret-del.txt"
+
+            sudo cp "$WORK/src/zfs-secret-live.txt" "$ZROOT/$ZPOOL/secret/live.txt"
+            sudo cp "$WORK/src/zfs-secret-live.bin" "$ZROOT/$ZPOOL/secret/live.bin"
+            sudo cp "$WORK/src/zfs-secret-del.txt" "$ZROOT/$ZPOOL/secret/deleted.txt"
+            sudo cp "$WORK/src/zfs-vault-live.txt" "$ZROOT/$ZPOOL/vault/vault.txt"
+            sync
+            sudo rm -f "$ZROOT/$ZPOOL/secret/deleted.txt"
+            sync
+            sudo zpool export "$ZPOOL"
+            ZPOOL=""
+
+            # First verify locked scan without credentials does NOT expose encrypted files
+            "$BIB" scan -m fast -s "$WORK/zfs-locked.bibscan" "$ZIMG"
+            "$BIB" list "$WORK/zfs-locked.bibscan" --json > "$WORK/zfs-locked.json"
+            python3 - "$WORK/zfs-locked.json" <<'PY'
+          import json, sys
+          items = json.load(open(sys.argv[1]))
+          paths = [e.get("path", "") for e in (items if isinstance(items, list) else items.get("entries", []))]
+          assert not any(p.endswith("/secret/live.txt") or p.endswith("/vault/vault.txt") for p in paths), f"leaked locked files: {paths}"
+          print("  OK [OpenZFS locked]: encrypted datasets stay locked without credentials")
+          PY
+
+            # Now unlock BOTH datasets (passphrase + raw hex key) and recover with SHA-256 verification
+            ZREC="$WORK/zfs-rec"
+            mkdir -p "$ZREC"
+            BIB_PASSWORD="$PASS" BIB_RECOVERY_KEY="$RAW_KEY_HEX" \
+              "$BIB" scan -m full -s "$WORK/zfs-unlocked.bibscan" "$ZIMG"
+            BIB_PASSWORD="$PASS" BIB_RECOVERY_KEY="$RAW_KEY_HEX" \
+              "$BIB" recover "$WORK/zfs-unlocked.bibscan" --full-paths --allow-same-device -o "$ZREC"
+
+            check_found() {
+              local want="$1" label="$2" f
+              while IFS= read -r -d '' f; do
+                if [[ "$(sha "$f")" == "$want" ]]; then
+                  echo "  OK [$label]: ${f#"$ZREC"/}"
+                  return 0
+                fi
+              done < <(find "$ZREC" -type f -print0)
+              echo "FAIL [$label]: SHA-256 $want not found in $ZREC:" >&2
+              find "$ZREC" -type f -exec ls -la {} + >&2 || true
+              exit 1
+            }
+            check_found "$(sha "$WORK/src/zfs-secret-live.txt")" "OpenZFS AES-256-GCM passphrase live text"
+            check_found "$(sha "$WORK/src/zfs-secret-live.bin")" "OpenZFS AES-256-GCM passphrase live 96 KiB"
+            check_found "$(sha "$WORK/src/zfs-vault-live.txt")"  "OpenZFS AES-128-CCM raw-key live text"
+          else
+            echo "SKIP [OpenZFS native encryption]: zfs kernel module not loaded on this runner"
+          fi
+          echo "REAL WAVE 1 LINUX SUITE PASSED"
 
   windows-kernel-fs:
     name: Real Windows Kernel FS (NTFS/exFAT/FAT32 + Quick Format)
@@ -281,3 +490,115 @@ jobs:
           print("  OK [macOS Classic HFS lost partition]:", hits[0]["evidence"])
           PY
           done
+      - name: Real macOS sparsebundle, sparseimage & mount_nfs suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIB="$PWD/target/release/bib"
+          WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-mac-wave1.XXXXXX")"
+          DEV=""
+          MNT_NFS=""
+          MOUNT_PID=""
+          cleanup() {
+            if [[ -n "$MOUNT_PID" ]]; then kill "$MOUNT_PID" >/dev/null 2>&1 || true; fi
+            if [[ -n "$MNT_NFS" ]]; then umount -f "$MNT_NFS" >/dev/null 2>&1 || true; fi
+            if [[ -n "$DEV" ]]; then hdiutil detach -force "$DEV" >/dev/null 2>&1 || true; fi
+            rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+
+          sha() { shasum -a 256 "$1" | awk '{print $1}'; }
+          payload() {
+            python3 -c 'import hashlib, sys
+          s = sys.argv[1].encode(); n = int(sys.argv[2])
+          d = b"".join(hashlib.sha256(s + i.to_bytes(4, "little")).digest() for i in range(n // 32 + 1))
+          open(sys.argv[3], "wb").write(d[:n])' "$1" "$2" "$3"
+          }
+
+          mkdir -p "$WORK/src"
+          printf 'BringItBack real macOS sparse container live text.\n' > "$WORK/src/live.txt"
+          payload "mac-sparse-live" 131072 "$WORK/src/live.bin"
+          printf 'BringItBack real macOS sparse deleted file.\n' > "$WORK/src/del.txt"
+          LIVE_TXT_SHA="$(sha "$WORK/src/live.txt")"
+          LIVE_BIN_SHA="$(sha "$WORK/src/live.bin")"
+          DEL_TXT_SHA="$(sha "$WORK/src/del.txt")"
+
+          test_sparse() {
+            local kind="$1" fs="$2" path="$3" label="$4"
+            echo ""
+            echo "==> Real macOS $label ($fs)"
+            hdiutil create -type "$kind" -fs "$fs" -size 64m -volname "BIB_${kind}" "$path" >/dev/null
+            local mp="$WORK/mnt-$label"
+            mkdir -p "$mp"
+            DEV="$(hdiutil attach -mountpoint "$mp" "$path" | awk '/^\/dev\// {print $1; exit}')"
+            mkdir -p "$mp/Docs"
+            cp "$WORK/src/live.txt" "$mp/Docs/live.txt"
+            cp "$WORK/src/live.bin" "$mp/Docs/live.bin"
+            cp "$WORK/src/del.txt"  "$mp/Docs/deleted.txt"
+            sync
+            rm -f "$mp/Docs/deleted.txt"
+            sync
+            hdiutil detach "$DEV" >/dev/null
+            DEV=""
+
+            local sess="$WORK/$label.bibscan"
+            local rec="$WORK/rec-$label"
+            mkdir -p "$rec"
+            "$BIB" inspect "$path"
+            "$BIB" scan -m full -s "$sess" "$path"
+            "$BIB" recover "$sess" --full-paths --allow-same-device -o "$rec"
+
+            local f found_txt=0 found_bin=0
+            while IFS= read -r -d '' f; do
+              local h; h="$(sha "$f")"
+              [[ "$h" == "$LIVE_TXT_SHA" ]] && found_txt=1
+              [[ "$h" == "$LIVE_BIN_SHA" ]] && found_bin=1
+            done < <(find "$rec" -type f -print0)
+            test "$found_txt" -eq 1
+            test "$found_bin" -eq 1
+            echo "  OK [$label]: live text + 128 KiB binary SHA-256 verified"
+          }
+
+          test_sparse SPARSEBUNDLE ExFAT "$WORK/test.sparsebundle" "sparsebundle"
+          test_sparse SPARSE       APFS  "$WORK/test.sparseimage"  "sparseimage"
+
+          # Real macOS mount_nfs test against bib mount
+          echo ""
+          echo "==> Testing real macOS mount_nfs against bib mount"
+          MNT_NFS="$WORK/nfs-mnt"
+          mkdir -p "$MNT_NFS"
+          FIFO="$WORK/mount.fifo"
+          mkfifo "$FIFO"
+          exec 3<>"$FIFO"
+          "$BIB" mount "$WORK/sparsebundle.bibscan" "$MNT_NFS" --json < "$FIFO" > "$WORK/mount.json" 2> "$WORK/mount.err" &
+          MOUNT_PID=$!
+          for _ in $(seq 1 40); do
+            if [[ -s "$WORK/mount.json" ]]; then break; fi
+            sleep 0.25
+          done
+          cat "$WORK/mount.json"
+          python3 - "$WORK/mount.json" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          assert m.get("mounted") is True, f"macOS mount_nfs failed: {m}"
+          print(f"  OK [macOS mount_nfs]: mounted on port {m['port']}")
+          PY
+          found_nfs=0
+          while IFS= read -r -d '' f; do
+            if [[ "$(sha "$f")" == "$LIVE_BIN_SHA" ]]; then
+              echo "  OK [macOS NFS readback]: SHA-256 verified through macOS mount_nfs (${f#"$MNT_NFS"/})"
+              found_nfs=1
+              break
+            fi
+          done < <(find "$MNT_NFS" -type f -print0)
+          test "$found_nfs" -eq 1
+          if touch "$MNT_NFS/should-fail-ro" 2>/dev/null; then
+            echo "FAIL: write succeeded on read-only macOS NFS mount!" >&2
+            exit 1
+          fi
+          echo "  OK [macOS NFS read-only]: write refused with EROFS"
+          exec 3>&-
+          wait "$MOUNT_PID" || true
+          MOUNT_PID=""
+          MNT_NFS=""
+          echo "REAL MACOS SPARSE & NFS SUITE PASSED"
