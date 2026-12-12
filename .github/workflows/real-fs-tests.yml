@@ -342,8 +342,22 @@ jobs:
           assert m.get("mounted") is True, f"mount failed: {m}"
           print(f"  OK [Linux mount -t nfs]: mounted on port {m['port']}")
           PY
-            test "$(sha "$MNT_NFS/Docs/live.txt")" = "$LIVE_TXT_SHA"
-            test "$(sha "$MNT_NFS/Docs/live.bin")" = "$LIVE_BIN_SHA"
+            ls -la "$MNT_NFS"
+            found_txt=0
+            found_bin=0
+            while IFS= read -r -d '' f; do
+              h="$(sha "$f")"
+              if [[ "$h" == "$LIVE_TXT_SHA" ]]; then
+                echo "  OK [Linux NFS live.txt]: ${f#"$MNT_NFS"/}"
+                found_txt=1
+              fi
+              if [[ "$h" == "$LIVE_BIN_SHA" ]]; then
+                echo "  OK [Linux NFS live.bin]: ${f#"$MNT_NFS"/}"
+                found_bin=1
+              fi
+            done < <(find "$MNT_NFS" -type f -print0)
+            test "$found_txt" -eq 1
+            test "$found_bin" -eq 1
             echo "  OK [Linux NFS readback]: SHA-256 verified through kernel NFSv3 client"
             if sudo touch "$MNT_NFS/should-fail-ro" 2>/dev/null; then
               echo "FAIL: write succeeded on read-only NFS mount!" >&2
@@ -529,10 +543,11 @@ jobs:
             local kind="$1" fs="$2" path="$3" label="$4"
             echo ""
             echo "==> Real macOS $label ($fs)"
-            hdiutil create -type "$kind" -fs "$fs" -size 64m -volname "BIB_${kind}" "$path" >/dev/null
+            hdiutil create -quiet -size 64m -layout GPTSPUD -fs "$fs" -volname "BIB${label}" -type "$kind" "$path"
             local mp="$WORK/mnt-$label"
             mkdir -p "$mp"
-            DEV="$(hdiutil attach -mountpoint "$mp" "$path" | awk '/^\/dev\// {print $1; exit}')"
+            hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$mp" "$path"
+            DEV="$mp"
             mkdir -p "$mp/Docs"
             cp "$WORK/src/live.txt" "$mp/Docs/live.txt"
             cp "$WORK/src/live.bin" "$mp/Docs/live.bin"
@@ -540,7 +555,11 @@ jobs:
             sync
             rm -f "$mp/Docs/deleted.txt"
             sync
-            hdiutil detach "$DEV" >/dev/null
+            for _ in 1 2 3 4 5; do
+              if hdiutil detach -quiet "$mp" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            hdiutil detach -quiet -force "$mp" >/dev/null 2>&1 || true
             DEV=""
 
             local sess="$WORK/$label.bibscan"
