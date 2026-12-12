@@ -231,6 +231,10 @@ pub enum SignatureKind {
     Kdbx,
     /// OpenPGP binary packet stream or ASCII-armored block.
     Pgp,
+    /// Blender `.blend` project (uncompressed, block-walked to `ENDB`).
+    Blend,
+    /// FL Studio `.flp` project (`FLhd` header + `FLdt` event chunk).
+    Flp,
     /// A user-defined signature rule (see [`crate::custom_rules`]).
     Custom,
 }
@@ -240,7 +244,7 @@ const GIB: u64 = 1 << 30;
 
 impl SignatureKind {
     /// Every detector family.
-    pub const ALL: [SignatureKind; 35] = [
+    pub const ALL: [SignatureKind; 37] = [
         SignatureKind::Jpeg,
         SignatureKind::Png,
         SignatureKind::Gif,
@@ -275,6 +279,8 @@ impl SignatureKind {
         SignatureKind::Ole2,
         SignatureKind::Kdbx,
         SignatureKind::Pgp,
+        SignatureKind::Blend,
+        SignatureKind::Flp,
         SignatureKind::Custom,
     ];
 
@@ -317,6 +323,8 @@ impl SignatureKind {
             SignatureKind::Ole2 => 4 * GIB,
             SignatureKind::Kdbx => GIB,
             SignatureKind::Pgp => 4 * GIB,
+            SignatureKind::Blend => 16 * GIB,
+            SignatureKind::Flp => 512 * MIB,
             SignatureKind::Custom => 4 * GIB,
         }
     }
@@ -358,6 +366,8 @@ impl SignatureKind {
             SignatureKind::Ole2 => "ole2",
             SignatureKind::Kdbx => "kdbx",
             SignatureKind::Pgp => "pgp",
+            SignatureKind::Blend => "blend",
+            SignatureKind::Flp => "flp",
             SignatureKind::Custom => "custom",
         }
     }

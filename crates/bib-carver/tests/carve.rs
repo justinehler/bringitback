@@ -141,6 +141,31 @@ fn payloads(rng: &mut Rng) -> Vec<(&'static str, &'static str, Vec<u8>)> {
         ("pgp message", "gpg", pgp_message(rng)),
         ("pgp public key", "gpg", pgp_public_key(rng)),
         ("pgp armor", "asc", pgp_armor(rng)),
+        ("blender", "blend", blend(rng)),
+        ("fl studio", "flp", flp(rng)),
+        ("ableton live set", "als", als(rng)),
+        (
+            "procreate",
+            "procreate",
+            zip_of(
+                rng,
+                &[
+                    "Document.archive",
+                    "QuickLook/Thumbnail.png",
+                    "7A1C2B/0~0.chunk",
+                ],
+                false,
+            ),
+        ),
+        (
+            "sketch",
+            "sketch",
+            zip_of(
+                rng,
+                &["document.json", "meta.json", "user.json", "pages/A1.json"],
+                false,
+            ),
+        ),
     ]
 }
 
@@ -660,6 +685,76 @@ fn new_formats_report_kinds_and_mime_types() {
     assert_eq!(get("kdbx").category, FileCategory::Database);
     assert_eq!(get("gpg").kind, SignatureKind::Pgp);
     assert_eq!(get("asc").mime_type, "application/pgp-encrypted");
+    assert_eq!(get("blend").kind, SignatureKind::Blend);
+    assert_eq!(get("blend").confidence, Confidence::High);
+    assert_eq!(get("flp").kind, SignatureKind::Flp);
+    assert_eq!(get("flp").category, FileCategory::Audio);
+    assert_eq!(get("als").kind, SignatureKind::Gzip);
+    assert_eq!(get("als").category, FileCategory::Audio);
+    assert_eq!(get("procreate").category, FileCategory::Photo);
+    assert_eq!(get("sketch").kind, SignatureKind::Zip);
+}
+
+/// A disk densely packed with plausible headers of the newer signatures
+/// (each followed by garbage) must cost a bounded number of bytes read per
+/// byte scanned: validators may not walk far for every false header.
+#[test]
+fn dense_false_positive_headers_stay_linear() {
+    use bib_carver::ReadAt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Counting<'a>(&'a [u8], AtomicU64);
+    impl ReadAt for Counting<'_> {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read_at(offset, buf)?;
+            self.1.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+    }
+
+    let fakes: Vec<Vec<u8>> = vec![
+        b"BLENDER-v405REND\x10\0\0\0".to_vec(),
+        {
+            // FLdt claims 32 MiB of (garbage) events.
+            let mut f = b"FLhd\x06\0\0\0\0\0\x0c\0\x60\0FLdt".to_vec();
+            f.extend_from_slice(&(32u32 << 20).to_le_bytes());
+            f.push(5);
+            f
+        },
+        b"RIFF\xf0\xff\xff\x00WEBPVP8X\x0a\0\0\0\x10\0\0\0".to_vec(),
+        b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom\xff\xff\xff\xffmdat".to_vec(),
+        b"II*\0\x10\0\0\0CR\x02\0\x08\0\0\0".to_vec(),
+        b"PK\x03\x04\x14\0\x08\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x10\0\0\0Document.archive".to_vec(),
+        b"Received: from x by y; Mon, 1 Jan 2024 10:00:00 +0000\nFrom: a@b\nTo: c@d\nDate: Mon, 1 Jan 2024\nSubject: s\n\n".to_vec(),
+    ];
+    for (size, unaligned) in [(64usize << 20, false), (8 << 20, true)] {
+        let mut disk = Rng::new(size as u64).bytes(size);
+        let mut at = 0;
+        let mut k = 0;
+        while at + 512 < size {
+            let f = &fakes[k % fakes.len()];
+            disk[at..at + f.len()].copy_from_slice(f);
+            at += if unaligned { 1024 + 3 } else { 4096 };
+            k += 1;
+        }
+        let config = CarveConfig {
+            enabled_categories: CategorySet::all(),
+            scan_unaligned: unaligned,
+            ..CarveConfig::default()
+        };
+        let src = Counting(&disk, AtomicU64::new(0));
+        Carver::new()
+            .carve_stream(&src, &config, |_| {}, |_| {})
+            .unwrap();
+        let read = src.1.load(Ordering::Relaxed);
+        assert!(
+            read <= 16 * size as u64,
+            "{read} bytes read for a {size}-byte scan (unaligned: {unaligned})"
+        );
+    }
 }
 
 #[test]

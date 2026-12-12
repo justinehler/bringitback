@@ -35,7 +35,7 @@ impl Brand {
     fn of(b: &[u8]) -> Brand {
         match b {
             b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" => Brand::Heic,
-            b"mif1" | b"msf1" | b"mif2" => Brand::Heif,
+            b"mif1" | b"msf1" | b"mif2" | b"mif3" | b"avci" | b"avcs" => Brand::Heif,
             b"avif" | b"avis" | b"avio" => Brand::Avif,
             b"crx " => Brand::Cr3,
             b"M4A " | b"M4B " | b"M4P " => Brand::M4a,
@@ -264,8 +264,10 @@ fn mark(w: &mut Walk, typ: &[u8; 4], pos: u64, end: u64, header: u64) {
 
 fn walk(src: &mut Src<'_>, brand: Brand, has_ftyp: bool) -> Option<Detection> {
     let w = walk_boxes(src, has_ftyp)?;
+    // Still images need `meta`; image sequences (`msf1`, `hevc`, `avis`)
+    // may carry only a `moov` track.
     let complete = if brand.is_image() {
-        w.seen_meta
+        w.seen_meta || w.seen_moov
     } else {
         w.seen_moov || w.seen_moof
     };
@@ -358,4 +360,86 @@ fn handler_types(src: &mut Src<'_>, start: u64, end: u64) -> (bool, bool) {
         }
     }
     (video, sound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::testing::with_src;
+
+    fn bx(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut v = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(typ);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn ftyp(major: &[u8; 4], compat: &[&[u8; 4]]) -> Vec<u8> {
+        let mut p = major.to_vec();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        for c in compat {
+            p.extend_from_slice(*c);
+        }
+        bx(b"ftyp", &p)
+    }
+
+    fn detect(data: &[u8]) -> Option<Detection> {
+        let head = data[..data.len().min(64)].to_vec();
+        with_src(data, 0, u64::MAX, 0, |src| Isobmff.detect(&head, src))
+    }
+
+    fn tail(v: &[u8]) -> Vec<u8> {
+        let mut d = v.to_vec();
+        d.extend_from_slice(&[0xEE; 5000]);
+        d
+    }
+
+    #[test]
+    fn heif_family_brands_and_sizes() {
+        for (major, compat, ext) in [
+            (b"heic", &[b"mif1", b"heic"][..], "heic"),
+            (b"heix", &[b"mif1", b"heix"], "heic"),
+            (b"mif1", &[b"mif1", b"heic"], "heic"),
+            (b"mif1", &[b"mif1", b"miaf"], "heif"),
+            (b"avif", &[b"avif", b"mif1"], "avif"),
+            (b"avis", &[b"avis", b"msf1"], "avif"),
+            (b"msf1", &[b"msf1", b"hevc"], "heic"),
+        ] {
+            let mut v = ftyp(major, compat);
+            v.extend(bx(b"meta", &[0u8; 120]));
+            v.extend(bx(b"mdat", &[1u8; 3000]));
+            let d = detect(&tail(&v)).unwrap();
+            assert_eq!(d.extension, ext, "{}", String::from_utf8_lossy(major));
+            assert_eq!(d.size, v.len() as u64);
+            assert_eq!(d.category, FileCategory::Photo);
+            assert!(d.size_validated);
+        }
+    }
+
+    #[test]
+    fn image_sequence_with_only_moov() {
+        let mut v = ftyp(b"msf1", &[b"msf1", b"hevc"]);
+        v.extend(bx(b"moov", &[0u8; 200]));
+        v.extend(bx(b"mdat", &[1u8; 3000]));
+        let d = detect(&tail(&v)).unwrap();
+        assert_eq!((d.extension, d.size), ("heic", v.len() as u64));
+        assert!(d.size_validated);
+    }
+
+    #[test]
+    fn canon_cr3_box_tree() {
+        let mut v = ftyp(b"crx ", &[b"crx ", b"isom"]);
+        v.extend(bx(b"moov", &[0u8; 400]));
+        let mut uuid = vec![0xAAu8; 16];
+        uuid.extend_from_slice(&[0u8; 300]);
+        v.extend(bx(b"uuid", &uuid));
+        v.extend(bx(b"mdat", &[2u8; 9000]));
+        let d = detect(&tail(&v)).unwrap();
+        assert_eq!((d.extension, d.size), ("cr3", v.len() as u64));
+        assert_eq!(d.category, FileCategory::Photo);
+        assert_eq!(d.confidence, Confidence::High);
+        // Truncated inside mdat.
+        let cut = detect(&v[..v.len() - 100]).unwrap();
+        assert!(!cut.size_validated);
+    }
 }
