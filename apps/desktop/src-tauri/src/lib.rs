@@ -23,7 +23,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         // Signed in-app updates (`plugins.updater` in tauri.conf.json) and relaunch after
-        // installing one. Both are driven from the frontend; see packaging/README.md.
+        // installing one, driven by `check_native_update` / `install_native_update`; see
+        // packaging/README.md.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .register_asynchronous_uri_scheme_protocol(preview::SCHEME, preview::handle)
@@ -90,6 +91,14 @@ pub fn run() {
             commands::cancel_duplicate_scan,
             commands::check_for_updates,
             commands::export_diagnostics,
+            commands::mount_session,
+            commands::unmount_session,
+            commands::get_mount_status,
+            commands::start_backup_diff,
+            commands::cancel_backup_diff,
+            commands::export_health_report,
+            commands::check_native_update,
+            commands::install_native_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BringItBack")

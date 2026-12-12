@@ -9,7 +9,7 @@ use crate::error::{BridgeError, BridgeResult};
 use crate::models::*;
 
 /// Emits bridge events as Tauri events (`bib://scan/<id>`, `bib://recovery/<id>`,
-/// `bib://imaging/<id>`), the names `bridge.ts` listens on.
+/// `bib://imaging/<id>`, ..., `bib://backup-diff`), the names `bridge.ts` listens on.
 pub struct TauriSink {
     app: AppHandle,
 }
@@ -59,6 +59,15 @@ impl EventSink for TauriSink {
         let _ = self
             .app
             .emit(&format!("bib://dedup/{}", progress.job_id), progress);
+    }
+
+    fn backup_diff_progress(&self, progress: &BackupDiffProgress) {
+        // One channel for every diff (the payload carries `jobId`), plus a per-job one
+        // like the other jobs.
+        let _ = self.app.emit("bib://backup-diff", progress);
+        let _ = self
+            .app
+            .emit(&format!("bib://backup-diff/{}", progress.job_id), progress);
     }
 }
 
@@ -558,6 +567,57 @@ pub async fn cancel_duplicate_scan(state: State<'_, Backend>, job_id: String) ->
     blocking(&state, move |b| b.cancel_duplicate_scan(&job_id)).await
 }
 
+/* --------------------------- virtual NFS mount --------------------------- */
+
+#[tauri::command]
+pub async fn mount_session(
+    state: State<'_, Backend>,
+    session_id: String,
+    mountpoint: Option<String>,
+    allow_other: Option<bool>,
+) -> BridgeResult<MountStatus> {
+    blocking(&state, move |b| {
+        b.mount_session(
+            &session_id,
+            mountpoint.as_deref(),
+            allow_other.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unmount_session(state: State<'_, Backend>, session_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.unmount_session(&session_id)).await
+}
+
+#[tauri::command]
+pub async fn get_mount_status(
+    state: State<'_, Backend>,
+    session_id: String,
+) -> BridgeResult<Option<MountStatus>> {
+    blocking(&state, move |b| Ok(b.get_mount_status(&session_id))).await
+}
+
+/* ------------------------------ backup diff ------------------------------ */
+
+#[tauri::command]
+pub async fn start_backup_diff(
+    state: State<'_, Backend>,
+    session_id: String,
+    backup_dir: String,
+) -> BridgeResult<String> {
+    blocking(&state, move |b| {
+        b.start_backup_diff(&session_id, &backup_dir)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cancel_backup_diff(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
+    blocking(&state, move |b| b.cancel_backup_diff(&job_id)).await
+}
+
 /* ------------------------- updates and diagnostics ------------------------ */
 
 #[tauri::command]
@@ -568,4 +628,154 @@ pub async fn check_for_updates(state: State<'_, Backend>) -> BridgeResult<Update
 #[tauri::command]
 pub async fn export_diagnostics(state: State<'_, Backend>, path: String) -> BridgeResult<()> {
     blocking(&state, move |b| b.export_diagnostics(&path)).await
+}
+
+#[tauri::command]
+pub async fn export_health_report(
+    state: State<'_, Backend>,
+    session_id: String,
+    destination: String,
+    include_smart: Option<bool>,
+) -> BridgeResult<String> {
+    blocking(&state, move |b| {
+        b.export_health_report(&session_id, &destination, include_smart.unwrap_or(false))
+    })
+    .await
+}
+
+/* ------------------------- signed native updater ------------------------- */
+
+/// The updater's signing key from `plugins.updater.pubkey` (empty when unconfigured).
+fn updater_pubkey(app: &AppHandle) -> String {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|u| u.get("pubkey"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn native_update_unsupported(current: String, reason: String) -> NativeUpdateInfo {
+    NativeUpdateInfo {
+        supported: false,
+        available: false,
+        current_version: current,
+        latest_version: None,
+        notes: None,
+        reason: Some(reason),
+    }
+}
+
+/// Fetches the signed update manifest, or explains why in-app updates aren't possible.
+async fn fetch_native_update(
+    app: &AppHandle,
+) -> Result<Option<tauri_plugin_updater::Update>, NativeUpdateInfo> {
+    use tauri_plugin_updater::UpdaterExt;
+    let current = app.package_info().version.to_string();
+    if updater_pubkey(app).is_empty() {
+        return Err(native_update_unsupported(
+            current,
+            "In-app updates aren't set up for this build (no signing key). Download new \
+             versions from the releases page instead."
+                .into(),
+        ));
+    }
+    let updater = app.updater().map_err(|e| {
+        native_update_unsupported(
+            current.clone(),
+            format!("In-app updates aren't available on this system: {e}"),
+        )
+    })?;
+    updater.check().await.map_err(|e| {
+        use tauri_plugin_updater::Error as E;
+        let supported = !matches!(
+            e,
+            E::UnsupportedOs
+                | E::UnsupportedArch
+                | E::TargetNotFound(_)
+                | E::TargetsNotFound(_)
+                | E::InvalidUpdaterFormat
+        );
+        NativeUpdateInfo {
+            supported,
+            available: false,
+            current_version: current.clone(),
+            latest_version: None,
+            notes: None,
+            reason: Some(if supported {
+                format!("Couldn't check for updates: {e}")
+            } else {
+                format!("In-app updates aren't available for this install: {e}")
+            }),
+        }
+    })
+}
+
+/// Checks the signed update feed (`plugins.updater.endpoints`). Never fails: problems
+/// come back as `supported: false` (or `available: false`) with a `reason`.
+#[tauri::command]
+pub async fn check_native_update(app: AppHandle) -> BridgeResult<NativeUpdateInfo> {
+    let current = app.package_info().version.to_string();
+    Ok(match fetch_native_update(&app).await {
+        Err(info) => info,
+        Ok(None) => NativeUpdateInfo {
+            supported: true,
+            available: false,
+            current_version: current,
+            latest_version: None,
+            notes: None,
+            reason: None,
+        },
+        Ok(Some(u)) => NativeUpdateInfo {
+            supported: true,
+            available: true,
+            current_version: current,
+            latest_version: Some(u.version.clone()),
+            notes: u.body.clone().map(|b| b.chars().take(4000).collect()),
+            reason: None,
+        },
+    })
+}
+
+/// Downloads the update, verifies its signature against the configured key, installs it
+/// and restarts the app. Fails (without changing anything) when no update is available
+/// or the signature doesn't match.
+#[tauri::command]
+pub async fn install_native_update(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+) -> BridgeResult<()> {
+    // Like the updater capability: only the main window may install updates.
+    if window.label() != "main" {
+        return Err(BridgeError::InvalidInput(
+            "Updates can only be installed from the main window.".into(),
+        ));
+    }
+    let update = match fetch_native_update(&app).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return Err(BridgeError::InvalidInput(
+                "BringItBack is already up to date.".into(),
+            ))
+        }
+        Err(info) => {
+            return Err(BridgeError::Unsupported(
+                info.reason
+                    .unwrap_or_else(|| "In-app updates aren't available.".into()),
+            ))
+        }
+    };
+    // `download_and_install` verifies the minisign signature before installing.
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| BridgeError::Engine(format!("The update couldn't be installed: {e}")))?;
+    // Stop scans, jobs and mounts cleanly before relaunching into the new version.
+    let b = state.inner().clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || b.shutdown()).await;
+    app.restart()
 }

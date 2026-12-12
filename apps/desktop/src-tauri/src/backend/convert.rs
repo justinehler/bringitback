@@ -190,7 +190,11 @@ pub fn fs_from_os_name(name: &str) -> FilesystemKind {
 
 fn encryption_kind(fs: EngineFs, scheme: &str) -> EncryptionKind {
     let s = scheme.to_ascii_lowercase();
-    if s.contains("luks") {
+    if fs == EngineFs::Zfs || s.contains("zfs") {
+        EncryptionKind::Zfs
+    } else if fs == EngineFs::Bcachefs || s.contains("bcachefs") {
+        EncryptionKind::Bcachefs
+    } else if s.contains("luks") {
         EncryptionKind::Luks
     } else if s.contains("bitlocker") || fs == EngineFs::Ntfs {
         EncryptionKind::Bitlocker
@@ -204,11 +208,90 @@ fn encryption_kind(fs: EngineFs, scheme: &str) -> EncryptionKind {
     }
 }
 
+/// Wire scheme name of a filesystem-level encryption kind.
+pub fn encryption_scheme(kind: EncryptionKind) -> &'static str {
+    match kind {
+        EncryptionKind::Filevault => "FileVault",
+        EncryptionKind::Bitlocker => "BitLocker",
+        EncryptionKind::Luks => "LUKS",
+        EncryptionKind::Veracrypt => "VeraCrypt",
+        EncryptionKind::Zfs => "ZFS Native",
+        EncryptionKind::Bcachefs => "bcachefs",
+    }
+}
+
+/// Encryption badge for a natively encrypted ZFS pool or bcachefs volume (also used
+/// when only the OS reported the volume as encrypted).
+pub fn native_fs_encryption(kind: EncryptionKind, locked: bool) -> EncryptionInfo {
+    match kind {
+        EncryptionKind::Zfs => EncryptionInfo {
+            hint: Some(
+                "Enter the dataset passphrase, or its raw 32-byte key as 64 hex digits as the \
+                 recovery key. Unencrypted datasets of the pool can be scanned without it."
+                    .into(),
+            ),
+            scheme: Some(encryption_scheme(kind).into()),
+            ..EncryptionInfo::basic(kind, locked)
+        },
+        EncryptionKind::Bcachefs => EncryptionInfo {
+            accepts: vec![UnlockMethod::Password],
+            hint: Some("Enter the passphrase the volume was formatted with.".into()),
+            scheme: Some(encryption_scheme(kind).into()),
+            ..EncryptionInfo::basic(kind, locked)
+        },
+        other => EncryptionInfo {
+            scheme: Some(encryption_scheme(other).into()),
+            ..EncryptionInfo::basic(other, locked)
+        },
+    }
+}
+
+/// The encryption a volume the OS flags as encrypted most likely uses, by filesystem.
+fn os_encryption_kind(fs: FilesystemKind) -> EncryptionKind {
+    match fs {
+        FilesystemKind::Ntfs => EncryptionKind::Bitlocker,
+        FilesystemKind::Ext4 | FilesystemKind::Btrfs | FilesystemKind::Xfs => EncryptionKind::Luks,
+        FilesystemKind::Zfs => EncryptionKind::Zfs,
+        FilesystemKind::Bcachefs => EncryptionKind::Bcachefs,
+        _ => EncryptionKind::Filevault,
+    }
+}
+
 pub fn encryption_info(p: &ProbeResult, unlocked: bool) -> Option<EncryptionInfo> {
     if !p.encrypted {
         return None;
     }
     let info = p.encryption_info.as_ref();
+    let kind = encryption_kind(p.kind, info.map(|i| i.scheme.as_str()).unwrap_or(""));
+    if matches!(kind, EncryptionKind::Zfs | EncryptionKind::Bcachefs) {
+        let mut e = native_fs_encryption(kind, !unlocked);
+        if let Some(i) = info {
+            // The driver knows the key format (a raw-key ZFS dataset takes no passphrase).
+            let mut accepts = Vec::new();
+            if i.unlockable_with_password {
+                accepts.push(UnlockMethod::Password);
+            }
+            if i.unlockable_with_recovery_key {
+                accepts.push(UnlockMethod::RecoveryKey);
+            }
+            if !accepts.is_empty() {
+                e.accepts = accepts;
+            }
+            if let Some(cipher) = i
+                .scheme
+                .split_once('(')
+                .and_then(|(_, c)| c.strip_suffix(')'))
+            {
+                e.cipher = Some(cipher.trim().to_string());
+            } else if kind == EncryptionKind::Bcachefs {
+                e.cipher = Some("chacha20-poly1305".into());
+            }
+            if let Some(why) = i.hardware_locked_reason.clone() {
+                e.hint = Some(why);
+            }
+        }
+        return Some(e);
+    }
     let mut accepts = Vec::new();
     if info.is_none_or(|i| i.unlockable_with_password) {
         accepts.push(UnlockMethod::Password);
@@ -216,19 +299,10 @@ pub fn encryption_info(p: &ProbeResult, unlocked: bool) -> Option<EncryptionInfo
     if info.is_none_or(|i| i.unlockable_with_recovery_key) {
         accepts.push(UnlockMethod::RecoveryKey);
     }
-    let kind = encryption_kind(p.kind, info.map(|i| i.scheme.as_str()).unwrap_or(""));
     Some(EncryptionInfo {
         accepts,
         hint: info.and_then(|i| i.hardware_locked_reason.clone()),
-        scheme: Some(
-            match kind {
-                EncryptionKind::Filevault => "FileVault",
-                EncryptionKind::Bitlocker => "BitLocker",
-                EncryptionKind::Luks => "LUKS",
-                EncryptionKind::Veracrypt => "VeraCrypt",
-            }
-            .to_string(),
-        ),
+        scheme: Some(encryption_scheme(kind).to_string()),
         ..EncryptionInfo::basic(kind, !unlocked)
     })
 }
@@ -482,31 +556,46 @@ fn os_partition(d: &DeviceDescriptor, p: &DevicePartition) -> PartitionInfo {
                 Some(EncryptionKind::Luks)
             } else if t.contains("bitlocker") {
                 Some(EncryptionKind::Bitlocker)
+            } else if t.contains("zfs") && p.is_encrypted {
+                Some(EncryptionKind::Zfs)
+            } else if t.contains("bcachefs") && p.is_encrypted {
+                Some(EncryptionKind::Bcachefs)
             } else if p.is_encrypted {
-                Some(match fs {
-                    FilesystemKind::Ntfs => EncryptionKind::Bitlocker,
-                    FilesystemKind::Ext4 | FilesystemKind::Btrfs | FilesystemKind::Xfs => {
-                        EncryptionKind::Luks
-                    }
-                    _ => EncryptionKind::Filevault,
-                })
+                Some(os_encryption_kind(fs))
             } else {
                 None
             };
             // Mounted encrypted volumes (e.g. macOS startup FileVault) stay scannable with
             // a FileVault badge; unmounted encrypted volumes prompt to unlock first.
             kind.map(|kind| {
-                let mut e = EncryptionInfo::basic(kind, p.mount_point.is_none());
-                if kind == EncryptionKind::Luks {
-                    e.accepts = vec![UnlockMethod::Password];
-                    e.scheme = Some("LUKS".into());
+                let locked = p.mount_point.is_none();
+                match kind {
+                    EncryptionKind::Luks => {
+                        let mut e = EncryptionInfo::basic(kind, locked);
+                        e.accepts = vec![UnlockMethod::Password];
+                        e.scheme = Some("LUKS".into());
+                        e
+                    }
+                    EncryptionKind::Zfs | EncryptionKind::Bcachefs => {
+                        native_fs_encryption(kind, locked)
+                    }
+                    _ => EncryptionInfo::basic(kind, locked),
                 }
-                e
             })
         })
         .or_else(|| {
-            p.is_encrypted
-                .then(|| EncryptionInfo::basic(EncryptionKind::Filevault, p.mount_point.is_none()))
+            // No filesystem type from the OS: guess from what was recognized (ZFS and
+            // bcachefs volumes must not be badged as FileVault).
+            p.is_encrypted.then(|| {
+                let kind = os_encryption_kind(fs);
+                let locked = p.mount_point.is_none();
+                match kind {
+                    EncryptionKind::Zfs | EncryptionKind::Bcachefs => {
+                        native_fs_encryption(kind, locked)
+                    }
+                    _ => EncryptionInfo::basic(kind, locked),
+                }
+            })
         });
     let role = is_hidden_system_partition(p).then(|| "System".to_string());
     PartitionInfo {
@@ -1101,9 +1190,197 @@ pub fn is_hidden_duplicate(e: &SessionEntry, d: &EntryDetails) -> bool {
     d.duplicate_of.is_some() || e.carved.as_ref().is_some_and(|c| c.overlaps_known_extent)
 }
 
+/* ------------------------- archive & Office previews ------------------------ */
+
+/// Archive members sent to the preview pane at most.
+pub const MAX_ARCHIVE_PREVIEW_ENTRIES: usize = 5_000;
+
+/// `true` for names the engine lists as an archive or reads as an Office document
+/// (`.zip`, `.tar`, `.tgz` / `.tar.gz`, `.gz`, `.docx`, `.xlsx`, `.pptx`, ...).
+pub fn has_document_preview(ext: &str, name: &str) -> bool {
+    let ext = ext.to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "zip"
+            | "jar"
+            | "apk"
+            | "epub"
+            | "odt"
+            | "ods"
+            | "pages"
+            | "numbers"
+            | "key"
+            | "tar"
+            | "tgz"
+            | "gz"
+            | "docx"
+            | "docm"
+            | "dotx"
+            | "xlsx"
+            | "xlsm"
+            | "xltx"
+            | "pptx"
+            | "pptm"
+            | "potx"
+    ) || name.to_ascii_lowercase().ends_with(".tar.gz")
+}
+
+/// Wire payload of an engine archive listing or Office text preview.
+pub fn document_preview_payload(doc: bib_engine::DocumentPreview) -> PreviewPayload {
+    use bib_engine::preview::archive::ArchiveFormat;
+    use bib_engine::preview::office::OfficeKind;
+    match doc {
+        bib_engine::DocumentPreview::Archive(a) => {
+            let cut = a.entries.len() > MAX_ARCHIVE_PREVIEW_ENTRIES;
+            PreviewPayload::Archive {
+                format: match a.format {
+                    ArchiveFormat::Zip => "zip",
+                    ArchiveFormat::Tar => "tar",
+                    ArchiveFormat::TarGz => "tgz",
+                    ArchiveFormat::Gzip => "gzip",
+                }
+                .to_string(),
+                total_entries: usize::try_from(a.total_entries).unwrap_or(usize::MAX),
+                total_size: a.total_size,
+                truncated: a.truncated || cut,
+                entries: a
+                    .entries
+                    .into_iter()
+                    .take(MAX_ARCHIVE_PREVIEW_ENTRIES)
+                    .map(|e| ArchivePreviewEntry {
+                        path: e.path,
+                        size: e.size,
+                        compressed_size: e.compressed_size,
+                        is_dir: e.is_dir,
+                        modified: e.modified.map(iso_ms),
+                        encrypted: e.encrypted,
+                    })
+                    .collect(),
+                warnings: a.warnings,
+            }
+        }
+        bib_engine::DocumentPreview::Office(o) => {
+            let mut sections: Vec<OfficePreviewSection> = o
+                .sections
+                .into_iter()
+                .map(|s| OfficePreviewSection {
+                    title: s.title,
+                    paragraphs: s.paragraphs,
+                    rows: Vec::new(),
+                    truncated: false,
+                })
+                .collect();
+            sections.extend(o.sheets.into_iter().map(|sh| OfficePreviewSection {
+                title: Some(sh.name),
+                paragraphs: Vec::new(),
+                rows: sh.rows,
+                truncated: sh.truncated,
+            }));
+            PreviewPayload::Office {
+                format: match o.kind {
+                    OfficeKind::Document => "document",
+                    OfficeKind::Spreadsheet => "spreadsheet",
+                    OfficeKind::Presentation => "presentation",
+                }
+                .to_string(),
+                title: o.title,
+                sections,
+                truncated: o.truncated,
+                warnings: o.warnings,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encrypted_probe(kind: EngineFs, scheme: &str, password: bool, key: bool) -> ProbeResult {
+        ProbeResult {
+            kind,
+            encrypted: true,
+            encryption_info: Some(bib_fs::EncryptionInfo {
+                scheme: scheme.into(),
+                unlockable_with_password: password,
+                unlockable_with_recovery_key: key,
+                hardware_locked_reason: None,
+            }),
+            ..ProbeResult::default()
+        }
+    }
+
+    #[test]
+    fn zfs_and_bcachefs_volumes_are_not_badged_as_filevault() {
+        let zfs = encryption_info(
+            &encrypted_probe(
+                EngineFs::Zfs,
+                "ZFS native encryption (aes-256-gcm)",
+                true,
+                true,
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(zfs.kind, EncryptionKind::Zfs);
+        assert!(zfs.locked);
+        assert_eq!(zfs.scheme.as_deref(), Some("ZFS Native"));
+        assert_eq!(zfs.cipher.as_deref(), Some("aes-256-gcm"));
+        assert_eq!(
+            zfs.accepts,
+            vec![UnlockMethod::Password, UnlockMethod::RecoveryKey]
+        );
+        // A raw-key dataset takes the hex key only.
+        let raw = encryption_info(
+            &encrypted_probe(EngineFs::Zfs, "ZFS native encryption", false, true),
+            false,
+        )
+        .unwrap();
+        assert_eq!(raw.accepts, vec![UnlockMethod::RecoveryKey]);
+
+        let bch = encryption_info(
+            &encrypted_probe(
+                EngineFs::Bcachefs,
+                "bcachefs ChaCha20/Poly1305",
+                true,
+                false,
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(bch.kind, EncryptionKind::Bcachefs);
+        assert!(!bch.locked);
+        assert_eq!(bch.scheme.as_deref(), Some("bcachefs"));
+        assert_eq!(bch.accepts, vec![UnlockMethod::Password]);
+
+        assert_eq!(os_encryption_kind(FilesystemKind::Zfs), EncryptionKind::Zfs);
+        assert_eq!(
+            os_encryption_kind(FilesystemKind::Bcachefs),
+            EncryptionKind::Bcachefs
+        );
+        assert_eq!(
+            os_encryption_kind(FilesystemKind::Apfs),
+            EncryptionKind::Filevault
+        );
+    }
+
+    #[test]
+    fn document_previews_cover_archives_and_office_files() {
+        for (ext, name) in [
+            ("zip", "a.zip"),
+            ("tar", "a.tar"),
+            ("tgz", "a.tgz"),
+            ("gz", "a.tar.gz"),
+            ("gz", "log.gz"),
+            ("docx", "a.docx"),
+            ("XLSX", "A.XLSX"),
+            ("pptx", "a.pptx"),
+        ] {
+            assert!(has_document_preview(ext, name), "{name}");
+        }
+        assert!(!has_document_preview("txt", "a.txt"));
+        assert!(!has_document_preview("pdf", "a.pdf"));
+    }
 
     #[test]
     fn iso_dates() {

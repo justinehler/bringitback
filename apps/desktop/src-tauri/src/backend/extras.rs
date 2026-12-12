@@ -1,5 +1,5 @@
 //! Custom carving rules, the recent-sessions registry, recovered-entry marks, the update
-//! check and the sanitized diagnostics report.
+//! check, the offline HTML health report and the sanitized diagnostics report.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -395,6 +395,78 @@ impl Backend {
             Err(e) => out.error = Some(e),
         }
         out
+    }
+
+    /* ------------------------------ health report ----------------------------- */
+
+    /// Writes a self-contained, offline HTML health & recoverability report of a scan
+    /// (its current view) and returns the file written. `destination` is the `.html`
+    /// file to write, or a folder to write `BringItBack report.html` into. Never writes
+    /// onto the scanned drive (or into a source image's folder). With `include_smart`,
+    /// the drive's SMART health is read and included.
+    pub fn export_health_report(
+        &self,
+        session_id: &str,
+        destination: &str,
+        include_smart: bool,
+    ) -> BridgeResult<String> {
+        let h = self.handle(session_id)?;
+        let dest = absolute(destination)?;
+        let file = if dest.is_dir() {
+            let first = dest.join("BringItBack report.html");
+            if first.exists() {
+                (2..10_000)
+                    .map(|n| dest.join(format!("BringItBack report ({n}).html")))
+                    .find(|p| !p.exists())
+                    .unwrap_or(first)
+            } else {
+                first
+            }
+        } else if dest.extension().is_none() {
+            dest.with_extension("html")
+        } else {
+            dest
+        };
+        let dir = file
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                BridgeError::InvalidInput(format!("The folder for “{destination}” doesn't exist."))
+            })?;
+        if std::fs::symlink_metadata(&file).is_ok_and(|m| !m.is_file()) {
+            return Err(BridgeError::InvalidInput(format!(
+                "“{}” already exists and isn't a file.",
+                file.display()
+            )));
+        }
+        // Never onto the scanned drive. (A source that is gone can't be written to.)
+        if self.source_available(&h.source_path) {
+            self.guard_destination(&h.source_path, &dir)?;
+        }
+        let smart = if include_smart {
+            self.source_roots(&h.source_path)
+                .iter()
+                .map(|r| r.to_string_lossy().into_owned())
+                .find(|r| bib_engine::devices::is_raw_device_path(Path::new(r)))
+                .map(|path| {
+                    let cached = lock(&self.inner.smart_cache)
+                        .get(&path)
+                        .map(|(_, s)| s.clone());
+                    cached.unwrap_or_else(|| bib_io::read_smart_health(&path))
+                })
+        } else {
+            None
+        };
+        let view = h.active_view();
+        let session = EngineSession::open(&view.path)?;
+        let opts = bib_engine::ReportOptions {
+            title: Some(format!("Recovery report — {}", h.source_label)),
+            smart,
+            ..bib_engine::ReportOptions::default()
+        };
+        bib_engine::write_report(&session, &opts, &file)?;
+        Ok(file.to_string_lossy().into_owned())
     }
 
     /* ------------------------------ diagnostics ------------------------------ */

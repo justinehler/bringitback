@@ -1,10 +1,12 @@
 //! Background jobs beyond scans: lost-partition scans, raw content search, camera video
-//! reassembly, content-duplicate folding, and the job registry behind `list_jobs`.
+//! reassembly, content-duplicate folding, backup diffs, and the job registry behind
+//! `list_jobs`.
 //!
 //! Every job runs on its own thread, honours its cancel flag, streams progress through
 //! the [`super::EventSink`] and records its latest progress so the UI can catch up after
 //! subscribing late (`list_jobs`).
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -300,6 +302,9 @@ impl Backend {
             JobKind::DuplicateScan => {
                 parse::<DuplicateScanProgress>(&v).map(|p| self.emit_dedup(&p))
             }
+            JobKind::BackupDiff => {
+                parse::<BackupDiffProgress>(&v).map(|p| self.emit_backup_diff(&p))
+            }
         };
         if emitted.is_none() {
             // It panicked before reporting any progress: record the failure only.
@@ -378,6 +383,11 @@ impl Backend {
     fn emit_dedup(&self, p: &DuplicateScanProgress) {
         self.record_job(&p.job_id, p.state, p);
         self.inner.sink.duplicate_scan_progress(p);
+    }
+
+    fn emit_backup_diff(&self, p: &BackupDiffProgress) {
+        self.record_job(&p.job_id, p.state, p);
+        self.inner.sink.backup_diff_progress(p);
     }
 
     /* ------------------------- lost-partition scan --------------------------- */
@@ -962,6 +972,239 @@ impl Backend {
     pub fn cancel_duplicate_scan(&self, job_id: &str) -> BridgeResult<()> {
         self.cancel_background_job(job_id)
     }
+
+    /* ------------------------------ backup diff ------------------------------ */
+
+    /// Compares the files of a scan (its current view) with an existing backup folder
+    /// by content, so only what the backup lacks needs recovering. Progress and the
+    /// result (`missingEntryIds`, ready to select and recover) stream on
+    /// `bib://backup-diff`. The backup is only read; symbolic links are never followed.
+    pub fn start_backup_diff(&self, session_id: &str, backup_dir: &str) -> BridgeResult<String> {
+        let h = self.handle(session_id)?;
+        let dir = absolute(backup_dir)?;
+        if !dir.is_dir() {
+            return Err(BridgeError::InvalidInput(format!(
+                "“{backup_dir}” isn't a folder. Choose the folder that holds your backup."
+            )));
+        }
+        let view = h.active_view();
+        let session_id = session_id.to_string();
+        let backup_dir = backup_dir.to_string();
+        let job_source = Some(h.source_path.clone());
+        self.spawn_job(
+            "backupdiff",
+            JobKind::BackupDiff,
+            job_source,
+            move |me, job, stop| {
+                let mut p = BackupDiffProgress {
+                    job_id: job.to_string(),
+                    session_id: session_id.clone(),
+                    backup_dir: backup_dir.clone(),
+                    state: JobState::Running,
+                    phase: "walking".into(),
+                    files_checked: 0,
+                    files_total: 0,
+                    backup_files_walked: 0,
+                    bytes_hashed: 0,
+                    only_in_session: 0,
+                    already_in_backup: 0,
+                    size_or_hash_mismatch: 0,
+                    missing_bytes: 0,
+                    missing_entry_ids: Vec::new(),
+                    unreadable_entries: 0,
+                    walk_truncated: false,
+                    error: None,
+                };
+                me.emit_backup_diff(&p);
+                let creds = h.creds();
+                let result = (|| -> BridgeResult<()> {
+                    let session = EngineSession::open(&view.path)?;
+                    let ctx: RecoveryContext = open_recovery_ctx_paced(
+                        &me.inner,
+                        session,
+                        creds.as_ref(),
+                        Arc::clone(stop),
+                    )?;
+                    // Every file of the view with its size; carved hits that only repeat
+                    // a file found by metadata are hidden in the UI, so left out here.
+                    let mut sizes: HashMap<i64, u64> = HashMap::new();
+                    let mut hidden: HashSet<i64> = HashSet::new();
+                    let mut after = 0i64;
+                    loop {
+                        let page = ctx.session().entries_after(after, 5000)?;
+                        let Some(last) = page.last() else {
+                            break;
+                        };
+                        after = last.0.id;
+                        for (e, d) in &page {
+                            if e.kind != EntryKind::File {
+                                continue;
+                            }
+                            if convert::is_hidden_duplicate(e, d) {
+                                hidden.insert(e.id);
+                            } else {
+                                sizes.insert(e.id, e.size);
+                            }
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(BridgeError::Engine("cancelled".into()));
+                        }
+                    }
+                    p.files_total = sizes.len() as u64;
+                    me.emit_backup_diff(&p);
+
+                    let opts = bib_engine::BackupDiffOptions {
+                        stop_flag: Arc::clone(stop),
+                        ..bib_engine::BackupDiffOptions::default()
+                    };
+                    let r = {
+                        let mut throttle = Throttle(None);
+                        let p = &mut p;
+                        bib_engine::diff_backup(&ctx, &dir, &opts, &mut |x| {
+                            use bib_engine::BackupDiffPhase as Ph;
+                            p.phase = match x.phase {
+                                Ph::Walking => "walking",
+                                Ph::Hashing => "hashing",
+                                Ph::Done => "classifying",
+                            }
+                            .into();
+                            p.backup_files_walked = x.files_walked;
+                            p.bytes_hashed = x.bytes_hashed;
+                            // Buckets are hashed one size at a time: an estimate.
+                            p.files_checked = match x.phase {
+                                Ph::Walking => 0,
+                                _ if x.buckets_total == 0 => p.files_total,
+                                _ => {
+                                    let done = u128::from(x.buckets_done.min(x.buckets_total));
+                                    let est = u128::from(p.files_total) * done
+                                        / u128::from(x.buckets_total);
+                                    u64::try_from(est).unwrap_or(p.files_total)
+                                }
+                            };
+                            if throttle.ready() {
+                                me.emit_backup_diff(p);
+                            }
+                        })?
+                    };
+
+                    // Split the missing files: no same-size file in the backup at all,
+                    // or a same-size file with different content.
+                    p.phase = "classifying".into();
+                    me.emit_backup_diff(&p);
+                    let missing: Vec<i64> = r
+                        .missing_entry_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !hidden.contains(id))
+                        .collect();
+                    let wanted: HashSet<u64> = missing
+                        .iter()
+                        .filter_map(|id| sizes.get(id).copied())
+                        .collect();
+                    let present = sizes_in_backup(&dir, &wanted, &opts)?;
+                    let view_xid = view.xid;
+                    let mut mismatch = 0u64;
+                    let mut missing_bytes = 0u64;
+                    for id in &missing {
+                        let size = sizes.get(id).copied().unwrap_or(0);
+                        missing_bytes = missing_bytes.saturating_add(size);
+                        if present.contains(&size) {
+                            mismatch += 1;
+                        }
+                    }
+                    p.already_in_backup = r
+                        .matched_entry_ids
+                        .iter()
+                        .filter(|id| !hidden.contains(id))
+                        .count() as u64;
+                    p.size_or_hash_mismatch = mismatch;
+                    p.only_in_session = missing.len() as u64 - mismatch;
+                    p.missing_bytes = missing_bytes;
+                    p.missing_entry_ids = missing
+                        .iter()
+                        .map(|&id| entry_wire_id(view_xid, id))
+                        .collect();
+                    p.unreadable_entries = r.unreadable_entries;
+                    p.walk_truncated = r.walk_truncated;
+                    p.backup_files_walked = r.backup_files_indexed;
+                    p.bytes_hashed = r.bytes_hashed;
+                    p.files_total = p.already_in_backup + missing.len() as u64;
+                    p.files_checked = p.files_total;
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => {
+                        p.phase = "done".into();
+                        p.state = JobState::Done;
+                    }
+                    Err(_) if stop.load(Ordering::Relaxed) => {
+                        p.state = JobState::Cancelled;
+                        p.missing_entry_ids.clear();
+                    }
+                    Err(e) => {
+                        p.state = JobState::Failed;
+                        p.missing_entry_ids.clear();
+                        p.error = Some(e.to_string());
+                    }
+                }
+                me.emit_backup_diff(&p);
+            },
+        )
+    }
+
+    /// Stops a backup diff.
+    pub fn cancel_backup_diff(&self, job_id: &str) -> BridgeResult<()> {
+        self.cancel_background_job(job_id)
+    }
+}
+
+/// Which of the `wanted` file sizes occur among the regular files under `root` (file
+/// metadata only, no content read; symbolic links are never followed). Stops early once
+/// every size is found, and within the same depth / file limits as the diff itself.
+fn sizes_in_backup(
+    root: &Path,
+    wanted: &HashSet<u64>,
+    opts: &bib_engine::BackupDiffOptions,
+) -> BridgeResult<HashSet<u64>> {
+    let mut found = HashSet::new();
+    if wanted.is_empty() {
+        return Ok(found);
+    }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut seen = 0u64;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if opts.stop_flag.load(Ordering::Relaxed) {
+                return Err(BridgeError::Engine("cancelled".into()));
+            }
+            seen += 1;
+            if seen > opts.max_files {
+                return Ok(found);
+            }
+            // `DirEntry::file_type` / `metadata` never follow symbolic links.
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < opts.max_depth {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if ft.is_file() {
+                if let Ok(m) = entry.metadata() {
+                    if wanted.contains(&m.len())
+                        && found.insert(m.len())
+                        && found.len() == wanted.len()
+                    {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// `dir/<stem>.<ext>`, or `dir/<stem> (n).<ext>` when taken.

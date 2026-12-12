@@ -396,6 +396,7 @@ impl Setup {
                 write_manifest: false,
                 repair_media: repair,
                 reference_video_path: None,
+                resume: false,
             })
             .unwrap();
         wait_job(&self.sink.recovery, |p: &RecoveryProgress| {

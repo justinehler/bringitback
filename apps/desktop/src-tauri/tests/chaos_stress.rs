@@ -1747,6 +1747,7 @@ fn suite5_concurrent_recovery_dedup_checkpoints_and_multisession() {
                 write_manifest: true,
                 repair_media: false,
                 reference_video_path: None,
+                resume: false,
             })
             .unwrap();
         let dedup_job = backend.start_duplicate_scan(&sess.id).unwrap();
