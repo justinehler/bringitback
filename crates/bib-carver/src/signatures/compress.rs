@@ -490,12 +490,21 @@ fn next_magic(src: &mut Src<'_>, from: u64) -> Option<(u64, bool)> {
         for (pat, s, eos) in &patterns {
             // Bytes 1..6 of the pattern are fully determined by the magic.
             let needle = &pat[1..6];
-            for i in memmem::find_iter(window, needle) {
+            let search_end = match best {
+                Some((b, _)) => ((b / 8).saturating_sub(byte) as usize)
+                    .saturating_add(7)
+                    .min(window.len()),
+                None => window.len(),
+            };
+            for i in memmem::find_iter(&window[..search_end], needle) {
                 let Some(start) = i.checked_sub(1) else {
                     continue;
                 };
                 let bit = (byte + start as u64) * 8 + u64::from(*s);
-                if bit < from || best.is_some_and(|(b, _)| b <= bit) {
+                if best.is_some_and(|(b, _)| b <= bit) {
+                    break;
+                }
+                if bit < from {
                     continue;
                 }
                 let need_bytes = (*s + 48).div_ceil(8) as usize;

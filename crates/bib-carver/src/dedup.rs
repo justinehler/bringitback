@@ -134,6 +134,9 @@ impl ExtentIndex {
 
     /// Whether `[offset, offset + len)` intersects any known extent.
     pub fn overlaps(&self, offset: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
         let end = offset.saturating_add(len);
         let first = self.ranges.partition_point(|&(_, e)| e <= offset);
         self.ranges.get(first).is_some_and(|&(s, _)| s < end)
