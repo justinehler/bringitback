@@ -1,0 +1,30 @@
+name: Filesystem / Format Request
+description: Request support for a filesystem, disk image container, encryption format, or carved file type
+labels: ["enhancement", "formats"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Format Category
+      options:
+        - Filesystem
+        - Disk image container
+        - Encryption / RAID
+        - Raw carved file signature
+        - Preview support
+    validations:
+      required: true
+  - type: input
+    id: format_name
+    attributes:
+      label: Format Name & Extensions
+      placeholder: e.g. Fuji RAF (.raf), QNX6, Parallels .hdd
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details & References
+      description: Any specs, open-source references, or sample-generation commands (like mkfs tools) that would help implement and test it.
+    validations:
+      required: true

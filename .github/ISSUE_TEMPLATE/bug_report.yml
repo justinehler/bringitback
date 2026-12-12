@@ -1,0 +1,53 @@
+name: Bug Report
+description: Report a crash, wrong recovery result, or UI/CLI issue
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this.
+        **Privacy reminder:** please don't upload personal recovered files, full disk images, or sensitive filenames here.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Plain description of the problem and what you expected instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows 11 / 10
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: BringItBack Version
+      placeholder: e.g. v0.0.8 or git commit SHA
+    validations:
+      required: true
+  - type: input
+    id: media
+    attributes:
+      label: Filesystem / Drive / Image Format (if applicable)
+      placeholder: e.g. APFS external SSD, NTFS quick-formatted HDD, .sparsebundle
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open drive / image...
+        2. Run scan mode (Quick / Deep / Carved)...
+        3. See error...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error Message or Logs
+      description: Paste any terminal output, error text, or redacted diagnostic logs.
+      render: text
