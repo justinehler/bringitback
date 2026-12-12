@@ -12,7 +12,8 @@
 //!   `ddrescue`-style rescue (copy with skip-ahead, trim, split, retry), progress,
 //!   cancellation and a resumable [`ImagingMap`] (GNU `ddrescue` mapfile or JSON).
 //! - [`images`]: read-only virtual, backup and forensic image formats (split raw, VHD,
-//!   VHDX, QCOW2, VMDK, UDIF `.dmg`) and [`open_image_auto`].
+//!   VHDX, QCOW2, VMDK, UDIF `.dmg`, EnCase `.E01`, Apple `.sparsebundle` and
+//!   `.sparseimage`, VirtualBox `.vdi`, AFF4) and [`open_image_auto`].
 //! - [`smart`]: cross-platform SMART health ([`read_smart_health`]), so a failing drive
 //!   can be imaged before it is scanned.
 //!

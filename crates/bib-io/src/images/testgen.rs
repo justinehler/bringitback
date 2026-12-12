@@ -818,3 +818,754 @@ pub(crate) fn e01(data: &[u8], spc: u32, chunks_per_segment: usize) -> Vec<Vec<u
 }
 
 const MAGIC_E01: [u8; 8] = *b"EVF\x09\x0d\x0a\xff\x00";
+
+// ------------------------------------------------------------------ sparse bundle --
+
+/// Options for [`sparsebundle`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BundleOpts {
+    /// Write `Info.plist` / `Info.bckup` as binary plists.
+    pub(crate) binary_plist: bool,
+    /// Name band files in upper-case hex with a leading zero (non-canonical).
+    pub(crate) upper_case_names: bool,
+}
+
+/// The XML `Info.plist` `hdiutil` writes for a sparse bundle.
+pub(crate) fn sparsebundle_plist(size: u64, band: u64) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>band-size</key>
+	<integer>{band}</integer>
+	<key>bundle-backingstore-version</key>
+	<integer>1</integer>
+	<key>diskimage-bundle-type</key>
+	<string>com.apple.diskimage.sparsebundle</string>
+	<key>size</key>
+	<integer>{size}</integer>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Writes `<dir>/<name>` as a sparse bundle holding `data`: all-zero bands are left out
+/// and every band file is trimmed of trailing zeros (as `hdiutil compact` may leave it).
+pub(crate) fn sparsebundle(
+    dir: &std::path::Path,
+    name: &str,
+    data: &[u8],
+    band: usize,
+    opts: BundleOpts,
+) -> PathBuf {
+    let root = dir.join(name);
+    std::fs::create_dir_all(root.join("bands")).unwrap();
+    let plist = if opts.binary_plist {
+        let xml = sparsebundle_plist(data.len() as u64, band as u64);
+        let v = plist::Value::from_reader_xml(std::io::Cursor::new(xml.as_bytes())).unwrap();
+        let mut out = Vec::new();
+        v.to_writer_binary(&mut out).unwrap();
+        out
+    } else {
+        sparsebundle_plist(data.len() as u64, band as u64).into_bytes()
+    };
+    std::fs::write(root.join("Info.plist"), &plist).unwrap();
+    std::fs::write(root.join("Info.bckup"), &plist).unwrap();
+    std::fs::write(root.join("token"), b"").unwrap();
+    for (i, chunk) in data.chunks(band).enumerate() {
+        let end = chunk.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
+        if end == 0 {
+            continue;
+        }
+        let file = if opts.upper_case_names {
+            format!("0{i:X}")
+        } else {
+            format!("{i:x}")
+        };
+        std::fs::write(root.join("bands").join(file), &chunk[..end]).unwrap();
+    }
+    root
+}
+
+// ------------------------------------------------------------------ sparse image --
+
+/// A `.sparseimage` (`sprs`) holding `data` (a whole number of sectors) with
+/// `sectors_per_band`-sector bands. All-zero bands are left unallocated; `shuffle`
+/// stores the allocated bands out of disk order, as written by a guest. Index blocks
+/// overflow exactly as `hdiutil` does (1008 slots, then 1010 per overflow block).
+pub(crate) fn sparseimage(data: &[u8], sectors_per_band: u32, shuffle: bool) -> Vec<u8> {
+    assert_eq!(data.len() % 512, 0);
+    let band = sectors_per_band as usize * 512;
+    let mut alloc: Vec<usize> = data
+        .chunks(band)
+        .enumerate()
+        .filter(|(_, c)| c.iter().any(|&b| b != 0))
+        .map(|(i, _)| i)
+        .collect();
+    if shuffle {
+        alloc.sort_by_key(|&b| (b as u64 * 2_654_435_761) % 1_000_003);
+    }
+    let sectors = (data.len() / 512) as u64;
+    let mut out = Vec::new();
+    let mut rest = &alloc[..];
+    let mut block_index = 0u32;
+    loop {
+        let cap = if block_index == 0 { 1008 } else { 1010 };
+        let (now, later) = rest.split_at(rest.len().min(cap));
+        let start = out.len();
+        let mut hdr = vec![0u8; 4096];
+        hdr[..4].copy_from_slice(b"sprs");
+        let next = if later.is_empty() {
+            0
+        } else {
+            (start + 4096 + cap * band) as u64
+        };
+        let entries_at = if block_index == 0 {
+            put_be32(&mut hdr, 4, 3);
+            put_be32(&mut hdr, 8, sectors_per_band);
+            put_be32(&mut hdr, 12, 1);
+            put_be32(&mut hdr, 16, sectors as u32);
+            put_be64(&mut hdr, 0x14, next);
+            put_be64(&mut hdr, 0x1C, sectors);
+            0x40
+        } else {
+            put_be32(&mut hdr, 4, block_index - 1);
+            put_be32(&mut hdr, 8, 1);
+            put_be64(&mut hdr, 0x0C, next);
+            0x38
+        };
+        for (slot, &b) in now.iter().enumerate() {
+            put_be32(&mut hdr, entries_at + slot * 4, b as u32 + 1);
+        }
+        out.extend_from_slice(&hdr);
+        for &b in now {
+            let chunk = &data[b * band..((b + 1) * band).min(data.len())];
+            out.extend_from_slice(chunk);
+            out.resize(out.len() + band - chunk.len(), 0);
+        }
+        if later.is_empty() {
+            break;
+        }
+        rest = later;
+        block_index += 1;
+    }
+    out
+}
+
+// ------------------------------------------------------------------------- VDI --
+
+/// The kind of VDI [`vdi`] writes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum VdiKind {
+    /// Version 1.1 dynamic image, blocks stored out of order.
+    Dynamic,
+    /// Version 1.1 fixed image.
+    Fixed,
+    /// Version 1.1 dynamic image with this many `block_extra` bytes per block.
+    DynamicExtra(u32),
+    /// Version 0.0 dynamic image.
+    Version0,
+}
+
+/// A VirtualBox VDI holding `data`. All-zero blocks of dynamic images are left
+/// unallocated (alternately "free" and "zero" entries).
+pub(crate) fn vdi(data: &[u8], block: u32, kind: VdiKind) -> Vec<u8> {
+    let bs = block as usize;
+    let blocks = data.len().div_ceil(bs);
+    let extra = match kind {
+        VdiKind::DynamicExtra(e) => e as usize,
+        _ => 0,
+    };
+    let fixed = matches!(kind, VdiKind::Fixed);
+    let mut hdr = vec![0u8; 512];
+    let banner = b"<<< Oracle VM VirtualBox Disk Image >>>\n";
+    hdr[..banner.len()].copy_from_slice(banner);
+    put_le32(&mut hdr, 0x40, 0xBEDA_107F);
+    let comment = b"bib-io test disk";
+    let (off_blocks, off_data) = if let VdiKind::Version0 = kind {
+        put_le32(&mut hdr, 0x44, 0);
+        put_le32(&mut hdr, 0x48, 1);
+        hdr[0x50..0x50 + comment.len()].copy_from_slice(comment);
+        put_le64(&mut hdr, 0x160, data.len() as u64);
+        put_le32(&mut hdr, 0x168, block);
+        put_le32(&mut hdr, 0x16C, blocks as u32);
+        (420usize, 420 + blocks * 4)
+    } else {
+        let off_data = (512 + blocks * 4).div_ceil(4096) * 4096;
+        put_le32(&mut hdr, 0x44, 0x0001_0001);
+        put_le32(&mut hdr, 0x48, 0x190);
+        put_le32(&mut hdr, 0x4C, if fixed { 2 } else { 1 });
+        hdr[0x54..0x54 + comment.len()].copy_from_slice(comment);
+        put_le32(&mut hdr, 0x154, 512);
+        put_le32(&mut hdr, 0x158, off_data as u32);
+        put_le32(&mut hdr, 0x168, 512);
+        put_le64(&mut hdr, 0x170, data.len() as u64);
+        put_le32(&mut hdr, 0x178, block);
+        put_le32(&mut hdr, 0x17C, extra as u32);
+        put_le32(&mut hdr, 0x180, blocks as u32);
+        (512, off_data)
+    };
+    let mut order: Vec<usize> = (0..blocks)
+        .filter(|&b| {
+            fixed
+                || data[b * bs..((b + 1) * bs).min(data.len())]
+                    .iter()
+                    .any(|&x| x != 0)
+        })
+        .collect();
+    if !fixed {
+        order.reverse();
+    }
+    let mut map = vec![0xFFFF_FFFFu32; blocks];
+    for (b, m) in map.iter_mut().enumerate() {
+        if b % 2 == 1 {
+            *m = 0xFFFF_FFFE;
+        }
+    }
+    for (slot, &b) in order.iter().enumerate() {
+        map[b] = slot as u32;
+    }
+    let allocated = order.len() as u32;
+    if !matches!(kind, VdiKind::Version0) {
+        put_le32(&mut hdr, 0x184, allocated);
+    } else {
+        put_le32(&mut hdr, 0x170, allocated);
+    }
+    let mut out = hdr;
+    out.resize(off_blocks, 0);
+    for m in &map {
+        out.extend_from_slice(&m.to_le_bytes());
+    }
+    out.resize(off_data, 0);
+    for &b in &order {
+        out.extend(std::iter::repeat_n(0xEEu8, extra));
+        let chunk = &data[b * bs..((b + 1) * bs).min(data.len())];
+        out.extend_from_slice(chunk);
+        out.resize(out.len() + bs - chunk.len(), 0);
+    }
+    out
+}
+
+// ------------------------------------------------------------------------- ZIP --
+
+/// One member for [`zip`].
+#[derive(Debug, Clone)]
+pub(crate) struct ZipMember {
+    name: String,
+    data: Vec<u8>,
+    deflate: bool,
+}
+
+impl ZipMember {
+    pub(crate) fn stored(name: &str, data: Vec<u8>) -> Self {
+        Self {
+            name: name.into(),
+            data,
+            deflate: false,
+        }
+    }
+    pub(crate) fn deflated(name: &str, data: Vec<u8>) -> Self {
+        Self {
+            name: name.into(),
+            data,
+            deflate: true,
+        }
+    }
+}
+
+/// A ZIP archive (optionally with ZIP64 records and extra fields, as AFF4 writers emit).
+pub(crate) fn zip(members: &[ZipMember], comment: &[u8], zip64: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for m in members {
+        let body = if m.deflate {
+            miniz_oxide::deflate::compress_to_vec(&m.data, 6)
+        } else {
+            m.data.clone()
+        };
+        let crc = super::codec::crc32(&m.data);
+        let method: u16 = if m.deflate { 8 } else { 0 };
+        let local_off = out.len() as u64;
+        let mut local = vec![0u8; 30];
+        put_le32(&mut local, 0, 0x0403_4B50);
+        put_le16(&mut local, 4, if zip64 { 45 } else { 20 });
+        put_le16(&mut local, 8, method);
+        put_le32(&mut local, 14, crc);
+        put_le32(
+            &mut local,
+            18,
+            if zip64 { u32::MAX } else { body.len() as u32 },
+        );
+        put_le32(
+            &mut local,
+            22,
+            if zip64 { u32::MAX } else { m.data.len() as u32 },
+        );
+        put_le16(&mut local, 26, m.name.len() as u16);
+        put_le16(&mut local, 28, if zip64 { 20 } else { 0 });
+        local.extend_from_slice(m.name.as_bytes());
+        if zip64 {
+            let mut x = vec![0u8; 20];
+            put_le16(&mut x, 0, 1);
+            put_le16(&mut x, 2, 16);
+            put_le64(&mut x, 4, m.data.len() as u64);
+            put_le64(&mut x, 12, body.len() as u64);
+            local.extend_from_slice(&x);
+        }
+        out.extend_from_slice(&local);
+        out.extend_from_slice(&body);
+
+        let mut c = vec![0u8; 46];
+        put_le32(&mut c, 0, 0x0201_4B50);
+        put_le16(&mut c, 4, 45);
+        put_le16(&mut c, 6, if zip64 { 45 } else { 20 });
+        put_le16(&mut c, 10, method);
+        put_le32(&mut c, 16, crc);
+        put_le32(&mut c, 20, if zip64 { u32::MAX } else { body.len() as u32 });
+        put_le32(
+            &mut c,
+            24,
+            if zip64 { u32::MAX } else { m.data.len() as u32 },
+        );
+        put_le16(&mut c, 28, m.name.len() as u16);
+        put_le16(&mut c, 30, if zip64 { 28 } else { 0 });
+        put_le32(&mut c, 42, if zip64 { u32::MAX } else { local_off as u32 });
+        c.extend_from_slice(m.name.as_bytes());
+        if zip64 {
+            let mut x = vec![0u8; 28];
+            put_le16(&mut x, 0, 1);
+            put_le16(&mut x, 2, 24);
+            put_le64(&mut x, 4, m.data.len() as u64);
+            put_le64(&mut x, 12, body.len() as u64);
+            put_le64(&mut x, 20, local_off);
+            c.extend_from_slice(&x);
+        }
+        central.extend_from_slice(&c);
+    }
+    let cd_off = out.len() as u64;
+    let cd_size = central.len() as u64;
+    out.extend_from_slice(&central);
+    let n = members.len() as u64;
+    if zip64 {
+        let rec_off = out.len() as u64;
+        let mut r = vec![0u8; 56];
+        put_le32(&mut r, 0, 0x0606_4B50);
+        put_le64(&mut r, 4, 44);
+        put_le16(&mut r, 12, 45);
+        put_le16(&mut r, 14, 45);
+        put_le64(&mut r, 24, n);
+        put_le64(&mut r, 32, n);
+        put_le64(&mut r, 40, cd_size);
+        put_le64(&mut r, 48, cd_off);
+        out.extend_from_slice(&r);
+        let mut l = vec![0u8; 20];
+        put_le32(&mut l, 0, 0x0706_4B50);
+        put_le64(&mut l, 8, rec_off);
+        put_le32(&mut l, 16, 1);
+        out.extend_from_slice(&l);
+    }
+    let mut e = vec![0u8; 22];
+    put_le32(&mut e, 0, 0x0605_4B50);
+    let n16 = if zip64 { u16::MAX } else { n as u16 };
+    put_le16(&mut e, 8, n16);
+    put_le16(&mut e, 10, n16);
+    put_le32(&mut e, 12, if zip64 { u32::MAX } else { cd_size as u32 });
+    put_le32(&mut e, 16, if zip64 { u32::MAX } else { cd_off as u32 });
+    put_le16(&mut e, 20, comment.len() as u16);
+    out.extend_from_slice(&e);
+    out.extend_from_slice(comment);
+    out
+}
+
+// ------------------------------------------------------- Snappy / LZ4 encoders --
+
+fn hash4(b: &[u8]) -> usize {
+    (u32::from_le_bytes([b[0], b[1], b[2], b[3]]).wrapping_mul(2_654_435_761) >> 20) as usize
+}
+
+/// A greedy raw Snappy block encoder exercising literals and all three copy forms.
+pub(crate) fn snappy_compress(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut n = src.len();
+    loop {
+        let b = (n & 0x7F) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+    fn literal(out: &mut Vec<u8>, lit: &[u8]) {
+        if lit.is_empty() {
+            return;
+        }
+        let l = lit.len() - 1;
+        if l < 60 {
+            out.push((l as u8) << 2);
+        } else {
+            let bytes = l.to_le_bytes();
+            let k = if l < 1 << 8 {
+                1
+            } else if l < 1 << 16 {
+                2
+            } else if l < 1 << 24 {
+                3
+            } else {
+                4
+            };
+            out.push(((59 + k) as u8) << 2);
+            out.extend_from_slice(&bytes[..k]);
+        }
+        out.extend_from_slice(lit);
+    }
+    let mut table = vec![usize::MAX; 4096];
+    let (mut i, mut lit) = (0usize, 0usize);
+    let mut flip = false;
+    while i + 4 <= src.len() {
+        let h = hash4(&src[i..]);
+        let cand = table[h];
+        table[h] = i;
+        if cand != usize::MAX && src[cand..cand + 4] == src[i..i + 4] {
+            literal(&mut out, &src[lit..i]);
+            let off = i - cand;
+            let mut m = 4;
+            while i + m < src.len() && m < 64 && src[cand + m] == src[i + m] {
+                m += 1;
+            }
+            if m <= 11 && off < 2048 {
+                out.push((((off >> 8) as u8) << 5) | (((m - 4) as u8) << 2) | 1);
+                out.push(off as u8);
+            } else if flip {
+                out.push((((m - 1) as u8) << 2) | 3);
+                out.extend_from_slice(&(off as u32).to_le_bytes());
+            } else {
+                out.push((((m - 1) as u8) << 2) | 2);
+                out.extend_from_slice(&(off as u16).to_le_bytes());
+            }
+            flip = !flip;
+            i += m;
+            lit = i;
+        } else {
+            i += 1;
+        }
+    }
+    literal(&mut out, &src[lit..]);
+    out
+}
+
+/// A greedy LZ4 block encoder (offsets below 64 KiB, overlapping matches allowed).
+pub(crate) fn lz4_compress(src: &[u8]) -> Vec<u8> {
+    fn length(out: &mut Vec<u8>, mut n: usize) {
+        while n >= 255 {
+            out.push(255);
+            n -= 255;
+        }
+        out.push(n as u8);
+    }
+    fn sequence(out: &mut Vec<u8>, lit: &[u8], m: Option<(usize, usize)>) {
+        let ml = m.map_or(0, |(_, len)| len - 4);
+        out.push(((lit.len().min(15) as u8) << 4) | ml.min(15) as u8);
+        if lit.len() >= 15 {
+            length(out, lit.len() - 15);
+        }
+        out.extend_from_slice(lit);
+        if let Some((off, _)) = m {
+            out.extend_from_slice(&(off as u16).to_le_bytes());
+            if ml >= 15 {
+                length(out, ml - 15);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut table = vec![usize::MAX; 4096];
+    let (mut i, mut lit) = (0usize, 0usize);
+    let limit = src.len().saturating_sub(12);
+    while i < limit {
+        let h = hash4(&src[i..]);
+        let cand = table[h];
+        table[h] = i;
+        if cand != usize::MAX && i - cand < 65536 && src[cand..cand + 4] == src[i..i + 4] {
+            let mut m = 4;
+            while i + m < src.len() - 5 && src[cand + m] == src[i + m] {
+                m += 1;
+            }
+            sequence(&mut out, &src[lit..i], Some((i - cand, m)));
+            i += m;
+            lit = i;
+        } else {
+            i += 1;
+        }
+    }
+    sequence(&mut out, &src[lit..], None);
+    out
+}
+
+// ------------------------------------------------------------------------ AFF4 --
+
+/// The volume URN [`aff4`] writes.
+pub(crate) const AFF4_VOLUME: &str = "aff4://volume";
+
+/// Chunk compression for [`aff4`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Aff4Comp {
+    Stored,
+    Zlib,
+    Deflate,
+    Snappy,
+    Lz4,
+    /// LZ4 blocks prefixed with their decompressed size (`lz4.block` default).
+    Lz4SizePrefixed,
+    /// Declares this compression URI (chunks are stored raw).
+    Custom(&'static str),
+}
+
+/// Options for [`aff4`].
+#[derive(Debug, Clone)]
+pub(crate) struct Aff4Opts {
+    pub(crate) chunk_size: usize,
+    pub(crate) chunks_per_segment: usize,
+    pub(crate) compression: Aff4Comp,
+    /// Store the image as an `aff4:Map` over the stream (zero chunks -> `aff4:Zero`,
+    /// 0xFF chunks -> `SymbolicStreamFF`).
+    pub(crate) map: bool,
+    /// Pre-standard (Evimetry 2.0/2.1) vocabulary and bevy indexes.
+    pub(crate) pre_standard: bool,
+    pub(crate) zip64: bool,
+    /// Map this chunk to `aff4:UnreadableData` (needs `map`).
+    pub(crate) unreadable_chunk: Option<usize>,
+    /// Leave this chunk unmapped (needs `map`; the gap default is `aff4:Zero`).
+    pub(crate) gap_chunk: Option<usize>,
+    /// Extra Turtle statements appended to `information.turtle`.
+    pub(crate) extra_turtle: Option<String>,
+    /// Point the map at a stream that is not in this volume.
+    pub(crate) foreign_target: bool,
+}
+
+impl Default for Aff4Opts {
+    fn default() -> Self {
+        Self {
+            chunk_size: 4096,
+            chunks_per_segment: 8,
+            compression: Aff4Comp::Snappy,
+            map: false,
+            pre_standard: false,
+            zip64: false,
+            unreadable_chunk: None,
+            gap_chunk: None,
+            extra_turtle: None,
+            foreign_target: false,
+        }
+    }
+}
+
+/// An AFF4 volume holding `data` as an image, laid out as Evimetry writes it.
+pub(crate) fn aff4(data: &[u8], o: &Aff4Opts) -> Vec<u8> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Place {
+        Stream,
+        Zero,
+        Ff,
+        Unreadable,
+        Gap,
+    }
+    let cs = o.chunk_size;
+    let chunks: Vec<&[u8]> = data.chunks(cs).collect();
+    let places: Vec<Place> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if !o.map {
+                Place::Stream
+            } else if o.unreadable_chunk == Some(i) {
+                Place::Unreadable
+            } else if o.gap_chunk == Some(i) {
+                Place::Gap
+            } else if c.iter().all(|&b| b == 0) {
+                Place::Zero
+            } else if c.iter().all(|&b| b == 0xFF) {
+                Place::Ff
+            } else {
+                Place::Stream
+            }
+        })
+        .collect();
+    let mut stream = Vec::new();
+    // (image offset, length, target offset, target id)
+    let mut map: Vec<(u64, u64, u64, u32)> = Vec::new();
+    for (i, (c, &p)) in chunks.iter().zip(&places).enumerate() {
+        let at = (i * cs) as u64;
+        let entry = match p {
+            Place::Gap => None,
+            Place::Stream => {
+                let off = stream.len() as u64;
+                stream.extend_from_slice(c);
+                Some((at, c.len() as u64, off, 0))
+            }
+            Place::Zero => Some((at, c.len() as u64, at, 1)),
+            Place::Ff => Some((at, c.len() as u64, at, 2)),
+            Place::Unreadable => Some((at, c.len() as u64, at, 3)),
+        };
+        if let Some(e) = entry {
+            match map.last_mut() {
+                Some(l) if l.3 == e.3 && l.0 + l.1 == e.0 && l.2 + l.1 == e.2 => l.1 += e.1,
+                _ => map.push(e),
+            }
+        }
+    }
+    // Reverse so the map member is not sorted on disk.
+    map.reverse();
+
+    let comp = |c: &[u8]| -> Vec<u8> {
+        let packed = match o.compression {
+            Aff4Comp::Stored | Aff4Comp::Custom(_) => return c.to_vec(),
+            Aff4Comp::Zlib => miniz_oxide::deflate::compress_to_vec_zlib(c, 6),
+            Aff4Comp::Deflate => miniz_oxide::deflate::compress_to_vec(c, 6),
+            Aff4Comp::Snappy => snappy_compress(c),
+            Aff4Comp::Lz4 => lz4_compress(c),
+            Aff4Comp::Lz4SizePrefixed => {
+                let mut v = (c.len() as u32).to_le_bytes().to_vec();
+                v.extend(lz4_compress(c));
+                v
+            }
+        };
+        if packed.len() >= cs {
+            c.to_vec()
+        } else {
+            packed
+        }
+    };
+    let enc = |urn: &str| urn.replace(':', "%3A").replace('/', "%2F");
+    let stream_urn = "aff4://stream";
+    let mut members = vec![ZipMember::stored(
+        "container.description",
+        AFF4_VOLUME.as_bytes().to_vec(),
+    )];
+    if !o.pre_standard {
+        members.push(ZipMember::stored(
+            "version.txt",
+            b"major=1\nminor=0\ntool=bib-io testgen\n".to_vec(),
+        ));
+    }
+    let stream_chunks: Vec<Vec<u8>> = stream.chunks(cs).map(comp).collect();
+    for (b, bevy) in stream_chunks.chunks(o.chunks_per_segment).enumerate() {
+        let mut body = Vec::new();
+        let mut index = Vec::new();
+        for c in bevy {
+            if o.pre_standard {
+                body.extend_from_slice(c);
+                index.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            } else {
+                index.extend_from_slice(&(body.len() as u64).to_le_bytes());
+                index.extend_from_slice(&(c.len() as u32).to_le_bytes());
+                body.extend_from_slice(c);
+            }
+        }
+        let base = format!("{}/{b:08}", enc(stream_urn));
+        members.push(ZipMember::stored(&base, body));
+        let index_name = if o.pre_standard {
+            format!("{base}/index")
+        } else {
+            format!("{base}.index")
+        };
+        members.push(ZipMember::stored(&index_name, index));
+    }
+    let (ns, zero, ff) = if o.pre_standard {
+        (
+            "http://afflib.org/2009/aff4#",
+            "http://afflib.org/2009/aff4#Zero",
+            "http://afflib.org/2009/aff4#FF",
+        )
+    } else {
+        (
+            "http://aff4.org/Schema#",
+            "http://aff4.org/Schema#Zero",
+            "http://aff4.org/Schema#SymbolicStreamFF",
+        )
+    };
+    if o.map {
+        let mut bin = Vec::new();
+        for &(a, l, t, id) in &map {
+            bin.extend_from_slice(&a.to_le_bytes());
+            bin.extend_from_slice(&l.to_le_bytes());
+            bin.extend_from_slice(&t.to_le_bytes());
+            bin.extend_from_slice(&id.to_le_bytes());
+        }
+        let nl = if o.pre_standard { "\r\n" } else { "\n" };
+        let target0 = if o.foreign_target {
+            "aff4://elsewhere"
+        } else {
+            stream_urn
+        };
+        let idx = format!("{target0}{nl}{zero}{nl}{ff}{nl}{ns}UnreadableData{nl}");
+        members.push(ZipMember::stored(
+            &format!("{}/map", enc("aff4://map")),
+            bin,
+        ));
+        members.push(ZipMember::deflated(
+            &format!("{}/idx", enc("aff4://map")),
+            idx.into_bytes(),
+        ));
+    }
+    let uri = match o.compression {
+        Aff4Comp::Stored => "http://aff4.org/Schema#NullCompressor",
+        Aff4Comp::Zlib => "https://tools.ietf.org/html/rfc1950",
+        Aff4Comp::Deflate => "https://tools.ietf.org/html/rfc1951",
+        Aff4Comp::Snappy => "http://code.google.com/p/snappy/",
+        Aff4Comp::Lz4 | Aff4Comp::Lz4SizePrefixed => "https://code.google.com/p/lz4/",
+        Aff4Comp::Custom(u) => u,
+    };
+    let len = data.len();
+    let slen = stream.len();
+    let mut t = format!(
+        "@prefix :      <{AFF4_VOLUME}> .\n\
+         @prefix rdf:   <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+         @prefix xsd:   <http://www.w3.org/2001/XMLSchema#> .\n\
+         @prefix aff4:  <{ns}> .\n\n"
+    );
+    if o.pre_standard {
+        if o.map {
+            t += &format!(
+                "<aff4://map>\n        a aff4:QueryMap , aff4:map , aff4:Image ;\n        \
+                 aff4:size \"{len}\"^^xsd:long ;\n        aff4:stored : .\n\n"
+            );
+        }
+        t += &format!(
+            "<{stream_urn}>\n        a aff4:stream ;\n        aff4:CompressionMethod <{uri}> ;\n        \
+             aff4:chunk_size \"{cs}\"^^xsd:int ;\n        aff4:chunks_in_segment \"{}\"^^xsd:int ;\n        \
+             aff4:size \"{slen}\"^^xsd:long ;\n        aff4:stored : .\n\n:       a aff4:zip_volume .\n",
+            o.chunks_per_segment
+        );
+    } else {
+        let ds = if o.map { "aff4://map" } else { stream_urn };
+        t += &format!(
+            "<aff4://image>\n        a aff4:ContiguousImage , aff4:DiskImage , aff4:Image ;\n        \
+             aff4:dataStream <{ds}> ;\n        aff4:size \"{len}\"^^xsd:long ;\n        aff4:stored : .\n\n"
+        );
+        if o.map {
+            t += &format!(
+                "<aff4://map>\n        a aff4:Map ;\n        aff4:dependentStream <{stream_urn}> ;\n        \
+                 aff4:mapGapDefaultStream aff4:Zero ;\n        aff4:size \"{len}\"^^xsd:long ;\n        \
+                 aff4:stored : .\n\n"
+            );
+        }
+        t += &format!(
+            "<{stream_urn}>\n        a aff4:ImageStream ;\n        aff4:chunkSize \"{cs}\"^^xsd:int ;\n        \
+             aff4:chunksInSegment \"{}\"^^xsd:int ;\n        aff4:compressionMethod <{uri}> ;\n        \
+             aff4:size \"{slen}\"^^xsd:long ;\n        aff4:stored : .\n\n\
+             :       a aff4:ZipVolume ;\n        aff4:contains <aff4://image> .\n",
+            o.chunks_per_segment
+        );
+    }
+    if let Some(extra) = &o.extra_turtle {
+        t += extra;
+    }
+    members.push(ZipMember::deflated("information.turtle", t.into_bytes()));
+    let mut comment = AFF4_VOLUME.as_bytes().to_vec();
+    comment.push(0);
+    zip(&members, &comment, o.zip64)
+}

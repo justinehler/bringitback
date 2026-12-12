@@ -2,8 +2,8 @@
 //!
 //! Converts a raw test disk into every format `qemu-img` can write (VHD fixed/dynamic,
 //! VHDX fixed/dynamic, QCOW2 v2/v3 with and without compression, VMDK monolithicSparse,
-//! streamOptimized, monolithicFlat and twoGbMaxExtentSparse) and checks that
-//! `open_image` detects each one and reads back exactly the original bytes.
+//! streamOptimized, monolithicFlat and twoGbMaxExtentSparse; VDI dynamic and static) and
+//! checks that `open_image` detects each one and reads back exactly the original bytes.
 //!
 //! Uses `$QEMU_IMG` or `qemu-img` from `PATH`; skipped (with a note) when neither exists.
 
@@ -180,6 +180,8 @@ fn reads_images_written_by_qemu_img() {
             &["-o", "subformat=twoGbMaxExtentSparse"],
             ImageFormat::Vmdk,
         ),
+        ("dyn.vdi", "vdi", &[], ImageFormat::Vdi),
+        ("static.vdi", "vdi", &["-o", "static=on"], ImageFormat::Vdi),
     ];
     for (name, fmt, opts, expect_format) in cases {
         let out = dir.join(name);
