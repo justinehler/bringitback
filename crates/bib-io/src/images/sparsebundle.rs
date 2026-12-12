@@ -450,7 +450,6 @@ mod tests {
         let opts = BundleOpts {
             binary_plist: true,
             upper_case_names: true,
-            ..BundleOpts::default()
         };
         let root = testgen::sparsebundle(&dir, "b.sparsebundle", &data, band, opts);
         // A stray directory and junk names inside `bands` are ignored.

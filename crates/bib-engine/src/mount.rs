@@ -807,12 +807,12 @@ fn handle_call(shared: &Shared, rec: &[u8]) -> Option<Vec<u8>> {
         caller.gid = c.u32();
     }
     let args = rec.get(r.pos..).unwrap_or_default();
-    let (expected_vers, handler): (u32, fn(&Shared, u32, &[u8], Caller) -> Option<XdrWriter>) =
-        match prog {
-            MOUNT_PROGRAM => (3, mount_proc),
-            NFS_PROGRAM => (3, nfs_proc),
-            _ => return Some(reply_header(xid, 1).buf), // PROG_UNAVAIL
-        };
+    type RpcHandler = fn(&Shared, u32, &[u8], Caller) -> Option<XdrWriter>;
+    let (expected_vers, handler): (u32, RpcHandler) = match prog {
+        MOUNT_PROGRAM => (3, mount_proc),
+        NFS_PROGRAM => (3, nfs_proc),
+        _ => return Some(reply_header(xid, 1).buf), // PROG_UNAVAIL
+    };
     if vers != expected_vers {
         let mut w = reply_header(xid, 2); // PROG_MISMATCH
         w.u32(expected_vers);

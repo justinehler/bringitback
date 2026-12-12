@@ -507,7 +507,7 @@ fn png(d: &[u8]) -> R {
             }
             _ if first => return corrupt("first chunk is not IHDR"),
             b"PLTE" => {
-                if !idat.is_empty() || len == 0 || len % 3 != 0 || len > 768 {
+                if !idat.is_empty() || len == 0 || !len.is_multiple_of(3) || len > 768 {
                     return corrupt("misplaced or malformed PLTE");
                 }
                 plte = true;
@@ -1324,7 +1324,7 @@ fn sqlite(d: &[u8]) -> R {
         }
         (d.len() / ps) as u64
     };
-    if !header_valid && d.len() % ps != 0 {
+    if !header_valid && !d.len().is_multiple_of(ps) {
         return truncated("data is not a whole number of pages");
     }
     let trunk = u64::from(be32_at(d, 32).unwrap_or(0));

@@ -1283,8 +1283,8 @@ impl ZfsMounted {
         if encrypted.iter().all(|d| before.contains(&d.dir_obj)) {
             return Ok(());
         }
-        let mut wkey_cache: HashMap<(Option<u64>, Option<u64>, Option<u64>), Vec<_>> =
-            HashMap::new();
+        type KdfCacheKey = (Option<u64>, Option<u64>, Option<u64>);
+        let mut wkey_cache: HashMap<KdfCacheKey, Vec<_>> = HashMap::new();
         let mut loaded = 0usize;
         let mut tried = 0usize;
         let mut last_err: Option<BibFsError> = None;

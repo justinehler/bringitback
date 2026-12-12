@@ -232,7 +232,7 @@ pub fn gcm_decrypt(
 
 fn check_ccm(nonce: &[u8], tag_len: usize, len: usize) -> Result<usize> {
     let n = nonce.len();
-    if !(7..=13).contains(&n) || !(4..=16).contains(&tag_len) || tag_len % 2 != 0 {
+    if !(7..=13).contains(&n) || !(4..=16).contains(&tag_len) || !tag_len.is_multiple_of(2) {
         return Err(CryptoError::Unsupported(format!(
             "CCM with a {n}-byte nonce and a {tag_len}-byte tag"
         )));
@@ -378,6 +378,7 @@ pub fn ccm_decrypt(
 const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
 #[inline(always)]
+#[allow(clippy::indexing_slicing)] // fixed-size 16-word ChaCha20 state, constant indices 0..16
 fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     s[a] = s[a].wrapping_add(s[b]);
     s[d] = (s[d] ^ s[a]).rotate_left(16);

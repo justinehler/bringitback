@@ -2336,6 +2336,7 @@ impl ScanSession {
     /// Recoverability tallies of files (carved copies of named files and folded content
     /// duplicates left out), one row per `group` key (category name or parent folder
     /// id), largest byte total first, at most `limit` rows.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn health_tallies(
         &self,
         group: TallyGroup,

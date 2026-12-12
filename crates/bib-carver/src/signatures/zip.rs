@@ -446,7 +446,8 @@ mod tests {
 
     #[test]
     fn classifies_creative_and_office_packages() {
-        let cases: &[(&[&str], Option<&[u8]>, &str)] = &[
+        type ZipCase<'a> = (&'a [&'a str], Option<&'a [u8]>, &'a str);
+        let cases: &[ZipCase<'_>] = &[
             (
                 &[
                     "Document.archive",

@@ -795,7 +795,7 @@ fn build_inner(variant: Variant) -> Fixture {
                 if let (Some(key), T_EXTENT) = (&seal, k.ty) {
                     next_version += 1;
                     // Exercise the CRC nonce (a keystream offset) on some extents.
-                    let nonce = if next_version % 3 == 0 { 5 } else { 0 };
+                    let nonce = if next_version.is_multiple_of(3) { 5 } else { 0 };
                     seal_extent(img, key, &mut k, next_version, nonce);
                 }
                 k

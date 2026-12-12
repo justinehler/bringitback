@@ -166,10 +166,10 @@ pub fn parse_node(
     let first_flags = le32(&b, HEADER + 16);
     let first_ty = (first_flags & 0xF) as u8;
     let first_end = HEADER + BSET_HEADER + usize::from(le16(&b, HEADER + 22)) * 8;
-    if crypt::is_encryption(first_ty) {
-        if first_end > b.len() || !decrypt_bset(&mut b, key?, first_ty, HEADER, 0, first_end, 0) {
-            return None;
-        }
+    if crypt::is_encryption(first_ty)
+        && (first_end > b.len() || !decrypt_bset(&mut b, key?, first_ty, HEADER, 0, first_end, 0))
+    {
+        return None;
     }
     let flags = le64(&b, 24);
     let btree_id = (flags & 0xF) as u32 | ((((flags >> 9) & 0xFFFF) as u32) << 4);

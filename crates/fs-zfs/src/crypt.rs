@@ -440,6 +440,9 @@ pub fn unwrap_master_key(
     }))
 }
 
+/// Wrapped `(master_key, hmac_key, mac)` produced by [`wrap_master_key`].
+pub type WrappedMasterKey = (Vec<u8>, Vec<u8>, [u8; MAC_LEN]);
+
 /// Wraps `master || hmac` for a key object (test image generators). Returns the
 /// wrapped master key (padded to 32 bytes), the wrapped HMAC key and the MAC.
 pub fn wrap_master_key(
@@ -447,7 +450,7 @@ pub fn wrap_master_key(
     wkey: &[u8; WRAPPING_KEY_LEN],
     master: &[u8],
     hmac: &[u8; HMAC_KEY_LEN],
-) -> Result<(Vec<u8>, Vec<u8>, [u8; MAC_LEN]), BibFsError> {
+) -> Result<WrappedMasterKey, BibFsError> {
     let (mode, keylen) = suite_params(obj.suite)
         .ok_or_else(|| BibFsError::Unsupported(format!("ZFS crypto suite {}", obj.suite)))?;
     let kek = AesKey::new(wkey).map_err(crypto_err)?;

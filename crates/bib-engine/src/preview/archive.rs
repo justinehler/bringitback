@@ -469,8 +469,8 @@ fn tar_number(field: &[u8]) -> Option<u64> {
         .iter()
         .skip_while(|&&b| b == b' ')
         .take_while(|&&b| (b'0'..=b'7').contains(&b))
-        .fold(Some(0u64), |acc, &b| {
-            acc?.checked_mul(8)?.checked_add(u64::from(b - b'0'))
+        .try_fold(0u64, |acc, &b| {
+            acc.checked_mul(8)?.checked_add(u64::from(b - b'0'))
         })?;
     Some(s)
 }
