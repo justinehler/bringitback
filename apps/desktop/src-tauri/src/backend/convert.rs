@@ -108,6 +108,7 @@ pub fn recovered_fs_kind(k: bib_partitions::recover::RecoveredFsKind) -> Filesys
     use bib_partitions::recover::RecoveredFsKind as R;
     match k {
         R::Apfs => FilesystemKind::Apfs,
+        R::Hfs => FilesystemKind::Hfs,
         R::HfsPlus => FilesystemKind::Hfsplus,
         R::Ntfs => FilesystemKind::Ntfs,
         R::ExFat => FilesystemKind::Exfat,
@@ -121,6 +122,9 @@ pub fn recovered_fs_kind(k: bib_partitions::recover::RecoveredFsKind) -> Filesys
         R::Iso9660 => FilesystemKind::Iso9660,
         R::Udf => FilesystemKind::Udf,
         R::Ufs1 | R::Ufs2 => FilesystemKind::Ufs,
+        R::Bcachefs => FilesystemKind::Bcachefs,
+        R::ReiserFs => FilesystemKind::Reiserfs,
+        R::Jfs => FilesystemKind::Jfs,
         _ => FilesystemKind::Unknown,
     }
 }

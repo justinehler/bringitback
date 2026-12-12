@@ -444,26 +444,26 @@ impl Source {
         let path = preferred_device_path(given);
         let raw_device = is_raw_device_path(&path);
         let mut warnings = Vec::new();
-        let file = open_read_only(&path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied && raw_device {
-                let reason = if is_eperm(&e) {
-                    "operation not permitted"
-                } else {
-                    "permission denied"
-                };
-                EngineError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "{reason} opening {}: raw devices need administrator rights",
-                        path.display()
-                    ),
-                ))
-            } else {
-                EngineError::Io(e)
-            }
-        })?;
         let (origin, descriptor, raw): (SourceOrigin, DeviceDescriptor, Arc<dyn BlockDevice>) =
             if raw_device {
+                let file = open_read_only(&path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        let reason = if is_eperm(&e) {
+                            "operation not permitted"
+                        } else {
+                            "permission denied"
+                        };
+                        EngineError::Io(std::io::Error::new(
+                            e.kind(),
+                            format!(
+                                "{reason} opening {}: raw devices need administrator rights",
+                                path.display()
+                            ),
+                        ))
+                    } else {
+                        EngineError::Io(e)
+                    }
+                })?;
                 let mut descriptor =
                     known_descriptor.unwrap_or_else(|| find_descriptor(&path, file.len()));
                 let file = if file.len() == 0 && descriptor.size_bytes > 0 {
@@ -479,7 +479,21 @@ impl Source {
                     descriptor,
                     Arc::new(bib_io::CachedBlockDevice::new(file)),
                 )
+            } else if path.is_dir() {
+                let mut descriptor = DeviceDescriptor::for_image_file(&path)?;
+                let raw: Arc<dyn BlockDevice> = match bib_io::open_image(&path) {
+                    Ok((dev, _fmt)) => {
+                        descriptor.size_bytes = dev.len();
+                        dev
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                        return Err(EngineError::Unsupported(e.to_string()));
+                    }
+                    Err(e) => return Err(EngineError::Io(e)),
+                };
+                (SourceOrigin::ImageFile(path.clone()), descriptor, raw)
             } else {
+                let file = open_read_only(&path)?;
                 let mut descriptor = DeviceDescriptor::for_image_file(&path)?;
                 let raw: Arc<dyn BlockDevice> = match bib_io::open_image(&path) {
                     Ok((dev, _fmt)) => {

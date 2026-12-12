@@ -4522,6 +4522,7 @@ impl Backend {
                 set_times: plan.preserve_timestamps,
                 stop_flag: Arc::clone(stop),
                 write_manifest: plan.write_manifest,
+                resume: false,
             };
             let mut last = Instant::now();
             let mut progress = |x: &bib_engine::ExportProgress| {
