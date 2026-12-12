@@ -313,6 +313,7 @@ fn serve_get(b: &Backend, url_or_path: &str, range: Option<&str>) -> PreviewResp
             path: &path,
             query: None,
             range,
+            origin: None,
         },
     )
 }
@@ -634,10 +635,13 @@ fn suite1_lock_convoy_and_priority_inversion() {
         // Flood with 50 slow thumbnail jobs (50ms each -> >400ms total on 6 FIFO workers)
         for _ in 0..50 {
             let tx = thumb_tx.clone();
-            pool.execute_low(move || {
-                std::thread::sleep(Duration::from_millis(50));
-                let _ = tx.send(Instant::now());
-            });
+            pool.execute_low_bounded(
+                move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = tx.send(Instant::now());
+                },
+                || {},
+            );
         }
         // Small pause so thumb workers are actively engaged
         std::thread::sleep(Duration::from_millis(10));
@@ -1377,10 +1381,13 @@ fn suite4_preview_latency_under_slow_drive_and_thumb_storm() {
         let sid = sess.id.clone();
         let eid = photo.id.clone();
         let tx = thumb_tx.clone();
-        pool.execute_low(move || {
-            let r = serve_get(&b, &format!("bib-preview:thumb/{sid}/{eid}?size=256"), None);
-            let _ = tx.send(r.status);
-        });
+        pool.execute_low_bounded(
+            move || {
+                let r = serve_get(&b, &format!("bib-preview:thumb/{sid}/{eid}?size=256"), None);
+                let _ = tx.send(r.status);
+            },
+            || {},
+        );
     }
 
     // Small delay so the thumbnail storm is actively hammering the pool & disk

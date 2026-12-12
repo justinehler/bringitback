@@ -461,12 +461,13 @@ fn parse_raid10(s: &str) -> BridgeResult<Raid10Layout> {
             "Unknown RAID 10 layout “{s}”. Use n2 (near), f2 (far) or o2 (offset)."
         ))
     };
-    let (kind, n) = t.split_at(1.min(t.len()));
-    let copies: u32 = n.parse().map_err(|_| bad())?;
+    let mut chars = t.chars();
+    let kind = chars.next().map(String::from).unwrap_or_default();
+    let copies: u32 = chars.as_str().parse().map_err(|_| bad())?;
     if !(1..=8).contains(&copies) {
         return Err(bad());
     }
-    Ok(match kind {
+    Ok(match kind.as_str() {
         "n" => Raid10Layout {
             near: copies,
             far: 1,
@@ -499,14 +500,72 @@ impl Backend {
         source_roots(&self.inner, path)
     }
 
-    /// Refuses `dest` when it is on any physical drive (or in the folder of any image)
-    /// the source reads from, through the engine's same-device guard.
+    /// Refuses the folder `dest` when it is on any physical drive (or in the folder of
+    /// any image) the source reads from, through the engine's same-device guard. Works
+    /// from the recorded source path (no device is opened, so no elevation prompt), and
+    /// also while the source is disconnected or its virtual device is locked.
     pub(super) fn guard_destination(&self, source_path: &Path, dest: &Path) -> BridgeResult<()> {
-        for root in self.source_roots(source_path) {
-            let src = self.open_source(&root)?;
-            bib_engine::check_destination(&src, dest, false)?;
+        for root in self.guard_roots(source_path)? {
+            self.guard_root(&root, dest, false)?;
         }
         Ok(())
+    }
+
+    /// Like [`Self::guard_destination`] for one output FILE (a disk image, its rescue
+    /// map, a report): its folder must pass the guard, and the file itself must not be a
+    /// symbolic link, a device or a source image.
+    pub(super) fn guard_output_file(
+        &self,
+        source_path: &Path,
+        dest_file: &Path,
+    ) -> BridgeResult<()> {
+        for root in self.guard_roots(source_path)? {
+            self.guard_root(&root, dest_file, true)?;
+        }
+        Ok(())
+    }
+
+    /// The physical drives and image files to protect for `source_path`. A virtual
+    /// device that is not open (a locked container of a reopened scan) has no known
+    /// roots: refuse instead of writing blind.
+    fn guard_roots(&self, source_path: &Path) -> BridgeResult<Vec<PathBuf>> {
+        let roots = self.source_roots(source_path);
+        if roots.is_empty() && is_virtual_path(source_path) {
+            return Err(BridgeError::NotFound(
+                "BringItBack can't check that this destination is on a different drive while \
+                 the scanned volume is locked or its array isn't assembled. Unlock the volume \
+                 or assemble the array again first."
+                    .into(),
+            ));
+        }
+        Ok(roots)
+    }
+
+    fn guard_root(&self, root: &Path, dest: &Path, file: bool) -> BridgeResult<()> {
+        // A raw device the OS won't even `stat` (Windows `\\.\PhysicalDriveN` without
+        // administrator rights): check against the opened device instead, so the guard
+        // never passes just because metadata was unavailable.
+        if bib_engine::devices::is_raw_device_path(root) && std::fs::metadata(root).is_err() {
+            let src = match self.open_source(root) {
+                Ok(s) => s,
+                // A drive that is gone can't be written to through this path.
+                Err(BridgeError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(())
+                }
+                Err(BridgeError::NotFound(_)) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            return Ok(if file {
+                bib_engine::guard_output_file(&src, dest, false)?
+            } else {
+                bib_engine::check_destination(&src, dest, false)?
+            });
+        }
+        Ok(if file {
+            bib_engine::guard_output_file_for_source_path(root, dest, false)?
+        } else {
+            bib_engine::check_destination_for_source_path(root, dest, false)?
+        })
     }
 
     /// `true` when a scanned source can be opened right now (drive connected, image
@@ -1753,6 +1812,16 @@ fn raid_error(e: bib_raid::RaidError) -> BridgeError {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[test]
+    fn raid10_layouts_parse_without_panicking_on_non_ascii() {
+        assert!(parse_raid10("n2").is_ok_and(|l| l.near == 2 && l.far == 1 && !l.offset));
+        assert!(parse_raid10(" F3 ").is_ok_and(|l| l.far == 3 && !l.offset));
+        assert!(parse_raid10("o2").is_ok_and(|l| l.offset));
+        for bad in ["", "é2", "ñ", "n", "n0", "n9", "x2", "2n", "🙂3"] {
+            assert!(parse_raid10(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
 
     fn member(kind: VirtualKind, uuid: &str, expected: u64, degraded: u64) -> PoolMember {
         PoolMember {

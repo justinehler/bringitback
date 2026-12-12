@@ -4,6 +4,8 @@
 //! Rust with no Tauri types, so they build and test anywhere (`--no-default-features`).
 //! The `desktop` feature adds the Tauri shell around them.
 
+#![forbid(unsafe_code)]
+
 pub mod backend;
 pub mod elevation;
 pub mod error;

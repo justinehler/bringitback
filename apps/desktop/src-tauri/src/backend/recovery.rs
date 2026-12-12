@@ -567,37 +567,31 @@ impl Backend {
     }
 
     /// Checks where a disk image will be written: never onto the drive being imaged (nor
-    /// onto any member drive of an assembled array or decrypted volume).
+    /// onto any member drive of an assembled array or decrypted volume, nor over a source
+    /// image or through a symbolic link), through the engine's same-device guard. The
+    /// space check counts only what is still to be written: an existing image file at
+    /// `path` (resumed with its rescue map, or truncated) already holds its bytes.
     pub fn check_image_destination(
         &self,
         path: &str,
         device_id: &str,
+        mapfile_path: Option<&str>,
     ) -> BridgeResult<DestinationCheck> {
         let dest = absolute(path)?;
         let (src, _) = self.device_path(device_id)?;
         let info = self.describe_path(path)?;
-        let dest_dir = dest.parent().map(Path::to_path_buf).unwrap_or(dest.clone());
-        let dest_c = std::fs::canonicalize(&dest_dir).unwrap_or(dest_dir);
-        let dest_file = std::fs::canonicalize(&dest).ok();
-        let owner = self.mount_owner(&dest_c).map(|(id, _)| id);
-        let physical = self.physical_cached();
-        let same_device = self.source_roots(&src).iter().any(|root| {
-            if root.is_dir() {
-                // A `.sparsebundle`: never write the image inside the bundle.
-                std::fs::canonicalize(root)
-                    .ok()
-                    .is_some_and(|r| dest_c.starts_with(&r))
-            } else if root.is_file() {
-                std::fs::canonicalize(root).ok() == dest_file
-            } else {
-                let root_s = root.to_string_lossy();
-                physical
-                    .iter()
-                    .find(|d| d.path == root_s)
-                    .is_some_and(|d| owner.as_deref() == Some(d.id.as_str()))
-            }
-        });
-        let need = self.device_size(device_id, None);
+        let map_path = image_map_path(&dest, mapfile_path)?;
+        let same_device = match self
+            .guard_output_file(&src, &dest)
+            .and_then(|()| self.guard_output_file(&src, &map_path))
+        {
+            Ok(()) => false,
+            Err(BridgeError::SameDevice(_)) => true,
+            Err(e) => return Err(e),
+        };
+        let need = self
+            .device_size(device_id, None)
+            .map(|size| size.saturating_sub(existing_image_len(&dest)));
         Ok(DestinationCheck {
             enough_space: info.free_bytes.zip(need).map(|(f, n)| f >= n),
             info,
@@ -616,13 +610,30 @@ impl Backend {
                 "The folder for the disk image doesn't exist.".into(),
             ));
         }
-        let check = self.check_image_destination(&req.destination, &req.device_id)?;
-        if check.same_device {
-            return Err(BridgeError::SameDevice(
-                "Save the disk image on a different drive than the one being imaged.".into(),
+        let resolved = self.resolve_target(&req.device_id, req.partition_id.as_deref())?;
+        let map_path = image_map_path(&dest, req.mapfile_path.as_deref())?;
+        let explicit_map = req
+            .mapfile_path
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
+        if map_path == dest {
+            return Err(BridgeError::InvalidInput(
+                "The rescue map and the disk image need different names.".into(),
             ));
         }
-        let resolved = self.resolve_target(&req.device_id, req.partition_id.as_deref())?;
+        // Neither the image nor its rescue map may ever land on (or replace) the source.
+        let same_device = |e: BridgeError| match e {
+            BridgeError::SameDevice(_) => BridgeError::SameDevice(
+                "Save the disk image and its rescue map on a different drive than the one \
+                 being imaged."
+                    .into(),
+            ),
+            other => other,
+        };
+        self.guard_output_file(&resolved.source_path, &dest)
+            .map_err(same_device)?;
+        self.guard_output_file(&resolved.source_path, &map_path)
+            .map_err(same_device)?;
         // Fail now on permissions or a missing partition.
         let source = self.open_source(&resolved.source_path)?;
         let spec = match resolved.target {
@@ -630,17 +641,6 @@ impl Backend {
             _ => source.target(resolved.part)?.spec,
         };
         drop(source);
-        let explicit_map = req.mapfile_path.as_deref().map(absolute).transpose()?;
-        let map_path = explicit_map.clone().unwrap_or_else(|| {
-            let mut m = dest.as_os_str().to_owned();
-            m.push(".map");
-            PathBuf::from(m)
-        });
-        if map_path == dest {
-            return Err(BridgeError::InvalidInput(
-                "The rescue map and the disk image need different names.".into(),
-            ));
-        }
         let existing_map = if map_path.is_file() {
             bib_io::ImagingMap::load(&map_path).ok()
         } else {
@@ -648,7 +648,7 @@ impl Backend {
         };
         let resume = match &existing_map {
             Some(m) if dest.is_file() && m.size() == spec.len_bytes => !m.is_complete(),
-            Some(_) if explicit_map.is_some() && !dest.is_file() => {
+            Some(_) if explicit_map && !dest.is_file() => {
                 return Err(BridgeError::InvalidInput(
                     "That rescue map belongs to a disk image that no longer exists. Choose the \
                      image it was made for, or a new map file."
@@ -658,7 +658,7 @@ impl Backend {
             _ => false,
         };
         if !resume && map_path.exists() {
-            if explicit_map.is_some() && existing_map.is_none() {
+            if explicit_map && existing_map.is_none() {
                 return Err(BridgeError::InvalidInput(
                     "The rescue map file exists but can't be read.".into(),
                 ));
@@ -680,7 +680,7 @@ impl Backend {
                     &req,
                     &map_path,
                     resume,
-                    explicit_map.is_some(),
+                    explicit_map,
                     stop,
                 );
             },
@@ -760,15 +760,16 @@ impl Backend {
             } else {
                 bib_io::ImagingMap::new(dev.len())
             };
-            let mut file = if resume {
-                std::fs::OpenOptions::new().write(true).open(dest)?
-            } else {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(dest)?
-            };
+            // Never follow a symbolic link planted at the image path, and only ever write
+            // into a regular file (not a device or FIFO swapped in since the check).
+            let mut file = bib_engine::open_output_file(
+                dest,
+                if resume {
+                    bib_engine::OutputMode::Existing
+                } else {
+                    bib_engine::OutputMode::Truncate
+                },
+            )?;
             let mut last = Instant::now();
             let report = imager.rescue(dev.as_ref(), &mut file, &mut map, &mut |x| {
                 p.bytes_done = x.bytes_done;
@@ -836,4 +837,25 @@ impl Backend {
     pub fn cancel_imaging(&self, job_id: &str) -> BridgeResult<()> {
         self.cancel_job(job_id)
     }
+}
+
+/// The rescue map of an image: the one asked for, else `<image>.map`.
+fn image_map_path(dest: &Path, mapfile: Option<&str>) -> BridgeResult<PathBuf> {
+    match mapfile.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => absolute(m),
+        None => {
+            let mut m = dest.as_os_str().to_owned();
+            m.push(".map");
+            Ok(PathBuf::from(m))
+        }
+    }
+}
+
+/// Bytes an existing regular image file at `dest` already occupies (`0` when there is
+/// none, or something other than a regular file is there).
+fn existing_image_len(dest: &Path) -> u64 {
+    std::fs::symlink_metadata(dest)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map_or(0, |m| m.len())
 }

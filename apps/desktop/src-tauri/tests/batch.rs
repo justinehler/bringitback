@@ -1054,6 +1054,7 @@ fn recent_sessions_marks_dedup_repair_preview_and_diagnostics() {
                     path: &path,
                     query: None,
                     range: None,
+                    origin: None,
                 },
             );
             assert_eq!(resp.status, 200);

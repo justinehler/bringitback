@@ -427,23 +427,21 @@ impl Backend {
         } else {
             dest
         };
-        let dir = file
-            .parent()
-            .filter(|p| p.is_dir())
-            .map(Path::to_path_buf)
-            .ok_or_else(|| {
-                BridgeError::InvalidInput(format!("The folder for “{destination}” doesn't exist."))
-            })?;
+        if file.parent().is_none_or(|p| !p.is_dir()) {
+            return Err(BridgeError::InvalidInput(format!(
+                "The folder for “{destination}” doesn't exist."
+            )));
+        }
         if std::fs::symlink_metadata(&file).is_ok_and(|m| !m.is_file()) {
             return Err(BridgeError::InvalidInput(format!(
                 "“{}” already exists and isn't a file.",
                 file.display()
             )));
         }
-        // Never onto the scanned drive. (A source that is gone can't be written to.)
-        if self.source_available(&h.source_path) {
-            self.guard_destination(&h.source_path, &dir)?;
-        }
+        // Never onto the scanned drive, nor over a source image or through a symbolic
+        // link, checked from the recorded source path even when the drive isn't open
+        // right now (a reopened scan of a locked or disconnected source).
+        self.guard_output_file(&h.source_path, &file)?;
         let smart = if include_smart {
             self.source_roots(&h.source_path)
                 .iter()

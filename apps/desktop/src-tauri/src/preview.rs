@@ -176,6 +176,8 @@ pub struct PreviewRequest<'a> {
     pub path: &'a str,
     pub query: Option<&'a str>,
     pub range: Option<&'a str>,
+    /// The request's `Origin` header (CORS is granted only to the app's own pages).
+    pub origin: Option<&'a str>,
 }
 
 /// A protocol response, independent of the HTTP library.
@@ -195,14 +197,32 @@ impl PreviewResponse {
     }
 }
 
-fn base_headers() -> Vec<(&'static str, String)> {
-    vec![
-        // Media is loaded cross-origin (tauri:// page, bib-preview:// resource).
-        ("Access-Control-Allow-Origin", "*".into()),
-        (
+/// Origins of BringItBack's own pages: `tauri://localhost` (macOS, Linux),
+/// `http(s)://tauri.localhost` (Windows), and the Vite dev server in debug builds.
+pub fn is_allowed_origin(origin: &str) -> bool {
+    matches!(
+        origin,
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) || (cfg!(debug_assertions) && origin == "http://localhost:1420")
+}
+
+/// Adds the CORS headers for `origin` when it is one of the app's own pages. Media
+/// is loaded cross-origin (app page, `bib-preview` resource); any other origin gets no
+/// `Access-Control-Allow-Origin`, so no other page can read recovered bytes.
+fn apply_cors(r: &mut PreviewResponse, origin: Option<&str>) {
+    r.headers.push(("Vary", "Origin".into()));
+    if let Some(o) = origin.filter(|o| is_allowed_origin(o)) {
+        r.headers
+            .push(("Access-Control-Allow-Origin", o.to_string()));
+        r.headers.push((
             "Access-Control-Expose-Headers",
             "Content-Range, Accept-Ranges, Content-Length".into(),
-        ),
+        ));
+    }
+}
+
+fn base_headers() -> Vec<(&'static str, String)> {
+    vec![
         ("Cross-Origin-Resource-Policy", "cross-origin".into()),
         (
             "Content-Security-Policy",
@@ -325,7 +345,9 @@ impl PreviewStore for Backend {
 
 /// Answers one protocol request (a panic while answering becomes a 500).
 pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
-    guarded(|| serve_unguarded(backend, req))
+    let mut r = guarded(|| serve_unguarded(backend, req));
+    apply_cors(&mut r, req.origin);
+    r
 }
 
 fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> PreviewResponse {
@@ -372,11 +394,6 @@ fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> Previ
             return match backend.read_raw_preview_jpeg_priority(session, entry, is_thumb_image) {
                 Ok(Some(jpeg)) => {
                     let mut headers = base_headers();
-                    if is_thumb_image {
-                        if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
-                            cc.1 = "private, max-age=300".into();
-                        }
-                    }
                     headers.push(("Content-Type", "image/jpeg".into()));
                     headers.push(("Content-Length", jpeg.len().to_string()));
                     PreviewResponse {
@@ -393,11 +410,6 @@ fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> Previ
             match backend.read_transcoded_preview_priority(session, entry, is_thumb_image) {
                 Ok(Some((mime, bytes, _, _))) => {
                     let mut headers = base_headers();
-                    if is_thumb_image {
-                        if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
-                            cc.1 = "private, max-age=300".into();
-                        }
-                    }
                     headers.push(("Content-Type", mime.into()));
                     headers.push(("Content-Length", bytes.len().to_string()));
                     return PreviewResponse {
@@ -431,9 +443,6 @@ fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> Previ
                         };
                     }
                     let mut headers = base_headers();
-                    if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
-                        cc.1 = "private, max-age=300".into();
-                    }
                     headers.push(("Content-Type", "image/svg+xml".into()));
                     headers.push(("Content-Length", VIDEO_POSTER.len().to_string()));
                     return PreviewResponse {
@@ -493,11 +502,6 @@ fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> Previ
     // The content may end early (damaged or shorter than recorded): say what was sent.
     let sent = if head_only { len } else { body.len() as u64 };
     let mut headers = base_headers();
-    if is_thumb_image {
-        if let Some(cc) = headers.iter_mut().find(|(k, _)| *k == "Cache-Control") {
-            cc.1 = "private, max-age=300".into();
-        }
-    }
     // For images starting at byte 0, prefer sniffed magic MIME so misnamed photos still
     // decode in the webview (best-effort preview).
     let mime = if info.preview == PreviewKind::Image && start == 0 {
@@ -525,16 +529,15 @@ fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> Previ
 /// they never run on the protocol thread; a burst of grid thumbnails queues for these
 /// workers instead of spawning (and parking) one OS thread per request.
 pub const MAX_CONCURRENT_PREVIEWS: usize = 6;
-/// Maximum queued low-priority grid thumbnails before the oldest off-screen requests
-/// are shed cleanly (with a 503 response) so scrolling past hundreds of tiles never
-/// builds an unbounded backlog behind slow drives.
+/// Maximum queued low-priority grid thumbnails; further requests are shed at once
+/// (with a 503 response) so scrolling past hundreds of tiles never builds an unbounded
+/// backlog behind slow drives.
 pub const MAX_QUEUED_THUMBS: usize = 64;
 
 type PoolJob = Box<dyn FnOnce() + Send + 'static>;
 
 struct LowTask {
     job: PoolJob,
-    on_shed: Option<PoolJob>,
 }
 
 struct PoolState {
@@ -646,29 +649,12 @@ impl WorkerPool {
         self.shared.cv.notify_one();
     }
 
-    /// Queues a low-priority `job` (grid thumbnail) without shedding.
-    pub fn execute_low(&self, job: impl FnOnce() + Send + 'static) {
-        if self.workers == 0 {
-            job();
-            return;
-        }
-        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.closed {
-            drop(st);
-            job();
-            return;
-        }
-        st.low.push_back(LowTask {
-            job: Box::new(job),
-            on_shed: None,
-        });
-        self.shared.cv.notify_one();
-    }
-
-    /// Queues a low-priority `job` with a queue cap (`MAX_QUEUED_THUMBS`). When a rapid
-    /// scroll floods more than `MAX_QUEUED_THUMBS` queued thumbnails, the oldest queued
-    /// tile is evicted and its `on_shed` callback runs immediately so the caller never
-    /// hangs waiting for a response.
+    /// Queues a low-priority `job` (grid thumbnail) with a queue cap
+    /// ([`MAX_QUEUED_THUMBS`]). When a scroll burst overflows the queue, the NEW request
+    /// is shed at once (its `on_shed` answers it, typically with a 503 the grid retries
+    /// when the tile is still on screen): tiles already queued, which are the ones the
+    /// grid asked for first and is still showing, keep their place, and a running
+    /// request is never interrupted.
     pub fn execute_low_bounded(
         &self,
         job: impl FnOnce() + Send + 'static,
@@ -678,28 +664,30 @@ impl WorkerPool {
             job();
             return;
         }
-        let evicted = {
+        let shed = {
             let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            if st.closed {
-                drop(st);
-                on_shed();
-                return;
-            }
-            let ev = if st.low.len() >= MAX_QUEUED_THUMBS {
-                st.low.pop_front().and_then(|old| old.on_shed)
+            if st.closed || st.low.len() >= MAX_QUEUED_THUMBS {
+                true
             } else {
-                None
-            };
-            st.low.push_back(LowTask {
-                job: Box::new(job),
-                on_shed: Some(Box::new(on_shed)),
-            });
-            self.shared.cv.notify_one();
-            ev
+                st.low.push_back(LowTask { job: Box::new(job) });
+                self.shared.cv.notify_one();
+                false
+            }
         };
-        if let Some(shed) = evicted {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(shed));
+        if shed {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_shed));
         }
+    }
+
+    /// Queued and running work: `(high queued, low queued, low running)`.
+    pub fn load(&self) -> (usize, usize, usize) {
+        let st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        (st.high.len(), st.low.len(), st.active_low)
+    }
+
+    /// Worker threads actually started.
+    pub fn workers(&self) -> usize {
+        self.workers
     }
 }
 
@@ -747,6 +735,11 @@ pub fn handle<R: tauri::Runtime>(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let low_priority = is_low_priority_request(&method, uri.path(), uri.query());
     // Engine reads can be slow on failing drives; never block the protocol thread, and
     // prioritize full `/file/...` previews ahead of grid `/thumb/...` and `/thumb-media/...` storms.
@@ -754,6 +747,7 @@ pub fn handle<R: tauri::Runtime>(
     if low_priority {
         let responder = std::sync::Arc::new(std::sync::Mutex::new(Some(responder)));
         let shed_responder = std::sync::Arc::clone(&responder);
+        let shed_origin = origin.clone();
         pool.execute_low_bounded(
             move || {
                 let r = serve(
@@ -763,6 +757,7 @@ pub fn handle<R: tauri::Runtime>(
                         path: uri.path(),
                         query: uri.query(),
                         range: range.as_deref(),
+                        origin: origin.as_deref(),
                     },
                 );
                 if let Some(resp) = responder.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -775,7 +770,10 @@ pub fn handle<R: tauri::Runtime>(
                     .unwrap_or_else(|p| p.into_inner())
                     .take()
                 {
-                    send_response(resp, text(503, "Thumbnail queue busy"));
+                    let mut r = text(503, "Thumbnail queue busy");
+                    r.headers.push(("Retry-After", "1".into()));
+                    apply_cors(&mut r, shed_origin.as_deref());
+                    send_response(resp, r);
                 }
             },
         );
@@ -788,6 +786,7 @@ pub fn handle<R: tauri::Runtime>(
                     path: uri.path(),
                     query: uri.query(),
                     range: range.as_deref(),
+                    origin: origin.as_deref(),
                 },
             );
             send_response(responder, r);
@@ -1140,6 +1139,7 @@ mod tests {
                     path: &format!("/thumb-media/s1/{non_vid}"),
                     query: None,
                     range: None,
+                    origin: None,
                 },
             );
             assert_eq!(r.status, 404);
@@ -1154,6 +1154,7 @@ mod tests {
                 path: "/thumb-media/s1/big-vid",
                 query: None,
                 range: None,
+                origin: None,
             },
         );
         assert_eq!(r.status, 206);
@@ -1178,6 +1179,7 @@ mod tests {
                 path: "/thumb-media/s1/big-vid",
                 query: None,
                 range: Some("bytes=100-9000000"),
+                origin: None,
             },
         );
         assert_eq!(r_range.status, 206);
@@ -1200,6 +1202,7 @@ mod tests {
                 path: "/thumb-media/s1/small-vid",
                 query: None,
                 range: None,
+                origin: None,
             },
         );
         assert_eq!(r_small.status, 200);
@@ -1219,6 +1222,7 @@ mod tests {
                 path: "/thumb-media/s1/big-vid",
                 query: None,
                 range: None,
+                origin: None,
             },
         );
         assert_eq!(r_head.status, 206);
@@ -1237,6 +1241,7 @@ mod tests {
                 path: "/thumb/s1/big-vid",
                 query: Some("size=300"),
                 range: None,
+                origin: None,
             },
         );
         assert_eq!(r_poster.status, 200);
@@ -1251,6 +1256,7 @@ mod tests {
                 path: "/file/s1/big-vid",
                 query: None,
                 range: None,
+                origin: None,
             },
         );
         assert_eq!(r_file.status, 200);

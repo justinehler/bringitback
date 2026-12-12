@@ -181,6 +181,7 @@ fn get(
             path,
             query: None,
             range,
+            origin: Some("tauri://localhost"),
         },
     )
 }
@@ -709,12 +710,12 @@ fn disk_imaging_copies_the_partition_and_guards_the_source() {
     let part = dev.partitions[0].clone();
     let dest = s.root.join("copy.img");
     let check = b
-        .check_image_destination(dest.to_str().unwrap(), &dev.id)
+        .check_image_destination(dest.to_str().unwrap(), &dev.id, None)
         .unwrap();
     assert!(!check.same_device);
     assert_eq!(check.enough_space, Some(true));
     let same = b
-        .check_image_destination(s.img.to_str().unwrap(), &dev.id)
+        .check_image_destination(s.img.to_str().unwrap(), &dev.id, None)
         .unwrap();
     assert!(same.same_device);
     let req = |d: &Path| ImagingRequest {

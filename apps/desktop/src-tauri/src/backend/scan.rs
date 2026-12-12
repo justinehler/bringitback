@@ -1195,6 +1195,13 @@ impl Backend {
             })?;
             (meta, s.volume()?)
         };
+        if is_network_source_path(&meta.source_path) {
+            return Err(BridgeError::InvalidInput(
+                "This scan was made from a network location. BringItBack only reopens scans \
+                 of drives and disk images on this computer."
+                    .into(),
+            ));
+        }
         let source_path = PathBuf::from(&meta.source_path);
         let virtual_ids = virtual_dev::is_virtual_path(&source_path)
             .then(|| self.ids_for_source_path(&meta.source_path))
@@ -1290,5 +1297,57 @@ impl Backend {
         lock(&self.inner.sessions).insert(id, Arc::clone(&h));
         self.checkpoint_recent(&h.main.path);
         Ok(h.snapshot())
+    }
+}
+
+/// `true` for a source path on another machine: a UNC path (`\\server\share`,
+/// `\\?\UNC\...`, `//server/share`) or a network URL (`smb://`, `nfs://`, ...). Local
+/// device and verbatim paths (`\\.\PhysicalDrive0`, `\\?\C:\...`) are not.
+pub(crate) fn is_network_source_path(path: &str) -> bool {
+    let s = path.trim();
+    let lower = s.to_ascii_lowercase().replace('/', "\\");
+    if lower.starts_with(r"\\?\unc\") {
+        return true;
+    }
+    if lower.starts_with(r"\\?\") || lower.starts_with(r"\\.\") {
+        return false;
+    }
+    if lower.starts_with(r"\\") {
+        return true;
+    }
+    let scheme = s.to_ascii_lowercase();
+    [
+        "smb:", "cifs:", "nfs:", "afp:", "webdav:", "davs:", "ftp:", "sftp:", "http:", "https:",
+    ]
+    .iter()
+    .any(|p| scheme.starts_with(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_source_paths_are_told_apart_from_local_ones() {
+        for p in [
+            r"\\server\share\disk.img",
+            r"\\?\UNC\server\share\disk.img",
+            "//nas/backups/disk.img",
+            "smb://nas/share/disk.img",
+            "NFS://host/export/x.img",
+            "afp://mac.local/Images/x.dmg",
+        ] {
+            assert!(is_network_source_path(p), "{p} is remote");
+        }
+        for p in [
+            "/dev/sdb",
+            "/Users/me/disk.img",
+            r"\\.\PhysicalDrive1",
+            r"\\?\C:\images\disk.img",
+            r"C:\images\disk.img",
+            "bib-virtual:cont-1234",
+        ] {
+            assert!(!is_network_source_path(p), "{p} is local");
+        }
     }
 }

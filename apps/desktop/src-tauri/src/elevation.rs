@@ -8,9 +8,17 @@
 //!   Touch ID / admin password dialog and launches the helper connected back over a
 //!   user-private (`0700`) Unix domain socket authenticated with a 256-bit one-time token
 //!   stored in a `0600` file (deleted immediately on read, never passed on the command line).
-//! - **Linux**: launches the helper directly via `pkexec` over stdin/stdout pipes.
+//! - **Linux**: launches the helper directly via `pkexec` over stdin/stdout pipes (only
+//!   the launching process holds them, so no handshake is needed).
 //! - **Windows**: launches the helper via UAC (`Start-Process -Verb RunAs`) connected back
 //!   over a loopback TCP socket (`127.0.0.1`) authenticated with a 256-bit one-time token.
+//!
+//! Reverse-connected helpers (macOS, Windows) authenticate both ways: the helper proves
+//! it read the one-time token, then the app proves it launched the helper by revealing a
+//! 256-bit secret kept only in this process's memory, whose SHA-256 commitment was passed
+//! as `--app-commit`. The helper serves nothing until that commitment matches (compared
+//! in constant time), so another local process that wins the race to the socket or reads
+//! the token can't drive the elevated helper.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +45,8 @@ pub fn maybe_run_helper() -> bool {
     let mut connect_unix: Option<PathBuf> = None;
     let mut connect_tcp: Option<String> = None;
     let mut token_file: Option<PathBuf> = None;
+    let mut app_commit: Option<String> = None;
+    let mut token_owner_uid: Option<u32> = None;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -54,6 +64,14 @@ pub fn maybe_run_helper() -> bool {
                 i += 1;
                 token_file = args.get(i).map(PathBuf::from);
             }
+            "--app-commit" => {
+                i += 1;
+                app_commit = args.get(i).cloned();
+            }
+            "--token-owner" => {
+                i += 1;
+                token_owner_uid = args.get(i).and_then(|u| u.parse().ok());
+            }
             _ => {}
         }
         i += 1;
@@ -68,39 +86,54 @@ pub fn maybe_run_helper() -> bool {
         allow_regular_files: false,
     };
 
-    let result = if let Some(sock) = connect_unix {
-        #[cfg(unix)]
-        {
-            match token_file {
-                Some(tf) => helper::connect_and_serve_unix(&sock, &tf, &policy),
-                None => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "missing --token-file",
-                )),
+    // A reverse-connected helper must be told how to recognise the app that launched
+    // it; without the commitment it refuses to connect at all.
+    let reverse = connect_unix.is_some() || connect_tcp.is_some();
+    let auth = match app_commit.as_deref().map(helper::parse_app_commit) {
+        Some(Some(commit)) => Some(helper::HelperMutualAuth {
+            app_commit: commit,
+            token_owner_uid,
+        }),
+        Some(None) => {
+            eprintln!("bib-helper: invalid --app-commit");
+            std::process::exit(2);
+        }
+        None if reverse => {
+            eprintln!("bib-helper: refusing to connect without --app-commit");
+            std::process::exit(2);
+        }
+        None => None,
+    };
+    let missing =
+        |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, what.to_string());
+
+    let result = match (connect_unix, connect_tcp, token_file, auth.as_ref()) {
+        (Some(sock), _, Some(tf), Some(auth)) => {
+            #[cfg(unix)]
+            {
+                helper::connect_and_serve_unix_mutual(&sock, &tf, &policy, auth)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (sock, tf, auth);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "unix sockets are not supported on this platform",
+                ))
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = sock;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "unix sockets are not supported on this platform",
-            ))
+        (None, Some(addr), Some(tf), Some(auth)) => {
+            helper::connect_and_serve_tcp_mutual(&addr, &tf, &policy, auth)
         }
-    } else if let Some(addr) = connect_tcp {
-        match token_file {
-            Some(tf) => helper::connect_and_serve_tcp(&addr, &tf, &policy),
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "missing --token-file",
-            )),
+        (Some(_), _, None, _) | (None, Some(_), None, _) => Err(missing("missing --token-file")),
+        (Some(_), _, _, None) | (None, Some(_), _, None) => Err(missing("missing --app-commit")),
+        (None, None, _, _) => {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut r = stdin.lock();
+            let mut w = stdout.lock();
+            helper::serve(&mut r, &mut w, &policy)
         }
-    } else {
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-        let mut r = stdin.lock();
-        let mut w = stdout.lock();
-        helper::serve(&mut r, &mut w, &policy)
     };
 
     if let Err(e) = result {
@@ -281,6 +314,19 @@ fn random_hex_token() -> BridgeResult<String> {
     Ok(out)
 }
 
+/// A fresh in-memory app secret and its commitment as 64 hex digits (`--app-commit`).
+#[cfg(any(target_os = "macos", windows))]
+fn app_secret_and_commit() -> ([u8; helper::APP_SECRET_LEN], String) {
+    let secret = helper::generate_app_secret();
+    let commit = helper::app_commit_for(&secret);
+    let mut hex = String::with_capacity(64);
+    for b in commit {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    (secret, hex)
+}
+
 #[cfg(target_os = "macos")]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -294,12 +340,13 @@ fn applescript_escape(s: &str) -> String {
 #[cfg(target_os = "macos")]
 fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
     use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     use std::os::unix::net::UnixListener;
     use std::process::Command;
 
     let exe = std::env::current_exe().map_err(BridgeError::Io)?;
     let token = random_hex_token()?;
+    let (app_secret, app_commit) = app_secret_and_commit();
     let dir = std::env::temp_dir().join(format!("bib-h-{}-{}", std::process::id(), &token[..12]));
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -331,8 +378,11 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
         f.flush().map_err(BridgeError::Io)?;
     }
 
+    // The helper (running as root) only accepts a token file owned by this user.
+    let owner = std::fs::metadata(&tok_path).map_err(BridgeError::Io)?.uid();
     let shell_cmd = format!(
-        "{} --bib-helper --read-only --connect {} --token-file {} </dev/null >/dev/null 2>&1 &",
+        "{} --bib-helper --read-only --connect {} --token-file {} --token-owner {owner} \
+         --app-commit {app_commit} </dev/null >/dev/null 2>&1 &",
         shell_quote(&exe.to_string_lossy()),
         shell_quote(&sock_path.to_string_lossy()),
         shell_quote(&tok_path.to_string_lossy()),
@@ -367,10 +417,11 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let reader = stream.try_clone().map_err(BridgeError::Io)?;
-                match helper::accept_authenticated(
+                match helper::accept_authenticated_mutual(
                     reader,
                     stream.try_clone().map_err(BridgeError::Io)?,
                     &token,
+                    &app_secret,
                 ) {
                     Ok(client) => {
                         let _ = stream.set_read_timeout(None);
@@ -540,6 +591,7 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
 
     let exe = std::env::current_exe().map_err(BridgeError::Io)?;
     let token = random_hex_token()?;
+    let (app_secret, app_commit) = app_secret_and_commit();
     let dir = std::env::temp_dir().join(format!("bib-h-{}-{}", std::process::id(), &token[..12]));
     std::fs::create_dir_all(&dir).map_err(BridgeError::Io)?;
 
@@ -568,10 +620,11 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
         ps_quote(&format!("\"{escaped}\""))
     };
     let script = format!(
-        "Start-Process -Verb RunAs -WindowStyle Hidden -FilePath {} -ArgumentList @('--bib-helper','--read-only','--connect-tcp',{},'--token-file',{})",
+        "Start-Process -Verb RunAs -WindowStyle Hidden -FilePath {} -ArgumentList @('--bib-helper','--read-only','--connect-tcp',{},'--token-file',{},'--app-commit',{})",
         ps_quote(&exe.to_string_lossy()),
         win_arg(&addr.to_string()),
         win_arg(&tok_path.to_string_lossy()),
+        win_arg(&app_commit),
     );
 
     let output = Command::new("powershell")
@@ -603,7 +656,7 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let reader = stream.try_clone().map_err(BridgeError::Io)?;
                 let writer = stream.try_clone().map_err(BridgeError::Io)?;
-                match helper::accept_authenticated(reader, writer, &token) {
+                match helper::accept_authenticated_mutual(reader, writer, &token, &app_secret) {
                     Ok(client) => {
                         let _ = stream.set_read_timeout(None);
                         let _ = stream.set_write_timeout(None);
