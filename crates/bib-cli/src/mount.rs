@@ -1,0 +1,196 @@
+//! `bib mount`: browse a scan as a read-only folder through the loopback NFS server
+//! of `bib_engine::mount` (no kernel extension, macFUSE or FUSE needed).
+
+use std::io::BufRead;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use bib_engine::mount::{mount, mount_command, unmount, MountOptions, MountServer};
+use bib_engine::{default_registry, EngineError, RecoveryContext, ScanSession, ScanStatus, Source};
+use clap::Args;
+use serde::Serialize;
+
+use crate::crypto::{OpenedSource, UnlockArgs};
+use crate::{open_context, print_json, run_scan, CliResult, TargetArgs};
+
+#[derive(Args)]
+pub struct MountArgs {
+    /// Session file, or a disk image / device to scan first
+    input: PathBuf,
+    /// Folder to mount on (created when missing)
+    mountpoint: PathBuf,
+    #[command(flatten)]
+    target: TargetArgs,
+    #[command(flatten)]
+    unlock: UnlockArgs,
+    /// Only start the server and print the mount command (run it yourself)
+    #[arg(long)]
+    no_mount: bool,
+    /// Let every local user read the mounted files (default: only the owner of the
+    /// mount folder, and the administrator)
+    #[arg(long)]
+    allow_other: bool,
+    /// TCP port on 127.0.0.1 (default: any free port)
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    /// JSON output (printed once the server is ready)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Serialize)]
+struct MountInfo {
+    address: String,
+    port: u16,
+    export: String,
+    mountpoint: String,
+    mounted: bool,
+    mount_command: Option<Vec<String>>,
+    mount_error: Option<String>,
+}
+
+/// The scan to serve: a saved session, or a fresh in-memory scan of a source.
+fn open(a: &MountArgs) -> CliResult<RecoveryContext> {
+    if ScanSession::is_session_file(&a.input) {
+        return Ok(open_context(&a.input, &a.unlock)?.0);
+    }
+    let outer = Source::open(&a.input)?;
+    let OpenedSource {
+        source,
+        container,
+        engine_credentials: creds,
+    } = crate::crypto::open_for_scan(outer, a.target.selection(), &a.unlock, a.json)?;
+    let mut session = ScanSession::in_memory()?;
+    let summary = run_scan(
+        &source,
+        &a.target.config(creds.clone(), container.is_some())?,
+        &mut session,
+        a.json,
+    )?;
+    if summary.status != ScanStatus::Completed {
+        return Err(EngineError::InvalidArgument(format!(
+            "the scan did not complete: {}",
+            summary.error.unwrap_or_else(|| "stopped".into())
+        )));
+    }
+    RecoveryContext::with_source(&default_registry(), session, source, creds.as_ref())
+}
+
+/// Owner of the mount folder, who alone may read the files (Unix).
+#[cfg(unix)]
+fn folder_owner(p: &std::path::Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().map(|m| (m.uid(), m.gid()))
+}
+
+#[cfg(not(unix))]
+fn folder_owner(_p: &std::path::Path) -> Option<(u32, u32)> {
+    None
+}
+
+pub fn mount_cmd(a: MountArgs) -> CliResult {
+    match std::fs::symlink_metadata(&a.mountpoint) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(EngineError::InvalidArgument(format!(
+                "{} exists and is not a folder",
+                a.mountpoint.display()
+            )))
+        }
+        Err(_) => std::fs::create_dir_all(&a.mountpoint)?,
+    }
+    let mountpoint = std::fs::canonicalize(&a.mountpoint)?;
+    if std::fs::read_dir(&mountpoint)?.next().is_some() {
+        return Err(EngineError::InvalidArgument(format!(
+            "{} is not empty: mount on an empty folder",
+            mountpoint.display()
+        )));
+    }
+    let ctx = open(&a)?;
+    let opts = MountOptions {
+        bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), a.port),
+        owner: if a.allow_other {
+            None
+        } else {
+            folder_owner(&mountpoint)
+        },
+        ..MountOptions::default()
+    };
+    let handle = MountServer::start(ctx, opts)?;
+    let command = mount_command(handle.local_addr(), handle.export_path(), &mountpoint).ok();
+    let (mounted, mount_error) = if a.no_mount {
+        (false, None)
+    } else {
+        match mount(&handle, &mountpoint) {
+            Ok(()) => (true, None),
+            Err(e) => (false, Some(e.to_string())),
+        }
+    };
+    let info = MountInfo {
+        address: handle.local_addr().to_string(),
+        port: handle.port(),
+        export: handle.export_path().to_string(),
+        mountpoint: mountpoint.to_string_lossy().into_owned(),
+        mounted,
+        mount_command: command.clone(),
+        mount_error: mount_error.clone(),
+    };
+    if a.json {
+        print_json(&info)?;
+    } else {
+        println!(
+            "Serving {} read-only on {} (export {}).",
+            a.input.display(),
+            info.address,
+            info.export
+        );
+        if mounted {
+            println!("Mounted on {}.", info.mountpoint);
+        } else {
+            if let Some(e) = &mount_error {
+                eprintln!("bib: could not mount automatically: {e}");
+            }
+            match &command {
+                Some(c) => println!(
+                    "Mount it with:\n  {}",
+                    c.iter()
+                        .map(|s| crate::sessions::shell_quote(s))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                None => println!(
+                    "Mount it with an NFSv3 client: 127.0.0.1:{} (TCP port {}, mount port {}, \
+                     no locking).",
+                    info.export, info.port, info.port
+                ),
+            }
+        }
+        println!("Press Enter (or close standard input) to unmount and stop.");
+    }
+    // Wait for Enter or end of input: the desktop app or a script stops the server by
+    // closing our standard input.
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    let mut code = ExitCode::SUCCESS;
+    if mounted {
+        if let Err(e) = unmount(&mountpoint) {
+            eprintln!(
+                "bib: could not unmount {}: {e}. Unmount it before reusing the folder \
+                 (umount {}).",
+                mountpoint.display(),
+                crate::sessions::shell_quote(&mountpoint.to_string_lossy())
+            );
+            code = crate::partial_exit();
+        }
+    }
+    let calls = handle
+        .stats()
+        .calls
+        .load(std::sync::atomic::Ordering::Relaxed);
+    handle.shutdown();
+    if !a.json {
+        println!("Stopped after {calls} requests.");
+    }
+    Ok(code)
+}

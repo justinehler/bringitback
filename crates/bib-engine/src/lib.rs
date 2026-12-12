@@ -12,9 +12,14 @@
 //!   hidden.
 //! - [`session`]: the SQLite scan session store (`.bibscan`): saved, reopened, queried,
 //!   resumed, with "already recovered" marks.
-//! - [`preview`]: byte-range reads of recovered entries and raw hex blocks.
+//! - [`preview`]: byte-range reads of recovered entries and raw hex blocks, and
+//!   structured previews of archives (ZIP, TAR, gzip) and Office documents.
 //! - [`export`]: safe recursive recovery to a destination folder, with a hard guard
-//!   against writing onto the source disk.
+//!   against writing onto the source disk; interrupted exports resume.
+//! - [`mount`]: a loopback-only, read-only NFSv3 server that lets the operating system
+//!   mount a scan as a folder ([`MountServer`]).
+//! - [`backup_diff`]: which scanned files already exist (by content) in a backup folder.
+//! - [`report`]: the offline HTML health and recoverability report.
 //! - [`verify`]: content verification (TRIM-zeroed blocks, header/extension checks).
 //! - [`dedup`]: cross-tier deduplication of live, checkpoint, snapshot, orphan and carved
 //!   copies of the same file, and content-hash duplicate folding
@@ -37,14 +42,17 @@
 )]
 #![warn(missing_docs, missing_debug_implementations)]
 
+pub mod backup_diff;
 pub mod category;
 pub mod dedup;
 pub mod devices;
 pub mod error;
 pub mod export;
 pub mod helper;
+pub mod mount;
 pub mod preview;
 pub mod recent;
+pub mod report;
 pub mod scanner;
 pub mod session;
 mod util;
@@ -52,6 +60,11 @@ pub mod verify;
 
 pub use util::format_bytes;
 
+pub use backup_diff::{
+    diff_backup, BackupDiffOptions, BackupDiffPhase, BackupDiffProgress, BackupDiffResult,
+};
+pub use mount::{MountHandle, MountOptions, MountServer};
+pub use report::{build_report, render_html, write_report, HealthReport, ReportOptions};
 use std::sync::Arc;
 
 pub use bib_fs::{DriverRegistry, UnlockCredentials};
@@ -69,7 +82,9 @@ pub use export::{
     check_destination, export_entries, ConflictPolicy, ExportIssue, ExportOptions, ExportProgress,
     ExportReport, RecoveredFile, MANIFEST_NAME, REPORT_NAME,
 };
-pub use preview::{EntryReader, RecoveryContext, RecoveryTarget};
+pub use preview::{
+    extract_document_preview, DocumentPreview, EntryReader, RecoveryContext, RecoveryTarget,
+};
 pub use recent::{RecentSession, RecentSessions};
 pub use scanner::{
     EngineEvent, ScanConfig, ScanMode, ScanProgress, ScanStatus, ScanSummary, Scanner,

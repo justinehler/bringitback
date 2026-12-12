@@ -26,6 +26,16 @@
 //! written and the destination receives `recovery-manifest.sha256` (`sha256sum -c`
 //! format: `<sha256>  <relative path>`) and `recovery-report.json` (what was recovered,
 //! from where, and what was skipped or failed).
+//!
+//! With [`ExportOptions::resume`], an interrupted export into the same folder carries
+//! on where it stopped: a file already at its destination is kept (and counted in
+//! [`ExportReport::resumed`]) only once verified, against the SHA-256 recorded by the
+//! earlier run's `recovery-report.json` / manifest (or a `SHA256SUMS.txt`), or, when
+//! nothing was recorded (a crash before the manifest was written), by its exact size
+//! plus its first and last 64 KiB compared with the source. A truncated or corrupted
+//! file left by the earlier run is rewritten through a temporary file and an atomic
+//! rename; a file that was not written by an export is never replaced because of
+//! `resume` (the conflict policy still applies to it).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -92,6 +102,9 @@ pub struct ExportOptions {
     /// Hash every recovered file and write [`MANIFEST_NAME`] and [`REPORT_NAME`] into
     /// the destination folder.
     pub write_manifest: bool,
+    /// Resume an interrupted export into the same destination: keep files already
+    /// there once verified, rewrite partial ones (see the [module documentation](self)).
+    pub resume: bool,
 }
 
 /// File name of the SHA-256 manifest written by [`ExportOptions::write_manifest`].
@@ -110,6 +123,7 @@ impl Default for ExportOptions {
             set_times: true,
             stop_flag: Arc::new(AtomicBool::new(false)),
             write_manifest: false,
+            resume: false,
         }
     }
 }
@@ -166,6 +180,11 @@ pub struct ExportReport {
     pub manifest_path: Option<String>,
     /// The JSON report written, if any.
     pub report_path: Option<String>,
+    /// Files already present and verified at their destination
+    /// ([`ExportOptions::resume`]): kept as they were, listed in `files`, and not
+    /// counted in `files_recovered`.
+    #[serde(default)]
+    pub resumed: u64,
 }
 
 /// One file written by an export.
@@ -196,6 +215,7 @@ struct ReportDoc<'a> {
     session: Option<String>,
     out_dir: &'a str,
     files_recovered: u64,
+    resumed: u64,
     bytes_written: u64,
     cancelled: bool,
     manifest: String,
@@ -238,8 +258,9 @@ fn write_manifest_files(
     root: &Path,
     report: &mut ExportReport,
     names: &mut DestNames,
+    policy: ConflictPolicy,
 ) -> std::io::Result<()> {
-    let out = create_file(root, MANIFEST_NAME, ConflictPolicy::KeepBoth, names)?
+    let out = create_file(root, MANIFEST_NAME, policy, names)?
         .ok_or_else(|| std::io::Error::other("manifest name unavailable"))?;
     let mut text = String::new();
     for r in &report.files {
@@ -265,6 +286,7 @@ fn write_manifest_files(
             .map(|p| p.to_string_lossy().into_owned()),
         out_dir: &report.out_dir,
         files_recovered: report.files_recovered,
+        resumed: report.resumed,
         bytes_written: report.bytes_written,
         cancelled: report.cancelled,
         manifest: manifest_name,
@@ -273,7 +295,7 @@ fn write_manifest_files(
         errors: &report.errors,
     };
     let json = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
-    let out = create_file(root, REPORT_NAME, ConflictPolicy::KeepBoth, names)?
+    let out = create_file(root, REPORT_NAME, policy, names)?
         .ok_or_else(|| std::io::Error::other("report name unavailable"))?;
     let path = out.write_all_and_commit(&json, names)?;
     report.report_path = Some(path.to_string_lossy().into_owned());
@@ -889,6 +911,254 @@ fn create_numbered(
 const CHUNK: usize = 4 << 20;
 const PROGRESS_EVERY: Duration = Duration::from_millis(50);
 
+// ---------------------------------------------------------------------- resume
+
+/// Checksum list written by common tools (`sha256sum > SHA256SUMS.txt`), also read
+/// when resuming.
+const SHA256SUMS_NAMES: [&str; 2] = ["SHA256SUMS.txt", "SHA256SUMS"];
+/// Largest manifest or report read back when resuming.
+const MAX_PRIOR_FILE: u64 = 1 << 30;
+/// Bytes compared at each end of a file when no hash was recorded.
+const SAMPLE: usize = 64 << 10;
+/// Numbered variants (`name (n)`) of a destination name looked at when resuming.
+const MAX_RESUME_VARIANTS: u32 = 10_000;
+
+/// What an earlier export into the same folder recorded.
+#[derive(Debug, Default)]
+struct PriorExport {
+    /// Relative path → lowercase SHA-256 (manifests and checksum lists).
+    hashes: HashMap<String, String>,
+    /// Entry id → (relative path, original path, lowercase SHA-256) from the report.
+    by_entry: HashMap<i64, (String, String, String)>,
+}
+
+#[derive(Deserialize)]
+struct PriorReportDoc {
+    #[serde(default)]
+    files: Vec<RecoveredFile>,
+}
+
+/// Reads a small regular file of `root` (never through a symbolic link).
+fn read_prior(root: &Path, name: &str) -> Option<Vec<u8>> {
+    let path = root.join(name);
+    let m = std::fs::symlink_metadata(&path).ok()?;
+    if !m.is_file() || m.len() > MAX_PRIOR_FILE {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn load_prior(root: &Path) -> PriorExport {
+    let mut prior = PriorExport::default();
+    let lists = std::iter::once(MANIFEST_NAME).chain(SHA256SUMS_NAMES);
+    for name in lists {
+        let Some(text) = read_prior(root, name) else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&text).lines() {
+            // `<hash>  <path>` (text mode) or `<hash> *<path>` (binary mode).
+            let Some((hash, rest)) = line.split_once(' ') else {
+                continue;
+            };
+            let path = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('*'));
+            let Some(path) = path.map(|p| p.strip_prefix("./").unwrap_or(p)) else {
+                continue;
+            };
+            if is_sha256_hex(hash) && !path.is_empty() {
+                prior
+                    .hashes
+                    .entry(path.to_string())
+                    .or_insert_with(|| hash.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(json) = read_prior(root, REPORT_NAME) {
+        if let Ok(doc) = serde_json::from_slice::<PriorReportDoc>(&json) {
+            for f in doc.files {
+                if is_sha256_hex(&f.sha256) {
+                    prior.by_entry.insert(
+                        f.entry_id,
+                        (f.path, f.original_path, f.sha256.to_ascii_lowercase()),
+                    );
+                }
+            }
+        }
+    }
+    prior
+}
+
+/// SHA-256 and length of a destination file (`None` when it is not a regular file).
+fn hash_dest(path: &Path, buf: &mut [u8]) -> Option<(String, u64)> {
+    use std::io::Read;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let n = f.read(buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(buf.get(..n)?);
+        total += n as u64;
+    }
+    Some((hex(&h.finalize()), total))
+}
+
+/// Reads exactly `dst.len()` bytes of an entry at `offset` (`false` if it ends early).
+fn read_source_exact(
+    ctx: &RecoveryContext,
+    loc: &crate::session::ContentLocation,
+    offset: u64,
+    dst: &mut [u8],
+) -> Result<bool> {
+    let mut done = 0usize;
+    while done < dst.len() {
+        let Some(rest) = dst.get_mut(done..) else {
+            break;
+        };
+        let n = ctx.read_location(loc, offset.saturating_add(done as u64), rest)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        done += n;
+    }
+    Ok(true)
+}
+
+/// Compares `len` bytes of `file` at `offset` with the entry's content.
+fn window_matches(
+    ctx: &RecoveryContext,
+    loc: &crate::session::ContentLocation,
+    file: &mut File,
+    offset: u64,
+    len: usize,
+) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut ours = vec![0u8; len];
+    let mut theirs = vec![0u8; len];
+    if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut ours).is_err() {
+        return false;
+    }
+    matches!(read_source_exact(ctx, loc, offset, &mut theirs), Ok(true)) && ours == theirs
+}
+
+/// How an existing destination file relates to the entry being resumed.
+#[derive(Debug)]
+enum ResumeCheck {
+    /// Complete and verified: keep it (`sha256` filled when it was hashed).
+    Verified { sha256: String },
+    /// Written by an earlier run of this export but truncated or corrupt: rewrite it.
+    Stale,
+    /// Nothing there, or a file this export did not write.
+    Absent,
+}
+
+/// Where the earlier run may have put entry `e` (in the planned folder `dir`), with the
+/// hash it recorded: the exact file named by its report, or else `name` and the
+/// numbered variants (`name (1)`, ...) that exist, in order.
+fn prior_targets(
+    root: &Path,
+    dir: &Path,
+    name: &str,
+    e: &SessionEntry,
+    prior: &PriorExport,
+) -> Vec<(PathBuf, Option<String>)> {
+    let dir_rel = relative(root, dir);
+    if let Some((rel, original, sha)) = prior.by_entry.get(&e.id) {
+        if original == &e.path {
+            let (parent, file) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
+            // Only a plain name in the very folder this export plans to write.
+            let plain = !file.is_empty() && file != "." && file != ".." && !file.contains('\\');
+            if plain && parent == dir_rel && sanitize_component(file) == file {
+                return vec![(dir.join(file), Some(sha.clone()))];
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for n in 0..=MAX_RESUME_VARIANTS {
+        let path = if n == 0 {
+            dir.join(name)
+        } else {
+            dir.join(numbered(name, n))
+        };
+        if n > 0 && std::fs::symlink_metadata(&path).is_err() {
+            break;
+        }
+        let sha = prior.hashes.get(&relative(root, &path)).cloned();
+        out.push((path, sha));
+    }
+    out
+}
+
+fn resume_check(
+    ctx: &RecoveryContext,
+    e: &SessionEntry,
+    path: &Path,
+    recorded: Option<&str>,
+    want_hash: bool,
+    buf: &mut [u8],
+) -> ResumeCheck {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return ResumeCheck::Absent;
+    };
+    if !meta.is_file() {
+        return ResumeCheck::Absent;
+    }
+    if let Some(sha) = recorded {
+        // Recorded by an earlier run: its hash decides.
+        if meta.len() != e.size {
+            return ResumeCheck::Stale;
+        }
+        return match hash_dest(path, buf) {
+            Some((h, n)) if n == e.size && h == sha => ResumeCheck::Verified { sha256: h },
+            _ => ResumeCheck::Stale,
+        };
+    }
+    // Nothing recorded (interrupted before the manifest was written): compare the
+    // size and both ends with the source.
+    let Ok(loc) = ctx.session().content_location(e.id) else {
+        return ResumeCheck::Absent;
+    };
+    let Ok(mut file) = File::open(path) else {
+        return ResumeCheck::Absent;
+    };
+    let len = meta.len();
+    if len > e.size {
+        return ResumeCheck::Absent;
+    }
+    let head = usize::try_from(len.min(SAMPLE as u64)).unwrap_or(SAMPLE);
+    let head_ok = window_matches(ctx, &loc, &mut file, 0, head);
+    if len < e.size {
+        // A prefix of the content: the earlier run was cut off while writing it.
+        return if head_ok {
+            ResumeCheck::Stale
+        } else {
+            ResumeCheck::Absent
+        };
+    }
+    let tail = usize::try_from(len.min(SAMPLE as u64)).unwrap_or(SAMPLE);
+    if !head_ok || !window_matches(ctx, &loc, &mut file, len - tail as u64, tail) {
+        return ResumeCheck::Absent;
+    }
+    let sha256 = if want_hash {
+        match hash_dest(path, buf) {
+            Some((h, n)) if n == e.size => h,
+            _ => return ResumeCheck::Absent,
+        }
+    } else {
+        String::new()
+    };
+    ResumeCheck::Verified { sha256 }
+}
+
 /// Destination write errors that affect every remaining file and should stop the export
 /// immediately rather than generating thousands of identical failures.
 fn is_fatal_source_error(err: &EngineError) -> bool {
@@ -947,6 +1217,7 @@ pub fn export_entries(
     verified_dirs.insert(root.clone());
     let mut names = DestNames::default();
     let mut buf = vec![0u8; CHUNK];
+    let prior = opts.resume.then(|| load_prior(&root));
     'items: for item in items {
         if opts.stop_flag.load(Ordering::Relaxed) {
             report.cancelled = true;
@@ -1002,7 +1273,62 @@ pub fn export_entries(
                 continue;
             }
         };
-        let mut out = match create_file(&dir, name, opts.conflict, &mut names) {
+        // Resume: keep a verified file, rewrite one the earlier run left incomplete.
+        let mut target_name = name.as_str();
+        let mut policy = opts.conflict;
+        let resume_name;
+        if let Some(prior) = prior.as_ref() {
+            for (path, recorded) in prior_targets(&root, &dir, name, e, prior) {
+                if names.written.contains(&path) {
+                    continue;
+                }
+                match resume_check(
+                    ctx,
+                    e,
+                    &path,
+                    recorded.as_deref(),
+                    opts.write_manifest,
+                    &mut buf,
+                ) {
+                    ResumeCheck::Verified { sha256 } => {
+                        names.written.insert(path.clone());
+                        report.resumed += 1;
+                        report.files.push(RecoveredFile {
+                            path: relative(&root, &path),
+                            sha256: if opts.write_manifest {
+                                sha256
+                            } else {
+                                String::new()
+                            },
+                            size: e.size,
+                            entry_id: e.id,
+                            original_path: e.path.clone(),
+                            source: e.source,
+                            health: health_name(&e.health),
+                        });
+                        prog.files_done += 1;
+                        prog.bytes_done += e.size;
+                        if last_progress.elapsed() >= PROGRESS_EVERY {
+                            prog.current = e.path.clone();
+                            progress(&prog);
+                            last_progress = Instant::now();
+                        }
+                        continue 'items;
+                    }
+                    ResumeCheck::Stale => {
+                        resume_name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| name.clone());
+                        target_name = resume_name.as_str();
+                        policy = ConflictPolicy::Overwrite;
+                        break;
+                    }
+                    ResumeCheck::Absent => {}
+                }
+            }
+        }
+        let mut out = match create_file(&dir, target_name, policy, &mut names) {
             Ok(Some(f)) => f,
             Ok(None) => {
                 report.skipped.push(issue("already exists".into()));
@@ -1141,7 +1467,14 @@ pub fn export_entries(
     progress(&prog);
     report.dirs_created = created.len() as u64;
     if opts.write_manifest {
-        if let Err(err) = write_manifest_files(ctx, &root, &mut report, &mut names) {
+        // A resumed export replaces the earlier run's manifest and report (they now
+        // list every file); a fresh one never replaces an existing file.
+        let policy = if opts.resume {
+            ConflictPolicy::Overwrite
+        } else {
+            ConflictPolicy::KeepBoth
+        };
+        if let Err(err) = write_manifest_files(ctx, &root, &mut report, &mut names, policy) {
             report.errors.push(ExportIssue {
                 entry_id: 0,
                 path: MANIFEST_NAME.into(),
@@ -1416,6 +1749,159 @@ mod tests {
         assert!(check_destination(&backed, &tmp.path().join("out"), true).is_ok());
         let elsewhere = tempfile::tempdir().unwrap();
         assert!(check_destination(&backed, elsewhere.path(), false).is_ok());
+    }
+
+    fn resume_image() -> (Vec<u8>, [(u64, u64, &'static str); 4]) {
+        let img: Vec<u8> = (0..256usize << 10).map(|i| (i * 7 % 251) as u8).collect();
+        let hits = [
+            (4096, 20_000, "a.jpg"),
+            (32_768, 150_000, "b.jpg"),
+            (196_608, 30_000, "c.jpg"),
+            (229_376, 10_000, "a.jpg"),
+        ];
+        (img, hits)
+    }
+
+    fn sha_hex(data: &[u8]) -> String {
+        hex(&Sha256::digest(data))
+    }
+
+    /// Every listed file exists, hashes to its manifest entry and equals the source.
+    fn assert_parity(out: &Path, report: &ExportReport, img: &[u8], hits: &[(u64, u64, &str)]) {
+        let manifest = std::fs::read_to_string(out.join(MANIFEST_NAME)).unwrap();
+        assert_eq!(manifest.lines().count(), report.files.len());
+        for f in &report.files {
+            let data = std::fs::read(out.join(&f.path)).unwrap();
+            assert_eq!(sha_hex(&data), f.sha256, "{}", f.path);
+            assert!(manifest.contains(&format!("{}  {}", f.sha256, f.path)));
+            assert_eq!(data.len() as u64, f.size);
+            let found = hits
+                .iter()
+                .any(|&(o, sz, _)| sz == f.size && img[o as usize..(o + sz) as usize] == data[..]);
+            assert!(found, "{} does not match the source", f.path);
+        }
+    }
+
+    #[test]
+    fn resume_skips_verified_files_and_rewrites_damaged_ones() {
+        let (img, hits) = resume_image();
+        let (ctx, ids) = carved_ctx(img.clone(), &hits);
+        assert_eq!(ids.len(), 4);
+        let out = tempfile::tempdir().unwrap();
+        let opts = ExportOptions {
+            allow_same_device: true,
+            set_times: false,
+            write_manifest: true,
+            ..ExportOptions::default()
+        };
+        let first = export_entries(&ctx, &ids, out.path(), &opts, &mut |_| {}).unwrap();
+        assert_eq!(first.files_recovered, 4);
+        assert_eq!(first.resumed, 0);
+        let names: HashSet<&str> = first.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            names,
+            HashSet::from(["a.jpg", "a (1).jpg", "b.jpg", "c.jpg"])
+        );
+
+        // Simulate an interrupted / damaged destination.
+        let b = out.path().join("b.jpg");
+        let full_b = std::fs::read(&b).unwrap();
+        std::fs::write(&b, &full_b[..1000]).unwrap(); // truncated
+        let c = out.path().join("c.jpg");
+        let mut bad_c = std::fs::read(&c).unwrap();
+        bad_c[15_000] ^= 0xFF; // same size, one flipped byte
+        std::fs::write(c, bad_c).unwrap();
+        std::fs::remove_file(out.path().join("a (1).jpg")).unwrap(); // never written
+
+        let resume = ExportOptions {
+            resume: true,
+            ..opts.clone()
+        };
+        let second = export_entries(&ctx, &ids, out.path(), &resume, &mut |_| {}).unwrap();
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert!(second.skipped.is_empty(), "{:?}", second.skipped);
+        assert_eq!(second.resumed, 1, "only a.jpg was intact");
+        assert_eq!(second.files_recovered, 3);
+        assert_eq!(second.files.len(), 4);
+        let names: HashSet<&str> = second.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            names,
+            HashSet::from(["a.jpg", "a (1).jpg", "b.jpg", "c.jpg"])
+        );
+        assert_eq!(std::fs::read(&b).unwrap(), full_b);
+        // The manifest and report were replaced, not duplicated; no temporary files.
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 6);
+        assert_parity(out.path(), &second, &img, &hits);
+        // The same hashes as the uninterrupted run.
+        for f in &second.files {
+            let orig = first.files.iter().find(|o| o.path == f.path).unwrap();
+            assert_eq!(orig.sha256, f.sha256);
+        }
+
+        // A third run finds everything verified and writes nothing.
+        let third = export_entries(&ctx, &ids, out.path(), &resume, &mut |_| {}).unwrap();
+        assert_eq!(third.resumed, 4);
+        assert_eq!(third.files_recovered, 0);
+        assert_eq!(third.bytes_written, 0);
+        assert_parity(out.path(), &third, &img, &hits);
+    }
+
+    #[test]
+    fn resume_without_a_manifest_samples_content_and_keeps_foreign_files() {
+        let (img, hits) = resume_image();
+        let (ctx, ids) = carved_ctx(img.clone(), &hits);
+        let out = tempfile::tempdir().unwrap();
+        let plain = ExportOptions {
+            allow_same_device: true,
+            set_times: false,
+            ..ExportOptions::default()
+        };
+        let first = export_entries(&ctx, &ids, out.path(), &plain, &mut |_| {}).unwrap();
+        assert_eq!(first.files_recovered, 4);
+        assert!(!out.path().join(MANIFEST_NAME).exists());
+
+        // A crash mid-write left a prefix of b.jpg; c.jpg is a file of the user's.
+        let b = out.path().join("b.jpg");
+        let full_b = std::fs::read(&b).unwrap();
+        std::fs::write(&b, &full_b[..1000]).unwrap();
+        let c = out.path().join("c.jpg");
+        std::fs::write(&c, b"the user's own c.jpg").unwrap();
+
+        let resume = ExportOptions {
+            resume: true,
+            write_manifest: true,
+            ..plain.clone()
+        };
+        let second = export_entries(&ctx, &ids, out.path(), &resume, &mut |_| {}).unwrap();
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        // a.jpg and "a (1).jpg" verified by size and content samples.
+        assert_eq!(second.resumed, 2);
+        assert_eq!(second.files_recovered, 2);
+        assert_eq!(std::fs::read(&b).unwrap(), full_b, "rewritten in place");
+        assert_eq!(std::fs::read(&c).unwrap(), b"the user's own c.jpg");
+        let names: HashSet<&str> = second.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            names,
+            HashSet::from(["a.jpg", "a (1).jpg", "b.jpg", "c (1).jpg"])
+        );
+        // Resumed files are hashed for the new manifest too: 100% parity.
+        assert!(second.files.iter().all(|f| f.sha256.len() == 64));
+        assert_parity(out.path(), &second, &img, &hits);
+    }
+
+    #[test]
+    fn resume_reads_sha256sums_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = "ab".repeat(32);
+        std::fs::write(
+            dir.path().join("SHA256SUMS.txt"),
+            format!("{h}  ./x/a.jpg\n{h} *b.jpg\nnot-a-hash  c.jpg\n"),
+        )
+        .unwrap();
+        let p = load_prior(dir.path());
+        assert_eq!(p.hashes.get("x/a.jpg"), Some(&h));
+        assert_eq!(p.hashes.get("b.jpg"), Some(&h));
+        assert_eq!(p.hashes.len(), 2);
     }
 
     #[test]
