@@ -185,7 +185,11 @@ pub fn search_raw(
     let start = opts.start_offset.min(dev_len);
     let end = opts.end_offset.unwrap_or(dev_len).clamp(start, dev_len);
     let chunk = opts.chunk_size.clamp(4096, 1 << 30).max(plen * 2);
-    let mut buf = vec![0u8; chunk + plen];
+    // Context is sliced from the resident chunk: the read covers this much
+    // past the chunk, and the tail of the previous chunk is kept.
+    let ctx_keep = opts.context_bytes.min(MAX_RESIDENT_CONTEXT);
+    let mut buf = vec![0u8; chunk + plen + ctx_keep];
+    let mut prev_tail: Vec<u8> = Vec::with_capacity(ctx_keep);
     let mut summary = SearchSummary::default();
     let stopped = || {
         opts.stop_flag
@@ -205,7 +209,7 @@ pub fn search_raw(
             break;
         }
         let chunk_end = pos.saturating_add(chunk as u64).min(end);
-        let want = (chunk_end - pos + plen as u64 - 1).min(end - pos) as usize;
+        let want = (chunk_end - pos + (plen - 1 + ctx_keep) as u64).min(end - pos) as usize;
         let (filled, bad) = read_tolerant(reader, pos, &mut buf[..want], chunk_end - pos);
         summary.unreadable_bytes += bad;
         let data = &buf[..filled];
@@ -228,7 +232,19 @@ pub fn search_raw(
             let ctx_end = (off + plen as u64)
                 .saturating_add(opts.context_bytes as u64)
                 .min(end);
-            let context = read_upto_vec(reader, ctx_start, (ctx_end - ctx_start) as usize);
+            let data_end = pos + data.len() as u64;
+            let tail_start = pos - prev_tail.len() as u64;
+            let context = if ctx_start >= tail_start && ctx_end <= data_end {
+                let mut c = Vec::with_capacity((ctx_end - ctx_start) as usize);
+                if ctx_start < pos {
+                    c.extend_from_slice(&prev_tail[(ctx_start - tail_start) as usize..]);
+                }
+                let from = ctx_start.max(pos) - pos;
+                c.extend_from_slice(&data[from as usize..(ctx_end - pos) as usize]);
+                c
+            } else {
+                read_upto_vec(reader, ctx_start, (ctx_end - ctx_start) as usize)
+            };
             on_hit(SearchHit {
                 offset: off,
                 length: plen,
@@ -247,33 +263,87 @@ pub fn search_raw(
                 return Ok(summary);
             }
         }
+        let main = ((chunk_end - pos) as usize).min(data.len());
+        prev_tail.clear();
+        prev_tail.extend_from_slice(&data[main.saturating_sub(ctx_keep)..main]);
         pos = chunk_end;
         summary.bytes_scanned = pos - start;
     }
     Ok(summary)
 }
 
+/// Most context bytes per side served from the resident chunk (larger
+/// requests read the context from the source).
+const MAX_RESIDENT_CONTEXT: usize = 64 << 10;
+/// Unreadable 4 KiB pieces in a row after which the rest of a failing span is
+/// zero-filled without further reads.
+const MAX_CONSECUTIVE_BAD: usize = 32;
+
+/// Progress of [`read_tolerant`].
+struct Tolerant {
+    filled: usize,
+    bad: u64,
+    consecutive_bad: usize,
+    eof: bool,
+}
+
 /// Reads a chunk, zero-filling unreadable 4 KiB pieces. Returns the bytes
 /// filled and the unreadable count within the first `main_len` bytes.
+///
+/// A failed read is split in halves recursively, so one bad sector costs
+/// about `2 * log2(len / 4 KiB)` reads instead of one read per 4 KiB piece.
 fn read_tolerant(reader: &dyn ReadAt, offset: u64, buf: &mut [u8], main_len: u64) -> (usize, u64) {
     if let Ok(n) = read_full_at(reader, offset, buf) {
         return (n, 0);
     }
-    let mut bad = 0u64;
-    let mut i = 0usize;
-    while i < buf.len() {
-        let n = (buf.len() - i).min(4096);
-        match read_full_at(reader, offset + i as u64, &mut buf[i..i + n]) {
-            Ok(got) if got < n => return (i + got, bad),
-            Ok(_) => {}
-            Err(_) => {
-                buf[i..i + n].fill(0);
-                bad += (n as u64).min(main_len.saturating_sub(i as u64));
-            }
-        }
-        i += n;
+    let mut st = Tolerant {
+        filled: 0,
+        bad: 0,
+        consecutive_bad: 0,
+        eof: false,
+    };
+    subdivide(reader, offset, 0, buf, main_len, true, &mut st);
+    (st.filled, st.bad)
+}
+
+fn subdivide(
+    reader: &dyn ReadAt,
+    base: u64,
+    rel: usize,
+    dst: &mut [u8],
+    main_len: u64,
+    already_failed: bool,
+    st: &mut Tolerant,
+) {
+    const PIECE: usize = 4096;
+    if dst.is_empty() || st.eof {
+        return;
     }
-    (buf.len(), bad)
+    let give_up = |dst: &mut [u8], st: &mut Tolerant| {
+        dst.fill(0);
+        st.bad += (dst.len() as u64).min(main_len.saturating_sub(rel as u64));
+        st.filled = st.filled.max(rel + dst.len());
+    };
+    if st.consecutive_bad >= MAX_CONSECUTIVE_BAD {
+        give_up(dst, st);
+        return;
+    }
+    if !already_failed && let Ok(got) = read_full_at(reader, base + rel as u64, dst) {
+        st.consecutive_bad = 0;
+        st.filled = st.filled.max(rel + got);
+        st.eof = got < dst.len();
+        return;
+    }
+    if dst.len() <= PIECE {
+        give_up(dst, st);
+        st.consecutive_bad += 1;
+        return;
+    }
+    let split = ((dst.len() / 2) / PIECE).max(1) * PIECE;
+    let (left, right) = dst.split_at_mut(split.min(dst.len() - 1));
+    let right_rel = rel + left.len();
+    subdivide(reader, base, rel, left, main_len, false, st);
+    subdivide(reader, base, right_rel, right, main_len, false, st);
 }
 
 /// A compiled pattern: one set of acceptable bytes per position, with an
@@ -706,5 +776,109 @@ mod tests {
         .unwrap();
         assert_eq!(hits, vec![100, 10000]);
         assert_eq!(s.unreadable_bytes, 4096);
+    }
+
+    /// Counts reads and fails those touching `bad`.
+    struct Counting {
+        data: Vec<u8>,
+        bad: Option<std::ops::Range<u64>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ReadAt for Counting {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let end = offset + buf.len() as u64;
+            if let Some(b) = &self.bad
+                && offset < b.end
+                && end > b.start
+            {
+                return Err(io::Error::other("bad sector"));
+            }
+            self.data.read_at(offset, buf)
+        }
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
+    #[test]
+    fn context_comes_from_the_resident_chunk() {
+        let chunk = 4096;
+        let mut data: Vec<u8> = (0..chunk * 6).map(|i| b'a' + (i % 26) as u8).collect();
+        // Hits near both edges of chunks, so their context spans chunks.
+        let needle = b"NEEDLE";
+        let spots = [
+            3usize,
+            chunk - 2,
+            chunk + 10,
+            2 * chunk - 30,
+            3 * chunk,
+            6 * chunk - 6,
+        ];
+        for &at in &spots {
+            data[at..at + needle.len()].copy_from_slice(needle);
+        }
+        let dev = Counting {
+            data: data.clone(),
+            bad: None,
+            reads: Default::default(),
+        };
+        for context_bytes in [0usize, 16, 40, 5000, 200_000] {
+            dev.reads.store(0, Ordering::Relaxed);
+            let opts = SearchOptions {
+                chunk_size: chunk,
+                context_bytes,
+                ..SearchOptions::default()
+            };
+            let mut hits = Vec::new();
+            search_raw(&dev, &SearchQuery::HexBytes(needle.to_vec()), &opts, |h| {
+                hits.push(h)
+            })
+            .unwrap();
+            assert_eq!(hits.len(), spots.len());
+            for h in &hits {
+                let s = h.offset.saturating_sub(context_bytes as u64) as usize;
+                let e = (h.offset as usize + needle.len() + context_bytes).min(data.len());
+                assert_eq!(h.context_offset, s as u64);
+                assert_eq!(
+                    h.context,
+                    &data[s..e],
+                    "context {context_bytes} at {}",
+                    h.offset
+                );
+                assert_eq!(h.matched(), needle);
+            }
+            let reads = dev.reads.load(Ordering::Relaxed);
+            if context_bytes <= chunk {
+                // One read per chunk: no per-hit reads (a context wider than a
+                // whole chunk is read from the source).
+                assert_eq!(reads, 6, "context {context_bytes}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_bad_sector_costs_few_reads() {
+        let len = 4 << 20;
+        let mut data = vec![0u8; len];
+        data[100..103].copy_from_slice(b"abc");
+        data[len - 50..len - 47].copy_from_slice(b"abc");
+        let dev = Counting {
+            data,
+            bad: Some(1_000_000..1_000_512),
+            reads: Default::default(),
+        };
+        let opts = SearchOptions {
+            chunk_size: len,
+            ..SearchOptions::default()
+        };
+        let mut hits = Vec::new();
+        let s = search_raw(&dev, &utf8("abc", false), &opts, |h| hits.push(h.offset)).unwrap();
+        assert_eq!(hits, vec![100, len as u64 - 50]);
+        assert_eq!(s.unreadable_bytes, 4096);
+        // Binary subdivision instead of 1024 piecewise 4 KiB reads.
+        let reads = dev.reads.load(Ordering::Relaxed);
+        assert!(reads < 50, "{reads} reads");
     }
 }

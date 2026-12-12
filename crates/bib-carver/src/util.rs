@@ -2,6 +2,9 @@
 //! modules (RAW previews, archive peeking, SQLite carving, video
 //! reassembly).
 
+use miniz_oxide::inflate::stream::{InflateState, inflate};
+use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
+
 use crate::reader::{ReadAt, read_best_effort};
 
 /// Reads exactly `len` bytes at `offset`, or `None` if the source is shorter
@@ -71,6 +74,56 @@ pub(crate) fn le64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(
         b.get(at..at.checked_add(8)?)?.try_into().ok()?,
     ))
+}
+
+/// Inflates the concatenation of `inputs`, calling `sink(offset, bytes)` for
+/// the output and stopping once more than `cap` bytes were produced. Returns
+/// `(stream_ended, bytes_out)`; `Err` on a corrupt stream.
+pub(crate) fn inflate_all<'a>(
+    format: DataFormat,
+    inputs: impl Iterator<Item = &'a [u8]>,
+    cap: u64,
+    mut sink: impl FnMut(u64, &[u8]),
+) -> Result<(bool, u64), ()> {
+    let mut state = InflateState::new_boxed(format);
+    let mut out = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    let mut step =
+        |input: &[u8], flush: MZFlush, total: &mut u64| -> Result<(usize, usize, bool), ()> {
+            let r = inflate(&mut state, input, &mut out, flush);
+            sink(*total, &out[..r.bytes_written]);
+            *total += r.bytes_written as u64;
+            match r.status {
+                Ok(MZStatus::StreamEnd) => Ok((r.bytes_consumed, r.bytes_written, true)),
+                Ok(_) | Err(MZError::Buf) => Ok((r.bytes_consumed, r.bytes_written, false)),
+                Err(_) => Err(()),
+            }
+        };
+    for mut input in inputs {
+        while !input.is_empty() {
+            let (used, wrote, end) = step(input, MZFlush::None, &mut total)?;
+            input = &input[used..];
+            if end {
+                return Ok((true, total));
+            }
+            if total > cap {
+                return Ok((false, total));
+            }
+            if used == 0 && wrote == 0 {
+                break;
+            }
+        }
+    }
+    // Drain pending output.
+    loop {
+        let (_, wrote, end) = step(&[], MZFlush::Finish, &mut total)?;
+        if end {
+            return Ok((true, total));
+        }
+        if wrote == 0 || total > cap {
+            return Ok((false, total));
+        }
+    }
 }
 
 /// Interns a string for the lifetime of the process, so dynamically defined

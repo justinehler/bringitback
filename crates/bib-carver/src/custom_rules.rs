@@ -184,6 +184,19 @@ impl CompiledRule {
     pub fn prefer_over_builtin(&self) -> bool {
         self.0.prefer
     }
+
+    /// Whether a candidate whose first `n` bytes are all zero could still
+    /// match the header (every concrete header byte inside those `n` bytes
+    /// is zero). When no enabled rule can, the scanner keeps skipping
+    /// zero-filled blocks with a single comparison.
+    pub(crate) fn may_match_zero_prefix(&self, n: usize) -> bool {
+        let off = usize::try_from(self.0.header_offset).unwrap_or(usize::MAX);
+        self.0
+            .header
+            .iter()
+            .enumerate()
+            .all(|(i, p)| off.saturating_add(i) >= n || p.is_none_or(|b| b == 0))
+    }
 }
 
 fn parse_header_pattern(s: &str) -> Result<Vec<Option<u8>>, String> {

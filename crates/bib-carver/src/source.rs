@@ -6,6 +6,7 @@
 //! otherwise from a reusable read-ahead window, so structural walks issue few
 //! system calls.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use memchr::memmem;
@@ -55,6 +56,9 @@ pub(crate) struct Src<'a> {
     stop: &'a AtomicBool,
     block_size: u64,
     search_budget: &'a AtomicU64,
+    /// Search budget this candidate consumed so far (see [`Src::refund_search_budget`]).
+    charged: Cell<u64>,
+    io_gate: Option<&'a AtomicBool>,
 }
 
 /// Parameters for [`Src::new`] that do not change per candidate.
@@ -67,6 +71,10 @@ pub(crate) struct SrcEnv<'a> {
     /// candidate, so open-ended searches (custom-rule footers) stay linear in the scan
     /// size however many headers match.
     pub search_budget: &'a AtomicU64,
+    /// Raised while a validator reads the device outside the scan chunk, so a
+    /// background prefetch of the next chunk can hold off instead of making a
+    /// spinning disk seek between the two.
+    pub io_gate: Option<&'a AtomicBool>,
 }
 
 /// Initial [`SrcEnv::search_budget`] of a run over `scan_len` bytes.
@@ -99,6 +107,8 @@ impl<'a> Src<'a> {
             stop: env.stop,
             block_size: env.block_size.max(1),
             search_budget: env.search_budget,
+            charged: Cell::new(0),
+            io_gate: env.io_gate,
         }
     }
 
@@ -188,6 +198,9 @@ impl<'a> Src<'a> {
         let size = need.clamp(min_refill, WINDOW_SIZE);
         let size = ((size as u64).div_ceil(align) * align).min(WINDOW_SIZE as u64);
         let size = size.min(self.dev_len.saturating_sub(base)) as usize;
+        if let Some(g) = self.io_gate {
+            g.store(true, Ordering::Release);
+        }
         let mut got = read_best_effort(self.reader, base, &mut self.win.buf[..size]);
         // A failed large read may hide readable data before a bad sector:
         // retry in small pieces up to the first failure.
@@ -202,6 +215,9 @@ impl<'a> Src<'a> {
             if g < n {
                 break;
             }
+        }
+        if let Some(g) = self.io_gate {
+            g.store(false, Ordering::Release);
         }
         self.win.base = base;
         self.win.len = got;
@@ -309,7 +325,10 @@ impl<'a> Src<'a> {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return take,
+                Ok(_) => {
+                    self.charged.set(self.charged.get() + take);
+                    return take;
+                }
                 Err(now) => left = now,
             }
         }
@@ -318,7 +337,19 @@ impl<'a> Src<'a> {
     /// Returns unspent bytes previously reserved with [`Src::take_budget`].
     pub(crate) fn return_budget(&self, unused: u64) {
         if unused > 0 {
+            self.charged.set(self.charged.get().saturating_sub(unused));
             self.search_budget.fetch_add(unused, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns everything this candidate drew from the search budget. The
+    /// scanner calls it for a validated hit whose extent it then skips: the
+    /// searched bytes lie inside that extent and are never searched again, so
+    /// the scan stays linear while false positives alone drain the budget.
+    pub(crate) fn refund_search_budget(&self) {
+        let charged = self.charged.replace(0);
+        if charged > 0 {
+            self.search_budget.fetch_add(charged, Ordering::Relaxed);
         }
     }
 
@@ -383,6 +414,7 @@ pub(crate) mod testing {
             stop: &stop,
             block_size: 4096,
             search_budget: &budget,
+            io_gate: None,
         };
         let mut win = Window::new();
         let cache = &data[..cache_len.min(data.len())];
@@ -421,6 +453,7 @@ pub(crate) mod testing {
                 stop: &stop,
                 block_size: 4096,
                 search_budget: budget,
+                io_gate: None,
             };
             let mut win = Window::new();
             let mut src = Src::new(&env, 0, u64::MAX, &[], 0, &mut win);
@@ -434,6 +467,33 @@ pub(crate) mod testing {
         assert_eq!(run(&budget), None);
         assert_eq!(budget.load(Ordering::Relaxed), 0);
         assert_eq!(run(&budget), None);
+    }
+
+    #[test]
+    fn validated_hits_refund_their_search() {
+        let mut data = vec![0u8; 100_000];
+        data[50_000..50_004].copy_from_slice(b"END!");
+        let stop = AtomicBool::new(false);
+        let budget = AtomicU64::new(80_000);
+        let env = SrcEnv {
+            reader: &data,
+            dev_len: data.len() as u64,
+            stop: &stop,
+            block_size: 4096,
+            search_budget: &budget,
+            io_gate: None,
+        };
+        let mut win = Window::new();
+        let mut src = Src::new(&env, 0, u64::MAX, &[], 0, &mut win);
+        assert_eq!(src.find_budgeted(0, 100_000, b"END!"), Some(50_000));
+        let granted = src.take_budget(1000);
+        src.return_budget(granted - 10);
+        assert_eq!(budget.load(Ordering::Relaxed), 80_000 - 50_004 - 10);
+        src.refund_search_budget();
+        assert_eq!(budget.load(Ordering::Relaxed), 80_000);
+        // A second refund has nothing left to return.
+        src.refund_search_budget();
+        assert_eq!(budget.load(Ordering::Relaxed), 80_000);
     }
 
     #[test]

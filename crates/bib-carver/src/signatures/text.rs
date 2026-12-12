@@ -54,22 +54,18 @@ impl Detector for Text {
     }
 
     fn detect(&self, head: &[u8], src: &mut Src<'_>) -> Option<Detection> {
+        // `probe` already checked the head; the walk below re-checks every
+        // byte (from the start) in a single UTF-8 pass, so only the cheap
+        // first-byte test is repeated here.
         let first = *head.first()?;
         if !(first.is_ascii_graphic() || first.is_ascii_whitespace() || first == 0xEF) {
             return None;
         }
-        if head.len() < MIN_TEXT_LEN as usize || !head.iter().all(|&b| is_text_byte(b)) {
-            return None;
-        }
-        // Reject heads that are not UTF-8 (allowing a sequence cut at the end).
-        if let Err(e) = std::str::from_utf8(head)
-            && (e.error_len().is_some() || e.valid_up_to() + 4 < head.len())
-        {
-            return None;
-        }
-
         let limit = src.limit();
         let mut pos = 0u64;
+        // The classification sniff is copied from the first view instead of
+        // being read again afterwards.
+        let mut sniff: Vec<u8> = Vec::new();
         let (end, terminated) = loop {
             if src.cancelled() {
                 return None;
@@ -77,6 +73,14 @@ impl Detector for Text {
             let v = src.view(pos, WINDOW_SIZE);
             if v.is_empty() {
                 break (pos, false);
+            }
+            // Views may overlap (a character split at a view edge is
+            // re-read), so append only the bytes past what is held.
+            let have = sniff.len() as u64;
+            if have < SNIFF_LEN as u64 && have >= pos && have < pos + v.len() as u64 {
+                let from = (have - pos) as usize;
+                let take = (SNIFF_LEN - sniff.len()).min(v.len() - from);
+                sniff.extend_from_slice(&v[from..from + take]);
             }
             let stop = v.iter().position(|&b| !is_text_byte(b)).unwrap_or(v.len());
             match std::str::from_utf8(&v[..stop]) {
@@ -92,7 +96,7 @@ impl Detector for Text {
         if end < MIN_TEXT_LEN {
             return None;
         }
-        let sniff = src.bytes(0, (end as usize).min(SNIFF_LEN))?;
+        sniff.truncate((end as usize).min(SNIFF_LEN));
         let format = classify(&sniff);
         if terminated && end < limit {
             Some(Detection {

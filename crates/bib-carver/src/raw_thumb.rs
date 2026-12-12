@@ -147,7 +147,7 @@ fn cr3_candidates(reader: &dyn ReadAt, head: &[u8; 16]) -> Option<Cands> {
                 if let Some(movie) = bmff::parse_movie(&moov) {
                     for t in &movie.tracks {
                         if let (Some(c), Some(sz)) = (t.chunks.first(), t.sample_sizes.first()) {
-                            cands.push((c.offset, u64::from(*sz)));
+                            cands.push((c.offset, u64::from(sz)));
                         }
                     }
                 }

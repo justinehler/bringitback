@@ -166,6 +166,10 @@ fn walk_inner(src: &mut Src<'_>, seen: &mut Seen) -> Result<u64, Stop> {
 /// Scans entropy-coded data starting at `pos` and returns the position of the
 /// `FF` byte of the next real marker. Stuffed bytes (`FF 00`), restart markers
 /// and fill bytes are skipped; any other `FF xx` pair is corruption.
+///
+/// Stuffed bytes are stepped over inside the current view, so a view is only
+/// requested once per window (or when an `FF` falls on its last byte), not
+/// once per `FF 00` pair.
 fn scan_entropy(src: &mut Src<'_>, mut pos: u64) -> Result<u64, Stop> {
     loop {
         if src.cancelled() {
@@ -175,17 +179,128 @@ fn scan_entropy(src: &mut Src<'_>, mut pos: u64) -> Result<u64, Stop> {
         if v.is_empty() {
             return Err(Stop::Truncated);
         }
-        let Some(i) = memchr::memchr(0xFF, v) else {
-            pos += v.len() as u64;
-            continue;
+        let len = v.len();
+        let mut i = 0usize;
+        // `Some(ff)`: an `FF` on the last byte of the view.
+        let edge = loop {
+            let Some(k) = memchr::memchr(0xFF, &v[i..]) else {
+                break None;
+            };
+            let ff = i + k;
+            let Some(&next) = v.get(ff + 1) else {
+                break Some(ff);
+            };
+            match next {
+                0x00 | 0xD0..=0xD7 => i = ff + 2,
+                0xFF => i = ff + 1,
+                0xC0..=0xCF | 0xD9..=0xDF | 0xE0..=0xEF | 0xFE => return Ok(pos + ff as u64),
+                _ => return Err(Stop::Corrupt(pos + ff as u64)),
+            }
         };
-        let ff = pos + i as u64;
-        let next = src.u8(ff + 1).ok_or(Stop::Truncated)?;
-        match next {
-            0x00 | 0xD0..=0xD7 => pos = ff + 2,
-            0xFF => pos = ff + 1,
-            0xC0..=0xCF | 0xD9..=0xDF | 0xE0..=0xEF | 0xFE => return Ok(ff),
-            _ => return Err(Stop::Corrupt(ff)),
+        match edge {
+            None => pos += len as u64,
+            Some(ff) => {
+                let ff = pos + ff as u64;
+                match src.u8(ff + 1).ok_or(Stop::Truncated)? {
+                    0x00 | 0xD0..=0xD7 => pos = ff + 2,
+                    0xFF => pos = ff + 1,
+                    0xC0..=0xCF | 0xD9..=0xDF | 0xE0..=0xEF | 0xFE => return Ok(ff),
+                    _ => return Err(Stop::Corrupt(ff)),
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::testing::with_src;
+
+    /// The former per-`FF` implementation, as a reference.
+    fn reference(src: &mut Src<'_>, mut pos: u64) -> Result<u64, Stop> {
+        loop {
+            let v = src.view(pos, WINDOW_SIZE);
+            if v.is_empty() {
+                return Err(Stop::Truncated);
+            }
+            let Some(i) = memchr::memchr(0xFF, v) else {
+                pos += v.len() as u64;
+                continue;
+            };
+            let ff = pos + i as u64;
+            let next = src.u8(ff + 1).ok_or(Stop::Truncated)?;
+            match next {
+                0x00 | 0xD0..=0xD7 => pos = ff + 2,
+                0xFF => pos = ff + 1,
+                0xC0..=0xCF | 0xD9..=0xDF | 0xE0..=0xEF | 0xFE => return Ok(ff),
+                _ => return Err(Stop::Corrupt(ff)),
+            }
+        }
+    }
+
+    fn outcome(r: Result<u64, Stop>) -> (u8, u64) {
+        match r {
+            Ok(p) => (0, p),
+            Err(Stop::Truncated) => (1, 0),
+            Err(Stop::Corrupt(p)) => (2, p),
+        }
+    }
+
+    #[test]
+    fn entropy_scan_matches_reference() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..40 {
+            // Dense stuffing (FF 00 every few bytes) across several windows,
+            // with an `FF` placed on window edges in some rounds.
+            let len = WINDOW_SIZE * 2 + (rnd() % 5000) as usize;
+            let mut d: Vec<u8> = (0..len).map(|_| (rnd() % 200) as u8).collect();
+            let mut i = 0;
+            while i + 1 < len {
+                if rnd() % 4 == 0 {
+                    d[i] = 0xFF;
+                    d[i + 1] = match rnd() % 20 {
+                        0 => 0xD3,
+                        1 => 0xFF,
+                        _ => 0x00,
+                    };
+                }
+                i += 2 + (rnd() % 6) as usize;
+            }
+            if round % 3 == 0 {
+                d[WINDOW_SIZE - 1] = 0xFF;
+                d[WINDOW_SIZE] = 0x00;
+            }
+            match round % 4 {
+                0 => {
+                    let at = len - 10;
+                    d[at] = 0xFF;
+                    d[at + 1] = 0xD9;
+                }
+                1 => {
+                    let at = WINDOW_SIZE + 77;
+                    d[at] = 0xFF;
+                    d[at + 1] = 0x42;
+                }
+                _ => {}
+            }
+            for cache in [0, 100_000] {
+                let new = with_src(&d, 0, u64::MAX, cache, |src| outcome(scan_entropy(src, 3)));
+                let old = with_src(&d, 0, u64::MAX, cache, |src| outcome(reference(src, 3)));
+                assert_eq!(new, old, "round {round} cache {cache}");
+            }
+        }
+        // An FF as the very last byte is a truncation.
+        let d = [1u8, 2, 0xFF];
+        assert_eq!(
+            with_src(&d, 0, u64::MAX, 0, |src| outcome(scan_entropy(src, 0))),
+            (1, 0)
+        );
     }
 }

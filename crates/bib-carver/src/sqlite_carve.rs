@@ -22,6 +22,7 @@
 //! column count and declared types, and de-duplicated against the live rows,
 //! so stale copies of rows that still exist are not reported as deleted.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use crate::reader::ReadAt;
@@ -146,6 +147,7 @@ pub fn carve_sqlite_deleted(
         max: max_records,
         truncated: false,
         pages_scanned: 0,
+        overflow_budget: Cell::new(MAX_OVERFLOW_PER_PAGE),
     };
     c.load_schema();
     c.index_live_rows();
@@ -172,7 +174,19 @@ pub fn carve_sqlite_deleted(
             c.carve_page(&page, pg, off, true, Mode::Historical);
         }
     }
-    for pg in 1..=c.file.page_count {
+    // Pages that exist: the database file's, then committed WAL pages past
+    // its end (never a range taken from a header field, which can claim
+    // billions of pages).
+    let mut wal_only: Vec<u32> = c
+        .file
+        .wal_latest
+        .keys()
+        .copied()
+        .filter(|&p| p > c.file.file_pages && p <= c.file.page_count)
+        .collect();
+    wal_only.sort_unstable();
+    let existing = (1..=c.file.file_pages.min(c.file.page_count)).chain(wal_only);
+    for pg in existing {
         if c.truncated {
             break;
         }
@@ -207,6 +221,8 @@ struct DbFile<'a> {
     usable: usize,
     enc: u8,
     page_count: u32,
+    /// Whole pages in the database file itself.
+    file_pages: u32,
     /// Latest committed WAL frame (data offset) per page.
     wal_latest: HashMap<u32, u64>,
     /// Every WAL frame: (page number, data offset).
@@ -223,11 +239,7 @@ impl<'a> DbFile<'a> {
         if &h[..16] != b"SQLite format 3\0" {
             return None;
         }
-        let page_size = match be16_at(&h, 16)? {
-            1 => 65536,
-            p if p.is_power_of_two() && p >= 512 => usize::from(p),
-            _ => return None,
-        };
+        let page_size = page_size_from_header(be16_at(&h, 16)?)?;
         let usable = page_size.checked_sub(usize::from(h[20]))?;
         if usable < 480 {
             return None;
@@ -246,6 +258,7 @@ impl<'a> DbFile<'a> {
             usable,
             enc,
             page_count: file_pages,
+            file_pages,
             wal_latest: HashMap::new(),
             wal_frames: Vec::new(),
         };
@@ -299,6 +312,10 @@ impl<'a> DbFile<'a> {
                 self.page_count = self.page_count.max(commit);
             }
         }
+        // A commit frame's database size is only a claim: no page past the
+        // file and the frames actually present can exist.
+        let wal_max = self.wal_frames.iter().map(|&(p, _)| p).max().unwrap_or(0);
+        self.page_count = self.page_count.min(self.file_pages.max(wal_max));
     }
 
     fn db_offset(&self, pg: u32) -> u64 {
@@ -329,7 +346,17 @@ impl<'a> DbFile<'a> {
 
 // ------------------------------------------------------------- records ---
 
-fn varint(b: &[u8], p: usize) -> Option<(u64, usize)> {
+/// Page size encoded at header offset 16 (1 means 65 536), if valid.
+pub(crate) fn page_size_from_header(raw: u16) -> Option<usize> {
+    match raw {
+        1 => Some(65_536),
+        p if p.is_power_of_two() && p >= 512 => Some(usize::from(p)),
+        _ => None,
+    }
+}
+
+/// Reads a SQLite varint at `p`; returns `(value, length in bytes)`.
+pub(crate) fn varint(b: &[u8], p: usize) -> Option<(u64, usize)> {
     let mut v = 0u64;
     for i in 0..9 {
         let byte = *b.get(p + i)?;
@@ -354,7 +381,9 @@ fn varint_len(v: u64) -> usize {
     }
 }
 
-fn serial_len(st: u64) -> Option<usize> {
+/// Length of a record value of serial type `st` (`None` for the reserved
+/// types 10 and 11).
+pub(crate) fn serial_len(st: u64) -> Option<usize> {
     Some(match st {
         0 | 8 | 9 => 0,
         1..=4 => st as usize,
@@ -415,6 +444,10 @@ fn decode_value(st: u64, b: &[u8], enc: u8) -> Option<SqliteValue> {
 
 /// Maximum columns accepted in a record.
 const MAX_COLUMNS: usize = 2000;
+/// Largest record payload reassembled from a cell and its overflow chain.
+const MAX_CELL_PAYLOAD: usize = 16 << 20;
+/// Overflow bytes read for all the cells of one page together.
+const MAX_OVERFLOW_PER_PAGE: u64 = 32 << 20;
 
 /// Parses a record header at `p` whose serial types are all present.
 /// Returns serial types and the offset just past the header.
@@ -709,6 +742,8 @@ struct Ctx<'a> {
     max: usize,
     truncated: bool,
     pages_scanned: u64,
+    /// Overflow bytes the cells of the current page may still read.
+    overflow_budget: Cell<u64>,
 }
 
 /// A candidate record recovered from a byte range.
@@ -758,7 +793,7 @@ impl Ctx<'_> {
         plen: usize,
         chain: &mut Vec<u32>,
     ) -> Option<(Vec<u8>, usize)> {
-        if plen > 1 << 30 {
+        if plen > MAX_CELL_PAYLOAD {
             return None;
         }
         let local = self.local_payload(plen);
@@ -769,13 +804,25 @@ impl Ctx<'_> {
         }
         let mut next = be32_at(page, local_end)?;
         let mut seen = HashSet::new();
+        // Each overflow page carries `usable - 4` bytes: a longer chain is
+        // corrupt (or cyclic through distinct page numbers).
+        let max_pages = (plen - local).div_ceil(self.file.usable - 4);
         while payload.len() < plen {
-            if next == 0 || next > self.file.page_count || !seen.insert(next) {
+            if next == 0
+                || next > self.file.page_count
+                || seen.len() >= max_pages
+                || !seen.insert(next)
+            {
                 return None;
             }
+            let take = (plen - payload.len()).min(self.file.usable - 4);
+            let left = self.overflow_budget.get();
+            if left < take as u64 {
+                return None;
+            }
+            self.overflow_budget.set(left - take as u64);
             chain.push(next);
             let ov = self.file.page(next)?.0;
-            let take = (plen - payload.len()).min(self.file.usable - 4);
             payload.extend_from_slice(ov.get(4..4 + take)?);
             next = be32_at(&ov, 0)?;
         }
@@ -941,6 +988,7 @@ impl Ctx<'_> {
             let Some((page, _, _)) = self.file.page(pg) else {
                 continue;
             };
+            self.overflow_budget.set(MAX_OVERFLOW_PER_PAGE);
             let hdr = if pg == 1 { 100 } else { 0 };
             let Some(&kind) = page.get(hdr) else {
                 continue;
@@ -1083,6 +1131,7 @@ impl Ctx<'_> {
             return;
         }
         self.pages_scanned += 1;
+        self.overflow_budget.set(MAX_OVERFLOW_PER_PAGE);
         let usable = self.file.usable.min(page.len());
         let hdr = if pg == 1 { 100 } else { 0 };
         let tables = self.candidate_tables(mode);
@@ -1598,5 +1647,106 @@ mod tests {
         let junk_wal = vec![0x37u8; 5000];
         let r = carve_sqlite_deleted(&db, Some(&junk_wal), 10);
         assert_eq!(r.page_size, 4096);
+    }
+
+    /// A database of `pages` 512-byte pages: page 1 an empty table leaf.
+    fn tiny_db(pages: usize) -> Vec<u8> {
+        let ps = 512usize;
+        let mut db = vec![0u8; ps * pages];
+        db[..16].copy_from_slice(b"SQLite format 3\0");
+        db[16..18].copy_from_slice(&512u16.to_be_bytes());
+        db[18] = 1;
+        db[19] = 1;
+        db[21] = 64;
+        db[22] = 32;
+        db[23] = 32;
+        db[28..32].copy_from_slice(&(pages as u32).to_be_bytes());
+        db[56..60].copy_from_slice(&1u32.to_be_bytes());
+        db[100] = 0x0D;
+        db[105..107].copy_from_slice(&512u16.to_be_bytes());
+        db
+    }
+
+    #[test]
+    fn hostile_wal_commit_sizes_stay_bounded() {
+        let db = tiny_db(2);
+        let mut wal = vec![0u8; 32];
+        wal[..4].copy_from_slice(&0x377f_0682u32.to_be_bytes());
+        wal[8..12].copy_from_slice(&512u32.to_be_bytes());
+        wal[16..24].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2]);
+        for pg in [u32::MAX, 3, 7] {
+            let mut fh = vec![0u8; 24];
+            fh[..4].copy_from_slice(&pg.to_be_bytes());
+            // Each commit claims the database now has 4 billion pages.
+            fh[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+            fh[8..16].copy_from_slice(&wal[16..24]);
+            wal.extend_from_slice(&fh);
+            let mut page = vec![0u8; 512];
+            page[0] = 0x0D;
+            wal.extend_from_slice(&page);
+        }
+        let t = std::time::Instant::now();
+        let r = carve_sqlite_deleted(&db, Some(&wal), 100);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(r.wal_frames, 3);
+        // Pages 1-2 from the file, then the three WAL pages.
+        assert!(r.pages_scanned <= 5, "{}", r.pages_scanned);
+        let mut w = Vec::new();
+        let f = DbFile::open(&db, Some(&wal), &mut w).unwrap();
+        assert_eq!(f.page_count, u32::MAX, "clamped to the highest WAL page");
+        assert_eq!(f.file_pages, 2);
+    }
+
+    fn ctx(file: DbFile<'_>) -> Ctx<'_> {
+        Ctx {
+            file,
+            tables: Vec::new(),
+            page_table: HashMap::new(),
+            index_roots: Vec::new(),
+            live_rows: HashMap::new(),
+            live_values: HashSet::new(),
+            seen: HashMap::new(),
+            out: Vec::new(),
+            max: 10,
+            truncated: false,
+            pages_scanned: 0,
+            overflow_budget: Cell::new(MAX_OVERFLOW_PER_PAGE),
+        }
+    }
+
+    #[test]
+    fn overflow_chains_are_bounded() {
+        // 2000-byte payload: 476 bytes local, then three 508-byte overflow pages.
+        let mut db = tiny_db(6);
+        let link = |db: &mut Vec<u8>, pg: usize, next: u32| {
+            db[(pg - 1) * 512..(pg - 1) * 512 + 4].copy_from_slice(&next.to_be_bytes());
+        };
+        let mut page = vec![0u8; 512];
+        page[476..480].copy_from_slice(&2u32.to_be_bytes());
+        let mut w = Vec::new();
+
+        // A proper chain 2 -> 3 -> 4.
+        link(&mut db, 2, 3);
+        link(&mut db, 3, 4);
+        link(&mut db, 4, 0);
+        let c = ctx(DbFile::open(&db, None, &mut w).unwrap());
+        let mut chain = Vec::new();
+        let (payload, end) = c.cell_payload(&page, 0, 2000, &mut chain).unwrap();
+        assert_eq!((payload.len(), end), (2000, 480));
+        assert_eq!(chain, vec![2, 3, 4]);
+
+        // A cycle 2 -> 3 -> 2 ends at once.
+        link(&mut db, 3, 2);
+        let c = ctx(DbFile::open(&db, None, &mut w).unwrap());
+        assert!(c.cell_payload(&page, 0, 2000, &mut Vec::new()).is_none());
+
+        // Absurd payload lengths are refused before any page is read.
+        assert!(c.cell_payload(&page, 0, 1 << 30, &mut Vec::new()).is_none());
+
+        // The per-page overflow budget caps the bytes all cells may pull in.
+        link(&mut db, 3, 4);
+        let c = ctx(DbFile::open(&db, None, &mut w).unwrap());
+        c.overflow_budget.set(1000);
+        assert!(c.cell_payload(&page, 0, 2000, &mut Vec::new()).is_none());
     }
 }

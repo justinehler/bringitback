@@ -20,8 +20,8 @@
 //! flagged or filtered with an [`ExtentIndex`].
 //!
 //! The *Pro Pack* modules build on the same [`ReadAt`] sources:
-//! [`raw_thumb`] (embedded RAW previews), [`archive_peek`] (ZIP/TAR
-//! listings), [`sqlite_carve`] (deleted SQLite rows, including `-wal`
+//! [`raw_thumb`] (embedded RAW previews), [`archive_peek`] (ZIP, TAR and
+//! gzip listings, and bounded ZIP member extraction), [`sqlite_carve`] (deleted SQLite rows, including `-wal`
 //! frames), [`search`] (raw text/hex search), [`custom_rules`] (user
 //! signatures plugged into [`CarveConfig::custom_rules`]),
 //! [`camera_video`] (reassembly of fragmented, interleaved camera videos),

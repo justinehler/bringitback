@@ -27,7 +27,7 @@ use std::io::{self, Write};
 
 use memchr::memmem;
 
-use crate::bmff;
+use crate::bmff::{self, bx as boxed, full, path};
 use crate::reader::{ReadAt, read_best_effort};
 use crate::util::{be16_at, be32_at, read_exact_vec};
 
@@ -575,29 +575,6 @@ struct ReferenceConfig {
     delta: u32,
     width: u32,
     height: u32,
-}
-
-/// Payload of the full box `typ` inside `data` and its children.
-fn path<'a>(data: &'a [u8], typs: &[&[u8; 4]]) -> Option<&'a [u8]> {
-    let mut cur = data;
-    for t in typs {
-        cur = bmff::child(cur, t)?;
-    }
-    Some(cur)
-}
-
-fn boxed(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(payload.len() + 8);
-    v.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
-    v.extend_from_slice(typ);
-    v.extend_from_slice(payload);
-    v
-}
-
-fn full(typ: &[u8; 4], version_flags: u32, body: &[u8]) -> Vec<u8> {
-    let mut p = version_flags.to_be_bytes().to_vec();
-    p.extend_from_slice(body);
-    boxed(typ, &p)
 }
 
 impl ReferenceConfig {

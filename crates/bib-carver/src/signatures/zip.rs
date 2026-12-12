@@ -21,6 +21,8 @@ const DATA_DESCRIPTOR: [u8; 4] = *b"PK\x07\x08";
 const DIGITAL_SIGNATURE: [u8; 4] = *b"PK\x05\x05";
 
 const MAX_NAMES: usize = 4096;
+/// Most local headers walked in one archive.
+const MAX_LOCAL_ENTRIES: u64 = 4 << 20;
 const MAX_NAME_LEN: usize = 1024;
 
 const ZIP: Format = Format::new(FileCategory::Archive, "zip", "application/zip");
@@ -240,25 +242,36 @@ fn walk_local(src: &mut Src<'_>, scan: &mut Scan) -> Option<LocalEnd> {
         entries += 1;
 
         let has_descriptor = flags & 0x0008 != 0;
-        if has_descriptor && csize == 0 {
+        let next = if has_descriptor && csize == 0 {
             match find_descriptor_end(src, data_start, zip64.is_some()) {
-                Some(end) => pos = end,
+                Some(end) => end,
                 None => return Some(LocalEnd::Stopped(if src.cancelled() { 0 } else { limit })),
             }
         } else {
-            pos = data_start + csize;
-            if has_descriptor {
+            // A crafted ZIP64 size can be anything up to `u64::MAX`: an
+            // overflowing end is a member running past the data.
+            let Some(mut end) = data_start.checked_add(csize) else {
+                return Some(LocalEnd::Stopped(limit));
+            };
+            if has_descriptor && end <= limit {
                 let body = if zip64.is_some() { 20 } else { 12 };
-                pos += if src.array::<4>(pos) == Some(DATA_DESCRIPTOR) {
+                end += if src.array::<4>(end) == Some(DATA_DESCRIPTOR) {
                     4 + body
                 } else {
                     body
                 };
             }
-        }
-        if pos > limit {
+            end
+        };
+        if next > limit {
             return Some(LocalEnd::Stopped(limit));
         }
+        // Every member advances the walk (the header alone is 30 bytes), so
+        // the loop is bounded by the data; refuse anything else outright.
+        if next <= pos || entries > MAX_LOCAL_ENTRIES {
+            return Some(LocalEnd::Stopped(pos));
+        }
+        pos = next;
     }
 }
 
@@ -520,5 +533,43 @@ mod tests {
             classify(&scan(&["Document.archive"], None)).category,
             FileCategory::Photo
         );
+    }
+
+    /// A local header whose ZIP64 compressed size makes `data_start + size`
+    /// wrap around (it used to loop forever in release builds).
+    fn zip64_wrapping(csize: u64) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&LOCAL);
+        d.extend_from_slice(&45u16.to_le_bytes());
+        d.extend_from_slice(&0u16.to_le_bytes());
+        d.extend_from_slice(&0u16.to_le_bytes());
+        d.extend_from_slice(&[0u8; 8]);
+        d.extend_from_slice(&u32::MAX.to_le_bytes());
+        d.extend_from_slice(&u32::MAX.to_le_bytes());
+        d.extend_from_slice(&5u16.to_le_bytes());
+        d.extend_from_slice(&20u16.to_le_bytes());
+        d.extend_from_slice(b"a.txt");
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&16u16.to_le_bytes());
+        d.extend_from_slice(&5u64.to_le_bytes());
+        d.extend_from_slice(&csize.to_le_bytes());
+        d.extend_from_slice(b"hello");
+        d.resize(8192, 0);
+        d
+    }
+
+    #[test]
+    fn zip64_size_overflow_terminates() {
+        use crate::source::testing::with_src;
+        // data_start is 55: these wrap to 0, to 14, and to just past the header.
+        for csize in [u64::MAX - 54, u64::MAX - 40, u64::MAX - 4, u64::MAX] {
+            let d = zip64_wrapping(csize);
+            let head = d[..64].to_vec();
+            let r = with_src(&d, 0, u64::MAX, 0, |src| Zip.detect(&head, src));
+            if let Some(hit) = r {
+                assert!(!hit.size_validated);
+                assert!(hit.size <= d.len() as u64);
+            }
+        }
     }
 }

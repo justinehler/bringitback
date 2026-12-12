@@ -11,20 +11,57 @@ pub(crate) struct BoxRef<'a> {
     pub payload: &'a [u8],
 }
 
+/// Why a box header at some position cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderError {
+    /// Fewer than 8 bytes (16 with a `largesize`) remain before `end`.
+    Short,
+    /// `size == 1` but the 64-bit `largesize` does not fit before `end`.
+    ShortLarge,
+    /// The declared size is smaller than the header.
+    TooSmall(u64),
+    /// The box extends past `end`.
+    Overrun,
+}
+
+/// Decodes the box header at `pos` of a parent spanning `d[..end]`:
+/// `(type, header_len, box_size)`. A size of 0 extends the box to `end`.
+pub(crate) fn header_at(
+    d: &[u8],
+    pos: usize,
+    end: usize,
+) -> Result<([u8; 4], usize, u64), HeaderError> {
+    let end = end.min(d.len());
+    if pos.checked_add(8).is_none_or(|h| h > end) {
+        return Err(HeaderError::Short);
+    }
+    let size32 = be32_at(d, pos).ok_or(HeaderError::Short)?;
+    let typ: [u8; 4] = d[pos + 4..pos + 8]
+        .try_into()
+        .map_err(|_| HeaderError::Short)?;
+    let (size, hdr) = match size32 {
+        0 => ((end - pos) as u64, 8usize),
+        1 => match be64_at(d, pos + 8) {
+            Some(l) if pos + 16 <= end => (l, 16usize),
+            _ => return Err(HeaderError::ShortLarge),
+        },
+        n => (u64::from(n), 8usize),
+    };
+    if size < hdr as u64 {
+        return Err(HeaderError::TooSmall(size));
+    }
+    if (pos as u64).saturating_add(size) > end as u64 {
+        return Err(HeaderError::Overrun);
+    }
+    Ok((typ, hdr, size))
+}
+
 /// Iterates the boxes of `data`; stops at the first malformed header.
 pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = BoxRef<'_>> {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
-        let size32 = be32_at(data, pos)?;
-        let typ: [u8; 4] = data.get(pos + 4..pos + 8)?.try_into().ok()?;
-        let (hdr, size) = match size32 {
-            0 => (8usize, data.len() - pos),
-            1 => (16usize, usize::try_from(be64_at(data, pos + 8)?).ok()?),
-            n => (8usize, n as usize),
-        };
-        if size < hdr || pos.checked_add(size)? > data.len() {
-            return None;
-        }
+        let (typ, hdr, size) = header_at(data, pos, data.len()).ok()?;
+        let size = size as usize;
         let b = BoxRef {
             typ,
             payload: &data[pos + hdr..pos + size],
@@ -34,9 +71,124 @@ pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = BoxRef<'_>> {
     })
 }
 
+/// A box located by [`walk_strict`], as offsets into the walked buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoxSpan {
+    pub typ: [u8; 4],
+    /// First byte of the box header.
+    pub start: usize,
+    /// First byte of the payload.
+    pub payload: usize,
+    /// One past the last byte of the box.
+    pub end: usize,
+}
+
+/// Why [`walk_strict`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkError {
+    /// More than the allowed number of boxes.
+    TooMany,
+    /// A box header at `at` is cut short by the end of the parent.
+    ShortHeader { at: usize },
+    /// A box type at `at` is not printable.
+    BadType { at: usize },
+    /// A `largesize` header at `at` is cut short.
+    ShortLarge { at: usize },
+    /// The box at `at` declares a size smaller than its header.
+    BadSize { at: usize, typ: [u8; 4], size: u64 },
+    /// The box at `at` runs past the end of its parent.
+    Overrun { at: usize, typ: [u8; 4] },
+}
+
+/// Whether `t` is a box type a validator accepts (printable ASCII or `©`).
+pub(crate) fn printable_type(t: &[u8; 4]) -> bool {
+    t.iter().all(|b| (0x20..0x7F).contains(b) || *b == 0xA9)
+}
+
+/// Strictly walks the boxes tiling `d[start..end]`, rejecting anything that
+/// does not tile the range exactly (used by deep payload validation).
+pub(crate) fn walk_strict(
+    d: &[u8],
+    start: usize,
+    end: usize,
+    max_boxes: usize,
+) -> Result<Vec<BoxSpan>, WalkError> {
+    let end = end.min(d.len());
+    let mut out = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        if out.len() >= max_boxes {
+            return Err(WalkError::TooMany);
+        }
+        if pos + 8 > end {
+            return Err(WalkError::ShortHeader { at: pos });
+        }
+        let typ: [u8; 4] = d[pos + 4..pos + 8].try_into().unwrap_or([0; 4]);
+        if !printable_type(&typ) {
+            return Err(WalkError::BadType { at: pos });
+        }
+        let (_, hdr, size) = match header_at(d, pos, end) {
+            Ok(h) => h,
+            Err(HeaderError::Short | HeaderError::ShortLarge) => {
+                return Err(WalkError::ShortLarge { at: pos });
+            }
+            Err(HeaderError::TooSmall(size)) => {
+                return Err(WalkError::BadSize { at: pos, typ, size });
+            }
+            Err(HeaderError::Overrun) => return Err(WalkError::Overrun { at: pos, typ }),
+        };
+        let box_end = pos + size as usize;
+        out.push(BoxSpan {
+            typ,
+            start: pos,
+            payload: pos + hdr,
+            end: box_end,
+        });
+        pos = box_end;
+    }
+    Ok(out)
+}
+
 /// Payload of the first child box of type `typ`.
 pub(crate) fn child<'a>(data: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(data).find(|b| &b.typ == typ).map(|b| b.payload)
+}
+
+/// Payload of the box reached by following `typs` (first match at each
+/// level) from the children of `data`.
+pub(crate) fn path<'a>(data: &'a [u8], typs: &[&[u8; 4]]) -> Option<&'a [u8]> {
+    let mut cur = data;
+    for t in typs {
+        cur = child(cur, t)?;
+    }
+    Some(cur)
+}
+
+/// Serialises a box (`largesize` form when the payload does not fit a 32-bit
+/// size).
+pub(crate) fn bx(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(payload.len() + 16);
+    match u32::try_from(payload.len() + 8) {
+        Ok(size) => v.extend_from_slice(&size.to_be_bytes()),
+        Err(_) => {
+            v.extend_from_slice(&1u32.to_be_bytes());
+            v.extend_from_slice(typ);
+            v.extend_from_slice(&(payload.len() as u64 + 16).to_be_bytes());
+            v.extend_from_slice(payload);
+            return v;
+        }
+    }
+    v.extend_from_slice(typ);
+    v.extend_from_slice(payload);
+    v
+}
+
+/// Serialises a full box (version and flags before `body`).
+pub(crate) fn full(typ: &[u8; 4], version_flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(body.len() + 4);
+    p.extend_from_slice(&version_flags.to_be_bytes());
+    p.extend_from_slice(body);
+    bx(typ, &p)
 }
 
 /// Whether a four-character code looks like a real box type.
@@ -80,9 +232,11 @@ impl Movie {
 
     /// One past the last byte referenced by any chunk.
     pub(crate) fn media_end(&self) -> u64 {
-        self.all_chunks()
+        self.tracks
             .iter()
-            .map(|(o, s)| o.saturating_add(*s))
+            .flat_map(|t| {
+                (0..t.chunks.len()).map(move |i| t.chunks[i].offset.saturating_add(t.chunk_size(i)))
+            })
             .max()
             .unwrap_or(0)
     }
@@ -96,6 +250,58 @@ pub(crate) struct Chunk {
     pub samples: u32,
 }
 
+/// A track's sample sizes: one size shared by every sample (`stsz` with a
+/// non-zero `sample_size`, typical of PCM audio with millions of samples) is
+/// kept compact instead of being expanded into a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SampleSizes {
+    /// `count` samples of `size` bytes each.
+    Uniform { size: u32, count: u32 },
+    /// One entry per sample.
+    Table(Vec<u32>),
+}
+
+impl Default for SampleSizes {
+    fn default() -> Self {
+        SampleSizes::Table(Vec::new())
+    }
+}
+
+impl SampleSizes {
+    /// Number of samples.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            SampleSizes::Uniform { count, .. } => *count as usize,
+            SampleSizes::Table(v) => v.len(),
+        }
+    }
+
+    /// Size of sample `i`.
+    pub(crate) fn get(&self, i: usize) -> Option<u32> {
+        match self {
+            SampleSizes::Uniform { size, count } => (i < *count as usize).then_some(*size),
+            SampleSizes::Table(v) => v.get(i).copied(),
+        }
+    }
+
+    /// Size of the first sample.
+    pub(crate) fn first(&self) -> Option<u32> {
+        self.get(0)
+    }
+
+    /// Total size of samples `start..end` (clamped to the sample count).
+    pub(crate) fn sum(&self, start: usize, end: usize) -> u64 {
+        let end = end.min(self.len());
+        if start >= end {
+            return 0;
+        }
+        match self {
+            SampleSizes::Uniform { size, .. } => u64::from(*size) * (end - start) as u64,
+            SampleSizes::Table(v) => v[start..end].iter().map(|x| u64::from(*x)).sum(),
+        }
+    }
+}
+
 /// One `trak`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Track {
@@ -107,7 +313,7 @@ pub(crate) struct Track {
     pub duration: u64,
     /// NAL length prefix size for `avc1`/`avc3`/`hvc1`/`hev1`.
     pub nal_length_size: Option<u8>,
-    pub sample_sizes: Vec<u32>,
+    pub sample_sizes: SampleSizes,
     pub chunks: Vec<Chunk>,
 }
 
@@ -115,24 +321,21 @@ impl Track {
     pub(crate) fn chunk_size(&self, i: usize) -> u64 {
         let c = &self.chunks[i];
         let s = c.first_sample as usize;
-        let e = s
-            .saturating_add(c.samples as usize)
-            .min(self.sample_sizes.len());
         self.sample_sizes
-            .get(s..e)
-            .unwrap_or(&[])
-            .iter()
-            .map(|x| u64::from(*x))
-            .sum()
+            .sum(s, s.saturating_add(c.samples as usize))
     }
 
-    /// `(file_offset, size)` of every sample, in decode order.
+    /// `(file_offset, size)` of every sample, in decode order (at most
+    /// [`MAX_EXPANDED_SAMPLES`]).
     pub(crate) fn samples(&self) -> Vec<(u64, u32)> {
-        let mut out = Vec::with_capacity(self.sample_sizes.len());
+        let mut out = Vec::with_capacity(self.sample_sizes.len().min(MAX_EXPANDED_SAMPLES));
         for c in &self.chunks {
             let mut off = c.offset;
             for k in 0..c.samples {
-                let Some(&sz) = self.sample_sizes.get((c.first_sample + k) as usize) else {
+                if out.len() >= MAX_EXPANDED_SAMPLES {
+                    return out;
+                }
+                let Some(sz) = self.sample_sizes.get(c.first_sample as usize + k as usize) else {
                     break;
                 };
                 out.push((off, sz));
@@ -145,6 +348,23 @@ impl Track {
 
 /// Upper bound on samples per track, to keep hostile tables bounded.
 const MAX_SAMPLES: usize = 20_000_000;
+/// Most `trak` boxes parsed per movie.
+pub(crate) const MAX_TRAKS: usize = 64;
+/// Movie-wide budget for materialised sample tables (sample-size entries,
+/// chunk offsets and chunk records, across every track), in bytes. A crafted
+/// few-KiB `moov` can declare billions of entries; only what fits this
+/// budget is ever allocated.
+pub(crate) const MAX_TABLE_BYTES: u64 = 32 << 20;
+/// Most samples [`Track::samples`] expands.
+pub(crate) const MAX_EXPANDED_SAMPLES: usize = 4_000_000;
+
+/// Reserves room for `want` entries of `entry_bytes` each from `budget`,
+/// returning how many entries fit.
+fn reserve(budget: &mut u64, want: usize, entry_bytes: u64) -> usize {
+    let fit = (*budget / entry_bytes.max(1)).min(want as u64) as usize;
+    *budget -= fit as u64 * entry_bytes;
+    fit
+}
 
 /// Parses the payload of a `moov` box.
 pub(crate) fn parse_movie(moov: &[u8]) -> Option<Movie> {
@@ -158,15 +378,16 @@ pub(crate) fn parse_movie(moov: &[u8]) -> Option<Movie> {
             movie.duration = u64::from(be32_at(mvhd, 16)?);
         }
     }
-    for trak in boxes(moov).filter(|b| &b.typ == b"trak") {
-        if let Some(t) = parse_track(trak.payload) {
+    let mut budget = MAX_TABLE_BYTES;
+    for trak in boxes(moov).filter(|b| &b.typ == b"trak").take(MAX_TRAKS) {
+        if let Some(t) = parse_track(trak.payload, &mut budget) {
             movie.tracks.push(t);
         }
     }
     (!movie.tracks.is_empty() || movie.timescale > 0).then_some(movie)
 }
 
-fn parse_track(trak: &[u8]) -> Option<Track> {
+fn parse_track(trak: &[u8], budget: &mut u64) -> Option<Track> {
     let mut t = Track::default();
     if let Some(tkhd) = child(trak, b"tkhd") {
         let base = if tkhd.first() == Some(&1) { 88 } else { 76 };
@@ -186,7 +407,7 @@ fn parse_track(trak: &[u8]) -> Option<Track> {
     if let Some(hdlr) = child(mdia, b"hdlr") {
         t.handler = hdlr.get(8..12)?.try_into().ok()?;
     }
-    let stbl = child(child(mdia, b"minf")?, b"stbl")?;
+    let stbl = path(mdia, &[b"minf", b"stbl"])?;
     if let Some(stsd) = child(stbl, b"stsd")
         && let Some(entry) = stsd.get(8..).and_then(|e| boxes(e).next())
     {
@@ -208,22 +429,37 @@ fn parse_track(trak: &[u8]) -> Option<Track> {
             }
         }
     }
-    // Sample sizes.
+    // Sample sizes. A shared size stays compact whatever the count; explicit
+    // tables are bounded by what the box holds and by the movie budget.
     if let Some(stsz) = child(stbl, b"stsz") {
         let fixed = be32_at(stsz, 4)?;
-        let count = (be32_at(stsz, 8)? as usize).min(MAX_SAMPLES);
+        let count = be32_at(stsz, 8)?;
         if fixed != 0 {
-            t.sample_sizes = vec![fixed; count];
+            t.sample_sizes = SampleSizes::Uniform {
+                size: fixed,
+                count: count.min(MAX_SAMPLES as u32),
+            };
         } else {
-            let n = count.min(stsz.len().saturating_sub(12) / 4);
-            t.sample_sizes = (0..n).filter_map(|i| be32_at(stsz, 12 + i * 4)).collect();
+            let n = (count as usize)
+                .min(MAX_SAMPLES)
+                .min(stsz.len().saturating_sub(12) / 4);
+            let n = reserve(budget, n, 4);
+            t.sample_sizes =
+                SampleSizes::Table((0..n).filter_map(|i| be32_at(stsz, 12 + i * 4)).collect());
         }
     } else if let Some(stz2) = child(stbl, b"stz2") {
         let field = *stz2.get(7)?;
         let count = (be32_at(stz2, 8)? as usize).min(MAX_SAMPLES);
         let body = stz2.get(12..).unwrap_or(&[]);
-        t.sample_sizes = match field {
-            4 => (0..count.min(body.len() * 2))
+        let available = match field {
+            4 => body.len() * 2,
+            8 => body.len(),
+            16 => body.len() / 2,
+            _ => 0,
+        };
+        let n = reserve(budget, count.min(available), 4);
+        t.sample_sizes = SampleSizes::Table(match field {
+            4 => (0..n)
                 .map(|i| {
                     u32::from(if i % 2 == 0 {
                         body[i / 2] >> 4
@@ -232,21 +468,23 @@ fn parse_track(trak: &[u8]) -> Option<Track> {
                     })
                 })
                 .collect(),
-            8 => body.iter().take(count).map(|b| u32::from(*b)).collect(),
-            16 => (0..count.min(body.len() / 2))
+            8 => body.iter().take(n).map(|b| u32::from(*b)).collect(),
+            16 => (0..n)
                 .filter_map(|i| be16_at(body, i * 2).map(u32::from))
                 .collect(),
             _ => Vec::new(),
-        };
+        });
     }
-    // Chunk offsets.
+    // Chunk offsets (each also becomes a 16-byte chunk record).
     let offsets: Vec<u64> = if let Some(stco) = child(stbl, b"stco") {
         let n = (be32_at(stco, 4)? as usize).min(stco.len().saturating_sub(8) / 4);
+        let n = reserve(budget, n, 8 + 16);
         (0..n)
             .filter_map(|i| be32_at(stco, 8 + i * 4).map(u64::from))
             .collect()
     } else if let Some(co64) = child(stbl, b"co64") {
         let n = (be32_at(co64, 4)? as usize).min(co64.len().saturating_sub(8) / 8);
+        let n = reserve(budget, n, 8 + 16);
         (0..n).filter_map(|i| be64_at(co64, 8 + i * 8)).collect()
     } else {
         Vec::new()
@@ -255,6 +493,7 @@ fn parse_track(trak: &[u8]) -> Option<Track> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     if let Some(stsc) = child(stbl, b"stsc") {
         let n = (be32_at(stsc, 4)? as usize).min(stsc.len().saturating_sub(8) / 12);
+        let n = reserve(budget, n, 8);
         for i in 0..n {
             let first = be32_at(stsc, 8 + i * 12)?;
             let per = be32_at(stsc, 12 + i * 12)?;
@@ -270,6 +509,7 @@ fn parse_track(trak: &[u8]) -> Option<Track> {
     let total_samples = t.sample_sizes.len() as u64;
     let mut next_sample = 0u64;
     let mut run = 0usize;
+    t.chunks.reserve(offsets.len());
     for (i, &off) in offsets.iter().enumerate() {
         let chunk_no = i as u32 + 1;
         while run + 1 < runs.len() && runs[run + 1].0 <= chunk_no {
@@ -294,19 +534,7 @@ fn parse_track(trak: &[u8]) -> Option<Track> {
 pub(crate) mod build {
     //! Box builders shared by unit tests.
 
-    pub(crate) fn bx(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let mut v = Vec::with_capacity(payload.len() + 8);
-        v.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
-        v.extend_from_slice(typ);
-        v.extend_from_slice(payload);
-        v
-    }
-
-    pub(crate) fn full(typ: &[u8; 4], version_flags: u32, body: &[u8]) -> Vec<u8> {
-        let mut p = version_flags.to_be_bytes().to_vec();
-        p.extend_from_slice(body);
-        bx(typ, &p)
-    }
+    pub(crate) use super::{bx, full};
 
     pub(crate) fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
         parts.concat()
@@ -329,5 +557,133 @@ mod tests {
         assert_eq!(boxes(&[0, 0, 0, 1, b'a', b'b', b'c', b'd']).count(), 0);
         assert!(plausible_fourcc(b"moov"));
         assert!(!plausible_fourcc(&[0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn strict_walk_reports_each_failure() {
+        let data = cat(&[bx(b"free", &[0; 4]), bx(b"mdat", &[1; 8])]);
+        let spans = walk_strict(&data, 0, data.len(), 10).unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            (spans[1].start, spans[1].payload, spans[1].end),
+            (12, 20, 28)
+        );
+        assert_eq!(
+            walk_strict(&data, 0, data.len() - 1, 10),
+            Err(WalkError::Overrun {
+                at: 12,
+                typ: *b"mdat"
+            })
+        );
+        assert_eq!(
+            walk_strict(&data, 0, data.len(), 1),
+            Err(WalkError::TooMany)
+        );
+        assert_eq!(
+            walk_strict(&data, 0, 15, 10),
+            Err(WalkError::ShortHeader { at: 12 })
+        );
+        let mut bad = data.clone();
+        bad[16] = 0x01;
+        assert_eq!(
+            walk_strict(&bad, 0, bad.len(), 10),
+            Err(WalkError::BadType { at: 12 })
+        );
+        let large = bx(b"free", &[]);
+        let mut l = large.clone();
+        l[..4].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(
+            walk_strict(&l, 0, l.len(), 10),
+            Err(WalkError::ShortLarge { at: 0 })
+        );
+        let mut tiny = large;
+        tiny[..4].copy_from_slice(&4u32.to_be_bytes());
+        assert_eq!(
+            walk_strict(&tiny, 0, tiny.len(), 10),
+            Err(WalkError::BadSize {
+                at: 0,
+                typ: *b"free",
+                size: 4
+            })
+        );
+    }
+
+    /// A `trak` whose `stsz` declares `count` samples of `fixed` bytes and
+    /// whose `stco` holds one chunk.
+    fn bomb_trak(fixed: u32, count: u32) -> Vec<u8> {
+        let mut stsz = fixed.to_be_bytes().to_vec();
+        stsz.extend_from_slice(&count.to_be_bytes());
+        let stco = [1u32.to_be_bytes(), 64u32.to_be_bytes()].concat();
+        let stsc = [
+            1u32.to_be_bytes(),
+            1u32.to_be_bytes(),
+            count.to_be_bytes(),
+            1u32.to_be_bytes(),
+        ]
+        .concat();
+        let stbl = cat(&[
+            full(b"stsz", 0, &stsz),
+            full(b"stsc", 0, &stsc),
+            full(b"stco", 0, &stco),
+        ]);
+        let hdlr = [[0u8; 4], [0u8; 4], *b"soun"].concat();
+        let mdia = cat(&[full(b"hdlr", 0, &hdlr), bx(b"minf", &bx(b"stbl", &stbl))]);
+        bx(b"trak", &bx(b"mdia", &mdia))
+    }
+
+    #[test]
+    fn uniform_sample_size_bomb_stays_compact() {
+        // 100 traks of 20M fixed-size samples: ~8 GiB if expanded.
+        let mvhd = full(b"mvhd", 0, &[0u8; 96]);
+        let mut moov = mvhd;
+        for _ in 0..100 {
+            moov.extend(bomb_trak(1, 20_000_000));
+        }
+        assert!(moov.len() < 16 << 10);
+        let movie = parse_movie(&moov).unwrap();
+        assert_eq!(movie.tracks.len(), MAX_TRAKS);
+        let t = &movie.tracks[0];
+        assert!(matches!(
+            t.sample_sizes,
+            SampleSizes::Uniform {
+                size: 1,
+                count: 20_000_000
+            }
+        ));
+        assert_eq!(t.chunks.len(), 1);
+        assert_eq!(t.chunk_size(0), 20_000_000);
+        assert_eq!(movie.media_end(), 64 + 20_000_000);
+        assert_eq!(t.samples().len(), MAX_EXPANDED_SAMPLES);
+    }
+
+    #[test]
+    fn explicit_tables_share_one_budget() {
+        // Every track declares far more entries than it holds.
+        let mut stsz = 0u32.to_be_bytes().to_vec();
+        stsz.extend_from_slice(&u32::MAX.to_be_bytes());
+        stsz.extend(std::iter::repeat_n(7u8, 4 * 1000));
+        let stbl = full(b"stsz", 0, &stsz);
+        let trak = bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &stbl))));
+        let mut budget = 4 * 10;
+        let t = parse_track(&trak[8..], &mut budget).unwrap();
+        assert_eq!(t.sample_sizes.len(), 10);
+        assert_eq!(budget, 0);
+        let mut budget = MAX_TABLE_BYTES;
+        let t = parse_track(&trak[8..], &mut budget).unwrap();
+        assert_eq!(t.sample_sizes.len(), 1000);
+        assert_eq!(t.sample_sizes.get(3), Some(0x0707_0707));
+    }
+
+    #[test]
+    fn large_boxes_use_largesize() {
+        let b = bx(b"mdat", &[1, 2, 3]);
+        assert_eq!(&b[..8], &[0, 0, 0, 11, b'm', b'd', b'a', b't']);
+        assert_eq!(
+            path(
+                &cat(&[bx(b"moov", &bx(b"trak", b"x"))]),
+                &[b"moov", b"trak"]
+            ),
+            Some(&b"x"[..])
+        );
     }
 }

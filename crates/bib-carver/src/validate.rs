@@ -32,11 +32,13 @@
 
 use std::fmt;
 
-use miniz_oxide::inflate::stream::{InflateState, inflate};
-use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
+use miniz_oxide::DataFormat;
 
-use crate::crc::{crc32, crc32_update};
-use crate::util::{be16_at, be32_at, be64_at, le16_at, le32_at, le64_at};
+use crate::archive_peek::{ZipArchive, ZipError, ZipMember};
+use crate::bmff::{self, BoxSpan as Bx, WalkError};
+use crate::crc::crc32;
+use crate::sqlite_carve;
+use crate::util::{be16_at, be32_at, be64_at, inflate_all};
 
 /// Result of [`validate_payload`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -586,128 +588,46 @@ fn png(d: &[u8]) -> R {
     Ok(())
 }
 
-/// Inflates the concatenation of `inputs`, calling `sink(offset, bytes)` for
-/// the output and stopping once more than `cap` bytes were produced. Returns
-/// `(stream_ended, bytes_out)`; `Err` on a corrupt stream.
-fn inflate_all<'a>(
-    format: DataFormat,
-    inputs: impl Iterator<Item = &'a [u8]>,
-    cap: u64,
-    mut sink: impl FnMut(u64, &[u8]),
-) -> Result<(bool, u64), ()> {
-    let mut state = InflateState::new_boxed(format);
-    let mut out = vec![0u8; 64 * 1024];
-    let mut total = 0u64;
-    let mut step =
-        |input: &[u8], flush: MZFlush, total: &mut u64| -> Result<(usize, usize, bool), ()> {
-            let r = inflate(&mut state, input, &mut out, flush);
-            sink(*total, &out[..r.bytes_written]);
-            *total += r.bytes_written as u64;
-            match r.status {
-                Ok(MZStatus::StreamEnd) => Ok((r.bytes_consumed, r.bytes_written, true)),
-                Ok(_) | Err(MZError::Buf) => Ok((r.bytes_consumed, r.bytes_written, false)),
-                Err(_) => Err(()),
-            }
-        };
-    for mut input in inputs {
-        while !input.is_empty() {
-            let (used, wrote, end) = step(input, MZFlush::None, &mut total)?;
-            input = &input[used..];
-            if end {
-                return Ok((true, total));
-            }
-            if total > cap {
-                return Ok((false, total));
-            }
-            if used == 0 && wrote == 0 {
-                break;
-            }
-        }
-    }
-    // Drain pending output.
-    loop {
-        let (_, wrote, end) = step(&[], MZFlush::Finish, &mut total)?;
-        if end {
-            return Ok((true, total));
-        }
-        if wrote == 0 || total > cap {
-            return Ok((false, total));
-        }
-    }
-}
-
 // ---------------------------------------------------------------- ISOBMFF --
 
-struct Bx {
-    typ: [u8; 4],
-    payload: usize,
-    end: usize,
-}
-
-/// Boxes tiling `d[start..end]`. `top` reports truncation instead of
-/// corruption for a box that runs past the end.
+/// Boxes tiling `d[start..end]`, walked by [`bmff::walk_strict`]. `top`
+/// reports truncation instead of corruption for a box that runs past the end.
 fn boxes_in(d: &[u8], start: usize, end: usize, top: bool) -> R<Vec<Bx>> {
-    let mut out = Vec::new();
-    let mut pos = start;
-    while pos < end {
-        if out.len() >= 100_000 {
-            return corrupt("too many boxes");
-        }
-        if pos + 8 > end {
-            return if top {
+    bmff::walk_strict(d, start, end, 100_000).or_else(|e| match e {
+        WalkError::TooMany => corrupt("too many boxes"),
+        WalkError::ShortHeader { at } => {
+            if top {
                 truncated("data ends inside a box header")
             } else {
-                corrupt(format!("stray bytes at offset {pos}"))
-            };
+                corrupt(format!("stray bytes at offset {at}"))
+            }
         }
-        let size32 = be32_at(d, pos).unwrap_or(0);
-        let typ: [u8; 4] = d[pos + 4..pos + 8].try_into().unwrap_or([0; 4]);
-        if !typ.iter().all(|b| (0x20..0x7F).contains(b) || *b == 0xA9) {
-            return corrupt(format!("invalid box type at offset {pos}"));
+        WalkError::BadType { at } => corrupt(format!("invalid box type at offset {at}")),
+        WalkError::ShortLarge { at } => {
+            if top {
+                truncated("data ends inside a box header")
+            } else {
+                corrupt(format!("malformed box at offset {at}"))
+            }
         }
-        let (size, hdr) = match size32 {
-            0 => ((end - pos) as u64, 8usize),
-            1 => match be64_at(d, pos + 8) {
-                Some(l) if pos + 16 <= end => (l, 16usize),
-                _ => {
-                    return if top {
-                        truncated("data ends inside a box header")
-                    } else {
-                        corrupt(format!("malformed box at offset {pos}"))
-                    };
-                }
-            },
-            n => (u64::from(n), 8usize),
-        };
-        if size < hdr as u64 {
-            return corrupt(format!(
-                "{} box at offset {pos} has invalid size {size}",
-                fourcc(&typ)
-            ));
-        }
-        let box_end = (pos as u64).saturating_add(size);
-        if box_end > end as u64 {
-            return if top {
+        WalkError::BadSize { at, typ, size } => corrupt(format!(
+            "{} box at offset {at} has invalid size {size}",
+            fourcc(&typ)
+        )),
+        WalkError::Overrun { at, typ } => {
+            if top {
                 truncated(format!(
-                    "{} box at offset {pos} runs past the end of the data",
+                    "{} box at offset {at} runs past the end of the data",
                     fourcc(&typ)
                 ))
             } else {
                 corrupt(format!(
-                    "{} box at offset {pos} overruns its parent",
+                    "{} box at offset {at} overruns its parent",
                     fourcc(&typ)
                 ))
-            };
+            }
         }
-        let box_end = box_end as usize;
-        out.push(Bx {
-            typ,
-            payload: pos + hdr,
-            end: box_end,
-        });
-        pos = box_end;
-    }
-    Ok(out)
+    })
 }
 
 fn find<'a>(bs: &'a [Bx], typ: &[u8; 4]) -> Option<&'a Bx> {
@@ -1036,14 +956,11 @@ fn xref_table(d: &[u8], mut i: usize) -> R {
 /// Most member bytes decompressed to verify CRC-32s.
 const MAX_ZIP_INFLATE: u64 = 512 << 20;
 
-struct Member {
-    name: Vec<u8>,
-    method: u16,
-    flags: u16,
-    crc: u32,
-    csize: u64,
-    usize_: u64,
-    lho: u64,
+fn zip_fail(e: ZipError) -> Fail {
+    match e {
+        ZipError::Truncated(reason) => Fail::Truncated(reason),
+        other => Fail::Corrupt(other.to_string()),
+    }
 }
 
 fn zip(d: &[u8], package: Package) -> R {
@@ -1056,175 +973,17 @@ fn zip(d: &[u8], package: Package) -> R {
     {
         return corrupt("missing local file header signature");
     }
-    // EOCD: the last `PK\5\6` whose comment ends exactly at the data end.
-    let lo = d.len().saturating_sub(22 + 65_535);
-    let mut eocd = None;
-    let mut any = false;
-    let mut p = d.len() - 22;
-    loop {
-        if &d[p..p + 4] == b"PK\x05\x06" {
-            any = true;
-            let comment = usize::from(le16_at(d, p + 20).unwrap_or(0));
-            if p + 22 + comment == d.len() {
-                eocd = Some(p);
-                break;
-            }
-        }
-        if p == lo {
-            break;
-        }
-        p -= 1;
-    }
-    let Some(eocd) = eocd else {
-        return if any {
-            truncated("end of central directory comment runs past the data")
-        } else {
-            truncated("no end of central directory record (missing tail)")
-        };
-    };
-    let disk = le16_at(d, eocd + 4).unwrap_or(0);
-    let cd_disk = le16_at(d, eocd + 6).unwrap_or(0);
-    if disk != 0 || cd_disk != 0 {
-        return corrupt("multi-volume archives are not supported");
-    }
-    let mut entries = u64::from(le16_at(d, eocd + 10).unwrap_or(0));
-    let mut cd_size = u64::from(le32_at(d, eocd + 12).unwrap_or(0));
-    let mut cd_off = u64::from(le32_at(d, eocd + 16).unwrap_or(0));
-    let mut cd_limit = eocd as u64;
-    if (entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_off == 0xFFFF_FFFF)
-        && eocd >= 20
-        && &d[eocd - 20..eocd - 16] == b"PK\x06\x07"
-    {
-        let z = le64_at(d, eocd - 12).unwrap_or(u64::MAX);
-        let z = usize::try_from(z).unwrap_or(usize::MAX);
-        if d.get(z..z + 4) != Some(b"PK\x06\x06") {
-            return corrupt("ZIP64 end of central directory record is missing");
-        }
-        entries = le64_at(d, z + 32).unwrap_or(0);
-        cd_size = le64_at(d, z + 40).unwrap_or(0);
-        cd_off = le64_at(d, z + 48).unwrap_or(0);
-        cd_limit = z as u64;
-    }
-    if cd_off.saturating_add(cd_size) > cd_limit {
-        return corrupt("central directory lies outside the archive");
-    }
-    let mut members = Vec::new();
-    let mut pos = cd_off as usize;
-    let cd_end = (cd_off + cd_size) as usize;
-    for _ in 0..entries {
-        let h = need(d, pos, 46, "the central directory")?;
-        if &h[..4] != b"PK\x01\x02" {
-            return corrupt(format!("bad central directory entry at offset {pos}"));
-        }
-        let flags = le16_at(h, 8).unwrap_or(0);
-        let method = le16_at(h, 10).unwrap_or(0);
-        let crc = le32_at(h, 16).unwrap_or(0);
-        let mut csize = u64::from(le32_at(h, 20).unwrap_or(0));
-        let mut usize_ = u64::from(le32_at(h, 24).unwrap_or(0));
-        let n = usize::from(le16_at(h, 28).unwrap_or(0));
-        let x = usize::from(le16_at(h, 30).unwrap_or(0));
-        let c = usize::from(le16_at(h, 32).unwrap_or(0));
-        let mut lho = u64::from(le32_at(h, 42).unwrap_or(0));
-        let name = need(d, pos + 46, n, "a central directory name")?.to_vec();
-        let extra = need(d, pos + 46 + n, x, "a central directory extra field")?;
-        apply_zip64(extra, &mut usize_, &mut csize, &mut lho);
-        pos += 46 + n + x + c;
-        if pos > cd_end {
-            return corrupt("central directory entries overrun its size");
-        }
-        members.push(Member {
-            name,
-            method,
-            flags,
-            crc,
-            csize,
-            usize_,
-            lho,
-        });
-    }
-    if pos != cd_end {
-        return corrupt("central directory size does not match its entries");
-    }
+    let archive = ZipArchive::parse_strict(d).map_err(zip_fail)?;
     let mut budget = MAX_ZIP_INFLATE;
-    for m in &members {
-        let shown = String::from_utf8_lossy(&m.name).into_owned();
-        let lho = usize::try_from(m.lho).unwrap_or(usize::MAX);
-        if m.lho >= cd_off {
-            return corrupt(format!(
-                "local header of {shown} lies past the central directory"
-            ));
-        }
-        let lh = need(d, lho, 30, "a local header")?;
-        if &lh[..4] != b"PK\x03\x04" {
-            return corrupt(format!("local header of {shown} is missing (overwritten)"));
-        }
-        let ln = usize::from(le16_at(lh, 26).unwrap_or(0));
-        let lx = usize::from(le16_at(lh, 28).unwrap_or(0));
-        if need(d, lho + 30, ln, "a local file name")? != m.name.as_slice() {
-            return corrupt(format!("local header name differs for {shown}"));
-        }
-        let start = (lho + 30 + ln + lx) as u64;
-        let end = start.saturating_add(m.csize);
-        if end > cd_off {
-            return corrupt(format!("data of {shown} overruns the central directory"));
-        }
-        let data = &d[start as usize..end as usize];
-        if m.flags & 1 != 0 {
-            continue; // encrypted
-        }
-        match m.method {
-            0 => {
-                if m.csize != m.usize_ || crc32(data) != m.crc {
-                    return corrupt(format!("CRC mismatch in {shown}"));
-                }
-            }
-            8 if m.usize_ <= budget => {
-                budget -= m.usize_;
-                let mut crc = !0u32;
-                let res = inflate_all(
-                    DataFormat::Raw,
-                    std::iter::once(data),
-                    m.usize_,
-                    |_, chunk| crc = crc32_update(crc, chunk),
-                );
-                match res {
-                    Ok((true, n)) if n == m.usize_ && !crc == m.crc => {}
-                    _ => return corrupt(format!("{shown} does not decompress to its CRC")),
-                }
-            }
-            _ => {}
-        }
+    for m in &archive.members {
+        archive.verify(m, &mut budget).map_err(zip_fail)?;
     }
-    check_package(&members, package)
+    check_package(&archive.members, package)
 }
 
-fn apply_zip64(extra: &[u8], usize_: &mut u64, csize: &mut u64, lho: &mut u64) {
-    let mut i = 0;
-    while i + 4 <= extra.len() {
-        let id = le16_at(extra, i).unwrap_or(0);
-        let len = usize::from(le16_at(extra, i + 2).unwrap_or(0));
-        let Some(body) = extra.get(i + 4..i + 4 + len) else {
-            return;
-        };
-        if id == 1 {
-            let mut p = 0;
-            for v in [usize_, csize, lho] {
-                if *v == 0xFFFF_FFFF {
-                    if let Some(x) = le64_at(body, p) {
-                        *v = x;
-                    }
-                    p += 8;
-                }
-            }
-            return;
-        }
-        i += 4 + len;
-    }
-}
-
-fn check_package(members: &[Member], package: Package) -> R {
-    let has = |n: &str| members.iter().any(|m| m.name == n.as_bytes());
-    let prefix = |n: &str| members.iter().any(|m| m.name.starts_with(n.as_bytes()));
+fn check_package(members: &[ZipMember], package: Package) -> R {
+    let has = |n: &str| members.iter().any(|m| m.raw_name == n.as_bytes());
+    let prefix = |n: &str| members.iter().any(|m| m.raw_name.starts_with(n.as_bytes()));
     let require = |names: &[&str]| -> R {
         for n in names {
             if !has(n) {
@@ -1239,7 +998,7 @@ fn check_package(members: &[Member], package: Package) -> R {
         Package::Xlsx => require(&["[Content_Types].xml", "xl/workbook.xml"]),
         Package::Pptx => require(&["[Content_Types].xml", "ppt/presentation.xml"]),
         Package::Epub | Package::Odf => {
-            if members.first().is_none_or(|m| m.name != b"mimetype") {
+            if members.first().is_none_or(|m| m.raw_name != b"mimetype") {
                 return corrupt("first member is not mimetype");
             }
             if package == Package::Odf {
@@ -1264,20 +1023,8 @@ fn check_package(members: &[Member], package: Package) -> R {
 // ---------------------------------------------------------------- SQLite --
 
 /// Reads a SQLite varint at `i`; returns `(value, next)`.
-fn varint(b: &[u8], mut i: usize) -> Option<(u64, usize)> {
-    let mut v = 0u64;
-    for n in 0..9 {
-        let x = *b.get(i)?;
-        i += 1;
-        if n == 8 {
-            return Some(((v << 8) | u64::from(x), i));
-        }
-        v = (v << 7) | u64::from(x & 0x7F);
-        if x & 0x80 == 0 {
-            return Some((v, i));
-        }
-    }
-    None
+fn varint(b: &[u8], i: usize) -> Option<(u64, usize)> {
+    sqlite_carve::varint(b, i).map(|(v, n)| (v, i + n))
 }
 
 fn is_btree(t: u8) -> bool {
@@ -1291,10 +1038,8 @@ fn sqlite(d: &[u8]) -> R {
     if &d[..16] != b"SQLite format 3\0" {
         return corrupt("missing SQLite header string");
     }
-    let ps = match be16_at(d, 16).unwrap_or(0) {
-        1 => 65_536usize,
-        n if n >= 512 && n.is_power_of_two() => usize::from(n),
-        _ => return corrupt("invalid page size"),
+    let Some(ps) = sqlite_carve::page_size_from_header(be16_at(d, 16).unwrap_or(0)) else {
+        return corrupt("invalid page size");
     };
     if !(1..=2).contains(&d[18]) || !(1..=2).contains(&d[19]) {
         return corrupt("invalid file format version numbers");
@@ -1420,24 +1165,11 @@ fn schema_root(rec: &[u8]) -> Option<(String, u64)> {
     if types.len() < 4 {
         return None;
     }
-    let size = |t: u64| -> Option<usize> {
-        Some(match t {
-            0 | 8 | 9 => 0,
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            4 => 4,
-            5 => 6,
-            6 | 7 => 8,
-            t if t >= 12 => usize::try_from((t - 12) / 2).ok()?,
-            _ => return None,
-        })
-    };
     let mut at = hlen;
     let mut name = String::new();
     let mut root = 0u64;
     for (k, &t) in types.iter().enumerate().take(4) {
-        let n = size(t)?;
+        let n = sqlite_carve::serial_len(t)?;
         let v = rec.get(at..at.checked_add(n)?)?;
         match k {
             1 if t >= 13 && t % 2 == 1 => name = String::from_utf8_lossy(v).into_owned(),

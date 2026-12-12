@@ -91,10 +91,14 @@ impl ExtentIndex {
         self.ranges.get(i).copied().filter(|&(s, _)| s <= offset)
     }
 
-    /// Returns the first coalesced `(start, end)` extent with `end > offset`, if any.
-    pub fn next_range_from(&self, offset: u64) -> Option<(u64, u64)> {
+    /// A cursor answering [`ExtentIndex::containing_range`]-style queries for
+    /// non-decreasing offsets starting at `offset`, in amortised O(1) each.
+    pub(crate) fn cursor_at(&self, offset: u64) -> ExtentCursor<'_> {
         let i = self.ranges.partition_point(|&(_, e)| e <= offset);
-        self.ranges.get(i).copied()
+        ExtentCursor {
+            ranges: &self.ranges,
+            i,
+        }
     }
 
     /// Returns the first coalesced `(start, end)` extent starting before `limit` with
@@ -148,6 +152,45 @@ impl ExtentIndex {
 impl FromIterator<ExtentRange> for ExtentIndex {
     fn from_iter<I: IntoIterator<Item = ExtentRange>>(iter: I) -> Self {
         ExtentIndex::new(iter)
+    }
+}
+
+/// Monotonic cursor over an [`ExtentIndex`] (see [`ExtentIndex::cursor_at`]).
+///
+/// The scanner asks "is this position inside a skipped extent?" for every
+/// candidate block; walking an index forward instead of binary searching per
+/// block keeps that check constant-time on multi-terabyte scans.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtentCursor<'a> {
+    ranges: &'a [(u64, u64)],
+    i: usize,
+}
+
+impl ExtentCursor<'_> {
+    /// End of the extent containing `offset`, if any. Offsets passed to
+    /// successive calls must not decrease (a smaller one is answered
+    /// conservatively by re-searching).
+    #[inline]
+    pub(crate) fn containing_end(&mut self, offset: u64) -> Option<u64> {
+        if self.i > 0
+            && self
+                .ranges
+                .get(self.i - 1)
+                .is_some_and(|&(_, e)| e > offset)
+        {
+            // Moved backwards: fall back to a search.
+            self.i = self.ranges.partition_point(|&(_, e)| e <= offset);
+        }
+        while let Some(&(_, e)) = self.ranges.get(self.i) {
+            if e > offset {
+                break;
+            }
+            self.i += 1;
+        }
+        self.ranges
+            .get(self.i)
+            .filter(|&&(s, _)| s <= offset)
+            .map(|&(_, e)| e)
     }
 }
 
@@ -206,5 +249,28 @@ mod tests {
             assert_eq!(idx.overlap_bytes(o, l), brute);
             assert_eq!(idx.overlaps(o, l), brute > 0);
         }
+    }
+
+    #[test]
+    fn cursor_matches_containing_range() {
+        let idx = ExtentIndex::new([
+            ExtentRange::new(100, 50),
+            ExtentRange::new(400, 10),
+            ExtentRange::new(410, 5),
+            ExtentRange::new(1000, 1),
+        ]);
+        let mut cur = idx.cursor_at(0);
+        for off in 0..1200u64 {
+            assert_eq!(
+                cur.containing_end(off),
+                idx.containing_range(off).map(|(_, e)| e),
+                "{off}"
+            );
+        }
+        // Going backwards still answers correctly.
+        assert_eq!(cur.containing_end(120), Some(150));
+        let mut mid = idx.cursor_at(405);
+        assert_eq!(mid.containing_end(405), Some(415));
+        assert_eq!(ExtentIndex::default().cursor_at(5).containing_end(5), None);
     }
 }

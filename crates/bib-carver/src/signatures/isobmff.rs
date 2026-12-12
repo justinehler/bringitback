@@ -6,6 +6,7 @@
 //! second `ftyp`/`moov` begins (the next file), or the data runs out.
 
 use super::{Detection, Detector, Format, Lead, be32};
+use crate::bmff;
 use crate::source::Src;
 use crate::types::{Confidence, FileCategory, SignatureKind};
 
@@ -185,7 +186,20 @@ struct Walk {
     seen_moof: bool,
     truncated: bool,
     open_ended: bool,
+    /// The last `mdat` larger than [`MDAT_TRUST_LIMIT`]: `(payload, end)`.
+    big_mdat: Option<(u64, u64)>,
+    /// Another top-level box was parsed after `big_mdat`.
+    box_after_big_mdat: bool,
 }
+
+/// An `mdat` at least this large is only trusted (and the scanner allowed to
+/// skip past it) when the structure confirms its size: a valid top-level box
+/// follows it, or the movie's sample table reaches its end. A crafted header
+/// can otherwise declare a 64-bit size that hides hundreds of gigabytes of
+/// the disk from the scan.
+const MDAT_TRUST_LIMIT: u64 = 64 << 20;
+/// How far short of an unconfirmed big `mdat`'s end the sample data may stop.
+const MDAT_END_SLACK: u64 = 1 << 20;
 
 fn walk_boxes(src: &mut Src<'_>, has_ftyp: bool) -> Option<Walk> {
     let limit = src.limit();
@@ -241,7 +255,14 @@ fn walk_boxes(src: &mut Src<'_>, has_ftyp: bool) -> Option<Walk> {
             mark(&mut w, typ, pos, limit, header);
             break;
         }
+        if w.big_mdat.is_some() {
+            w.box_after_big_mdat = true;
+        }
         mark(&mut w, typ, pos, end, header);
+        if typ == b"mdat" && end - pos > MDAT_TRUST_LIMIT {
+            w.big_mdat = Some((pos + header, end));
+            w.box_after_big_mdat = false;
+        }
         w.boxes += 1;
         pos = end;
     }
@@ -300,12 +321,45 @@ fn walk(src: &mut Src<'_>, brand: Brand, has_ftyp: bool) -> Option<Detection> {
             None
         };
     }
+    if let Some((payload, end)) = w.big_mdat
+        && !w.box_after_big_mdat
+        && !sample_data_reaches(src, w.moov, payload, end)
+    {
+        // Plausible, but its size is unconfirmed: report it without letting
+        // the scanner skip what may be unrelated data.
+        return format.partial(w.end);
+    }
     let conf = if brand == Brand::Unknown {
         Confidence::Medium
     } else {
         Confidence::High
     };
     format.validated(w.end, conf)
+}
+
+/// Whether the movie's sample table (in the `moov` payload `[start, end)`)
+/// references data that ends within [`MDAT_END_SLACK`] of the end of the
+/// `mdat` whose payload spans `[payload, mdat_end)`.
+fn sample_data_reaches(
+    src: &mut Src<'_>,
+    moov: Option<(u64, u64)>,
+    payload: u64,
+    mdat_end: u64,
+) -> bool {
+    let Some((start, end)) = moov else {
+        return false;
+    };
+    if end - start > 16 << 20 {
+        return false;
+    }
+    let Some(body) = src.bytes(start, (end - start) as usize) else {
+        return false;
+    };
+    let Some(movie) = bmff::parse_movie(&body) else {
+        return false;
+    };
+    let media_end = movie.media_end();
+    media_end > payload && media_end <= mdat_end && mdat_end - media_end <= MDAT_END_SLACK
 }
 
 /// Lists `(type, payload_start, end)` of the child boxes in `[start, end)`.
@@ -441,5 +495,130 @@ mod tests {
         // Truncated inside mdat.
         let cut = detect(&v[..v.len() - 100]).unwrap();
         assert!(!cut.size_validated);
+    }
+
+    /// A huge, mostly zero device with data at a few offsets.
+    struct Sparse {
+        len: u64,
+        parts: Vec<(u64, Vec<u8>)>,
+    }
+
+    impl crate::reader::ReadAt for Sparse {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = (buf.len() as u64).min(self.len.saturating_sub(offset)) as usize;
+            let buf = &mut buf[..n];
+            buf.fill(0);
+            let end = offset + n as u64;
+            for (o, p) in &self.parts {
+                let (s, e) = ((*o).max(offset), (o + p.len() as u64).min(end));
+                if s < e {
+                    buf[(s - offset) as usize..(e - offset) as usize]
+                        .copy_from_slice(&p[(s - o) as usize..(e - o) as usize]);
+                }
+            }
+            Ok(n)
+        }
+
+        fn len(&self) -> u64 {
+            self.len
+        }
+    }
+
+    fn detect_sparse(dev: &Sparse) -> Option<Detection> {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let stop = AtomicBool::new(false);
+        let budget = AtomicU64::new(u64::MAX);
+        let env = crate::source::SrcEnv {
+            reader: dev,
+            dev_len: dev.len,
+            stop: &stop,
+            block_size: 4096,
+            search_budget: &budget,
+            io_gate: None,
+        };
+        let mut win = crate::source::Window::new();
+        let head = dev.parts[0].1[..64].to_vec();
+        let mut src = Src::new(&env, 0, u64::MAX, &[], 0, &mut win);
+        Isobmff.detect(&head, &mut src)
+    }
+
+    fn large_mdat_header(size: u64) -> Vec<u8> {
+        let mut v = 1u32.to_be_bytes().to_vec();
+        v.extend_from_slice(b"mdat");
+        v.extend_from_slice(&size.to_be_bytes());
+        v
+    }
+
+    /// A `moov` whose one track's samples (`count` × `size` bytes, one chunk
+    /// at `chunk_at`) end at `chunk_at + count * size`.
+    fn moov_with_samples(chunk_at: u32, size: u32, count: u32) -> Vec<u8> {
+        use crate::bmff::{bx as b, full};
+        let stsz = [size.to_be_bytes(), count.to_be_bytes()].concat();
+        let stsc = [1u32, 1, count, 1].map(u32::to_be_bytes).concat();
+        let stco = [1u32, chunk_at].map(u32::to_be_bytes).concat();
+        let stbl = [
+            full(b"stsz", 0, &stsz),
+            full(b"stsc", 0, &stsc),
+            full(b"stco", 0, &stco),
+        ]
+        .concat();
+        let mdia = b(b"mdia", &b(b"minf", &b(b"stbl", &stbl)));
+        let mut moov = full(b"mvhd", 0, &[0u8; 96]);
+        moov.extend(b(b"trak", &mdia));
+        b(b"moov", &moov)
+    }
+
+    #[test]
+    fn huge_mdat_needs_structural_confirmation() {
+        const GIB: u64 = 1 << 30;
+        let mut head = ftyp(b"mp42", &[b"mp42", b"isom"]);
+        head.extend(bx(b"moov", &[0u8; 200]));
+        let mdat_at = head.len() as u64;
+        head.extend(large_mdat_header(100 * GIB));
+        // Nothing confirms a 100 GiB mdat: reported, but not size-validated
+        // (so the scanner does not skip 100 GiB of the disk).
+        let dev = Sparse {
+            len: 200 * GIB,
+            parts: vec![(0, head.clone())],
+        };
+        let d = detect_sparse(&dev).unwrap();
+        assert!(!d.size_validated);
+        assert_eq!(d.size, mdat_at + 100 * GIB);
+
+        // A valid box right after it confirms the chain.
+        let dev = Sparse {
+            len: 200 * GIB,
+            parts: vec![
+                (0, head.clone()),
+                (mdat_at + 100 * GIB, bx(b"free", &[0u8; 8])),
+            ],
+        };
+        let d = detect_sparse(&dev).unwrap();
+        assert!(d.size_validated);
+        assert_eq!(d.size, mdat_at + 100 * GIB + 16);
+
+        // So does a sample table that reaches its end (fast-start layout).
+        let mut fast = ftyp(b"mp42", &[b"mp42", b"isom"]);
+        let moov_len = moov_with_samples(0, 1, 1).len() as u64;
+        let payload = fast.len() as u64 + moov_len + 16;
+        let samples = (200 << 20) / 1000;
+        fast.extend(moov_with_samples(payload as u32, 1000, samples));
+        fast.extend(large_mdat_header(16 + u64::from(samples) * 1000));
+        let dev = Sparse {
+            len: GIB,
+            parts: vec![(0, fast.clone())],
+        };
+        let d = detect_sparse(&dev).unwrap();
+        assert!(d.size_validated);
+        assert_eq!(d.size, payload + u64::from(samples) * 1000);
+        // ...but not one that stops far short of it.
+        let mut short = ftyp(b"mp42", &[b"mp42", b"isom"]);
+        short.extend(moov_with_samples(payload as u32, 1000, samples / 2));
+        short.extend(large_mdat_header(16 + u64::from(samples) * 1000));
+        let dev = Sparse {
+            len: GIB,
+            parts: vec![(0, short)],
+        };
+        assert!(!detect_sparse(&dev).unwrap().size_validated);
     }
 }
