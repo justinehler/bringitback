@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+bib-crypto.workspace = true
 bib-io.workspace = true
 bib-fs.workspace = true
 miniz_oxide.workspace = true

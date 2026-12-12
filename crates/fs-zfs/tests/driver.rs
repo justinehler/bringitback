@@ -19,7 +19,9 @@ use bib_fs::{
     ScanOptions, UnlockCredentials,
 };
 use bib_io::MemoryBlockDevice;
-use common::{build, phys, Fixture, Options, BASE_TIME, FINAL_TXG};
+use common::{
+    build, phys, Fixture, Options, BASE_TIME, FINAL_TXG, SECRET_PASSPHRASE, VAULT_KEY_HEX,
+};
 use fs_zfs::bytes::Endian;
 use fs_zfs::label::LABEL_SIZE;
 use fs_zfs::ZfsDriver;
@@ -554,42 +556,177 @@ fn big_endian_pool_reads_identically() {
     }
 }
 
-#[test]
-fn native_encryption_is_reported_honestly() {
-    let f = build(Options {
+fn encrypted_fixture(endian: Endian) -> Fixture {
+    build(Options {
+        endian,
         encrypted_dataset: true,
         ..Options::default()
-    });
+    })
+}
+
+fn password(p: &str) -> UnlockCredentials {
+    UnlockCredentials {
+        password: Some(p.into()),
+        recovery_key: None,
+    }
+}
+
+fn recovery_key(k: &str) -> UnlockCredentials {
+    UnlockCredentials {
+        password: None,
+        recovery_key: Some(k.into()),
+    }
+}
+
+fn unlocked(fs: &dyn MountedFs) -> Vec<String> {
+    fs.info().details["unlocked_datasets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn native_encryption_locks_until_unlocked() {
+    let f = encrypted_fixture(Endian::Little);
     let dev = device(f.image.clone());
     let p = ZfsDriver.probe(dev.as_ref()).unwrap();
     assert!(p.encrypted);
-    let mut fs = ZfsDriver.open(dev).unwrap();
+    let mut fs = ZfsDriver.open(Arc::clone(&dev)).unwrap();
     let info = fs.info();
     assert!(info.encrypted);
     let ei = info.encryption_info.clone().unwrap();
     assert!(ei.scheme.contains("aes-256-gcm"), "{}", ei.scheme);
     assert!(ei.unlockable_with_password);
-    assert_eq!(info.details["encryption_unlock_supported"], false);
-    let creds = UnlockCredentials {
-        password: Some("hunter2".into()),
-        recovery_key: None,
-    };
-    assert!(matches!(fs.unlock(&creds), Err(BibFsError::Unsupported(_))));
+    assert!(ei.unlockable_with_recovery_key);
+    assert_eq!(info.details["encryption_unlock_supported"], true);
+    assert_eq!(
+        info.details["encrypted_datasets"],
+        serde_json::json!(["tank/secret", "tank/vault"])
+    );
+    assert!(unlocked(fs.as_ref()).is_empty());
+
+    // Locked: the datasets are empty, locked directories.
     let s = scan(fs.as_ref(), &mode(ScanMode::DeepMetadata)).unwrap();
     let m = by_path(&s.entries);
-    let secret = m["/tank/secret"];
-    assert_eq!(secret.kind, EntryKind::Directory);
-    assert_eq!(secret.fs_meta["encrypted"], true);
-    assert!(!s
-        .entries
-        .iter()
-        .any(|e| e.path.starts_with("/tank/secret/")));
+    for ds in ["/tank/secret", "/tank/vault"] {
+        assert_eq!(m[ds].kind, EntryKind::Directory);
+        assert_eq!(m[ds].fs_meta["encrypted"], true);
+        assert_eq!(m[ds].fs_meta["locked"], true, "{ds}");
+        let inside = format!("{ds}/");
+        assert!(!s.entries.iter().any(|e| e.path.starts_with(&inside)));
+    }
     assert!(s.warnings.iter().any(|w| w.contains("native encryption")));
-    // Unencrypted datasets are unaffected.
     assert_eq!(
         &read_all(fs.as_ref(), m["/tank/docs/readme.txt"]),
         &f.live["/tank/docs/readme.txt"]
     );
+
+    // Wrong credentials are rejected and unlock nothing.
+    assert!(matches!(
+        fs.unlock(&password("hunter2")),
+        Err(BibFsError::BadCredentials)
+    ));
+    assert!(matches!(
+        fs.unlock(&recovery_key(&"ff".repeat(32))),
+        Err(BibFsError::BadCredentials)
+    ));
+    assert!(unlocked(fs.as_ref()).is_empty());
+
+    // The passphrase unlocks tank/secret (aes-256-gcm) only.
+    fs.unlock(&password(SECRET_PASSPHRASE)).unwrap();
+    assert_eq!(unlocked(fs.as_ref()), vec!["tank/secret"]);
+    let s = scan(fs.as_ref(), &mode(ScanMode::DeepMetadata)).unwrap();
+    let m = by_path(&s.entries);
+    assert_eq!(m["/tank/secret"].fs_meta["locked"], false);
+    assert_eq!(m["/tank/vault"].fs_meta["locked"], true);
+    assert_eq!(m["/tank/secret/plans"].kind, EntryKind::Directory);
+    for (path, content) in f
+        .encrypted
+        .iter()
+        .filter(|(p, _)| p.starts_with("/tank/secret/"))
+    {
+        let e = m[path.as_str()];
+        assert!(!e.deleted, "{path}");
+        assert_eq!(e.health, RecoveryHealth::Intact, "{path}");
+        assert_eq!(&read_all(fs.as_ref(), e), content, "{path}");
+    }
+    assert!(!s.entries.iter().any(|e| e.path.starts_with("/tank/vault/")));
+    let hidden = m["/tank/secret/hidden.txt"].clone();
+
+    // A fresh mount refuses to read it until it is unlocked too.
+    let locked = ZfsDriver.open(Arc::clone(&dev)).unwrap();
+    let mut buf = [0u8; 16];
+    assert!(matches!(
+        locked.read_entry_at(&hidden, 0, &mut buf),
+        Err(BibFsError::Locked(_))
+    ));
+
+    // The raw wrapping key (keyformat=raw, as 64 hex digits) unlocks tank/vault
+    // (aes-128-ccm).
+    fs.unlock(&recovery_key(VAULT_KEY_HEX)).unwrap();
+    assert_eq!(unlocked(fs.as_ref()), vec!["tank/secret", "tank/vault"]);
+    // Everything is unlocked now: further unlocks are no-ops.
+    fs.unlock(&password("hunter2")).unwrap();
+    let s = scan(fs.as_ref(), &mode(ScanMode::DeepMetadata)).unwrap();
+    let m = by_path(&s.entries);
+    for (path, content) in &f.encrypted {
+        assert_eq!(&read_all(fs.as_ref(), m[path.as_str()]), content, "{path}");
+    }
+    for (path, content) in &f.live {
+        assert_eq!(&read_all(fs.as_ref(), m[path.as_str()]), content, "{path}");
+    }
+    assert!(
+        !s.warnings.iter().any(|w| w.contains("checksum")),
+        "{:?}",
+        s.warnings
+    );
+}
+
+#[test]
+fn raw_key_as_password_and_big_endian_encrypted_pools() {
+    let f = encrypted_fixture(Endian::Big);
+    let mut fs = open(f.image.clone());
+    // keyformat=raw takes the key as the password too (here as hex).
+    fs.unlock(&password(VAULT_KEY_HEX)).unwrap();
+    assert_eq!(unlocked(fs.as_ref()), vec!["tank/vault"]);
+    fs.unlock(&password(SECRET_PASSPHRASE)).unwrap();
+    let s = scan(fs.as_ref(), &mode(ScanMode::FastOnly)).unwrap();
+    let m = by_path(&s.entries);
+    for (path, content) in &f.encrypted {
+        assert_eq!(&read_all(fs.as_ref(), m[path.as_str()]), content, "{path}");
+    }
+}
+
+#[test]
+fn encrypted_data_never_reaches_the_disk_in_the_clear_and_tampering_fails_reads() {
+    let f = encrypted_fixture(Endian::Little);
+    let plain = &f.encrypted["/tank/secret/hidden.txt"];
+    assert!(
+        !f.image.windows(64).any(|w| w == &plain[..64]),
+        "plaintext on disk"
+    );
+    let mut fs = open(f.image.clone());
+    fs.unlock(&password(SECRET_PASSPHRASE)).unwrap();
+    let s = scan(fs.as_ref(), &mode(ScanMode::FastOnly)).unwrap();
+    let hidden = by_path(&s.entries)["/tank/secret/hidden.txt"].clone();
+    assert_eq!(&read_all(fs.as_ref(), &hidden), plain);
+    // Flip one bit in every (single-copy) data block of tank/secret.
+    let mut img = f.image.clone();
+    let mut n = 0;
+    for (off, len, tag) in &f.allocs {
+        if matches!(tag, common::Tag::Data(dir, _, _) if *dir == common::mos::SECRET_DIR) {
+            let at = (fs_zfs::blkptr::VDEV_LABEL_START + off + len / 2) as usize;
+            img[at] ^= 0x01;
+            n += 1;
+        }
+    }
+    assert!(n >= 2, "{n}");
+    let mut fs = open(img);
+    fs.unlock(&password(SECRET_PASSPHRASE)).unwrap();
+    let mut buf = vec![0u8; 4096];
+    assert!(fs.read_entry_at(&hidden, 0, &mut buf).is_err());
 }
 
 #[test]

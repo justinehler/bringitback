@@ -17,6 +17,8 @@
 //!   dnodes and object sets, and the verified block reader.
 //! - [`zap`], [`sa`], [`dsl`], [`zpl`]: MicroZAP / FatZAP, system attributes and legacy
 //!   znodes, the MOS / DSL (datasets, snapshots, encryption) and the ZPL namespace.
+//! - [`crypt`]: ZFS native encryption (passphrase / raw / hex keys, wrapped master
+//!   keys, HKDF block keys, AES-GCM / AES-CCM data and dnode blocks).
 //! - [`spacemap`]: allocation state from metaslab and log space maps.
 //! - [`driver`]: the [`bib_fs`] driver ([`ZfsDriver`]) with `txg` uberblock
 //!   time-travel, snapshot diffs and orphan / dnode sweeps.
@@ -44,6 +46,7 @@ pub mod blkptr;
 pub mod bytes;
 pub mod checksum;
 pub mod compress;
+pub mod crypt;
 pub mod dnode;
 pub mod driver;
 pub mod dsl;

@@ -152,11 +152,18 @@ fn inode_node(
             .compressed
             .iter()
             .map(|x| {
-                json!({
+                let mut v = json!({
                     "logical": x.logical, "len": x.len, "phys": x.phys, "csize": x.csize,
                     "usize": x.usize, "skip": x.skip, "codec": x.codec,
                     "codec_name": crate::values::compression::name(x.codec),
-                })
+                });
+                if let (Some(c), Some(o)) = (x.crypt, v.as_object_mut()) {
+                    o.insert("nonce".into(), json!(c.nonce));
+                    o.insert("csum_type".into(), json!(c.csum_type));
+                    o.insert("csum_lo".into(), json!(c.csum.0));
+                    o.insert("csum_hi".into(), json!(c.csum.1));
+                }
+                v
             })
             .collect();
         node.meta.insert("compressed".into(), json!(list));

@@ -330,6 +330,10 @@ pub enum Entry {
         csum_type: u8,
         /// Compression type.
         compression: u8,
+        /// Encryption nonce offset (sectors; `crc64` / `crc128` only).
+        nonce: u32,
+        /// Stored checksum (`lo`, `hi`).
+        csum: (u64, u64),
     },
     /// Stripe pointer, rebalance options and other entries without data.
     Other,
@@ -391,6 +395,8 @@ pub fn extent_entries(v: &[u8]) -> Vec<Entry> {
                     offset: bits(w, 16, 23) as u32,
                     csum_type: bits(w, 24, 28) as u8,
                     compression: bits(w, 28, 32) as u8,
+                    nonce: 0,
+                    csum: (bits(w, 32, 64), 0),
                 },
                 8,
             ),
@@ -401,6 +407,8 @@ pub fn extent_entries(v: &[u8]) -> Vec<Entry> {
                     offset: bits(w, 21, 30) as u32,
                     csum_type: bits(w, 40, 44) as u8,
                     compression: bits(w, 44, 48) as u8,
+                    nonce: bits(w, 30, 40) as u32,
+                    csum: (le64(v, o + 8), bits(w, 48, 64)),
                 },
                 16,
             ),
@@ -411,6 +419,8 @@ pub fn extent_entries(v: &[u8]) -> Vec<Entry> {
                     offset: bits(w, 30, 43) as u32,
                     csum_type: bits(w, 56, 60) as u8,
                     compression: bits(w, 60, 64) as u8,
+                    nonce: bits(w, 43, 56) as u32,
+                    csum: (le64(v, o + 8), le64(v, o + 16)),
                 },
                 24,
             ),
@@ -496,9 +506,41 @@ mod tests {
                 usize: 8,
                 offset: 2,
                 csum_type: 5,
-                compression: 3
+                compression: 3,
+                nonce: 0,
+                csum: (0, 0),
             }
         );
+        // crc64 / crc128 carry a nonce and a wider checksum.
+        let crc64: u64 =
+            4 | ((16u64 - 1) << 3) | ((16u64 - 1) << 12) | (7 << 30) | (3 << 40) | (0xBEEF << 48);
+        let mut v = crc64.to_le_bytes().to_vec();
+        v.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        let crc128: u64 = 8 | ((32u64 - 1) << 4) | ((32u64 - 1) << 17) | (99 << 43) | (4 << 56);
+        v.extend_from_slice(&crc128.to_le_bytes());
+        v.extend_from_slice(&1u64.to_le_bytes());
+        v.extend_from_slice(&2u64.to_le_bytes());
+        let e = extent_entries(&v);
+        assert!(matches!(
+            e[0],
+            Entry::Crc {
+                csize: 16,
+                nonce: 7,
+                csum_type: 3,
+                csum: (0x1122_3344_5566_7788, 0xBEEF),
+                ..
+            }
+        ));
+        assert!(matches!(
+            e[1],
+            Entry::Crc {
+                usize: 32,
+                nonce: 99,
+                csum_type: 4,
+                csum: (1, 2),
+                ..
+            }
+        ));
         assert!(matches!(
             e[1],
             Entry::Ptr {

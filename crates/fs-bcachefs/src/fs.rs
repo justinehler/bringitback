@@ -8,6 +8,9 @@
 //!   keys (e.g. an inode before its whiteout) are kept as *shadowed* keys for recovery.
 //! * Snapshots: of the keys at one `(inode, offset)` the one in the main subvolume's
 //!   snapshot or its closest ancestor wins.
+//! * Encrypted volumes open locked (the journal and btree nodes are ciphertext) unless
+//!   the superblock keeps the master key in the clear; [`BcachefsFs::unlock`] derives
+//!   the key from the passphrase and re-reads the journal and roots.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -16,6 +19,7 @@ use bib_fs::{BibFsError, BlockBitmap, BlockDevice, ExtentRun};
 
 use crate::bkey::{parse_unpacked, ty, Bkey, Bpos, BKEY_U64S};
 use crate::bytes::{read_vec, u8_at};
+use crate::crypt::{self, Key};
 use crate::journal::{read_journal, Jset};
 use crate::node::{id, parse_node, Node};
 use crate::sb::{find_superblock, JsetEntry, Superblock, JSET_BTREE_KEYS, JSET_BTREE_ROOT};
@@ -237,6 +241,7 @@ pub struct BcachefsFs {
     jsets: Vec<Jset>,
     replay_from: Option<u64>,
     problems: Vec<String>,
+    key: Option<Arc<Key>>,
 }
 
 impl BcachefsFs {
@@ -245,6 +250,34 @@ impl BcachefsFs {
         let sb = find_superblock(dev.as_ref())
             .ok_or_else(|| BibFsError::NotFound("no bcachefs superblock".into()))?;
         let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
+        // Encryption switched off keeps the master key in the clear.
+        let key = sb
+            .crypt
+            .as_ref()
+            .and_then(crypt::plaintext_key)
+            .map(Arc::new);
+        Self::assemble(dev, sb, key)
+    }
+
+    /// Unlocks an encrypted volume with its passphrase (a no-op when not locked).
+    pub fn unlock(&mut self, passphrase: &str) -> Result<(), BibFsError> {
+        if !self.locked() {
+            return Ok(());
+        }
+        let c = self
+            .sb
+            .crypt
+            .ok_or_else(|| BibFsError::Corrupt("no crypt field".into()))?;
+        let key = crypt::unlock(&c, &self.sb.uuid, passphrase)?;
+        *self = Self::assemble(Arc::clone(&self.dev), self.sb.clone(), Some(Arc::new(key)))?;
+        Ok(())
+    }
+
+    fn assemble(
+        dev: Arc<dyn BlockDevice>,
+        sb: Superblock,
+        key: Option<Arc<Key>>,
+    ) -> Result<Self, BibFsError> {
         let block = sb.block_bytes();
         let node_bytes = sb.btree_node_sectors().saturating_mul(512);
         let bucket_bytes = sb.bucket_sectors().saturating_mul(512);
@@ -269,10 +302,20 @@ impl BcachefsFs {
                 sb.nr_devices, sb.dev_idx
             ));
         }
-        let (jsets, bad) = read_journal(dev.as_ref(), &sb, bucket_bytes, block);
-        if bad > 0 {
-            problems.push(format!("{bad} journal entr(ies) failed their checksum"));
+        let journal = read_journal(dev.as_ref(), &sb, bucket_bytes, block, key.as_deref());
+        if journal.bad > 0 {
+            problems.push(format!(
+                "{} journal entr(ies) failed their checksum",
+                journal.bad
+            ));
         }
+        if journal.locked > 0 {
+            problems.push(format!(
+                "{} encrypted journal entr(ies) need the passphrase",
+                journal.locked
+            ));
+        }
+        let jsets = journal.jsets;
         let mut fs = Self {
             dev,
             sb,
@@ -283,6 +326,7 @@ impl BcachefsFs {
             jsets,
             replay_from: None,
             problems,
+            key,
         };
         fs.find_roots();
         Ok(fs)
@@ -388,10 +432,26 @@ impl BcachefsFs {
         self.sb.crypt.is_some()
     }
 
+    /// Whether the volume is encrypted and its key is not loaded.
+    pub fn locked(&self) -> bool {
+        self.encrypted() && self.key.is_none()
+    }
+
+    /// The master key of an unlocked encrypted volume.
+    pub fn key(&self) -> Option<&Key> {
+        self.key.as_deref()
+    }
+
     /// Reads and parses the node at byte `off`.
     pub fn read_node(&self, off: u64) -> Option<Node> {
         let b = read_vec(self.dev(), off, self.node_bytes as usize, MAX_NODE_BYTES)?;
-        parse_node(b, off, self.sb.bset_magic(), self.block as usize)
+        parse_node(
+            b,
+            off,
+            self.sb.bset_magic(),
+            self.block as usize,
+            self.key.as_deref(),
+        )
     }
 
     fn pick_ptr(&self, ptrs: &[(u8, u64)]) -> Option<u64> {
@@ -652,6 +712,7 @@ impl BcachefsFs {
             "btree_roots": self.roots.keys().map(|&b| id::name(b)).collect::<Vec<_>>(),
             "metadata_checksum": sb.meta_csum_type(),
             "encrypted": sb.crypt.is_some(),
+            "locked": self.locked(),
             "time_precision_ns": sb.time_precision,
         })
     }
@@ -687,6 +748,19 @@ pub struct Compressed {
     pub skip: u64,
     /// Codec.
     pub codec: u8,
+    /// Encryption of the stored bytes (ChaCha20/Poly1305 extents).
+    pub crypt: Option<ExtentCrypt>,
+}
+
+/// Nonce and MAC of an encrypted extent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtentCrypt {
+    /// `extent_nonce` of the whole stored extent.
+    pub nonce: crypt::Nonce,
+    /// Checksum type (`chacha20_poly1305_*`).
+    pub csum_type: u8,
+    /// Stored MAC (`lo`, `hi`).
+    pub csum: (u64, u64),
 }
 
 impl BcachefsFs {
@@ -700,6 +774,7 @@ impl BcachefsFs {
                 ty::INLINE_DATA => c.inline.push((start, r.v.clone())),
                 ty::EXTENT => {
                     let mut crc: Option<(u32, u32, u32, u8)> = None;
+                    let mut enc: Option<ExtentCrypt> = None;
                     let mut done = false;
                     let mut other_dev = false;
                     for e in extent_entries(&r.v) {
@@ -709,8 +784,26 @@ impl BcachefsFs {
                                 usize: u,
                                 offset,
                                 compression: cm,
-                                ..
-                            } => crc = Some((csize, u, offset, cm)),
+                                csum_type,
+                                nonce,
+                                csum,
+                            } => {
+                                crc = Some((csize, u, offset, cm));
+                                enc = crypt::is_encryption(csum_type).then(|| {
+                                    let compressed = cm != compression::NONE
+                                        && cm != compression::INCOMPRESSIBLE;
+                                    ExtentCrypt {
+                                        nonce: crypt::extent_nonce(
+                                            r.k.version,
+                                            if compressed { cm } else { 0 },
+                                            u,
+                                            nonce,
+                                        ),
+                                        csum_type,
+                                        csum,
+                                    }
+                                });
+                            }
                             Entry::Ptr {
                                 dev,
                                 offset,
@@ -729,9 +822,12 @@ impl BcachefsFs {
                                     continue;
                                 }
                                 match crc {
+                                    // Encrypted extents are read whole (their MAC covers
+                                    // all of the stored bytes), like compressed ones.
                                     Some((cs, us, off, cm))
-                                        if cm != compression::NONE
-                                            && cm != compression::INCOMPRESSIBLE =>
+                                        if enc.is_some()
+                                            || (cm != compression::NONE
+                                                && cm != compression::INCOMPRESSIBLE) =>
                                     {
                                         c.compressed.push(Compressed {
                                             logical: start,
@@ -741,6 +837,7 @@ impl BcachefsFs {
                                             usize: u64::from(us) * 512,
                                             skip: u64::from(off) * 512,
                                             codec: cm,
+                                            crypt: enc,
                                         });
                                     }
                                     Some((_, _, off, _)) => c.runs.push(ExtentRun {

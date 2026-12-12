@@ -21,14 +21,18 @@ content is scored against an allocation map derived from the live metadata.
 
 * Superblock at 4 KiB with backups from the layout; fields `journal` /
   `journal_v2`, `members_v1` / `members_v2`, `crypt`, `clean`, `replicas`, `ext`,
-  `downgrade` (others listed). CRC-32C / CRC-64 superblock, bset and jset checksums.
+  `downgrade` (others listed). CRC-32C / CRC-64 / xxHash64 superblock, bset and jset
+  checksums.
 * Packed (node-local `bkey_format`) and unpacked keys; `inode` (old and new varint),
   `inode_v2`, `inode_v3`; dirents (including the casefolded layout); extents with
   `crc32` / `crc64` / `crc128` entries; LZ4, gzip and zstd compression; inline data.
-* Encrypted volumes (ChaCha20/Poly1305) are detected and their KDF parameters shown;
-  they cannot be decrypted, so scans report `Locked`.
+* Encrypted volumes (ChaCha20/Poly1305) report `Locked` until unlocked with their
+  passphrase (scrypt, salt `"bcache\0"`, unwrapping the superblock key and checking its
+  magic); a key stored in the clear unlocks on open. Btree nodes, journal entries and
+  data extents are then Poly1305-verified and decrypted as they are read; extents that
+  fail their MAC are refused.
 
 Not supported: data on other member devices, erasure-coded stripes, reflinked
-extents (noted in `fs_meta`), xxHash checksum verification and scanning snapshots
-other than the main subvolume's. Tested on synthetic clean, unclean and encrypted
+extents (noted in `fs_meta`) and scanning snapshots other than the main
+subvolume's. Tested on synthetic clean, unclean and encrypted
 images plus mutation, truncation and garbage tests.

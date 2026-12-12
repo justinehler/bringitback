@@ -6,7 +6,9 @@
 //! dataset is `/<pool>` and `tank/home` is `/tank/home`. When the parent filesystem
 //! already holds an empty directory at that place (the usual mountpoint directory),
 //! the child dataset's contents appear inside it. Volumes (zvols) are not listed.
-//! Encrypted datasets appear as empty, locked directories.
+//! Natively encrypted datasets appear as empty, locked directories until
+//! [`MountedFs::unlock`] loads their keys (passphrase, hex or raw wrapping key; see
+//! [`crate::crypt`]); their files are then listed and decrypted like any other.
 //!
 //! # Entry ids
 //!
@@ -194,8 +196,13 @@ fn encryption_info(crypto: Option<&dsl::CryptoInfo>) -> EncryptionInfo {
             Some(c) if c.suite.is_some() => format!("ZFS native encryption ({})", c.suite_name()),
             _ => "ZFS native encryption".into(),
         },
-        unlockable_with_password: crypto.is_none_or(|c| c.keyformat.is_none_or(|k| k == 3)),
-        unlockable_with_recovery_key: false,
+        unlockable_with_password: crypto.is_none_or(|c| {
+            c.keyformat.is_none_or(|k| {
+                k == crate::crypt::keyformat::PASSPHRASE || k == crate::crypt::keyformat::HEX
+            })
+        }),
+        // The 32-byte wrapping key itself, as 64 hex digits.
+        unlockable_with_recovery_key: true,
         hardware_locked_reason: None,
     }
 }
@@ -247,6 +254,11 @@ struct Sink {
     emitted: HashMap<u64, String>,
     /// Signatures of every file seen in a tree (for sweep de-duplication).
     seen: HashSet<(u64, u64, u64, u64)>,
+    /// Files the dnode sweep emitted: signature → (id, placed by name). A later find
+    /// of the same file (another copy of its dnode block naming it, or an orphaned
+    /// uberblock's directory listing) re-emits it under this id, so the engine
+    /// upgrades the nameless find in place instead of listing the file twice.
+    swept: HashMap<(u64, u64, u64, u64), (u64, bool)>,
 }
 
 impl Sink {
@@ -372,10 +384,23 @@ impl Ctx<'_> {
                 });
             }
             let ver = self.version(cur);
-            let id = match ver {
+            let mut id = match ver {
                 Some(v) => self.id(cur, v),
                 None => entry_id(self.dir, cur),
             };
+            if chain.is_empty() && !as_dir {
+                // The dnode sweep may already have listed this file without its name.
+                let node = ver
+                    .and_then(|v| self.tree_of(v).node(cur))
+                    .or_else(|| self.primary.node(cur))
+                    .filter(|n| !n.z.is_dir());
+                if let Some(n) = node {
+                    if let Some(s) = sink.swept.get_mut(&signature(&n.z)) {
+                        id = s.0;
+                        s.1 = true;
+                    }
+                }
+            }
             if let Some(path) = sink.emitted.get(&id) {
                 break Some(Resolved {
                     id: Some(id),
@@ -766,9 +791,11 @@ impl<'a> OrphanSweep<'a> {
         }
     }
 
-    /// The ZPL dnodes of a candidate.
-    fn candidates(&self, raw: &[u8]) -> Vec<(Cand, Option<u64>)> {
+    /// The ZPL dnodes of a candidate, and how many ZPL dnodes had an encrypted
+    /// (unreadable) bonus buffer.
+    fn candidates(&self, raw: &[u8]) -> (Vec<(Cand, Option<u64>)>, u64) {
         let mut out = Vec::new();
+        let mut encrypted = 0u64;
         let n = raw.len() / DNODE_SIZE;
         let mut slot = 0usize;
         while slot < n {
@@ -788,21 +815,29 @@ impl<'a> OrphanSweep<'a> {
                     .tables
                     .iter()
                     .find_map(|(d, t)| parse_bonus(&dn, t).map(|z| (z, *d)));
-                if let Some((z, ds)) = parsed {
-                    if plausible(&z, self.max_txg) && !z.is_xattr() {
-                        out.push((Cand { slot, dn, z }, ds));
+                match parsed {
+                    Some((z, ds)) => {
+                        if plausible(&z, self.max_txg) && !z.is_xattr() {
+                            out.push((Cand { slot, dn, z }, ds));
+                        }
                     }
+                    // A natively encrypted dataset's system attributes are ciphertext.
+                    None if dn.blkptr.iter().any(|b| !b.is_hole() && b.uses_crypt()) => {
+                        encrypted += 1;
+                    }
+                    None => {}
                 }
                 break;
             }
             slot += step;
         }
-        out
+        (out, encrypted)
     }
 
     /// Classifies the dnodes of one candidate and queues their entries.
     fn dnodes(&mut self, at: u64, raw: &[u8], block: bool, sink: &mut Sink) {
-        let cands = self.candidates(raw);
+        let (cands, encrypted) = self.candidates(raw);
+        self.encrypted += encrypted;
         if cands.is_empty() {
             return;
         }
@@ -888,8 +923,15 @@ impl<'a> OrphanSweep<'a> {
             if c.z.is_dir() {
                 continue; // Emitted on demand, as the parent of something recovered.
             }
-            if !sink.seen.insert(signature(&c.z)) {
-                continue;
+            let sig = signature(&c.z);
+            let named = names.contains_key(&slot);
+            let prior = sink.swept.get(&sig).copied();
+            if !sink.seen.insert(sig) {
+                // Seen before: only a nameless sweep find is worth revisiting, by a
+                // copy of its dnode block that names it.
+                if !(named && prior.is_some_and(|(_, was_named)| !was_named)) {
+                    continue;
+                }
             }
             if c.dn.blkptr.iter().any(|b| !b.is_hole() && b.uses_crypt()) {
                 self.encrypted += 1;
@@ -930,9 +972,16 @@ impl<'a> OrphanSweep<'a> {
                     format!("dnode-{at:x}-{slot}"),
                 ),
             };
+            // Keep the id of an earlier nameless find of the same file.
+            let id = prior.map_or(id, |(pid, _)| pid);
             let entry = self.entry(c, obj_of(slot), ds_dir, id, parent, name, at);
+            sink.swept.insert(sig, (id, named));
+            if prior.is_some() {
+                sink.emitted.insert(id, entry.path.clone());
+            } else {
+                self.found += 1;
+            }
             self.pending.push(entry);
-            self.found += 1;
         }
     }
 
@@ -1201,9 +1250,94 @@ impl ZfsMounted {
                     .map(|d| d.name.clone())
                     .collect::<Vec<_>>(),
                 "datasets": datasets,
-                "encryption_unlock_supported": false,
+                "encryption_unlock_supported": true,
+                "unlocked_datasets": self
+                    .mos
+                    .datasets
+                    .iter()
+                    .filter(|d| d.crypto.is_some() && self.is_unlocked(d.dir_obj))
+                    .map(|d| d.name.clone())
+                    .collect::<Vec<_>>(),
                 "warnings": p.warnings.iter().chain(self.mos.warnings.iter()).collect::<Vec<_>>(),
             }),
+        }
+    }
+
+    /// Whether the master key of DSL directory `dir` is loaded.
+    fn is_unlocked(&self, dir: u64) -> bool {
+        self.pool.unlocked_dirs().contains(&dir)
+    }
+
+    /// Loads the master key of every encrypted dataset `creds` unwraps.
+    fn unlock_datasets(&mut self, creds: &UnlockCredentials) -> Result<(), BibFsError> {
+        let encrypted: Vec<&Dataset> = self
+            .mos
+            .datasets
+            .iter()
+            .filter(|d| d.crypto.is_some())
+            .collect();
+        if encrypted.is_empty() {
+            return Ok(());
+        }
+        let before = self.pool.unlocked_dirs();
+        if encrypted.iter().all(|d| before.contains(&d.dir_obj)) {
+            return Ok(());
+        }
+        let mut wkey_cache: HashMap<(Option<u64>, Option<u64>, Option<u64>), Vec<_>> =
+            HashMap::new();
+        let mut loaded = 0usize;
+        let mut tried = 0usize;
+        let mut last_err: Option<BibFsError> = None;
+        for ds in &encrypted {
+            if before.contains(&ds.dir_obj) {
+                continue;
+            }
+            let Some(obj) = ds.crypto.as_ref().and_then(|c| c.key.as_ref()) else {
+                continue;
+            };
+            // The KDF parameters live at the encryption root.
+            let params = if obj.root_ddobj != 0 && obj.root_ddobj != ds.dir_obj {
+                self.mos
+                    .dataset(obj.root_ddobj)
+                    .and_then(|r| r.crypto.as_ref())
+                    .and_then(|c| c.key.as_ref())
+                    .filter(|r| r.keyformat.is_some())
+                    .unwrap_or(obj)
+            } else {
+                obj
+            };
+            let ck = (params.keyformat, params.pbkdf2_salt, params.pbkdf2_iters);
+            if let std::collections::hash_map::Entry::Vacant(v) = wkey_cache.entry(ck) {
+                match crate::crypt::wrapping_keys(creds, params) {
+                    Ok(k) => {
+                        v.insert(k);
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                }
+            }
+            for w in wkey_cache.get(&ck).into_iter().flatten() {
+                tried += 1;
+                match crate::crypt::unwrap_master_key(obj, w, ds.dir_obj) {
+                    Ok(Some(k)) => {
+                        self.pool.add_key(k);
+                        loaded += 1;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+        self.info = self.build_info();
+        if loaded > 0 {
+            Ok(())
+        } else if tried > 0 {
+            Err(BibFsError::BadCredentials)
+        } else {
+            Err(last_err.unwrap_or(BibFsError::BadCredentials))
         }
     }
 
@@ -1238,7 +1372,7 @@ impl ZfsMounted {
         record_meta_bps: bool,
         opts: &ScanOptions,
     ) -> Result<Result<ZplTree, String>, BibFsError> {
-        if ds.crypto.is_some() {
+        if ds.crypto.is_some() && !self.is_unlocked(ds.dir_obj) {
             return Ok(Err(format!(
                 "dataset {} uses ZFS native encryption; its files cannot be listed without unlocking",
                 ds.name
@@ -1305,6 +1439,7 @@ impl ZfsMounted {
                 "dsl_dir": ds.dir_obj,
                 "dataset_root": true,
                 "encrypted": ds.crypto.is_some(),
+                "locked": ds.crypto.is_some() && !self.is_unlocked(ds.dir_obj),
                 "found_in": if deleted { origin } else { "live" },
             }),
             ..FsEntry::default()
@@ -1409,6 +1544,11 @@ impl ZfsMounted {
                 e.size = 0;
                 if let Some(o) = e.fs_meta.as_object_mut() {
                     o.insert("dataset_root".into(), json!(true));
+                    o.insert("encrypted".into(), json!(ds.crypto.is_some()));
+                    o.insert(
+                        "locked".into(),
+                        json!(ds.crypto.is_some() && !self.is_unlocked(ds.dir_obj)),
+                    );
                 }
                 e
             }
@@ -1869,9 +2009,6 @@ impl ZfsMounted {
                 RecoveryHealth::Unknown
             };
         }
-        if c.encrypted {
-            return RecoveryHealth::Unknown;
-        }
         let n = c.l0.len();
         let picks: Vec<usize> = if n <= HEALTH_SAMPLES {
             (0..n).collect()
@@ -2095,14 +2232,8 @@ impl MountedFs for ZfsMounted {
         self.info.clone()
     }
 
-    fn unlock(&mut self, _creds: &UnlockCredentials) -> Result<(), BibFsError> {
-        if self.info.encrypted {
-            return Err(BibFsError::Unsupported(
-                "unlocking ZFS native encryption is not supported yet; unencrypted datasets are fully scannable"
-                    .into(),
-            ));
-        }
-        Ok(())
+    fn unlock(&mut self, creds: &UnlockCredentials) -> Result<(), BibFsError> {
+        self.unlock_datasets(creds)
     }
 
     fn history_points(&self) -> Result<Vec<HistoryPoint>, BibFsError> {
@@ -2301,7 +2432,8 @@ impl ZfsMounted {
             }
             return Ok(n);
         }
-        if meta.get("encrypted").and_then(Value::as_bool) == Some(true) {
+        let dir = meta.get("dsl_dir").and_then(Value::as_u64).unwrap_or(0);
+        if meta.get("encrypted").and_then(Value::as_bool) == Some(true) && !self.is_unlocked(dir) {
             return Err(BibFsError::Locked(format!(
                 "{} is protected by ZFS native encryption",
                 entry.path

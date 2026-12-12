@@ -4,7 +4,7 @@
 //! on top (dnode lookup, indirect block trees).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bib_fs::{BibFsError, BlockDevice};
 
@@ -12,6 +12,7 @@ use crate::blkptr::{BlkPtr, BLKPTR_SIZE, GANG_HEADER_SIZE};
 use crate::bytes::{corrupt, Endian};
 use crate::checksum::{self, verify_embedded, Verify};
 use crate::compress;
+use crate::crypt::{self, MasterKey};
 use crate::dnode::{ost, Dnode, ObjsetPhys, DNODE_SIZE};
 use crate::label::{label_offsets, read_label_config, read_uberblocks, LabelConfig, Uberblock};
 use crate::nvlist::NvList;
@@ -71,6 +72,8 @@ pub struct Pool {
     /// Where this disk sits in the pool (top-level vdev, mirror / raidz member).
     pub layout: VdevLayout,
     cache: Mutex<Cache>,
+    /// Unlocked dataset master keys (native encryption).
+    keys: RwLock<Vec<Arc<MasterKey>>>,
 }
 
 impl std::fmt::Debug for Pool {
@@ -190,6 +193,7 @@ impl Pool {
             warnings,
             layout,
             cache: Mutex::new(Cache::default()),
+            keys: RwLock::new(Vec::new()),
         };
         // Keep only uberblocks whose MOS root verifies; the newest is live. Older
         // uberblocks routinely point at blocks ZFS has since freed and reused.
@@ -266,6 +270,53 @@ impl Pool {
             .and_then(|c| c.config.list("vdev_tree"))
     }
 
+    /// Adds an unlocked dataset master key: blocks it authenticates become readable.
+    pub fn add_key(&self, key: MasterKey) {
+        if let Ok(mut k) = self.keys.write() {
+            if !k.iter().any(|x| x.dir_obj == key.dir_obj) {
+                k.push(Arc::new(key));
+            }
+        }
+    }
+
+    /// DSL directories whose master keys are loaded.
+    pub fn unlocked_dirs(&self) -> Vec<u64> {
+        self.keys
+            .read()
+            .map(|k| k.iter().map(|x| x.dir_obj).collect())
+            .unwrap_or_default()
+    }
+
+    /// Decrypts the physical bytes of an encrypted block with the first loaded key
+    /// whose MAC verifies.
+    fn decrypt(&self, bp: &BlkPtr, raw: &[u8]) -> Result<Vec<u8>, BibFsError> {
+        let keys: Vec<Arc<MasterKey>> = self.keys.read().map(|k| k.clone()).unwrap_or_default();
+        if keys.is_empty() {
+            return Err(BibFsError::Locked(
+                "block is protected by ZFS native encryption".into(),
+            ));
+        }
+        for (i, k) in keys.iter().enumerate() {
+            if let Some(plain) = k.decrypt_block(bp, raw)? {
+                if i > 0 {
+                    // Most reads come from one dataset at a time: try this key first.
+                    if let Ok(mut all) = self.keys.write() {
+                        if let Some(pos) = all.iter().position(|x| Arc::ptr_eq(x, k)) {
+                            let hit = all.remove(pos);
+                            all.insert(0, hit);
+                        }
+                    }
+                }
+                return Ok(plain);
+            }
+        }
+        Err(BibFsError::Locked(
+            "block is protected by ZFS native encryption and no unlocked dataset key \
+             authenticates it"
+                .into(),
+        ))
+    }
+
     fn cache_get(&self, key: (u64, u64, u64)) -> Option<Block> {
         self.cache.lock().ok()?.map.get(&key).cloned()
     }
@@ -322,12 +373,10 @@ impl Pool {
         if let Some(b) = self.cache_get(key) {
             return Ok(b);
         }
-        if bp.uses_crypt() && bp.level() == 0 && bp.typ() != crate::dnode::ot::OBJSET {
-            return Err(BibFsError::Locked(
-                "block is protected by ZFS native encryption".into(),
-            ));
+        let mut raw = self.read_physical(bp, 0)?;
+        if crypt::bp_is_encrypted(bp) {
+            raw = self.decrypt(bp, &raw)?;
         }
-        let raw = self.read_physical(bp, 0)?;
         let data = compress::decompress(bp.compress(), &raw, lsize_us).map_err(corrupt)?;
         let b = Block {
             data: Arc::new(data),
@@ -345,7 +394,7 @@ impl Pool {
             return Err(BibFsError::LimitExceeded(format!("block of {psize} bytes")));
         }
         let mut last_err = corrupt("block pointer has no DVA");
-        for i in 0..3 {
+        for i in 0..crypt::dva_count(bp) {
             let dva = bp.dva(i);
             if dva.is_empty() {
                 continue;
@@ -362,10 +411,10 @@ impl Pool {
                     continue;
                 }
             };
-            let skip_check =
-                bp.uses_crypt() && (bp.level() > 0 || bp.typ() == crate::dnode::ot::OBJSET);
-            let v = if skip_check {
-                Verify::Unchecked
+            // Blocks of encrypted datasets keep a MAC in checksum words 2 and 3 (object
+            // sets carry theirs inside the block).
+            let v = if bp.uses_crypt() && bp.typ() != crate::dnode::ot::OBJSET {
+                crypt::verify_crypt_checksum(bp, &raw)
             } else {
                 checksum::verify(bp.checksum(), &raw, bp.byteorder(), &bp.cksum(), false)
             };

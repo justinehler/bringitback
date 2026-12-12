@@ -21,10 +21,20 @@
 //! ancient.txt          only in an old journal entry (seq 10 < last_seq 18)
 //! orphans              /docs/lost_photo.jpg, /old_dir/inner.txt
 //! ```
+//!
+//! [`Variant::Encrypted`] is the clean image encrypted like bcachefs does it: the
+//! superblock's `crypt` field holds the master key wrapped under scrypt([`PASSPHRASE`])
+//! (N 2^10, r 8, p 1), every btree node and jset is ChaCha20-encrypted and
+//! Poly1305-authenticated (`chacha20_poly1305_80`), and every data extent is sealed in
+//! place behind a `crc64` (`_80`) or `crc128` (`_128`) entry carrying its nonce and
+//! MAC, with a distinct key version per extent.
 
 #![allow(dead_code, clippy::indexing_slicing, clippy::unwrap_used)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+use fs_bcachefs::crypt::{self, Key as CryptKey};
 
 pub const SECTOR: usize = 512;
 pub const BLOCK: usize = 4096;
@@ -41,6 +51,39 @@ pub const USER_UUID: [u8; 16] = [
 ];
 pub const T0_NS: u64 = 1_700_000_000_000_000_000;
 pub const ORPHAN_BUCKET: usize = 20;
+/// Passphrase of [`Variant::Encrypted`].
+pub const PASSPHRASE: &str = "correct horse battery staple";
+/// Master key of [`Variant::Encrypted`].
+pub const MASTER_KEY: [u8; 32] = [
+    0x5c, 0x11, 0xa7, 0x3e, 0x90, 0x2b, 0x48, 0xd6, 0x07, 0xfe, 0x61, 0xc3, 0x3a, 0x85, 0x1f, 0x72,
+    0xe4, 0x29, 0x9b, 0x50, 0xcd, 0x16, 0x63, 0xaa, 0x38, 0xf1, 0x0e, 0x87, 0x4d, 0xb2, 0x75, 0xc9,
+];
+/// scrypt parameters (log2 N, log2 r, log2 p) of [`Variant::Encrypted`].
+pub const SCRYPT_LOG2: (u16, u16, u16) = (10, 3, 0);
+
+thread_local! {
+    /// Master key while an encrypted image is being built.
+    static SEAL: RefCell<Option<CryptKey>> = const { RefCell::new(None) };
+}
+
+fn sealing() -> Option<CryptKey> {
+    SEAL.with(|s| s.borrow().clone())
+}
+
+/// The user key of `pass` (`derive_passphrase`: scrypt, salt `"bcache\0"`).
+pub fn user_key(pass: &str) -> [u8; 32] {
+    let (n, r, p) = SCRYPT_LOG2;
+    let k = bib_crypto::kdf::scrypt(
+        pass.as_bytes(),
+        b"bcache\0",
+        u32::from(n),
+        1 << r,
+        1 << p,
+        32,
+    )
+    .unwrap();
+    k[..].try_into().unwrap()
+}
 
 /// `bch_sb` magic.
 const MAGIC: [u8; 16] = [
@@ -120,6 +163,8 @@ pub struct Key {
     pub size: u32,
     pub val: Vec<u8>,
     pub packed: bool,
+    /// `bversion.lo`.
+    pub version: u64,
 }
 
 pub fn key(ty: u8, inode: u64, offset: u64, val: Vec<u8>) -> Key {
@@ -131,6 +176,7 @@ pub fn key(ty: u8, inode: u64, offset: u64, val: Vec<u8>) -> Key {
         size: 0,
         val,
         packed: false,
+        version: 0,
     }
 }
 
@@ -219,7 +265,7 @@ fn enc_key(k: &Key, fmt: &Fmt) -> Vec<u8> {
                 u64::from(k.snapshot),
                 u64::from(k.size),
                 0,
-                0,
+                k.version,
             ],
         );
         b[0] = (fmt.key_u64s as usize + val.len() / 8) as u8;
@@ -232,6 +278,7 @@ fn enc_key(k: &Key, fmt: &Fmt) -> Vec<u8> {
     b[0] = (5 + val.len() / 8) as u8;
     b[1] = 1;
     b[2] = k.ty;
+    b[4..12].copy_from_slice(&k.version.to_le_bytes());
     b[16..20].copy_from_slice(&k.size.to_le_bytes());
     b[20..24].copy_from_slice(&k.snapshot.to_le_bytes());
     b[24..32].copy_from_slice(&k.offset.to_le_bytes());
@@ -276,13 +323,30 @@ fn btree_node(btree: u8, level: u8, seq: u64, jseq: u64, fmt: &Fmt, bsets: &[Vec
         let (csum_at, bset_at) = if i == 0 { (0, 136) } else { (off, off + 16) };
         b[bset_at..bset_at + 8].copy_from_slice(&seq.to_le_bytes());
         b[bset_at + 8..bset_at + 16].copy_from_slice(&(jseq + i as u64).to_le_bytes());
-        let bflags: u32 = 5 | (((bset_at / SECTOR) as u32) << 16);
+        let seal = sealing();
+        let csum_type: u32 = if seal.is_some() { 3 } else { 5 };
+        let bflags: u32 = csum_type | (((bset_at / SECTOR) as u32) << 16);
         b[bset_at + 16..bset_at + 20].copy_from_slice(&bflags.to_le_bytes());
         b[bset_at + 20..bset_at + 22].copy_from_slice(&1300u16.to_le_bytes());
         b[bset_at + 22..bset_at + 24].copy_from_slice(&((data.len() / 8) as u16).to_le_bytes());
         let end = bset_at + 24 + data.len();
         b[bset_at + 24..end].copy_from_slice(&data);
         let from = if i == 0 { 16 } else { bset_at };
+        if let Some(k) = seal {
+            // bset_encrypt, then csum_vstruct over the ciphertext.
+            let nonce = crypt::btree_nonce(seq, jseq + i as u64, csum_at as u64);
+            let mut n = nonce;
+            if i == 0 {
+                k.crypt(n, &mut b[24..136]);
+                n = crypt::nonce_add(n, 128);
+            }
+            k.crypt(n, &mut b[bset_at + 24..end]);
+            let (lo, hi) = k.mac(3, nonce, &b[from..end]).unwrap();
+            b[csum_at..csum_at + 8].copy_from_slice(&lo.to_le_bytes());
+            b[csum_at + 8..csum_at + 16].copy_from_slice(&hi.to_le_bytes());
+            off = end.div_ceil(BLOCK) * BLOCK;
+            continue;
+        }
         let c = crc32c(&b[from..end]);
         b[csum_at..csum_at + 8].copy_from_slice(&u64::from(c).to_le_bytes());
         off = end.div_ceil(BLOCK) * BLOCK;
@@ -558,9 +622,78 @@ fn jset(seq: u64, last_seq: u64, entries: &[Vec<u8>]) -> Vec<u8> {
     j[40..44].copy_from_slice(&((body.len() / 8) as u32).to_le_bytes());
     j[48..56].copy_from_slice(&last_seq.to_le_bytes());
     j.extend_from_slice(&body);
+    if let Some(k) = sealing() {
+        j[36..40].copy_from_slice(&3u32.to_le_bytes());
+        let nonce = crypt::journal_nonce(seq);
+        k.crypt(nonce, &mut j[44..]);
+        let (lo, hi) = k.mac(3, nonce, &j[16..]).unwrap();
+        j[0..8].copy_from_slice(&lo.to_le_bytes());
+        j[8..16].copy_from_slice(&hi.to_le_bytes());
+        return j;
+    }
     let c = crc32c(&j[16..]);
     j[0..8].copy_from_slice(&u64::from(c).to_le_bytes());
     j
+}
+
+/// Encrypts the stored sectors of extent `k` in `img` (`bch2_encrypt_bio` under
+/// `extent_nonce`) and rewrites its value as one sealed `crc64` (Poly1305/80) or, for
+/// a `crc128` value, `crc128` (Poly1305/128) entry plus the pointer.
+pub fn seal_extent(img: &mut [u8], key: &CryptKey, k: &mut Key, version: u64, nonce: u32) {
+    use fs_bcachefs::values::{extent_entries, Entry};
+    let mut stored = (k.size, k.size, 0u32, 0u8);
+    let mut sector = None;
+    for e in extent_entries(&k.val) {
+        match e {
+            Entry::Crc {
+                csize,
+                usize,
+                offset,
+                compression,
+                ..
+            } => stored = (csize, usize, offset, compression),
+            Entry::Ptr { offset, .. } => sector = Some(offset),
+            Entry::Other => {}
+        }
+    }
+    let wide = k.val.len() == 32;
+    let (cs, us, off, codec) = stored;
+    let compressed = codec != 0 && codec != 5;
+    let n = crypt::extent_nonce((0, version), if compressed { codec } else { 0 }, us, nonce);
+    let sector = sector.unwrap();
+    let at = sector as usize * SECTOR;
+    let region = &mut img[at..at + cs as usize * SECTOR];
+    key.crypt(n, region);
+    let ty = if wide { 4 } else { 3 };
+    let (lo, hi) = key.mac(ty, n, region).unwrap();
+    let mut v = Vec::new();
+    if wide {
+        let w: u64 = 8
+            | (u64::from(cs - 1) << 4)
+            | (u64::from(us - 1) << 17)
+            | (u64::from(off) << 30)
+            | (u64::from(nonce) << 43)
+            | (4u64 << 56)
+            | (u64::from(codec) << 60);
+        v.extend_from_slice(&w.to_le_bytes());
+        v.extend_from_slice(&lo.to_le_bytes());
+        v.extend_from_slice(&hi.to_le_bytes());
+    } else {
+        assert!(hi <= 0xFFFF);
+        let w: u64 = 4
+            | (u64::from(cs - 1) << 3)
+            | (u64::from(us - 1) << 12)
+            | (u64::from(off) << 21)
+            | (u64::from(nonce) << 30)
+            | (3u64 << 40)
+            | (u64::from(codec) << 44)
+            | (hi << 48);
+        v.extend_from_slice(&w.to_le_bytes());
+        v.extend_from_slice(&lo.to_le_bytes());
+    }
+    v.extend_from_slice(&ptr(sector).to_le_bytes());
+    k.val = v;
+    k.version = version;
 }
 
 fn sb_field(ty: u32, body: &[u8]) -> Vec<u8> {
@@ -572,7 +705,7 @@ fn sb_field(ty: u32, body: &[u8]) -> Vec<u8> {
     f
 }
 
-fn superblock(offset_sector: u64, clean: Option<&[u8]>, crypt: bool) -> Vec<u8> {
+fn superblock(offset_sector: u64, clean: Option<&[u8]>, crypt: Option<&[u8; 40]>) -> Vec<u8> {
     let mut fields = Vec::new();
     // members_v1: one device.
     let mut m = vec![0u8; 56];
@@ -594,10 +727,14 @@ fn superblock(offset_sector: u64, clean: Option<&[u8]>, crypt: bool) -> Vec<u8> 
         body.extend_from_slice(c);
         fields.extend(sb_field(6, &body));
     }
-    if crypt {
-        let mut body = vec![0u8; 48];
-        body[8..16].copy_from_slice(&(14u64 | (3 << 16)).to_le_bytes());
-        body[16..24].copy_from_slice(b"wrapped!");
+    if let Some(key) = crypt {
+        // flags (KDF scrypt), kdf_flags (log2 N / r / p), bch_encrypted_key.
+        let (n, r, p) = SCRYPT_LOG2;
+        let mut body = vec![0u8; 16];
+        body[8..16].copy_from_slice(
+            &(u64::from(n) | (u64::from(r) << 16) | (u64::from(p) << 32)).to_le_bytes(),
+        );
+        body.extend_from_slice(key);
         fields.extend(sb_field(2, &body));
     }
     fields.extend(sb_field(13, &[0u8; 8]));
@@ -641,6 +778,30 @@ fn data_sector(bucket: usize, block: usize) -> u64 {
 }
 
 pub fn build(variant: Variant) -> Fixture {
+    let encrypted = variant == Variant::Encrypted;
+    SEAL.with(|s| *s.borrow_mut() = encrypted.then(|| CryptKey::new(&MASTER_KEY)));
+    let fx = build_inner(variant);
+    SEAL.with(|s| *s.borrow_mut() = None);
+    fx
+}
+
+fn build_inner(variant: Variant) -> Fixture {
+    let seal = sealing();
+    let mut next_version = 0x1_0000u64;
+    // Seals the data extents among `keys` of an encrypted image (a no-op otherwise).
+    let mut seal_keys = |img: &mut Vec<u8>, keys: Vec<Key>| -> Vec<Key> {
+        keys.into_iter()
+            .map(|mut k| {
+                if let (Some(key), T_EXTENT) = (&seal, k.ty) {
+                    next_version += 1;
+                    // Exercise the CRC nonce (a keystream offset) on some extents.
+                    let nonce = if next_version % 3 == 0 { 5 } else { 0 };
+                    seal_extent(img, key, &mut k, next_version, nonce);
+                }
+                k
+            })
+            .collect()
+    };
     let mut img = vec![0u8; NBUCKETS * BUCKET];
     let mut files = BTreeMap::new();
     let put = |img: &mut Vec<u8>, sector: u64, data: &[u8]| {
@@ -779,6 +940,7 @@ pub fn build(variant: Variant) -> Fixture {
         extent_val_plain(data_sector(17, 0), None),
         T_EXTENT,
     ));
+    let ex1 = seal_keys(&mut img, ex1);
     let mut del = extent(4110, 0, 4, Vec::new(), T_WHITEOUT);
     del.size = 0;
     let extents_node = btree_node(B_EXTENTS, 0, 0xE1, 100, &FMT_ZERO, &[ex1, vec![del]]);
@@ -912,16 +1074,19 @@ pub fn build(variant: Variant) -> Fixture {
         0x0F,
         50,
         &FMT_ZERO,
-        &[vec![
-            extent(
-                4120,
-                0,
-                10,
-                extent_val_plain(data_sector(30, 0), None),
-                T_EXTENT,
-            ),
-            extent(4122, 0, 1, inner.clone(), T_INLINE),
-        ]],
+        &[seal_keys(
+            &mut img,
+            vec![
+                extent(
+                    4120,
+                    0,
+                    10,
+                    extent_val_plain(data_sector(30, 0), None),
+                    T_EXTENT,
+                ),
+                extent(4122, 0, 1, inner.clone(), T_INLINE),
+            ],
+        )],
     );
     let ob = (ORPHAN_BUCKET * BUCKET / SECTOR) as u64;
     put(&mut img, ob, &od);
@@ -966,13 +1131,16 @@ pub fn build(variant: Variant) -> Fixture {
             ),
             keys_entry(
                 B_EXTENTS,
-                &[extent(
-                    4112,
-                    0,
-                    3,
-                    extent_val_plain(data_sector(18, 0), None),
-                    T_EXTENT,
-                )],
+                &seal_keys(
+                    &mut img,
+                    vec![extent(
+                        4112,
+                        0,
+                        3,
+                        extent_val_plain(data_sector(18, 0), None),
+                        T_EXTENT,
+                    )],
+                ),
             ),
         ],
     );
@@ -1003,10 +1171,11 @@ pub fn build(variant: Variant) -> Fixture {
         Variant::Unclean => None,
         _ => Some(roots.concat()),
     };
-    let crypt = variant == Variant::Encrypted;
-    let sb = superblock(8, clean_body.as_deref(), crypt);
+    let wrapped = (variant == Variant::Encrypted)
+        .then(|| crypt::wrap_key(&UUID, &user_key(PASSPHRASE), &MASTER_KEY));
+    let sb = superblock(8, clean_body.as_deref(), wrapped.as_ref());
     put(&mut img, 8, &sb);
-    let sb2 = superblock(136, clean_body.as_deref(), crypt);
+    let sb2 = superblock(136, clean_body.as_deref(), wrapped.as_ref());
     put(&mut img, 136, &sb2);
     let layout = sb[240..752].to_vec();
     put(&mut img, 7, &layout[..512]);

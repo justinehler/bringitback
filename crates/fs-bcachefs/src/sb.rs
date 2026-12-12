@@ -116,14 +116,27 @@ impl Member {
 }
 
 /// Encryption parameters from the `crypt` field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Crypt {
     /// KDF type (0 = scrypt).
     pub kdf: u8,
-    /// scrypt N (log2), r, p.
+    /// scrypt N, r, p (all base-2 logarithms).
     pub scrypt: (u16, u16, u16),
     /// The master key is wrapped with a passphrase.
     pub passphrase: bool,
+    /// `bch_encrypted_key`: magic + master key, encrypted under the user key (or in
+    /// the clear when `passphrase` is false).
+    pub key: [u8; 40],
+}
+
+impl std::fmt::Debug for Crypt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Crypt")
+            .field("kdf", &self.kdf)
+            .field("scrypt", &self.scrypt)
+            .field("passphrase", &self.passphrase)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A `jset_entry` (journal entry or clean-section entry).
@@ -345,7 +358,12 @@ impl Superblock {
                 field::CRYPT => {
                     let fl = le64(body, 8);
                     let kdf = le64(body, 16);
+                    let mut key = [0u8; 40];
+                    for (d, s) in key.iter_mut().zip(slice(body, 24, 40)) {
+                        *d = *s;
+                    }
                     self.crypt = Some(Crypt {
+                        key,
                         kdf: bits(fl, 0, 4) as u8,
                         scrypt: (
                             bits(kdf, 0, 16) as u16,

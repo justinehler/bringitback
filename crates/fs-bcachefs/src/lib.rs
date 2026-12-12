@@ -4,7 +4,10 @@
 //! bcachefs [`bib_fs::FilesystemDriver`] ([`BcachefsDriver`]).
 //!
 //! Layering:
-//! - [`bytes`], [`csum`]: bounds-checked readers; CRC-32C / CRC-64 checksums.
+//! - [`bytes`], [`csum`]: bounds-checked readers; CRC-32C / CRC-64 / xxHash64
+//!   checksums.
+//! - [`crypt`]: encrypted volumes (scrypt-wrapped key, ChaCha20/Poly1305 nodes,
+//!   journal entries and extents).
 //! - [`sb`]: the superblock (primary at 4 KiB, layout backups), its fields
 //!   (`journal`, `members_v1` / `members_v2`, `crypt`, `clean`, `replicas`, `ext`,
 //!   `downgrade`, ...) and encryption metadata.
@@ -34,6 +37,7 @@
 pub mod bkey;
 pub mod bytes;
 pub mod compress;
+pub mod crypt;
 pub mod csum;
 pub mod driver;
 pub mod fs;
