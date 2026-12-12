@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use bib_fs::BibFsError;
 use bib_io::BlockDevice;
 
-use crate::bytes::{be16, be32, be64, format_uuid, rd};
+use bib_io::bytes::{array, be16, be32, be64, format_uuid};
 
 /// `h_magic`.
 pub const JBD2_MAGIC: u32 = 0xC03B_3998;
@@ -100,7 +100,7 @@ impl JournalSuperblock {
             start: be32(b, 0x1C),
             feature_compat: if v2 { be32(b, 0x24) } else { 0 },
             feature_incompat: if v2 { be32(b, 0x28) } else { 0 },
-            uuid: rd(b, 0x30),
+            uuid: array(b, 0x30).unwrap_or_default(),
         };
         if !(1024..=65536).contains(&sb.block_size)
             || !sb.block_size.is_power_of_two()
@@ -297,7 +297,7 @@ pub fn mine(
             continue;
         }
         for k in 0..n {
-            let blk = crate::bytes::slice(&buf, (k * bs) as usize, bs as usize);
+            let blk = bib_io::bytes::slice(&buf, (k * bs) as usize, bs as usize);
             if be32(blk, 0) != JBD2_MAGIC {
                 continue;
             }

@@ -1,7 +1,8 @@
 //! UFS1 (`struct ufs1_dinode`, 128 bytes) and UFS2 (`struct ufs2_dinode`, 256 bytes)
 //! inodes and their block maps.
 
-use crate::bytes::slice;
+use bib_io::bytes::slice;
+
 use crate::sb::{Flavor, Superblock, NDADDR, NIADDR};
 
 /// File type bits of `di_mode`.

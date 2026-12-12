@@ -2,110 +2,47 @@
 //! inodes (inode btrees and, in deep modes, a sweep of free space for inode chunks
 //! and directory blocks), deleted-directory reconstruction and orphan placement.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
-use std::time::{Duration, Instant};
+mod place;
 
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use bib_fs::stream::{Emitter, FlushPolicy};
+use bib_fs::tree::join;
 use bib_fs::{
-    score_extents, BibFsError, BlockBitmap, BlockSweep, EntryKind, EntrySource, FsEntry,
-    RecoveryHealth, ScanEvent, ScanMode, ScanOptions, SweepObserver, DEFAULT_BATCH_SIZE,
-    ORPHAN_DIR,
+    BibFsError, BlockBitmap, BlockSweep, EntryKind, EntrySource, FsEntry, RecoveryHealth,
+    ScanEvent, ScanMode, ScanOptions, SweepObserver,
 };
+use bib_io::bytes::{be16, display_bytes, to_hex};
 use serde_json::{json, Map, Value};
 
 use crate::ag;
 use crate::bmap;
-use crate::bytes::{be16, display_name, to_hex};
 use crate::dir::{self, ft, DirBlock};
 use crate::fs::{FileMap, XfsFs, MAX_SYMLINK};
 use crate::inode::{diflags, flags2, fmt, Dinode, XFS_DINODE_MAGIC};
+use place::Placer;
 
-/// Id tag of name-only entries (a deleted name whose inode is gone).
-const TAG_NAME: u64 = 1 << 63;
-/// Deepest chain of deleted parent directories followed.
-const MAX_DEPTH: usize = 512;
 /// Most candidate inodes examined.
 const MAX_CANDIDATES: usize = 1 << 22;
+/// Most directory blocks the free-space sweep takes names from.
+const MAX_SWEPT_DIRS: u64 = 50_000;
+/// Most inode slots the free-space sweep examines.
+const MAX_SWEPT_INODES: u64 = 250_000;
 /// Most bytes of free space swept for inodes and directory blocks in
 /// [`ScanMode::DeepMetadata`] (unlimited in [`ScanMode::FullWithCarve`]).
 pub const DEEP_SWEEP_LIMIT: u64 = 8 << 30;
 /// Read size of the free-space sweep.
 const SWEEP_WINDOW: u64 = 1 << 20;
+/// Freed inodes examined together, so their directory-block probes are read in
+/// device order.
+const PROBE_BATCH: usize = 4096;
+/// Most consecutive blocks read by one probe.
+const MAX_PROBE_RUN: usize = 256;
 
-/// Batches entries into [`ScanEvent`]s.
-pub(crate) struct Emitter<'a> {
-    emit: &'a mut dyn FnMut(ScanEvent),
-    buf: Vec<FsEntry>,
-    found: u64,
-}
-
-impl<'a> Emitter<'a> {
-    pub(crate) fn new(emit: &'a mut dyn FnMut(ScanEvent)) -> Self {
-        Self {
-            emit,
-            buf: Vec::new(),
-            found: 0,
-        }
-    }
-
-    fn phase(&mut self, phase: &str) {
-        self.flush();
-        (self.emit)(ScanEvent::PhaseChanged {
-            phase: phase.to_string(),
-        });
-    }
-
-    fn warn(&mut self, msg: impl Into<String>) {
-        (self.emit)(ScanEvent::Warning(msg.into()));
-    }
-
-    fn progress(&mut self, phase: &str, done: u64, total: u64) {
-        (self.emit)(ScanEvent::Progress {
-            phase: phase.to_string(),
-            bytes_done: done,
-            bytes_total: total,
-            entries_found: self.found + self.buf.len() as u64,
-        });
-    }
-
-    fn push(&mut self, e: FsEntry, opts: &ScanOptions) -> Result<(), BibFsError> {
-        self.buf.push(e);
-        if self.buf.len() >= DEFAULT_BATCH_SIZE {
-            self.flush();
-            opts.check_cancelled()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn flush(&mut self) {
-        if !self.buf.is_empty() {
-            self.found += self.buf.len() as u64;
-            let batch = std::mem::take(&mut self.buf);
-            (self.emit)(ScanEvent::EntriesBatch(batch));
-        }
-    }
-}
-
-/// `parent/name`, with the root written `/`.
-pub(crate) fn join(parent: &str, name: &str) -> String {
-    if parent == "/" || parent.is_empty() {
-        format!("/{name}")
-    } else {
-        format!("{}/{name}", parent.trim_end_matches('/'))
-    }
-}
-
-fn fnv64(parts: &[&[u8]]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for p in parts {
-        for &b in *p {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        h ^= 0xFF;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+/// Display form of a raw name: valid UTF-8 as-is, other bytes as `%XX`; `/` and NUL
+/// are escaped too so names never split paths.
+fn display_name(raw: &[u8]) -> String {
+    display_bytes(raw).replace('/', "%2F").replace('\0', "%00")
 }
 
 /// A name found for an inode.
@@ -466,11 +403,42 @@ struct Recovery<'a> {
     examined: HashSet<u64>,
     /// Inodes whose structures could not be read (name-only entries).
     unreadable: HashSet<u64>,
-    /// Directory blocks found by the sweep: (owner dir, block).
-    swept_dirs: Vec<(Option<u64>, DirBlock)>,
+    /// Candidates in the order they were added or changed (read by the placer).
+    changed: Vec<u64>,
+    /// Names whose inodes were looked up.
+    resolved: usize,
+    /// Inodes waiting for their batched directory-block probe.
+    pending: Vec<Pending>,
     swept_bytes: u64,
-    swept_inodes: usize,
+    swept_dirs: u64,
+    swept_inodes: u64,
     sweep_truncated: bool,
+    /// Work refused because a limit was reached, and how much of it was reported.
+    refused: Refused,
+    reported: Refused,
+}
+
+/// Which limits refused work (directory blocks, inode slots, candidate inodes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Refused {
+    dirs: bool,
+    inodes: bool,
+    cands: bool,
+}
+
+/// An inode read and parsed, waiting for [`Recovery::finish_pending`].
+#[derive(Debug)]
+struct Pending {
+    di: Dinode,
+    origin: &'static str,
+    /// Whether the inode has a name (`None`: decided when it is finished, after the
+    /// inodes examined before it added theirs).
+    named: Option<bool>,
+    /// The extent map rebuilt from a freed inode.
+    recovered: Option<FileMap>,
+    /// Device offset of a freed inode's first block, when only reading it can tell
+    /// whether the inode was a directory.
+    probe: Option<u64>,
 }
 
 /// Looks like a shortform directory remnant (header + at least one entry or a
@@ -492,10 +460,15 @@ impl<'a> Recovery<'a> {
             name_index: HashMap::new(),
             examined: HashSet::new(),
             unreadable: HashSet::new(),
-            swept_dirs: Vec::new(),
+            changed: Vec::new(),
+            resolved: 0,
+            pending: Vec::new(),
             swept_bytes: 0,
+            swept_dirs: 0,
             swept_inodes: 0,
             sweep_truncated: false,
+            refused: Refused::default(),
+            reported: Refused::default(),
         };
         for n in &walk.names {
             r.add_name(n.clone());
@@ -528,13 +501,18 @@ impl<'a> Recovery<'a> {
         self.name_index.contains_key(&ino)
     }
 
-    /// Examines inode `ino` (raw bytes `raw` when already read).
-    fn examine(&mut self, ino: u64, raw: Option<&[u8]>, origin: &'static str, named: bool) {
-        if self.walk.live.contains(&ino)
-            || self.fs.sb().is_internal_ino(ino)
-            || self.cands.len() >= MAX_CANDIDATES
-            || !self.examined.insert(ino)
-        {
+    /// Examines inode `ino` (raw bytes `raw` when already read). Freed inodes are
+    /// finished in batches (see [`finish_pending`](Self::finish_pending)); `named`
+    /// `None` decides whether the inode has a name when it is finished.
+    fn examine(&mut self, ino: u64, raw: Option<&[u8]>, origin: &'static str, named: Option<bool>) {
+        if self.walk.live.contains(&ino) || self.fs.sb().is_internal_ino(ino) {
+            return;
+        }
+        if self.cands.len() + self.pending.len() >= MAX_CANDIDATES {
+            self.refused.cands = true;
+            return;
+        }
+        if !self.examined.insert(ino) {
             return;
         }
         let owned;
@@ -551,7 +529,8 @@ impl<'a> Recovery<'a> {
                 }
             },
         };
-        let Some(di) = Dinode::parse(raw, ino, self.fs.sb()) else {
+        let sb = self.fs.sb();
+        let Some(di) = Dinode::parse(raw, ino, sb) else {
             self.unreadable.insert(ino);
             return;
         };
@@ -559,14 +538,107 @@ impl<'a> Recovery<'a> {
             self.unreadable.insert(ino);
             return;
         }
-        if let Some(c) = self.make_cand(di, origin, named) {
-            self.cands.insert(ino, c);
+        let recovered = di.is_free().then(|| self.fs.recover_map(&di));
+        // A name's file type, once known, never changes: an inode named as anything but
+        // a directory needs no probe.
+        let probe = recovered
+            .as_ref()
+            .and_then(|m| m.extents.first())
+            .filter(|_| self.named_ftype(ino).is_none_or(|f| f == ft::DIR))
+            .and_then(|e| sb.fsb_offset(e.startblock));
+        self.pending.push(Pending {
+            di,
+            origin,
+            named,
+            recovered,
+            probe,
+        });
+        if self.pending.len() >= PROBE_BATCH {
+            self.finish_pending();
         }
     }
 
-    fn make_cand(&mut self, di: Dinode, origin: &'static str, named: bool) -> Option<Cand> {
+    /// Probes the first blocks of the pending freed inodes in device order, then
+    /// finishes every pending inode in the order it was examined.
+    fn finish_pending(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        let dir_blocks = self.probe_dir_blocks(pending.iter().filter_map(|p| p.probe).collect());
+        for p in pending {
+            if self.cands.len() >= MAX_CANDIDATES {
+                self.refused.cands = true;
+                continue;
+            }
+            let ino = p.di.ino;
+            let named = p.named.unwrap_or_else(|| self.is_named(ino));
+            if let Some(c) = self.make_cand(p, named, &dir_blocks) {
+                self.cands.insert(ino, c);
+                self.changed.push(ino);
+            }
+        }
+    }
+
+    /// Which of the block offsets `offs` hold a directory data block. Blocks are read
+    /// in device order, adjacent ones together.
+    fn probe_dir_blocks(&self, mut offs: Vec<u64>) -> HashSet<u64> {
+        let sb = self.fs.sb();
+        let bs = sb.blocksize as usize;
+        let mut out = HashSet::new();
+        if bs == 0 {
+            return out;
+        }
+        offs.sort_unstable();
+        offs.dedup();
+        let mut buf = Vec::new();
+        let mut i = 0;
+        while let Some(&start) = offs.get(i) {
+            let mut n = 1;
+            while n < MAX_PROBE_RUN
+                && offs.get(i + n).copied() == start.checked_add((n * bs) as u64)
+            {
+                n += 1;
+            }
+            buf.resize(n * bs, 0);
+            let got = match self.fs.dev().read_at(start, &mut buf) {
+                Ok(got) => got,
+                // One bad block must not hide the others: read them one by one.
+                Err(_) => {
+                    for k in 0..n {
+                        let off = start + (k * bs) as u64;
+                        let b = buf.get_mut(..bs).unwrap_or_default();
+                        if self.fs.dev().read_exact_at(off, b).is_ok() && dir::is_data_block(b, sb)
+                        {
+                            out.insert(off);
+                        }
+                    }
+                    i += n;
+                    continue;
+                }
+            };
+            for (k, b) in buf
+                .get(..got)
+                .unwrap_or_default()
+                .chunks_exact(bs)
+                .enumerate()
+            {
+                if dir::is_data_block(b, sb) {
+                    out.insert(start + (k * bs) as u64);
+                }
+            }
+            i += n;
+        }
+        out
+    }
+
+    fn make_cand(&mut self, p: Pending, named: bool, dir_probe: &HashSet<u64>) -> Option<Cand> {
         let fs = self.fs;
         let sb = fs.sb();
+        let Pending {
+            di,
+            origin,
+            recovered,
+            probe,
+            ..
+        } = p;
         if !di.is_free() {
             // Allocated but not reachable from the root.
             if !named && !self.deep {
@@ -604,17 +676,12 @@ impl<'a> Recovery<'a> {
         }
         // A freed inode: the mode, size and extent count are gone.
         let ftype = self.named_ftype(di.ino);
-        let map = fs.recover_map(&di);
+        let map = recovered.unwrap_or_else(|| fs.recover_map(&di));
         let mut kind = ftype.map(kind_of_ftype);
         let mut parent_hint = None;
         let mut symlink = None;
         let mut dir_blocks: Vec<(u64, DirBlock)> = Vec::new();
-        let first_is_dir = map.extents.first().is_some_and(|e| {
-            let mut b = vec![0u8; sb.blocksize as usize];
-            sb.fsb_offset(e.startblock)
-                .is_some_and(|o| fs.dev().read_exact_at(o, &mut b).is_ok())
-                && dir::is_data_block(&b, sb)
-        });
+        let first_is_dir = probe.is_some_and(|o| dir_probe.contains(&o));
         if first_is_dir && (kind.is_none() || kind == Some(EntryKind::Directory)) {
             dir_blocks = fs
                 .read_dir_blocks(&map.extents)
@@ -725,11 +792,11 @@ impl<'a> Recovery<'a> {
                     } else {
                         "inode_btree_free"
                     };
-                    let named = self.is_named(ino);
-                    self.examine(ino, Some(raw), origin, named);
+                    self.examine(ino, Some(raw), origin, None);
                 }
             }
         }
+        self.finish_pending();
         Ok(())
     }
 
@@ -751,51 +818,62 @@ impl<'a> Recovery<'a> {
                     let Ok(di) = fs.read_inode(ino) else {
                         break;
                     };
-                    self.examine(ino, None, "agi_unlinked_list", true);
+                    self.examine(ino, None, "agi_unlinked_list", Some(true));
                     agino = di.next_unlinked;
                 }
             }
         }
+        self.finish_pending();
         Ok(())
     }
 
-    /// Inodes referenced by deleted names, repeated until no new names appear (deleted
-    /// directories contribute names of their children).
+    /// Inodes referenced by names not looked up yet, repeated until no new names
+    /// appear (deleted directories contribute names of their children).
     fn resolve_names(&mut self, opts: &ScanOptions) -> Result<(), BibFsError> {
-        let mut done = 0usize;
         let mut rounds = 0usize;
-        while done < self.names.len() && rounds < 4096 {
+        while self.resolved < self.names.len() && rounds < 4096 {
             rounds += 1;
             let end = self.names.len();
             let batch: Vec<u64> = self
                 .names
-                .get(done..end)
+                .get(self.resolved..end)
                 .unwrap_or_default()
                 .iter()
                 .map(|n| n.ino)
                 .collect();
-            done = end;
             for (i, ino) in batch.into_iter().enumerate() {
                 if i % 1024 == 0 {
-                    opts.check_cancelled()?;
+                    if let Err(e) = opts.check_cancelled() {
+                        self.finish_pending();
+                        return Err(e);
+                    }
                 }
                 if !self.examined.contains(&ino) {
-                    self.examine(ino, None, "directory_name", true);
-                } else if let Some(c) = self.cands.get(&ino) {
+                    self.examine(ino, None, "directory_name", Some(true));
+                } else if let Some(c) = self.cands.get_mut(&ino) {
                     // A name arrived after the inode was examined without one: make
                     // sure the kind reflects the name's file type.
-                    if !c.allocated && c.map.extents.is_empty() && c.symlink.is_none() {
-                        if let Some(f) = self.named_ftype(ino) {
-                            let k = kind_of_ftype(f);
-                            if let Some(c) = self.cands.get_mut(&ino) {
-                                if c.kind == EntryKind::File && k != EntryKind::File {
-                                    c.kind = k;
-                                }
-                            }
+                    let k = self
+                        .name_index
+                        .get(&ino)
+                        .copied()
+                        .flatten()
+                        .map(kind_of_ftype);
+                    if let Some(k) = k {
+                        if !c.allocated
+                            && c.map.extents.is_empty()
+                            && c.symlink.is_none()
+                            && c.kind == EntryKind::File
+                            && k != EntryKind::File
+                        {
+                            c.kind = k;
+                            self.changed.push(ino);
                         }
                     }
                 }
             }
+            self.finish_pending();
+            self.resolved = end;
         }
         Ok(())
     }
@@ -819,18 +897,18 @@ impl<'a> Recovery<'a> {
         out
     }
 
-    /// Inspects one free filesystem block at device byte `off`: a directory data block,
-    /// or inode slots of a freed inode chunk (kept in `inodes`).
-    fn sweep_block(&mut self, off: u64, blk: &[u8], inodes: &mut Vec<(u64, Vec<u8>)>) {
-        const MAX_SWEPT_INODES: usize = 250_000;
-        const MAX_SWEPT_DIRS: usize = 50_000;
+    /// Inspects one free filesystem block at device byte `off`: the names of a
+    /// directory data block are taken in at once, inode slots of a freed inode chunk
+    /// are kept in `inodes`. Returns how many were found.
+    fn sweep_block(&mut self, off: u64, blk: &[u8], inodes: &mut Vec<(u64, Vec<u8>)>) -> usize {
         let fs = self.fs;
         let sb = fs.sb();
         let bs = u64::from(sb.blocksize);
         let dbs = sb.dir_blksize() as usize;
         if dir::is_data_block(blk, sb) {
-            if self.swept_dirs.len() >= MAX_SWEPT_DIRS {
-                return;
+            if self.swept_dirs >= MAX_SWEPT_DIRS {
+                self.refused.dirs = true;
+                return 0;
             }
             let mut dbuf;
             let full = if dbs as u64 <= bs {
@@ -842,22 +920,21 @@ impl<'a> Recovery<'a> {
                     .is_ok()
                     .then_some(dbuf.as_slice())
             };
-            if let Some(d) = full.and_then(|f| dir::parse_data_block(f, sb)) {
-                let owner = d.owner.or(d.dot);
-                self.swept_dirs.push((owner, d));
-            }
-            return;
-        }
-        if self.swept_inodes >= MAX_SWEPT_INODES {
-            return;
+            let Some(d) = full.and_then(|f| dir::parse_data_block(f, sb)) else {
+                return 0;
+            };
+            self.swept_dirs += 1;
+            self.add_names(d.owner.or(d.dot), &d, "swept_directory_block");
+            return 1;
         }
         let isize = usize::from(sb.inodesize);
         let dblock = off / bs.max(1);
         let agblocks = u64::from(sb.agblocks).max(1);
         let (agno, agbno) = (dblock / agblocks, dblock % agblocks);
         let Ok(agno) = u32::try_from(agno) else {
-            return;
+            return 0;
         };
+        let mut found = 0;
         for slot in 0..usize::from(sb.inopblock) {
             let s = slot * isize;
             let Some(raw) = blk.get(s..s + isize) else {
@@ -866,72 +943,50 @@ impl<'a> Recovery<'a> {
             if be16(raw, 0) != XFS_DINODE_MAGIC {
                 continue;
             }
+            if self.swept_inodes >= MAX_SWEPT_INODES {
+                self.refused.inodes = true;
+                continue;
+            }
             let agino = (agbno << sb.inopblog) | slot as u64;
             let ino = sb.make_ino(agno, agino as u32);
             inodes.push((ino, raw.to_vec()));
             self.swept_inodes += 1;
-            if self.swept_inodes >= MAX_SWEPT_INODES {
-                break;
-            }
+            found += 1;
         }
+        found
     }
 
-    /// Takes in swept directory blocks (from index `from`) and inodes.
-    fn ingest(&mut self, from: usize, inodes: Vec<(u64, Vec<u8>)>) {
-        let dirs: Vec<(Option<u64>, DirBlock)> =
-            self.swept_dirs.get(from..).unwrap_or_default().to_vec();
-        for (owner, d) in &dirs {
-            self.add_names(*owner, d, "swept_directory_block");
-        }
+    /// Examines inodes found by the sweep.
+    fn ingest(&mut self, inodes: Vec<(u64, Vec<u8>)>) {
         for (ino, raw) in inodes {
-            let named = self.is_named(ino);
-            self.examine(ino, Some(&raw), "free_space_sweep", named);
+            self.examine(ino, Some(&raw), "free_space_sweep", None);
         }
+        self.finish_pending();
     }
-}
 
-/// First mid-sweep flush after this many directory blocks / inode slots.
-const FIRST_FLUSH_UNITS: usize = 8;
-/// Later flushes after this many (or a quarter of the candidates, whichever is
-/// larger).
-const SUBSEQUENT_FLUSH_UNITS: usize = 2_048;
-/// Time after which pending finds are flushed before the first flush.
-const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-/// Time after which pending finds are flushed later on.
-const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
-
-/// What has been sent: placement signature per id, live directories sent as
-/// ancestors.
-#[derive(Debug, Default)]
-struct Sent {
-    /// Placement signature and "placed in the tree" (not under `/$Orphans`) per id.
-    sigs: HashMap<u64, (u64, bool)>,
-    live_dirs: HashSet<u64>,
-}
-
-impl Sent {
-    /// `true` when sending `id` at `path` under `parent` would not improve on what was
-    /// sent (same place, or a move back under `/$Orphans`).
-    fn holds(&self, id: u64, path: &str, parent: Option<u64>) -> bool {
-        match self.sigs.get(&id) {
-            None => false,
-            Some(&(sig, in_tree)) => {
-                sig == place_sig(path, parent) || (in_tree && path.starts_with(ORPHAN_DIR))
-            }
+    /// Warns, once per limit, that work was refused because the limit was reached.
+    fn report_refused(&mut self, em: &mut Emitter<'_>) {
+        let (now, before) = (self.refused, self.reported);
+        if now.dirs && !before.dirs {
+            em.warn(format!(
+                "free-space sweep: the limit of {MAX_SWEPT_DIRS} directory blocks was reached; \
+                 names in further directory blocks are not recovered"
+            ));
         }
+        if now.inodes && !before.inodes {
+            em.warn(format!(
+                "free-space sweep: the limit of {MAX_SWEPT_INODES} inode slots was reached; \
+                 further inodes in free space are not examined"
+            ));
+        }
+        if now.cands && !before.cands {
+            em.warn(format!(
+                "the limit of {MAX_CANDIDATES} recovered inodes was reached; further deleted \
+                 inodes are not examined"
+            ));
+        }
+        self.reported = now;
     }
-
-    fn record(&mut self, id: u64, path: &str, parent: Option<u64>) {
-        self.sigs
-            .insert(id, (place_sig(path, parent), !path.starts_with(ORPHAN_DIR)));
-    }
-}
-
-fn place_sig(path: &str, parent: Option<u64>) -> u64 {
-    let mut h = std::hash::DefaultHasher::new();
-    path.hash(&mut h);
-    parent.hash(&mut h);
-    h.finish()
 }
 
 /// The free-space sweep, fed by the engine's fused sweep or by
@@ -941,17 +996,14 @@ struct XfsHunt<'h, 'a, 'e> {
     walk: &'a Walk,
     bitmap: Option<&'h BlockBitmap>,
     rec: &'h mut Recovery<'a>,
-    sent: &'h mut Sent,
+    placer: &'h mut Placer,
     em: &'h mut Emitter<'e>,
     opts: &'h ScanOptions,
     ranges: Vec<(u64, u64)>,
     cursor: usize,
     inodes: Vec<(u64, Vec<u8>)>,
-    dirs_done: usize,
     carry: Option<(u64, Vec<u8>)>,
-    units: usize,
-    flushes: u32,
-    last_flush: Instant,
+    policy: FlushPolicy,
 }
 
 impl XfsHunt<'_, '_, '_> {
@@ -977,14 +1029,14 @@ impl XfsHunt<'_, '_, '_> {
         if bs == 0 || data.is_empty() {
             return;
         }
-        let before = self.rec.swept_dirs.len() + self.inodes.len();
+        let mut found = 0;
         if let Some((b, mut buf)) = self.carry.take() {
             if b.saturating_mul(bs).saturating_add(buf.len() as u64) == offset {
                 let need = (bs as usize).saturating_sub(buf.len()).min(data.len());
                 buf.extend_from_slice(data.get(..need).unwrap_or_default());
                 if buf.len() as u64 == bs {
                     if self.is_free(b * bs) {
-                        self.rec.sweep_block(b * bs, &buf, &mut self.inodes);
+                        found += self.rec.sweep_block(b * bs, &buf, &mut self.inodes);
                     }
                 } else {
                     self.carry = Some((b, buf));
@@ -999,7 +1051,7 @@ impl XfsHunt<'_, '_, '_> {
             match data.get(rel..rel + bs as usize) {
                 Some(blk) => {
                     if self.is_free(start) {
-                        self.rec.sweep_block(start, blk, &mut self.inodes);
+                        found += self.rec.sweep_block(start, blk, &mut self.inodes);
                     }
                 }
                 None => {
@@ -1009,7 +1061,7 @@ impl XfsHunt<'_, '_, '_> {
             }
             b += 1;
         }
-        self.units += (self.rec.swept_dirs.len() + self.inodes.len()).saturating_sub(before);
+        self.policy.add(found);
     }
 
     /// The driver's own sweep: reads the free space (up to `limit` bytes).
@@ -1044,194 +1096,32 @@ impl XfsHunt<'_, '_, '_> {
         Ok(())
     }
 
-    fn due(&self) -> bool {
-        if self.units == 0 {
-            return false;
-        }
-        let (n, t) = if self.flushes == 0 {
-            (FIRST_FLUSH_UNITS, FIRST_FLUSH_INTERVAL)
-        } else {
-            (
-                SUBSEQUENT_FLUSH_UNITS.max(self.rec.cands.len() / 4),
-                SUBSEQUENT_FLUSH_INTERVAL,
-            )
-        };
-        self.units >= n || self.last_flush.elapsed() >= t
-    }
-
-    /// Takes in what was found and sends what is new or re-placed.
+    /// Takes in what was found and sends what is new, re-placed or changed.
     fn flush(&mut self, last: bool) {
         let never = ScanOptions {
             stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ..self.opts.clone()
         };
         let inodes = std::mem::take(&mut self.inodes);
-        let from = self.dirs_done;
-        self.rec.ingest(from, inodes);
-        self.dirs_done = self.rec.swept_dirs.len();
+        self.rec.ingest(inodes);
         let _ = self.rec.resolve_names(&never);
+        self.rec.report_refused(self.em);
         let opts = if last { &never } else { self.opts };
-        let _ = emit_recovered(
-            self.fs,
-            self.walk,
-            self.rec,
-            self.bitmap,
-            self.sent,
-            opts,
-            self.em,
-        );
+        let _ = self
+            .placer
+            .flush(self.fs, self.walk, self.rec, self.bitmap, opts, self.em);
         self.em.flush();
-        self.units = 0;
-        self.flushes += 1;
-        self.last_flush = Instant::now();
+        self.policy.flushed();
     }
 }
 
 impl SweepObserver for XfsHunt<'_, '_, '_> {
     fn on_chunk(&mut self, offset: u64, data: &[u8]) {
         self.inspect(offset, data);
-        if !self.opts.is_cancelled() && self.due() {
+        if !self.opts.is_cancelled() && self.policy.due(self.rec.cands.len()) {
             self.flush(false);
         }
     }
-}
-
-/// Where a recovered entry goes.
-#[derive(Debug, Clone)]
-struct Placement {
-    name: String,
-    path: String,
-    parent_id: Option<u64>,
-    /// Live directory it hangs off (to emit live ancestors when live entries are not
-    /// emitted).
-    live_parent: Option<u64>,
-}
-
-struct Placer<'a> {
-    walk: &'a Walk,
-    rootino: u64,
-    cands: &'a BTreeMap<u64, Cand>,
-    /// Chosen name for each candidate.
-    best: HashMap<u64, NameRef>,
-    memo: HashMap<u64, Placement>,
-}
-
-impl Placer<'_> {
-    fn rank(&self, n: &NameRef) -> u8 {
-        match n.parent {
-            Some(p) if self.walk.live.contains(&p) && self.walk.dirs.contains_key(&p) => 0,
-            Some(p)
-                if self
-                    .cands
-                    .get(&p)
-                    .is_some_and(|c| c.kind == EntryKind::Directory) =>
-            {
-                1
-            }
-            _ => 2,
-        }
-    }
-
-    fn place(&mut self, ino: u64, visiting: &mut HashSet<u64>, depth: usize) -> Option<Placement> {
-        if let Some(p) = self.memo.get(&ino) {
-            return Some(p.clone());
-        }
-        if depth > MAX_DEPTH || !visiting.insert(ino) {
-            return None;
-        }
-        let c = self.cands.get(&ino)?;
-        let named = self.best.get(&ino).cloned();
-        let name = match &named {
-            Some(n) => n.name.clone(),
-            None if c.kind == EntryKind::Directory => format!("dir-{ino}"),
-            None => format!("inode-{ino}"),
-        };
-        let parent = named.as_ref().and_then(|n| n.parent).or(c.parent_hint);
-        let orphan = |name: &str| Placement {
-            name: name.to_string(),
-            path: join(ORPHAN_DIR, name),
-            parent_id: None,
-            live_parent: None,
-        };
-        let placed = match parent {
-            Some(p) if p == self.rootino && self.walk.root_ok => Placement {
-                name: name.clone(),
-                path: join("/", &name),
-                parent_id: None,
-                live_parent: None,
-            },
-            Some(p) if self.walk.dirs.contains_key(&p) => {
-                let pp = self
-                    .walk
-                    .dirs
-                    .get(&p)
-                    .map(|d| d.path.clone())
-                    .unwrap_or_default();
-                Placement {
-                    name: name.clone(),
-                    path: join(&pp, &name),
-                    parent_id: Some(p),
-                    live_parent: Some(p),
-                }
-            }
-            Some(p)
-                if p != ino
-                    && self
-                        .cands
-                        .get(&p)
-                        .is_some_and(|c| c.kind == EntryKind::Directory) =>
-            {
-                match self.place(p, visiting, depth + 1) {
-                    Some(pp) => Placement {
-                        name: name.clone(),
-                        path: join(&pp.path, &name),
-                        parent_id: Some(p),
-                        live_parent: None,
-                    },
-                    None => orphan(&name),
-                }
-            }
-            _ => orphan(&name),
-        };
-        visiting.remove(&ino);
-        self.memo.insert(ino, placed.clone());
-        Some(placed)
-    }
-}
-
-/// Emits a live directory and its live ancestors (used when live entries are not
-/// emitted but deleted entries need their parents).
-fn ensure_live_dirs(
-    fs: &XfsFs,
-    walk: &Walk,
-    dir: u64,
-    emitted: &mut HashSet<u64>,
-    em: &mut Emitter<'_>,
-    opts: &ScanOptions,
-) -> Result<(), BibFsError> {
-    let rootino = fs.sb().rootino;
-    let mut chain = Vec::new();
-    let mut cur = Some(dir);
-    while let Some(d) = cur {
-        if d == rootino || emitted.contains(&d) || chain.len() > 65536 {
-            break;
-        }
-        chain.push(d);
-        cur = walk.dirs.get(&d).and_then(|i| i.parent);
-    }
-    for &d in chain.iter().rev() {
-        let Some(info) = walk.dirs.get(&d) else {
-            continue;
-        };
-        let Ok(di) = fs.read_inode(d) else {
-            continue;
-        };
-        let parent = info.parent.filter(|&p| p != rootino);
-        let (e, _) = live_entry(fs, &di, parent, &info.name, &info.path);
-        em.push(e, opts)?;
-        emitted.insert(d);
-    }
-    Ok(())
 }
 
 /// Runs a full scan. A deep scan sweeps free space inside `sweep` when offered.
@@ -1269,10 +1159,11 @@ pub(crate) fn scan(
     rec.scan_unlinked(opts)?;
     rec.scan_inobt(opts, &mut em)?;
     rec.resolve_names(opts)?;
-    let mut sent = Sent::default();
+    rec.report_refused(&mut em);
+    let mut placer = Placer::new(fs.sb().rootino);
     // What the inode btrees and directories give goes out before any sweep.
     em.phase("orphans");
-    emit_recovered(fs, &walk, &rec, bitmap, &mut sent, opts, &mut em)?;
+    placer.flush(fs, &walk, &rec, bitmap, opts, &mut em)?;
     em.flush();
     if !deep {
         return Ok(());
@@ -1284,17 +1175,14 @@ pub(crate) fn scan(
         walk: &walk,
         bitmap,
         rec: &mut rec,
-        sent: &mut sent,
+        placer: &mut placer,
         em: &mut em,
         opts,
         ranges,
         cursor: 0,
         inodes: Vec::new(),
-        dirs_done: 0,
         carry: None,
-        units: 0,
-        flushes: 0,
-        last_flush: Instant::now(),
+        policy: FlushPolicy::new(),
     };
     let outcome = match sweep {
         Some(s) => match s.run(&mut hunt) {
@@ -1318,200 +1206,4 @@ pub(crate) fn scan(
     }
     em.flush();
     outcome
-}
-
-/// Sends the recovered entries that are new or re-placed since the last call, parents
-/// first.
-fn emit_recovered(
-    fs: &XfsFs,
-    walk: &Walk,
-    rec: &Recovery<'_>,
-    bitmap: Option<&BlockBitmap>,
-    sent: &mut Sent,
-    opts: &ScanOptions,
-    em: &mut Emitter<'_>,
-) -> Result<(), BibFsError> {
-    let sb = fs.sb();
-    // Choose one name per candidate inode: live parent first, then deleted parent.
-    let mut placer = Placer {
-        walk,
-        rootino: sb.rootino,
-        cands: &rec.cands,
-        best: HashMap::new(),
-        memo: HashMap::new(),
-    };
-    for n in &rec.names {
-        if n.parent == Some(n.ino) || !rec.cands.contains_key(&n.ino) {
-            continue;
-        }
-        let better = match placer.best.get(&n.ino) {
-            None => true,
-            Some(cur) => placer.rank(n) < placer.rank(cur),
-        };
-        if better {
-            placer.best.insert(n.ino, n.clone());
-        }
-    }
-    let mut out: Vec<FsEntry> = Vec::new();
-    let mut live_parents: HashSet<u64> = HashSet::new();
-    let inos: Vec<u64> = rec.cands.keys().copied().collect();
-    for (i, ino) in inos.into_iter().enumerate() {
-        if i % 1024 == 0 {
-            opts.check_cancelled()?;
-        }
-        let Some(c) = rec.cands.get(&ino) else {
-            continue;
-        };
-        let Some(p) = placer.place(ino, &mut HashSet::new(), 0) else {
-            continue;
-        };
-        if let Some(lp) = p.live_parent {
-            live_parents.insert(lp);
-        }
-        if sent.holds(ino, &p.path, p.parent_id) {
-            continue;
-        }
-        let name_ref = placer.best.get(&ino);
-        let mut extra = vec![("recovered_from", json!(c.origin))];
-        if let Some(n) = name_ref {
-            extra.push(("name_origin", json!(n.origin)));
-        } else {
-            extra.push(("name_origin", json!("none")));
-        }
-        if !c.allocated {
-            extra.push(("deleted_at_ms", json!(ms(&c.di.ctime))));
-            extra.push(("size_is_block_rounded", json!(c.kind == EntryKind::File)));
-        }
-        let source = if c.allocated
-            || c.origin == "free_space_sweep"
-            || p.path.starts_with(&format!("{ORPHAN_DIR}/"))
-        {
-            EntrySource::DeletedOrphan
-        } else {
-            EntrySource::DeletedFast
-        };
-        let mut e = build_entry(
-            fs,
-            Some(&c.di),
-            Args {
-                id: ino,
-                parent_id: p.parent_id,
-                name: p.name.clone(),
-                path: p.path.clone(),
-                kind: c.kind,
-                deleted: true,
-                source,
-                size: c.size,
-                map: Some(c.map.clone()),
-                symlink: c.symlink.clone(),
-                extra,
-            },
-        );
-        e.health = if is_realtime(&e) {
-            RecoveryHealth::Unknown
-        } else if c.allocated {
-            RecoveryHealth::Intact
-        } else {
-            match bitmap {
-                Some(b) if !e.extents.is_empty() => score_extents(b, &e.extents),
-                _ => RecoveryHealth::Unknown,
-            }
-        };
-        out.push(e);
-    }
-    // Deleted names whose inode is gone or unreadable: name-only entries.
-    let mut used: HashSet<u64> = rec.cands.keys().copied().collect();
-    let mut seen_names: HashSet<(Option<u64>, String)> = HashSet::new();
-    for n in &rec.names {
-        if !n.deleted
-            || walk.live.contains(&n.ino)
-            || rec.cands.contains_key(&n.ino)
-            || !rec.unreadable.contains(&n.ino)
-            || !seen_names.insert((n.parent, n.name.clone()))
-        {
-            continue;
-        }
-        let (path, parent_id, live_parent) = match n.parent {
-            Some(p) if p == sb.rootino && walk.root_ok => (join("/", &n.name), None, None),
-            Some(p) if walk.dirs.contains_key(&p) => {
-                let pp = walk
-                    .dirs
-                    .get(&p)
-                    .map(|d| d.path.clone())
-                    .unwrap_or_default();
-                (join(&pp, &n.name), Some(p), Some(p))
-            }
-            Some(p) => match placer.place(p, &mut HashSet::new(), 0) {
-                Some(pp)
-                    if rec
-                        .cands
-                        .get(&p)
-                        .is_some_and(|c| c.kind == EntryKind::Directory) =>
-                {
-                    (join(&pp.path, &n.name), Some(p), None)
-                }
-                _ => (join(ORPHAN_DIR, &n.name), None, None),
-            },
-            None => (join(ORPHAN_DIR, &n.name), None, None),
-        };
-        if let Some(lp) = live_parent {
-            live_parents.insert(lp);
-        }
-        let mut id = TAG_NAME
-            | (fnv64(&[
-                &n.parent.unwrap_or(0).to_le_bytes(),
-                n.name.as_bytes(),
-                &n.ino.to_le_bytes(),
-            ]) >> 1);
-        while !used.insert(id) {
-            id = TAG_NAME | ((id.wrapping_add(1)) & !TAG_NAME);
-        }
-        let kind = n.ftype.map(kind_of_ftype).unwrap_or(EntryKind::File);
-        let source = if path.starts_with(&format!("{ORPHAN_DIR}/")) {
-            EntrySource::DeletedOrphan
-        } else {
-            EntrySource::DeletedFast
-        };
-        out.push(build_entry(
-            fs,
-            None,
-            Args {
-                id,
-                parent_id,
-                name: n.name.clone(),
-                path,
-                kind,
-                deleted: true,
-                source,
-                size: 0,
-                map: None,
-                symlink: None,
-                extra: vec![
-                    ("inode", json!(n.ino)),
-                    ("name_origin", json!(n.origin)),
-                    ("inode_lost", json!(true)),
-                    ("file_type", json!(n.ftype)),
-                ],
-            },
-        ));
-    }
-    out.retain(|e| !sent.holds(e.id, &e.path, e.parent_id));
-    if !opts.include_live {
-        for d in live_parents {
-            ensure_live_dirs(fs, walk, d, &mut sent.live_dirs, em, opts)?;
-        }
-    }
-    // Parents before children.
-    out.sort_unstable_by(|a, b| {
-        a.path
-            .matches('/')
-            .count()
-            .cmp(&b.path.matches('/').count())
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    for e in out {
-        sent.record(e.id, &e.path, e.parent_id);
-        em.push(e, opts)?;
-    }
-    Ok(())
 }

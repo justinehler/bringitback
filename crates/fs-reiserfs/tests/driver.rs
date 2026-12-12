@@ -14,13 +14,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use bib_fs::conformance::SweepCheck;
 use bib_fs::{
     conformance, BibFsError, BlockDevice, BlockSweep, EntryKind, EntrySource, FilesystemDriver,
     FilesystemKind, FsEntry, MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode,
     ScanOptions, SweepObserver, SweepReport,
 };
 use bib_io::MemoryBlockDevice;
-use common::{build, Fixture, Format, BS, ORPHAN_A, ORPHAN_B};
+use common::{build, reused_ids, Fixture, Format, BS, ORPHAN_A, ORPHAN_B};
 use fs_reiserfs::ReiserDriver;
 
 const FORMATS: [Format; 2] = [Format::V36, Format::V35];
@@ -322,6 +323,77 @@ fn fused_sweep_streams_and_upgrades_mid_sweep() {
     assert!(matches!(r, Err(BibFsError::Cancelled)));
     let got = latest(got);
     find(&got, "/docs/#20/sunset.jpg");
+}
+
+#[test]
+fn reused_object_ids_stay_separate() {
+    for f in FORMATS {
+        let fx = reused_ids(f);
+        let fs = open(fx.image.clone());
+        let e = scan(fs.as_ref(), ScanMode::DeepMetadata);
+        let versions: Vec<&FsEntry> = e.iter().filter(|x| x.fs_meta["objectid"] == 30).collect();
+        assert_eq!(versions.len(), 2, "{f:?}: {versions:#?}");
+        // The newest generation keeps the object's place and id; the older one is a
+        // separate entry with only its own items.
+        let new = find(&e, "/#30");
+        assert_eq!(read_all(fs.as_ref(), new), fx.files["reused_new"], "{f:?}");
+        assert_eq!(new.extents.len(), 1);
+        let old = versions.iter().find(|x| x.id != new.id).unwrap();
+        assert!(old.name.starts_with("#30~"), "{f:?}: {}", old.name);
+        assert_eq!(old.size, BS as u64);
+        assert_eq!(read_all(fs.as_ref(), old), fx.files["reused_old"], "{f:?}");
+        assert_eq!(old.extents.len(), 1);
+        assert_eq!(old.extents[0].phys_offset, Some(330 * BS as u64));
+        assert_eq!(old.health, RecoveryHealth::Intact);
+        if f == Format::V36 {
+            assert_eq!(new.fs_meta["generation"], 9);
+            assert_eq!(old.name, "#30~gen7");
+            // A stale leaf of a live object from another generation is another file;
+            // an old copy from the live generation is not.
+            let stale = find(&e, "/docs/#12~gen3");
+            assert!(stale.deleted);
+            assert_eq!(read_all(fs.as_ref(), stale), fx.files["stale"]);
+            assert_eq!(
+                read_all(fs.as_ref(), find(&e, "/docs/tail.txt")),
+                fx.files["/docs/tail.txt"]
+            );
+            assert_eq!(e.iter().filter(|x| x.fs_meta["objectid"] == 13).count(), 1);
+        }
+        // Found in either order, the generations end up the same.
+        let mut swapped = fx.image.clone();
+        let (a, b) = (common::REUSED_OLD * BS, common::REUSED_NEW * BS);
+        swapped[a..a + BS].copy_from_slice(&fx.image[b..b + BS]);
+        swapped[b..b + BS].copy_from_slice(&fx.image[a..a + BS]);
+        let fs2 = open(swapped);
+        let e2 = scan(fs2.as_ref(), ScanMode::DeepMetadata);
+        let ids = |e: &[FsEntry]| {
+            let mut v: Vec<(u64, String)> = e
+                .iter()
+                .filter(|x| x.fs_meta["objectid"] == 30)
+                .map(|x| (x.id, x.path.clone()))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(&e), ids(&e2), "{f:?}");
+    }
+}
+
+#[test]
+fn sweep_chunking_does_not_change_results() {
+    for f in FORMATS {
+        for fx in [fixture(f).image.clone(), reused_ids(f).image] {
+            let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(fx));
+            let fs = ReiserDriver.open(Arc::clone(&dev)).unwrap();
+            for include_live in [true, false] {
+                let check = SweepCheck {
+                    include_live,
+                    ..SweepCheck::default()
+                };
+                conformance::assert_sweep_chunk_invariance(fs.as_ref(), dev.as_ref(), &check);
+            }
+        }
+    }
 }
 
 #[test]

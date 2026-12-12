@@ -17,7 +17,13 @@
 use std::collections::BTreeMap;
 
 use fs_xfs::bmap::Bmbt;
-use fs_xfs::bytes::set_cksum;
+use fs_xfs::sb::xfs_cksum;
+
+/// Computes and stores the XFS checksum of `buf` at `crc_off`.
+pub fn set_cksum(buf: &mut [u8], crc_off: usize) {
+    let c = xfs_cksum(buf, crc_off);
+    buf[crc_off..crc_off + 4].copy_from_slice(&c.to_le_bytes());
+}
 
 pub const BS: u32 = 4096;
 pub const AGBLOCKS: u32 = 1024;

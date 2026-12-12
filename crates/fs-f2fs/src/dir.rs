@@ -8,8 +8,79 @@
 //! Directories are hashed in levels of buckets; every data block of a directory is a
 //! dentry block regardless of its bucket, so listing reads every mapped block.
 
-use crate::bytes::{le16, le32, slice, u8_at};
-use crate::crc::dentry_hash;
+use bib_io::bytes::{le16, le32, slice, u8_at};
+
+fn tea_transform(buf: &mut [u32; 4], input: &[u32; 4]) {
+    let mut sum = 0u32;
+    let (mut b0, mut b1) = (buf[0], buf[1]);
+    let [a, b, c, d] = *input;
+    for _ in 0..16 {
+        sum = sum.wrapping_add(0x9E37_79B9);
+        b0 = b0.wrapping_add(
+            (b1 << 4).wrapping_add(a) ^ b1.wrapping_add(sum) ^ (b1 >> 5).wrapping_add(b),
+        );
+        b1 = b1.wrapping_add(
+            (b0 << 4).wrapping_add(c) ^ b0.wrapping_add(sum) ^ (b0 >> 5).wrapping_add(d),
+        );
+    }
+    buf[0] = buf[0].wrapping_add(b0);
+    buf[1] = buf[1].wrapping_add(b1);
+}
+
+fn str2hashbuf(msg: &[u8], len: usize) -> [u32; 4] {
+    let mut out = [0u32; 4];
+    let mut pad = (len as u32) | ((len as u32) << 8);
+    pad |= pad << 16;
+    let mut val = pad;
+    let take = len.min(16);
+    let mut w = 0usize;
+    for i in 0..take {
+        if i & 3 == 0 {
+            val = pad;
+        }
+        val = u32::from(msg.get(i).copied().unwrap_or(0)).wrapping_add(val << 8);
+        if i & 3 == 3 {
+            if let Some(s) = out.get_mut(w) {
+                *s = val;
+            }
+            w += 1;
+            val = pad;
+        }
+    }
+    if w < 4 {
+        if let Some(s) = out.get_mut(w) {
+            *s = val;
+        }
+        w += 1;
+    }
+    while w < 4 {
+        if let Some(s) = out.get_mut(w) {
+            *s = pad;
+        }
+        w += 1;
+    }
+    out
+}
+
+/// `f2fs_dentry_hash` of a (case-sensitive) name; `0` for `.` and `..`.
+pub fn dentry_hash(name: &[u8]) -> u32 {
+    if name == b"." || name == b".." {
+        return 0;
+    }
+    let mut buf = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
+    let mut p = name;
+    let mut len = name.len();
+    loop {
+        let input = str2hashbuf(p, len);
+        tea_transform(&mut buf, &input);
+        if len <= 16 {
+            break;
+        }
+        len -= 16;
+        p = p.get(16..).unwrap_or_default();
+    }
+    buf[0]
+}
 
 /// Bytes of a `f2fs_dir_entry`.
 pub const DIR_ENTRY_SIZE: usize = 11;
@@ -208,6 +279,16 @@ mod tests {
                 b[l.bitmap + s / 8] |= 1 << (s % 8);
             }
         }
+    }
+
+    #[test]
+    fn hash_basics() {
+        assert_eq!(dentry_hash(b"."), 0);
+        assert_eq!(dentry_hash(b".."), 0);
+        assert_ne!(dentry_hash(b"a"), dentry_hash(b"b"));
+        // Long names fold 16 bytes at a time.
+        let long = [b'x'; 40];
+        assert_ne!(dentry_hash(&long), dentry_hash(&long[..39]));
     }
 
     #[test]

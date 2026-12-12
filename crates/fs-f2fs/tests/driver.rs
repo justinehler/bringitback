@@ -183,6 +183,8 @@ fn deep_scan_finds_orphans_and_swept_inodes() {
     assert_eq!(swept.fs_meta["found_by"], "node sweep");
     assert_eq!(read_all(fs.as_ref(), swept), b"swept from a node segment");
     assert_eq!(swept.health, RecoveryHealth::Intact);
+    // Stale copies of the root inode are not recovered entries.
+    assert!(!entries.iter().any(|e| e.name == "inode_3"));
 
     // Files recovered through their dentries are not duplicated by the checkpoint diff.
     assert_eq!(entries.iter().filter(|e| e.name == "old.txt").count(), 1);

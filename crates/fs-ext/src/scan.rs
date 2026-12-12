@@ -3,22 +3,21 @@
 //! sweep, plus journal-transaction and earlier-format history scans.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
-use std::time::{Duration, Instant};
+use std::ops::ControlFlow;
 
+use bib_fs::stream::{Emitter, FlushPolicy, PlaceSig, SentTracker};
 use bib_fs::{
     score_extents, BibFsError, BlockBitmap, BlockSweep, EntryKind, EntrySource, FsEntry,
-    RecoveryHealth, ScanEvent, ScanMode, ScanOptions, SweepObserver, DEFAULT_BATCH_SIZE,
-    ORPHAN_DIR,
+    RecoveryHealth, ScanMode, ScanOptions, SweepObserver, ORPHAN_DIR,
 };
 use serde_json::{json, Value};
 
-use crate::bytes::to_hex;
 use crate::dir::{self, ft, DirEntry, ParsedDir};
 use crate::fs::{ExtFs, View};
 use crate::inode::{flags, mode, Inode, ROOT_INO};
 use crate::journal::{Journal, JournalCopy};
 use crate::mapping::{self, Mapping};
+use bib_io::bytes::{le16, le32, slice, to_hex};
 
 /// Most blocks read from one directory.
 const MAX_DIR_BLOCKS: u64 = 1 << 20;
@@ -52,64 +51,6 @@ pub(crate) fn node_id(block: u64) -> u64 {
 /// Id of inode `ino` of an earlier filesystem found through foreign superblock `index`.
 pub(crate) fn foreign_id(index: usize, ino: u32) -> u64 {
     TAG_FOREIGN | ((index as u64 & 0xFF) << 40) | u64::from(ino)
-}
-
-/// Batches entries into [`ScanEvent`]s.
-pub(crate) struct Emitter<'a> {
-    emit: &'a mut dyn FnMut(ScanEvent),
-    buf: Vec<FsEntry>,
-    found: u64,
-}
-
-impl<'a> Emitter<'a> {
-    pub(crate) fn new(emit: &'a mut dyn FnMut(ScanEvent)) -> Self {
-        Self {
-            emit,
-            buf: Vec::new(),
-            found: 0,
-        }
-    }
-
-    pub(crate) fn event(&mut self, ev: ScanEvent) {
-        (self.emit)(ev);
-    }
-
-    pub(crate) fn phase(&mut self, phase: &str) {
-        self.flush();
-        (self.emit)(ScanEvent::PhaseChanged {
-            phase: phase.to_string(),
-        });
-    }
-
-    pub(crate) fn warn(&mut self, msg: impl Into<String>) {
-        (self.emit)(ScanEvent::Warning(msg.into()));
-    }
-
-    pub(crate) fn progress(&mut self, phase: &str, done: u64, total: u64) {
-        (self.emit)(ScanEvent::Progress {
-            phase: phase.to_string(),
-            bytes_done: done,
-            bytes_total: total,
-            entries_found: self.found + self.buf.len() as u64,
-        });
-    }
-
-    pub(crate) fn push(&mut self, e: FsEntry, opts: &ScanOptions) -> Result<(), BibFsError> {
-        self.buf.push(e);
-        if self.buf.len() >= DEFAULT_BATCH_SIZE {
-            self.flush();
-            opts.check_cancelled()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn flush(&mut self) {
-        if !self.buf.is_empty() {
-            self.found += self.buf.len() as u64;
-            let batch = std::mem::take(&mut self.buf);
-            (self.emit)(ScanEvent::EntriesBatch(batch));
-        }
-    }
 }
 
 /// Display form of a raw name: valid UTF-8 as-is, other bytes as `%XX`.
@@ -203,13 +144,13 @@ pub(crate) fn read_dir(
     let o = view.fs.dir_options();
     let mut out = Vec::new();
     if inode.is_inline() {
-        let mut region = crate::bytes::slice(&inode.i_block, 4, 56).to_vec();
+        let mut region = slice(&inode.i_block, 4, 56).to_vec();
         if let Some(extra) = inode.inline_xattr() {
             region.extend_from_slice(&extra);
         }
         let mut p = dir::parse_block(&region, &o, true);
         // The parent is the first word of i_block.
-        let parent = crate::bytes::le32(&inode.i_block, 0);
+        let parent = le32(&inode.i_block, 0);
         if parent != 0 && parent <= o.max_inode {
             p.live.push(DirEntry {
                 inode: parent,
@@ -224,47 +165,48 @@ pub(crate) fn read_dir(
     let m = view.map_inode(inode);
     let mut damage = m.damage.clone();
     let mut read = 0u64;
-    for r in &m.runs {
-        if r.uninit {
-            continue;
-        }
-        for k in 0..r.len {
+    for r in m.runs.iter().filter(|r| !r.uninit) {
+        let flow = view.for_each_block(r.physical, r.len, &mut |phys, block| {
             if read >= MAX_DIR_BLOCKS {
                 damage.get_or_insert_with(|| "directory too large".into());
-                return (out, damage);
+                return ControlFlow::Break(());
             }
             read += 1;
-            let phys = r.physical + k;
-            let logical = r.logical + k;
-            let block = match view.read_block(phys) {
+            let logical = r.logical + (phys - r.physical);
+            let block = match block {
                 Ok(b) => b,
                 Err(e) => {
                     damage.get_or_insert_with(|| format!("directory block {phys}: {e}"));
-                    continue;
+                    return ControlFlow::Continue(());
                 }
             };
-            if dir::is_htree_node(&block, &o) {
-                continue;
+            if dir::is_htree_node(block, &o) {
+                return ControlFlow::Continue(());
             }
             if strict {
                 let ok = if logical == 0 {
-                    dir::dot_entries(&block, &o).is_some_and(|(me, _)| me == inode.ino)
+                    dir::dot_entries(block, &o).is_some_and(|(me, _)| me == inode.ino)
                 } else {
-                    dir::parse_block(&block, &o, false).well_formed
+                    dir::parse_block(block, &o, false).well_formed
                 };
                 if !ok {
                     if logical == 0 {
-                        return (out, Some("first block is no longer a directory".into()));
+                        damage = Some("first block is no longer a directory".into());
+                        return ControlFlow::Break(());
                     }
-                    continue;
+                    return ControlFlow::Continue(());
                 }
             }
-            let slack = !dir::is_htree_root(&block, &o);
-            let parsed = dir::parse_block(&block, &o, slack);
+            let slack = !dir::is_htree_root(block, &o);
+            let parsed = dir::parse_block(block, &o, slack);
             if !parsed.well_formed {
                 damage.get_or_insert_with(|| format!("directory block {phys} is damaged"));
             }
             out.push((Some(phys), parsed));
+            ControlFlow::Continue(())
+        });
+        if flow.is_break() {
+            break;
         }
     }
     (out, damage)
@@ -525,6 +467,8 @@ struct Cand {
     /// The inode no longer describes any content (only the name survives).
     content_lost: bool,
     kind: EntryKind,
+    /// Revision, set by [`Recovery::insert_cand`]: a new revision may have new content.
+    rev: u64,
 }
 
 /// A placed candidate: `(name, path, parent id, live parent directory)`.
@@ -553,6 +497,8 @@ struct Recovery<'a> {
     known_meta: HashSet<u64>,
     /// Journal directory-block copies whose owner is not known yet.
     unowned: Vec<(u64, ParsedDir)>,
+    /// Candidate revisions handed out so far.
+    revs: u64,
 }
 
 impl<'a> Recovery<'a> {
@@ -570,6 +516,7 @@ impl<'a> Recovery<'a> {
             cand_dir_blocks: HashMap::new(),
             known_meta: HashSet::new(),
             unowned: Vec::new(),
+            revs: 0,
         }
     }
 
@@ -650,6 +597,7 @@ impl<'a> Recovery<'a> {
         let csum = sb.has_group_csum();
         let first = sb.first_inode();
         let special = sb.special_inodes();
+        let per_block = bs / isz;
         let total: u64 = self
             .fs
             .groups()
@@ -657,63 +605,67 @@ impl<'a> Recovery<'a> {
             .filter(|g| g.valid)
             .map(|g| u64::from(g.used_inodes(ipg, csum)) * isz)
             .sum();
-        let mut done = 0u64;
+        // The used part of every inode table: (first block, blocks, (group, used inodes)).
+        let runs: Vec<(u64, u64, (u64, u64))> = self
+            .fs
+            .groups()
+            .iter()
+            .enumerate()
+            .filter(|(_, gd)| gd.valid)
+            .map(|(g, gd)| {
+                let used = u64::from(gd.used_inodes(ipg, csum));
+                (gd.inode_table, (used * isz).div_ceil(bs), (g as u64, used))
+            })
+            .collect();
+        opts.check_cancelled()?;
+        let mut blocks = 0u64;
         let mut unreadable = 0usize;
-        for (g, gd) in self.fs.groups().iter().enumerate() {
-            opts.check_cancelled()?;
-            if !gd.valid {
-                continue;
-            }
-            let used = u64::from(gd.used_inodes(ipg, csum));
-            let blocks = (used * isz).div_ceil(bs);
-            let per_block = bs / isz;
-            let mut b = 0u64;
-            while b < blocks {
-                let n = (blocks - b).min(SWEEP_CHUNK);
-                let data = match self.fs.read_blocks(gd.inode_table + b, n) {
-                    Ok(d) => d,
-                    Err(_) => {
-                        unreadable += 1;
-                        b += n;
-                        continue;
-                    }
-                };
-                for k in 0..(n * per_block) {
-                    let index = b * per_block + k;
-                    if index >= used {
-                        break;
-                    }
-                    let ino = (g as u64 * u64::from(ipg) + index + 1) as u32;
-                    if ino < first || self.walk.live.contains_key(&ino) {
-                        continue;
-                    }
-                    let raw = crate::bytes::slice(&data, (k * isz) as usize, isz as usize);
-                    // Cheap pre-check on i_mode / i_dtime / i_links_count.
-                    let m = crate::bytes::le16(raw, 0);
-                    if m & mode::FMT == 0 {
-                        continue;
-                    }
-                    let inode = Inode::parse(ino, raw);
-                    if inode.is_used() && inode.is_deleted() {
-                        self.table.insert(ino, inode);
-                    } else if inode.is_used()
-                        && !inode.has_flag(flags::EA_INODE)
-                        && !special.contains(&ino)
-                    {
-                        // Allocated but unreachable (its directory is damaged or gone):
-                        // a lost file.
-                        self.table.insert(ino, inode);
-                    }
+        let mut stopped = Ok(());
+        let fs = self.fs;
+        let _ = fs.for_each_run_block(runs, &mut |&(g, used), b, block| {
+            blocks += 1;
+            if blocks.is_multiple_of(256) {
+                if let Err(e) = opts.check_cancelled() {
+                    stopped = Err(e);
+                    return ControlFlow::Break(());
                 }
-                b += n;
-                done += n * bs;
+                em.progress("inode tables", (blocks * bs).min(total), total);
             }
-            if g % 64 == 0 {
-                em.progress("inode tables", done.min(total), total);
+            let Ok(data) = block else {
+                unreadable += 1;
+                return ControlFlow::Continue(());
+            };
+            for k in 0..per_block {
+                let index = b * per_block + k;
+                if index >= used {
+                    break;
+                }
+                let ino = (g * u64::from(ipg) + index + 1) as u32;
+                if ino < first || self.walk.live.contains_key(&ino) {
+                    continue;
+                }
+                let raw = slice(data, (k * isz) as usize, isz as usize);
+                // Cheap pre-check on i_mode / i_dtime / i_links_count.
+                if le16(raw, 0) & mode::FMT == 0 {
+                    continue;
+                }
+                let inode = Inode::parse(ino, raw);
+                if inode.is_used() && inode.is_deleted() {
+                    self.table.insert(ino, inode);
+                } else if inode.is_used()
+                    && !inode.has_flag(flags::EA_INODE)
+                    && !special.contains(&ino)
+                {
+                    // Allocated but unreachable (its directory is damaged or gone): a
+                    // lost file.
+                    self.table.insert(ino, inode);
+                }
             }
-        }
+            ControlFlow::Continue(())
+        });
+        stopped?;
         if unreadable > 0 {
-            em.warn(format!("{unreadable} inode table chunks are unreadable"));
+            em.warn(format!("{unreadable} inode table blocks are unreadable"));
         }
         em.progress("inode tables", total, total);
         Ok(())
@@ -769,7 +721,7 @@ impl<'a> Recovery<'a> {
                     if ino < sb.first_inode() || ino > sb.inodes_count {
                         continue;
                     }
-                    let inode = Inode::parse(ino, crate::bytes::slice(&data, k * isz, isz));
+                    let inode = Inode::parse(ino, slice(&data, k * isz, isz));
                     if inode.is_used()
                         && !inode.is_deleted()
                         && (inode.has_data_pointers() || inode.is_dir())
@@ -847,6 +799,7 @@ impl<'a> Recovery<'a> {
                         tid: Some(tid),
                         content_lost: false,
                         kind,
+                        rev: 0,
                     });
                 }
             }
@@ -876,6 +829,7 @@ impl<'a> Recovery<'a> {
                 inode: t,
                 tid: None,
                 content_lost: false,
+                rev: 0,
             },
             (_, Some((tid, h))) => Cand {
                 id: inode_id(ino),
@@ -885,6 +839,7 @@ impl<'a> Recovery<'a> {
                 source: EntrySource::DeletedJournal,
                 tid: Some(tid),
                 content_lost: false,
+                rev: 0,
             },
             (Some(t), None) if t.is_used() && named => Cand {
                 id: inode_id(ino),
@@ -894,13 +849,16 @@ impl<'a> Recovery<'a> {
                 source: EntrySource::DeletedFast,
                 tid: None,
                 content_lost: true,
+                rev: 0,
             },
             _ => return,
         };
         self.insert_cand(cand);
     }
 
-    fn insert_cand(&mut self, c: Cand) {
+    fn insert_cand(&mut self, mut c: Cand) {
+        self.revs += 1;
+        c.rev = self.revs;
         let id = c.id;
         let is_dir = c.kind == EntryKind::Directory && !c.content_lost;
         let inode = c.inode.clone();
@@ -1007,16 +965,14 @@ impl<'a> Recovery<'a> {
             self.add_dir_names(me, &parsed, NameOrigin::Sweep);
             if !self.walk.live.contains_key(&me) {
                 self.resolve(me);
-                if let std::collections::btree_map::Entry::Vacant(slot) =
-                    self.cands.entry(inode_id(me))
-                {
+                if !self.cands.contains_key(&inode_id(me)) {
                     // The directory's inode is gone: keep it as a container.
                     let inode = Inode {
                         ino: me,
                         mode: mode::DIR | 0o755,
                         ..Inode::default()
                     };
-                    slot.insert(Cand {
+                    self.insert_cand(Cand {
                         id: inode_id(me),
                         ino: me,
                         inode,
@@ -1024,6 +980,7 @@ impl<'a> Recovery<'a> {
                         tid: None,
                         content_lost: true,
                         kind: EntryKind::Directory,
+                        rev: 0,
                     });
                 }
             }
@@ -1263,7 +1220,7 @@ pub(crate) fn scan_current(
     let ctx = EmitCtx {
         fs,
         walk: &walk,
-        bitmap: bitmap.as_ref(),
+        bitmap: bitmap.as_deref(),
         include_live,
     };
     let mut out = CandOut::default();
@@ -1295,9 +1252,7 @@ pub(crate) fn scan_current(
         opts,
         hits: SweepHits::default(),
         carry: None,
-        last_flush: Instant::now(),
-        flushes: 0,
-        units: 0,
+        policy: FlushPolicy::new(),
     };
     let outcome = match sweep {
         Some(s) => match s.run(&mut hunt) {
@@ -1309,7 +1264,7 @@ pub(crate) fn scan_current(
     };
     // A stopped sweep still places what it found.
     hunt.flush(true);
-    let flushes = hunt.flushes;
+    let flushes = hunt.policy.flushes();
     let (dirs, leaves) = (hunt.hits.dirs_total, hunt.hits.leaves_total);
     drop(hunt);
     if dirs + leaves > 0 {
@@ -1339,26 +1294,21 @@ struct EmitCtx<'a> {
     include_live: bool,
 }
 
-/// What has been sent: placement signature per candidate id, live directories sent as
-/// ancestors.
+/// What has been sent.
 #[derive(Default)]
 struct CandOut {
-    /// Placement signature and "placed in the tree" (not under `/$Orphans`) per id.
-    sent: HashMap<u64, (u64, bool)>,
+    /// Placement and content of every recovered entry sent.
+    sent: SentTracker,
+    /// Content fingerprint per candidate id, with the candidate revision it describes.
+    content: HashMap<u64, (u64, u64)>,
+    /// Live directories sent as ancestors.
     live_emitted: HashSet<u32>,
 }
 
-fn place_sig(path: &str, parent: Option<u64>) -> u64 {
-    let mut h = std::hash::DefaultHasher::new();
-    path.hash(&mut h);
-    parent.hash(&mut h);
-    h.finish()
-}
-
-/// Sends the candidates that are new or re-placed since the last call, parents
-/// first. Before the end (`last == false`) a candidate whose parent is unknown is held
-/// back unless it is an orphan (the engine upgrades orphans in place, not other
-/// tiers), and so are its children.
+/// Sends the candidates that are new, re-placed or have new content since the last
+/// call, parents first. Before the end (`last == false`) a candidate whose parent is
+/// unknown is held back unless it is an orphan (the engine upgrades orphans in place,
+/// not other tiers), and so are its children.
 fn emit_cands(
     ctx: &EmitCtx<'_>,
     r: &Recovery<'_>,
@@ -1375,30 +1325,36 @@ fn emit_cands(
     order.sort_unstable();
     let mut ready: HashSet<u64> = HashSet::new();
     for (_, id) in order {
-        let (Some(c), Some((name, path, parent_id, live_parent))) =
-            (r.cands.get(&id), placed.get(&id))
-        else {
+        let (Some(c), Some(p)) = (r.cands.get(&id), placed.get(&id)) else {
             continue;
         };
+        let (_, path, parent_id, live_parent) = p;
         if !last {
             let ok = match (parent_id, live_parent) {
                 (_, Some(_)) => true,
                 (None, None) => c.source == EntrySource::DeletedOrphan,
-                (Some(p), None) => ready.contains(p) || out.sent.contains_key(p),
+                (Some(p), None) => ready.contains(p) || out.sent.contains(*p),
             };
             if !ok {
                 continue;
             }
         }
         ready.insert(id);
-        let sig = place_sig(path, *parent_id);
-        let in_tree = !path.starts_with(ORPHAN_DIR);
+        // Entries are only built again when the candidate changed.
+        let mut built = None;
+        let content = match out.content.get(&id) {
+            Some(&(rev, fp)) if rev == c.rev => fp,
+            _ => {
+                let e = cand_entry(ctx, r, c, id, p);
+                let fp = PlaceSig::of_entry(&e).content;
+                out.content.insert(id, (c.rev, fp));
+                built = Some(e);
+                fp
+            }
+        };
+        let sig = PlaceSig::new(path, *parent_id, content);
         // Only improvements are re-sent: never a move back under /$Orphans.
-        if out
-            .sent
-            .get(&id)
-            .is_some_and(|&(old, old_in_tree)| old == sig || (old_in_tree && !in_tree))
-        {
+        if out.sent.is_current(id, &sig) {
             continue;
         }
         if !ctx.include_live {
@@ -1406,38 +1362,45 @@ fn emit_cands(
                 ensure_live_dirs(ctx.fs, ctx.walk, *d, &mut out.live_emitted, em, opts)?;
             }
         }
-        let mut extra = vec![("content_lost", json!(c.content_lost))];
-        if let Some(n) = r.best_name(c) {
-            extra.push(("name_source", json!(format!("{:?}", n.origin))));
-        }
-        let (mut e, _) = build_entry(
-            r.view,
-            &c.inode,
-            EntryArgs {
-                id,
-                parent_id: *parent_id,
-                name: name.clone(),
-                path: path.clone(),
-                source: c.source,
-                tid: c.tid,
-                fallback_kind: c.kind,
-                extra,
-            },
-        );
-        e.kind = c.kind;
-        if c.content_lost && e.kind != EntryKind::Directory {
-            e.extents.clear();
-            e.size = 0;
-        }
-        e.health = if c.content_lost {
-            RecoveryHealth::Unknown
-        } else {
-            score(ctx.bitmap, &e)
-        };
-        out.sent.insert(id, (sig, in_tree));
+        let e = built.unwrap_or_else(|| cand_entry(ctx, r, c, id, p));
+        out.sent.record_sig(id, sig);
         em.push(e, opts)?;
     }
     Ok(())
+}
+
+/// The entry of candidate `c` (id `id`) at placement `p`.
+fn cand_entry(ctx: &EmitCtx<'_>, r: &Recovery<'_>, c: &Cand, id: u64, p: &Placement) -> FsEntry {
+    let (name, path, parent_id, _) = p;
+    let mut extra = vec![("content_lost", json!(c.content_lost))];
+    if let Some(n) = r.best_name(c) {
+        extra.push(("name_source", json!(format!("{:?}", n.origin))));
+    }
+    let (mut e, _) = build_entry(
+        r.view,
+        &c.inode,
+        EntryArgs {
+            id,
+            parent_id: *parent_id,
+            name: name.clone(),
+            path: path.clone(),
+            source: c.source,
+            tid: c.tid,
+            fallback_kind: c.kind,
+            extra,
+        },
+    );
+    e.kind = c.kind;
+    if c.content_lost && e.kind != EntryKind::Directory {
+        e.extents.clear();
+        e.size = 0;
+    }
+    e.health = if c.content_lost {
+        RecoveryHealth::Unknown
+    } else {
+        score(ctx.bitmap, &e)
+    };
+    e
 }
 
 /// An orphaned extent-tree leaf as an entry of its own.
@@ -1467,15 +1430,6 @@ fn leaf_entry(fs: &ExtFs, bitmap: Option<&BlockBitmap>, b: u64, m: &Mapping) -> 
     e
 }
 
-/// First mid-sweep flush after this many directory blocks / extent leaves.
-const FIRST_FLUSH_UNITS: usize = 8;
-/// Later flushes after this many.
-const SUBSEQUENT_FLUSH_UNITS: usize = 2_048;
-/// Time after which pending finds are flushed before the first flush.
-const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-/// Time after which pending finds are flushed later on.
-const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
-
 /// The orphan sweep of free blocks, fed by the engine's fused sweep or by
 /// [`ExtHunt::read_free_space`], streaming what it recovers in incremental flushes.
 struct ExtHunt<'h, 'a, 'e> {
@@ -1487,9 +1441,7 @@ struct ExtHunt<'h, 'a, 'e> {
     hits: SweepHits,
     /// A block straddling the previous chunk's end: `(block, bytes so far)`.
     carry: Option<(u64, Vec<u8>)>,
-    last_flush: Instant,
-    flushes: u32,
-    units: usize,
+    policy: FlushPolicy,
 }
 
 impl ExtHunt<'_, '_, '_> {
@@ -1525,7 +1477,8 @@ impl ExtHunt<'_, '_, '_> {
             }
             b += 1;
         }
-        self.units += self.hits.dirs.len() + self.hits.leaves.len() - before;
+        self.policy
+            .add(self.hits.dirs.len() + self.hits.leaves.len() - before);
     }
 
     /// The driver's own sweep: reads the free blocks in chunks.
@@ -1559,15 +1512,8 @@ impl ExtHunt<'_, '_, '_> {
     }
 
     fn due(&self) -> bool {
-        if self.units == 0 {
-            return false;
-        }
-        let (n, t) = if self.flushes == 0 {
-            (FIRST_FLUSH_UNITS, FIRST_FLUSH_INTERVAL)
-        } else {
-            (SUBSEQUENT_FLUSH_UNITS, SUBSEQUENT_FLUSH_INTERVAL)
-        };
-        self.units >= n || self.last_flush.elapsed() >= t
+        self.policy
+            .due(self.hits.dirs_total + self.hits.leaves_total)
     }
 
     /// Takes in what was found and sends what is new or re-placed.
@@ -1584,12 +1530,14 @@ impl ExtHunt<'_, '_, '_> {
         let _ = emit_cands(self.ctx, self.r, self.out, last, self.em, opts);
         for (b, m) in std::mem::take(&mut self.hits.leaves) {
             let e = leaf_entry(self.ctx.fs, self.ctx.bitmap, b, &m);
-            let _ = self.em.push(e, opts);
+            let sig = PlaceSig::of_entry(&e);
+            if self.out.sent.should_send(e.id, &sig) {
+                self.out.sent.record_sig(e.id, sig);
+                let _ = self.em.push(e, opts);
+            }
         }
         self.em.flush();
-        self.units = 0;
-        self.flushes += 1;
-        self.last_flush = Instant::now();
+        self.policy.flushed();
     }
 }
 
@@ -1651,7 +1599,7 @@ pub(crate) fn scan_journal_state(
             },
         );
         if !live {
-            e.health = score(bitmap.as_ref(), &e);
+            e.health = score(bitmap.as_deref(), &e);
         }
         all.push(e);
         if all.len().is_multiple_of(4096) {
@@ -1709,7 +1657,7 @@ pub(crate) fn scan_foreign(
                 )],
             },
         );
-        e.health = score(bitmap.as_ref(), &e);
+        e.health = score(bitmap.as_deref(), &e);
         all.push(e);
         if all.len().is_multiple_of(4096) {
             opts.check_cancelled()?;

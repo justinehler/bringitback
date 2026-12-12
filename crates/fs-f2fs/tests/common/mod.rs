@@ -17,8 +17,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fs_f2fs::crc::{checksum, dentry_hash, F2FS_MAGIC};
-use fs_f2fs::dir::{Layout, DIR_ENTRY_SIZE, SLOT_LEN};
+use fs_f2fs::dir::{dentry_hash, Layout, DIR_ENTRY_SIZE, SLOT_LEN};
+use fs_f2fs::sb::{checksum, F2FS_MAGIC};
 
 pub const BS: usize = 4096;
 pub const BPS: u32 = 512;

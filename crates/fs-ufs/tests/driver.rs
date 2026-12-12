@@ -12,9 +12,11 @@ mod common;
 
 use std::sync::{Arc, OnceLock};
 
+use bib_fs::conformance::{self, SweepCheck, TestMountedExt};
 use bib_fs::{
-    conformance, BlockDevice, EntryKind, EntrySource, FilesystemDriver, FilesystemKind, FsEntry,
-    MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode, ScanOptions,
+    BibFsError, BlockDevice, BlockSweep, EntryKind, EntrySource, FilesystemDriver, FilesystemKind,
+    FsEntry, MountedFs, ProbeConfidence, RecoveryHealth, ScanMode, ScanOptions, SweepObserver,
+    SweepReport,
 };
 use bib_io::MemoryBlockDevice;
 use common::{pattern, standard, Fixture, Flavor};
@@ -36,17 +38,13 @@ fn open(image: Vec<u8>) -> Box<dyn MountedFs> {
     UfsDriver.open(dev).expect("open")
 }
 
+/// The latest version of every entry of a conforming scan.
 fn scan_opts(fs: &dyn MountedFs, opts: &ScanOptions) -> Vec<FsEntry> {
-    let mut entries = Vec::new();
-    fs.scan(opts, &mut |ev| {
-        if let ScanEvent::EntriesBatch(b) = ev {
-            entries.extend(b);
-        }
-    })
-    .expect("scan");
-    let problems = conformance::check_entries(&entries);
+    let out = fs.scan_latest(opts);
+    out.result.expect("scan");
+    let problems = conformance::check_stream_events(&out.events);
     assert!(problems.is_empty(), "{problems:#?}");
-    entries
+    out.entries
 }
 
 fn scan(fs: &dyn MountedFs, mode: ScanMode) -> Vec<FsEntry> {
@@ -206,6 +204,96 @@ fn deep_scan_inode_tables() {
             .iter()
             .all(|e| e.deleted || e.kind == EntryKind::Directory));
         assert!(fs.history_points().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn sweep_chunking_does_not_change_results() {
+    for fl in FLAVORS {
+        let f = fixture(fl);
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(f.image.clone()));
+        let fs = UfsDriver.open(Arc::clone(&dev)).expect("open");
+        for include_live in [true, false] {
+            let check = SweepCheck {
+                include_live,
+                ..SweepCheck::default()
+            };
+            conformance::assert_sweep_chunk_invariance(fs.as_ref(), dev.as_ref(), &check);
+        }
+        // The deep scan parses the inode tables from the engine's sweep.
+        let mut sweep = conformance::ChunkedSweep::new(dev.as_ref(), vec![1000]);
+        let out = fs.scan_latest_with_sweep(&ScanOptions::new(ScanMode::FullWithCarve), &mut sweep);
+        out.result.expect("scan");
+        assert!(sweep.ran());
+        let kid = find(&out.entries, "/docs/inode_22/kid.txt", true);
+        assert_eq!(read_all(fs.as_ref(), kid), b"kid in an orphaned directory");
+    }
+}
+
+/// A full sweep in `chunk`-byte reads that skips `skip` (as the engine skips known live
+/// data).
+struct SkippingSweep<'a> {
+    dev: &'a dyn BlockDevice,
+    skip: (u64, u64),
+    chunk: u64,
+}
+
+impl BlockSweep for SkippingSweep<'_> {
+    fn run(&mut self, observer: &mut dyn SweepObserver) -> Result<SweepReport, BibFsError> {
+        let len = self.dev.len();
+        let mut off = 0u64;
+        while off < len {
+            if (self.skip.0..self.skip.1).contains(&off) {
+                off = self.skip.1;
+                continue;
+            }
+            let mut end = (off + self.chunk).min(len);
+            if off < self.skip.0 {
+                end = end.min(self.skip.0);
+            }
+            let mut buf = vec![0u8; (end - off) as usize];
+            self.dev.read_exact_at(off, &mut buf)?;
+            observer.on_chunk(off, &buf);
+            off = end;
+        }
+        Ok(SweepReport {
+            start_offset: 0,
+            bytes_scanned: len,
+            complete: true,
+        })
+    }
+}
+
+#[test]
+fn sweep_skipping_inode_tables_reads_them_directly() {
+    for fl in FLAVORS {
+        let f = fixture(fl);
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(f.image.clone()));
+        let fs = UfsDriver.open(Arc::clone(&dev)).expect("open");
+        let paths = |entries: &[FsEntry]| {
+            let mut v: Vec<(u64, String)> =
+                entries.iter().map(|e| (e.id, e.path.clone())).collect();
+            v.sort();
+            v
+        };
+        let want = paths(&scan(fs.as_ref(), ScanMode::DeepMetadata));
+        let table = u64::from(f.g.iblkno) * u64::from(f.g.fsize);
+        for skip in [
+            (table + 100, table + 5000),
+            (0, table + 77),
+            (table + 1, u64::MAX),
+        ] {
+            let mut sweep = SkippingSweep {
+                dev: dev.as_ref(),
+                skip,
+                chunk: 3001,
+            };
+            let out =
+                fs.scan_latest_with_sweep(&ScanOptions::new(ScanMode::FullWithCarve), &mut sweep);
+            out.result.expect("scan");
+            assert!(conformance::check_stream_events(&out.events).is_empty());
+            assert_eq!(paths(&out.entries), want, "{fl:?} skipping {skip:?}");
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 //! Byte-order-aware readers (UFS stores everything in the creating host's order).
 
-use crate::bytes::{be16, be32, be64, le16, le32, le64};
+use bib_io::bytes::{be16, be32, be64, le16, le32, le64};
 
 /// The byte order of a volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

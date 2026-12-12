@@ -5,7 +5,7 @@
 //! `rec_len` to the previous entry's and leaves the bytes in place. Walking the slack
 //! after each entry's real size therefore recovers deleted names and inode numbers.
 
-use crate::bytes::{le16, le32, slice, u8_at};
+use bib_io::bytes::{le16, le32, slice, u8_at};
 
 /// `file_type` value of the `metadata_csum` directory tail.
 pub const CSUM_TAIL_FT: u8 = 0xDE;

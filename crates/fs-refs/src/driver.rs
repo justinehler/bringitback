@@ -25,8 +25,8 @@ use bib_fs::{
 use serde_json::json;
 
 use crate::scan::{scan_checkpoint, scan_current, CP_PREFIX};
-use crate::tree::{read_entry, read_raw, Emitter};
 use crate::volume::{RefsFs, RefsMeta, SuperblockSource};
+use bib_fs::tree::{read_entry, read_raw, Emitter};
 
 /// The ReFS driver.
 #[derive(Debug, Clone, Copy, Default)]

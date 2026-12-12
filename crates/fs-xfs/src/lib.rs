@@ -13,8 +13,7 @@
 //! reported) but never required, so damaged metadata still yields what it can.
 //!
 //! Layering:
-//! - [`bytes`]: big-endian readers and CRC-32C.
-//! - [`sb`]: superblock parsing, geometry (inode / block number → byte offset) and
+//! - [`sb`]: superblock parsing, metadata checksums, geometry (inode / block number → byte offset) and
 //!   primary → secondary allocation-group superblock fallback.
 //! - [`ag`]: AGF / AGI headers and the short-form AG btrees (free-space `bnobt` /
 //!   `cntbt`, inode `inobt` / `finobt`).
@@ -38,7 +37,6 @@
 
 pub mod ag;
 pub mod bmap;
-pub mod bytes;
 pub mod dir;
 pub mod driver;
 pub mod fs;

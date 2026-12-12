@@ -13,6 +13,10 @@ Read-only, panic-free F2FS (Linux / Android) recovery driver for BringItBack.
 | Older checkpoint | The second checkpoint pack is a `HistoryKind::Checkpoint` history point; deep scans add entries that existed then and are gone now | `DeletedCheckpoint` |
 | Orphans | Checkpoint orphan list (unlinked while open), NAT-allocated inodes no directory reaches, and stale inode blocks in invalid slots of node segments (placed through `i_pino`) | `DeletedOrphan` |
 
+The node-segment sweep runs after everything metadata alone finds has been streamed;
+in `FullWithCarve` scans it shares the engine's single block sweep
+(`MountedFs::scan_with_sweep`) instead of reading node segments itself.
+
 Health of deleted entries is scored against the SIT validity maps (SIT journal
 first). Content: inline data, direct pointers and direct / indirect / double-indirect
 node trees, sparse blocks as holes.
@@ -28,4 +32,4 @@ node trees, sparse blocks as holes.
 
 Tested on synthetic images (`tests/common`) covering both checkpoint packs, compact
 and normal summaries, NAT journal overrides, orphan lists and inline / multi-level
-data; plus mutation, truncation and garbage tests.
+data; plus mutation, truncation and garbage tests and a sweep chunk-invariance test.

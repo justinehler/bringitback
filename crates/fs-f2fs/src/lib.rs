@@ -10,19 +10,19 @@
 //! packs).
 //!
 //! Layering:
-//! - [`bytes`], [`crc`]: little-endian readers, the F2FS CRC-32 and dentry hash.
-//! - [`sb`]: the two superblock copies (byte 1024 of blocks 0 and 1).
+//! - [`sb`]: the two superblock copies (byte 1024 of blocks 0 and 1) and the F2FS
+//!   CRC-32.
 //! - [`cp`]: the two checkpoint packs (newest valid one is current, the other is a
 //!   history point), NAT / SIT version bitmaps, NAT and SIT journals in the
 //!   checkpoint's summary blocks, and the orphan inode list.
 //! - [`node`]: inode, direct and indirect node blocks and the block map (inline data,
 //!   direct, single-, double- and triple-level node pointers).
-//! - [`dir`]: dentry blocks and inline dentries, including deleted entries left in
-//!   free slots.
+//! - [`dir`]: dentry blocks and inline dentries (and the dentry name hash), including
+//!   deleted entries left in free slots.
 //! - [`fs`]: [`F2fsFs`] and per-checkpoint views (NAT lookups with journal overrides,
 //!   SIT validity maps).
-//! - [`scan`], [`driver`]: the recovery scan and the [`bib_fs`] driver.
-//! - [`tree`]: generic path resolution and entry emission.
+//! - [`scan`], [`driver`]: the recovery scan (path resolution and emission through
+//!   [`bib_fs::tree`]) and the [`bib_fs`] driver.
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -35,16 +35,13 @@
 )]
 #![warn(missing_debug_implementations)]
 
-pub mod bytes;
 pub mod cp;
-pub mod crc;
 pub mod dir;
 pub mod driver;
 pub mod fs;
 pub mod node;
 pub mod sb;
 pub mod scan;
-pub mod tree;
 
 pub use driver::F2fsDriver;
 pub use fs::F2fsFs;

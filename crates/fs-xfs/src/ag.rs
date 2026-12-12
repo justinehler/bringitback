@@ -4,10 +4,10 @@
 
 use std::collections::HashSet;
 
+use bib_io::bytes::{be16, be32, be64};
 use bib_io::BlockDevice;
 
-use crate::bytes::{be16, be32, be64, verify_cksum};
-use crate::sb::{Superblock, XFS_AGF_MAGIC, XFS_AGI_MAGIC};
+use crate::sb::{verify_cksum, Superblock, XFS_AGF_MAGIC, XFS_AGI_MAGIC};
 
 /// Deepest short-form btree followed.
 pub const MAX_BTREE_LEVELS: u16 = 9;

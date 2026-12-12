@@ -1,6 +1,6 @@
 //! Block group descriptors (32-byte ext2/3 layout and 64-byte `INCOMPAT_64BIT` layout).
 
-use crate::bytes::{le16, le32};
+use bib_io::bytes::{le16, le32};
 
 /// `bg_flags`: the inode table and bitmap are not initialized.
 pub const BG_INODE_UNINIT: u16 = 0x0001;

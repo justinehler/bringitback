@@ -18,12 +18,13 @@ use bib_fs::{
     FilesystemKind, FsEntry, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, ScanEvent,
     ScanMode, ScanOptions, UnlockCredentials,
 };
+use bib_io::bytes::le32;
 use serde_json::json;
 
 use crate::fs::JfsFs;
 use crate::inode::FILESYSTEM_I;
 use crate::sb::{find_superblock, SbLocation, Superblock};
-use crate::tree::{read_entry, read_raw, Emitter};
+use bib_fs::tree::{read_entry, read_raw, Emitter};
 
 /// The JFS driver.
 #[derive(Debug, Clone, Copy, Default)]
@@ -99,9 +100,8 @@ impl FilesystemDriver for JfsDriver {
 /// Whether aggregate inode 16 (the fileset inode map) is in place.
 fn fileset_inode_ok(dev: &dyn BlockDevice, sb: &Superblock) -> bool {
     let off = crate::sb::AITBL_OFF + u64::from(FILESYSTEM_I) * crate::sb::DISIZE;
-    crate::bytes::read_vec(dev, off, 512, 512).is_some_and(|b| {
-        crate::bytes::le32(&b, 8) == FILESYSTEM_I && crate::bytes::le32(&b, 4) == 1 && sb.bsize > 0
-    })
+    crate::fs::read_vec(dev, off, 512, 512)
+        .is_some_and(|b| le32(&b, 8) == FILESYSTEM_I && le32(&b, 4) == 1 && sb.bsize > 0)
 }
 
 type BitmapState = (Arc<BlockBitmap>, usize);

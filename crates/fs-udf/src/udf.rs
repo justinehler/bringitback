@@ -1,12 +1,12 @@
 //! UDF volume structure (ECMA-167 parts 3 and 4 as profiled by OSTA UDF 1.02–2.60).
 
+use bib_fs::tree::push_run;
 use bib_fs::{BlockBitmap, BlockDevice, ExtentRun};
+use bib_io::bytes::{le16, le32, le64, slice, u8_at};
 
-use crate::bytes::{le16, le32, le64, read_vec, slice, u8_at};
 use crate::desc::{
-    ad_type, dstring, parse_ads, regid_ident, tag, timestamp, Ad, LbAddr, LongAd, Tag,
+    ad_type, dstring, parse_ads, read_vec, regid_ident, tag, timestamp, Ad, LbAddr, LongAd, Tag,
 };
-use crate::tree::push_run;
 
 /// Byte offset of the Volume Recognition Sequence.
 pub const VRS_OFFSET: u64 = 32768;
@@ -605,12 +605,17 @@ impl UdfVolume<'_> {
 
     /// First sector of the physical partition behind map `part`.
     pub fn part_start(&self, part: u16) -> Option<u64> {
+        self.part_sectors(part).map(|(start, _)| start)
+    }
+
+    /// Sectors `(first, count)` of the physical partition behind map `part`.
+    pub fn part_sectors(&self, part: u16) -> Option<(u64, u64)> {
         match self.vds.maps.get(usize::from(part))? {
             PartMap::Physical { number }
             | PartMap::Sparable { number }
-            | PartMap::Metadata { number, .. } => {
-                self.partition(*number).map(|p| u64::from(p.start))
-            }
+            | PartMap::Metadata { number, .. } => self
+                .partition(*number)
+                .map(|p| (u64::from(p.start), u64::from(p.length))),
             PartMap::Unsupported { .. } => None,
         }
     }
@@ -742,7 +747,14 @@ impl UdfVolume<'_> {
         let end = with_bitmap
             .map(|p| u64::from(p.start) + u64::from(p.length))
             .max()?;
-        let mut bm = BlockBitmap::new(first * bs, bs as u32, end - first, true).ok()?;
+        let mut bm = BlockBitmap::new_bounded(
+            first.checked_mul(bs)?,
+            u32::try_from(bs).ok()?,
+            end - first,
+            true,
+            self.dev().len(),
+        )
+        .ok()?;
         let mut any = false;
         for p in &self.vds.partitions {
             let Some((len, pos)) = p.bitmap else { continue };

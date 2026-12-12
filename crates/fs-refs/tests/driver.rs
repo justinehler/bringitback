@@ -11,6 +11,7 @@ mod common;
 
 use std::sync::{Arc, OnceLock};
 
+use bib_fs::conformance::{assert_sweep_chunk_invariance, SweepCheck};
 use bib_fs::{
     conformance, BlockDevice, EntryKind, EntrySource, FilesystemDriver, FilesystemKind, FsEntry,
     HistoryKind, MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode, ScanOptions,
@@ -240,6 +241,21 @@ impl bib_fs::BlockSweep for ChunkSweep {
             bytes_scanned: len,
             complete: true,
         })
+    }
+}
+
+#[test]
+fn sweep_chunking_does_not_change_results() {
+    for v in VERS {
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(fixture(v).image.clone()));
+        let fs = RefsDriver.open(Arc::clone(&dev)).unwrap();
+        for include_live in [true, false] {
+            let check = SweepCheck {
+                include_live,
+                ..SweepCheck::default()
+            };
+            assert_sweep_chunk_invariance(fs.as_ref(), dev.as_ref(), &check);
+        }
     }
 }
 

@@ -22,14 +22,13 @@
 //! cluster-addressed metadata).
 //!
 //! Layering:
-//! - [`bytes`], [`crc`]: readers, CRC-32C and CRC-64/ECMA-182.
 //! - [`vbr`]: the boot sector and geometry.
 //! - [`meta`]: metadata block headers and block references.
 //! - [`node`]: `MSB+` B+ tree nodes, rows, slack (deleted) rows and tree walks.
 //! - [`volume`]: superblocks, checkpoints, the object table, directory and file rows,
 //!   and the allocator bitmap.
-//! - [`scan`], [`driver`]: recovery scan and driver.
-//! - [`tree`]: generic path resolution and entry emission.
+//! - [`scan`], [`driver`]: recovery scan and driver. Path resolution and entry
+//!   emission come from [`bib_fs::tree`].
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -42,13 +41,10 @@
 )]
 #![warn(missing_debug_implementations)]
 
-pub mod bytes;
-pub mod crc;
 pub mod driver;
 pub mod meta;
 pub mod node;
 pub mod scan;
-pub mod tree;
 pub mod vbr;
 pub mod volume;
 

@@ -5,10 +5,10 @@
 use std::collections::HashSet;
 
 use bib_fs::ExtentRun;
+use bib_io::bytes::{be16, be32, be64};
 use bib_io::BlockDevice;
 
-use crate::bytes::{be16, be32, be64, verify_cksum};
-use crate::sb::Superblock;
+use crate::sb::{verify_cksum, Superblock};
 
 /// `BMAP` (v4 long-form btree block).
 pub const BMAP_MAGIC: u32 = 0x424D_4150;

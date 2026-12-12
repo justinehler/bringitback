@@ -6,8 +6,10 @@
 
 use bib_fs::BlockDevice;
 
-use crate::bytes::{read_vec, slice};
+use bib_io::bytes::{c_string, slice, u8_at};
+
 use crate::endian::Endian;
+use crate::fs::read_vec;
 
 /// UFS1 magic.
 pub const FS_UFS1_MAGIC: u32 = 0x0001_1954;
@@ -77,11 +79,6 @@ pub struct Superblock {
     pub nffree: u64,
 }
 
-fn cstr(b: &[u8]) -> String {
-    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    String::from_utf8_lossy(b.get(..end).unwrap_or_default()).into_owned()
-}
-
 fn pow2(v: u32) -> bool {
     v != 0 && v & (v - 1) == 0
 }
@@ -124,13 +121,13 @@ impl Superblock {
             cgsize: u(160),
             ipg: u(184),
             fpg: u(188),
-            clean: crate::bytes::u8_at(b, 209),
+            clean: u8_at(b, 209),
             volname: if ufs2 {
-                cstr(slice(b, 680, 32))
+                c_string(slice(b, 680, 32))
             } else {
                 String::new()
             },
-            last_mount: cstr(slice(b, 212, 468)),
+            last_mount: c_string(slice(b, 212, 468)),
             sblockloc: if ufs2 { e.u64(b, 1000) } else { location },
             size: if ufs2 {
                 e.u64(b, 1080)

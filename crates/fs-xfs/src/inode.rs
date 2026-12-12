@@ -2,9 +2,9 @@
 //! version 3 (v5, CRC-protected) cores, timestamps and fork geometry.
 
 use bib_fs::time::from_unix_secs_nanos;
+use bib_io::bytes::{be16, be32, be64, u8_at};
 
-use crate::bytes::{be16, be32, be64, u8_at, verify_cksum};
-use crate::sb::Superblock;
+use crate::sb::{verify_cksum, Superblock};
 
 /// `IN`.
 pub const XFS_DINODE_MAGIC: u16 = 0x494E;

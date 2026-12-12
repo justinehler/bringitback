@@ -2,9 +2,11 @@
 //! optionally through a journal overlay (the state as of an older transaction).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::ControlFlow;
+use std::sync::{Arc, OnceLock};
 
 use bib_fs::{BibFsError, BlockBitmap, FilesystemKind};
+use bib_io::bytes::{le16, le32, slice};
 use bib_io::BlockDevice;
 
 use crate::dir::DirOptions;
@@ -16,6 +18,18 @@ use crate::superblock::{self, group_has_super, incompat, Superblock, SuperblockS
 
 /// Largest group descriptor table read (bytes).
 const MAX_GDT_BYTES: u64 = 256 << 20;
+/// Most bytes one coalesced metadata read covers.
+const MAX_SLAB_BYTES: u64 = 4 << 20;
+
+/// Called with each block of a coalesced read (or why it could not be read); return
+/// [`ControlFlow::Break`] to stop.
+pub(crate) type BlockVisitor<'v> =
+    dyn FnMut(u64, Result<&[u8], BibFsError>) -> ControlFlow<()> + 'v;
+
+/// [`BlockVisitor`] of tagged runs: called with the run's tag and the block's index in
+/// the run.
+pub(crate) type RunBlockVisitor<'v, T> =
+    dyn FnMut(&T, u64, Result<&[u8], BibFsError>) -> ControlFlow<()> + 'v;
 
 /// An opened ext2/3/4 filesystem.
 pub struct ExtFs {
@@ -24,6 +38,8 @@ pub struct ExtFs {
     source: SuperblockSource,
     groups: Vec<GroupDesc>,
     warnings: Vec<String>,
+    /// The allocation bitmap, read on first use and shared by every scan.
+    bitmap: OnceLock<Arc<BlockBitmap>>,
 }
 
 impl std::fmt::Debug for ExtFs {
@@ -54,13 +70,13 @@ impl ExtFs {
         source: SuperblockSource,
     ) -> Result<ExtFs, BibFsError> {
         sb.validate().map_err(BibFsError::Corrupt)?;
-        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         let mut fs = ExtFs {
             dev,
             sb,
             source,
             groups: Vec::new(),
             warnings: Vec::new(),
+            bitmap: OnceLock::new(),
         };
         if let SuperblockSource::Backup { group, .. } = source {
             fs.warnings.push(format!(
@@ -119,10 +135,7 @@ impl ExtFs {
         let mut invalid = 0usize;
         for g in 0..count {
             let off = (g * dsz) as usize;
-            let mut gd = GroupDesc::parse(
-                crate::bytes::slice(&raw, off, dsz as usize),
-                self.sb.desc_size(),
-            );
+            let mut gd = GroupDesc::parse(slice(&raw, off, dsz as usize), self.sb.desc_size());
             if !gd.check(self.sb.blocks_count, itable_blocks) {
                 invalid += 1;
             }
@@ -215,6 +228,81 @@ impl ExtFs {
         Ok(b)
     }
 
+    /// Blocks per coalesced read.
+    fn slab_blocks(&self) -> u64 {
+        (MAX_SLAB_BYTES / self.block_size().max(1)).max(1)
+    }
+
+    /// Hands blocks `start..start + len` to `on` in order, reading them in slabs of at
+    /// most 4 MiB. A slab that cannot be read is retried block by block, so one bad
+    /// sector costs only its own block.
+    pub(crate) fn for_each_block(
+        &self,
+        start: u64,
+        len: u64,
+        on: &mut BlockVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let bs = usize::try_from(self.block_size()).unwrap_or(1).max(1);
+        let end = start.saturating_add(len);
+        let mut blk = start;
+        while blk < end {
+            let n = (end - blk).min(self.slab_blocks());
+            match self.read_blocks(blk, n) {
+                Ok(data) => {
+                    for (b, block) in (blk..).zip(data.chunks_exact(bs)) {
+                        on(b, Ok(block))?;
+                    }
+                }
+                Err(e) if n == 1 => on(blk, Err(e))?,
+                Err(_) => {
+                    for b in blk..blk + n {
+                        match self.read_block(b) {
+                            Ok(block) => on(b, Ok(&block))?,
+                            Err(e) => on(b, Err(e))?,
+                        }
+                    }
+                }
+            }
+            blk += n;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Reads block runs `(start, len, tag)` in physical order, coalescing runs that
+    /// follow each other on disk into shared slab reads (see
+    /// [`for_each_block`](Self::for_each_block)), and hands every block to
+    /// `on(tag, index of the block in its run, block)`.
+    pub(crate) fn for_each_run_block<T>(
+        &self,
+        mut runs: Vec<(u64, u64, T)>,
+        on: &mut RunBlockVisitor<'_, T>,
+    ) -> ControlFlow<()> {
+        runs.retain(|r| r.1 > 0);
+        runs.sort_by_key(|r| r.0);
+        let mut i = 0;
+        while let Some(&(first, len, _)) = runs.get(i) {
+            let mut end = first.saturating_add(len);
+            let mut j = i + 1;
+            while let Some(r) = runs.get(j).filter(|r| r.0 == end) {
+                end = r.0.saturating_add(r.1);
+                j += 1;
+            }
+            let span = runs.get(i..j).unwrap_or_default();
+            let mut cur = 0;
+            self.for_each_block(first, end - first, &mut |b, block| {
+                while span.get(cur).is_some_and(|r| b >= r.0.saturating_add(r.1)) {
+                    cur += 1;
+                }
+                match span.get(cur) {
+                    Some((start, _, tag)) => on(tag, b - start, block),
+                    None => ControlFlow::Continue(()),
+                }
+            })?;
+            i = j;
+        }
+        ControlFlow::Continue(())
+    }
+
     /// `(group, block holding the inode, byte offset in that block)` of inode `ino`.
     pub fn inode_location(&self, ino: u32) -> Option<(usize, u64, usize)> {
         if ino == 0 || ino > self.sb.inodes_count {
@@ -266,13 +354,12 @@ impl ExtFs {
                 // s_jnl_blocks: i_block[15], i_size_high, i_size.
                 let jb = &self.sb.jnl_blocks;
                 let mut i = Inode {
-                    size: (u64::from(crate::bytes::le32(jb, 60)) << 32)
-                        | u64::from(crate::bytes::le32(jb, 64)),
+                    size: (u64::from(le32(jb, 60)) << 32) | u64::from(le32(jb, 64)),
                     ..Inode::default()
                 };
-                i.i_block.copy_from_slice(crate::bytes::slice(jb, 0, 60));
+                i.i_block.copy_from_slice(slice(jb, 0, 60));
                 i.mode = crate::inode::mode::REG;
-                if crate::bytes::le16(jb, 0) == mapping::EXTENT_MAGIC {
+                if le16(jb, 0) == mapping::EXTENT_MAGIC {
                     i.flags = crate::inode::flags::EXTENTS;
                 }
                 let size = i.size;
@@ -317,12 +404,21 @@ impl ExtFs {
         Ok(j)
     }
 
-    /// The block allocation bitmap assembled from every group's `bg_block_bitmap`.
-    /// Groups flagged `BLOCK_UNINIT` are free; unreadable bitmaps are allocated.
+    /// The block allocation bitmap assembled from every group's `bg_block_bitmap`,
+    /// read once and cached. Groups flagged `BLOCK_UNINIT` are free; unreadable bitmaps
+    /// and blocks past the end of the device are allocated.
     ///
     /// With bigalloc each bit covers one cluster, so the bitmap's unit is the
     /// cluster size.
-    pub fn allocation_bitmap(&self) -> Result<BlockBitmap, BibFsError> {
+    pub fn allocation_bitmap(&self) -> Result<Arc<BlockBitmap>, BibFsError> {
+        if let Some(b) = self.bitmap.get() {
+            return Ok(Arc::clone(b));
+        }
+        let b = Arc::new(self.read_allocation_bitmap()?);
+        Ok(Arc::clone(self.bitmap.get_or_init(|| b)))
+    }
+
+    fn read_allocation_bitmap(&self) -> Result<BlockBitmap, BibFsError> {
         let ratio = u64::from(self.sb.cluster_ratio());
         if ratio == 0 {
             return Err(BibFsError::Corrupt(
@@ -334,37 +430,30 @@ impl ExtFs {
         let unit_u32 = u32::try_from(unit)
             .map_err(|_| BibFsError::LimitExceeded(format!("cluster size {unit}")))?;
         let fdb = u64::from(self.sb.first_data_block);
-        let total = (self.sb.blocks_count - fdb).div_ceil(ratio);
+        let total = self.sb.blocks_count.saturating_sub(fdb).div_ceil(ratio);
+        let mut bm = BlockBitmap::new_bounded(fdb * block, unit_u32, total, true, self.dev.len())?;
         let bpg = u64::from(self.sb.bitmap_bits_per_group());
-        let bytes_len = usize::try_from(total.div_ceil(8))
-            .map_err(|_| BibFsError::LimitExceeded("bitmap too large".into()))?;
-        if total > bib_fs::bitmap::MAX_BITMAP_BLOCKS {
-            return Err(BibFsError::LimitExceeded(format!(
-                "allocation bitmap of {total} blocks"
-            )));
-        }
-        let mut bytes = vec![0xFFu8; bytes_len];
-        let per_group = (bpg / 8) as usize;
+        // Bitmap blocks to read: (block, 1, first unit of the group).
+        let mut runs = Vec::new();
         for (g, gd) in self.groups.iter().enumerate() {
-            let start = g * per_group;
-            let Some(dst) = bytes.get_mut(start..(start + per_group).min(bytes_len)) else {
-                continue;
-            };
+            let first = (g as u64).saturating_mul(bpg);
+            if first >= bm.block_count() {
+                break;
+            }
             if gd.flags & BG_BLOCK_UNINIT != 0 {
-                dst.fill(0);
-                continue;
-            }
-            if !gd.valid || gd.block_bitmap == 0 || gd.block_bitmap >= self.sb.blocks_count {
-                continue;
-            }
-            if let Ok(b) = self.read_block(gd.block_bitmap) {
-                let n = dst.len().min(b.len());
-                if let (Some(d), Some(s)) = (dst.get_mut(..n), b.get(..n)) {
-                    d.copy_from_slice(s);
-                }
+                bm.set_range(first, bpg, false);
+            } else if gd.valid && gd.block_bitmap != 0 && gd.block_bitmap < self.sb.blocks_count {
+                runs.push((gd.block_bitmap, 1, first));
             }
         }
-        BlockBitmap::from_lsb_bytes(fdb * block, unit_u32, total, &bytes)
+        // With flex_bg the bitmaps are contiguous: they are read in a few large slabs.
+        let _ = self.for_each_run_block(runs, &mut |&first, _, block| {
+            if let Ok(b) = block {
+                bm.copy_lsb_bytes(first, bpg, b);
+            }
+            ControlFlow::Continue(())
+        });
+        Ok(bm)
     }
 
     /// Superblocks at the standard backup locations that describe a *different*
@@ -415,6 +504,39 @@ impl<'a> View<'a> {
         self.fs.read_block(blk)
     }
 
+    /// [`ExtFs::for_each_block`] through the overlay: blocks with a journal copy are
+    /// read from the copy.
+    pub(crate) fn for_each_block(
+        &self,
+        start: u64,
+        len: u64,
+        on: &mut BlockVisitor<'_>,
+    ) -> ControlFlow<()> {
+        let Some(overlay) = self.overlay else {
+            return self.fs.for_each_block(start, len, on);
+        };
+        let end = start.saturating_add(len);
+        let mut blk = start;
+        while blk < end {
+            if let Some(c) = overlay.get(&blk) {
+                match self.fs.read_copy(c) {
+                    Ok(b) => on(blk, Ok(&b))?,
+                    Err(e) => on(blk, Err(e))?,
+                }
+                blk += 1;
+                continue;
+            }
+            // Up to the next overlaid block (at most one slab at a time).
+            let limit = end.min(blk.saturating_add(self.fs.slab_blocks()));
+            let next = (blk + 1..limit)
+                .find(|b| overlay.contains_key(b))
+                .unwrap_or(limit);
+            self.fs.for_each_block(blk, next - blk, on)?;
+            blk = next;
+        }
+        ControlFlow::Continue(())
+    }
+
     /// Reads inode `ino`.
     pub fn read_inode(&self, ino: u32) -> Result<Inode, BibFsError> {
         let (_, blk, off) = self.fs.inode_location(ino).ok_or_else(|| {
@@ -423,7 +545,7 @@ impl<'a> View<'a> {
         let isz = self.fs.sb.inode_size() as usize;
         if let Some(c) = self.overlay.and_then(|o| o.get(&blk)) {
             let b = self.fs.read_copy(c)?;
-            return Ok(Inode::parse(ino, crate::bytes::slice(&b, off, isz)));
+            return Ok(Inode::parse(ino, slice(&b, off, isz)));
         }
         let mut b = vec![0u8; isz];
         let byte = blk

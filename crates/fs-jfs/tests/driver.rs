@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use bib_fs::conformance::SweepCheck;
 use bib_fs::{
     conformance, BibFsError, BlockDevice, BlockSweep, EntryKind, EntrySource, FilesystemDriver,
     FilesystemKind, FsEntry, MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode,
@@ -301,6 +302,20 @@ fn fused_sweep_streams_orphans_mid_sweep() {
     assert!(matches!(r, Err(BibFsError::Cancelled)));
     let got = latest(got);
     find(&got, "/docs/lost_dir/recovered.txt");
+}
+
+#[test]
+fn sweep_chunking_does_not_change_results() {
+    let f = fixture();
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(f.image.clone()));
+    let fs = JfsDriver.open(Arc::clone(&dev)).unwrap();
+    for include_live in [true, false] {
+        let check = SweepCheck {
+            include_live,
+            ..SweepCheck::default()
+        };
+        conformance::assert_sweep_chunk_invariance(fs.as_ref(), dev.as_ref(), &check);
+    }
 }
 
 #[test]

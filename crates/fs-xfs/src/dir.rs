@@ -7,8 +7,9 @@
 //! low 32 bits of the inode number, the name length and the name survive, as do
 //! entries merged into an earlier free region. [`parse_data_block`] recovers them.
 
-use crate::bytes::{be16, be32, be64, u8_at, verify_cksum};
-use crate::sb::Superblock;
+use bib_io::bytes::{be16, be32, be64, u8_at};
+
+use crate::sb::{verify_cksum, Superblock};
 
 /// `XD2B`: v4 single-block directory.
 pub const XD2B: u32 = 0x5844_3242;

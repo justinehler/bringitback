@@ -4,7 +4,7 @@
 //! magic (`ReIsErFs` for the 3.5 format, `ReIsEr2Fs` / `ReIsEr3Fs` for 3.6) sits at
 //! byte 52 of the superblock.
 
-use crate::bytes::{format_uuid, le16, le32, slice};
+use bib_io::bytes::{format_uuid, le16, le32, slice};
 
 /// Standard superblock offset.
 pub const SB_OFFSET: u64 = 65_536;
@@ -197,7 +197,7 @@ impl Superblock {
 /// Finds the superblock at 64 KiB, then at 8 KiB.
 pub fn find_superblock(dev: &dyn bib_fs::BlockDevice) -> Option<Superblock> {
     for off in [SB_OFFSET, SB_OFFSET_OLD] {
-        let Some(b) = crate::bytes::read_vec(dev, off, 512, 512) else {
+        let Some(b) = crate::fs::read_vec(dev, off, 512, 512) else {
             continue;
         };
         if let Some(sb) = Superblock::parse(&b, off) {

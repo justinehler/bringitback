@@ -16,8 +16,9 @@
 //! A backup copy lives in the last sector of the volume.
 
 use bib_fs::BlockDevice;
+use bib_io::bytes::{le16, le32, le64, slice, u8_at};
 
-use crate::bytes::{le16, le32, le64, read_vec, slice, u8_at};
+use crate::meta::read_vec;
 
 /// The file system signature at offset 3.
 pub const SIGNATURE: &[u8; 8] = b"ReFS\0\0\0\0";

@@ -1,7 +1,8 @@
 //! Node blocks: inodes (`struct f2fs_inode`), direct and indirect nodes, their
 //! footers, and the logical-block → block-address map of a file.
 
-use crate::bytes::{le16, le32, le64, slice, u8_at};
+use bib_io::bytes::{le16, le32, le64, slice, u8_at};
+
 use crate::sb::BLOCK_SIZE;
 
 /// Offset of the node footer in a node block.

@@ -9,9 +9,9 @@
 
 use std::collections::HashSet;
 
-use crate::bytes::{le16, le32, slice, u8_at, utf16_units};
 use crate::inode::{bt, PageSource, MAX_TREE_DEPTH, MAX_TREE_PAGES};
 use crate::sb::{Pxd, PSIZE};
+use bib_io::bytes::{le16, le32, slice, u8_at, utf16_units};
 
 /// Slot size.
 pub const SLOT: usize = 32;

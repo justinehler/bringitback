@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use bib_fs::{BibFsError, ExtentRun};
 
-use crate::bytes::{le16, le32};
+use bib_io::bytes::{le16, le32};
 
 /// `eh_magic`.
 pub const EXTENT_MAGIC: u16 = 0xF30A;

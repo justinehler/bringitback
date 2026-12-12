@@ -35,6 +35,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use bib_fs::stream::Emitter;
 use bib_fs::{
     read_from_extents, AllocationBitmap, BibFsError, BlockSweep, EncryptionInfo, EntryKind,
     FilesystemDriver, FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs,
@@ -43,13 +44,13 @@ use bib_fs::{
 use bib_io::BlockDevice;
 use serde_json::json;
 
-use crate::bytes::from_hex;
 use crate::fs::ExtFs;
 use crate::journal::Journal;
-use crate::scan::{self, Emitter};
+use crate::scan;
 use crate::superblock::{
     self, compat, incompat, ro_compat, Superblock, SuperblockSource, SUPERBLOCK_OFFSET,
 };
+use bib_io::bytes::from_hex;
 
 /// Prefix of journal-transaction history ids.
 const JOURNAL_PREFIX: &str = "journal:";

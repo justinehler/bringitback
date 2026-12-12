@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use bib_fs::{BibFsError, BlockBitmap, BlockDevice, ExtentRun};
+use bib_io::bytes::{be32, be64};
 
 use crate::ag;
 use crate::bmap::{self, Bmbt};
-use crate::bytes::{be32, be64};
 use crate::dir::{self, DirBlock};
 use crate::inode::{fmt, Dinode};
 use crate::sb::{find_superblock, FoundSuperblock, Superblock, SuperblockSource};
@@ -49,7 +49,6 @@ impl XfsFs {
     pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self, BibFsError> {
         let found = find_superblock(dev.as_ref(), true)
             .ok_or_else(|| BibFsError::Corrupt("no valid XFS superblock found".into()))?;
-        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         Ok(Self { dev, found })
     }
 
@@ -276,9 +275,10 @@ impl XfsFs {
 
     /// The allocation bitmap from every AG's free-space btree. Blocks of AGs whose
     /// free-space btrees are unreadable stay allocated; their numbers are returned.
+    /// The bitmap never extends past the device, whatever the superblock claims.
     pub fn build_bitmap(&self) -> Result<(BlockBitmap, Vec<u32>), BibFsError> {
         let sb = self.sb();
-        let mut bm = BlockBitmap::new(0, sb.blocksize, sb.dblocks, true)?;
+        let mut bm = BlockBitmap::new_bounded(0, sb.blocksize, sb.dblocks, true, self.dev.len())?;
         let mut failed = Vec::new();
         for agno in 0..sb.agcount {
             match ag::free_extents(self.dev(), sb, agno) {

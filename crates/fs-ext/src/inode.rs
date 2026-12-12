@@ -3,7 +3,7 @@
 
 use bib_fs::EntryKind;
 
-use crate::bytes::{le16, le32, rd, slice, u8_at};
+use bib_io::bytes::{array, le16, le32, slice, u8_at};
 
 /// The root directory.
 pub const ROOT_INO: u32 = 2;
@@ -179,7 +179,7 @@ impl Inode {
             flags: le32(b, 0x20),
             generation: le32(b, 0x64),
             file_acl: u64::from(le32(b, 0x68)) | (u64::from(le16(b, 0x76)) << 32),
-            i_block: rd(b, 0x28),
+            i_block: array(b, 0x28).unwrap_or([0; 60]),
             extra_isize,
             xattr_area,
         }

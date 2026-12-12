@@ -11,26 +11,25 @@
 //!   longer list: inodes are recognised by their inode-extent self reference, leaf
 //!   `dtpage`s by their self address. Orphaned directories name their children and
 //!   find their parent through `idotdot`; everything found is streamed while the sweep
-//!   runs (see [`crate::stream`]).
+//!   runs (see [`bib_fs::tree::OrphanStream`]).
 //!
 //! [`ScanMode::FastOnly`]: bib_fs::ScanMode::FastOnly
 //! [`ScanMode::DeepMetadata`]: bib_fs::ScanMode::DeepMetadata
 
 use std::collections::{HashSet, VecDeque};
 
+use bib_fs::tree::{emit_nodes, fnv64, Emitter, Node, OrphanStream, MAX_DEPTH};
 use bib_fs::{
     AllocationBitmap, BibFsError, BlockBitmap, BlockSweep, EntryKind, EntrySource, RecoveryHealth,
     ScanMode, ScanOptions, SweepObserver,
 };
+use bib_io::bytes::{display_bytes, le32, slice};
 use serde_json::{json, Map};
 
-use crate::bytes::{display_bytes, le32, read_vec, slice};
 use crate::dir::{orphan_leaf, DirListing};
-use crate::fs::{JfsFs, MAX_SYMLINK};
+use crate::fs::{read_vec, JfsFs, MAX_SYMLINK};
 use crate::inode::{Dinode, ROOT_I};
 use crate::sb::{DISIZE, INOSPEREXT, INOSPERIAG};
-use crate::stream::OrphanStream;
-use crate::tree::{emit_nodes, fnv64, Emitter, Node, MAX_DEPTH};
 
 /// Id tag of deleted names.
 pub const TAG_DIRENT: u64 = 1 << 63;
@@ -128,8 +127,9 @@ fn inode_node(
         health: None,
         extents,
         inline,
-        segments: Vec::new(),
+        generation: u64::from(d.gen),
         meta,
+        ..Node::default()
     }
 }
 

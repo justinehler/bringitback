@@ -18,6 +18,9 @@
 //!                    root item naming "gone.txt" (2,22)
 //! block 40 (journal) copy of a leaf: file (10,23) and a docs item naming it
 //! ```
+//!
+//! 3.6 stat data carries generation = object id. [`reused_ids`] adds leaves holding
+//! two generations of one object id and stale copies of live objects.
 
 #![allow(dead_code, clippy::indexing_slicing, clippy::unwrap_used)]
 
@@ -29,6 +32,9 @@ pub const ROOT: u32 = 100;
 pub const ORPHAN_A: usize = 300;
 pub const ORPHAN_B: usize = 305;
 pub const JOURNAL_LEAF: usize = 40;
+pub const REUSED_OLD: usize = 320;
+pub const REUSED_NEW: usize = 322;
+pub const STALE_LIVE: usize = 324;
 const T0: u32 = 1_650_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,7 +149,8 @@ fn internal(children: &[(u32, usize)], keys: &[&It], f: Format) -> Vec<u8> {
     b
 }
 
-fn sd(f: Format, mode: u16, size: u64, nlink: u32, k: u32) -> Vec<u8> {
+/// Stat data; `k` seeds the times (larger is newer), `generation` is stored on 3.6.
+fn sd(f: Format, mode: u16, size: u64, nlink: u32, k: u32, generation: u32) -> Vec<u8> {
     match f {
         Format::V36 => {
             let mut b = vec![0u8; 44];
@@ -156,6 +163,7 @@ fn sd(f: Format, mode: u16, size: u64, nlink: u32, k: u32) -> Vec<u8> {
             put32(&mut b, 28, T0 + 10 + k);
             put32(&mut b, 32, T0 + 20 + k);
             put32(&mut b, 36, size.div_ceil(512) as u32);
+            put32(&mut b, 40, generation);
             b
         }
         Format::V35 => {
@@ -214,12 +222,31 @@ const REG: u16 = 0o100_644;
 const LNK: u16 = 0o120_777;
 
 fn sd_item(f: Format, dir_id: u32, oid: u32, mode: u16, size: u64) -> It {
+    sd_item_gen(f, dir_id, oid, mode, size, oid, oid)
+}
+
+fn sd_item_gen(
+    f: Format,
+    dir_id: u32,
+    oid: u32,
+    mode: u16,
+    size: u64,
+    k: u32,
+    generation: u32,
+) -> It {
     It {
         dir_id,
         oid,
         offset: 0,
         ty: Ty::Sd,
-        body: sd(f, mode, size, if mode == DIR { 2 } else { 1 }, oid),
+        body: sd(
+            f,
+            mode,
+            size,
+            if mode == DIR { 2 } else { 1 },
+            k,
+            generation,
+        ),
         count: 0xFFFF,
     }
 }
@@ -491,4 +518,40 @@ pub fn build(f: Format) -> Fixture {
         files,
         format: f,
     }
+}
+
+/// [`build`] plus free-space leaves with two generations of object (2, 30): the older
+/// one (generation 7) a one-block file at block 330, the newer one (generation 9) a
+/// tail. On 3.6 also a stale leaf of live object (10, 12) from generation 3 and a copy
+/// of live object (10, 13) from its own generation (an old copy, not another object).
+pub fn reused_ids(f: Format) -> Fixture {
+    let mut fx = build(f);
+    let old = pattern(30, BS);
+    let new = b"the object id was reused for this file".to_vec();
+    let img = &mut fx.image;
+    img[330 * BS..331 * BS].copy_from_slice(&old);
+    let a = vec![
+        sd_item_gen(f, 2, 30, REG, BS as u64, 30, 7),
+        indirect(2, 30, &[330]),
+    ];
+    img[REUSED_OLD * BS..(REUSED_OLD + 1) * BS].copy_from_slice(&leaf(&a, f));
+    let b = vec![
+        sd_item_gen(f, 2, 30, REG, new.len() as u64, 40, 9),
+        direct(2, 30, 0, &new, f),
+    ];
+    img[REUSED_NEW * BS..(REUSED_NEW + 1) * BS].copy_from_slice(&leaf(&b, f));
+    fx.files.insert("reused_old".into(), old);
+    fx.files.insert("reused_new".into(), new);
+    if f == Format::V36 {
+        let stale = b"an older file that had object id 12".to_vec();
+        let c = vec![
+            sd_item_gen(f, 10, 12, REG, stale.len() as u64, 1, 3),
+            direct(10, 12, 0, &stale, f),
+            sd_item_gen(f, 10, 13, REG, 10, 2, 13),
+            direct(10, 13, 0, b"0123456789", f),
+        ];
+        img[STALE_LIVE * BS..(STALE_LIVE + 1) * BS].copy_from_slice(&leaf(&c, f));
+        fx.files.insert("stale".into(), stale);
+    }
+    fx
 }

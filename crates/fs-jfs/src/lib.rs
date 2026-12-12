@@ -5,7 +5,6 @@
 //! ([`JfsDriver`]).
 //!
 //! Layering:
-//! - [`bytes`]: bounds-checked readers.
 //! - [`sb`]: the aggregate superblock (primary `0x8000`, secondary `0xF000`, device
 //!   tail) and extent descriptors.
 //! - [`inode`]: `dinode`s and the `xtroot` / `xtpage` extent B+-tree.
@@ -14,9 +13,8 @@
 //! - [`fs`]: aggregate inode table, inode allocation map (IAGs) and block allocation
 //!   map (`dmap`s).
 //! - [`scan`], [`driver`]: the recovery scan (live tree, inode tables, fused
-//!   free-space sweep) and the driver.
-//! - [`tree`], [`stream`]: generic path resolution, entry emission and incremental
-//!   orphan placement.
+//!   free-space sweep) and the driver. Path resolution, entry emission and
+//!   incremental orphan placement come from [`bib_fs::tree`].
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -29,15 +27,12 @@
 )]
 #![warn(missing_debug_implementations)]
 
-pub mod bytes;
 pub mod dir;
 pub mod driver;
 pub mod fs;
 pub mod inode;
 pub mod sb;
 pub mod scan;
-pub mod stream;
-pub mod tree;
 
 pub use driver::JfsDriver;
 pub use fs::JfsFs;

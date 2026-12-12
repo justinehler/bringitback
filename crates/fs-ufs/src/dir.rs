@@ -5,7 +5,8 @@
 //! until the space is reused, so [`parse_chunk`] also returns records found in the
 //! slack after each live record's real size.
 
-use crate::bytes::{slice, u8_at};
+use bib_io::bytes::{slice, u8_at};
+
 use crate::endian::Endian;
 
 /// Directory chunk size.

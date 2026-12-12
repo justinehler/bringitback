@@ -7,9 +7,9 @@
 //! layouts `mkfs.xfs` produces by default, and (when opening, not probing) a bounded
 //! linear search.
 
+use bib_io::bytes::{array, be16, be32, be64, format_uuid, le32, u8_at};
+use bib_io::checksum::{crc32c, crc32c_append};
 use bib_io::BlockDevice;
-
-use crate::bytes::{be16, be32, be64, format_uuid, u8_at, verify_cksum};
 
 /// `XFSB`.
 pub const XFS_SB_MAGIC: u32 = 0x5846_5342;
@@ -118,9 +118,25 @@ pub struct Superblock {
 }
 
 fn arr16(b: &[u8], off: usize) -> [u8; 16] {
-    b.get(off..off + 16)
-        .and_then(|s| s.try_into().ok())
-        .unwrap_or([0; 16])
+    array(b, off).unwrap_or([0; 16])
+}
+
+/// The XFS metadata checksum of `buf`: CRC-32C with the four bytes at `crc_off`
+/// treated as zero (XFS stores the result little-endian at `crc_off`).
+pub fn xfs_cksum(buf: &[u8], crc_off: usize) -> u32 {
+    let end = crc_off.saturating_add(4);
+    let head = crc32c(buf.get(..crc_off.min(buf.len())).unwrap_or_default());
+    let zeroed = if end <= buf.len() {
+        crc32c_append(head, &[0; 4])
+    } else {
+        head
+    };
+    crc32c_append(zeroed, buf.get(end..).unwrap_or_default())
+}
+
+/// Whether the XFS checksum stored at `crc_off` of `buf` is correct.
+pub fn verify_cksum(buf: &[u8], crc_off: usize) -> bool {
+    crc_off.saturating_add(4) <= buf.len() && xfs_cksum(buf, crc_off) == le32(buf, crc_off)
 }
 
 fn ceil_log2(v: u64) -> u32 {
@@ -569,6 +585,21 @@ fn linear_search(
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksum_treats_the_crc_field_as_zero() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        let mut buf = vec![7u8; 64];
+        let c = xfs_cksum(&buf, 8);
+        let mut zeroed = buf.clone();
+        zeroed[8..12].fill(0);
+        assert_eq!(c, crc32c(&zeroed));
+        buf[8..12].copy_from_slice(&c.to_le_bytes());
+        assert!(verify_cksum(&buf, 8));
+        buf[20] ^= 1;
+        assert!(!verify_cksum(&buf, 8));
+        assert!(!verify_cksum(&buf, 62));
+    }
 
     #[test]
     fn logs() {

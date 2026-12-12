@@ -2,13 +2,12 @@
 
 use std::sync::Arc;
 
+use bib_fs::tree::push_run;
 use bib_fs::{read_from_extents, BibFsError, BlockBitmap, BlockDevice, ExtentRun};
 
-use crate::bytes::read_vec;
 use crate::cg::CylGroup;
 use crate::inode::{map_blocks, BlockMap, Dinode, PtrSource};
 use crate::sb::{find_superblock, Flavor, Superblock};
-use crate::tree::push_run;
 
 /// The root directory's inode number.
 pub const ROOT_INO: u64 = 2;
@@ -16,6 +15,17 @@ pub const ROOT_INO: u64 = 2;
 pub const MAX_DIR_BYTES: u64 = 64 << 20;
 /// Largest slow-symlink target read.
 pub const MAX_SYMLINK: u64 = 4096;
+
+/// Reads exactly `len` bytes at `off` of `dev`, or `None` (short device, I/O error or
+/// a length above `max`).
+pub(crate) fn read_vec(dev: &dyn BlockDevice, off: u64, len: usize, max: usize) -> Option<Vec<u8>> {
+    if len > max || off.checked_add(len as u64)? > dev.len() {
+        return None;
+    }
+    let mut v = vec![0u8; len];
+    dev.read_exact_at(off, &mut v).ok()?;
+    Some(v)
+}
 
 /// An opened UFS filesystem.
 #[derive(Debug)]
@@ -29,7 +39,6 @@ impl UfsFs {
     pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self, BibFsError> {
         let sb = find_superblock(dev.as_ref())
             .ok_or_else(|| BibFsError::NotFound("no UFS superblock".into()))?;
-        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         Ok(Self { dev, sb })
     }
 
@@ -114,7 +123,7 @@ impl UfsFs {
     /// groups that failed.
     pub fn build_bitmap(&self) -> Result<(BlockBitmap, Vec<u32>), BibFsError> {
         let sb = &self.sb;
-        let mut bm = BlockBitmap::new(0, sb.fsize, sb.size, true)?;
+        let mut bm = BlockBitmap::new_bounded(0, sb.fsize, sb.size, true, self.dev.len())?;
         let mut failed = Vec::new();
         for c in 0..sb.ncg {
             match self.read_cg(c) {

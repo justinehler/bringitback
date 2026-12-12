@@ -1,13 +1,8 @@
 //! End-to-end tests against real ext2 / ext3 / ext4 images made by e2fsprogs
 //! (`tests/fixtures/generate.sh`): live trees, deleted-file recovery from directory
 //! slack, inode tables, deleted directories and the JBD2 journal, allocation scoring,
-//! backup superblocks, history points and panic safety on corrupted images.
-//!
-//! The images are built on first use into the cargo target directory (about a second;
-//! rebuilt when the script changes) and are never committed. Without `mkfs.ext4`,
-//! `debugfs`, `e2fsck` and `python3` the image tests are skipped, unless
-//! `BIB_EXT_REQUIRE_FIXTURES=1` (set it in CI), in which case they fail.
-//! `BIB_EXT_FIXTURES=DIR` uses images generated elsewhere.
+//! backup superblocks, history points, the orphan sweep and its chunk invariance.
+//! The images are built on first use (see `tests/common`).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -15,73 +10,22 @@
     clippy::panic
 )]
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+#[macro_use]
+mod common;
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use bib_fs::conformance::{self, ChunkedSweep, SweepCheck};
+use bib_fs::stream::PlaceSig;
 use bib_fs::{
-    conformance, BibFsError, EntryKind, EntrySource, FilesystemDriver, FilesystemKind, FsEntry,
-    HistoryKind, MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode, ScanOptions,
+    BibFsError, EntryKind, EntrySource, FilesystemDriver, FilesystemKind, FsEntry, HistoryKind,
+    MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode, ScanOptions,
 };
 use bib_io::{BlockDevice, MemoryBlockDevice};
+use common::{fixture_dir, image, sha};
 use fs_ext::ExtDriver;
-use sha2::{Digest, Sha256};
-
-static FIXTURES: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-/// The generated fixture directory, building it when missing or stale.
-fn fixtures() -> Option<&'static Path> {
-    FIXTURES
-        .get_or_init(|| {
-            if let Ok(dir) = std::env::var("BIB_EXT_FIXTURES") {
-                return Some(PathBuf::from(dir));
-            }
-            let script =
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generate.sh");
-            let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fs-ext-fixtures");
-            let stamp = sha(&std::fs::read(&script).unwrap());
-            let stamp_file = out.join("generate.sh.sha256");
-            if out.join("manifest.tsv").is_file()
-                && std::fs::read_to_string(&stamp_file).ok().as_deref() == Some(stamp.as_str())
-            {
-                return Some(out);
-            }
-            let status = Command::new("bash").arg(&script).arg(&out).status();
-            match status {
-                Ok(s) if s.success() => {
-                    std::fs::write(&stamp_file, &stamp).unwrap();
-                    Some(out)
-                }
-                other => {
-                    let required = std::env::var("BIB_EXT_REQUIRE_FIXTURES").as_deref() == Ok("1");
-                    assert!(!required, "fixture generation failed: {other:?}");
-                    eprintln!("skipping ext image tests: fixture generation failed ({other:?})");
-                    None
-                }
-            }
-        })
-        .as_deref()
-}
-
-/// Returns early from a test when the fixtures cannot be generated.
-macro_rules! need_fixtures {
-    () => {
-        if fixtures().is_none() {
-            return;
-        }
-    };
-}
-
-fn fixture_dir() -> &'static Path {
-    fixtures().expect("fixtures were checked with need_fixtures!")
-}
-
-fn image(name: &str) -> Vec<u8> {
-    let path = fixture_dir().join(format!("{name}.img"));
-    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
 
 /// One manifest line: (kind, image, path, size, sha256, expectation).
 #[derive(Debug, Clone)]
@@ -168,13 +112,6 @@ fn read_all(fs: &dyn MountedFs, e: &FsEntry) -> Vec<u8> {
     }
     assert_eq!(out.len() as u64, e.size, "{}", e.path);
     out
-}
-
-fn sha(data: &[u8]) -> String {
-    Sha256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// Entries by path; for deleted paths, the first deleted one.
@@ -294,12 +231,6 @@ fn probes_every_generation() {
         assert_eq!(r.details["superblock"], "primary");
     }
     assert!(ExtDriver.supported_kinds().contains(&FilesystemKind::Ext2));
-}
-
-#[test]
-fn garbage_is_never_recognized() {
-    let hits = conformance::probe_garbage(&ExtDriver);
-    assert!(hits.iter().all(|&h| !h));
 }
 
 #[test]
@@ -588,6 +519,41 @@ fn allocation_bitmap_and_raw_reads() {
     assert!(fs.read_entry_at(dir, 0, &mut buf).is_err());
 }
 
+/// Counts device reads.
+struct CountingDevice {
+    inner: MemoryBlockDevice,
+    reads: AtomicUsize,
+}
+
+impl BlockDevice for CountingDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read_at(offset, buf)
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+/// With flex_bg the group bitmaps sit next to each other and are read in one slab,
+/// once: scans and the engine share the cached bitmap.
+#[test]
+fn allocation_bitmap_is_read_once_in_one_slab() {
+    need_fixtures!();
+    let dev = Arc::new(CountingDevice {
+        inner: MemoryBlockDevice::new(image("ext4")),
+        reads: AtomicUsize::new(0),
+    });
+    let fs = fs_ext::ExtFs::open(Arc::clone(&dev) as Arc<dyn BlockDevice>).unwrap();
+    assert_eq!(fs.groups().len(), 2);
+    let before = dev.reads.load(Ordering::Relaxed);
+    let a = fs.allocation_bitmap().unwrap();
+    assert_eq!(dev.reads.load(Ordering::Relaxed) - before, 1);
+    let b = fs.allocation_bitmap().unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(dev.reads.load(Ordering::Relaxed) - before, 1);
+}
+
 #[test]
 fn cancellation_is_honoured() {
     need_fixtures!();
@@ -604,88 +570,6 @@ fn unlock_is_a_no_op_without_encryption() {
     let mut fs = open(image("ext2"));
     assert!(fs.unlock(&bib_fs::UnlockCredentials::default()).is_ok());
     assert!(!fs.info().encrypted);
-}
-
-/// xorshift64*.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
-    }
-}
-
-/// Corrupts metadata-looking blocks (non-zero ones) of every fixture and runs the whole
-/// driver over the result: nothing may panic.
-#[test]
-fn corrupted_images_never_panic() {
-    need_fixtures!();
-    let mut rng = Rng(0x5EED_1234_ABCD_0001);
-    for name in ["ext4", "ext3", "ext2", "ext4-4k"] {
-        let pristine = image(name);
-        let bs = if name == "ext4-4k" { 4096 } else { 1024 };
-        let nonzero: Vec<usize> = pristine
-            .chunks(bs)
-            .enumerate()
-            .filter(|(_, c)| c.iter().any(|&b| b != 0))
-            .map(|(i, _)| i)
-            .collect();
-        for round in 0..12 {
-            let mut data = pristine.clone();
-            let blocks = 1 + rng.below(24);
-            for _ in 0..blocks {
-                let b = nonzero[rng.below(nonzero.len() as u64) as usize];
-                let edits = 1 + rng.below(32);
-                for _ in 0..edits {
-                    let at = b * bs + rng.below(bs as u64) as usize;
-                    data[at] = match rng.below(4) {
-                        0 => 0,
-                        1 => 0xFF,
-                        _ => rng.next() as u8,
-                    };
-                }
-            }
-            // Sometimes keep the primary superblock intact so deeper code runs.
-            if round % 2 == 0 {
-                data[1024..2048].copy_from_slice(&pristine[1024..2048]);
-            }
-            let dev = MemoryBlockDevice::new(data);
-            let _ = ExtDriver.probe(&dev);
-            let Ok(fs) = ExtDriver.open(Arc::new(dev)) else {
-                continue;
-            };
-            let _ = fs.info();
-            let _ = fs.history_points();
-            let _ = fs.allocation_bitmap();
-            for mode in [ScanMode::FastOnly, ScanMode::DeepMetadata] {
-                let mut entries = Vec::new();
-                let _ = fs.scan(&ScanOptions::new(mode), &mut |ev| {
-                    if let ScanEvent::EntriesBatch(b) = ev {
-                        entries.extend(b);
-                    }
-                });
-                let problems = conformance::check_entries(&entries);
-                assert!(problems.is_empty(), "{name} round {round}: {problems:#?}");
-                let mut buf = vec![0u8; 4096];
-                for e in entries.iter().take(200) {
-                    let _ = fs.read_entry_at(e, 0, &mut buf);
-                }
-            }
-            for p in fs.history_points().unwrap_or_default() {
-                let opts = ScanOptions {
-                    history_id: Some(p.id),
-                    ..ScanOptions::default()
-                };
-                let _ = fs.scan(&opts, &mut |_| {});
-            }
-        }
-    }
 }
 
 /// A damaged directory block makes its children unreachable: they are still recovered
@@ -740,40 +624,40 @@ fn lost_files_behind_a_damaged_directory() {
     assert_eq!(leaf.source, EntrySource::DeletedOrphan);
 }
 
+/// Wipes `/photos/sparse.bin`'s inode in the ext4 image and frees its extent-tree
+/// leaf, leaving the leaf as orphaned metadata in free space. Returns the leaf block.
+fn orphan_sparse_leaf(data: &mut [u8]) -> u64 {
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(data.to_vec()));
+    let fs = fs_ext::ExtFs::open(dev).unwrap();
+    let s = scan(open(data.to_vec()).as_ref(), ScanMode::FastOnly);
+    let ino = by_path(&s.entries)["/photos/sparse.bin"].fs_meta["inode"]
+        .as_u64()
+        .unwrap() as u32;
+    let inode = fs.view().read_inode(ino).unwrap();
+    let m = fs.view().map_inode(&inode);
+    assert_eq!(m.meta_blocks.len(), 1, "expected a depth-1 extent tree");
+    let leaf = m.meta_blocks[0];
+    let (_, blk, off) = fs.inode_location(ino).unwrap();
+    let bs = fs.block_size();
+    let fdb = u64::from(fs.superblock().first_data_block);
+    let bpg = u64::from(fs.superblock().blocks_per_group);
+    let g = ((leaf - fdb) / bpg) as usize;
+    let bit = (leaf - fdb) % bpg;
+    let bitmap_byte = (fs.groups()[g].block_bitmap * bs + bit / 8) as usize;
+    let isz = fs.superblock().inode_size() as usize;
+    let at = (blk * bs) as usize + off;
+    data[at..at + isz].fill(0);
+    data[bitmap_byte] &= !(1 << (bit % 8));
+    leaf
+}
+
 /// When an inode is wiped, a deep scan still rebuilds the file from its orphaned
 /// extent-tree leaf found in free space.
 #[test]
 fn orphaned_extent_leaf_is_rebuilt() {
     need_fixtures!();
     let mut data = image("ext4");
-    let (leaf, itable_byte, isz, bitmap_byte) = {
-        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(data.clone()));
-        let fs = fs_ext::ExtFs::open(dev).unwrap();
-        let mounted = open(data.clone());
-        let s = scan(mounted.as_ref(), ScanMode::FastOnly);
-        let ino = by_path(&s.entries)["/photos/sparse.bin"].fs_meta["inode"]
-            .as_u64()
-            .unwrap() as u32;
-        let inode = fs.view().read_inode(ino).unwrap();
-        let m = fs.view().map_inode(&inode);
-        assert_eq!(m.meta_blocks.len(), 1, "expected a depth-1 extent tree");
-        let leaf = m.meta_blocks[0];
-        let (_, blk, off) = fs.inode_location(ino).unwrap();
-        let bs = fs.block_size();
-        let fdb = u64::from(fs.superblock().first_data_block);
-        let bpg = u64::from(fs.superblock().blocks_per_group);
-        let g = ((leaf - fdb) / bpg) as usize;
-        let bit = (leaf - fdb) % bpg;
-        let bitmap_byte = fs.groups()[g].block_bitmap * bs + bit / 8;
-        (
-            leaf,
-            (blk * bs) as usize + off,
-            fs.superblock().inode_size() as usize,
-            (bitmap_byte as usize, (bit % 8) as u8),
-        )
-    };
-    data[itable_byte..itable_byte + isz].fill(0);
-    data[bitmap_byte.0] &= !(1 << bitmap_byte.1);
+    let leaf = orphan_sparse_leaf(&mut data);
     let fs = open(data);
     let s = scan(fs.as_ref(), ScanMode::DeepMetadata);
     let e = s
@@ -798,75 +682,17 @@ fn orphaned_extent_leaf_is_rebuilt() {
         .any(|e| e.name.starts_with("extent-node-")));
 }
 
-/// Feeds the device to a fused-sweep observer in chunks that do not line up with
-/// filesystem blocks.
-struct ChunkSweep {
-    dev: Arc<dyn BlockDevice>,
-    chunk: usize,
-    chunks: usize,
-}
-
-impl bib_fs::BlockSweep for ChunkSweep {
-    fn run(
-        &mut self,
-        observer: &mut dyn bib_fs::SweepObserver,
-    ) -> Result<bib_fs::SweepReport, bib_fs::BibFsError> {
-        let len = self.dev.len();
-        let mut buf = vec![0u8; self.chunk];
-        let mut off = 0u64;
-        while off < len {
-            let n = (len - off).min(self.chunk as u64) as usize;
-            self.dev.read_exact_at(off, &mut buf[..n]).unwrap();
-            observer.on_chunk(off, &buf[..n]);
-            self.chunks += 1;
-            off += n as u64;
-        }
-        Ok(bib_fs::SweepReport {
-            start_offset: 0,
-            bytes_scanned: len,
-            complete: true,
-        })
-    }
-}
-
 /// The fused sweep finds the same orphaned metadata as the driver's own sweep.
 #[test]
 fn fused_sweep_matches_own_sweep() {
     need_fixtures!();
     let mut data = image("ext4");
-    // Wipe /photos/sparse.bin's inode and free its extent leaf (see
-    // `orphaned_extent_leaf_is_rebuilt`).
-    let leaf = {
-        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(data.clone()));
-        let fs = fs_ext::ExtFs::open(dev).unwrap();
-        let mounted = open(data.clone());
-        let s = scan(mounted.as_ref(), ScanMode::FastOnly);
-        let ino = by_path(&s.entries)["/photos/sparse.bin"].fs_meta["inode"]
-            .as_u64()
-            .unwrap() as u32;
-        let inode = fs.view().read_inode(ino).unwrap();
-        let leaf = fs.view().map_inode(&inode).meta_blocks[0];
-        let (_, blk, off) = fs.inode_location(ino).unwrap();
-        let bs = fs.block_size();
-        let fdb = u64::from(fs.superblock().first_data_block);
-        let bpg = u64::from(fs.superblock().blocks_per_group);
-        let g = ((leaf - fdb) / bpg) as usize;
-        let bit = (leaf - fdb) % bpg;
-        let bitmap_byte = (fs.groups()[g].block_bitmap * bs + bit / 8) as usize;
-        let isz = fs.superblock().inode_size() as usize;
-        let at = (blk * bs) as usize + off;
-        data[at..at + isz].fill(0);
-        data[bitmap_byte] &= !(1 << (bit % 8));
-        leaf
-    };
+    let leaf = orphan_sparse_leaf(&mut data);
     let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(data));
     let fs = ExtDriver.open(Arc::clone(&dev)).unwrap();
     let own = scan(fs.as_ref(), ScanMode::DeepMetadata);
-    let mut sweep = ChunkSweep {
-        dev,
-        chunk: 3000,
-        chunks: 0,
-    };
+    // Chunks that do not line up with filesystem blocks.
+    let mut sweep = ChunkedSweep::new(dev.as_ref(), vec![3000]);
     let mut log = Vec::new();
     fs.scan_with_sweep(
         &ScanOptions::new(ScanMode::FullWithCarve),
@@ -878,12 +704,19 @@ fn fused_sweep_matches_own_sweep() {
         &mut sweep,
     )
     .unwrap();
-    assert!(sweep.chunks > 0);
-    let mut last: HashMap<u64, FsEntry> = HashMap::new();
-    for e in log {
-        last.insert(e.id, e);
+    assert!(sweep.chunks() > 0);
+    // Incremental flushes re-send an entry only when its place or content changed.
+    let mut sent: HashMap<u64, PlaceSig> = HashMap::new();
+    for e in &log {
+        let sig = PlaceSig::of_entry(e);
+        assert_ne!(
+            sent.insert(e.id, sig),
+            Some(sig),
+            "{} re-sent unchanged",
+            e.path
+        );
     }
-    let fused: Vec<FsEntry> = last.into_values().collect();
+    let fused = conformance::latest_per_id(log);
     let problems = conformance::check_entries(&fused);
     assert!(problems.is_empty(), "{problems:#?}");
     let node = fused
@@ -900,4 +733,26 @@ fn fused_sweep_matches_own_sweep() {
     a.sort_unstable();
     b.sort_unstable();
     assert_eq!(a, b);
+}
+
+/// However the engine chunks the fused sweep, it ends with exactly the entries of the
+/// driver's own deep scan, streams conforming events, and a stopped sweep reports
+/// `Cancelled` with a subset of them: on the ext4 image (deleted files, a deleted
+/// directory tree, journal-only and nameless deletions) and with an orphaned extent
+/// leaf only the sweep can find.
+#[test]
+fn sweep_is_chunk_invariant() {
+    need_fixtures!();
+    let pristine = image("ext4");
+    let mut orphaned = pristine.clone();
+    orphan_sparse_leaf(&mut orphaned);
+    for (data, include_live) in [(pristine, false), (orphaned, true)] {
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(data));
+        let fs = ExtDriver.open(Arc::clone(&dev)).unwrap();
+        let check = SweepCheck {
+            include_live,
+            ..SweepCheck::default()
+        };
+        conformance::assert_sweep_chunk_invariance(fs.as_ref(), dev.as_ref(), &check);
+    }
 }

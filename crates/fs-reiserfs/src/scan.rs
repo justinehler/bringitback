@@ -10,24 +10,35 @@
 //!   copies of tree blocks) are swept for formatted leaves that pass every structural
 //!   check (`blk_level == 1`, item heads in bounds and packed, free space consistent).
 //!   Their items rebuild deleted objects; their directory items name them. Recovered
-//!   folders and files are streamed while the sweep runs (see [`crate::stream`]).
+//!   folders and files are streamed while the sweep runs (see
+//!   [`bib_fs::tree::OrphanStream`]).
+//!
+//! # Reused object ids
+//!
+//! ReiserFS reuses object ids, so leaves found by the sweep can hold items of different
+//! objects under one key. Sweep items are grouped by `(dir_id, objectid, generation)`:
+//! the 3.6 stat-data generation when there is one, otherwise the stat-data record
+//! itself; items without stat data in their leaf join the version whose stat data was
+//! found last. Each version is a separate entry: the newest keeps the object's id and
+//! older ones get ids derived from the key and the generation. A stale leaf of an
+//! object that is still in the tree is recovered only when its stat data names
+//! another generation.
 //!
 //! [`ScanMode::FastOnly`]: bib_fs::ScanMode::FastOnly
 //! [`ScanMode::DeepMetadata`]: bib_fs::ScanMode::DeepMetadata
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use bib_fs::tree::{emit_nodes, fnv64, Emitter, Node, OrphanStream, MAX_DEPTH};
 use bib_fs::{
     read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockSweep, EntryKind,
     EntrySource, RecoveryHealth, ScanMode, ScanOptions, SweepObserver,
 };
+use bib_io::bytes::display_bytes;
 use serde_json::{json, Map};
 
-use crate::bytes::{display_bytes, read_vec};
-use crate::fs::{ingest_leaf, Object, Objects, ReiserFs};
-use crate::node::parse_leaf;
-use crate::stream::OrphanStream;
-use crate::tree::{emit_nodes, fnv64, Emitter, Node, MAX_DEPTH};
+use crate::fs::{ingest_leaf, read_vec, Object, Objects, ReiserFs};
+use crate::node::{parse_leaf, Stat};
 
 /// Id tag of deleted names.
 pub const TAG_DIRENT: u64 = 1 << 63;
@@ -46,6 +57,8 @@ pub const MAX_SYMLINK: u64 = 4096;
 pub const FLUSH_BYTES: u64 = 4 << 20;
 /// Most leaf items gathered by the sweep.
 const SWEEP_ITEMS: usize = 1 << 23;
+/// Most versions of one object key the sweep tells apart.
+pub const MAX_VERSIONS: usize = 16;
 const CHUNK: u64 = 1 << 20;
 
 fn kind_of(o: &Object) -> EntryKind {
@@ -133,9 +146,81 @@ fn object_node(
         health: None,
         extents,
         inline,
-        segments: Vec::new(),
+        generation: o
+            .stat
+            .and_then(|s| s.inode_generation())
+            .map_or(0, u64::from),
         meta,
+        ..Node::default()
     }
+}
+
+/// Which version of an object a group of sweep items belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Gen {
+    /// Items found before any stat data of their key.
+    Unknown,
+    /// A 3.6 stat-data generation.
+    Number(u32),
+    /// A distinct stat-data record (no generation recorded).
+    Record(u64),
+}
+
+impl Gen {
+    fn of(s: &Stat) -> Self {
+        match s.inode_generation() {
+            Some(g) => Self::Number(g),
+            None => Self::Record(fnv64(&[
+                &s.mode.to_le_bytes(),
+                &s.uid.to_le_bytes(),
+                &s.gid.to_le_bytes(),
+                &s.size.to_le_bytes(),
+                &s.mtime.to_le_bytes(),
+                &s.ctime.to_le_bytes(),
+            ])),
+        }
+    }
+
+    /// Kind and value, for derived ids.
+    fn parts(self) -> (u8, u64) {
+        match self {
+            Self::Unknown => (0, 0),
+            Self::Number(n) => (1, u64::from(n)),
+            Self::Record(h) => (2, h),
+        }
+    }
+
+    /// Name suffix of an older version.
+    fn suffix(self) -> String {
+        match self {
+            Self::Unknown => "~unknown".into(),
+            Self::Number(n) => format!("~gen{n}"),
+            Self::Record(h) => format!("~{:08x}", h as u32),
+        }
+    }
+}
+
+/// Orders versions of one key: generation, then change and modification time.
+fn rank(g: Gen, o: Option<&Object>) -> (u32, u32, u32, Gen) {
+    let n = match g {
+        Gen::Number(n) => n,
+        _ => 0,
+    };
+    let (c, m) = o
+        .and_then(|o| o.stat)
+        .map_or((0, 0), |s| (s.ctime, s.mtime));
+    (n, c, m, g)
+}
+
+/// The versions of one object key found by the sweep.
+#[derive(Debug, Default)]
+struct Versions {
+    /// In the order found.
+    gens: Vec<Gen>,
+    /// Whose stat data was found last: items without stat data join it.
+    last: Option<Gen>,
+    /// The newest, which keeps the object's id.
+    newest: Option<Gen>,
 }
 
 /// Live namespace facts later phases need.
@@ -348,6 +433,12 @@ pub fn scan(
     em.phase("orphan sweep");
     let mut stream = OrphanStream::new(dirs, emitted, |id| format!("#{}", id & PAYLOAD));
     let journal = fs.sb().journal_range();
+    let mut tree_gens: HashMap<u32, Gen> = HashMap::new();
+    for (k, o) in objs {
+        if let Some(s) = &o.stat {
+            tree_gens.entry(k.1).or_insert_with(|| Gen::of(s));
+        }
+    }
     let mut obs = ReiserSweep {
         fs,
         live: &live,
@@ -355,10 +446,13 @@ pub fn scan(
         score,
         journal,
         tree_nodes: &walk.nodes,
+        tree_gens: &tree_gens,
         stream: &mut stream,
         opts,
         em,
-        objs: Objects::new(),
+        objs: HashMap::new(),
+        versions: HashMap::new(),
+        dropped_versions: 0,
         budget: SWEEP_ITEMS,
         since_flush: 0,
         bytes: 0,
@@ -370,8 +464,15 @@ pub fn scan(
         None => own_sweep(fs, &mut obs)?,
     };
     let stopped = obs.stopped;
+    let dropped_versions = obs.dropped_versions;
     drop(obs);
     stream.flush(score, opts, em)?;
+    if dropped_versions > 0 {
+        em.warn(format!(
+            "{dropped_versions} further versions of reused object ids were not recovered \
+             (limit: {MAX_VERSIONS} per object)"
+        ));
+    }
     if !complete || stopped {
         return Err(BibFsError::Cancelled);
     }
@@ -387,10 +488,14 @@ struct ReiserSweep<'a, 'e> {
     score: Option<&'a dyn AllocationBitmap>,
     journal: Option<(u64, u64)>,
     tree_nodes: &'a HashSet<u64>,
+    /// Generation of each object id in the tree.
+    tree_gens: &'a HashMap<u32, Gen>,
     stream: &'a mut OrphanStream,
     opts: &'a ScanOptions,
     em: &'a mut Emitter<'e>,
-    objs: Objects,
+    objs: HashMap<(u32, u32, Gen), Object>,
+    versions: HashMap<(u32, u32), Versions>,
+    dropped_versions: u64,
     budget: usize,
     since_flush: u64,
     bytes: u64,
@@ -407,6 +512,10 @@ impl ReiserSweep<'_, '_> {
         in_journal || self.bitmap.is_none_or(|bm| !bm.is_allocated(blk))
     }
 
+    fn in_journal(&self, blk: u64) -> bool {
+        self.journal.is_some_and(|(s, e)| blk >= s && blk < e)
+    }
+
     fn block(&mut self, blk: u64, b: &[u8]) {
         let Some(items) = parse_leaf(b, true) else {
             return;
@@ -415,15 +524,16 @@ impl ReiserSweep<'_, '_> {
             return;
         }
         let bs = self.fs.sb().blocksize;
-        let touched = ingest_leaf(b, blk, &items, bs, &mut self.objs, &mut self.budget);
+        let mut leaf = Objects::new();
+        let touched = ingest_leaf(b, blk, &items, bs, &mut leaf, &mut self.budget);
         for k in touched {
-            let Some(o) = self.objs.get(&k) else {
+            let Some(part) = leaf.remove(&k) else {
                 continue;
             };
             // Directory items name their children (also old versions of live
             // directories).
             let dir_parent = self.live.parent_id(k.1);
-            for de in &o.dirents {
+            for de in &part.dirents {
                 if de.is_dot() || self.live.objects.contains(&de.objectid) || de.objectid == k.1 {
                     continue;
                 }
@@ -434,38 +544,106 @@ impl ReiserSweep<'_, '_> {
                     2,
                 );
             }
-            if self.live.objects.contains(&k.1) || k.1 <= ROOT_OID {
-                continue;
+            if k.1 > ROOT_OID && !part.is_empty() {
+                self.add_version(k, part);
             }
-            if o.stat.is_none() && o.runs.is_empty() && o.dirents.is_empty() {
-                continue;
-            }
-            let id = TAG_OBJ | u64::from(k.1);
-            // Fallback place: the directory the object was created in.
-            self.stream
-                .hint(id, self.live.parent_id(k.0), format!("#{}", k.1), 0);
-            let mut n = object_node(
-                self.fs,
-                k,
-                o,
-                id,
-                None,
-                &format!("#{}", k.1),
-                true,
-                EntrySource::DeletedOrphan,
-            );
-            n.orphan = true;
-            n.meta.insert(
-                "found_by".into(),
-                json!(if self.journal.is_some_and(|(s, e)| blk >= s && blk < e) {
-                    "journal copy of a tree leaf"
-                } else {
-                    "orphaned leaf in free space"
-                }),
-            );
-            n.meta.insert("leaf_blocks".into(), json!(o.blocks));
-            self.stream.offer_replace(n);
         }
+    }
+
+    /// Adds the items of key `k` found in one leaf to the version they belong to and
+    /// offers what changed (see the module docs).
+    fn add_version(&mut self, k: (u32, u32), part: Object) {
+        let own_id = TAG_OBJ | u64::from(k.1);
+        let in_tree = self.live.objects.contains(&k.1) || self.stream.is_fixed(own_id);
+        let v = self.versions.entry(k).or_default();
+        let g = match &part.stat {
+            Some(s) => Gen::of(s),
+            None => v.last.unwrap_or(Gen::Unknown),
+        };
+        if in_tree {
+            // Only stat data of another generation is a different object.
+            let other = matches!(
+                (g, self.tree_gens.get(&k.1)),
+                (Gen::Number(a), Some(Gen::Number(b))) if a != *b
+            );
+            if !other {
+                return;
+            }
+        }
+        let mut part = part;
+        if part.stat.is_some() {
+            if v.gens == [Gen::Unknown] {
+                // Items found before the first stat data of the key belong to it.
+                if let Some(early) = self.objs.remove(&(k.0, k.1, Gen::Unknown)) {
+                    part.merge(early);
+                }
+                v.gens.clear();
+                v.newest = None;
+            }
+            if !v.gens.contains(&g) && v.gens.len() >= MAX_VERSIONS {
+                self.dropped_versions = self.dropped_versions.saturating_add(1);
+                return;
+            }
+            v.last = Some(g);
+        }
+        if !v.gens.contains(&g) {
+            v.gens.push(g);
+        }
+        self.objs.entry((k.0, k.1, g)).or_default().merge(part);
+        let objs = &self.objs;
+        let newest = v
+            .gens
+            .iter()
+            .copied()
+            .max_by_key(|x| rank(*x, objs.get(&(k.0, k.1, *x))))
+            .unwrap_or(g);
+        let prev = v.newest.replace(newest);
+        self.offer(k, g, newest, in_tree);
+        if let Some(p) = prev.filter(|p| *p != g && *p != newest) {
+            // Superseded: moves to its own id.
+            self.offer(k, p, newest, in_tree);
+        }
+    }
+
+    /// Offers version `g` of key `k`.
+    fn offer(&mut self, k: (u32, u32), g: Gen, newest: Gen, in_tree: bool) {
+        let Some(o) = self.objs.get(&(k.0, k.1, g)) else {
+            return;
+        };
+        let (id, name) = if g == newest && !in_tree {
+            (TAG_OBJ | u64::from(k.1), format!("#{}", k.1))
+        } else {
+            let (tag, v) = g.parts();
+            let h = fnv64(&[
+                &k.0.to_le_bytes(),
+                &k.1.to_le_bytes(),
+                &[tag],
+                &v.to_le_bytes(),
+            ]);
+            (TAG_OBJ | (h & PAYLOAD), format!("#{}{}", k.1, g.suffix()))
+        };
+        // Fallback place: the directory the object was created in.
+        self.stream
+            .hint(id, self.live.parent_id(k.0), name.clone(), 0);
+        let mut n = object_node(
+            self.fs,
+            k,
+            o,
+            id,
+            None,
+            &name,
+            true,
+            EntrySource::DeletedOrphan,
+        );
+        n.orphan = true;
+        let found_by = if o.blocks.iter().all(|&b| self.in_journal(b)) {
+            "journal copy of a tree leaf"
+        } else {
+            "orphaned leaf in free space"
+        };
+        n.meta.insert("found_by".into(), json!(found_by));
+        n.meta.insert("leaf_blocks".into(), json!(o.blocks));
+        self.stream.offer_replace(n);
     }
 
     fn maybe_flush(&mut self) {

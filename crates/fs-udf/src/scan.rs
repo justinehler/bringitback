@@ -7,8 +7,12 @@
 //!   which is used when it validates (tag, checksum, recorded location) and is not
 //!   live; deleted directories are listed recursively.
 //! * [`ScanMode::DeepMetadata`]: a sweep of every partition for File Entries no
-//!   directory references; orphaned directories name their children and find their
-//!   parent through the parent FID.
+//!   directory references, recognised by their tag and recorded location. Orphaned
+//!   directories name their children and find their parent through the parent FID.
+//!   What the sweep finds streams out while it runs (through an [`OrphanStream`]).
+//!   Given the engine's combined block sweep ([`bib_fs::MountedFs::scan_with_sweep`])
+//!   the device is read once for this and for carving; the plain scan feeds the same
+//!   observer from its own reads of the partitions.
 //!
 //! ISO 9660 is write-once: the scan lists the tree (Rock Ridge, Joliet or primary).
 //!
@@ -17,16 +21,19 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use bib_fs::{
-    AllocationBitmap, BibFsError, BlockDevice, EntryKind, EntrySource, RecoveryHealth, ScanMode,
-    ScanOptions,
+use bib_fs::stream::FlushPolicy;
+use bib_fs::tree::{
+    emit_nodes, fnv64, push_run, Emitter, Node, OrphanStream, TreeStream, MAX_DEPTH,
 };
+use bib_fs::{
+    AllocationBitmap, BibFsError, BlockDevice, BlockSweep, EntryKind, EntrySource, RecoveryHealth,
+    ScanMode, ScanOptions, SweepObserver,
+};
+use bib_io::bytes::display_bytes;
 use serde_json::{json, Map};
 
-use crate::bytes::{display_bytes, read_vec};
-use crate::desc::{tag, LbAddr, Tag};
+use crate::desc::{read_vec, tag, LbAddr, Tag};
 use crate::iso::{self, flags, IsoVolume};
-use crate::tree::{emit_nodes, fnv64, push_run, Emitter, Node, MAX_DEPTH};
 use crate::udf::{decode_symlink, file_type, parse_fids, Fid, FileEntry, UdfVolume};
 
 /// Id tag of deleted FIDs.
@@ -43,6 +50,17 @@ pub const MAX_ENTRIES: usize = 1 << 22;
 /// Most bytes swept in [`ScanMode::DeepMetadata`] (unlimited in
 /// [`ScanMode::FullWithCarve`]).
 pub const DEEP_SWEEP_LIMIT: u64 = 8 << 30;
+/// Most bytes read from an orphaned directory to name its children.
+const MAX_ORPHAN_DIR_BYTES: u64 = 1 << 20;
+/// Blocks per read of the driver's own sweep.
+const SWEEP_WINDOW: u64 = 256;
+/// Name-hint priorities: a swept directory's parent FID pointing at another swept
+/// entry (applied when the sweep ends, if that entry was found), a swept directory
+/// naming a swept entry, and a parent FID pointing at a directory of the metadata
+/// phases (final, so an entry placed in the tree is never moved out of it).
+const PRIO_LINK: u8 = 1;
+const PRIO_NAMED: u8 = 2;
+const PRIO_PARENT: u8 = 3;
 
 fn fe_kind(fe: &FileEntry) -> EntryKind {
     match fe.file_type {
@@ -112,7 +130,6 @@ fn fe_node(
     Node {
         id,
         parent,
-        orphan: false,
         name: name.to_string(),
         kind,
         size,
@@ -121,10 +138,10 @@ fn fe_node(
         accessed: fe.atime,
         deleted,
         source,
-        health: None,
         extents,
         inline,
         meta,
+        ..Node::default()
     }
 }
 
@@ -143,21 +160,49 @@ fn fid_kind(f: &Fid) -> EntryKind {
     }
 }
 
-/// Scans a UDF volume.
+/// File Entries placed by the metadata phases, for the sweep.
+#[derive(Default)]
+struct Known {
+    /// Every File Entry the live tree reaches.
+    live: HashSet<LbAddr>,
+    /// Live directories and their ids (`None`: the root).
+    live_dirs: HashMap<LbAddr, Option<u64>>,
+    /// File Entries recovered through deleted FIDs: id and whether a directory.
+    claimed: HashMap<LbAddr, (u64, bool)>,
+}
+
+impl Known {
+    fn taken(&self, a: &LbAddr) -> bool {
+        self.live.contains(a) || self.claimed.contains_key(a)
+    }
+
+    /// The id of `a` as a parent (`Some(None)`: the root) when it is a directory the
+    /// metadata phases placed.
+    fn placed_dir(&self, a: &LbAddr) -> Option<Option<u64>> {
+        if let Some(&id) = self.live_dirs.get(a) {
+            return Some(id);
+        }
+        match self.claimed.get(a) {
+            Some(&(id, true)) => Some(Some(id)),
+            _ => None,
+        }
+    }
+}
+
+/// Scans a UDF volume; `sweep` is the engine's combined block sweep, if offered.
 pub fn scan_udf(
     vol: &UdfVolume<'_>,
     bitmap: Option<&dyn AllocationBitmap>,
     opts: &ScanOptions,
     em: &mut Emitter<'_>,
+    sweep: Option<&mut dyn BlockSweep>,
 ) -> Result<(), BibFsError> {
     for w in &vol.warnings {
         em.warn(w.clone());
     }
     let mut nodes: Vec<Node> = Vec::new();
-    let mut live: HashSet<LbAddr> = HashSet::new();
-    let mut live_dirs: HashMap<LbAddr, Option<u64>> = HashMap::new();
+    let mut known = Known::default();
     let mut pending: VecDeque<PendingFid> = VecDeque::new();
-    let mut root_addr = None;
 
     em.phase("live tree");
     match vol
@@ -166,9 +211,8 @@ pub fn scan_udf(
     {
         None => em.warn("root directory unreadable (File Set Descriptor or root ICB damaged)"),
         Some((root, rfe)) => {
-            root_addr = Some(root);
-            live.insert(root);
-            live_dirs.insert(root, None);
+            known.live.insert(root);
+            known.live_dirs.insert(root, None);
             let mut queue = VecDeque::from([(rfe, None::<u64>, 0usize)]);
             let mut steps = 0usize;
             while let Some((dir, dir_id, depth)) = queue.pop_front() {
@@ -191,7 +235,7 @@ pub fn scan_udf(
                         continue;
                     }
                     let a = fid.icb.loc;
-                    if nodes.len() >= MAX_ENTRIES || !live.insert(a) {
+                    if nodes.len() >= MAX_ENTRIES || !known.live.insert(a) {
                         continue;
                     }
                     match vol.read_fe(a) {
@@ -206,7 +250,7 @@ pub fn scan_udf(
                                 EntrySource::Live,
                             );
                             if fe.is_dir() && depth < MAX_DEPTH {
-                                live_dirs.insert(a, Some(a.key()));
+                                known.live_dirs.insert(a, Some(a.key()));
                                 queue.push_back((fe, Some(a.key()), depth + 1));
                             }
                             nodes.push(n);
@@ -235,16 +279,19 @@ pub fn scan_udf(
             }
         }
     }
+    // The live tree goes out before the recovery phases.
+    let mut tree = TreeStream::new();
+    tree.add(std::mem::take(&mut nodes));
+    tree.flush(bitmap, opts, em, false)?;
 
     em.phase("deleted entries");
-    let mut claimed: HashSet<LbAddr> = HashSet::new();
     let mut steps = 0usize;
     while let Some(p) = pending.pop_front() {
         steps += 1;
         if steps & 0xFF == 0 {
             opts.check_cancelled()?;
         }
-        if nodes.len() >= MAX_ENTRIES {
+        if tree.len() + nodes.len() >= MAX_ENTRIES {
             em.warn("entry limit reached; remaining deleted names skipped");
             break;
         }
@@ -256,14 +303,14 @@ pub fn scan_udf(
                 f.name.as_bytes(),
             ]) & PAYLOAD);
         let a = f.icb.loc;
-        let fe = if f.icb.len == 0 && a.lbn == 0 || live.contains(&a) || claimed.contains(&a) {
+        let fe = if f.icb.len == 0 && a.lbn == 0 || known.taken(&a) {
             None
         } else {
             vol.read_fe(a)
         };
         match fe {
             Some(fe) => {
-                claimed.insert(a);
+                known.claimed.insert(a, (id, fe.is_dir()));
                 let mut n = fe_node(
                     vol,
                     &fe,
@@ -293,7 +340,7 @@ pub fn scan_udf(
                 let mut meta = Map::new();
                 meta.insert("icb_block".into(), json!(a.lbn));
                 meta.insert("file_entry_recovered".into(), json!(false));
-                if live.contains(&a) {
+                if known.live.contains(&a) {
                     meta.insert("icb_now_live".into(), json!(true));
                 }
                 meta.insert("fid_offset".into(), json!(f.offset));
@@ -311,144 +358,303 @@ pub fn scan_udf(
             }
         }
     }
+    tree.add(nodes);
+    tree.flush(bitmap, opts, em, true)?;
+    if opts.mode == ScanMode::FastOnly {
+        return Ok(());
+    }
 
-    if opts.mode != ScanMode::FastOnly {
-        em.phase("file entry sweep");
-        let limit = if opts.mode == ScanMode::FullWithCarve {
-            u64::MAX
-        } else {
-            DEEP_SWEEP_LIMIT
-        };
-        let cands = sweep(vol, &live, &claimed, limit, opts, em)?;
-        let cand_set: HashSet<LbAddr> = cands.iter().map(|f| f.addr).collect();
-        let mut names: HashMap<LbAddr, (String, LbAddr)> = HashMap::new();
-        let mut parents: HashMap<LbAddr, LbAddr> = HashMap::new();
-        for d in cands.iter().filter(|f| f.is_dir()) {
-            let content = vol.read_content(d, 1 << 20);
-            for fid in parse_fids(&content) {
-                if fid.is_parent() {
-                    parents.insert(d.addr, fid.icb.loc);
-                } else if cand_set.contains(&fid.icb.loc) {
-                    names
-                        .entry(fid.icb.loc)
-                        .or_insert((fid.name.clone(), d.addr));
-                }
-            }
-        }
-        for fe in &cands {
-            let (name, parent, orphan) = match names.get(&fe.addr) {
-                Some((n, d)) => (n.clone(), Some(TAG_SWEEP | d.key()), false),
-                None => {
-                    let name = format!("fe_{}_{}", fe.addr.part, fe.addr.lbn);
-                    match parents.get(&fe.addr) {
-                        Some(p) if Some(*p) == root_addr => (name, None, false),
-                        Some(p) if live_dirs.contains_key(p) => (name, Some(p.key()), false),
-                        Some(p) if cand_set.contains(p) => (name, Some(TAG_SWEEP | p.key()), false),
-                        _ => (name, None, true),
-                    }
-                }
-            };
-            let mut n = fe_node(
-                vol,
-                fe,
-                TAG_SWEEP | fe.addr.key(),
-                parent,
-                &name,
-                true,
-                EntrySource::DeletedOrphan,
-            );
-            n.orphan = orphan;
-            n.meta.insert("found_by".into(), json!("file entry sweep"));
-            nodes.push(n);
+    em.phase("file entry sweep");
+    let stream = OrphanStream::new(tree.dir_index(bitmap), tree.emitted_ids(), sweep_name);
+    drop(tree);
+    let mut obs = FeSweep {
+        vol: *vol,
+        known: &known,
+        parts: vol.readable_parts().iter().map(|&(p, _)| p).collect(),
+        bitmap,
+        opts,
+        em,
+        stream,
+        policy: FlushPolicy::new(),
+        blocks: Blocks::new(vol.block_size()),
+        links: Vec::new(),
+        found: 0,
+        bytes: 0,
+        total: vol.dev().len(),
+        err: None,
+    };
+    let complete = match sweep {
+        Some(s) => s.run(&mut obs)?.complete,
+        None => own_sweep(&mut obs),
+    };
+    obs.finish(complete)
+}
+
+/// Name of a File Entry found by the sweep before a directory names it (and of the
+/// folder standing in for a directory not found).
+fn sweep_name(id: u64) -> String {
+    let key = id & PAYLOAD;
+    format!("fe_{}_{}", key >> 32, key & 0xFFFF_FFFF)
+}
+
+/// Hands out the `size`-byte, `size`-aligned blocks of a sweep fed in chunks of any
+/// size and alignment: whole blocks as slices of the chunk, a block split between two
+/// chunks from a carried-over copy (dropped when the next chunk does not continue it).
+#[derive(Debug, Default)]
+struct Blocks {
+    size: u64,
+    carry: Vec<u8>,
+    carry_off: u64,
+}
+
+impl Blocks {
+    fn new(size: u64) -> Self {
+        Self {
+            size,
+            ..Self::default()
         }
     }
 
-    em.phase("emit");
-    emit_nodes(nodes, bitmap, opts, em)
+    fn feed(&mut self, mut off: u64, data: &[u8], mut f: impl FnMut(u64, &[u8])) {
+        let Ok(size) = usize::try_from(self.size) else {
+            return;
+        };
+        if size == 0 {
+            return;
+        }
+        let mut data = data;
+        if !self.carry.is_empty() {
+            if self.carry_off.checked_add(self.carry.len() as u64) != Some(off) {
+                self.carry.clear();
+            } else {
+                let take = (size - self.carry.len()).min(data.len());
+                let Some((head, rest)) = data.split_at_checked(take) else {
+                    return;
+                };
+                self.carry.extend_from_slice(head);
+                data = rest;
+                off += take as u64;
+                if self.carry.len() < size {
+                    return;
+                }
+                f(self.carry_off, &self.carry);
+                self.carry.clear();
+            }
+        }
+        let skip = usize::try_from((self.size - off % self.size) % self.size).unwrap_or(size);
+        let Some((_, data)) = data.split_at_checked(skip) else {
+            return;
+        };
+        off += skip as u64;
+        let mut blocks = data.chunks_exact(size);
+        for b in &mut blocks {
+            f(off, b);
+            off += self.size;
+        }
+        self.carry.extend_from_slice(blocks.remainder());
+        self.carry_off = off;
+    }
 }
 
-/// Sweeps every readable partition for File Entries not in `live` / `claimed`.
-fn sweep(
-    vol: &UdfVolume<'_>,
-    live: &HashSet<LbAddr>,
-    claimed: &HashSet<LbAddr>,
-    limit: u64,
-    opts: &ScanOptions,
-    em: &mut Emitter<'_>,
-) -> Result<Vec<FileEntry>, BibFsError> {
+/// Sweep observer: (Extended) File Entries that no directory references.
+struct FeSweep<'a, 'e> {
+    vol: UdfVolume<'a>,
+    known: &'a Known,
+    /// Partition references whose blocks can hold File Entries.
+    parts: Vec<u16>,
+    bitmap: Option<&'a dyn AllocationBitmap>,
+    opts: &'a ScanOptions,
+    em: &'a mut Emitter<'e>,
+    stream: OrphanStream,
+    policy: FlushPolicy,
+    blocks: Blocks,
+    /// `(directory, parent)`: parent FIDs pointing at other swept File Entries.
+    links: Vec<(u64, u64)>,
+    found: usize,
+    bytes: u64,
+    total: u64,
+    err: Option<BibFsError>,
+}
+
+impl FeSweep<'_, '_> {
+    fn stopped(&mut self) -> bool {
+        if self.err.is_none() && self.opts.is_cancelled() {
+            self.err = Some(BibFsError::Cancelled);
+        }
+        self.err.is_some()
+    }
+
+    /// Checks the block at device byte `off`.
+    fn block(&mut self, off: u64, b: &[u8]) {
+        let Some(t) = Tag::parse(b) else { return };
+        if !t.checksum_ok || !(t.id == tag::FE || t.id == tag::EFE) {
+            return;
+        }
+        let sector = off / self.vol.block_size();
+        for i in 0..self.parts.len() {
+            let Some(&part) = self.parts.get(i) else {
+                break;
+            };
+            let a = LbAddr {
+                lbn: t.location,
+                part,
+            };
+            if self.vol.sector_of(a) != Some(sector) || self.known.taken(&a) {
+                continue;
+            }
+            let Some(fe) = FileEntry::parse(b, a) else {
+                continue;
+            };
+            if matches!(fe.file_type, 248..=252) || self.found >= MAX_ENTRIES {
+                continue;
+            }
+            self.found += 1;
+            self.offer(&fe);
+        }
+    }
+
+    fn offer(&mut self, fe: &FileEntry) {
+        let id = TAG_SWEEP | fe.addr.key();
+        let name = sweep_name(id);
+        if fe.is_dir() {
+            let content = self.vol.read_content(fe, MAX_ORPHAN_DIR_BYTES);
+            for fid in parse_fids(&content) {
+                let c = fid.icb.loc;
+                if fid.is_parent() {
+                    match self.known.placed_dir(&c) {
+                        Some(parent) => self.stream.hint(id, parent, name.clone(), PRIO_PARENT),
+                        None if !self.known.taken(&c) => {
+                            self.links.push((id, TAG_SWEEP | c.key()));
+                        }
+                        None => {}
+                    }
+                } else if !self.known.taken(&c) {
+                    self.stream
+                        .hint(TAG_SWEEP | c.key(), Some(id), fid.name, PRIO_NAMED);
+                }
+            }
+        }
+        let mut n = fe_node(
+            &self.vol,
+            fe,
+            id,
+            None,
+            &name,
+            true,
+            EntrySource::DeletedOrphan,
+        );
+        n.orphan = true;
+        n.meta.insert("found_by".into(), json!("file entry sweep"));
+        self.stream.offer(n);
+        self.policy.add(1);
+    }
+
+    /// Emits what the sweep found, and returns [`BibFsError::Cancelled`] when it
+    /// stopped early.
+    fn finish(mut self, complete: bool) -> Result<(), BibFsError> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
+        for (id, parent) in std::mem::take(&mut self.links) {
+            if self.stream.contains(parent) {
+                self.stream
+                    .hint(id, Some(parent), sweep_name(id), PRIO_LINK);
+            }
+        }
+        if self.found >= MAX_ENTRIES {
+            self.em.warn(format!(
+                "file entry sweep stopped collecting after {MAX_ENTRIES} entries"
+            ));
+        }
+        self.stream.flush(self.bitmap, self.opts, self.em)?;
+        if complete {
+            Ok(())
+        } else {
+            Err(BibFsError::Cancelled)
+        }
+    }
+}
+
+impl SweepObserver for FeSweep<'_, '_> {
+    fn on_chunk(&mut self, offset: u64, data: &[u8]) {
+        if self.stopped() {
+            return;
+        }
+        let mut blocks = std::mem::take(&mut self.blocks);
+        blocks.feed(offset, data, |off, b| self.block(off, b));
+        self.blocks = blocks;
+        let before = self.bytes >> 26;
+        self.bytes = self.bytes.saturating_add(data.len() as u64);
+        if self.bytes >> 26 != before {
+            self.em
+                .progress("file entry sweep", self.bytes, self.total.max(self.bytes));
+        }
+        if self.policy.due(self.found) {
+            if let Err(e) = self.stream.flush(self.bitmap, self.opts, self.em) {
+                self.err = Some(e);
+            }
+            self.policy.flushed();
+        }
+    }
+}
+
+/// The driver's own sweep: every partition's sectors in device order, through the
+/// same observer as the engine's sweep. Returns whether it completed.
+fn own_sweep(obs: &mut FeSweep<'_, '_>) -> bool {
+    let vol = obs.vol;
     let bs = vol.block_size();
-    let mut out = Vec::new();
-    let mut done = 0u64;
-    let total: u64 = vol
-        .readable_parts()
+    let dev_sectors = vol.dev().len() / bs.max(1);
+    let mut ranges: Vec<(u64, u64)> = obs
+        .parts
         .iter()
-        .map(|&(_, n)| n.saturating_mul(bs))
-        .sum();
-    for (part, len) in vol.readable_parts() {
-        let mut lbn = 0u64;
-        while lbn < len {
-            opts.check_cancelled()?;
+        .filter_map(|&p| {
+            let (start, len) = vol.part_sectors(p)?;
+            let end = start.saturating_add(len).min(dev_sectors);
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    let limit = if obs.opts.mode == ScanMode::FullWithCarve {
+        u64::MAX
+    } else {
+        DEEP_SWEEP_LIMIT
+    };
+    obs.total = merged
+        .iter()
+        .map(|&(s, e)| (e - s).saturating_mul(bs))
+        .sum::<u64>()
+        .min(limit);
+    let mut done = 0u64;
+    for (start, end) in merged {
+        let mut s = start;
+        while s < end {
+            if obs.stopped() {
+                return false;
+            }
             if done >= limit {
-                em.warn(format!(
+                obs.em.warn(format!(
                     "file entry sweep stopped after {} MiB",
                     limit >> 20
                 ));
-                return Ok(out);
+                return true;
             }
-            let Ok(l32) = u32::try_from(lbn) else { break };
-            let a = LbAddr { lbn: l32, part };
-            // Read a window of physically contiguous blocks.
-            let window = 256u64.min(len - lbn);
-            let first = vol.sector_of(a);
-            let contiguous = first.is_some_and(|s| {
-                vol.sector_of(LbAddr {
-                    lbn: l32.saturating_add(window as u32 - 1),
-                    part,
-                }) == Some(s + window - 1)
-            });
-            let blocks: Vec<(u32, Vec<u8>)> = match (first, contiguous) {
-                (Some(s), true) => read_vec(
-                    vol.dev(),
-                    s * bs,
-                    (window * bs) as usize,
-                    (window * bs) as usize,
-                )
-                .map(|data| {
-                    data.chunks(bs as usize)
-                        .enumerate()
-                        .map(|(i, c)| (l32 + i as u32, c.to_vec()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-                _ => (0..window as u32)
-                    .filter_map(|i| {
-                        let b = vol.read_block(LbAddr { lbn: l32 + i, part })?;
-                        Some((l32 + i, b))
-                    })
-                    .collect(),
-            };
-            for (lb, b) in blocks {
-                let Some(t) = Tag::parse(&b) else { continue };
-                if !(t.id == tag::FE || t.id == tag::EFE) || t.location != lb {
-                    continue;
-                }
-                let a = LbAddr { lbn: lb, part };
-                if live.contains(&a) || claimed.contains(&a) {
-                    continue;
-                }
-                if let Some(fe) = FileEntry::parse(&b, a) {
-                    let internal = matches!(fe.file_type, 248..=252);
-                    if !internal && out.len() < MAX_ENTRIES {
-                        out.push(fe);
-                    }
-                }
+            let n = SWEEP_WINDOW.min(end - s);
+            let len = usize::try_from(n * bs).unwrap_or(0);
+            if let Some(data) = read_vec(vol.dev(), s * bs, len, len) {
+                obs.on_chunk(s * bs, &data);
             }
-            done += window * bs;
-            lbn += window;
-            em.progress("file entry sweep", done, total.min(limit));
+            done += n * bs;
+            s += n;
         }
     }
-    Ok(out)
+    true
 }
 
 /// Scans an ISO 9660 volume.
@@ -565,7 +771,6 @@ pub fn scan_iso(
             nodes.push(Node {
                 id,
                 parent,
-                orphan: false,
                 name,
                 kind,
                 size,
@@ -578,6 +783,7 @@ pub fn scan_iso(
                 extents,
                 inline,
                 meta,
+                ..Node::default()
             });
             if nodes.len() >= MAX_ENTRIES {
                 em.warn("entry limit reached");
@@ -586,5 +792,5 @@ pub fn scan_iso(
         }
     }
     em.phase("emit");
-    emit_nodes(nodes, None, opts, em)
+    emit_nodes(nodes, None, opts, em).map(|_| ())
 }

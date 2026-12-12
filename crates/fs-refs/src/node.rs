@@ -19,13 +19,17 @@
 //! key and value (offsets relative to the row). Inner-node values are block references
 //! to child nodes. Removing a row only drops its index entry, so the row bytes stay in
 //! the data area until compaction: [`Node::slack`] returns them for recovery.
+//!
+//! [`walk`] reads a tree level by level, each level's nodes in block order with runs
+//! of adjacent nodes read together, and then assembles the rows in depth-first order
+//! from what it read.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bib_fs::BlockDevice;
+use bib_io::bytes::{le16, le32, slice, u8_at};
 
-use crate::bytes::{le16, le32, slice, u8_at};
-use crate::meta::{read_checked, BlockRef};
+use crate::meta::{checked_header, read_blocks, read_checked, BlockRef};
 use crate::vbr::Geometry;
 
 /// Row flag marking a deleted row.
@@ -167,9 +171,66 @@ pub struct TreeRows {
     pub bad_checksums: u32,
 }
 
-/// Walks the tree rooted at `root`, depth-first, reading at most `max_nodes` nodes.
+/// A node read ahead by [`prefetch`].
+#[derive(Debug)]
+struct Fetched {
+    /// The reference it was read through (its checksum was verified against it).
+    via: BlockRef,
+    /// `None` when the block was unreadable or did not identify itself.
+    read: Option<(Option<bool>, Option<Node>)>,
+}
+
+/// Reads the nodes of the tree rooted at `root` level by level, each level in block
+/// order (adjacent nodes in one read), up to `max_nodes` nodes.
+fn prefetch(
+    dev: &dyn BlockDevice,
+    g: &Geometry,
+    root: &BlockRef,
+    max_nodes: usize,
+) -> HashMap<u64, Fetched> {
+    let mut out: HashMap<u64, Fetched> = HashMap::new();
+    let mut level = vec![root.clone()];
+    let mut depth = 0usize;
+    while !level.is_empty() && depth <= MAX_LEVELS {
+        let mut todo: BTreeMap<u64, BlockRef> = BTreeMap::new();
+        for r in level {
+            let blk = r.block();
+            if blk == 0 || out.contains_key(&blk) || todo.contains_key(&blk) {
+                continue;
+            }
+            if out.len() + todo.len() >= max_nodes {
+                break;
+            }
+            todo.insert(blk, r);
+        }
+        let blocks: Vec<u64> = todo.keys().copied().collect();
+        let mut next = Vec::new();
+        read_blocks(dev, g, &blocks, |blk, data| {
+            let Some(via) = todo.remove(&blk) else {
+                return;
+            };
+            let read = data
+                .filter(|d| checked_header(d, g, blk, b"MSB+").is_some())
+                .map(|d| {
+                    let node = Node::parse(d, g.header_len);
+                    if let Some(n) = node.as_ref().filter(|n| n.level > 0) {
+                        next.extend(n.rows.iter().map(|row| BlockRef::parse(&row.value, 0, g)));
+                    }
+                    (via.verify(d, None), node)
+                });
+            out.insert(blk, Fetched { via, read });
+        });
+        level = next;
+        depth += 1;
+    }
+    out
+}
+
+/// Walks the tree rooted at `root`, reading at most `max_nodes` nodes. Rows come out
+/// in depth-first order (last child first).
 pub fn walk(dev: &dyn BlockDevice, g: &Geometry, root: &BlockRef, max_nodes: usize) -> TreeRows {
     let mut out = TreeRows::default();
+    let mut ahead = prefetch(dev, g, root, max_nodes);
     let mut seen = HashSet::new();
     let mut stack = vec![(root.clone(), 0usize)];
     while let Some((r, depth)) = stack.pop() {
@@ -177,14 +238,20 @@ pub fn walk(dev: &dyn BlockDevice, g: &Geometry, root: &BlockRef, max_nodes: usi
         if blk == 0 || depth > MAX_LEVELS || !seen.insert(blk) || seen.len() > max_nodes {
             continue;
         }
-        let Some((_, data)) = read_checked(dev, g, blk, b"MSB+") else {
+        // Read ahead through the same reference, or read now.
+        let read = match ahead.remove(&blk).filter(|f| f.via == r) {
+            Some(f) => f.read,
+            None => read_checked(dev, g, blk, b"MSB+")
+                .map(|(_, data)| (r.verify(&data, None), Node::parse(&data, g.header_len))),
+        };
+        let Some((checksum_ok, node)) = read else {
             out.damaged += 1;
             continue;
         };
-        if r.verify(&data, None) == Some(false) {
+        if checksum_ok == Some(false) {
             out.bad_checksums += 1;
         }
-        let Some(node) = Node::parse(&data, g.header_len) else {
+        let Some(node) = node else {
             out.damaged += 1;
             continue;
         };

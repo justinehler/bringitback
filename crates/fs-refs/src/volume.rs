@@ -31,8 +31,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bib_fs::{BibFsError, BlockBitmap, BlockDevice};
+use bib_io::bytes::{format_uuid, le16, le32, le64, slice, utf16le};
 
-use crate::bytes::{format_uuid, le16, le32, le64, slice, utf16le};
 use crate::meta::{read_checked, BlockRef};
 use crate::node::{walk, Node, Row, TreeRows};
 use crate::vbr::{Geometry, Vbr};
@@ -478,7 +478,8 @@ impl RefsFs {
             return Ok(None);
         }
         let clusters = self.vbr.total_bytes() / self.geo.cluster;
-        let mut bm = BlockBitmap::new(0, self.geo.cluster as u32, clusters, true)?;
+        let mut bm =
+            BlockBitmap::new_bounded(0, self.geo.cluster as u32, clusters, true, self.dev.len())?;
         for r in &t.rows {
             let start = le64(&r.key, 0);
             let count = le64(&r.key, 8);

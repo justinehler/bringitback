@@ -12,16 +12,16 @@
 
 use std::sync::{Arc, OnceLock};
 
+use bib_fs::tree::{read_entry, read_raw, Emitter};
 use bib_fs::{
-    AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, FilesystemDriver, FilesystemKind,
-    FsEntry, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, ScanEvent, ScanOptions,
-    UnlockCredentials,
+    AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, BlockSweep, FilesystemDriver,
+    FilesystemKind, FsEntry, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, ScanEvent,
+    ScanOptions, UnlockCredentials,
 };
 use serde_json::json;
 
-use crate::fs::UfsFs;
+use crate::fs::{read_vec, UfsFs};
 use crate::sb::{find_superblock, Superblock};
-use crate::tree::{read_entry, read_raw, Emitter};
 
 /// The UFS1 / UFS2 driver.
 #[derive(Debug, Clone, Copy, Default)]
@@ -103,7 +103,7 @@ fn cg0_valid(dev: &dyn BlockDevice, sb: &Superblock) -> bool {
     let Some(off) = sb.cgtod(0).checked_mul(u64::from(sb.fsize)) else {
         return false;
     };
-    crate::bytes::read_vec(dev, off, len, 1 << 20)
+    read_vec(dev, off, len, 1 << 20)
         .is_some_and(|b| crate::cg::CylGroup::parse(&b, sb.endian, sb, 0).is_ok())
 }
 
@@ -134,6 +134,29 @@ impl UfsMounted {
             .as_ref()
             .map_err(|e| BibFsError::Corrupt(e.clone()))
     }
+
+    /// Runs a scan; `sweep` is the engine's combined block sweep, if offered.
+    fn run(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: Option<&mut dyn BlockSweep>,
+    ) -> Result<(), BibFsError> {
+        if opts.history_id.is_some() {
+            return Err(BibFsError::NotFound("UFS has no history points".into()));
+        }
+        let bm = self.bitmap().ok();
+        let mut em = Emitter::new(emit);
+        if let Some((_, failed)) = bm {
+            if !failed.is_empty() {
+                em.warn(format!(
+                    "cylinder group(s) {failed:?} unreadable; their fragments count as in use"
+                ));
+            }
+        }
+        let bmref = bm.map(|(b, _)| b.as_ref() as &dyn AllocationBitmap);
+        crate::scan::scan(&self.fs, bmref, opts, &mut em, sweep)
+    }
 }
 
 impl MountedFs for UfsMounted {
@@ -150,20 +173,16 @@ impl MountedFs for UfsMounted {
     }
 
     fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
-        if opts.history_id.is_some() {
-            return Err(BibFsError::NotFound("UFS has no history points".into()));
-        }
-        let bm = self.bitmap().ok();
-        let mut em = Emitter::new(emit);
-        if let Some((_, failed)) = bm {
-            if !failed.is_empty() {
-                em.warn(format!(
-                    "cylinder group(s) {failed:?} unreadable; their fragments count as in use"
-                ));
-            }
-        }
-        let bmref = bm.map(|(b, _)| b.as_ref() as &dyn AllocationBitmap);
-        crate::scan::scan(&self.fs, bmref, opts, &mut em)
+        self.run(opts, emit, None)
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        self.run(opts, emit, Some(sweep))
     }
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {

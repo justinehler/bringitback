@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 
 use bib_fs::{read_from_extents, BibFsError, BlockBitmap, BlockDevice, ExtentRun};
 
-use crate::bytes::{le32, le64, read_vec};
+use bib_fs::tree::push_run;
+use bib_io::bytes::{le32, le64};
+
 use crate::dir::{read_dtree, DirListing};
 use crate::inode::{map_xtree, Dinode, PageSource, XtMap, BMAP_I, FILESYSTEM_I, XAD_NOTRECORDED};
 use crate::sb::{
     find_superblock, Pxd, Superblock, AITBL_OFF, DISIZE, INOSPEREXT, INOSPERIAG, PSIZE,
 };
-use crate::tree::push_run;
 
 /// Largest directory / symlink read.
 pub const MAX_SYMLINK: u64 = 4096;
@@ -26,6 +27,17 @@ pub const MAX_SYMLINK: u64 = 4096;
 pub const MAX_IAGS: u32 = 1 << 20;
 /// Blocks per `dmap`.
 pub const BPERDMAP: u64 = 8192;
+
+/// Reads exactly `len` bytes at `off` of `dev`, or `None` (short device, I/O error or
+/// a length above `max`).
+pub(crate) fn read_vec(dev: &dyn BlockDevice, off: u64, len: usize, max: usize) -> Option<Vec<u8>> {
+    if len > max || off.checked_add(len as u64)? > dev.len() {
+        return None;
+    }
+    let mut v = vec![0u8; len];
+    dev.read_exact_at(off, &mut v).ok()?;
+    Some(v)
+}
 
 /// An inode allocation group page.
 #[derive(Debug, Clone)]
@@ -120,7 +132,6 @@ impl JfsFs {
     pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self, BibFsError> {
         let sb = find_superblock(dev.as_ref())
             .ok_or_else(|| BibFsError::NotFound("no JFS superblock".into()))?;
-        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         let mut fs = Self {
             dev,
             sb,
@@ -321,7 +332,7 @@ impl JfsFs {
     /// are missing or inconsistent count as allocated; returns their count.
     pub fn build_bitmap(&self) -> Result<(BlockBitmap, usize), BibFsError> {
         let total = self.sb.total_blocks();
-        let mut bm = BlockBitmap::new(0, self.sb.bsize, total, true)?;
+        let mut bm = BlockBitmap::new_bounded(0, self.sb.bsize, total, true, self.dev.len())?;
         if self.bmap.is_empty() {
             return Err(BibFsError::Corrupt(
                 "block allocation map unreadable".into(),

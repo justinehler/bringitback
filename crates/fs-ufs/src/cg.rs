@@ -2,7 +2,8 @@
 //! and the free-fragment map (`cg_blksfree`, bit set = fragment **free**), both
 //! LSB-first.
 
-use crate::bytes::slice;
+use bib_io::bytes::slice;
+
 use crate::endian::Endian;
 use crate::sb::{Flavor, Superblock};
 

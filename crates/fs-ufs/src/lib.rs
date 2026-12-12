@@ -8,7 +8,7 @@
 //! (SPARC, POWER, older MIPS installs) read the same as little-endian ones.
 //!
 //! Layering:
-//! - [`bytes`], [`endian`]: bounds-checked readers.
+//! - [`endian`]: byte-order-aware readers.
 //! - [`sb`]: superblock search (offsets 65536, 8192, 0 and 262144) and geometry
 //!   (cylinder-group placement, inode and fragment addressing).
 //! - [`cg`]: cylinder-group headers, inode-used maps and free-fragment maps.
@@ -16,8 +16,8 @@
 //!   direct / single / double / triple indirect block map.
 //! - [`dir`]: `struct direct` directory blocks, including deleted entries left in
 //!   record slack.
-//! - [`fs`], [`scan`], [`driver`]: the opened volume, recovery scan and driver.
-//! - [`tree`]: generic path resolution and entry emission.
+//! - [`fs`], [`scan`], [`driver`]: the opened volume, recovery scan (entry assembly
+//!   through [`bib_fs::tree`]) and driver.
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -30,7 +30,6 @@
 )]
 #![warn(missing_debug_implementations)]
 
-pub mod bytes;
 pub mod cg;
 pub mod dir;
 pub mod driver;
@@ -39,7 +38,6 @@ pub mod fs;
 pub mod inode;
 pub mod sb;
 pub mod scan;
-pub mod tree;
 
 pub use driver::UfsDriver;
 pub use fs::UfsFs;

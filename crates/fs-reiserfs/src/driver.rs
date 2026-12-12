@@ -23,7 +23,7 @@ use serde_json::json;
 
 use crate::fs::ReiserFs;
 use crate::sb::{find_superblock, Superblock, SB_OFFSET};
-use crate::tree::{read_entry, read_raw, Emitter};
+use bib_fs::tree::{read_entry, read_raw, Emitter};
 
 /// The ReiserFS driver.
 #[derive(Debug, Clone, Copy, Default)]
@@ -85,7 +85,7 @@ impl FilesystemDriver for ReiserDriver {
         let bs = sb.blocksize as usize;
         let root_ok = sb
             .block_offset(u64::from(sb.root_block))
-            .and_then(|o| crate::bytes::read_vec(dev, o, bs, bs))
+            .and_then(|o| crate::fs::read_vec(dev, o, bs, bs))
             .is_some_and(|b| {
                 crate::node::parse_leaf(&b, false).is_some()
                     || crate::node::parse_internal(&b, false).is_some()

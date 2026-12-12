@@ -10,9 +10,10 @@ use std::collections::BTreeMap;
 
 use bib_fs::BlockDevice;
 
-use crate::bytes::{le16, le32, le64, read_vec, slice, u8_at};
-use crate::crc::checksum;
-use crate::sb::{Superblock, BLOCK_SIZE};
+use bib_io::bytes::{le16, le32, le64, slice, u8_at};
+
+use crate::fs::read_vec;
+use crate::sb::{checksum, Superblock, BLOCK_SIZE};
 
 /// Checkpoint flags.
 pub mod flag {

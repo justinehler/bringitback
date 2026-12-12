@@ -4,7 +4,8 @@
 use bib_fs::FilesystemKind;
 use bib_io::BlockDevice;
 
-use crate::bytes::{cstr, format_uuid, le16, le32, rd, u8_at};
+use bib_io::bytes::{array, c_string, format_uuid, le16, le32, slice, u8_at};
+use bib_io::checksum::{crc32c_update, CRC32_INIT};
 
 /// Byte offset of the primary superblock.
 pub const SUPERBLOCK_OFFSET: u64 = 1024;
@@ -226,16 +227,16 @@ impl Superblock {
             feature_compat: le32(b, 0x5C),
             feature_incompat: incompat,
             feature_ro_compat: le32(b, 0x64),
-            uuid: rd(b, 0x68),
-            volume_name: cstr(&rd::<16>(b, 0x78)),
-            last_mounted: cstr(&rd::<64>(b, 0x88)),
+            uuid: array(b, 0x68).unwrap_or_default(),
+            volume_name: c_string(slice(b, 0x78, 16)),
+            last_mounted: c_string(slice(b, 0x88, 64)),
             journal_inum: le32(b, 0xE0),
             journal_dev: le32(b, 0xE4),
             jnl_backup_type: u8_at(b, 0xFD),
             desc_size_raw: le16(b, 0xFE),
             first_meta_bg: le32(b, 0x104),
             mkfs_time: le32(b, 0x108),
-            jnl_blocks: rd(b, 0x10C),
+            jnl_blocks: array(b, 0x10C).unwrap_or([0; 68]),
             checksum: le32(b, 0x3FC),
             raw: b.get(..SUPERBLOCK_SIZE).unwrap_or(b).to_vec(),
         }
@@ -387,7 +388,7 @@ impl Superblock {
             return None;
         }
         let body = self.raw.get(..0x3FC)?;
-        Some(crate::crc32c::update(!0, body) == self.checksum)
+        Some(crc32c_update(CRC32_INIT, body) == self.checksum)
     }
 
     /// Checks that the geometry is self-consistent and safe to use. Returns the first

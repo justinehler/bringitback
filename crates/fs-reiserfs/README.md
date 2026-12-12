@@ -15,7 +15,10 @@ contract for `FilesystemKind::ReiserFs`.
 The sweep runs on the engine's combined carving sweep when offered
 (`scan_with_sweep`) and streams folders and files while it runs (an entry first
 placed by its creation directory moves when a recovered directory item names it).
-Deleted content is scored against the bitmap blocks.
+Object ids are reused, so swept items are grouped per stat-data version (the 3.6
+generation, or the stat-data record itself): different versions of one object id
+become separate entries instead of one mixing their items. Deleted content is scored
+against the bitmap blocks.
 
 ## Formats
 

@@ -3,7 +3,9 @@
 
 use bib_fs::BlockDevice;
 
-use crate::bytes::{le16, le32, read_vec, slice, u8_at, utf16be};
+use bib_io::bytes::{le16, le32, slice, u8_at, utf16be};
+
+use crate::desc::read_vec;
 
 /// Sector of the first volume descriptor.
 pub const VD_START: u64 = 16;

@@ -2,9 +2,11 @@
 //! again at byte 1024 of block 1.
 
 use bib_fs::BlockDevice;
+use bib_io::bytes::{format_uuid, le16, le32, le64, slice, utf16le};
+use bib_io::checksum::crc32_ieee_update;
 
-use crate::bytes::{format_uuid, le16, le32, le64, slice, utf16le};
-use crate::crc::{checksum, F2FS_MAGIC};
+/// The F2FS magic, also the seed of every F2FS CRC.
+pub const F2FS_MAGIC: u32 = 0xF2F5_2010;
 
 /// Byte offset of the superblock within its block.
 pub const SB_OFFSET: u64 = 1024;
@@ -12,6 +14,12 @@ pub const SB_OFFSET: u64 = 1024;
 pub const BLOCK_SIZE: u64 = 4096;
 /// Bytes of the superblock structure.
 pub const SB_SIZE: usize = 3072;
+
+/// The F2FS checksum of `data` (`f2fs_crc32`): the raw reflected CRC-32 register
+/// (polynomial `0xEDB88320`) seeded with [`F2FS_MAGIC`], without a final inversion.
+pub fn checksum(data: &[u8]) -> u32 {
+    crc32_ieee_update(F2FS_MAGIC, data)
+}
 
 /// Superblock feature bits.
 pub mod feature {
@@ -281,5 +289,35 @@ pub fn find_superblock(dev: &dyn BlockDevice) -> Option<FoundSuperblock> {
             primary_problem: Some(e),
         }),
         (Err(_), Err(_)) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_is_raw_reflected_crc32_seeded_with_the_magic() {
+        // Standard CRC-32 is the same register with a `!0` seed and a final inversion.
+        assert_eq!(!crc32_ieee_update(!0, b"123456789"), 0xCBF4_3926);
+        // Bitwise reference of `f2fs_cal_crc32`.
+        let reference = |data: &[u8]| {
+            let mut crc = F2FS_MAGIC;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            crc
+        };
+        for data in [&b""[..], b"abc", b"123456789", &[0xA5; 3068]] {
+            assert_eq!(checksum(data), reference(data));
+        }
+        assert_ne!(checksum(b"abc"), checksum(b"abd"));
     }
 }

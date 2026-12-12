@@ -11,9 +11,10 @@ mod common;
 
 use std::sync::{Arc, OnceLock};
 
+use bib_fs::conformance::{self, SweepCheck, TestMountedExt};
 use bib_fs::{
-    conformance, BlockDevice, EntryKind, EntrySource, FilesystemDriver, FilesystemKind, FsEntry,
-    MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode, ScanOptions,
+    BlockDevice, EntryKind, EntrySource, FilesystemDriver, FilesystemKind, FsEntry, MountedFs,
+    ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode, ScanOptions,
 };
 use bib_io::MemoryBlockDevice;
 use common::{
@@ -32,17 +33,13 @@ fn open(image: Vec<u8>) -> Box<dyn MountedFs> {
     UdfDriver.open(dev).expect("open")
 }
 
+/// The latest version of every entry of a conforming scan.
 fn scan_opts(fs: &dyn MountedFs, opts: &ScanOptions) -> Vec<FsEntry> {
-    let mut entries = Vec::new();
-    fs.scan(opts, &mut |ev| {
-        if let ScanEvent::EntriesBatch(b) = ev {
-            entries.extend(b);
-        }
-    })
-    .expect("scan");
-    let problems = conformance::check_entries(&entries);
+    let out = fs.scan_latest(opts);
+    out.result.expect("scan");
+    let problems = conformance::check_stream_events(&out.events);
     assert!(problems.is_empty(), "{problems:#?}");
-    entries
+    out.entries
 }
 
 fn scan(fs: &dyn MountedFs, mode: ScanMode) -> Vec<FsEntry> {
@@ -178,6 +175,33 @@ fn udf_deep_sweep_and_bitmap() {
     assert_eq!(
         bm.is_range_allocated(at(lbn::DELETED), SS as u64),
         RecoveryHealth::Intact
+    );
+}
+
+#[test]
+fn udf_sweep_chunking_does_not_change_results() {
+    for image in [udf().image.clone(), common::udf_metadata()] {
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(image));
+        let fs = UdfDriver.open(Arc::clone(&dev)).expect("open");
+        for include_live in [true, false] {
+            let check = SweepCheck {
+                include_live,
+                ..SweepCheck::default()
+            };
+            conformance::assert_sweep_chunk_invariance(fs.as_ref(), dev.as_ref(), &check);
+        }
+    }
+    // The deep scan uses the engine's sweep instead of reading the partition itself.
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(udf().image.clone()));
+    let fs = UdfDriver.open(Arc::clone(&dev)).expect("open");
+    let mut sweep = conformance::ChunkedSweep::new(dev.as_ref(), vec![SS * 3 + 5]);
+    let out = fs.scan_latest_with_sweep(&ScanOptions::new(ScanMode::FullWithCarve), &mut sweep);
+    out.result.expect("scan");
+    assert!(sweep.ran());
+    find(
+        &out.entries,
+        &format!("/docs/fe_0_{}/kid.txt", lbn::ORPHAN_DIR),
+        true,
     );
 }
 

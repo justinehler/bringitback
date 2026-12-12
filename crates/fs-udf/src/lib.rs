@@ -10,16 +10,16 @@
 //! else the primary tree.
 //!
 //! Layering:
-//! - [`bytes`], [`desc`]: readers, descriptor tags (checksum and CRC-ITU), OSTA
-//!   Compressed Unicode, timestamps and allocation descriptors.
+//! - [`desc`]: descriptor tags (checksum and CRC-ITU), OSTA Compressed Unicode,
+//!   timestamps and allocation descriptors.
 //! - [`udf`]: Volume Recognition Sequence, Anchor Volume Descriptor Pointers, the
 //!   Volume Descriptor Sequence, partition maps (physical, sparable, metadata), File
 //!   Set Descriptor, (Extended) File Entries, File Identifier Descriptors and Space
 //!   Bitmap Descriptors.
 //! - [`iso`]: ISO 9660 volume descriptors, directory records, Joliet and Rock Ridge
 //!   (SUSP `SP`/`CE`/`NM`/`PX`/`SL`/`TF`/`CL`/`RE`), multi-extent files.
-//! - [`scan`], [`driver`]: recovery scans and the driver.
-//! - [`tree`]: generic path resolution and entry emission.
+//! - [`scan`], [`driver`]: recovery scans (entry assembly through [`bib_fs::tree`])
+//!   and the driver.
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -32,12 +32,10 @@
 )]
 #![warn(missing_debug_implementations)]
 
-pub mod bytes;
 pub mod desc;
 pub mod driver;
 pub mod iso;
 pub mod scan;
-pub mod tree;
 pub mod udf;
 
 pub use driver::UdfDriver;

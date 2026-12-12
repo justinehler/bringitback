@@ -13,16 +13,16 @@
 
 use std::sync::{Arc, OnceLock};
 
+use bib_fs::tree::{read_entry, read_raw, Emitter};
 use bib_fs::{
-    AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, FilesystemDriver, FilesystemKind,
-    FsEntry, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, ScanEvent, ScanOptions,
-    UnlockCredentials,
+    AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, BlockSweep, FilesystemDriver,
+    FilesystemKind, FsEntry, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, ScanEvent,
+    ScanOptions, UnlockCredentials,
 };
 use serde_json::json;
 
 use crate::iso::IsoVolume;
 use crate::scan::{scan_iso, scan_udf};
-use crate::tree::{read_entry, read_raw, Emitter};
 use crate::udf::{PartMap, UdfMeta, UdfVolume};
 
 /// The UDF / ISO 9660 driver.
@@ -195,13 +195,36 @@ impl UdfMounted {
         }
     }
 
-    fn bitmap(&self) -> Option<Arc<BlockBitmap>> {
+    /// The Space Bitmap Descriptors' allocation map, read once and shared by
+    /// [`MountedFs::allocation_bitmap`] and the scans.
+    fn bitmap(&self) -> Option<&Arc<BlockBitmap>> {
         self.bitmap
             .get_or_init(|| match &self.vol {
                 Vol::Udf(m) => self.udf(m).bitmap().map(Arc::new),
                 Vol::Iso(_) => None,
             })
-            .clone()
+            .as_ref()
+    }
+
+    /// Runs a scan; `sweep` is the engine's combined block sweep, if offered (only
+    /// the UDF deep scan uses it).
+    fn run(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: Option<&mut dyn BlockSweep>,
+    ) -> Result<(), BibFsError> {
+        if opts.history_id.is_some() {
+            return Err(BibFsError::NotFound("no history points".into()));
+        }
+        let mut em = Emitter::new(emit);
+        match &self.vol {
+            Vol::Udf(m) => {
+                let bm = self.bitmap().map(|b| b.as_ref() as &dyn AllocationBitmap);
+                scan_udf(&self.udf(m), bm, opts, &mut em, sweep)
+            }
+            Vol::Iso(v) => scan_iso(self.dev.as_ref(), v, opts, &mut em),
+        }
     }
 }
 
@@ -222,24 +245,22 @@ impl MountedFs for UdfMounted {
     }
 
     fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
-        if opts.history_id.is_some() {
-            return Err(BibFsError::NotFound("no history points".into()));
-        }
-        let mut em = Emitter::new(emit);
-        match &self.vol {
-            Vol::Udf(m) => {
-                let bm = self.bitmap();
-                let bmref = bm.as_deref().map(|b| b as &dyn AllocationBitmap);
-                scan_udf(&self.udf(m), bmref, opts, &mut em)
-            }
-            Vol::Iso(v) => scan_iso(self.dev.as_ref(), v, opts, &mut em),
-        }
+        self.run(opts, emit, None)
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        self.run(opts, emit, Some(sweep))
     }
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
         Ok(self
             .bitmap()
-            .map(|b| Box::new(b) as Box<dyn AllocationBitmap>))
+            .map(|b| Box::new(Arc::clone(b)) as Box<dyn AllocationBitmap>))
     }
 
     fn read_entry_at(

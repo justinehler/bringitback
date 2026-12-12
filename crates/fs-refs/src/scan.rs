@@ -19,18 +19,17 @@
 //! [`ScanMode::DeepMetadata`]: bib_fs::ScanMode::DeepMetadata
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
 
+use bib_fs::stream::FlushPolicy;
+use bib_fs::tree::{emit_nodes, fnv64, push_run, Emitter, Node as Item, TreeStream, MAX_DEPTH};
 use bib_fs::{
     AllocationBitmap, BibFsError, BlockBitmap, BlockSweep, EntryKind, EntrySource, ScanMode,
     ScanOptions, SweepObserver,
 };
 use serde_json::{json, Map};
 
-use crate::bytes::read_vec;
-use crate::meta::{BlockRef, Header};
+use crate::meta::{read_vec, BlockRef, Header};
 use crate::node::{Node, Row};
-use crate::tree::{emit_nodes, fnv64, push_run, Emitter, Node as Item, TreeStream, MAX_DEPTH};
 use crate::volume::{parse_entry, Checkpoint, Data, Entry, RefsFs, Times, ROOT_DIR_OID};
 
 /// Id tag of directories (by object id).
@@ -392,10 +391,8 @@ pub fn scan_current(
         ts: &mut ts,
         em,
         opts,
-        units: 0,
+        policy: FlushPolicy::new(),
         nodes: 0,
-        flushes: 0,
-        last_flush: Instant::now(),
     };
     let outcome = match sweep {
         Some(s) => match s.run(&mut hunt) {
@@ -428,19 +425,10 @@ pub fn scan_current(
     outcome
 }
 
-/// First mid-sweep flush after this many rows from orphaned nodes.
-const FIRST_FLUSH_UNITS: usize = 8;
-/// Later flushes after this many rows (or a quarter of the entries held).
-const SUBSEQUENT_FLUSH_UNITS: usize = 2_048;
-/// Time after which pending rows are flushed before the first flush.
-const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-/// Time after which pending rows are flushed later on.
-const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
-
 /// The sweep of free clusters for orphaned `MSB+` directory-table nodes, fed by the
 /// engine's fused sweep or by [`RefsHunt::read_device`]. Their rows are placed under
 /// the directory their table id names when it is live, else under `/$Orphans`, and
-/// flushed incrementally.
+/// flushed incrementally (see [`FlushPolicy`]).
 struct RefsHunt<'h, 'e> {
     fs: &'h RefsFs,
     bitmap: Option<&'h BlockBitmap>,
@@ -450,10 +438,9 @@ struct RefsHunt<'h, 'e> {
     ts: &'h mut TreeStream,
     em: &'h mut Emitter<'e>,
     opts: &'h ScanOptions,
-    units: usize,
+    /// When to flush rows found since the last flush.
+    policy: FlushPolicy,
     nodes: usize,
-    flushes: u32,
-    last_flush: Instant,
 }
 
 impl RefsHunt<'_, '_> {
@@ -503,7 +490,7 @@ impl RefsHunt<'_, '_> {
             items.push(item);
         }
         if self.ts.len() + items.len() <= MAX_ENTRIES {
-            self.units += items.len();
+            self.policy.add(items.len());
             self.ts.add(items);
         }
     }
@@ -557,32 +544,15 @@ impl RefsHunt<'_, '_> {
         }
         Ok(())
     }
-
-    fn due(&self) -> bool {
-        if self.units == 0 {
-            return false;
-        }
-        let (n, t) = if self.flushes == 0 {
-            (FIRST_FLUSH_UNITS, FIRST_FLUSH_INTERVAL)
-        } else {
-            (
-                SUBSEQUENT_FLUSH_UNITS.max(self.ts.len() / 4),
-                SUBSEQUENT_FLUSH_INTERVAL,
-            )
-        };
-        self.units >= n || self.last_flush.elapsed() >= t
-    }
 }
 
 impl SweepObserver for RefsHunt<'_, '_> {
     fn on_chunk(&mut self, offset: u64, data: &[u8]) {
         self.inspect(offset, data);
-        if !self.opts.is_cancelled() && self.due() {
+        if !self.opts.is_cancelled() && self.policy.due(self.ts.len()) {
             let bm = self.bitmap.map(|b| b as &dyn AllocationBitmap);
             let _ = self.ts.flush(bm, self.opts, self.em, false);
-            self.units = 0;
-            self.flushes += 1;
-            self.last_flush = Instant::now();
+            self.policy.flushed();
         }
     }
 }
@@ -645,5 +615,5 @@ pub fn scan_checkpoint(
         items.push(item);
     }
     let bm = bitmap.map(|b| b as &dyn AllocationBitmap);
-    emit_nodes(items, bm, opts, em)
+    emit_nodes(items, bm, opts, em).map(|_| ())
 }

@@ -3,7 +3,7 @@
 //! The primary superblock lives at byte `0x8000`, the secondary at `0xF000`; a copy at
 //! the last 4 KiB of the device is accepted as a last resort (some tools keep one there).
 
-use crate::bytes::{format_uuid, le16, le32, le64, slice};
+use bib_io::bytes::{format_uuid, le16, le32, le64, slice};
 
 /// The JFS magic.
 pub const MAGIC: &[u8; 4] = b"JFS1";
@@ -245,7 +245,7 @@ pub fn find_superblock(dev: &dyn bib_fs::BlockDevice) -> Option<Superblock> {
         }
     }
     for (off, loc) in spots {
-        let Some(b) = crate::bytes::read_vec(dev, off, 512, 512) else {
+        let Some(b) = crate::fs::read_vec(dev, off, 512, 512) else {
             continue;
         };
         if let Some(sb) = Superblock::parse(&b, loc, off) {

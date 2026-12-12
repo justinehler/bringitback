@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
-use crate::bytes::{le16, le32, le64, slice, u8_at};
 use crate::sb::{Pxd, DISIZE, INOSPEREXT};
+use bib_io::bytes::{le16, le32, le64, slice, u8_at};
 
 /// The fileset inode allocation map's aggregate inode / every fileset inode's
 /// `di_fileset`.

@@ -32,11 +32,10 @@ use std::sync::{Arc, OnceLock};
 use bib_fs::{
     read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, BlockSweep,
     EntryKind, FilesystemDriver, FilesystemKind, FsEntry, HistoryPoint, MountedFs, ProbeConfidence,
-    ProbeResult, RecoveryHealth, ScanEvent, ScanOptions, UnlockCredentials,
+    ProbeResult, ScanEvent, ScanOptions, UnlockCredentials,
 };
 use serde_json::json;
 
-use crate::bytes::from_hex;
 use crate::fs::XfsFs;
 use crate::sb::{find_superblock, FoundSuperblock, SuperblockSource};
 
@@ -125,20 +124,6 @@ impl FilesystemDriver for XfsDriver {
     }
 }
 
-/// Shared allocation bitmap handed to the engine.
-#[derive(Debug, Clone)]
-struct SharedBitmap(Arc<BlockBitmap>);
-
-impl AllocationBitmap for SharedBitmap {
-    fn block_size(&self) -> u32 {
-        self.0.block_size()
-    }
-
-    fn is_range_allocated(&self, phys_offset: u64, len: u64) -> RecoveryHealth {
-        self.0.is_range_allocated(phys_offset, len)
-    }
-}
-
 /// The allocation bitmap and the AGs whose free-space btrees were unreadable.
 type BitmapState = (Arc<BlockBitmap>, Vec<u32>);
 
@@ -223,7 +208,7 @@ impl MountedFs for XfsMounted {
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
         let (b, _) = self.bitmap()?;
-        Ok(Some(Box::new(SharedBitmap(Arc::clone(b)))))
+        Ok(Some(Box::new(Arc::clone(b))))
     }
 
     fn read_entry_at(
@@ -239,7 +224,7 @@ impl MountedFs for XfsMounted {
                     .fs_meta
                     .get("symlink_target_hex")
                     .and_then(|v| v.as_str())
-                    .and_then(from_hex)
+                    .and_then(bib_io::bytes::from_hex)
                     .unwrap_or_default();
                 let len = target.len().min(usize::try_from(entry.size).unwrap_or(0));
                 let Ok(start) = usize::try_from(offset) else {

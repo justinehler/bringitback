@@ -389,37 +389,6 @@ fn absurd_superblock_geometry_never_panics() {
     let _ = sb.inode_offset(u64::MAX);
 }
 
-/// Feeds the device to a fused-sweep observer in chunks that do not line up with
-/// filesystem blocks.
-struct ChunkSweep {
-    dev: Arc<dyn BlockDevice>,
-    chunk: usize,
-    chunks: usize,
-}
-
-impl bib_fs::BlockSweep for ChunkSweep {
-    fn run(
-        &mut self,
-        observer: &mut dyn bib_fs::SweepObserver,
-    ) -> Result<bib_fs::SweepReport, BibFsError> {
-        let len = self.dev.len();
-        let mut buf = vec![0u8; self.chunk];
-        let mut off = 0u64;
-        while off < len {
-            let n = (len - off).min(self.chunk as u64) as usize;
-            self.dev.read_exact_at(off, &mut buf[..n]).unwrap();
-            observer.on_chunk(off, &buf[..n]);
-            self.chunks += 1;
-            off += n as u64;
-        }
-        Ok(bib_fs::SweepReport {
-            start_offset: 0,
-            bytes_scanned: len,
-            complete: true,
-        })
-    }
-}
-
 #[test]
 fn fused_sweep_matches_own_sweep() {
     for ver in [Ver::V4, Ver::V5] {
@@ -427,11 +396,8 @@ fn fused_sweep_matches_own_sweep() {
         let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(f.image.clone()));
         let fs = XfsDriver.open(Arc::clone(&dev)).unwrap();
         let own = scan(fs.as_ref(), ScanMode::FullWithCarve);
-        let mut sweep = ChunkSweep {
-            dev,
-            chunk: 3 * BS as usize + 100,
-            chunks: 0,
-        };
+        // Chunks that do not line up with filesystem blocks.
+        let mut sweep = conformance::ChunkedSweep::new(dev.as_ref(), vec![3 * BS as usize + 100]);
         let mut log = Vec::new();
         fs.scan_with_sweep(
             &ScanOptions::new(ScanMode::FullWithCarve),
@@ -443,12 +409,8 @@ fn fused_sweep_matches_own_sweep() {
             &mut sweep,
         )
         .unwrap();
-        assert!(sweep.chunks > 0);
-        let mut last = std::collections::HashMap::new();
-        for e in log {
-            last.insert(e.id, e);
-        }
-        let fused: Vec<FsEntry> = last.into_values().collect();
+        assert!(sweep.chunks() > 0);
+        let fused = conformance::latest_per_id(log);
         let problems = conformance::check_entries(&fused);
         assert!(problems.is_empty(), "{problems:#?}");
         let mut a: Vec<(&str, bool)> = own.iter().map(|e| (e.path.as_str(), e.deleted)).collect();
@@ -458,5 +420,22 @@ fn fused_sweep_matches_own_sweep() {
         assert_eq!(a, b, "{ver:?}");
         let unreach = format!("{ORPHAN_DIR}/inode-{}", f.ino["unreachable"]);
         assert!(fused.iter().any(|e| e.path == unreach));
+    }
+}
+
+#[test]
+fn sweep_is_chunk_invariant() {
+    for ver in [Ver::V4, Ver::V5] {
+        let f = fixture(ver);
+        assert!(!f.deleted.is_empty());
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(f.image.clone()));
+        let fs = XfsDriver.open(Arc::clone(&dev)).unwrap();
+        for include_live in [true, false] {
+            let check = conformance::SweepCheck {
+                include_live,
+                ..conformance::SweepCheck::default()
+            };
+            conformance::assert_sweep_chunk_invariance(fs.as_ref(), dev.as_ref(), &check);
+        }
     }
 }

@@ -2,7 +2,7 @@
 //! leaves (`item_head` table + item bodies), with v1 (3.5) and v2 (3.6) keys and the
 //! four item types.
 
-use crate::bytes::{le16, le32, le64, slice};
+use bib_io::bytes::{le16, le32, le64, slice};
 
 /// Size of `struct block_head`.
 pub const BLKH_SIZE: usize = 24;
@@ -239,6 +239,9 @@ pub struct Stat {
     pub ctime: u32,
     /// Blocks.
     pub blocks: u32,
+    /// Inode generation (v2 only, `sd_generation`; shares its field with `sd_rdev` on
+    /// device files; `0` when absent).
+    pub generation: u32,
     /// `true` for the v2 layout.
     pub v2: bool,
 }
@@ -257,6 +260,7 @@ impl Stat {
                 mtime: le32(b, 28),
                 ctime: le32(b, 32),
                 blocks: le32(b, 36),
+                generation: le32(b, 40),
                 v2: true,
             }),
             SD_V1_SIZE => Some(Self {
@@ -269,6 +273,7 @@ impl Stat {
                 mtime: le32(b, 16),
                 ctime: le32(b, 20),
                 blocks: le32(b, 24),
+                generation: 0,
                 v2: false,
             }),
             _ => None,
@@ -293,6 +298,17 @@ impl Stat {
     /// Symbolic link.
     pub fn is_symlink(&self) -> bool {
         self.fmt() == 0o120_000
+    }
+
+    /// Character or block device (`sd_generation` holds the device number instead).
+    pub fn is_device(&self) -> bool {
+        matches!(self.fmt(), 0o020_000 | 0o060_000)
+    }
+
+    /// The inode generation, when the stat data records one (3.6 layout, not a device
+    /// file, non-zero). ReiserFS bumps it when an object id is reused.
+    pub fn inode_generation(&self) -> Option<u32> {
+        (self.v2 && !self.is_device() && self.generation != 0).then_some(self.generation)
     }
 
     /// The mode names a real file type.

@@ -32,8 +32,6 @@
 )]
 #![warn(missing_debug_implementations)]
 
-pub(crate) mod bytes;
-pub mod crc32c;
 pub mod dir;
 pub mod driver;
 pub mod fs;

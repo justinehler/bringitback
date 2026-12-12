@@ -14,13 +14,20 @@
 //! reported as [`bib_fs::EntrySource::DeletedCheckpoint`].
 //!
 //! Deleted entries are scored against the current checkpoint's SIT validity maps.
+//!
+//! # Deep scans and the engine's sweep
+//!
+//! [`MountedFs::scan_with_sweep`] shares the engine's block sweep for the node-segment
+//! sweep of a deep scan of the current state (see [`crate::scan`]); other scans use
+//! [`MountedFs::scan`].
 
 use std::sync::{Arc, OnceLock};
 
+use bib_fs::tree::{read_entry, read_raw, Emitter};
 use bib_fs::{
-    AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, EntryKind, FilesystemDriver,
-    FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult,
-    ScanEvent, ScanMode, ScanOptions, UnlockCredentials,
+    AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, BlockSweep, EntryKind,
+    FilesystemDriver, FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs,
+    ProbeConfidence, ProbeResult, ScanEvent, ScanMode, ScanOptions, UnlockCredentials,
 };
 use serde_json::json;
 
@@ -28,7 +35,6 @@ use crate::cp::read_checkpoints;
 use crate::fs::F2fsFs;
 use crate::sb::{feature, find_superblock, FoundSuperblock, SuperblockSource, BLOCK_SIZE};
 use crate::scan::{scan_checkpoint, scan_current, CP_PREFIX};
-use crate::tree::{read_entry, read_raw, Emitter};
 
 /// The F2FS filesystem driver.
 #[derive(Debug, Clone, Copy, Default)]
@@ -117,7 +123,9 @@ impl F2fsMounted {
         &self.fs
     }
 
-    fn bitmap(&self) -> Result<Arc<BlockBitmap>, BibFsError> {
+    /// The allocation bitmap, built once and shared by scans and
+    /// [`MountedFs::allocation_bitmap`].
+    fn bitmap(&self) -> Result<&Arc<BlockBitmap>, BibFsError> {
         self.bitmap
             .get_or_init(|| {
                 self.fs
@@ -125,8 +133,48 @@ impl F2fsMounted {
                     .map(Arc::new)
                     .map_err(|e| e.to_string())
             })
-            .clone()
-            .map_err(BibFsError::Corrupt)
+            .as_ref()
+            .map_err(|e| BibFsError::Corrupt(e.clone()))
+    }
+
+    fn run(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: Option<&mut dyn BlockSweep>,
+    ) -> Result<(), BibFsError> {
+        let bm = self.bitmap().ok();
+        let bmref = bm.map(|b| b.as_ref() as &dyn AllocationBitmap);
+        let mut em = Emitter::new(emit);
+        match opts.history_id.as_deref() {
+            None => {
+                for p in self.fs.cp_problems() {
+                    em.warn(p.clone());
+                }
+                if let Some(p) = self.fs.primary_problem() {
+                    em.warn(format!(
+                        "primary superblock unusable: {p}; using the backup"
+                    ));
+                }
+                if opts.mode != ScanMode::FastOnly {
+                    em.event(ScanEvent::HistoryPoints(self.history_points()?));
+                }
+                scan_current(&self.fs, bmref, opts, &mut em, sweep)
+            }
+            Some(h) => {
+                let ver = h
+                    .strip_prefix(CP_PREFIX)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or_else(|| BibFsError::NotFound(format!("history point {h:?}")))?;
+                let cp = self
+                    .fs
+                    .older()
+                    .iter()
+                    .find(|c| c.version == ver)
+                    .ok_or_else(|| BibFsError::NotFound(format!("history point {h:?}")))?;
+                scan_checkpoint(&self.fs, cp, bmref, opts, &mut em)
+            }
+        }
     }
 }
 
@@ -158,42 +206,23 @@ impl MountedFs for F2fsMounted {
     }
 
     fn scan(&self, opts: &ScanOptions, emit: &mut dyn FnMut(ScanEvent)) -> Result<(), BibFsError> {
-        let bm = self.bitmap().ok();
-        let bmref = bm.as_deref().map(|b| b as &dyn AllocationBitmap);
-        let mut em = Emitter::new(emit);
-        match opts.history_id.as_deref() {
-            None => {
-                for p in self.fs.cp_problems() {
-                    em.warn(p.clone());
-                }
-                if let Some(p) = self.fs.primary_problem() {
-                    em.warn(format!(
-                        "primary superblock unusable: {p}; using the backup"
-                    ));
-                }
-                if opts.mode != ScanMode::FastOnly {
-                    em.event(ScanEvent::HistoryPoints(self.history_points()?));
-                }
-                scan_current(&self.fs, bmref, opts, &mut em)
-            }
-            Some(h) => {
-                let ver = h
-                    .strip_prefix(CP_PREFIX)
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .ok_or_else(|| BibFsError::NotFound(format!("history point {h:?}")))?;
-                let cp = self
-                    .fs
-                    .older()
-                    .iter()
-                    .find(|c| c.version == ver)
-                    .ok_or_else(|| BibFsError::NotFound(format!("history point {h:?}")))?;
-                scan_checkpoint(&self.fs, cp, bmref, opts, &mut em)
-            }
+        self.run(opts, emit, None)
+    }
+
+    fn scan_with_sweep(
+        &self,
+        opts: &ScanOptions,
+        emit: &mut dyn FnMut(ScanEvent),
+        sweep: &mut dyn BlockSweep,
+    ) -> Result<(), BibFsError> {
+        if opts.mode == ScanMode::FastOnly || opts.history_id.is_some() {
+            return self.scan(opts, emit);
         }
+        self.run(opts, emit, Some(sweep))
     }
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
-        Ok(Some(Box::new(self.bitmap()?)))
+        Ok(Some(Box::new(Arc::clone(self.bitmap()?))))
     }
 
     fn read_entry_at(

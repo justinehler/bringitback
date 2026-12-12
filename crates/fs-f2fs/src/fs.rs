@@ -8,8 +8,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bib_fs::{BibFsError, BlockBitmap, BlockDevice};
+use bib_io::bytes::u8_at;
 
-use crate::bytes::{read_vec, u8_at};
 use crate::cp::{
     read_checkpoints, test_bit_msb, Checkpoint, NatEntry, SitEntry, NAT_ENTRY_PER_BLOCK,
     NAT_ENTRY_SIZE, SIT_ENTRY_PER_BLOCK, SIT_ENTRY_SIZE,
@@ -23,6 +23,17 @@ use crate::sb::{
 pub const MAX_NAT_BLOCKS: u64 = 1 << 16;
 /// Largest symlink target read.
 pub const MAX_SYMLINK: u64 = 4096;
+
+/// Reads exactly `len` bytes at `off` of `dev`, or `None` (short device, I/O error or
+/// a length above `max`).
+pub(crate) fn read_vec(dev: &dyn BlockDevice, off: u64, len: usize, max: usize) -> Option<Vec<u8>> {
+    if len > max || off.checked_add(len as u64)? > dev.len() {
+        return None;
+    }
+    let mut v = vec![0u8; len];
+    dev.read_exact_at(off, &mut v).ok()?;
+    Some(v)
+}
 
 /// An opened F2FS filesystem.
 #[derive(Debug)]
@@ -117,13 +128,20 @@ impl F2fsFs {
     }
 
     /// Main-area allocation from the current checkpoint's SIT (one bit per 4 KiB
-    /// block; everything before the main area counts as in use).
+    /// block; everything before the main area counts as in use). Bounded by the device
+    /// size, whatever the superblock claims.
     pub fn build_bitmap(&self) -> Result<BlockBitmap, BibFsError> {
         let sb = self.sb();
-        let mut bm = BlockBitmap::new(0, BLOCK_SIZE as u32, sb.block_count, true)?;
+        let dev_len = self.dev.len();
+        let mut bm = BlockBitmap::new_bounded(0, BLOCK_SIZE as u32, sb.block_count, true, dev_len)?;
         let view = self.view(self.current());
         let bps = sb.blocks_per_seg();
-        for segno in 0..sb.main_segments() {
+        // Segments past the end of the device are outside the bitmap anyway.
+        let on_device = (dev_len / BLOCK_SIZE).saturating_sub(u64::from(sb.main_blkaddr));
+        let segs = sb
+            .main_segments()
+            .min(u32::try_from(on_device.div_ceil(bps)).unwrap_or(u32::MAX));
+        for segno in 0..segs {
             let start = sb.segment_block(segno);
             match view.sit(segno) {
                 Some(se) => {

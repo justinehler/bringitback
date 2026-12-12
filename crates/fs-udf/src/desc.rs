@@ -1,7 +1,19 @@
 //! ECMA-167 / UDF primitives: descriptor tags (checksum and CRC-ITU), OSTA
 //! Compressed Unicode, timestamps, extent / allocation descriptors and regids.
 
-use crate::bytes::{le16, le32, le64, slice, u8_at, utf16_units};
+use bib_fs::BlockDevice;
+use bib_io::bytes::{display_bytes, le16, le32, le64, slice, u8_at, utf16_units};
+
+/// Reads exactly `len` bytes at `off` of `dev`, or `None` (short device, I/O error or
+/// a length above `max`).
+pub(crate) fn read_vec(dev: &dyn BlockDevice, off: u64, len: usize, max: usize) -> Option<Vec<u8>> {
+    if len > max || off.checked_add(len as u64)? > dev.len() {
+        return None;
+    }
+    let mut v = vec![0u8; len];
+    dev.read_exact_at(off, &mut v).ok()?;
+    Some(v)
+}
 
 /// Descriptor tag identifiers.
 pub mod tag {
@@ -124,7 +136,7 @@ pub fn cs0(b: &[u8]) -> String {
                 c.get(1).copied().unwrap_or(0),
             ])
         })),
-        _ => crate::bytes::display_bytes(rest),
+        _ => display_bytes(rest),
     }
 }
 
