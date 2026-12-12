@@ -280,13 +280,13 @@ function InlineScanPill({ session: s }: { session: ScanSession }) {
       ) : s.state === "cancelled" ? (
         <span className="truncate font-mono text-[11.5px] text-muted">
           {s.bytesScanned > 0
-            ? t("topBar.stoppedWithBytes", { bytes: formatBytes(s.bytesScanned), files: foundFilesLabel })
+            ? t("topBar.stoppedWithBytes", { bytes: `\u2066${formatBytes(s.bytesScanned)}\u2069`, files: foundFilesLabel })
             : t("topBar.stopped", { files: foundFilesLabel })}
         </span>
       ) : (
         <span className="truncate font-mono text-[11.5px] text-muted">
           {s.bytesScanned > 0
-            ? t("topBar.scannedWithBytes", { bytes: formatBytes(s.bytesScanned), files: foundFilesLabel })
+            ? t("topBar.scannedWithBytes", { bytes: `\u2066${formatBytes(s.bytesScanned)}\u2069`, files: foundFilesLabel })
             : t("topBar.metadataScanned", { files: foundFilesLabel })}
         </span>
       )}

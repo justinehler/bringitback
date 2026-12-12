@@ -78,7 +78,7 @@ export function pathOf(entries: Entries, id: string | null): FsEntry[] {
 }
 
 export function displayPath(entries: Entries, e: FsEntry): string {
-  if (e.source.tier === "carved") return i18n.t("browser.rawScanOffset", { offset: `0x${e.source.offset.toString(16)}` });
+  if (e.source.tier === "carved") return i18n.t("browser.rawScanOffset", { offset: `\u20660x${e.source.offset.toString(16)}\u2069` });
   const parts = pathOf(entries, e.parentId).filter((p) => p.parentId !== null || p.source.tier === "orphan");
   return "/" + parts.map((p) => p.name).join("/");
 }
