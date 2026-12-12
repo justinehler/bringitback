@@ -14,6 +14,7 @@
 
 <p>
   <a href="https://ehler.ca/BringItBack">Website</a> ·
+  <a href="docs/README.md">Docs</a> ·
   <a href="https://github.com/justinehler/bringitback/releases">Releases</a> ·
   <a href="https://github.com/justinehler/bringitback/discussions">Discussions</a> ·
   <a href="https://github.com/justinehler/bringitback/issues">Report an issue</a>
