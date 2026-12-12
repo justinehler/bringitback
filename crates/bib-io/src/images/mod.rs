@@ -16,16 +16,24 @@
 //! | VMDK (sparse, streamOptimized, flat descriptors) | [`VmdkBlockDevice`] |
 //! | UDIF `.dmg` (raw, zero, ADC, zlib, bzip2, LZFSE) | [`DmgBlockDevice`] |
 //! | EnCase / EWF `.E01` (single and multi-segment) | [`E01BlockDevice`] |
+//! | Apple `.sparsebundle` (directory of bands, Time Machine) | [`SparseBundleBlockDevice`] |
+//! | Apple `.sparseimage` (`sprs`) | [`SparseImageBlockDevice`] |
+//! | VirtualBox `.vdi` (fixed, dynamic) | [`VdiBlockDevice`] |
+//! | AFF4 `.aff4` (Standard v1.0 and pre-standard; stored, deflate, Snappy, LZ4) | [`Aff4BlockDevice`] |
 //!
 //! [`open_image_auto`] picks the right reader from the file's magic numbers (and, for
-//! split images, its name).
+//! split images and sparse bundles, its name or directory layout).
 
+pub mod aff4;
 mod codec;
 pub mod dmg;
 pub mod e01;
 pub mod qcow2;
 pub mod raw_split;
+pub mod sparsebundle;
+pub mod sparseimage;
 mod util;
+pub mod vdi;
 pub mod vhd;
 pub mod vhdx;
 pub mod vmdk;
@@ -40,10 +48,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BlockDevice, FileBlockDevice, Result};
 
+pub use aff4::{Aff4BlockDevice, Aff4Compression, Aff4Info, Aff4StreamInfo};
 pub use dmg::{DmgBlockDevice, DmgChunkKind};
 pub use e01::{E01BlockDevice, E01Info};
 pub use qcow2::{Qcow2BlockDevice, Qcow2Compression};
 pub use raw_split::{ConcatBlockDevice, SplitRawBlockDevice};
+pub use sparsebundle::{SparseBundleBlockDevice, SparseBundleInfo};
+pub use sparseimage::{SparseImageBlockDevice, SparseImageInfo};
+pub use vdi::{VdiBlockDevice, VdiImageType, VdiInfo};
 pub use vhd::{VhdBlockDevice, VhdDiskType};
 pub use vhdx::VhdxBlockDevice;
 pub use vmdk::{VmdkBlockDevice, VmdkLayout};
@@ -68,6 +80,14 @@ pub enum ImageFormat {
     UdifDmg,
     /// EnCase / Expert Witness Format forensic image (`.E01`, `.E02`, ...).
     E01,
+    /// Apple sparse bundle: a `.sparsebundle` directory of band files.
+    SparseBundle,
+    /// Apple sparse image (`.sparseimage`, `sprs`).
+    SparseImage,
+    /// VirtualBox VDI.
+    Vdi,
+    /// AFF4 forensic container.
+    Aff4,
 }
 
 impl ImageFormat {
@@ -82,18 +102,32 @@ impl ImageFormat {
             ImageFormat::Vmdk => "VMDK",
             ImageFormat::UdifDmg => "Apple disk image (UDIF)",
             ImageFormat::E01 => "EnCase forensic image (E01)",
+            ImageFormat::SparseBundle => "Apple sparse bundle",
+            ImageFormat::SparseImage => "Apple sparse image",
+            ImageFormat::Vdi => "VirtualBox VDI",
+            ImageFormat::Aff4 => "AFF4 forensic image",
         }
     }
 }
 
 /// Identifies an image from its first and last 512 bytes (`head`, `tail`) and total
-/// length. Split images are recognized by name, not content; see [`detect_image_format`].
+/// length. Split images and sparse bundles are recognized by name and layout, not
+/// content; see [`detect_image_format`].
 pub fn detect_format_from_bytes(head: &[u8], tail: &[u8], len: u64) -> ImageFormat {
     if head.starts_with(&qcow2::MAGIC) {
         return ImageFormat::Qcow2;
     }
     if head.starts_with(&e01::MAGIC) {
         return ImageFormat::E01;
+    }
+    if head.starts_with(&sparseimage::MAGIC) {
+        return ImageFormat::SparseImage;
+    }
+    if vdi::has_signature(head) {
+        return ImageFormat::Vdi;
+    }
+    if aff4::looks_like_aff4(head, tail) {
+        return ImageFormat::Aff4;
     }
     if head.starts_with(b"vhdxfile") {
         return ImageFormat::Vhdx;
@@ -117,8 +151,18 @@ fn head_and_tail(dev: &dyn BlockDevice) -> Result<([u8; 512], [u8; 512])> {
     Ok((head, tail))
 }
 
-/// Identifies the format of the image file at `path`.
+/// Identifies the format of the image at `path`: a file, or a `.sparsebundle` directory
+/// (or a file inside one).
 pub fn detect_image_format(path: &Path) -> Result<ImageFormat> {
+    if sparsebundle::bundle_root(path).is_some() {
+        return Ok(ImageFormat::SparseBundle);
+    }
+    if path.is_dir() {
+        return Err(crate::invalid_input(format!(
+            "{} is a directory, not a disk image or sparse bundle",
+            path.display()
+        )));
+    }
     if raw_split::looks_split(path) {
         return Ok(ImageFormat::SplitRaw);
     }
@@ -136,6 +180,7 @@ pub fn open_image(path: &Path) -> Result<(Arc<dyn BlockDevice>, ImageFormat)> {
     let format = detect_image_format(path)?;
     let dev: Arc<dyn BlockDevice> = match format {
         ImageFormat::SplitRaw => Arc::new(SplitRawBlockDevice::open(path)?),
+        ImageFormat::SparseBundle => Arc::new(SparseBundleBlockDevice::open(path)?),
         ImageFormat::Vmdk => Arc::new(VmdkBlockDevice::open(path)?),
         ImageFormat::E01 => Arc::new(E01BlockDevice::open(path)?),
         ImageFormat::Raw => {
@@ -157,9 +202,8 @@ pub fn open_image_auto(path: &Path) -> Result<Arc<dyn BlockDevice>> {
 }
 
 /// Detects the format of an already-open device and wraps it with the matching reader.
-/// Split images, multi-segment E01 images and VMDK descriptors that reference other
-/// files need a path: use
-/// [`open_image`] for those.
+/// Split images, sparse bundles, multi-segment E01 images and VMDK descriptors that
+/// reference other files need a path: use [`open_image`] for those.
 pub fn open_device_auto(dev: Arc<dyn BlockDevice>) -> Result<(Arc<dyn BlockDevice>, ImageFormat)> {
     let (head, tail) = head_and_tail(dev.as_ref())?;
     let format = detect_format_from_bytes(&head, &tail, dev.len());
@@ -175,6 +219,14 @@ fn open_device_as(dev: Arc<dyn BlockDevice>, format: ImageFormat) -> Result<Arc<
         ImageFormat::Vmdk => Arc::new(VmdkBlockDevice::new(dev)?),
         ImageFormat::UdifDmg => Arc::new(DmgBlockDevice::new(dev)?),
         ImageFormat::E01 => Arc::new(E01BlockDevice::new(dev)?),
+        ImageFormat::SparseImage => Arc::new(SparseImageBlockDevice::new(dev)?),
+        ImageFormat::Vdi => Arc::new(VdiBlockDevice::new(dev)?),
+        ImageFormat::Aff4 => Arc::new(Aff4BlockDevice::new(dev)?),
+        ImageFormat::SparseBundle => {
+            return Err(crate::invalid_input(
+                "a sparse bundle is a directory of band files: open it by path",
+            ))
+        }
     })
 }
 
@@ -182,7 +234,7 @@ fn open_device_as(dev: Arc<dyn BlockDevice>, format: ImageFormat) -> Result<Arc<
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use testgen::{pattern, scratch_dir, DmgPart, QcowMode};
+    use testgen::{pattern, scratch_dir, Aff4Opts, BundleOpts, DmgPart, QcowMode, VdiKind};
 
     #[test]
     fn open_image_auto_detects_every_format() {
@@ -241,6 +293,36 @@ mod tests {
                 ImageFormat::E01,
                 data.clone(),
             ),
+            (
+                "disk.sparseimage",
+                testgen::sparseimage(&zeroed, 8, true),
+                ImageFormat::SparseImage,
+                zeroed.clone(),
+            ),
+            (
+                "dyn.vdi",
+                testgen::vdi(&zeroed, 1 << 16, VdiKind::Dynamic),
+                ImageFormat::Vdi,
+                zeroed.clone(),
+            ),
+            (
+                "fixed.vdi",
+                testgen::vdi(&data, 1 << 16, VdiKind::Fixed),
+                ImageFormat::Vdi,
+                data.clone(),
+            ),
+            (
+                "evidence.aff4",
+                testgen::aff4(
+                    &zeroed,
+                    &Aff4Opts {
+                        map: true,
+                        ..Aff4Opts::default()
+                    },
+                ),
+                ImageFormat::Aff4,
+                zeroed.clone(),
+            ),
         ];
         for (name, bytes, format, expect) in cases {
             let path = dir.join(name);
@@ -255,6 +337,30 @@ mod tests {
             assert_eq!(mem_fmt, format, "{name} (in memory)");
             assert_eq!(mem_dev.len(), expect.len() as u64);
         }
+
+        // Sparse bundle: by its directory, or by a file inside it.
+        let bundle = testgen::sparsebundle(
+            &dir,
+            "tm.sparsebundle",
+            &zeroed,
+            8192,
+            BundleOpts::default(),
+        );
+        for p in [
+            bundle.clone(),
+            bundle.join("Info.plist"),
+            bundle.join("bands").join("1"),
+        ] {
+            assert_eq!(detect_image_format(&p).unwrap(), ImageFormat::SparseBundle);
+            let (dev, fmt) = open_image(&p).unwrap();
+            assert_eq!(fmt, ImageFormat::SparseBundle);
+            testgen::assert_reads_match(dev.as_ref(), &zeroed);
+        }
+        // Any other directory is a clean error.
+        assert_eq!(
+            open_image(&dir).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
 
         // Split raw.
         for (i, chunk) in data.chunks(300_000).enumerate() {
@@ -313,6 +419,27 @@ mod tests {
             detect_format_from_bytes(b"EVF\x09\x0d\x0a\xff\x00\x01\x01\x00", &z, 1024),
             ImageFormat::E01
         );
+        assert_eq!(
+            detect_format_from_bytes(b"sprs\0\0\0\x03", &z, 1024),
+            ImageFormat::SparseImage
+        );
+        let mut vdi = [0u8; 512];
+        vdi[0x40..0x44].copy_from_slice(&vdi::SIGNATURE.to_le_bytes());
+        assert_eq!(detect_format_from_bytes(&vdi, &z, 1024), ImageFormat::Vdi);
+        assert_eq!(
+            detect_format_from_bytes(b"PK\x03\x04....container.description", &z, 1024),
+            ImageFormat::Raw
+        );
+        assert_eq!(
+            detect_format_from_bytes(b"PK\x03\x04....aff4://1234", &z, 1024),
+            ImageFormat::Aff4
+        );
+        assert_eq!(
+            detect_format_from_bytes(b"PK\x03\x04....", b"..aff4://vol\0", 1024),
+            ImageFormat::Aff4
+        );
+        // A sparse bundle cannot be opened from bytes alone.
+        assert!(open_device_as(testgen::mem(vec![0u8; 1024]), ImageFormat::SparseBundle).is_err());
         // A `conectix` string with a bad checksum is not taken for a VHD.
         assert_eq!(
             detect_format_from_bytes(&z, b"conectix", 1024),
