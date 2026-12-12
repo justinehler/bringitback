@@ -309,15 +309,17 @@ jobs:
           print(f"  OK [recover --resume]: resumed={r['resumed']} written={r['files_recovered']}")
           PY
 
-          # Offline HTML report
-          "$BIB" report "$SESS" -o "$WORK/report.html"
-          python3 - "$WORK/report.html" <<'PY'
+          # Offline HTML report (write outside the source image directory to satisfy same-device guard)
+          REPORT_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-report.XXXXXX")"
+          "$BIB" report "$SESS" -o "$REPORT_DIR/report.html"
+          python3 - "$REPORT_DIR/report.html" <<'PY'
           import sys
           html = open(sys.argv[1], encoding="utf-8").read()
           assert "Content-Security-Policy" in html and "script-src 'none'" in html
           assert "BIB_EXT4" in html or "BringItBack" in html
           print(f"  OK [bib report]: {len(html)} bytes self-contained CSP HTML")
           PY
+          rm -rf "$REPORT_DIR"
 
           # Real Linux kernel NFSv3 mount test
           if command -v mount.nfs >/dev/null 2>&1 || [[ -x /sbin/mount.nfs ]]; then
