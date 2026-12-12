@@ -45,9 +45,109 @@ jobs:
           echo "BIB_APFS_REAL_ENCRYPTED_IMAGE=$RUNNER_TEMP/bib-apfs-fixtures/apfs-real-encrypted.img" >> "$GITHUB_ENV"
           echo "BIB_HFS_REAL_IMAGE=$RUNNER_TEMP/bib-hfs-real/hfs-real.img" >> "$GITHUB_ENV"
           echo "BIB_REQUIRE_REAL_IMAGE=1" >> "$GITHUB_ENV"
-      - name: Require real ext fixtures (Linux)
+      - name: Generate Apple sparse container fixtures (macOS only)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          SPARSE_DIR="$RUNNER_TEMP/bib-apple-sparse"
+          rm -rf "$SPARSE_DIR"
+          mkdir -p "$SPARSE_DIR"
+          DEV=""
+          cleanup() {
+            if [[ -n "$DEV" ]]; then hdiutil detach -force "$DEV" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+
+          python3 - "$SPARSE_DIR/disk.img" <<'PY'
+          import os, sys
+          size = (24 << 20) + 1536
+          buf = bytearray(os.urandom(size))
+          buf[2 << 20 : 5 << 20] = b"\x00" * (3 << 20)
+          buf[(11 << 20) + 1234 : (11 << 20) + 65536] = b"\x00" * (65536 - 1234)
+          with open(sys.argv[1], "wb") as f:
+              f.write(buf)
+          PY
+
+          hdiutil convert -srcimagekey diskimage-class=CRawDiskImage -format UDSP \
+            "$SPARSE_DIR/disk.img" -o "$SPARSE_DIR/img.sparseimage"
+          hdiutil convert -srcimagekey diskimage-class=CRawDiskImage -format UDSB \
+            "$SPARSE_DIR/disk.img" -o "$SPARSE_DIR/bundle.sparsebundle"
+          hdiutil convert -srcimagekey diskimage-class=CRawDiskImage -format UDSB \
+            -tgtimagekey sparse-band-size=2048 \
+            "$SPARSE_DIR/disk.img" -o "$SPARSE_DIR/smallb.sparsebundle"
+
+          hdiutil create -size 64m -type SPARSEBUNDLE -layout NONE \
+            -imagekey sparse-band-size=2048 "$SPARSE_DIR/holes.sparsebundle"
+          DEV="$(hdiutil attach -nomount -nobrowse "$SPARSE_DIR/holes.sparsebundle" | awk 'NR==1 {print $1}')"
+          RDEV="${DEV/\/dev\/disk/\/dev\/rdisk}"
+          python3 - "$RDEV" "$DEV" <<'PY'
+          import os, sys
+          def write_markers(path):
+              fd = os.open(path, os.O_RDWR)
+              try:
+                  for band in (0, 3, 26, 40, 63):
+                      off = (band << 20) + 4096 * (band % 7)
+                      sector = f"BAND{band:05d}".encode("ascii").ljust(512, b"\x00")
+                      assert os.pwrite(fd, sector, off) == 512
+                  try:
+                      os.fsync(fd)
+                  except OSError:
+                      pass
+              finally:
+                  os.close(fd)
+          try:
+              write_markers(sys.argv[1])
+          except OSError:
+              write_markers(sys.argv[2])
+          PY
+          hdiutil detach "$DEV" || hdiutil detach -force "$DEV"
+          DEV=""
+
+          hdiutil create -size 4g -type SPARSE -layout NONE \
+            -imagekey sparse-band-size=2048 "$SPARSE_DIR/mid.sparseimage"
+          DEV="$(hdiutil attach -nomount -nobrowse "$SPARSE_DIR/mid.sparseimage" | awk 'NR==1 {print $1}')"
+          RDEV="${DEV/\/dev\/disk/\/dev\/rdisk}"
+          python3 - "$RDEV" "$DEV" <<'PY'
+          import os, sys
+          def write_markers(path):
+              fd = os.open(path, os.O_RDWR)
+              try:
+                  # Out-of-order permutation of 0..2100 (gcd(73, 2100) == 1)
+                  for i in range(2100):
+                      band = (i * 73) % 2100
+                      off = (band << 20) + 512 * (band % 7)
+                      sector = f"BAND{band:05d}".encode("ascii").ljust(512, b"\x00")
+                      assert os.pwrite(fd, sector, off) == 512
+                  try:
+                      os.fsync(fd)
+                  except OSError:
+                      pass
+              finally:
+                  os.close(fd)
+          try:
+              write_markers(sys.argv[1])
+          except OSError:
+              write_markers(sys.argv[2])
+          PY
+          hdiutil detach "$DEV" || hdiutil detach -force "$DEV"
+          DEV=""
+
+          echo "BIB_APPLE_SPARSE_DIR=$SPARSE_DIR" >> "$GITHUB_ENV"
+      - name: Install container & carver real-tool oracles (Linux)
         if: runner.os == 'Linux'
-        run: echo "BIB_EXT_REQUIRE_FIXTURES=1" >> "$GITHUB_ENV"
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            qemu-utils zstd p7zip-full pigz
+          for bin in qemu-img zstd 7z pigz gzip xz bzip2 tar gpg python3; do
+            command -v "$bin" >/dev/null
+          done
+          echo "QEMU_IMG=$(command -v qemu-img)" >> "$GITHUB_ENV"
+          echo "BIB_REQUIRE_QEMU=1" >> "$GITHUB_ENV"
+          echo "BIB_EXT_REQUIRE_FIXTURES=1" >> "$GITHUB_ENV"
       - name: cargo test
         run: cargo test --workspace
       - name: Desktop backend tests (headless)

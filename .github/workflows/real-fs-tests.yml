@@ -233,7 +233,8 @@ jobs:
           ZPOOL=""
           MOUNT_PID=""
           cleanup() {
-            if [[ -n "$MOUNT_PID" ]]; then kill "$MOUNT_PID" >/dev/null 2>&1 || true; fi
+            exec 3>&- 2>/dev/null || true
+            if [[ -n "$MOUNT_PID" ]]; then sudo kill "$MOUNT_PID" >/dev/null 2>&1 || true; fi
             if [[ -n "$MNT_NFS" ]]; then sudo umount -lf "$MNT_NFS" >/dev/null 2>&1 || true; fi
             if [[ -n "$MNT_EXT" ]]; then sudo umount -lf "$MNT_EXT" >/dev/null 2>&1 || true; fi
             if [[ -n "$ZPOOL" ]]; then sudo zpool destroy -f "$ZPOOL" >/dev/null 2>&1 || true; fi
@@ -329,12 +330,17 @@ jobs:
             FIFO="$WORK/mount.fifo"
             mkfifo "$FIFO"
             exec 3<>"$FIFO"
-            sudo "$BIB" mount "$SESS" "$MNT_NFS" --allow-other --json < "$FIFO" > "$WORK/mount.json" 2> "$WORK/mount.err" &
+            sudo "$BIB" mount "$SESS" "$MNT_NFS" --allow-other --json < "$FIFO" 3>&- > "$WORK/mount.json" 2> "$WORK/mount.err" &
             MOUNT_PID=$!
             for _ in $(seq 1 40); do
               if [[ -s "$WORK/mount.json" ]]; then break; fi
               sleep 0.25
             done
+            if [[ ! -s "$WORK/mount.json" ]]; then
+              echo "FAIL [Linux mount -t nfs]: mount.json is empty; stderr:" >&2
+              cat "$WORK/mount.err" >&2 || true
+              exit 1
+            fi
             cat "$WORK/mount.json"
             python3 - "$WORK/mount.json" <<'PY'
           import json, sys
@@ -364,8 +370,18 @@ jobs:
               exit 1
             fi
             echo "  OK [Linux NFS read-only]: write refused with EROFS"
+            printf '\n' >&3 || true
             exec 3>&-
-            wait "$MOUNT_PID" || true
+            for _ in $(seq 1 40); do
+              if ! kill -0 "$MOUNT_PID" 2>/dev/null; then break; fi
+              sleep 0.25
+            done
+            if kill -0 "$MOUNT_PID" 2>/dev/null; then
+              echo "WARN [Linux mount -t nfs]: bib mount did not exit within 10s; forcing cleanup" >&2
+              sudo kill "$MOUNT_PID" >/dev/null 2>&1 || true
+              sudo umount -lf "$MNT_NFS" >/dev/null 2>&1 || true
+            fi
+            wait "$MOUNT_PID" 2>/dev/null || true
             MOUNT_PID=""
             MNT_NFS=""
           else
@@ -447,6 +463,60 @@ jobs:
             echo "SKIP [OpenZFS native encryption]: zfs kernel module not loaded on this runner"
           fi
           echo "REAL WAVE 1 LINUX SUITE PASSED"
+      - name: Run seeded randomized differential oracle (ext4 + NFSv3, exFAT, Btrfs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIB="$PWD/target/release/bib"
+          WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-diff-oracle.XXXXXX")"
+          MNT=""
+          cleanup() {
+            if [[ -n "$MNT" ]]; then sudo umount -lf "$MNT" >/dev/null 2>&1 || true; fi
+            sudo rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+
+          run_diff_case() { # <fs> <size_mb> <mkfs_cmd> <seed> <nfs:yes|no>
+            local fs="$1" size_mb="$2" mkfs_cmd="$3" seed="$4" test_nfs="$5"
+            local case_work="$WORK/$fs"
+            local img="$case_work/$fs.img"
+            local mnt="$case_work/mnt"
+            mkdir -p "$case_work" "$mnt"
+            echo ""
+            echo "==> Seeded differential oracle: $fs (${size_mb} MiB, seed=$seed, nfs=$test_nfs)"
+            truncate -s "${size_mb}M" "$img"
+            eval "$mkfs_cmd \"\$img\"" >/dev/null
+            sudo mount -o loop "$img" "$mnt"
+            MNT="$mnt"
+            sudo python3 scripts/diff-real-fs.py \
+              --phase populate \
+              --mountpoint "$mnt" \
+              --work "$case_work" \
+              --seed "$seed" \
+              --fs "$fs"
+            sync
+            sudo umount "$mnt"
+            MNT=""
+
+            local verify_args=(
+              scripts/diff-real-fs.py
+              --phase verify
+              --bib "$BIB"
+              --image "$img"
+              --work "$case_work"
+              --seed "$seed"
+              --fs "$fs"
+            )
+            if [[ "$test_nfs" == "yes" ]]; then
+              verify_args+=(--test-nfs)
+            fi
+            python3 "${verify_args[@]}"
+          }
+
+          run_diff_case "ext4"  64  "mkfs.ext4 -q -F -L BIB_DIFF_EXT4"    202601 yes
+          run_diff_case "exfat" 64  "mkfs.exfat -q -L BIBDIFFEX"          202602 no
+          run_diff_case "btrfs" 160 "mkfs.btrfs -q -f -L BIB_DIFF_BTRFS"  202603 no
+          echo "SEEDED DIFFERENTIAL ORACLE SUITE PASSED"
 
   windows-kernel-fs:
     name: Real Windows Kernel FS (NTFS/exFAT/FAT32 + Quick Format)
@@ -516,6 +586,7 @@ jobs:
           MNT_NFS=""
           MOUNT_PID=""
           cleanup() {
+            exec 3>&- 2>/dev/null || true
             if [[ -n "$MOUNT_PID" ]]; then kill "$MOUNT_PID" >/dev/null 2>&1 || true; fi
             if [[ -n "$MNT_NFS" ]]; then umount -f "$MNT_NFS" >/dev/null 2>&1 || true; fi
             if [[ -n "$DEV" ]]; then hdiutil detach -force "$DEV" >/dev/null 2>&1 || true; fi
@@ -540,13 +611,13 @@ jobs:
           DEL_TXT_SHA="$(sha "$WORK/src/del.txt")"
 
           test_sparse() {
-            local kind="$1" fs="$2" path="$3" label="$4"
+            local kind="$1" fs="$2" path="$3" label="$4" volname="$5"
             echo ""
-            echo "==> Real macOS $label ($fs)"
-            hdiutil create -quiet -size 64m -layout GPTSPUD -fs "$fs" -volname "BIB${label}" -type "$kind" "$path"
+            echo "==> Real macOS $label ($fs, volname=$volname)"
+            hdiutil create -size 64m -layout GPTSPUD -fs "$fs" -volname "$volname" -type "$kind" "$path"
             local mp="$WORK/mnt-$label"
             mkdir -p "$mp"
-            hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$mp" "$path"
+            hdiutil attach -nobrowse -noautoopen -mountpoint "$mp" "$path"
             DEV="$mp"
             mkdir -p "$mp/Docs"
             cp "$WORK/src/live.txt" "$mp/Docs/live.txt"
@@ -580,8 +651,8 @@ jobs:
             echo "  OK [$label]: live text + 128 KiB binary SHA-256 verified"
           }
 
-          test_sparse SPARSEBUNDLE ExFAT "$WORK/test.sparsebundle" "sparsebundle"
-          test_sparse SPARSE       APFS  "$WORK/test.sparseimage"  "sparseimage"
+          test_sparse SPARSEBUNDLE ExFAT "$WORK/test.sparsebundle" "sparsebundle" "BIBSPARSE"
+          test_sparse SPARSE       APFS  "$WORK/test.sparseimage"  "sparseimage"  "BIBIMG"
 
           # Real macOS mount_nfs test against bib mount
           echo ""
@@ -591,12 +662,17 @@ jobs:
           FIFO="$WORK/mount.fifo"
           mkfifo "$FIFO"
           exec 3<>"$FIFO"
-          "$BIB" mount "$WORK/sparsebundle.bibscan" "$MNT_NFS" --json < "$FIFO" > "$WORK/mount.json" 2> "$WORK/mount.err" &
+          "$BIB" mount "$WORK/sparsebundle.bibscan" "$MNT_NFS" --json < "$FIFO" 3>&- > "$WORK/mount.json" 2> "$WORK/mount.err" &
           MOUNT_PID=$!
           for _ in $(seq 1 40); do
             if [[ -s "$WORK/mount.json" ]]; then break; fi
             sleep 0.25
           done
+          if [[ ! -s "$WORK/mount.json" ]]; then
+            echo "FAIL [macOS mount_nfs]: mount.json is empty; stderr:" >&2
+            cat "$WORK/mount.err" >&2 || true
+            exit 1
+          fi
           cat "$WORK/mount.json"
           python3 - "$WORK/mount.json" <<'PY'
           import json, sys
@@ -618,8 +694,18 @@ jobs:
             exit 1
           fi
           echo "  OK [macOS NFS read-only]: write refused with EROFS"
+          printf '\n' >&3 || true
           exec 3>&-
-          wait "$MOUNT_PID" || true
+          for _ in $(seq 1 40); do
+            if ! kill -0 "$MOUNT_PID" 2>/dev/null; then break; fi
+            sleep 0.25
+          done
+          if kill -0 "$MOUNT_PID" 2>/dev/null; then
+            echo "WARN [macOS mount_nfs]: bib mount did not exit within 10s; forcing cleanup" >&2
+            kill "$MOUNT_PID" >/dev/null 2>&1 || true
+            umount -f "$MNT_NFS" >/dev/null 2>&1 || true
+          fi
+          wait "$MOUNT_PID" 2>/dev/null || true
           MOUNT_PID=""
           MNT_NFS=""
           echo "REAL MACOS SPARSE & NFS SUITE PASSED"
