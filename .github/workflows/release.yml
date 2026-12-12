@@ -60,7 +60,7 @@ jobs:
             tauri_target: x86_64-unknown-linux-gnu
             tauri_bundles: deb,rpm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Detect components
         id: detect
@@ -203,7 +203,7 @@ jobs:
 
       - name: Sign CLI (Windows, Azure Artifact Signing)
         if: steps.detect.outputs.cli == 'true' && steps.signing.outputs.azure == 'true'
-        uses: azure/trusted-signing-action@v0
+        uses: azure/trusted-signing-action@v2
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -244,12 +244,12 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             librsvg2-dev patchelf rpm ${{ steps.signing.outputs.updater == 'true' && 'libfuse2' || '' }}
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         if: steps.detect.outputs.desktop == 'true'
         with:
           version: 10
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.detect.outputs.desktop == 'true'
         with:
           node-version: 22
@@ -330,7 +330,7 @@ jobs:
       # an earlier signature (see packaging/README.md).
       - name: Sign desktop installers (Windows, Azure Artifact Signing)
         if: steps.detect.outputs.desktop == 'true' && steps.signing.outputs.azure == 'true'
-        uses: azure/trusted-signing-action@v0
+        uses: azure/trusted-signing-action@v2
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -411,7 +411,7 @@ jobs:
           esac
           ls -la dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.name }}
           path: dist/*
@@ -425,7 +425,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
@@ -496,7 +496,7 @@ jobs:
 
       - name: Create GitHub Release
         if: steps.sums.outputs.any == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v0.0.0-dev.{0}', github.run_number) }}
           name: BringItBack ${{ github.ref_type == 'tag' && github.ref_name || format('dev build {0}', github.run_number) }}
