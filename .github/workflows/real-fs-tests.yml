@@ -18,7 +18,7 @@ env:
 
 jobs:
   linux-kernel-fs:
-    name: Real Linux Kernel FS, RAID, LVM, LUKS & E01
+    name: Real Linux Kernel FS (incl. JFS/HFS/ReiserFS/bcachefs), RAID, LVM, LUKS & E01
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,11 +29,199 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             e2fsprogs btrfs-progs xfsprogs dosfstools exfatprogs ntfs-3g \
-            f2fs-tools udftools genisoimage cryptsetup mdadm lvm2 gdisk ewf-tools
+            f2fs-tools udftools genisoimage cryptsetup mdadm lvm2 gdisk ewf-tools \
+            jfsutils
+      - name: Install optional legacy filesystem tools & kernel modules
+        # Each is optional: an unavailable package is logged and its case is skipped.
+        run: |
+          for pkg in "linux-modules-extra-$(uname -r)" hfsutils reiserfsprogs bcachefs-tools; do
+            if sudo apt-get install -y -qq "$pkg" >/dev/null 2>&1; then
+              echo "installed: $pkg"
+            else
+              echo "NOTE: package '$pkg' is not available on this runner; dependent cases will be skipped"
+            fi
+          done
+          for mod in jfs reiserfs bcachefs hfs; do
+            sudo modprobe "$mod" 2>/dev/null && echo "kernel module: $mod" \
+              || echo "NOTE: kernel module '$mod' is not available"
+          done
       - name: Build bib CLI (release)
         run: cargo build --release -p bib-cli
       - name: Run real Linux kernel recovery suite
         run: bash scripts/test-real-linux-fs.sh target/release/bib
+      - name: Run real legacy filesystem suite (JFS, Classic HFS, ReiserFS, bcachefs)
+        # JFS is required (jfsutils + the kernel's jfs driver). Classic HFS is made with
+        # hfsutils (userspace). ReiserFS and bcachefs run when their tools and kernel
+        # drivers exist on the runner and are skipped with an explicit log line otherwise.
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIB="$PWD/target/release/bib"
+          WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-legacy.XXXXXX")"
+          MNT=""
+          cleanup() {
+            if [[ -n "$MNT" ]]; then sudo umount -lf "$MNT" >/dev/null 2>&1 || true; fi
+            rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+          SKIPPED=()
+
+          sha() { sha256sum "$1" | awk '{print $1}'; }
+          payload() { # payload <seed> <bytes> <dest>: deterministic, incompressible
+            python3 -c 'import hashlib, sys
+          s = sys.argv[1].encode(); n = int(sys.argv[2])
+          d = b"".join(hashlib.sha256(s + i.to_bytes(4, "little")).digest() for i in range(n // 32 + 1))
+          open(sys.argv[3], "wb").write(d[:n])' "$1" "$2" "$3"
+          }
+          png() { # png <dest>: valid 64x64 RGB PNG (carvable)
+            python3 -c 'import struct, sys, zlib
+          def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+          raw = b"".join(b"\0" + bytes(c for x in range(64) for c in ((x * 4) & 255, (y * 4) & 255, (x + y) * 2 & 255)) for y in range(64))
+          open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))' "$1"
+          }
+          # check_sha <strict|soft> <dir> <sha> <label>
+          check_sha() {
+            local mode="$1" dir="$2" want="$3" label="$4" f
+            while IFS= read -r -d '' f; do
+              if [[ "$(sha "$f")" == "$want" ]]; then
+                echo "  OK [$label]: ${f#"$dir"/}"
+                return 0
+              fi
+            done < <(find "$dir" -type f -print0)
+            if [[ "$mode" == "strict" ]]; then
+              echo "FAIL [$label]: SHA-256 $want not recovered; files in $dir:" >&2
+              find "$dir" -type f -exec ls -la {} + >&2 || true
+              exit 1
+            fi
+            echo "  NOTE [$label]: not recovered (informational for this filesystem)"
+          }
+          # Lost-partition recovery: the volume placed 1 MiB into a disk with no
+          # partition table must be found at that exact offset, with its full length,
+          # by both the smart and the deep scan.
+          check_lost_partition() { # <img> <expected kind>
+            local img="$1" kind="$2" size disk="$WORK/lost-$2.img" mode
+            size="$(stat -c %s "$img")"
+            truncate -s "$((size + 3 * 1048576))" "$disk"
+            dd if="$img" of="$disk" bs=1M seek=1 conv=notrunc,sparse status=none
+            for mode in smart deep; do
+              local args=(partitions --json)
+              [[ "$mode" == "deep" ]] && args+=(--deep)
+              "$BIB" "${args[@]}" "$disk" > "$WORK/lost.json"
+              python3 - "$WORK/lost.json" "$kind" "$size" "$mode" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          kind, size, mode = sys.argv[2], int(sys.argv[3]), sys.argv[4]
+          parts = data.get("partitions", [])
+          hits = [p for p in parts if p.get("kind") == kind and p.get("offset_bytes") == 1 << 20]
+          if not hits or hits[0].get("len_bytes") != size:
+              print(f"FAIL [{kind} lost partition, {mode}]: want offset 1 MiB, {size} bytes in:",
+                    json.dumps(parts, indent=2), file=sys.stderr)
+              sys.exit(1)
+          p = hits[0]
+          print(f"  OK [{kind} lost partition, {mode}]: offset 1 MiB, {p['len_bytes']} bytes, "
+                f"confidence {p['confidence']}, label={p.get('label')!r}, evidence={p['evidence']}")
+          PY
+            done
+          }
+          # Same files on every filesystem: two live, three deleted.
+          make_files() { # <fs>
+            local fs="$1"
+            mkdir -p "$WORK/src-$fs"
+            printf 'BringItBack real %s live text file.\nLine two.\n' "$fs" > "$WORK/src-$fs/live.txt"
+            payload "$fs-live" 98304 "$WORK/src-$fs/live.bin"
+            printf 'Deleted small file on real %s volume.\n' "$fs" > "$WORK/src-$fs/del.txt"
+            payload "$fs-deleted" 163840 "$WORK/src-$fs/del.bin"
+            png "$WORK/src-$fs/del.png"
+          }
+          # verify_recovery <fs> <img> <kind> <strict|soft for the carved PNG>
+          verify_recovery() {
+            local fs="$1" img="$2" kind="$3" png_mode="$4" src="$WORK/src-$1"
+            local sess="$WORK/$fs.bibscan" all="$WORK/rec-$fs-all" del="$WORK/rec-$fs-del" rc=0
+            mkdir -p "$all" "$del"
+            echo "  Running: bib inspect / scan -m full / recover ($fs)"
+            "$BIB" inspect "$img"
+            "$BIB" scan -m full -s "$sess" "$img"
+            "$BIB" recover "$sess" --full-paths -o "$all"
+            "$BIB" recover "$sess" --deleted-only --full-paths -o "$del" || rc=$?
+            if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then exit "$rc"; fi
+            check_sha strict "$all" "$(sha "$src/live.txt")" "$fs live text"
+            check_sha strict "$all" "$(sha "$src/live.bin")" "$fs live 96 KiB binary"
+            check_sha "$png_mode" "$del" "$(sha "$src/del.png")" "$fs deleted PNG"
+            check_sha soft "$del" "$(sha "$src/del.bin")" "$fs deleted 160 KiB binary"
+            check_sha soft "$del" "$(sha "$src/del.txt")" "$fs deleted small text"
+            check_lost_partition "$img" "$kind"
+          }
+          # Formats with the real mkfs, then populates and deletes through the kernel.
+          run_kernel_case() { # <fs> <size MiB> <mkfs command> <mount type> <kind> <required|optional> <png mode>
+            local fs="$1" size="$2" mkfs="$3" type="$4" kind="$5" need="$6" png_mode="$7"
+            local img="$WORK/$fs.img" mnt="$WORK/mnt-$fs" tool="${3%% *}"
+            echo ""
+            echo "==> Real Linux kernel $fs (${size} MiB)"
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              [[ "$need" == "required" ]] && { echo "FAIL: $tool is required" >&2; exit 1; }
+              echo "SKIP [$fs]: '$tool' is not installed on this runner"; SKIPPED+=("$fs"); return 0
+            fi
+            truncate -s "${size}M" "$img"
+            if ! eval "$mkfs \"\$img\"" > "$WORK/$fs-mkfs.log" 2>&1; then
+              cat "$WORK/$fs-mkfs.log" >&2
+              [[ "$need" == "required" ]] && { echo "FAIL: $tool failed" >&2; exit 1; }
+              echo "SKIP [$fs]: '$tool' failed on this runner"; SKIPPED+=("$fs"); return 0
+            fi
+            mkdir -p "$mnt"
+            if ! sudo mount -t "$type" -o loop "$img" "$mnt"; then
+              [[ "$need" == "required" ]] && { echo "FAIL: the kernel cannot mount $fs" >&2; exit 1; }
+              echo "SKIP [$fs]: the runner kernel cannot mount $type"; SKIPPED+=("$fs"); return 0
+            fi
+            MNT="$mnt"
+            make_files "$fs"
+            local src="$WORK/src-$fs"
+            sudo mkdir -p "$mnt/Documents/Notes" "$mnt/Media" "$mnt/Trash"
+            sudo cp "$src/live.txt" "$mnt/Documents/Notes/readme.txt"
+            sudo cp "$src/live.bin" "$mnt/Media/archive-live.bin"
+            sudo cp "$src/del.txt" "$mnt/Documents/deleted-note.txt"
+            sudo cp "$src/del.bin" "$mnt/Trash/deleted-payload.bin"
+            sudo cp "$src/del.png" "$mnt/Media/deleted-photo.png"
+            sync
+            sudo rm -f "$mnt/Documents/deleted-note.txt" "$mnt/Trash/deleted-payload.bin" \
+              "$mnt/Media/deleted-photo.png"
+            sync
+            sudo umount "$mnt"
+            MNT=""
+            verify_recovery "$fs" "$img" "$kind" "$png_mode"
+          }
+          # Classic HFS through hfsutils (userspace HFS implementation; no kernel needed).
+          run_hfs_case() {
+            echo ""
+            echo "==> Real Classic HFS (hfsutils hformat / hcopy / hdel, 32 MiB)"
+            if ! command -v hformat >/dev/null 2>&1; then
+              echo "SKIP [hfs]: hfsutils is not installed on this runner"; SKIPPED+=("hfs"); return 0
+            fi
+            local img="$WORK/hfs.img" src="$WORK/src-hfs"
+            dd if=/dev/zero of="$img" bs=1M count=32 status=none
+            hformat -l BIB_HFS "$img" >/dev/null
+            make_files hfs
+            hmount "$img" >/dev/null
+            hmkdir :Documents
+            hcopy -r "$src/live.txt" :Documents:readme.txt
+            hcopy -r "$src/live.bin" :archive-live.bin
+            hcopy -r "$src/del.txt" :deleted-note.txt
+            hcopy -r "$src/del.bin" :deleted-payload.bin
+            hcopy -r "$src/del.png" :deleted-photo.png
+            hdel :deleted-note.txt :deleted-payload.bin :deleted-photo.png
+            humount
+            verify_recovery hfs "$img" hfs strict
+          }
+
+          run_kernel_case jfs      64  "mkfs.jfs -q -L BIB_JFS"          jfs      jfs      required strict
+          run_hfs_case
+          run_kernel_case reiserfs 64  "mkfs.reiserfs -q -f -l BIB_REISER" reiserfs reiser_fs optional soft
+          run_kernel_case bcachefs 128 "bcachefs format -f -L BIB_BCH"   bcachefs bcachefs optional soft
+
+          echo ""
+          if [[ ${#SKIPPED[@]} -gt 0 ]]; then
+            echo "Skipped (tools or kernel driver unavailable on this runner): ${SKIPPED[*]}"
+          fi
+          echo "REAL LEGACY FILESYSTEM TESTS PASSED"
 
   windows-kernel-fs:
     name: Real Windows Kernel FS (NTFS/exFAT/FAT32 + Quick Format)
@@ -60,3 +248,36 @@ jobs:
       - name: Run real macOS kernel recovery suite
         shell: bash
         run: bash scripts/test-real-macos-fs.sh target/release/bib
+      - name: Classic HFS lost-partition check (if newfs_hfs can still make HFS Standard)
+        # macOS dropped HFS Standard creation (`newfs_hfs -h`) long ago; when the runner's
+        # newfs_hfs refuses, this logs a skip (Classic HFS is covered on Linux via hfsutils).
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-hfs.XXXXXX")"
+          DEV=""
+          trap '[[ -n "$DEV" ]] && hdiutil detach -force "$DEV" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+          IMG="$WORK/hfs.img"
+          dd if=/dev/zero of="$IMG" bs=1m count=32 2>/dev/null
+          DEV="$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$IMG" | awk 'NR==1 {print $1}')"
+          if ! newfs_hfs -h -v BIB_HFS "$DEV" >/dev/null 2>&1; then
+            echo "SKIP: newfs_hfs on this macOS cannot create Classic HFS (HFS Standard)"
+            exit 0
+          fi
+          hdiutil detach -force "$DEV" >/dev/null
+          DEV=""
+          DISK="$WORK/lost.img"
+          dd if=/dev/zero of="$DISK" bs=1m count=35 2>/dev/null
+          dd if="$IMG" of="$DISK" bs=1m seek=1 conv=notrunc 2>/dev/null
+          for mode in "" --deep; do
+            target/release/bib partitions $mode --json "$DISK" > "$WORK/lost.json"
+            python3 - "$WORK/lost.json" <<'PY'
+          import json, sys
+          parts = json.load(open(sys.argv[1])).get("partitions", [])
+          hits = [p for p in parts if p.get("kind") == "hfs" and p.get("offset_bytes") == 1 << 20]
+          if not hits or hits[0]["len_bytes"] != 32 << 20:
+              print("FAIL [macOS Classic HFS lost partition]:", json.dumps(parts, indent=2), file=sys.stderr)
+              sys.exit(1)
+          print("  OK [macOS Classic HFS lost partition]:", hits[0]["evidence"])
+          PY
+          done
