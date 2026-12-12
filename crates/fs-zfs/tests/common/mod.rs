@@ -18,6 +18,14 @@
 //! | 6 | `/docs/old/`, `/docs/report.txt`, `/photos/beach.jpg`, `home:/user/profile.txt` deleted; `tank/scratch` destroyed; `/docs/new.txt` reuses report's object number |
 //! | 7 | `/final.txt` added |
 //!
+//! With `encrypted_dataset`, `tank/secret` (aes-256-gcm, `keyformat=passphrase`,
+//! [`SECRET_PASSPHRASE`]) and `tank/vault` (aes-128-ccm, `keyformat=raw`,
+//! [`VAULT_KEY_HEX`]) are written exactly like ZFS native encryption: encrypted
+//! object types are AES-sealed under HKDF-SHA512 block keys (dnode blocks with only
+//! their SA bonus buffers encrypted, the rest authenticated), every block pointer
+//! carries the crypt bit, salt, IV and MAC, and the DSL crypto key objects hold the
+//! wrapped master keys.
+//!
 //! The txg-3 uberblock is then cleared from every ring (as if the ring had rotated), so
 //! `/ancient.txt` survives only as a stale dnode block in free space.
 
@@ -30,11 +38,13 @@
 )]
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use fs_zfs::blkptr::{BlkPtr, BpSpec, Dva, VDEV_LABEL_START};
 use fs_zfs::bytes::{put, Endian};
 use fs_zfs::checksum::{self, kind as ck};
 use fs_zfs::compress::{self, kind as cz};
+use fs_zfs::crypt::{self, KeyObject, MasterKey};
 use fs_zfs::dnode::{ost, ot, Dnode, ObjsetPhys};
 use fs_zfs::label::{self, Uberblock, LABEL_SIZE, UB_RING_OFFSET};
 use fs_zfs::nvlist::{NvList, NvValue};
@@ -83,7 +93,20 @@ pub mod mos {
     pub const SCRATCH_SNAPS: u64 = 26;
     pub const SECRET_CHILDREN: u64 = 27;
     pub const SECRET_SNAPS: u64 = 28;
+    pub const VAULT_DIR: u64 = 29;
+    pub const VAULT_HEAD: u64 = 30;
+    pub const VAULT_KEY: u64 = 31;
+    pub const VAULT_CHILDREN: u64 = 32;
+    pub const VAULT_SNAPS: u64 = 33;
 }
+
+/// Passphrase of `tank/secret`.
+pub const SECRET_PASSPHRASE: &str = "correct horse battery staple";
+/// `pbkdf2salt` / `pbkdf2iters` of `tank/secret`.
+pub const SECRET_PBKDF2_SALT: u64 = 0x0123_4567_89AB_CDEF;
+pub const SECRET_PBKDF2_ITERS: u64 = 1000;
+/// Raw wrapping key of `tank/vault` (`keyformat=raw`), in hex.
+pub const VAULT_KEY_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 pub const ROOT_OBJ: u64 = 34;
 
@@ -314,8 +337,10 @@ pub struct Writer {
     pub tag: Tag,
     pub allocs: Vec<(u64, u64, Tag)>,
     pub fuzzable: bool,
-    /// Mark level-0 file data block pointers as encrypted (`BP_USES_CRYPT`).
-    pub crypt: bool,
+    /// Master key of the encrypted dataset being written: encrypted object types are
+    /// sealed, every block pointer is marked `BP_USES_CRYPT`.
+    pub crypt: Option<Arc<MasterKey>>,
+    iv_counter: u64,
     data_cache: HashMap<(u64, u64, u64), Vec<BlkPtr>>,
 }
 
@@ -333,7 +358,8 @@ impl Writer {
             tag: Tag::Meta(0, 0),
             allocs: Vec::new(),
             fuzzable: false,
-            crypt: false,
+            crypt: None,
+            iv_counter: 0,
             data_cache: HashMap::new(),
         }
     }
@@ -391,9 +417,35 @@ impl Writer {
         } else {
             (comp, cksum)
         };
+        let key = self.crypt.clone();
+        // Dnode blocks of encrypted datasets are never compressed.
+        let comp = if key.is_some() && typ == ot::DNODE {
+            Comp::Off
+        } else {
+            comp
+        };
         let (k, mut phys) = Self::compress(comp, logical);
         phys.resize(round512(phys.len()), 0);
         let psize = phys.len() as u64;
+        let mut sealed = None;
+        if let Some(key) = key
+            .as_ref()
+            .filter(|_| level == 0 && crypt::ot_is_encrypted(typ))
+        {
+            self.iv_counter += 1;
+            let salt = (0x5A17_0000_0000_0000 | key.dir_obj).to_le_bytes();
+            let mut iv = [0u8; 12];
+            iv[..8].copy_from_slice(&self.iv_counter.to_le_bytes());
+            iv[8..].copy_from_slice(&(0xC0DE_0000 | self.txg as u32).to_le_bytes());
+            let mac = key.encrypt_block(typ, salt, iv, &mut phys, self.e).unwrap();
+            sealed = Some((salt, iv, mac));
+        }
+        // The third DVA of an encrypted block holds its salt and IV.
+        let copies = if sealed.is_some() {
+            copies.min(2)
+        } else {
+            copies
+        };
         let mut dvas = [Dva::default(); 3];
         for d in dvas.iter_mut().take(copies) {
             let off = self.alloc(psize);
@@ -420,10 +472,52 @@ impl Writer {
             cksum: checksum::compute(cksum, &phys, self.e).unwrap_or([0; 4]),
         }
         .build();
-        if self.crypt && typ == ot::PLAIN_FILE_CONTENTS && level == 0 {
-            bp.words[6] |= 1 << 61; // BP_USES_CRYPT
+        if key.is_some() {
+            self.seal_bp(&mut bp, cksum, typ, sealed);
         }
         bp
+    }
+
+    /// Stores the crypt bit, salt, IV and MAC of a block pointer in an encrypted
+    /// dataset, folding its checksum the way `zio_checksum_handle_crypt` does.
+    fn seal_bp(
+        &self,
+        bp: &mut BlkPtr,
+        cksum: u8,
+        typ: u8,
+        sealed: Option<([u8; 8], [u8; 12], [u8; 16])>,
+    ) {
+        let e = self.e;
+        let word = |b: &[u8]| {
+            let a: [u8; 8] = b.try_into().unwrap();
+            match e {
+                Endian::Little => u64::from_le_bytes(a),
+                Endian::Big => u64::from_be_bytes(a),
+            }
+        };
+        bp.words[6] |= 1 << 61; // BP_USES_CRYPT
+        if typ != ot::OBJSET {
+            let folded = crypt::crypt_checksum(cksum, &bp.cksum());
+            bp.words[12] = folded[0];
+            bp.words[13] = folded[1];
+            // Authenticated-only blocks keep a MAC there too; readers only check the
+            // folded checksum of those.
+            bp.words[14] = 0;
+            bp.words[15] = 0;
+        }
+        if let Some((salt, iv, mac)) = sealed {
+            assert_eq!(bp.words[4], 0, "third DVA in use");
+            bp.words[4] = word(&salt);
+            bp.words[5] = word(&iv[..8]);
+            let a: [u8; 4] = iv[8..].try_into().unwrap();
+            let iv2 = match e {
+                Endian::Little => u32::from_le_bytes(a),
+                Endian::Big => u32::from_be_bytes(a),
+            };
+            bp.words[11] = (u64::from(iv2) << 32) | (bp.words[11] & 0xFFFF_FFFF);
+            bp.words[14] = word(&mac[..8]);
+            bp.words[15] = word(&mac[8..]);
+        }
     }
 
     /// Writes `logical` (uncompressed) as a gang block of two children.
@@ -607,6 +701,10 @@ impl Writer {
                 continue;
             }
             blk.resize(f.bs, 0);
+            assert!(
+                self.crypt.is_none() || !(f.embedded || f.gang),
+                "encrypted datasets store neither embedded nor gang blocks here"
+            );
             let bp = if f.embedded {
                 let (k, phys) = Self::compress(Comp::Lz4, &blk);
                 assert!(phys.len() <= 112, "embedded payload too large");
@@ -860,14 +958,188 @@ pub struct Fixture {
     pub ub_slots: BTreeMap<u64, Vec<u64>>,
     /// Every allocation `(DVA offset, size, owner)`.
     pub allocs: Vec<(u64, u64, Tag)>,
+    /// Files of the encrypted datasets (with `encrypted_dataset`): path → content.
+    pub encrypted: BTreeMap<String, Vec<u8>>,
 }
 
 struct State {
     tank: Fs,
     home: Fs,
     scratch: Option<Fs>,
-    secret: Option<Fs>,
+    encrypted: Vec<EncDataset>,
     snap1: Option<BlkPtr>,
+}
+
+/// A natively encrypted child dataset of `tank` (its own encryption root).
+struct EncDataset {
+    name: &'static str,
+    dir: u64,
+    head: u64,
+    children: u64,
+    snaps: u64,
+    key_obj: u64,
+    guid: u64,
+    fs: Fs,
+    obj: KeyObject,
+    key: Arc<MasterKey>,
+}
+
+/// Wrapping key of a passphrase (`PBKDF2-HMAC-SHA1`, salt as 8 little-endian bytes).
+pub fn passphrase_wrapping_key(pass: &str, salt: u64, iters: u64) -> [u8; 32] {
+    let k = bib_crypto::kdf::pbkdf2(
+        bib_crypto::kdf::Prf::Sha1,
+        pass.as_bytes(),
+        &salt.to_le_bytes(),
+        iters as u32,
+        32,
+    )
+    .unwrap();
+    k[..].try_into().unwrap()
+}
+
+fn hex32(s: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+/// A key object for an encryption root `dir`, with the master key wrapped by `wkey`.
+#[allow(clippy::too_many_arguments)]
+fn key_object(
+    suite: u64,
+    guid: u64,
+    dir: u64,
+    keyformat: u64,
+    pbkdf2: Option<(u64, u64)>,
+    wkey: &[u8; 32],
+    seed: u8,
+) -> (KeyObject, Arc<MasterKey>) {
+    let (_, keylen) = crypt::suite_params(suite).unwrap();
+    let master: Vec<u8> = (0..keylen as u8)
+        .map(|i| i.wrapping_mul(37) ^ seed)
+        .collect();
+    let hmac: [u8; 64] = std::array::from_fn(|i| (i as u8).wrapping_mul(11) ^ seed ^ 0x5C);
+    let mut obj = KeyObject {
+        suite,
+        guid,
+        version: crypt::KEY_VERSION,
+        iv: std::array::from_fn(|i| seed ^ (0xA0 + i as u8)),
+        root_ddobj: dir,
+        keyformat: Some(keyformat),
+        pbkdf2_salt: pbkdf2.map(|p| p.0),
+        pbkdf2_iters: pbkdf2.map(|p| p.1),
+        ..KeyObject::default()
+    };
+    let (m, h, mac) = crypt::wrap_master_key(&obj, wkey, &master, &hmac).unwrap();
+    obj.master = m;
+    obj.hmac = h;
+    obj.mac = mac;
+    let key = Arc::new(MasterKey::from_raw(suite, &master, dir).unwrap());
+    (obj, key)
+}
+
+/// The ZAP of a DSL crypto key object.
+fn key_zap(k: &KeyObject) -> Vec<(Vec<u8>, u8, Vec<u64>)> {
+    let bytes = |v: &[u8]| v.iter().map(|&b| u64::from(b)).collect::<Vec<u64>>();
+    let mut out = vec![
+        (b"DSL_CRYPTO_SUITE".to_vec(), 8, vec![k.suite]),
+        (b"DSL_CRYPTO_GUID".to_vec(), 8, vec![k.guid]),
+        (b"DSL_CRYPTO_VERSION".to_vec(), 8, vec![k.version]),
+        (b"DSL_CRYPTO_IV".to_vec(), 1, bytes(&k.iv)),
+        (b"DSL_CRYPTO_MAC".to_vec(), 1, bytes(&k.mac)),
+        (b"DSL_CRYPTO_MASTER_KEY_1".to_vec(), 1, bytes(&k.master)),
+        (b"DSL_CRYPTO_HMAC_KEY_1".to_vec(), 1, bytes(&k.hmac)),
+        (b"DSL_CRYPTO_ROOT_DDOBJ".to_vec(), 8, vec![k.root_ddobj]),
+    ];
+    if let Some(f) = k.keyformat {
+        out.push((b"keyformat".to_vec(), 8, vec![f]));
+    }
+    if let Some(v) = k.pbkdf2_salt {
+        out.push((b"pbkdf2salt".to_vec(), 8, vec![v]));
+    }
+    if let Some(v) = k.pbkdf2_iters {
+        out.push((b"pbkdf2iters".to_vec(), 8, vec![v]));
+    }
+    out
+}
+
+fn encrypted_datasets(fixture: &mut Fixture) -> Vec<EncDataset> {
+    let mut secret = Fs::new(false, 3);
+    let hidden = text(99, 700);
+    secret.add(
+        "hidden.txt",
+        Kind::File(FileSpec::new(hidden.clone(), 1024, Comp::Off)),
+        3,
+    );
+    secret.mkdir("plans", 3);
+    let plans = text(98, 9000);
+    secret.add(
+        "plans/q3.md",
+        Kind::File(FileSpec::new(plans.clone(), 4096, Comp::Lz4)),
+        3,
+    );
+    let (sobj, skey) = key_object(
+        crypt::suite::AES_256_GCM,
+        0x5EC,
+        mos::SECRET_DIR,
+        crypt::keyformat::PASSPHRASE,
+        Some((SECRET_PBKDF2_SALT, SECRET_PBKDF2_ITERS)),
+        &passphrase_wrapping_key(SECRET_PASSPHRASE, SECRET_PBKDF2_SALT, SECRET_PBKDF2_ITERS),
+        0x11,
+    );
+    let mut vault = Fs::new(false, 3);
+    let ledger: Vec<u8> = (0..6000u32).map(|i| (i * 7 % 251) as u8).collect();
+    vault.add(
+        "ledger.bin",
+        Kind::File(FileSpec::new(ledger.clone(), 2048, Comp::Off)),
+        3,
+    );
+    let (vobj, vkey) = key_object(
+        crypt::suite::AES_128_CCM,
+        0x7A07,
+        mos::VAULT_DIR,
+        crypt::keyformat::RAW,
+        None,
+        &hex32(VAULT_KEY_HEX),
+        0x22,
+    );
+    fixture
+        .encrypted
+        .insert("/tank/secret/hidden.txt".into(), hidden);
+    fixture
+        .encrypted
+        .insert("/tank/secret/plans/q3.md".into(), plans);
+    fixture
+        .encrypted
+        .insert("/tank/vault/ledger.bin".into(), ledger);
+    vec![
+        EncDataset {
+            name: "secret",
+            dir: mos::SECRET_DIR,
+            head: mos::SECRET_HEAD,
+            children: mos::SECRET_CHILDREN,
+            snaps: mos::SECRET_SNAPS,
+            key_obj: mos::SECRET_KEY,
+            guid: 0xEEEE,
+            fs: secret,
+            obj: sobj,
+            key: skey,
+        },
+        EncDataset {
+            name: "vault",
+            dir: mos::VAULT_DIR,
+            head: mos::VAULT_HEAD,
+            children: mos::VAULT_CHILDREN,
+            snaps: mos::VAULT_SNAPS,
+            key_obj: mos::VAULT_KEY,
+            guid: 0xFFFF,
+            fs: vault,
+            obj: vobj,
+            key: vkey,
+        },
+    ]
 }
 
 fn config(o: &Options, txg: u64) -> NvList {
@@ -927,14 +1199,15 @@ fn write_txg(
         w.tag = Tag::Meta(mos::SCRATCH_DIR, txg);
         write_fs(w, mos::SCRATCH_DIR, s)
     });
-    let secret_bp = st.secret.as_ref().map(|s| {
-        w.tag = Tag::Meta(mos::SECRET_DIR, txg);
-        w.crypt = true;
-        let mut bp = write_fs(w, mos::SECRET_DIR, s);
-        w.crypt = false;
-        bp.words[6] |= 1 << 61; // BP_USES_CRYPT
-        bp
-    });
+    let mut encrypted_bps = Vec::new();
+    for ds in &st.encrypted {
+        w.tag = Tag::Meta(ds.dir, txg);
+        w.crypt = Some(Arc::clone(&ds.key));
+        let bp = write_fs(w, ds.dir, &ds.fs);
+        w.crypt = None;
+        assert!(bp.uses_crypt());
+        encrypted_bps.push(bp);
+    }
     w.tag = Tag::Meta(0, txg);
     let mut d: BTreeMap<u64, Dnode> = BTreeMap::new();
     let objdir = vec![
@@ -971,8 +1244,8 @@ fn write_txg(
     if st.scratch.is_some() {
         kids.push((b"scratch".to_vec(), 8, vec![mos::SCRATCH_DIR]));
     }
-    if st.secret.is_some() {
-        kids.push((b"secret".to_vec(), 8, vec![mos::SECRET_DIR]));
+    for ds in &st.encrypted {
+        kids.push((ds.name.as_bytes().to_vec(), 8, vec![ds.dir]));
     }
     d.insert(
         mos::ROOT_DIR,
@@ -1052,46 +1325,28 @@ fn write_txg(
             ),
         );
     }
-    if let Some(bp) = secret_bp {
+    for (ds, bp) in st.encrypted.iter().zip(&encrypted_bps) {
         // A zapified DSL directory naming its crypto key object.
         let mut dir = w.zap(
             ot::ZAP_METADATA,
-            &[(
-                b"com.datto:crypto_key_obj".to_vec(),
-                8,
-                vec![mos::SECRET_KEY],
-            )],
+            &[(b"com.datto:crypto_key_obj".to_vec(), 8, vec![ds.key_obj])],
             false,
         );
-        let plain = dsl_dir(w, mos::SECRET_HEAD, mos::ROOT_DIR, mos::SECRET_CHILDREN);
+        let plain = dsl_dir(w, ds.head, mos::ROOT_DIR, ds.children);
         dir.bonustype = ot::DSL_DIR;
         dir.bonus = plain.bonus;
         dir.bonuslen = 256;
-        d.insert(mos::SECRET_DIR, dir);
+        d.insert(ds.dir, dir);
+        d.insert(ds.children, w.zap(ot::DSL_DIR_CHILD_MAP, &[], false));
+        d.insert(ds.snaps, w.zap(ot::DSL_DS_SNAP_MAP, &[], false));
         d.insert(
-            mos::SECRET_CHILDREN,
-            w.zap(ot::DSL_DIR_CHILD_MAP, &[], false),
+            ds.head,
+            dsl_dataset(w, ds.dir, ds.snaps, 0, BASE_TIME, 3, ds.guid, bp),
         );
-        d.insert(mos::SECRET_SNAPS, w.zap(ot::DSL_DS_SNAP_MAP, &[], false));
         d.insert(
-            mos::SECRET_HEAD,
-            dsl_dataset(
-                w,
-                mos::SECRET_DIR,
-                mos::SECRET_SNAPS,
-                0,
-                BASE_TIME,
-                3,
-                0xEEEE,
-                &bp,
-            ),
+            ds.key_obj,
+            w.zap(ot::ZAP_METADATA, &key_zap(&ds.obj), false),
         );
-        let key = vec![
-            (b"DSL_CRYPTO_SUITE".to_vec(), 8, vec![8]),
-            (b"DSL_CRYPTO_GUID".to_vec(), 8, vec![0x5EC]),
-            (b"keyformat".to_vec(), 8, vec![3]),
-        ];
-        d.insert(mos::SECRET_KEY, w.zap(ot::ZAP_METADATA, &key, false));
     }
     // Space maps: real ones in the final txg, empty before.
     let ms_count = (ASIZE >> MS_SHIFT) as usize;
@@ -1180,20 +1435,11 @@ pub fn build(o: Options) -> Fixture {
         Kind::File(FileSpec::new(profile.clone(), 2048, Comp::Lz4)),
         3,
     );
-    let secret = o.encrypted_dataset.then(|| {
-        let mut s = Fs::new(false, 3);
-        s.add(
-            "hidden.txt",
-            Kind::File(FileSpec::new(text(99, 700), 1024, Comp::Off)),
-            3,
-        );
-        s
-    });
     let mut st = State {
         tank,
         home,
         scratch: None,
-        secret,
+        encrypted: Vec::new(),
         snap1: None,
     };
     let mut fixture = Fixture {
@@ -1205,7 +1451,11 @@ pub fn build(o: Options) -> Fixture {
         file_bps: BTreeMap::new(),
         ub_slots: BTreeMap::new(),
         allocs: Vec::new(),
+        encrypted: BTreeMap::new(),
     };
+    if o.encrypted_dataset {
+        st.encrypted = encrypted_datasets(&mut fixture);
+    }
     let mut ubs: Vec<Uberblock> = Vec::new();
     let mut commit =
         |w: &mut Writer, st: &mut State, txg: u64, final_alloc: Option<&[(u64, u64)]>| {

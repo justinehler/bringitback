@@ -282,7 +282,7 @@ fn encrypted_datasets_are_detected_and_never_listed_as_garbage() {
     assert!(info.encrypted);
     assert_eq!(
         info.details["encrypted_datasets"],
-        serde_json::json!(["tank/secret"])
+        serde_json::json!(["tank/secret", "tank/vault"])
     );
     let plain = info.details["unencrypted_datasets"].as_array().unwrap();
     assert!(plain.iter().any(|d| d == "tank"));
@@ -312,6 +312,85 @@ fn encrypted_datasets_are_detected_and_never_listed_as_garbage() {
         f.live["/tank/docs/readme.txt"]
     );
     assert_eq!(read_all(fs.as_ref(), &m["/tank/ancient.txt"]), f.ancient);
+    // Nothing of the encrypted datasets was listed while they were locked.
+    assert!(!m
+        .keys()
+        .any(|p| p.starts_with("/tank/secret/") || p.starts_with("/tank/vault/")));
+}
+
+#[test]
+fn unlocked_encrypted_datasets_are_recovered_by_the_fused_scan() {
+    let f = build(Options {
+        encrypted_dataset: true,
+        ..Options::default()
+    });
+    let dev = device(f.image.clone());
+    let mut fs = ZfsDriver.open(Arc::clone(&dev)).unwrap();
+    fs.unlock(&bib_fs::UnlockCredentials {
+        password: Some(common::SECRET_PASSPHRASE.into()),
+        recovery_key: Some(common::VAULT_KEY_HEX.into()),
+    })
+    .unwrap();
+    let r = fused_scan(fs.as_ref(), dev, 1 << 20, u64::MAX);
+    r.result.unwrap();
+    let m = final_state(&r.emitted);
+    for (path, content) in &f.encrypted {
+        assert_eq!(&read_all(fs.as_ref(), &m[path.as_str()]), content, "{path}");
+    }
+    assert_eq!(read_all(fs.as_ref(), &m["/tank/ancient.txt"]), f.ancient);
+}
+
+/// With uncompressed metadata the dnode sweep meets stale copies of `/ancient.txt`'s
+/// dnode block before any directory naming it; the orphaned txg-3 uberblock found
+/// later re-emits the file under the same id, so it is listed once, by name.
+#[test]
+fn swept_files_are_upgraded_in_place_not_duplicated() {
+    let f = build(Options {
+        fuzzable: true,
+        ..Options::default()
+    });
+    let mut img = f.image.clone();
+    let used_end = f.allocs.iter().map(|(o, l, _)| o + l).max().unwrap();
+    let at = (VDEV_LABEL_START + used_end).div_ceil(1 << 16) * (1 << 16) + (128 << 10);
+    let ub = Uberblock {
+        label: 0,
+        slot: 0,
+        offset: at,
+        endian: Endian::Little,
+        version: 5000,
+        txg: 3,
+        guid_sum: POOL_GUID.wrapping_add(VDEV_GUID),
+        timestamp: BASE_TIME + 3 * 3600,
+        rootbp: f.roots[&3],
+        checkpoint_txg: 0,
+    };
+    img[at as usize..at as usize + 1024].copy_from_slice(&label::encode_uberblock(&ub, 1024, at));
+    let dev = device(img);
+    let fs = ZfsDriver.open(Arc::clone(&dev)).unwrap();
+    let r = fused_scan(fs.as_ref(), dev, 64 << 10, u64::MAX);
+    r.result.unwrap();
+    let m = final_state(&r.emitted);
+    let ancient = &m["/tank/ancient.txt"];
+    assert_eq!(ancient.fs_meta["found_in"], "txg:3");
+    assert_eq!(read_all(fs.as_ref(), ancient), f.ancient);
+    // Exactly one final entry holds its content.
+    let copies = m
+        .values()
+        .filter(|e| e.kind == EntryKind::File && e.size == f.ancient.len() as u64)
+        .filter(|e| read_all(fs.as_ref(), e) == f.ancient)
+        .count();
+    assert_eq!(copies, 1, "{:?}", m.keys().collect::<Vec<_>>());
+    // The nameless sweep find and the named re-emission share one id.
+    let ids: std::collections::HashSet<u64> = r
+        .emitted
+        .iter()
+        .filter(|(_, e)| {
+            e.path == "/tank/ancient.txt"
+                || (e.path.contains("dnode sweep") && e.size == f.ancient.len() as u64)
+        })
+        .map(|(_, e)| e.id)
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
 }
 
 /// Rewrites the configuration of all four labels.

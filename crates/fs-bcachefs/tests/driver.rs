@@ -345,8 +345,15 @@ fn allocation_map_from_live_metadata() {
     );
 }
 
+fn password(p: &str) -> UnlockCredentials {
+    UnlockCredentials {
+        password: Some(p.into()),
+        recovery_key: None,
+    }
+}
+
 #[test]
-fn encrypted_volume_reports_and_refuses() {
+fn encrypted_volume_is_locked_until_unlocked() {
     let f = fixture(Variant::Encrypted);
     let p = BcachefsDriver
         .probe(&MemoryBlockDevice::new(f.image.clone()))
@@ -356,20 +363,104 @@ fn encrypted_volume_reports_and_refuses() {
     assert!(info.scheme.contains("ChaCha20"));
     assert!(info.unlockable_with_password);
     assert_eq!(p.details["encryption"]["kdf"], "scrypt");
-    assert_eq!(p.details["encryption"]["scrypt_n_log2"], 14);
+    assert_eq!(p.details["encryption"]["scrypt_n_log2"], 10);
+    assert_eq!(p.details["encryption"]["passphrase_protected"], true);
+    // Nothing on disk is plaintext.
+    let readme = &f.files["/docs/readme.txt"];
+    assert!(!f.image.windows(32).any(|w| w == &readme[..32]));
+    assert!(!f.image.windows(9).any(|w| w == b"readme.tx"));
+
     let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(f.image.clone()));
     let mut fs = BcachefsDriver.open(dev).unwrap();
     assert!(fs.info().encrypted);
+    assert_eq!(fs.info().details["locked"], true);
     let r = fs.scan(&ScanOptions::new(ScanMode::FastOnly), &mut |_| {});
     assert!(matches!(r, Err(BibFsError::Locked(_))), "{r:?}");
-    assert!(matches!(
-        fs.unlock(&UnlockCredentials {
-            password: Some("x".into()),
-            recovery_key: None
-        }),
-        Err(BibFsError::Unsupported(_))
-    ));
     assert!(fs.allocation_bitmap().is_err());
+    // Wrong or missing passphrases are rejected and leave it locked.
+    assert!(matches!(
+        fs.unlock(&password("hunter2")),
+        Err(BibFsError::BadCredentials)
+    ));
+    assert!(matches!(
+        fs.unlock(&UnlockCredentials::default()),
+        Err(BibFsError::BadCredentials)
+    ));
+    assert_eq!(fs.info().details["locked"], true);
+
+    fs.unlock(&password(common::PASSPHRASE)).unwrap();
+    assert_eq!(fs.info().details["locked"], false);
+    // Unlocking again is a no-op.
+    fs.unlock(&password("hunter2")).unwrap();
+    let e = scan(fs.as_ref(), ScanMode::FastOnly);
+    for (path, data) in f.files.iter().filter(|(p, _)| p.starts_with('/')) {
+        let x = find(&e, path);
+        assert_eq!(x.source, EntrySource::Live, "{path}");
+        assert_eq!(&read_all(fs.as_ref(), x), data, "{path}");
+    }
+    // Every extent of big.bin (plain, LZ4, partial zstd, gzip) is sealed; reads
+    // across their boundaries.
+    let big = find(&e, "/docs/big.bin");
+    let sealed = big.fs_meta["compressed"].as_array().unwrap();
+    assert_eq!(sealed.len(), 4);
+    assert!(sealed.iter().all(|c| c.get("nonce").is_some()));
+    let want = &f.files["/docs/big.bin"];
+    for (off, len) in [
+        (16 * 512 - 7, 20usize),
+        (32 * 512 - 100, 300),
+        (48 * 512 - 1, 600),
+    ] {
+        let mut b = vec![0u8; len];
+        let n = fs.read_entry_at(big, off as u64, &mut b).unwrap();
+        assert_eq!(&b[..n], &want[off..off + n], "at {off}");
+    }
+    assert_eq!(read_all(fs.as_ref(), find(&e, "/docs/link")), b"readme.txt");
+    let old = find(&e, "/docs/old.txt");
+    assert!(old.deleted);
+    assert_eq!(read_all(fs.as_ref(), old), f.files["old"]);
+    assert!(e.iter().all(|x| x.name != "journal_new.txt"));
+
+    // Journal history and orphaned nodes decrypt too.
+    let e = scan(fs.as_ref(), ScanMode::DeepMetadata);
+    let a = find(&e, "/docs/ancient.txt");
+    assert_eq!(a.source, EntrySource::DeletedJournal);
+    assert_eq!(read_all(fs.as_ref(), a), f.files["ancient"]);
+    let lost = find(&e, "/docs/lost_photo.jpg");
+    assert_eq!(lost.source, EntrySource::DeletedOrphan);
+    assert_eq!(read_all(fs.as_ref(), lost), f.files["lost"]);
+    assert_eq!(
+        read_all(fs.as_ref(), find(&e, "/old_dir/inner.txt")),
+        f.files["inner"]
+    );
+    assert!(find(&e, "/docs/journal_new.txt").deleted);
+
+    // Entries listed after unlocking cannot be read through a locked mount.
+    let x = find(&e, "/docs/readme.txt").clone();
+    let locked = open(f.image.clone());
+    let mut buf = [0u8; 16];
+    assert!(matches!(
+        locked.read_entry_at(&x, 0, &mut buf),
+        Err(BibFsError::Locked(_))
+    ));
+}
+
+#[test]
+fn tampered_encrypted_extents_fail_their_mac() {
+    let f = fixture(Variant::Encrypted);
+    let mut fs = open(f.image.clone());
+    fs.unlock(&password(common::PASSPHRASE)).unwrap();
+    let e = scan(fs.as_ref(), ScanMode::FastOnly);
+    let photo = find(&e, "/photos/a.jpg").clone();
+    let phys = photo.fs_meta["compressed"][0]["phys"].as_u64().unwrap() as usize;
+    let mut img = f.image.clone();
+    img[phys + 100] ^= 0x80;
+    let mut fs = open(img);
+    fs.unlock(&password(common::PASSPHRASE)).unwrap();
+    let mut buf = vec![0u8; 64];
+    assert!(matches!(
+        fs.read_entry_at(&photo, 0, &mut buf),
+        Err(BibFsError::Corrupt(_))
+    ));
 }
 
 #[test]

@@ -11,6 +11,8 @@ repository.workspace = true
 [dependencies]
 bib-io.workspace = true
 bib-fs.workspace = true
+# Pure-Rust AES-GCM / AES-CCM, PBKDF2 and HKDF for native encryption.
+bib-crypto.workspace = true
 miniz_oxide.workspace = true
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde_json.workspace = true

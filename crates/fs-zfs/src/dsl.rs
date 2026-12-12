@@ -1,6 +1,7 @@
 //! The Meta Object Set and the Dataset and Snapshot Layer: object directory →
 //! `root_dataset` DSL directory → child directories → head datasets and their
-//! snapshots, with ZFS native encryption detection.
+//! snapshots, with ZFS native encryption detection (and the key objects needed to
+//! unlock it).
 
 use bib_fs::BibFsError;
 
@@ -112,6 +113,10 @@ pub struct CryptoInfo {
     pub suite: Option<u64>,
     /// `keyformat` (1 raw, 2 hex, 3 passphrase).
     pub keyformat: Option<u64>,
+    /// The decoded key object (wrapped keys and KDF parameters), when readable.
+    pub key: Option<crate::crypt::KeyObject>,
+    /// Why the key object could not be decoded.
+    pub key_error: Option<String>,
 }
 
 impl CryptoInfo {
@@ -272,6 +277,10 @@ fn load_dir(
                     if let Ok(kz) = zap::read(pool, &k) {
                         info.suite = kz.get("DSL_CRYPTO_SUITE");
                         info.keyformat = kz.get("keyformat");
+                        match crate::crypt::KeyObject::from_zap(&kz) {
+                            Ok(o) => info.key = Some(o),
+                            Err(e) => info.key_error = Some(e),
+                        }
                     }
                 }
                 crypto = Some(info);

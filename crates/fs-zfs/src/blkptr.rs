@@ -214,9 +214,10 @@ impl BlkPtr {
         self.w(10)
     }
 
-    /// Number of non-hole blocks below this pointer.
+    /// Number of non-hole blocks below this pointer (`BP_GET_FILL`: an encrypted
+    /// block's fill word carries the last 4 bytes of its IV).
     pub fn fill(&self) -> u64 {
-        if self.is_embedded() {
+        if self.is_embedded() || crate::crypt::bp_is_encrypted(self) {
             1
         } else {
             self.w(11)

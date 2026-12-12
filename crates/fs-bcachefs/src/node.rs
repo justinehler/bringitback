@@ -5,9 +5,15 @@
 //! `btree_node_entry` (16-byte checksum + bset) starting at the next block boundary.
 //! Every bset of a node carries the node's sequence number; a bset with another
 //! sequence number, a bad checksum or no room ends the node (stale or torn writes).
+//!
+//! On encrypted volumes the node header after the magic (flags, keys range, format)
+//! and every bset's keys are ChaCha20-encrypted under [`crate::crypt::btree_nonce`]
+//! and authenticated by Poly1305: without the key, or when the first bset's MAC
+//! fails, the node is unreadable.
 
 use crate::bkey::{keys, Bpos, Format, KeyVal};
 use crate::bytes::{le16, le32, le64};
+use crate::crypt::{self, Key};
 use crate::csum;
 
 /// Size of the node header before the first bset.
@@ -105,11 +111,65 @@ pub fn has_magic(b: &[u8], magic: u64) -> bool {
     b.len() >= 24 && le64(b, 16) == magic
 }
 
+/// Checks the MAC of an encrypted bset (`mac_from..end`, checksum at `csum_at`) and
+/// decrypts it: for the first bset (`offset` 0) the node header too.
+fn decrypt_bset(
+    b: &mut [u8],
+    key: &Key,
+    ty: u8,
+    bset: usize,
+    csum_at: usize,
+    end: usize,
+    offset: usize,
+) -> bool {
+    let seq = le64(b, bset);
+    let jseq = le64(b, bset + 8);
+    let nonce = crypt::btree_nonce(seq, jseq, offset as u64);
+    let ok = key.verify(
+        ty,
+        nonce,
+        b.get(csum_at + 16..end).unwrap_or_default(),
+        le64(b, csum_at),
+        le64(b, csum_at + 8),
+    );
+    if ok != Some(true) {
+        return false;
+    }
+    let mut nonce = nonce;
+    if offset == 0 {
+        // `flags` up to the first bset: 112 bytes, then the keys two blocks on.
+        if let Some(h) = b.get_mut(24..HEADER) {
+            key.crypt(nonce, h);
+        }
+        nonce = crypt::nonce_add(nonce, ((HEADER - 24) as u64).div_ceil(64) * 64);
+    }
+    if let Some(d) = b.get_mut(bset + BSET_HEADER..end) {
+        key.crypt(nonce, d);
+    }
+    true
+}
+
 /// Parses the node image `b` read from byte `offset`; `block` is the filesystem
-/// block size in bytes.
-pub fn parse_node(b: Vec<u8>, offset: u64, magic: u64, block: usize) -> Option<Node> {
+/// block size in bytes and `key` the master key of an encrypted volume.
+pub fn parse_node(
+    mut b: Vec<u8>,
+    offset: u64,
+    magic: u64,
+    block: usize,
+    key: Option<&Key>,
+) -> Option<Node> {
     if !has_magic(&b, magic) || b.len() < HEADER + BSET_HEADER {
         return None;
+    }
+    // The first bset's header is in the clear; its checksum type says whether the
+    // node header is encrypted.
+    let first_flags = le32(&b, HEADER + 16);
+    let first_ty = (first_flags & 0xF) as u8;
+    let first_end = HEADER + BSET_HEADER + usize::from(le16(&b, HEADER + 22)) * 8;
+    if crypt::is_encryption(first_ty) {
+        if first_end > b.len() || !decrypt_bset(&mut b, key?, first_ty, HEADER, 0, first_end, 0) {
+            return None;
+        }
     }
     let flags = le64(&b, 24);
     let btree_id = (flags & 0xF) as u32 | ((((flags >> 9) & 0xFFFF) as u32) << 4);
@@ -121,7 +181,6 @@ pub fn parse_node(b: Vec<u8>, offset: u64, magic: u64, block: usize) -> Option<N
     let seq = le64(&b, HEADER);
     let mut bsets = Vec::new();
     // First bset.
-    let first_flags = le32(&b, HEADER + 16);
     if first_flags & (1 << 4) != 0 {
         // Big-endian bsets are not supported.
         return None;
@@ -132,12 +191,16 @@ pub fn parse_node(b: Vec<u8>, offset: u64, magic: u64, block: usize) -> Option<N
         return None;
     }
     let ty = (first_flags & 0xF) as u8;
-    let csum_ok = csum::verify(
-        ty,
-        b.get(16..end).unwrap_or_default(),
-        le64(&b, 0),
-        le64(&b, 8),
-    );
+    let csum_ok = if crypt::is_encryption(ty) {
+        Some(true)
+    } else {
+        csum::verify(
+            ty,
+            b.get(16..end).unwrap_or_default(),
+            le64(&b, 0),
+            le64(&b, 8),
+        )
+    };
     bsets.push(Bset {
         start: HEADER + BSET_HEADER,
         end,
@@ -155,6 +218,22 @@ pub fn parse_node(b: Vec<u8>, offset: u64, magic: u64, block: usize) -> Option<N
         let e = bs + BSET_HEADER + n * 8;
         if e > b.len() || fl & (1 << 4) != 0 {
             break;
+        }
+        let ty = (fl & 0xF) as u8;
+        if crypt::is_encryption(ty) {
+            match key {
+                Some(k) if decrypt_bset(&mut b, k, ty, bs, off, e, off) => {
+                    bsets.push(Bset {
+                        start: bs + BSET_HEADER,
+                        end: e,
+                        journal_seq: le64(&b, bs + 8),
+                        csum_ok: Some(true),
+                    });
+                    off = round_up(e, block)?;
+                    continue;
+                }
+                _ => break,
+            }
         }
         let ok = csum::verify(
             (fl & 0xF) as u8,

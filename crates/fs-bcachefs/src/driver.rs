@@ -10,8 +10,11 @@
 //! Compressed extents are listed in `fs_meta.compressed` and decompressed by
 //! [`MountedFs::read_entry_at`]; inline-data extents are carried as inline segments.
 //! Deleted entries are scored against an allocation map derived from the live
-//! metadata. Encrypted volumes (ChaCha20/Poly1305) are reported with their key
-//! parameters but cannot be read.
+//! metadata. Encrypted volumes (ChaCha20/Poly1305) are locked until
+//! [`MountedFs::unlock`] gets the passphrase (scrypt); then btree nodes and journal
+//! entries are decrypted as they are read and encrypted extents (listed in
+//! `fs_meta.compressed` with their nonce and MAC) are authenticated and decrypted by
+//! [`MountedFs::read_entry_at`].
 
 use std::sync::{Arc, OnceLock};
 
@@ -23,6 +26,7 @@ use bib_fs::{
 use serde_json::{json, Value};
 
 use crate::compress::decompress;
+use crate::crypt::Key;
 use crate::fs::{BcachefsFs, Model};
 use crate::sb::{find_superblock, Superblock, SB_SECTOR};
 use crate::tree::{read_entry, read_raw, Emitter};
@@ -142,7 +146,8 @@ impl BcachefsMounted {
 
     fn locked(&self) -> BibFsError {
         BibFsError::Locked(
-            "bcachefs volume is encrypted (ChaCha20/Poly1305); its btrees cannot be read without decryption".into(),
+            "bcachefs volume is encrypted (ChaCha20/Poly1305); unlock it with its passphrase"
+                .into(),
         )
     }
 
@@ -168,7 +173,7 @@ impl BcachefsMounted {
     }
 
     fn bitmap(&self) -> Result<Arc<BlockBitmap>, BibFsError> {
-        if self.fs.encrypted() {
+        if self.fs.locked() {
             return Err(self.locked());
         }
         self.bitmap
@@ -193,7 +198,7 @@ impl BcachefsMounted {
                 "bcachefs history points are not supported".into(),
             ));
         }
-        if self.fs.encrypted() {
+        if self.fs.locked() {
             return Err(self.locked());
         }
         let mut em = Emitter::new(emit);
@@ -209,11 +214,45 @@ impl BcachefsMounted {
     }
 }
 
-/// Overlays the compressed extents listed in `fs_meta.compressed` on `buf` (the bytes
-/// of the entry at `offset`).
-fn overlay_compressed(dev: &dyn BlockDevice, meta: &Value, offset: u64, buf: &mut [u8]) {
+/// Authenticates and decrypts the stored bytes of an encrypted extent listed as `c`.
+fn decrypt_extent(
+    c: &Value,
+    key: Option<&Key>,
+    raw: &mut [u8],
+    logical: u64,
+) -> Result<(), BibFsError> {
+    let Some(nonce) = c.get("nonce").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let key = key.ok_or_else(|| {
+        BibFsError::Locked("bcachefs extent is encrypted; unlock the volume first".into())
+    })?;
+    let mut n = [0u32; 4];
+    for (d, s) in n.iter_mut().zip(nonce) {
+        *d = s.as_u64().and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
+    }
+    let g = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let ty = u8::try_from(g("csum_type")).unwrap_or(u8::MAX);
+    if key.verify(ty, n, raw, g("csum_lo"), g("csum_hi")) != Some(true) {
+        return Err(BibFsError::Corrupt(format!(
+            "bcachefs extent at file byte {logical} failed its Poly1305 MAC"
+        )));
+    }
+    key.crypt(n, raw);
+    Ok(())
+}
+
+/// Overlays the compressed (and encrypted) extents listed in `fs_meta.compressed` on
+/// `buf` (the bytes of the entry at `offset`).
+fn overlay_compressed(
+    dev: &dyn BlockDevice,
+    key: Option<&Key>,
+    meta: &Value,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<(), BibFsError> {
     let Some(list) = meta.get("compressed").and_then(Value::as_array) else {
-        return;
+        return Ok(());
     };
     let end = offset.saturating_add(buf.len() as u64);
     for c in list {
@@ -232,11 +271,12 @@ fn overlay_compressed(dev: &dyn BlockDevice, meta: &Value, offset: u64, buf: &mu
         if lo >= hi || csize > MAX_EXTENT_BYTES || usz > MAX_EXTENT_BYTES {
             continue;
         }
-        let Some(raw) =
+        let Some(mut raw) =
             crate::bytes::read_vec(dev, phys, csize as usize, MAX_EXTENT_BYTES as usize)
         else {
             continue;
         };
+        decrypt_extent(c, key, &mut raw, logical)?;
         let Ok(plain) = decompress(codec, &raw, usz as usize) else {
             continue;
         };
@@ -253,6 +293,7 @@ fn overlay_compressed(dev: &dyn BlockDevice, meta: &Value, offset: u64, buf: &mu
             }
         }
     }
+    Ok(())
 }
 
 impl MountedFs for BcachefsMounted {
@@ -260,12 +301,18 @@ impl MountedFs for BcachefsMounted {
         info(self.fs.sb(), self.fs.dev().len(), self.fs.summary())
     }
 
-    fn unlock(&mut self, _creds: &UnlockCredentials) -> Result<(), BibFsError> {
-        if self.fs.encrypted() {
-            return Err(BibFsError::Unsupported(
-                "decrypting bcachefs (scrypt + ChaCha20/Poly1305) is not supported".into(),
-            ));
+    fn unlock(&mut self, creds: &UnlockCredentials) -> Result<(), BibFsError> {
+        if !self.fs.locked() {
+            return Ok(());
         }
+        let pass = creds
+            .password
+            .as_deref()
+            .ok_or(BibFsError::BadCredentials)?;
+        self.fs.unlock(pass)?;
+        // Nothing was read while locked, but never reuse a model built without the key.
+        self.model = OnceLock::new();
+        self.bitmap = OnceLock::new();
         Ok(())
     }
 
@@ -296,12 +343,12 @@ impl MountedFs for BcachefsMounted {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, BibFsError> {
-        if self.fs.encrypted() && entry.kind != EntryKind::Directory {
+        if self.fs.locked() && entry.kind != EntryKind::Directory {
             return Err(self.locked());
         }
         let n = read_entry(self.fs.dev(), entry, offset, buf)?;
         if let Some(b) = buf.get_mut(..n) {
-            overlay_compressed(self.fs.dev(), &entry.fs_meta, offset, b);
+            overlay_compressed(self.fs.dev(), self.fs.key(), &entry.fs_meta, offset, b)?;
         }
         Ok(n)
     }

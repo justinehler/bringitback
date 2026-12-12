@@ -544,6 +544,7 @@ dependencies = [
 name = "fs-bcachefs"
 version = "0.0.8"
 dependencies = [
+ "bib-crypto",
  "bib-fs",
  "bib-io",
  "miniz_oxide 0.8.9",
@@ -672,6 +673,7 @@ dependencies = [
 name = "fs-zfs"
 version = "0.0.8"
 dependencies = [
+ "bib-crypto",
  "bib-fs",
  "bib-io",
  "miniz_oxide 0.8.9",

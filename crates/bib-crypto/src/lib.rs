@@ -9,6 +9,10 @@
 //! - [`veracrypt`]: VeraCrypt / TrueCrypt standard and hidden volumes (AES, PBKDF2
 //!   SHA-512/SHA-256, default or custom PIM, primary and backup headers).
 //!
+//! Filesystem-native encryption (ZFS, bcachefs) uses the building blocks in [`aead`]
+//! (AES-GCM, AES-CCM, ChaCha20, Poly1305, ChaCha20-Poly1305) and [`kdf`] (PBKDF2,
+//! scrypt, HKDF), all pure Rust and checked against the NIST / RFC test vectors.
+//!
 //! [`probe_encrypted_container`] identifies a container; [`unlock_container`] opens it
 //! with [`ContainerCredentials`] and returns the plaintext as an `Arc<dyn BlockDevice>`,
 //! so every filesystem driver and the file carver work on top of it unchanged.
@@ -28,8 +32,10 @@
 )]
 #![warn(missing_docs, missing_debug_implementations)]
 
+pub mod aead;
 pub mod bitlocker;
 pub mod error;
+pub mod kdf;
 pub mod luks;
 mod primitives;
 mod sector;
@@ -49,6 +55,8 @@ pub use bitlocker::{BitLockerDevice, BitLockerVolume};
 pub use error::{CryptoError, Result};
 pub use luks::{LuksDevice, LuksHeader};
 pub use veracrypt::VeraCryptDevice;
+/// Re-exported so dependants can hold key material in [`zeroize::Zeroizing`] buffers.
+pub use zeroize;
 
 /// Kind of encrypted container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
