@@ -287,10 +287,10 @@ jobs:
           "$BIB" diff-backup "$SESS" "$WORK/backup" --json > "$WORK/diff.json"
           python3 - "$WORK/diff.json" <<'PY'
           import json, sys
-          d = json.load(open(sys.argv[1]))
-          assert d["already_in_backup"] >= 1, f"expected >=1 backed up: {d}"
-          assert d["only_in_session"] >= 1, f"expected >=1 missing: {d}"
-          print(f"  OK [diff-backup]: backed_up={d['already_in_backup']} missing={d['only_in_session']}")
+          d = json.load(open(sys.argv[1]))["diff"]
+          assert len(d["matched_entry_ids"]) >= 1, f"expected >=1 backed up: {d}"
+          assert d["missing_entry_count"] >= 1, f"expected >=1 missing: {d}"
+          print(f"  OK [diff-backup]: matched={len(d['matched_entry_ids'])} missing={d['missing_entry_count']}")
           PY
 
           # Resumable export: delete live.txt, corrupt live.bin by truncating, keep intact files to resume
