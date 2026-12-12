@@ -888,6 +888,10 @@ impl<'a> OrphanSweep<'a> {
         if base.is_some() {
             let mut best = (0usize, None, false);
             for v in self.view.sets.values() {
+                // Plaintext swept dnodes cannot belong to a natively encrypted dataset.
+                if v.ds.crypto.is_some() {
+                    continue;
+                }
                 let Some(t) = &v.tree else { continue };
                 let score = cands
                     .iter()
@@ -907,7 +911,15 @@ impl<'a> OrphanSweep<'a> {
                 ds_dir = best.1;
             }
         }
-        if ds_dir.is_none() && self.view.sets.values().filter(|v| v.tree.is_some()).count() == 1 {
+        if ds_dir.is_none()
+            && self
+                .view
+                .sets
+                .values()
+                .filter(|v| v.ds.crypto.is_none() && v.tree.is_some())
+                .count()
+                == 1
+        {
             ds_dir = cands.iter().find_map(|(_, d)| *d);
         }
         let pool_label = sanitize_name(self.m.name.as_bytes(), "pool");
@@ -2178,16 +2190,18 @@ impl ZfsMounted {
         if bs == 0 {
             return Err(corrupt("file with zero block size"));
         }
+        let encrypted = entry.fs_meta.get("encrypted").and_then(Value::as_bool) == Some(true);
         let mut pos = offset;
         while pos < end {
             let blkid = pos / bs;
             let in_blk = pos % bs;
             let take = (bs - in_blk).min(end - pos);
-            // A block that fails its checksum on every copy reads as zeros (its loss
-            // is reflected in the entry's health); other errors are returned.
+            // An unencrypted block that fails its checksum on every copy reads as zeros
+            // (its loss is reflected in the entry's health); encrypted MAC failures and
+            // other errors are returned.
             let block = match self.pool.read_object_block(dn, blkid) {
                 Ok(b) => b,
-                Err(BibFsError::Corrupt(_)) => None,
+                Err(BibFsError::Corrupt(_)) if !encrypted => None,
                 Err(e) => return Err(e),
             };
             if let Some(b) = block {

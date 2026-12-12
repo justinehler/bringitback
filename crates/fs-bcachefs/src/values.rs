@@ -514,15 +514,15 @@ mod tests {
         // crc64 / crc128 carry a nonce and a wider checksum.
         let crc64: u64 =
             4 | ((16u64 - 1) << 3) | ((16u64 - 1) << 12) | (7 << 30) | (3 << 40) | (0xBEEF << 48);
-        let mut v = crc64.to_le_bytes().to_vec();
-        v.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        let mut v2 = crc64.to_le_bytes().to_vec();
+        v2.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
         let crc128: u64 = 8 | ((32u64 - 1) << 4) | ((32u64 - 1) << 17) | (99 << 43) | (4 << 56);
-        v.extend_from_slice(&crc128.to_le_bytes());
-        v.extend_from_slice(&1u64.to_le_bytes());
-        v.extend_from_slice(&2u64.to_le_bytes());
-        let e = extent_entries(&v);
+        v2.extend_from_slice(&crc128.to_le_bytes());
+        v2.extend_from_slice(&1u64.to_le_bytes());
+        v2.extend_from_slice(&2u64.to_le_bytes());
+        let e2 = extent_entries(&v2);
         assert!(matches!(
-            e[0],
+            e2[0],
             Entry::Crc {
                 csize: 16,
                 nonce: 7,
@@ -532,7 +532,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            e[1],
+            e2[1],
             Entry::Crc {
                 usize: 32,
                 nonce: 99,
