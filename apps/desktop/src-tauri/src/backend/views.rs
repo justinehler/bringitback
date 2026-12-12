@@ -1,0 +1,467 @@
+//! Browsable views of a scan (the merged tree and history points), their SQLite
+//! reader pools and recovery contexts, and entry paging.
+
+use super::*;
+
+/// Concurrent SQLite WAL reader pool for a single `.bibscan` file so fast point lookups
+/// (`stream_info`, `get_entry`, `get_preview`) never queue behind a bulk `get_entries_page`
+/// scan, `refresh_from_db`, or `save_session` (`VACUUM INTO`).
+pub(super) struct SessionPool {
+    pub(super) path: PathBuf,
+    pub(super) idle: Mutex<(u64, Vec<EngineSession>)>,
+}
+
+impl SessionPool {
+    pub(super) const MAX_IDLE: usize = 6;
+
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            idle: Mutex::new((0, Vec::new())),
+        }
+    }
+
+    pub(super) fn with_session<T>(
+        &self,
+        f: impl FnOnce(&EngineSession) -> BridgeResult<T>,
+    ) -> BridgeResult<T> {
+        let (gen, pooled) = {
+            let mut g = lock(&self.idle);
+            (g.0, g.1.pop())
+        };
+        let session = match pooled {
+            Some(s) => s,
+            None => EngineSession::open(&self.path)?,
+        };
+        let result = f(&session);
+        {
+            let mut g = lock(&self.idle);
+            if g.0 == gen && g.1.len() < Self::MAX_IDLE {
+                g.1.push(session);
+            }
+        }
+        result
+    }
+
+    pub(super) fn reset(&self) {
+        let mut g = lock(&self.idle);
+        g.0 = g.0.wrapping_add(1);
+        g.1.clear();
+    }
+}
+
+/// One browsable tree of a scan: the main (merged) results, or one history point.
+pub(super) struct View {
+    pub(super) xid: Option<u64>,
+    pub(super) path: PathBuf,
+    /// Concurrent SQLite WAL reader pool for metadata/page queries so they never block
+    /// behind slow disk preview reads or each other.
+    pub(super) sessions: SessionPool,
+    /// Cached volume metadata for this view so page pulls avoid repeated SQLite lookups.
+    pub(super) vol: Mutex<Option<VolumeCtx>>,
+    /// Already-opened unpaced `Source` seeded by `scan_pass`, avoiding redundant partition
+    /// table reads on slow spinning drives when the first preview opens.
+    pub(super) shared_source: Mutex<Option<Source>>,
+    /// Already-mounted `(Source, Target, MountedFs)` shared between `interactive_conn` and
+    /// `thumb_conn` so the filesystem is mounted at most once per session instead of twice
+    /// in parallel on cold start.
+    pub(super) shared_target: Mutex<Option<RecoveryTarget>>,
+    /// Dedicated recovery context for high-priority interactive requests (`get_preview`,
+    /// `/file/...`, `read_hex`) so they never queue behind a slow grid thumbnail read.
+    pub(super) interactive_conn: Mutex<ViewConn>,
+    /// Dedicated recovery context for low-priority grid thumbnail reads (`/thumb/...`).
+    pub(super) thumb_conn: Mutex<ViewConn>,
+}
+
+pub(super) enum ViewConn {
+    Closed,
+    /// Source reopened and filesystem mounted: previews, hex and export work.
+    Ctx(Box<RecoveryContext>),
+    /// Source could not be opened (missing drive, nothing scanned yet...).
+    Unavailable(String),
+}
+
+impl View {
+    pub(super) fn new(xid: Option<u64>, path: PathBuf) -> Self {
+        Self {
+            xid,
+            sessions: SessionPool::new(path.clone()),
+            path,
+            vol: Mutex::new(None),
+            shared_source: Mutex::new(None),
+            shared_target: Mutex::new(None),
+            interactive_conn: Mutex::new(ViewConn::Closed),
+            thumb_conn: Mutex::new(ViewConn::Closed),
+        }
+    }
+
+    pub(super) fn seed_source(&self, source: Source) {
+        *lock(&self.shared_source) = Some(source);
+    }
+
+    pub(super) fn open(
+        &self,
+        b: &Inner,
+        creds: Option<&UnlockCredentials>,
+        conn: &mut ViewConn,
+        want_ctx: bool,
+    ) -> BridgeResult<()> {
+        let retry = match conn {
+            ViewConn::Closed => true,
+            ViewConn::Unavailable(..) => want_ctx,
+            ViewConn::Ctx(_) => false,
+        };
+        if !retry {
+            return Ok(());
+        }
+        let session = EngineSession::open(&self.path)?;
+        let mut shared = lock(&self.shared_target);
+        if let Some(target) = shared.clone() {
+            *conn = ViewConn::Ctx(Box::new(RecoveryContext::from_target(session, target)));
+            return Ok(());
+        }
+        let seeded_source = lock(&self.shared_source).clone();
+        *conn = match open_recovery_ctx_with_source(b, session, seeded_source, creds) {
+            Ok(ctx) => {
+                *shared = Some(ctx.share_target());
+                ViewConn::Ctx(Box::new(ctx))
+            }
+            Err(e) => ViewConn::Unavailable(e.to_string()),
+        };
+        Ok(())
+    }
+
+    pub(super) fn with_session<T>(
+        &self,
+        _b: &Inner,
+        _creds: Option<&UnlockCredentials>,
+        f: impl FnOnce(&EngineSession) -> BridgeResult<T>,
+    ) -> BridgeResult<T> {
+        self.sessions.with_session(f)
+    }
+
+    pub(super) fn with_ctx<T>(
+        &self,
+        b: &Inner,
+        creds: Option<&UnlockCredentials>,
+        f: impl FnOnce(&RecoveryContext) -> BridgeResult<T>,
+    ) -> BridgeResult<T> {
+        self.with_ctx_for(b, creds, false, f)
+    }
+
+    pub(super) fn with_ctx_for<T>(
+        &self,
+        b: &Inner,
+        creds: Option<&UnlockCredentials>,
+        thumb: bool,
+        f: impl FnOnce(&RecoveryContext) -> BridgeResult<T>,
+    ) -> BridgeResult<T> {
+        let slot = if thumb {
+            &self.thumb_conn
+        } else {
+            &self.interactive_conn
+        };
+        let mut conn = lock(slot);
+        self.open(b, creds, &mut conn, true)?;
+        match &*conn {
+            ViewConn::Ctx(ctx) => f(ctx),
+            ViewConn::Unavailable(why) => Err(BridgeError::Unsupported(format!(
+                "The scanned drive can't be read right now: {why}"
+            ))),
+            ViewConn::Closed => Err(BridgeError::NotFound("The scan session is closed.".into())),
+        }
+    }
+
+    /// Drops the connections so the next access reopens them (after an unlock).
+    pub(super) fn reset(&self) {
+        self.sessions.reset();
+        *lock(&self.shared_target) = None;
+        *lock(&self.shared_source) = None;
+        *lock(&self.interactive_conn) = ViewConn::Closed;
+        *lock(&self.thumb_conn) = ViewConn::Closed;
+    }
+}
+
+impl Backend {
+    pub(super) fn view_rows(
+        &self,
+        h: &ScanHandle,
+        view: &View,
+    ) -> BridgeResult<Vec<(SessionEntry, EntryDetails)>> {
+        let creds = h.creds();
+        view.with_session(&self.inner, creds.as_ref(), |s| {
+            let mut out = Vec::new();
+            let mut after = 0i64;
+            loop {
+                let page = s.entries_after_summary(after, 8000)?;
+                let Some(last) = page.last() else {
+                    break;
+                };
+                after = last.0.id;
+                out.extend(page);
+            }
+            Ok(out)
+        })
+    }
+
+    pub(super) fn view_vol(&self, h: &ScanHandle, view: &View) -> VolumeCtx {
+        if let Some(cached) = *lock(&view.vol) {
+            return cached;
+        }
+        if view.xid.is_none() {
+            if let Some(v) = lock(&h.live).vol {
+                *lock(&view.vol) = Some(v);
+                return v;
+            }
+        }
+        let creds = h.creds();
+        let fetched = view
+            .with_session(&self.inner, creds.as_ref(), |s| {
+                let meta = s.scan_meta()?;
+                let vol = s.volume()?;
+                if meta.is_none() && vol.is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(VolumeCtx {
+                    fs: vol.map_or(EngineFs::Raw, |v| v.kind),
+                    target_offset: meta.map_or(0, |m| m.target.offset_bytes),
+                }))
+            })
+            .ok()
+            .flatten();
+        if let Some(v) = fetched {
+            *lock(&view.vol) = Some(v);
+            v
+        } else {
+            VolumeCtx {
+                fs: EngineFs::Raw,
+                target_offset: 0,
+            }
+        }
+    }
+
+    /// The deduplicated entry list of a view.
+    pub(super) fn view_entries(&self, h: &ScanHandle, view: &View) -> BridgeResult<Vec<FsEntry>> {
+        let rows = self.view_rows(h, view)?;
+        let vol = self.view_vol(h, view);
+        let inode_of: HashMap<i64, u64> = rows
+            .iter()
+            .filter_map(|(e, d)| {
+                d.fs_meta
+                    .get("inode")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|i| (e.id, i))
+            })
+            .collect();
+        Ok(rows
+            .iter()
+            .filter(|(e, d)| !convert::is_hidden_duplicate(e, d))
+            .map(|(e, d)| {
+                let parent = e
+                    .parent_id
+                    .and_then(|p| inode_of.get(&p).copied())
+                    .unwrap_or(0);
+                fs_entry(e, d, vol, view.xid, parent)
+            })
+            .collect())
+    }
+
+    /// Every entry of the visible tree (duplicates hidden).
+    pub fn get_entries(&self, session_id: &str) -> BridgeResult<Vec<FsEntry>> {
+        let h = self.handle(session_id)?;
+        let view = h.active_view();
+        self.view_entries(&h, &view)
+    }
+
+    /// One cursor-paged slice of entries from the active view (`id > after_id`, ordered by
+    /// `id ASC`). Used by the desktop UI in pull mode so streaming never floods IPC memory.
+    pub fn get_entries_page(
+        &self,
+        session_id: &str,
+        after_id: i64,
+        limit: u32,
+    ) -> BridgeResult<EntriesPage> {
+        let h = self.handle(session_id)?;
+        let view = h.active_view();
+        // Clamp below `bib_engine::session::MAX_PAGE` (10_000) so `lim + 1` is never
+        // clamped down to `lim`, which would falsely report `has_more = false`.
+        let lim = u64::from(limit.clamp(1, 9_999));
+        let creds = h.creds();
+        let mut rows = view.with_session(&self.inner, creds.as_ref(), |s| {
+            Ok(s.entries_after_summary(after_id, lim.saturating_add(1))?)
+        })?;
+        let has_more = rows.len() as u64 > lim;
+        if has_more {
+            rows.truncate(usize::try_from(lim).unwrap_or(9_999));
+        }
+        let next_cursor = rows.last().map(|(e, _)| e.id).unwrap_or(after_id);
+        let vol = self.view_vol(&h, &view);
+        // Update/read parent inodes under a short lock, then build wire entries unlocked.
+        let parent_inodes: Vec<u64> = {
+            let mut live = lock(&h.live);
+            let mut out = Vec::with_capacity(rows.len());
+            for (e, d) in &rows {
+                if let Some(inode) = d.fs_meta.get("inode").and_then(serde_json::Value::as_u64) {
+                    live.inode_of.insert(e.id, inode);
+                }
+                let parent = e
+                    .parent_id
+                    .and_then(|p| live.inode_of.get(&p).copied())
+                    .unwrap_or(0);
+                out.push(parent);
+            }
+            out
+        };
+        let mut entries = Vec::with_capacity(rows.len());
+        for ((e, d), parent) in rows.iter().zip(parent_inodes) {
+            if convert::is_hidden_duplicate(e, d) {
+                continue;
+            }
+            entries.push(fs_entry(e, d, vol, view.xid, parent));
+        }
+        Ok(EntriesPage {
+            entries,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    /// Every entry of the visible tree, duplicates included (the power-user view).
+    pub fn get_all_entries(&self, session_id: &str) -> BridgeResult<Vec<FsEntry>> {
+        let h = self.handle(session_id)?;
+        let view = h.active_view();
+        let vol = self.view_vol(&h, &view);
+        Ok(self
+            .view_rows(&h, &view)?
+            .iter()
+            .map(|(e, d)| fs_entry(e, d, vol, view.xid, 0))
+            .collect())
+    }
+
+    /// Switches the visible tree to the state of history point `xid` (a checkpoint,
+    /// snapshot, journal transaction or generation), scanning it on first use; `None`
+    /// returns to the merged latest view.
+    pub fn set_checkpoint(
+        &self,
+        session_id: &str,
+        xid: Option<u64>,
+    ) -> BridgeResult<crate::models::ScanSession> {
+        let h = self.handle(session_id)?;
+        let Some(x) = xid else {
+            *lock(&h.active) = None;
+            let entries = if self.inner.pull_mode {
+                Vec::new()
+            } else {
+                self.view_entries(&h, &h.main)?
+            };
+            self.inner.sink.scan_event(
+                &h.id,
+                &ScanEvent::Reset {
+                    session_id: h.id.clone(),
+                    entries,
+                },
+            );
+            return Ok(h.snapshot());
+        };
+        if lock(&h.live).state == ScanState::Running {
+            return Err(BridgeError::Busy(
+                "Wait for the scan to finish (or pause it) before opening a checkpoint.".into(),
+            ));
+        }
+        let existing = lock(&h.views).get(&x).cloned();
+        let view = match existing {
+            Some(v) => v,
+            None => self.scan_history_point(&h, x)?,
+        };
+        *lock(&h.active) = Some(x);
+        let entries = if self.inner.pull_mode {
+            Vec::new()
+        } else {
+            self.view_entries(&h, &view)?
+        };
+        self.inner.sink.scan_event(
+            &h.id,
+            &ScanEvent::Reset {
+                session_id: h.id.clone(),
+                entries,
+            },
+        );
+        Ok(h.snapshot())
+    }
+
+    pub(super) fn scan_history_point(
+        &self,
+        h: &Arc<ScanHandle>,
+        xid: u64,
+    ) -> BridgeResult<Arc<View>> {
+        let point = lock(&h.live)
+            .history
+            .iter()
+            .find(|p| p.sequence == xid)
+            .cloned()
+            .ok_or_else(|| BridgeError::NotFound(format!("This scan has no checkpoint {xid}.")))?;
+        let path = self
+            .inner
+            .work_dir
+            .join(format!("{}-x{xid}-{}.bibscan", h.id, now_ms()));
+        let source = self.open_source(&h.source_path)?;
+        let mut session = EngineSession::create(&path)?;
+        let config = ScanConfig {
+            target: h.target,
+            mode: bib_engine::ScanMode::FastOnly,
+            credentials: h.creds(),
+            history_id: Some(point.id.clone()),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            carve_text: false,
+            ..ScanConfig::default()
+        };
+        Scanner::new(self.inner.registry.clone()).run(
+            &source,
+            &config,
+            &mut session,
+            &mut |_| {},
+        )?;
+        drop(session);
+        let view = Arc::new(View::new(Some(xid), path));
+        // Files visible at this point that the merged view doesn't show as live, streamed
+        // in pages to avoid doubling memory on large drives.
+        let creds = h.creds();
+        let mut live_paths: HashSet<String> = HashSet::new();
+        h.main.with_session(&self.inner, creds.as_ref(), |s| {
+            let mut after = 0i64;
+            loop {
+                let page = s.entries_after_summary(after, 8000)?;
+                let Some(last) = page.last() else {
+                    break;
+                };
+                after = last.0.id;
+                for (e, _) in page {
+                    if !e.deleted {
+                        live_paths.insert(e.path);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let mut recoverable = 0u64;
+        view.with_session(&self.inner, creds.as_ref(), |s| {
+            let mut after = 0i64;
+            loop {
+                let page = s.entries_after_summary(after, 8000)?;
+                let Some(last) = page.last() else {
+                    break;
+                };
+                after = last.0.id;
+                for (e, _) in &page {
+                    if e.kind != EntryKind::Directory && !live_paths.contains(&e.path) {
+                        recoverable += 1;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        lock(&h.live).view_recoverable.insert(xid, recoverable);
+        lock(&h.views).insert(xid, Arc::clone(&view));
+        Ok(view)
+    }
+}

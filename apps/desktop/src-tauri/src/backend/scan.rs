@@ -1,0 +1,1294 @@
+//! Scan lifecycle: start, the engine event bridge, finalize, pause / resume /
+//! cancel, and saving and reopening `.bibscan` sessions.
+
+use super::*;
+
+/// Sliding window length for smoothed scan throughput & ETA.
+pub(super) const RATE_WINDOW: Duration = Duration::from_secs(15);
+/// Smallest interval between rate samples appended to the sliding window.
+pub(super) const RATE_SAMPLE_STEP: Duration = Duration::from_millis(250);
+
+pub(super) struct Live {
+    pub(super) state: ScanState,
+    pub(super) phase: PhaseKey,
+    pub(super) phase_label: String,
+    pub(super) bytes_done: u64,
+    pub(super) bytes_total: u64,
+    pub(super) throughput: f64,
+    pub(super) eta: Option<f64>,
+    pub(super) started_ms: i64,
+    pub(super) finished_ms: Option<i64>,
+    pub(super) rate_samples: VecDeque<(Instant, u64)>,
+    pub(super) last_emit: Option<Instant>,
+    /// Last auto-checkpoint of the recent-sessions registry.
+    pub(super) last_recent: Option<Instant>,
+    pub(super) fs: FilesystemKind,
+    pub(super) vol: Option<VolumeCtx>,
+    pub(super) history: Vec<EngineHistory>,
+    pub(super) view_recoverable: HashMap<u64, u64>,
+    pub(super) saved_path: Option<String>,
+    pub(super) counts: ScanCounts,
+    pub(super) carved: CarvedSummary,
+    pub(super) hits: Vec<u32>,
+    pub(super) damaged: Vec<u32>,
+    pub(super) seen: HashSet<i64>,
+    pub(super) inode_of: HashMap<i64, u64>,
+    pub(super) warnings: Vec<String>,
+    pub(super) error: Option<String>,
+}
+
+impl Live {
+    pub(super) fn new(fs: FilesystemKind, bytes_total: u64) -> Self {
+        Self {
+            state: ScanState::Running,
+            phase: PhaseKey::Mount,
+            phase_label: "Opening the drive".into(),
+            bytes_done: 0,
+            bytes_total,
+            throughput: 0.0,
+            eta: None,
+            started_ms: now_ms(),
+            finished_ms: None,
+            rate_samples: VecDeque::new(),
+            last_emit: None,
+            last_recent: None,
+            fs,
+            vol: None,
+            history: Vec::new(),
+            view_recoverable: HashMap::new(),
+            saved_path: None,
+            counts: ScanCounts::default(),
+            carved: CarvedSummary::default(),
+            hits: vec![0; MAP_BUCKETS as usize],
+            damaged: vec![0; MAP_BUCKETS as usize],
+            seen: HashSet::new(),
+            inode_of: HashMap::new(),
+            warnings: Vec::new(),
+            error: None,
+        }
+    }
+
+    pub(super) fn reset_rate(&mut self, bytes_done: u64) {
+        self.bytes_done = bytes_done;
+        self.throughput = 0.0;
+        self.eta = None;
+        self.rate_samples.clear();
+        self.rate_samples.push_back((Instant::now(), bytes_done));
+    }
+
+    pub(super) fn bucket(&self, target_offset: u64) -> Option<usize> {
+        let total = self.bytes_total.max(1);
+        let b =
+            u128::from(target_offset.min(total - 1)) * u128::from(MAP_BUCKETS) / u128::from(total);
+        usize::try_from(b).ok()
+    }
+
+    pub(super) fn set_bytes(&mut self, done: u64) {
+        let done = done.min(self.bytes_total.max(done));
+        let now = Instant::now();
+        let should_push = self
+            .rate_samples
+            .back()
+            .is_none_or(|(t, _)| now.duration_since(*t) >= RATE_SAMPLE_STEP);
+        if should_push {
+            self.rate_samples.push_back((now, done));
+        }
+        while self.rate_samples.len() > 2 {
+            let Some((oldest_t, _)) = self.rate_samples.front() else {
+                break;
+            };
+            if now.duration_since(*oldest_t) > RATE_WINDOW {
+                self.rate_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Some(&(oldest_t, oldest_b)) = self.rate_samples.front() {
+            let dt = now.duration_since(oldest_t).as_secs_f64();
+            if dt >= 0.75 {
+                let db = done.saturating_sub(oldest_b);
+                self.throughput = db as f64 / dt;
+            }
+        }
+        self.bytes_done = done;
+        self.eta = (self.throughput > 1024.0)
+            .then(|| self.bytes_total.saturating_sub(done) as f64 / self.throughput);
+    }
+
+    /// Adds a newly streamed entry to the counters and the sector map.
+    pub(super) fn count(&mut self, e: &SessionEntry, d: &EntryDetails) {
+        if !self.seen.insert(e.id) {
+            return;
+        }
+        if let Some(i) = d.fs_meta.get("inode").and_then(serde_json::Value::as_u64) {
+            self.inode_of.insert(e.id, i);
+        }
+        if e.kind == EntryKind::Directory {
+            if e.carved.is_none() && e.source != bib_fs::EntrySource::RawCarved {
+                self.counts.folders += 1;
+            }
+            return;
+        }
+        self.counts.found += 1;
+        let pos = match &e.carved {
+            Some(c) => {
+                self.counts.carved += 1;
+                self.carved.bytes += e.size;
+                match convert::file_category(e) {
+                    FileCategory::Photo => self.carved.photo += 1,
+                    FileCategory::Video => self.carved.video += 1,
+                    FileCategory::Document => self.carved.document += 1,
+                    FileCategory::Archive => self.carved.archive += 1,
+                    FileCategory::Audio => self.carved.audio += 1,
+                    _ => self.carved.other += 1,
+                }
+                Some(c.offset)
+            }
+            None => {
+                if e.deleted {
+                    self.counts.deleted += 1;
+                }
+                d.extents.iter().find_map(|x| x.phys_offset)
+            }
+        };
+        if let Some(i) = pos.and_then(|p| self.bucket(p)) {
+            if let Some(h) = self.hits.get_mut(i) {
+                *h = h.saturating_add(1);
+            }
+        }
+    }
+
+    pub(super) fn reset_counts(&mut self) {
+        self.counts = ScanCounts {
+            checkpoints: self.history.len() as u64,
+            ..ScanCounts::default()
+        };
+        self.carved = CarvedSummary::default();
+        self.hits = vec![0; MAP_BUCKETS as usize];
+        self.seen.clear();
+    }
+}
+
+pub(super) fn phase_key(phase: &str) -> PhaseKey {
+    let p = phase.to_ascii_lowercase();
+    if p.contains("carv") {
+        PhaseKey::Carving
+    } else if p.contains("orphan") {
+        PhaseKey::Orphans
+    } else if [
+        "checkpoint",
+        "snapshot",
+        "history",
+        "journal",
+        "generation",
+        "root backup",
+    ]
+    .iter()
+    .any(|k| p.contains(k))
+    {
+        PhaseKey::Checkpoints
+    } else if ["deleted", "unused", "sweep", "free"]
+        .iter()
+        .any(|k| p.contains(k))
+    {
+        PhaseKey::Deleted
+    } else {
+        PhaseKey::Metadata
+    }
+}
+
+pub(super) fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+pub(super) struct ScanHandle {
+    pub(super) id: String,
+    pub(super) device_id: String,
+    pub(super) partition_id: Option<String>,
+    pub(super) source_path: PathBuf,
+    pub(super) target: TargetChoice,
+    pub(super) source_label: String,
+    pub(super) mode: ScanMode,
+    pub(super) engine_mode: bib_engine::ScanMode,
+    pub(super) creds: Mutex<Option<UnlockCredentials>>,
+    pub(super) main: Arc<View>,
+    pub(super) views: Mutex<BTreeMap<u64, Arc<View>>>,
+    pub(super) active: Mutex<Option<u64>>,
+    pub(super) stop: Mutex<Arc<AtomicBool>>,
+    pub(super) pause_requested: AtomicBool,
+    pub(super) cancel_requested: AtomicBool,
+    pub(super) closed: AtomicBool,
+    pub(super) live: Mutex<Live>,
+    pub(super) worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ScanHandle {
+    pub(super) fn creds(&self) -> Option<UnlockCredentials> {
+        lock(&self.creds).clone()
+    }
+
+    pub(super) fn active_view(&self) -> Arc<View> {
+        match *lock(&self.active) {
+            Some(x) => lock(&self.views)
+                .get(&x)
+                .cloned()
+                .unwrap_or_else(|| Arc::clone(&self.main)),
+            None => Arc::clone(&self.main),
+        }
+    }
+
+    pub(super) fn view_for(&self, xid: Option<u64>) -> BridgeResult<Arc<View>> {
+        match xid {
+            None => Ok(Arc::clone(&self.main)),
+            Some(x) => lock(&self.views).get(&x).cloned().ok_or_else(|| {
+                BridgeError::NotFound(format!("Checkpoint {x} hasn't been opened in this scan."))
+            }),
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> crate::models::ScanSession {
+        let live = lock(&self.live);
+        let active = *lock(&self.active);
+        let checkpoints = live
+            .history
+            .iter()
+            .map(|h| CheckpointInfo {
+                xid: h.sequence,
+                timestamp: iso_ms(h.timestamp.unwrap_or(live.started_ms)),
+                kind: if h.kind == HistoryKind::Snapshot {
+                    CheckpointKind::Snapshot
+                } else {
+                    CheckpointKind::Checkpoint
+                },
+                name: (h.kind == HistoryKind::Snapshot).then(|| h.label.clone()),
+                file_count: h.entry_count.unwrap_or(0),
+                recoverable_count: live.view_recoverable.get(&h.sequence).copied().unwrap_or(0),
+                valid: true,
+            })
+            .collect();
+        crate::models::ScanSession {
+            id: self.id.clone(),
+            device_id: self.device_id.clone(),
+            partition_id: self.partition_id.clone(),
+            source_label: self.source_label.clone(),
+            fs: live.fs,
+            mode: self.mode,
+            state: live.state,
+            phase: ScanPhase {
+                key: live.phase,
+                label: live.phase_label.clone(),
+            },
+            bytes_scanned: live.bytes_done,
+            bytes_total: live.bytes_total,
+            throughput: live.throughput,
+            eta_seconds: live.eta,
+            started_at: iso_ms(live.started_ms),
+            finished_at: live.finished_ms.map(iso_ms),
+            counts: live.counts.clone(),
+            checkpoints,
+            active_checkpoint: active,
+            carved: live.carved.clone(),
+            saved_path: live.saved_path.clone(),
+            error: live.error.clone(),
+            map: SectorMap {
+                buckets: MAP_BUCKETS,
+                hits: live.hits.clone(),
+                damaged: live.damaged.clone(),
+            },
+        }
+    }
+}
+
+impl Backend {
+    /* ------------------------------- scanning ------------------------------ */
+
+    /// Starts a scan on its own thread and returns its initial state. Progress and
+    /// entries stream through the [`EventSink`] (or via `get_entries_page` in pull mode).
+    pub fn start_scan(&self, req: StartScanRequest) -> BridgeResult<crate::models::ScanSession> {
+        // Prevent duplicate concurrent scans of the exact same drive/partition.
+        if let Some(existing) = lock(&self.inner.sessions)
+            .values()
+            .find(|h| {
+                h.device_id == req.device_id
+                    && h.partition_id == req.partition_id
+                    && matches!(lock(&h.live).state, ScanState::Running | ScanState::Paused)
+            })
+            .cloned()
+        {
+            return Ok(existing.snapshot());
+        }
+
+        let resolved = self.resolve_target(&req.device_id, req.partition_id.as_deref())?;
+        let (path, is_image) = (resolved.source_path.clone(), resolved.is_image);
+        // Fail fast on permissions or missing partition without running slow drive
+        // enumeration or synchronous APFS checkpoint walks on the UI-blocking thread.
+        let source = self.open_source(&path)?;
+        let target = match resolved.target {
+            TargetChoice::Auto => source.auto_target(&self.inner.registry)?.0,
+            _ => source.target(resolved.part)?,
+        };
+        let target_len = target.spec.len_bytes;
+        let device = self.device_info_cached(&req.device_id);
+        let partition = device
+            .as_ref()
+            .zip(req.partition_id.as_ref())
+            .and_then(|(d, pid)| d.partitions.iter().find(|p| &p.id == pid).cloned());
+        let fs = partition
+            .as_ref()
+            .map(|p| p.fs)
+            .or_else(|| {
+                is_image
+                    .then(|| self.inner.registry.best_match(target.device.as_ref()))
+                    .flatten()
+                    .map(|m| convert::fs_kind(m.result.kind))
+            })
+            .unwrap_or(FilesystemKind::Unknown);
+        let has_fs = fs != FilesystemKind::Unknown
+            || self
+                .inner
+                .registry
+                .best_match(target.device.as_ref())
+                .is_some();
+        let engine_mode = match (req.mode, has_fs) {
+            (ScanMode::Quick, true) => bib_engine::ScanMode::FastOnly,
+            (ScanMode::Quick, false) => bib_engine::ScanMode::CarveOnly,
+            (ScanMode::Deep, _) => bib_engine::ScanMode::FullWithCarve,
+        };
+        let device_name = device
+            .as_ref()
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| display_name(&path));
+        let source_label = match &partition {
+            Some(p) => format!("{} on {device_name}", p.name),
+            None => device_name,
+        };
+        let id = self.next_id("scan");
+        let session_path = self.inner.work_dir.join(format!("{id}.bibscan"));
+        // Initialize the `.bibscan` SQLite database synchronously before returning the
+        // session snapshot to the UI, so immediate page pulls never race file creation
+        // or schema initialization while the worker discovers history points.
+        EngineSession::create(&session_path)?;
+        let creds = self.creds_for(&req.device_id, req.partition_id.as_deref());
+        let h = Arc::new(ScanHandle {
+            id: id.clone(),
+            device_id: req.device_id.clone(),
+            partition_id: req.partition_id.clone(),
+            source_path: path,
+            target: resolved.target,
+            source_label,
+            mode: req.mode,
+            engine_mode,
+            creds: Mutex::new(creds),
+            main: Arc::new(View::new(None, session_path.clone())),
+            views: Mutex::new(BTreeMap::new()),
+            active: Mutex::new(None),
+            stop: Mutex::new(Arc::new(AtomicBool::new(false))),
+            pause_requested: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            live: Mutex::new(Live::new(fs, target_len)),
+            worker: Mutex::new(None),
+        });
+        drop(source);
+        // Re-check under the sessions lock so two concurrent `start_scan` calls for the
+        // same drive/partition can never race past the initial check and spawn duplicates.
+        {
+            let mut sessions = lock(&self.inner.sessions);
+            if let Some(existing) = sessions
+                .values()
+                .find(|cur| {
+                    cur.device_id == req.device_id
+                        && cur.partition_id == req.partition_id
+                        && matches!(
+                            lock(&cur.live).state,
+                            ScanState::Running | ScanState::Paused
+                        )
+                })
+                .cloned()
+            {
+                drop(sessions);
+                let _ = std::fs::remove_file(&session_path);
+                for suffix in ["-wal", "-shm"] {
+                    let mut side = session_path.as_os_str().to_owned();
+                    side.push(suffix);
+                    let _ = std::fs::remove_file(PathBuf::from(side));
+                }
+                return Ok(existing.snapshot());
+            }
+            sessions.insert(id.clone(), Arc::clone(&h));
+        }
+        if let Err(e) = self.spawn_worker(&h) {
+            lock(&self.inner.sessions).remove(&id);
+            let _ = std::fs::remove_file(&session_path);
+            for suffix in ["-wal", "-shm"] {
+                let mut side = session_path.as_os_str().to_owned();
+                side.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(side));
+            }
+            return Err(e);
+        }
+        Ok(h.snapshot())
+    }
+
+    pub(super) fn spawn_worker(&self, h: &Arc<ScanHandle>) -> BridgeResult<()> {
+        let me = self.clone();
+        let handle = Arc::clone(h);
+        let t = std::thread::Builder::new()
+            .name(format!("bib-scan-{}", h.id))
+            .spawn(move || me.run_scan(&handle))?;
+        *lock(&h.worker) = Some(t);
+        Ok(())
+    }
+
+    pub(super) fn run_scan(&self, h: &Arc<ScanHandle>) {
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_scan_inner(h)));
+        if let Err(payload) = outcome {
+            // A bug or a corrupt structure the engine didn't catch: never leave the scan
+            // stuck in `Running`; what it found so far stays browsable.
+            {
+                let mut live = lock(&h.live);
+                live.state = ScanState::Failed;
+                live.phase_label = "Scan stopped by an error".into();
+                live.eta = None;
+                live.error = Some(format!(
+                    "The scan stopped because of an internal error: {}",
+                    jobs::panic_message(payload.as_ref())
+                ));
+                live.finished_ms = Some(now_ms());
+            }
+            self.checkpoint_recent(&h.main.path);
+            self.emit_progress(h, true);
+        }
+    }
+
+    pub(super) fn run_scan_inner(&self, h: &Arc<ScanHandle>) {
+        if h.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let stop = Arc::clone(&lock(&h.stop));
+        {
+            let mut live = lock(&h.live);
+            live.state = ScanState::Running;
+            live.finished_ms = None;
+            let done = live.bytes_done;
+            live.reset_rate(done);
+        }
+        self.emit_progress(h, true);
+        let result = self.scan_pass(h, &stop);
+        if h.closed.load(Ordering::Acquire) {
+            return;
+        }
+        match result {
+            Ok(status) => match status {
+                ScanStatus::Cancelled => {
+                    let paused = {
+                        let mut live = lock(&h.live);
+                        if h.pause_requested.load(Ordering::Acquire)
+                            && !h.cancel_requested.load(Ordering::Acquire)
+                        {
+                            live.state = ScanState::Paused;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if paused {
+                        self.checkpoint_recent(&h.main.path);
+                        self.emit_progress(h, true);
+                    } else {
+                        self.finalize(h, ScanState::Cancelled);
+                    }
+                }
+                ScanStatus::Failed => self.finalize(h, ScanState::Failed),
+                ScanStatus::Completed | ScanStatus::Running => self.finalize(h, ScanState::Done),
+            },
+            Err(e) => {
+                {
+                    let mut live = lock(&h.live);
+                    live.state = ScanState::Failed;
+                    live.error = Some(e.to_string());
+                    live.finished_ms = Some(now_ms());
+                }
+                self.checkpoint_recent(&h.main.path);
+                self.emit_progress(h, true);
+            }
+        }
+    }
+
+    /// One run of the engine scanner over the main session.
+    pub(super) fn scan_pass(
+        &self,
+        h: &Arc<ScanHandle>,
+        stop: &Arc<AtomicBool>,
+    ) -> BridgeResult<ScanStatus> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(ScanStatus::Cancelled);
+        }
+        // Wrap the background scan's block device so interactive previews and recovery
+        // preempt sequential scan sweeps cleanly instead of queuing behind them.
+        let gate = self.inner.io_priority.gate(&h.source_path);
+        let stop_reads = Arc::clone(stop);
+        let raw_source = self.open_source(&h.source_path)?;
+        h.main.seed_source(raw_source.clone());
+        let source =
+            raw_source.map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop_reads)));
+        if stop.load(Ordering::Acquire) {
+            return Ok(ScanStatus::Cancelled);
+        }
+        // Discover history points (checkpoints/snapshots/journal) in the background so
+        // clicking Scan returns immediately without blocking the UI thread.
+        if lock(&h.live).history.is_empty() {
+            let target = match h.target {
+                TargetChoice::Partition(n) => source.target(Some(n)).ok(),
+                TargetChoice::WholeDevice => source.target(None).ok(),
+                TargetChoice::Auto => source
+                    .auto_target(&self.inner.registry)
+                    .ok()
+                    .map(|(t, _)| t),
+            };
+            if let Some(target) = target {
+                struct StoppableDevice {
+                    inner: Arc<dyn BlockDevice>,
+                    stop: Arc<AtomicBool>,
+                }
+                impl BlockDevice for StoppableDevice {
+                    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                        if self.stop.load(Ordering::Relaxed) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "scan stopped",
+                            ));
+                        }
+                        self.inner.read_at(offset, buf)
+                    }
+                    fn len(&self) -> u64 {
+                        self.inner.len()
+                    }
+                    fn block_size(&self) -> u32 {
+                        self.inner.block_size()
+                    }
+                }
+                let stoppable: Arc<dyn BlockDevice> = Arc::new(StoppableDevice {
+                    inner: Arc::clone(&target.device),
+                    stop: Arc::clone(stop),
+                });
+                let history: Vec<EngineHistory> = self
+                    .inner
+                    .registry
+                    .best_match(stoppable.as_ref())
+                    .and_then(|m| m.driver.open(Arc::clone(&stoppable)).ok())
+                    .and_then(|fs| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            fs.history_points()
+                        }))
+                        .ok()
+                        .and_then(Result::ok)
+                    })
+                    .unwrap_or_default();
+                if !history.is_empty() && !stop.load(Ordering::Acquire) {
+                    {
+                        let mut live = lock(&h.live);
+                        live.counts.checkpoints = history.len() as u64;
+                        live.history = history;
+                    }
+                    self.emit_progress(h, true);
+                }
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(ScanStatus::Cancelled);
+        }
+        let mut session = EngineSession::open_or_create(&h.main.path)?;
+        let reader = EngineSession::open(&h.main.path)?;
+        let config = ScanConfig {
+            target: h.target,
+            mode: h.engine_mode,
+            credentials: h.creds(),
+            history_id: None,
+            stop_flag: Arc::clone(stop),
+            carve_text: false,
+            skip_live_extents: true,
+            custom_rules: self.compiled_rules(),
+        };
+        let scanner = Scanner::new(self.inner.registry.clone());
+        let summary = scanner.run(&source, &config, &mut session, &mut |ev| {
+            self.on_engine_event(h, &reader, ev)
+        })?;
+        let bad = source.unreadable_sectors();
+        if !bad.is_empty() {
+            let mut live = lock(&h.live);
+            let offset = live.vol.map_or(0, |v| v.target_offset);
+            for s in bad {
+                if let Some(i) = s.checked_sub(offset).and_then(|o| live.bucket(o)) {
+                    if let Some(d) = live.damaged.get_mut(i) {
+                        *d = d.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if let Some(e) = &summary.error {
+            lock(&h.live).error = Some(e.clone());
+        }
+        Ok(summary.status)
+    }
+
+    /// Refreshes the recent-sessions record every few seconds while a scan runs, so a
+    /// crash leaves a resumable entry with current counts.
+    pub(super) fn maybe_checkpoint_recent(&self, h: &ScanHandle, reader: &EngineSession) {
+        const EVERY: Duration = Duration::from_secs(5);
+        {
+            let mut live = lock(&h.live);
+            if live.last_recent.is_some_and(|t| t.elapsed() < EVERY) {
+                return;
+            }
+            live.last_recent = Some(Instant::now());
+        }
+        self.checkpoint_recent_with(reader);
+    }
+
+    pub(super) fn on_engine_event(&self, h: &ScanHandle, reader: &EngineSession, ev: EngineEvent) {
+        match ev {
+            EngineEvent::Started(s) => {
+                {
+                    let mut live = lock(&h.live);
+                    let kind = s.filesystem.as_ref().map_or(EngineFs::Raw, |f| f.kind);
+                    live.vol = Some(VolumeCtx {
+                        fs: kind,
+                        target_offset: s.target.offset_bytes,
+                    });
+                    if kind != EngineFs::Raw {
+                        live.fs = convert::fs_kind(kind);
+                    }
+                    live.bytes_total = s.target.len_bytes;
+                    if s.resumed {
+                        live.bytes_done = s.carve_from.unwrap_or(0);
+                    }
+                    (live.phase, live.phase_label) = if s.metadata {
+                        (PhaseKey::Metadata, "Reading file-system metadata".into())
+                    } else {
+                        (PhaseKey::Carving, "Searching for files by signature".into())
+                    };
+                    live.last_recent = Some(Instant::now());
+                }
+                self.checkpoint_recent_with(reader);
+                self.emit_progress(h, true);
+            }
+            EngineEvent::PhaseChanged { phase } => {
+                {
+                    let mut live = lock(&h.live);
+                    let next_key = phase_key(&phase);
+                    if next_key != live.phase {
+                        live.phase = next_key;
+                        // Reset byte/rate tracking when starting a new block-sweep phase
+                        // so elapsed time from an earlier phase does not skew MB/s or ETA.
+                        if next_key == PhaseKey::Carving {
+                            // The (fused) carving sweep continues from the resume point
+                            // reported by `Started`, so keep it.
+                            let at = live.bytes_done;
+                            live.reset_rate(at);
+                        } else if next_key == PhaseKey::Metadata && phase.contains("scanning") {
+                            live.reset_rate(0);
+                        }
+                    }
+                    live.phase_label = capitalize(&phase);
+                }
+                self.emit_progress(h, true);
+            }
+            EngineEvent::Progress(p) => {
+                {
+                    let mut live = lock(&h.live);
+                    let carving = p.phase == "carving";
+                    if carving && live.phase != PhaseKey::Carving {
+                        live.phase = PhaseKey::Carving;
+                        live.phase_label = "Searching free space for files by signature".into();
+                        live.reset_rate(p.bytes_done);
+                    }
+                    if carving {
+                        let prev = live.bytes_done;
+                        live.set_bytes(p.bytes_done.max(prev));
+                    } else if p.bytes_total > 0 {
+                        // A byte-tracked metadata sweep (e.g. APFS orphaned metadata).
+                        let f = p.bytes_done as f64 / p.bytes_total as f64;
+                        let done = (f.clamp(0.0, 1.0) * live.bytes_total as f64) as u64;
+                        let prev = live.bytes_done;
+                        live.set_bytes(done.max(prev));
+                    }
+                }
+                self.maybe_checkpoint_recent(h, reader);
+                self.emit_progress(h, false);
+            }
+            EngineEvent::EntriesBatch(batch) | EngineEvent::CarvedBatch(batch) => {
+                if self.inner.pull_mode {
+                    // In pull mode (desktop webview), update lightweight counters and emit
+                    // only throttled Progress events for newly inserted rows (which the UI
+                    // pulls monotonically via `get_entries_page`). Already-seen IDs in an
+                    // `EntriesBatch` are in-place orphan upgrades or newly resolved parent
+                    // links whose row id <= pullCursor, so push targeted `ScanEvent::Entries`
+                    // upserts for them.
+                    let updated_ids: Vec<i64> = {
+                        let mut live = lock(&h.live);
+                        let empty = EntryDetails::default();
+                        let mut updated = Vec::new();
+                        for e in &batch {
+                            if e.carved.is_none() && live.seen.contains(&e.id) {
+                                updated.push(e.id);
+                            } else {
+                                live.count(e, &empty);
+                            }
+                        }
+                        updated
+                    };
+                    if !updated_ids.is_empty() {
+                        const UPSERT_CHUNK: usize = 1024;
+                        for chunk in updated_ids.chunks(UPSERT_CHUNK) {
+                            let Ok(rows) = reader.entries_by_ids(chunk) else {
+                                break;
+                            };
+                            let entries = {
+                                let mut live = lock(&h.live);
+                                let vol = live.vol.unwrap_or(VolumeCtx {
+                                    fs: EngineFs::Raw,
+                                    target_offset: 0,
+                                });
+                                let mut out = Vec::with_capacity(rows.len());
+                                for (e, d) in &rows {
+                                    if convert::is_hidden_duplicate(e, d) {
+                                        continue;
+                                    }
+                                    if let Some(i) =
+                                        d.fs_meta.get("inode").and_then(serde_json::Value::as_u64)
+                                    {
+                                        live.inode_of.insert(e.id, i);
+                                    }
+                                    let parent = e
+                                        .parent_id
+                                        .and_then(|p| live.inode_of.get(&p).copied())
+                                        .unwrap_or(0);
+                                    out.push(fs_entry(e, d, vol, None, parent));
+                                }
+                                out
+                            };
+                            if !entries.is_empty() {
+                                self.inner.sink.scan_event(
+                                    &h.id,
+                                    &ScanEvent::Entries {
+                                        session_id: h.id.clone(),
+                                        entries,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    self.emit_progress(h, false);
+                    return;
+                }
+                let ids: Vec<i64> = batch.iter().map(|e| e.id).collect();
+                let Ok(rows) = reader.entries_by_ids(&ids) else {
+                    return;
+                };
+                let entries = {
+                    let mut live = lock(&h.live);
+                    let vol = live.vol.unwrap_or(VolumeCtx {
+                        fs: EngineFs::Raw,
+                        target_offset: 0,
+                    });
+                    let mut out = Vec::with_capacity(rows.len());
+                    for (e, d) in &rows {
+                        if convert::is_hidden_duplicate(e, d) {
+                            continue;
+                        }
+                        live.count(e, d);
+                        let parent = e
+                            .parent_id
+                            .and_then(|p| live.inode_of.get(&p).copied())
+                            .unwrap_or(0);
+                        out.push(fs_entry(e, d, vol, None, parent));
+                    }
+                    out
+                };
+                if !entries.is_empty() {
+                    self.inner.sink.scan_event(
+                        &h.id,
+                        &ScanEvent::Entries {
+                            session_id: h.id.clone(),
+                            entries,
+                        },
+                    );
+                }
+                self.emit_progress(h, false);
+            }
+            EngineEvent::HistoryPoints(points) => {
+                {
+                    let mut live = lock(&h.live);
+                    for p in points {
+                        if !live.history.iter().any(|x| x.id == p.id) {
+                            live.history.push(p);
+                        }
+                    }
+                    live.history.sort_by_key(|p| p.sequence);
+                    live.counts.checkpoints = live.history.len() as u64;
+                }
+                self.emit_progress(h, true);
+            }
+            EngineEvent::Warning(w) => {
+                let mut live = lock(&h.live);
+                if live.warnings.len() < 200 {
+                    live.warnings.push(w);
+                }
+            }
+            EngineEvent::Completed(_) => {}
+        }
+    }
+
+    /// After a scan pass: cross-tier deduplication, content verification (TRIM), exact
+    /// counts, and a `reset` event with the clean entry list.
+    pub(super) fn finalize(&self, h: &Arc<ScanHandle>, state: ScanState) {
+        if h.closed.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut live = lock(&h.live);
+            live.phase = PhaseKey::Finalizing;
+            live.phase_label = "Checking file contents and removing duplicates".into();
+        }
+        self.emit_progress(h, true);
+        let cancelled = state == ScanState::Cancelled || h.cancel_requested.load(Ordering::Acquire);
+        if cancelled {
+            // Cancelled scans must stop promptly without reopening a slow drive or
+            // running disk-reading deduplication/verification passes.
+            if let Ok(s) = EngineSession::open(&h.main.path) {
+                let _ = deduplicate_session(&s);
+                s.checkpoint_wal();
+            }
+        } else {
+            let creds = h.creds();
+            let stop = Arc::clone(&lock(&h.stop));
+            match EngineSession::open(&h.main.path)
+                .map_err(BridgeError::from)
+                .and_then(|s| open_recovery_ctx_paced(&self.inner, s, creds.as_ref(), stop))
+            {
+                Ok(ctx) => {
+                    let _ = deduplicate(&ctx);
+                    let cancel = || {
+                        h.cancel_requested.load(Ordering::Acquire)
+                            || h.closed.load(Ordering::Acquire)
+                    };
+                    let _ = bib_engine::verify::verify_deleted(&ctx, VERIFY_LIMIT, &cancel);
+                    ctx.session().checkpoint_wal();
+                }
+                Err(_) => {
+                    if let Ok(s) = EngineSession::open(&h.main.path) {
+                        let _ = deduplicate_session(&s);
+                        s.checkpoint_wal();
+                    }
+                }
+            }
+        }
+        if h.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.refresh_from_db(h);
+        if lock(&h.active).is_none() {
+            let entries = if self.inner.pull_mode {
+                Vec::new()
+            } else {
+                self.view_entries(h, &h.main).unwrap_or_default()
+            };
+            self.inner.sink.scan_event(
+                &h.id,
+                &ScanEvent::Reset {
+                    session_id: h.id.clone(),
+                    entries,
+                },
+            );
+        }
+        self.checkpoint_recent(&h.main.path);
+        {
+            let mut live = lock(&h.live);
+            live.state = state;
+            live.phase_label = match state {
+                ScanState::Done => "Scan complete".into(),
+                ScanState::Cancelled => "Scan stopped".into(),
+                _ => "Scan stopped by an error".into(),
+            };
+            if state == ScanState::Done {
+                live.bytes_done = live.bytes_total;
+            }
+            live.eta = None;
+            live.finished_ms = Some(now_ms());
+        }
+        self.emit_progress(h, true);
+        // A very short scan can finish before the UI subscribed: say it once more.
+        let me = self.clone();
+        let late = Arc::clone(h);
+        let _ = std::thread::Builder::new()
+            .name("bib-scan-final".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                if !late.closed.load(Ordering::Acquire) && lock(&late.live).state == state {
+                    me.emit_progress(&late, true);
+                }
+            });
+    }
+
+    /// Recomputes counters, the carved summary, history and the sector map from the
+    /// session database (deduplicated view) in bounded pages instead of buffering the
+    /// entire session in memory.
+    pub(super) fn refresh_from_db(&self, h: &ScanHandle) {
+        let creds = h.creds();
+        let meta = h
+            .main
+            .with_session(&self.inner, creds.as_ref(), |s| {
+                Ok((s.history_points()?, s.volume()?, s.scan_meta()?))
+            })
+            .ok();
+        {
+            let mut live = lock(&h.live);
+            if let Some((history, volume, meta)) = meta {
+                if !history.is_empty() {
+                    live.history = history;
+                }
+                if let Some(m) = &meta {
+                    live.bytes_total = m.target.len_bytes;
+                    live.vol = Some(VolumeCtx {
+                        fs: volume.as_ref().map_or(EngineFs::Raw, |v| v.kind),
+                        target_offset: m.target.offset_bytes,
+                    });
+                }
+                if let Some(v) = volume {
+                    live.fs = convert::fs_kind(v.kind);
+                }
+            }
+            live.reset_counts();
+        }
+        let _ = h.main.with_session(&self.inner, creds.as_ref(), |s| {
+            let mut after = 0i64;
+            loop {
+                let page = s.entries_after(after, 8000)?;
+                let Some(last) = page.last() else {
+                    break;
+                };
+                after = last.0.id;
+                let mut live = lock(&h.live);
+                for (e, d) in &page {
+                    if !convert::is_hidden_duplicate(e, d) {
+                        live.count(e, d);
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Pauses a running scan at its next checkpoint (it can be resumed).
+    pub fn pause_scan(&self, session_id: &str) -> BridgeResult<()> {
+        let h = self.handle(session_id)?;
+        {
+            let live = lock(&h.live);
+            if live.state != ScanState::Running {
+                return Err(BridgeError::InvalidInput("This scan isn't running.".into()));
+            }
+            if !h.cancel_requested.load(Ordering::Acquire) {
+                h.pause_requested.store(true, Ordering::Release);
+            }
+            lock(&h.stop).store(true, Ordering::Release);
+        }
+        self.inner.io_priority.wake_all();
+        Ok(())
+    }
+
+    /// Continues a paused scan where it stopped.
+    pub fn resume_scan(&self, session_id: &str) -> BridgeResult<()> {
+        let h = self.handle(session_id)?;
+        // Claim the scan atomically (Paused -> Running under the `live` lock), so a
+        // double click or two windows can never start two workers on one session. The
+        // fresh stop flag is installed before the claim is visible, so a Cancel that
+        // sees `Running` always reaches the new worker.
+        {
+            let mut live = lock(&h.live);
+            if live.state != ScanState::Paused {
+                return Err(BridgeError::InvalidInput("This scan isn't paused.".into()));
+            }
+            *lock(&h.stop) = Arc::new(AtomicBool::new(false));
+            h.pause_requested.store(false, Ordering::Relaxed);
+            h.cancel_requested.store(false, Ordering::Relaxed);
+            live.state = ScanState::Running;
+        }
+        // The previous worker already reported `Paused`; let it finish its last event.
+        let previous = lock(&h.worker).take();
+        if let Some(t) = previous {
+            let _ = t.join();
+        }
+        let unclaim = |err: BridgeError| {
+            let mut live = lock(&h.live);
+            live.state = if h.cancel_requested.load(Ordering::Relaxed) {
+                live.finished_ms = Some(now_ms());
+                ScanState::Cancelled
+            } else {
+                ScanState::Paused
+            };
+            drop(live);
+            self.emit_progress(&h, true);
+            Err(err)
+        };
+        if !self.source_available(&h.source_path) {
+            return unclaim(BridgeError::NotFound(
+                if virtual_dev::is_virtual_path(&h.source_path) {
+                    "This drive isn't available: unlock the volume, assemble the array or \
+                     connect the drive again to continue."
+                        .to_string()
+                } else {
+                    format!(
+                        "{} isn't available. Connect the drive or put the disk image back to \
+                         continue.",
+                        h.source_path.display()
+                    )
+                },
+            ));
+        }
+        // Spawn only while the session is still open (holding the sessions lock, so a
+        // concurrent `close_session` either sees the new worker's stop flag or runs
+        // first and leaves nothing to resume).
+        let sessions = lock(&self.inner.sessions);
+        if !sessions
+            .get(session_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &h))
+        {
+            drop(sessions);
+            return unclaim(BridgeError::NotFound("That scan is no longer open.".into()));
+        }
+        let spawned = self.spawn_worker(&h);
+        drop(sessions);
+        match spawned {
+            Ok(()) => Ok(()),
+            Err(e) => unclaim(e),
+        }
+    }
+
+    /// Stops a scan for good; what it found stays browsable.
+    pub fn cancel_scan(&self, session_id: &str) -> BridgeResult<()> {
+        let h = self.handle(session_id)?;
+        let transitioned_from_paused = {
+            let mut live = lock(&h.live);
+            match live.state {
+                ScanState::Running => {
+                    h.cancel_requested.store(true, Ordering::Release);
+                    h.pause_requested.store(false, Ordering::Release);
+                    lock(&h.stop).store(true, Ordering::Release);
+                    false
+                }
+                ScanState::Paused => {
+                    h.cancel_requested.store(true, Ordering::Release);
+                    h.pause_requested.store(false, Ordering::Release);
+                    live.state = ScanState::Cancelled;
+                    live.finished_ms = Some(now_ms());
+                    true
+                }
+                _ => false,
+            }
+        };
+        if transitioned_from_paused {
+            self.checkpoint_recent(&h.main.path);
+            self.emit_progress(&h, true);
+        } else {
+            self.inner.io_priority.wake_all();
+        }
+        Ok(())
+    }
+
+    /// Blocks until the scan leaves the running state (or `timeout`); for tests and
+    /// the CLI-style callers.
+    pub fn wait_for_scan(
+        &self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> BridgeResult<crate::models::ScanSession> {
+        let h = self.handle(session_id)?;
+        let start = Instant::now();
+        loop {
+            // Finalizing happens while the state is still `running`; also wait for the worker
+            // thread to finish emitting its terminal progress event before returning.
+            let state_done = lock(&h.live).state != ScanState::Running;
+            let worker_done = lock(&h.worker)
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished);
+            if (state_done && worker_done) || start.elapsed() > timeout {
+                return Ok(h.snapshot());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The current state of a scan.
+    pub fn session(&self, session_id: &str) -> BridgeResult<crate::models::ScanSession> {
+        Ok(self.handle(session_id)?.snapshot())
+    }
+
+    /// Writes a standalone copy of the scan to `path` (a `.bibscan` file).
+    pub fn save_session(&self, session_id: &str, path: &str) -> BridgeResult<()> {
+        let dest = absolute(path)?;
+        let h = self.handle(session_id)?;
+        let same = std::fs::canonicalize(&dest)
+            .ok()
+            .zip(std::fs::canonicalize(&h.main.path).ok())
+            .is_some_and(|(a, b)| a == b);
+        if !same {
+            if dest.exists() && !EngineSession::is_session_file(&dest) {
+                return Err(BridgeError::InvalidInput(format!(
+                    "“{}” already exists and isn't a BringItBack scan; choose another name.",
+                    display_name(&dest)
+                )));
+            }
+            // Write VACUUM INTO to a unique same-directory temp file and rename atomically
+            // so concurrent saves never race `remove_file` or leave a truncated file, and
+            // run on a dedicated connection so `get_entries_page`/`stream_info` stay fast.
+            let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed);
+            let mut tmp = dest.as_os_str().to_owned();
+            tmp.push(format!(".tmp-{}-{seq}", std::process::id()));
+            let tmp = PathBuf::from(tmp);
+            let copied = (|| -> BridgeResult<()> {
+                let s = EngineSession::open(&h.main.path)?;
+                s.save_copy(&tmp)?;
+                std::fs::rename(&tmp, &dest)?;
+                Ok(())
+            })();
+            if copied.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            copied?;
+        }
+        lock(&h.live).saved_path = Some(dest.to_string_lossy().into_owned());
+        self.checkpoint_recent(&h.main.path);
+        if !same {
+            self.checkpoint_recent(&dest);
+        }
+        self.emit_progress(&h, true);
+        Ok(())
+    }
+
+    /// Reopens a saved `.bibscan` session. Its disk image is reopened too when it still
+    /// exists, so previews and recovery work; a paused or interrupted scan can resume.
+    pub fn load_session(&self, path: &str) -> BridgeResult<crate::models::ScanSession> {
+        let p = absolute(path)?;
+        if !EngineSession::is_session_file(&p) {
+            return Err(BridgeError::InvalidInput(format!(
+                "“{}” isn't a BringItBack scan.",
+                display_name(&p)
+            )));
+        }
+        let canonical = std::fs::canonicalize(&p)?;
+        if let Some(h) = lock(&self.inner.sessions)
+            .values()
+            .find(|h| std::fs::canonicalize(&h.main.path).ok().as_ref() == Some(&canonical))
+        {
+            return Ok(h.snapshot());
+        }
+        let (meta, volume) = {
+            let s = EngineSession::open(&canonical)?;
+            let meta = s.scan_meta()?.ok_or_else(|| {
+                BridgeError::InvalidInput("This scan file doesn't contain a scan yet.".into())
+            })?;
+            (meta, s.volume()?)
+        };
+        let source_path = PathBuf::from(&meta.source_path);
+        let virtual_ids = virtual_dev::is_virtual_path(&source_path)
+            .then(|| self.ids_for_source_path(&meta.source_path))
+            .flatten();
+        let device_id = if let Some((d, _)) = &virtual_ids {
+            d.clone()
+        } else if is_image_path(&source_path) {
+            self.register_image(&source_path)
+                .map(|d| d.id)
+                .unwrap_or_else(|_| format!("missing:{}", meta.source_path))
+        } else {
+            self.physical_cached()
+                .iter()
+                .find(|d| d.path == meta.source_path)
+                .map(|d| d.id.clone())
+                .unwrap_or_else(|| format!("missing:{}", meta.source_path))
+        };
+        let pid = match &virtual_ids {
+            Some((_, Some(p))) => p.clone(),
+            _ => partition_id(&device_id, meta.target.partition),
+        };
+        let device = self.device_info_cached(&device_id);
+        let partition = device
+            .as_ref()
+            .and_then(|d| d.partitions.iter().find(|p| p.id == pid).cloned());
+        let device_name = device
+            .as_ref()
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| display_name(&source_path));
+        let state = match meta.status {
+            ScanStatus::Completed => ScanState::Done,
+            ScanStatus::Failed => ScanState::Failed,
+            ScanStatus::Cancelled | ScanStatus::Running => ScanState::Paused,
+        };
+        let fs = volume
+            .as_ref()
+            .map_or(FilesystemKind::Unknown, |v| convert::fs_kind(v.kind));
+        let mut live = Live::new(fs, meta.target.len_bytes);
+        live.state = state;
+        live.phase = if state == ScanState::Done {
+            PhaseKey::Finalizing
+        } else {
+            PhaseKey::Mount
+        };
+        live.phase_label = match state {
+            ScanState::Done => "Scan complete".into(),
+            ScanState::Paused => "Paused — resume to continue".into(),
+            _ => "Scan stopped by an error".into(),
+        };
+        live.started_ms = meta.started_at;
+        live.finished_ms = meta.finished_at;
+        live.saved_path = Some(canonical.to_string_lossy().into_owned());
+        live.bytes_done = if state == ScanState::Done {
+            meta.target.len_bytes
+        } else {
+            meta.carve_checkpoint
+        };
+        let id = self.next_id("scan");
+        let h = Arc::new(ScanHandle {
+            id: id.clone(),
+            device_id,
+            partition_id: if matches!(&virtual_ids, Some((_, Some(_)))) {
+                Some(pid.clone())
+            } else {
+                meta.target.partition.map(|_| pid.clone())
+            },
+            source_path,
+            target: match meta.target.partition {
+                Some(n) => TargetChoice::Partition(n),
+                None => TargetChoice::WholeDevice,
+            },
+            source_label: match &partition {
+                Some(p) => format!("{} on {device_name}", p.name),
+                None => device_name,
+            },
+            mode: match meta.mode {
+                bib_engine::ScanMode::FastOnly => ScanMode::Quick,
+                _ => ScanMode::Deep,
+            },
+            engine_mode: meta.mode,
+            creds: Mutex::new(lock(&self.inner.unlocked).get(&pid).cloned()),
+            main: Arc::new(View::new(None, canonical)),
+            views: Mutex::new(BTreeMap::new()),
+            active: Mutex::new(None),
+            stop: Mutex::new(Arc::new(AtomicBool::new(false))),
+            pause_requested: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            live: Mutex::new(live),
+            worker: Mutex::new(None),
+        });
+        self.refresh_from_db(&h);
+        lock(&self.inner.sessions).insert(id, Arc::clone(&h));
+        self.checkpoint_recent(&h.main.path);
+        Ok(h.snapshot())
+    }
+}
