@@ -24,7 +24,16 @@ required-features = ["desktop"]
 # its tests run on machines without webkit2gtk:
 #   cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --no-default-features
 default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-opener"]
+# The updater and process plugins (signed in-app updates + relaunch) are part of the shell
+# too, so headless `--no-default-features` builds never pull in their HTTP/TLS stack.
+desktop = [
+    "dep:tauri",
+    "dep:tauri-build",
+    "dep:tauri-plugin-dialog",
+    "dep:tauri-plugin-opener",
+    "dep:tauri-plugin-process",
+    "dep:tauri-plugin-updater",
+]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [], optional = true }
@@ -33,6 +42,8 @@ tauri-build = { version = "2", features = [], optional = true }
 tauri = { version = "2", features = [], optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 tauri-plugin-opener = { version = "2", optional = true }
+tauri-plugin-process = { version = "2", optional = true }
+tauri-plugin-updater = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
