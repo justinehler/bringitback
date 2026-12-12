@@ -187,13 +187,10 @@ function ResultView({ p }: { p: BackupDiffProgress }) {
           {t("backupDiff.allBackedUpBody", { count: p.alreadyInBackup })}
         </Callout>
       ) : (
-        <div className="flex items-baseline gap-2 rounded-[9px] border border-partial/25 bg-partial-soft px-3.5 py-2.5">
-          <span className="tnum font-mono text-[20px] font-semibold text-fg">{formatCount(missing)}</span>
-          <span className="min-w-0 text-[12.5px] text-fg">
-            {t("backupDiff.missingHeadline", { count: missing })}
-            <span className="ms-1.5 font-mono text-[11.5px] text-muted" dir="ltr">
-              {formatBytes(p.missingBytes)}
-            </span>
+        <div className="flex flex-wrap items-baseline justify-between gap-2 rounded-[9px] border border-partial/25 bg-partial-soft px-3.5 py-2.5">
+          <span className="tnum text-[14px] font-semibold text-fg">{t("backupDiff.missingHeadline", { count: missing })}</span>
+          <span className="tnum font-mono text-[12px] text-muted" dir="ltr">
+            {formatBytes(p.missingBytes)}
           </span>
         </div>
       )}

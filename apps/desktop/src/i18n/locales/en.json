@@ -191,12 +191,12 @@
     "justNow": "just now",
     "yesterday": "yesterday",
     "degradedPool": "Degraded",
-    "degradedPoolTooltip": "A member of this pool is missing. Files are rebuilt from redundancy where possible.",
+    "degradedPoolTooltip": "A member disk is missing. Readable copies and metadata on attached disks can still be scanned.",
     "moreImageOptions": "More ways to open a disk image",
     "openImageFile": "Disk image file…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx and more",
     "openSparseBundle": "Sparse bundle folder…",
-    "openSparseBundleDesc": "An Apple .sparsebundle copied to this computer"
+    "openSparseBundleDesc": "Apple .sparsebundle folder (e.g. Time Machine)"
   },
   "sidebar": {
     "files": "Files",
@@ -522,7 +522,7 @@
     "restartsAfterInstall": "BringItBack restarts after installing.",
     "installFailed": "The update couldn't be installed: {{message}}",
     "recoveryReport": "Recovery report",
-    "recoveryReportDesc": "An HTML summary of this scan: drive health and what can be recovered."
+    "recoveryReportDesc": "Save a self-contained HTML summary of this scan."
   },
   "recovery": {
     "complete": "Recovery complete",
@@ -597,13 +597,13 @@
     "summaryPartial": "{{count}} partial",
     "summaryRepaired": "{{count}} repaired",
     "summaryFailed": "{{count}} failed",
-    "resume": "Resume previous export (skip already-verified files)",
-    "resumeDesc": "Use the same folder as before. Files that were already written and checked are left as they are.",
-    "resumedProgress_one": "{{count}} file already done in a previous export",
-    "resumedProgress_other": "{{count}} files already done in a previous export",
-    "resumedSummary_one": "{{count}} file was already recovered earlier and skipped.",
-    "resumedSummary_other": "{{count}} files were already recovered earlier and skipped.",
-    "summaryResumed": "{{count}} already done"
+    "resume": "Resume previous export",
+    "resumeDesc": "Skip files in the destination folder that were already recovered and verified.",
+    "resumedProgress_one": "{{count}} file already verified, skipped",
+    "resumedProgress_other": "{{count}} files already verified, skipped",
+    "resumedSummary_one": "{{count}} file was already verified and skipped.",
+    "resumedSummary_other": "{{count}} files were already verified and skipped.",
+    "summaryResumed": "{{count}} resumed"
   },
   "permission": {
     "title": "Full Disk Access required",
@@ -885,7 +885,7 @@
     "kindZfsPoolAbout": "A ZFS storage pool built from one or more vdevs.",
     "zfsPoolNote": "Datasets appear as volumes. Encrypted datasets ask for their passphrase or raw key before scanning.",
     "btrfsPoolNote": "Every device is needed unless the data is mirrored (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Missing data is rebuilt from the remaining copies or parity where possible."
+    "poolDegradedNote": "Some pool members are missing; readable data on attached disks can still be scanned."
   },
   "rawSearch": {
     "title": "Raw search",
@@ -982,7 +982,7 @@
     "hide": "Hide the timeline",
     "byModified": "by date modified",
     "byDeleted": "by date deleted",
-    "hint": "Click or drag across the bars to pick a range",
+    "hint": "Click or drag to filter by date",
     "clear": "Clear range",
     "clearRangeTooltip": "Show files from any date",
     "since": "Since {{date}}",
@@ -992,7 +992,7 @@
     "empty": "No dated files in this list",
     "undated_one": "{{count}} without a date",
     "undated_other": "{{count}} without a date",
-    "undatedTooltip": "Files with no usable date aren't on the timeline and are hidden while a range is set."
+    "undatedTooltip": "Files without a date are hidden while a date range is active."
   },
   "archivePreview": {
     "items_one": "{{count}} item",
@@ -1028,7 +1028,7 @@
   },
   "backupDiff": {
     "title": "Compare with a backup",
-    "intro": "Find the files in this scan that aren't in a backup yet, so you only recover what's missing.",
+    "intro": "Compare this scan against a backup folder so you only recover what's missing.",
     "backupFolder": "Backup folder",
     "chooseFolder": "Choose folder…",
     "changeFolder": "Change…",
@@ -1046,8 +1046,8 @@
     "backupFilesIndexed_other": "{{count}} backup files indexed",
     "filesCompared": "{{done}} / {{total}} files compared",
     "bytesHashed": "{{size}} read",
-    "missingHeadline_one": "file isn't in the backup",
-    "missingHeadline_other": "files aren't in the backup",
+    "missingHeadline_one": "{{count}} file missing from backup",
+    "missingHeadline_other": "{{count}} files missing from backup",
     "onlyInScan": "Not in backup",
     "onlyInScanHint": "No file of the same size exists in the backup.",
     "changed": "Different content",
@@ -1055,8 +1055,8 @@
     "alreadyBackedUp": "Already backed up",
     "alreadyBackedUpHint": "An identical copy is already in the backup.",
     "allBackedUp": "Everything is already backed up",
-    "allBackedUpBody_one": "The backup has an identical copy of the {{count}} file compared.",
-    "allBackedUpBody_other": "The backup has identical copies of all {{count}} files compared.",
+    "allBackedUpBody_one": "The backup already has a matching copy of this file.",
+    "allBackedUpBody_other": "The backup already has matching copies of all {{count}} compared files.",
     "unreadable_one": "{{count}} file couldn't be read from the scan and is counted as missing.",
     "unreadable_other": "{{count}} files couldn't be read from the scan and are counted as missing.",
     "walkTruncated": "The backup has more files than could be indexed, so some files may be listed as missing when they aren't.",
@@ -1077,18 +1077,18 @@
     "mountAt": "Mount at",
     "chooseFolder": "Choose empty folder…",
     "changeFolder": "Change…",
-    "clearFolder": "Don't use this folder",
+    "clearFolder": "Clear folder",
     "pickTitle": "Choose an empty folder to mount the scan in",
     "folderHint": "The folder must be empty.",
-    "noFolderHint": "Without a folder, you'll get a command to mount it yourself.",
-    "allowOther": "Let other users on this computer read it",
-    "allowOtherDesc": "Off: only your account can open the mounted files.",
+    "noFolderHint": "Leave blank to start the server and get a mount command.",
+    "allowOther": "Allow other local users",
+    "allowOtherDesc": "When off, only your account can read mounted files.",
     "mountReadOnly": "Mount read-only",
     "statusMounted": "Mounted",
     "statusServing": "Ready to mount",
     "readOnly": "Read-only",
     "port": "Port {{port}}",
-    "manualCommand": "Mount it yourself",
+    "manualCommand": "Mount command",
     "manualHint": "Run this in a terminal. It may ask for your password.",
     "openFolder": "Open folder",
     "unmount": "Unmount",
