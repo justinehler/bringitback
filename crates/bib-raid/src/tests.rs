@@ -797,6 +797,73 @@ fn md_v10_raid10_and_v090_raid1() {
     assert_eq!(read_all(&**a.device.as_ref().unwrap()), data);
 }
 
+#[test]
+fn md_stale_members_force_added_freshest_first() {
+    let chunk = 16 * KIB;
+    let logical = pattern(4 * 2 * chunk, 35);
+    let m = encode_parity(5, 2, 3, chunk, &logical);
+    let uuid = [0x77; 16];
+    let member = |role: usize, data: &[u8], events| {
+        mem(md_member_v12(
+            uuid,
+            5,
+            2,
+            chunk as u64,
+            3,
+            role as u16,
+            data,
+            events,
+        ))
+    };
+    // Role 0 current; roles 1 and 2 both stale, role 2 fresher (and the true data),
+    // role 1 older garbage. Only one stale member may be forced in: the freshest.
+    let devs = vec![
+        member(0, &m[0], 100),
+        member(1, &vec![0xEE; m[1].len()], 40),
+        member(2, &m[2], 90),
+    ];
+    let a = &md::assemble_md(&devs)[0];
+    assert!(
+        a.warnings
+            .iter()
+            .any(|w| w.contains("using stale member for role 2")),
+        "{:?}",
+        a.warnings
+    );
+    assert_eq!(a.missing, vec![1]);
+    assert_eq!(read_all(&**a.device.as_ref().unwrap()), logical);
+}
+
+#[test]
+fn md_v090_linear_stops_before_superblock() {
+    let uuid = [0x0A; 16];
+    let chunk = 64 * KIB;
+    // Member lengths not multiples of the chunk past the superblock area.
+    let lens = [512 * KIB + 100 * KIB, 384 * KIB + 70 * KIB];
+    let mut devs: Vec<Arc<dyn BlockDevice>> = Vec::new();
+    let mut expect = Vec::new();
+    for (i, &len) in lens.iter().enumerate() {
+        let mut d = pattern(len, 36 + i as u64);
+        let off = md::v090_offset(len as u64).unwrap() as usize;
+        d[off..off + 4096].copy_from_slice(&md::build_v090(
+            uuid,
+            -1,
+            0,
+            chunk as u32,
+            2,
+            i as u32,
+            (len / 1024) as u32, // whole device: must not be trusted for linear
+        ));
+        let used = off / chunk * chunk;
+        expect.extend_from_slice(&d[..used]);
+        devs.push(mem(d));
+    }
+    let a = &md::assemble_md(&devs)[0];
+    let dev = a.device.as_ref().unwrap();
+    assert_eq!(dev.len(), expect.len() as u64);
+    assert_eq!(read_all(&**dev), expect);
+}
+
 // ------------------------------------------------------------------------ LVM
 
 fn dashed(u: &str) -> String {
@@ -1180,6 +1247,17 @@ fn apple_member(
     chunk: u64,
     data: &[u8],
 ) -> Vec<u8> {
+    apple_member_seq(level, idx, uuids, chunk, data, 3)
+}
+
+fn apple_member_seq(
+    level: AppleRaidLevel,
+    idx: usize,
+    uuids: &[String],
+    chunk: u64,
+    data: &[u8],
+    sequence: u64,
+) -> Vec<u8> {
     let info = AppleRaidMember {
         set_uuid: "8E6C2A4B-1111-2222-3333-444455556666".into(),
         member_uuid: uuids[idx].clone(),
@@ -1188,7 +1266,7 @@ fn apple_member(
         chunk_size: chunk,
         chunk_count: data.len() as u64 / chunk,
         members: uuids.to_vec(),
-        sequence: 3,
+        sequence,
         header_offset: 0,
     };
     let mut d = data.to_vec();
@@ -1196,6 +1274,44 @@ fn apple_member(
     let off = apple::apple_raid_header_offset(d.len() as u64).unwrap() as usize;
     d[off..off + 4096].copy_from_slice(&apple::build_apple_raid_header(&info));
     d
+}
+
+#[test]
+fn apple_raid_stale_mirror_member_read_last() {
+    let uuids: Vec<String> = (0..2)
+        .map(|i| format!("0000000{i}-AAAA-BBBB-CCCC-DDDDEEEEFFFF"))
+        .collect();
+    let chunk = 32 * KIB as u64;
+    let data = pattern(256 * KIB, 55);
+    let devs = vec![
+        mem(apple_member_seq(
+            AppleRaidLevel::Mirror,
+            0,
+            &uuids,
+            chunk,
+            &vec![0xEE; data.len()],
+            4,
+        )),
+        mem(apple_member_seq(
+            AppleRaidLevel::Mirror,
+            1,
+            &uuids,
+            chunk,
+            &data,
+            9,
+        )),
+    ];
+    let s = &apple::assemble_apple_raid(&devs)[0];
+    assert_eq!(s.info.sequence, 9);
+    assert!(s.missing.is_empty());
+    assert!(
+        s.warnings
+            .iter()
+            .any(|w| w.contains(&uuids[0]) && w.contains("stale")),
+        "{:?}",
+        s.warnings
+    );
+    assert_eq!(read_all(&**s.device.as_ref().unwrap()), data);
 }
 
 #[test]
@@ -1391,9 +1507,10 @@ fn build_ldm() -> Ldm {
     let mirrored = pattern(1024 * 512, 73);
     disks[0][at(4096)..at(5120)].copy_from_slice(&mirrored);
     disks[2][at(4096)..at(5120)].copy_from_slice(&mirrored);
-    // Volume 4: RAID-5 (left-asymmetric) over 3 disks.
+    // Volume 4: RAID-5 over 3 disks. Windows rotates parity left-symmetric (md
+    // layout 2, libldm's `raid5_ls`).
     let raid5 = pattern(2 * 2048 * 512, 74);
-    let m = encode_parity(5, 0, 3, chunk, &raid5);
+    let m = encode_parity(5, 2, 3, chunk, &raid5);
     for (i, col) in m.iter().enumerate() {
         disks[i][at(6144)..at(6144) + col.len()].copy_from_slice(col);
     }
@@ -1489,6 +1606,131 @@ fn ldm_spanned_striped_mirrored_raid5() {
     );
     assert!(vol("Volume2").device.is_err());
     assert_eq!(crate::assemble_all(&devs).len(), 4);
+}
+
+#[test]
+fn ldm_raid5_is_left_symmetric() {
+    // Hand-checked md left-symmetric rotation for 3 disks: stripe 0 = D0 D1 P,
+    // stripe 1 = D3 P D2, stripe 2 = P D4 D5 (data continues after the parity disk).
+    assert_eq!(md_row(5, 2, 3, 0), (2, None, vec![0, 1]));
+    assert_eq!(md_row(5, 2, 3, 1), (1, None, vec![2, 0]));
+    assert_eq!(md_row(5, 2, 3, 2), (0, None, vec![1, 2]));
+    let l = build_ldm();
+    let devs: Vec<Arc<dyn BlockDevice>> = l.disks.iter().cloned().map(mem).collect();
+    let read5 = |layout| {
+        let g = &ldm::assemble_ldm_with(&devs, layout)[0];
+        let v = g.volumes.iter().find(|v| v.name == "Volume4").unwrap();
+        read_all(&**v.device.as_ref().unwrap())
+    };
+    assert_eq!(read5(ParityLayout::LeftSymmetric), l.raid5);
+    assert_ne!(read5(ParityLayout::LeftAsymmetric), l.raid5);
+    // Degraded reads reconstruct with the same rotation.
+    for gone in 0..3 {
+        let devs: Vec<Arc<dyn BlockDevice>> = devs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != gone)
+            .map(|(_, d)| d.clone())
+            .collect();
+        let g = &ldm::assemble_ldm(&devs)[0];
+        let v = g.volumes.iter().find(|v| v.name == "Volume4").unwrap();
+        assert_eq!(
+            read_all(&**v.device.as_ref().unwrap()),
+            l.raid5,
+            "disk {gone} gone"
+        );
+    }
+}
+
+#[test]
+fn ldm_privhead_from_gpt_metadata_partition() {
+    let size = 8 * MIB;
+    let mut d = vec![0u8; size];
+    // Build an LDM disk, then move its PRIVHEAD from sector 6 to the last LBA of a
+    // GPT LDM metadata partition far from the end of the disk (out of reach of the
+    // disk-end scan).
+    let ls = 2048u64;
+    let cs = (size / 512) as u64 - 2048;
+    lg::write_ldm(&mut d, G1, GROUP, ls, cs, &[lg::disk(1, "Disk1", G1)]);
+    let ph = d[6 * 512..7 * 512].to_vec();
+    d[6 * 512..7 * 512].fill(0);
+    let tail_start = size - 2 * MIB;
+    d[tail_start..].fill(0);
+    let meta_last = 2047usize;
+    d[meta_last * 512..(meta_last + 1) * 512].copy_from_slice(&ph);
+    let h = 512;
+    d[h..h + 8].copy_from_slice(b"EFI PART");
+    d[h + 72..h + 80].copy_from_slice(&2u64.to_le_bytes());
+    d[h + 80..h + 84].copy_from_slice(&128u32.to_le_bytes());
+    d[h + 84..h + 88].copy_from_slice(&128u32.to_le_bytes());
+    let e = 2 * 512 + 128; // second entry
+    d[e..e + 16].copy_from_slice(&ldm::GPT_LDM_METADATA_TYPE);
+    d[e + 32..e + 40].copy_from_slice(&34u64.to_le_bytes());
+    d[e + 40..e + 48].copy_from_slice(&(meta_last as u64).to_le_bytes());
+    let dev = mem(d);
+    let got = ldm::read_privhead(&*dev).unwrap();
+    assert_eq!(got.disk_guid, G1);
+    assert_eq!(got.logical_disk_start, ls);
+}
+
+#[test]
+fn ldm_oversized_fragment_counts_are_ignored() {
+    let l = build_ldm();
+    let mut d = l.disks[0].clone();
+    // Overwrite the first VBLK slots with fragments claiming 65535 parts each, in
+    // distinct groups: they must be dropped, not allocated.
+    let cs = 8 * MIB / 512 - 2048;
+    let vmdb = (cs + ldm::OFF_VMDB as usize) * 512;
+    let last_seq = u32::from_be_bytes(d[vmdb + 4..vmdb + 8].try_into().unwrap()) as usize;
+    // Grow the region with bogus VBLKs after the real ones.
+    let extra = 64usize;
+    d[vmdb + 4..vmdb + 8].copy_from_slice(&((last_seq + extra) as u32).to_be_bytes());
+    for k in 0..extra {
+        let o = vmdb + (last_seq + k) * 128;
+        d[o..o + 4].copy_from_slice(ldm::VBLK_MAGIC);
+        d[o + 8..o + 12].copy_from_slice(&(0x1000 + k as u32).to_be_bytes());
+        d[o + 0x0C..o + 0x0E].copy_from_slice(&0u16.to_be_bytes());
+        d[o + 0x0E..o + 0x10].copy_from_slice(&u16::MAX.to_be_bytes());
+    }
+    let devs: Vec<Arc<dyn BlockDevice>> =
+        vec![mem(d), mem(l.disks[1].clone()), mem(l.disks[2].clone())];
+    let g = &ldm::assemble_ldm(&devs)[0];
+    let v = g.volumes.iter().find(|v| v.name == "Volume4").unwrap();
+    assert_eq!(read_all(&**v.device.as_ref().unwrap()), l.raid5);
+}
+
+#[test]
+fn ldm_stale_mirror_component_is_read_last() {
+    let size = 4 * MIB;
+    let ls = 2048u64;
+    let cs = (size / 512) as u64 - 2048;
+    let at = |s: u64| ((ls + s) * 512) as usize;
+    let data = pattern(256 * 512, 75);
+    let mut disks = vec![vec![0u8; size]; 2];
+    disks[0][at(0)..at(256)].fill(0xEE); // stale copy listed first
+    disks[1][at(0)..at(256)].copy_from_slice(&data);
+    let recs = vec![
+        lg::disk(1, "Disk1", G1),
+        lg::disk(2, "Disk2", G2),
+        lg::volume(10, "Volume1", "gen", 2, 256),
+        lg::component_with_state(11, 10, 2, 1, 0, 0, "STALE"),
+        lg::component(12, 10, 2, 1, 0, 0),
+        lg::partition(13, 0, 0, 256, 11, 1, None),
+        lg::partition(14, 0, 0, 256, 12, 2, None),
+    ];
+    for (d, g) in disks.iter_mut().zip([G1, G2]) {
+        lg::write_ldm(d, g, GROUP, ls, cs, &recs);
+    }
+    let devs: Vec<Arc<dyn BlockDevice>> = disks.into_iter().map(mem).collect();
+    let g = &ldm::assemble_ldm(&devs)[0];
+    let v = &g.volumes[0];
+    assert_eq!(v.kind, LdmVolumeKind::Mirrored);
+    assert_eq!(read_all(&**v.device.as_ref().unwrap()), data);
+    assert!(
+        g.warnings.iter().any(|w| w.contains("STALE")),
+        "{:?}",
+        g.warnings
+    );
 }
 
 // ------------------------------------------------------------- Storage Spaces

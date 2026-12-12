@@ -93,23 +93,31 @@ pub fn type_hint_for_apm_type(t: &str) -> PartitionTypeHint {
 pub struct Apm {
     /// Block size of the map (from the driver descriptor, default 512).
     pub block_size: u32,
-    /// `true` when a valid `ER` driver descriptor was found in block 0.
+    /// `true` when a valid `ER` driver descriptor (signature and a 512 / 1024 / 2048 /
+    /// 4096-byte block size) was found in block 0.
     pub has_driver_descriptor: bool,
     /// Every map entry, including bookkeeping entries.
     pub entries: Vec<ApmEntry>,
 }
 
 /// Reads the Apple Partition Map of `dev`. Returns `Ok(None)` if there is none.
+///
+/// With a valid `ER` driver descriptor in block 0 the map is read leniently (a damaged
+/// map still yields what survives). Without one, two `PM` bytes at offset 512 are not
+/// enough (they would shadow a real MBR): the first entry must be the
+/// `Apple_partition_map` entry, its entry count must be plausible and every entry must
+/// be present and lie inside the device.
 pub fn read_apm(dev: &dyn BlockDevice) -> Result<Option<Apm>> {
     if dev.len() < 1024 {
         return Ok(None);
     }
     let mut block0 = [0u8; 512];
     dev.read_exact_at(0, &mut block0)?;
-    let ddr = u16_be(&block0, 0, "APM driver descriptor")? == APM_DDR_SIGNATURE;
     let declared = u32::from(u16_be(&block0, 2, "APM driver descriptor")?);
+    let ddr = u16_be(&block0, 0, "APM driver descriptor")? == APM_DDR_SIGNATURE
+        && matches!(declared, 512 | 1024 | 2048 | 4096);
     let mut strides = Vec::new();
-    if ddr && matches!(declared, 512 | 1024 | 2048 | 4096) {
+    if ddr {
         strides.push(declared);
     }
     if !strides.contains(&512) {
@@ -145,9 +153,27 @@ fn read_map(dev: &dyn BlockDevice, block_size: u32, ddr: bool) -> Result<Option<
             None => break,
         }
     }
+    if !ddr && !plausible_without_ddr(&entries, dev.len() / bs) {
+        return Ok(None);
+    }
     Ok(Some(Apm {
         block_size,
         has_driver_descriptor: ddr,
         entries,
     }))
+}
+
+/// Structural checks for a map with no driver descriptor to vouch for it.
+fn plausible_without_ddr(entries: &[ApmEntry], dev_blocks: u64) -> bool {
+    let Some(first) = entries.first() else {
+        return false;
+    };
+    first.partition_type == "Apple_partition_map"
+        && (1..=MAX_APM_ENTRIES).contains(&first.map_entries)
+        && entries.len() as u64 == u64::from(first.map_entries)
+        && entries.iter().all(|e| {
+            e.map_entries == first.map_entries
+                && e.start_block > 0
+                && u64::from(e.start_block) + u64::from(e.block_count) <= dev_blocks
+        })
 }

@@ -141,6 +141,8 @@ pub struct AppleRaidSet {
     pub info: AppleRaidMember,
     /// Member UUIDs that were not found.
     pub missing: Vec<String>,
+    /// Non-fatal problems (stale members, ...).
+    pub warnings: Vec<String>,
     /// The readable set, or why it could not be assembled.
     pub device: std::result::Result<Arc<dyn BlockDevice>, String>,
 }
@@ -170,9 +172,17 @@ pub fn assemble_apple_raid(devs: &[Arc<dyn BlockDevice>]) -> Vec<AppleRaidSet> {
         } else {
             info.members.clone()
         };
-        let slots: Vec<Option<(AppleRaidMember, Arc<dyn BlockDevice>)>> = order
+        // Several headers may claim one member UUID (a re-added disk, an old clone):
+        // take the freshest.
+        let mut slots: Vec<Option<(AppleRaidMember, Arc<dyn BlockDevice>)>> = order
             .iter()
-            .map(|u| group.iter().find(|(m, _)| &m.member_uuid == u).cloned())
+            .map(|u| {
+                group
+                    .iter()
+                    .filter(|(m, _)| &m.member_uuid == u)
+                    .max_by_key(|(m, _)| m.sequence)
+                    .cloned()
+            })
             .collect();
         let missing: Vec<String> = order
             .iter()
@@ -180,10 +190,33 @@ pub fn assemble_apple_raid(devs: &[Arc<dyn BlockDevice>]) -> Vec<AppleRaidSet> {
             .filter(|(_, s)| s.is_none())
             .map(|(u, _)| u.clone())
             .collect();
+        let mut warnings = Vec::new();
+        for (m, _) in slots.iter().flatten() {
+            if m.sequence < info.sequence {
+                warnings.push(if info.level == AppleRaidLevel::Mirror {
+                    format!(
+                        "member {} is stale (sequence {} < {}): read only when no current \
+                         mirror copy can serve the data",
+                        m.member_uuid, m.sequence, info.sequence
+                    )
+                } else {
+                    format!(
+                        "member {} is stale (sequence {} < {}): its data may be out of date",
+                        m.member_uuid, m.sequence, info.sequence
+                    )
+                });
+            }
+        }
+        if info.level == AppleRaidLevel::Mirror {
+            // Every mirror member holds a full copy and the engine reads them in slot
+            // order: freshest first, missing slots last.
+            slots.sort_by_key(|s| std::cmp::Reverse(s.as_ref().map(|(m, _)| m.sequence)));
+        }
         let device = build_apple_set(&info, slots).map_err(|e| e.to_string());
         out.push(AppleRaidSet {
             info,
             missing,
+            warnings,
             device,
         });
     }

@@ -436,6 +436,36 @@ fn read_table_at(dev: &dyn BlockDevice, sector_size: u32, lba: u64) -> Result<Op
     }))
 }
 
+/// The CRC-valid primary header at LBA 1, even when its entry array is unreadable.
+fn primary_header(dev: &dyn BlockDevice, sector_size: u32) -> Option<GptHeader> {
+    let ss = u64::from(sector_size);
+    if ss.saturating_mul(2) > dev.len() {
+        return None;
+    }
+    let mut sector = vec![0u8; sector_size as usize];
+    dev.read_exact_at(ss, &mut sector).ok()?;
+    let h = GptHeader::parse(&sector).ok()?;
+    (h.header_crc_valid && h.my_lba == 1).then_some(h)
+}
+
+/// LBAs (for `sector_size`-byte sectors) where the backup GPT header may sit: the
+/// primary header's `alternate_lba` when it names a sector inside the device (a disk
+/// cloned onto a larger one keeps its backup where the original disk ended), then the
+/// last LBA of the device.
+pub fn backup_header_lbas(dev: &dyn BlockDevice, sector_size: u32) -> Vec<u64> {
+    let last = (dev.len() / u64::from(sector_size)).saturating_sub(1);
+    let mut out = Vec::with_capacity(2);
+    if let Some(h) = primary_header(dev, sector_size) {
+        if (2..=last).contains(&h.alternate_lba) {
+            out.push(h.alternate_lba);
+        }
+    }
+    if last >= 2 && !out.contains(&last) {
+        out.push(last);
+    }
+    out
+}
+
 /// Reads the GPT header located at `lba` (primary: 1, backup: last LBA) with the given
 /// logical sector size, without falling back to the other copy. Used by the lost-partition
 /// scanner to look at the backup table even when the primary one is intact.
@@ -448,7 +478,8 @@ pub fn read_gpt_at(dev: &dyn BlockDevice, sector_size: u32, lba: u64) -> Result<
 }
 
 /// Reads the GPT from `dev`, trying 512- and 4096-byte sectors and falling back to the
-/// backup header at the end of the device. Returns `Ok(None)` if no valid GPT exists.
+/// backup header (at the primary's `alternate_lba`, then at the end of the device).
+/// Returns `Ok(None)` if no valid GPT exists.
 ///
 /// An unreadable primary table does not prevent the backup from being used; an I/O
 /// error is only returned when no table could be found at all.
@@ -475,14 +506,12 @@ pub fn read_gpt(dev: &dyn BlockDevice) -> Result<Option<Gpt>> {
         }
     }
     for &ss in &sizes {
-        let last = (dev.len() / u64::from(ss)).saturating_sub(1);
-        if last < 2 {
-            continue;
-        }
-        if let Some(mut gpt) = attempt(ss, last) {
-            if gpt.entries_crc_valid {
-                gpt.from_backup = true;
-                return Ok(Some(gpt));
+        for lba in backup_header_lbas(dev, ss) {
+            if let Some(mut gpt) = attempt(ss, lba) {
+                if gpt.entries_crc_valid {
+                    gpt.from_backup = true;
+                    return Ok(Some(gpt));
+                }
             }
         }
     }

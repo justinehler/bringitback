@@ -540,6 +540,5 @@ fn new_kinds_have_names_type_hints_and_stable_serde_names() {
     assert_eq!(K::Hfs.type_hint(), PartitionTypeHint::HfsPlus);
     assert_eq!(K::Jfs.type_hint(), PartitionTypeHint::LinuxFilesystem);
     let found = scan(wiped_disk(), &PartitionScanOptions::default());
-    let info = found[0].to_partition_info(1);
-    assert_eq!(info.type_code, "HFS");
+    assert_eq!(found[0].kind.name(), "HFS");
 }

@@ -264,18 +264,30 @@ fn parse_v090(b: &[u8], sb_offset: u64) -> Option<MdSuperblock> {
     } else {
         (u64::from(w(40)?) << 32) | u64::from(w(39)?)
     };
+    let level = w(7)? as i32;
+    let chunk_size = u64::from(w(65)?);
+    // `size` (KiB per member) is meaningless for linear arrays: like the kernel's
+    // `linear_conf`, each member contributes everything before its superblock, rounded
+    // down to the chunk size. Using the whole device would expose the superblock.
+    let data_size = if level == -1 {
+        sb_offset
+            .checked_div(chunk_size)
+            .map_or(sb_offset, |c| c * chunk_size)
+    } else {
+        u64::from(w(8)?) * 1024
+    };
     Some(MdSuperblock {
         version: MdVersion::V0_90,
         sb_offset,
         array_uuid: uuid_text(&uuid),
         name: String::new(),
-        level: w(7)? as i32,
+        level,
         layout: w(64)?,
-        chunk_size: u64::from(w(65)?),
+        chunk_size,
         raid_disks,
         role,
         data_offset: 0,
-        data_size: u64::from(w(8)?) * 1024,
+        data_size,
         events,
         ctime: u64::from(w(6)?),
         checksum_ok,
@@ -283,7 +295,7 @@ fn parse_v090(b: &[u8], sb_offset: u64) -> Option<MdSuperblock> {
         feature_map: 0,
         recovery_offset: None,
         reshape_position: None,
-        member_data_size: u64::from(w(8)?) * 1024,
+        member_data_size: data_size,
     })
 }
 
@@ -435,6 +447,8 @@ fn assemble_group(group: Vec<(MdSuperblock, Arc<dyn BlockDevice>)>) -> MdArray {
         RaidLevel::Raid6 => 2,
         _ => 0,
     };
+    // Freshest stale member first, so a forced start uses the most recent copy.
+    stale.sort_by_key(|(_, s, _)| std::cmp::Reverse(s.events));
     for (role, s, d) in stale {
         let missing = slots.iter().filter(|x| x.is_none()).count();
         let free = slots.get(role).is_some_and(Option::is_none);

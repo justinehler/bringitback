@@ -158,6 +158,7 @@ pub fn assemble_all(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledVolume> {
                 .missing
                 .iter()
                 .map(|m| format!("member {m} missing"))
+                .chain(s.warnings.iter().cloned())
                 .collect(),
         });
     }

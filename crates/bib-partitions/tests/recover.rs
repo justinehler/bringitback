@@ -768,8 +768,6 @@ fn recovered_partition_serializes() {
     let json = serde_json::to_string(&found).unwrap();
     let back: Vec<RecoveredPartition> = serde_json::from_str(&json).unwrap();
     assert_eq!(back, found);
-    let info = found[0].to_partition_info(1);
-    assert_eq!(info.source, bib_partitions::PartitionSource::RawScan);
 }
 
 /// A disk with one unreadable sector.
@@ -822,4 +820,113 @@ fn one_bad_sector_does_not_hide_a_scan_window() {
     };
     let r = scan_lost_partitions(&dev, &opts, |_| {}).unwrap();
     assert!(r.cancelled);
+}
+
+/// A disk that disappears (ENXIO) for every read past `gone_at`.
+struct Disconnected {
+    inner: MemoryBlockDevice,
+    gone_at: u64,
+    failed_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl BlockDevice for Disconnected {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
+        if offset + buf.len() as u64 > self.gone_at {
+            self.failed_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(unix)]
+            return Err(std::io::Error::from_raw_os_error(6)); // ENXIO
+            #[cfg(not(unix))]
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.inner.read_at(offset, buf)
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+#[test]
+fn disconnected_device_aborts_the_scan() {
+    for opts in [
+        PartitionScanOptions::default(),
+        PartitionScanOptions::deep(512),
+    ] {
+        let dev = Disconnected {
+            inner: MemoryBlockDevice::new(vec![0u8; 64 << 20]),
+            gone_at: 8 << 20,
+            failed_reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let r = scan_lost_partitions(&dev, &opts, |_| {});
+        let err = r.expect_err("a vanished device must abort the scan");
+        assert!(err.to_string().contains("I/O"), "{err}");
+        // Aborted at the first fatal error instead of grinding through the rest of the
+        // device as zeros (a handful of reads come from table discovery).
+        let failed = dev.failed_reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(failed < 32, "{failed} failed reads");
+    }
+}
+
+fn bitlocker_to_go(d: &mut [u8], p: usize, len: usize) {
+    let mut bs = [0u8; 512];
+    put(&mut bs, 0, &[0xEB, 0x58, 0x90]);
+    put(&mut bs, 3, b"MSWIN4.1");
+    put16(&mut bs, 11, 512);
+    bs[13] = 8;
+    put16(&mut bs, 14, 32);
+    bs[16] = 2;
+    bs[21] = 0xF8;
+    put32(&mut bs, 32, (len / 512) as u32);
+    put32(&mut bs, 36, 64);
+    put(&mut bs, 82, b"FAT32   ");
+    put(
+        &mut bs,
+        424,
+        &[
+            0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3,
+            0xD0, 0x01,
+        ],
+    );
+    for i in 0..3 {
+        put64(&mut bs, 440 + i * 8, ((i + 1) * MIB) as u64);
+    }
+    put16(&mut bs, 510, 0xAA55);
+    put(d, p, &bs);
+    for i in 0..3 {
+        let m = p + (i + 1) * MIB;
+        put(d, m, b"-FVE-FS-");
+        put16(d, m + 10, 2);
+        put64(d, m + 16, len as u64);
+        put32(d, m + 64, 48);
+        put(d, m + 80, &[0x3D; 16]);
+    }
+}
+
+#[test]
+fn bitlocker_to_go_is_recognized() {
+    let mut d = vec![0u8; 16 << 20];
+    let p = 2 * MIB;
+    let len = 8 * MIB;
+    bitlocker_to_go(&mut d, p, len);
+    for opts in [
+        PartitionScanOptions::default(),
+        PartitionScanOptions::deep(512),
+    ] {
+        let found = scan(d.clone(), &opts);
+        let hit = found
+            .iter()
+            .find(|x| x.offset_bytes == p as u64 && x.nested_in.is_none())
+            .unwrap_or_else(|| panic!("{found:#?}"));
+        assert_eq!(hit.kind, RecoveredFsKind::BitLocker, "{found:#?}");
+        assert_eq!(hit.len_bytes, len as u64);
+        assert!(
+            hit.evidence.iter().any(|e| e.contains("To Go")),
+            "{:?}",
+            hit.evidence
+        );
+        assert!(
+            !found.iter().any(|x| x.kind == RecoveredFsKind::Fat32),
+            "{found:#?}"
+        );
+    }
 }

@@ -40,6 +40,15 @@ pub const VBLK_MAGIC: &[u8; 4] = b"VBLK";
 /// Sector of the `VMDB` inside the database when no `TOCBLOCK` says otherwise.
 pub const OFF_VMDB: u64 = 17;
 
+/// GPT partition type of the LDM metadata partition
+/// (`5808C8AA-7E8F-42E0-85D2-E1E90434CFB3`), in on-disk (mixed-endian) byte order.
+pub const GPT_LDM_METADATA_TYPE: [u8; 16] = [
+    0xAA, 0xC8, 0x08, 0x58, 0x8F, 0x7E, 0xE0, 0x42, 0x85, 0xD2, 0xE1, 0xE9, 0x04, 0x34, 0xCF, 0xB3,
+];
+/// Most fragment slots (summed over every multi-VBLK record) kept while stitching a
+/// database: a real 1 MiB LDM database holds at most a few thousand VBLKs.
+const MAX_FRAGMENT_SLOTS: usize = 1 << 16;
+
 const VBLK_FLAG_COMP_STRIPE: u8 = 0x10;
 const VBLK_FLAG_PART_INDEX: u8 = 0x08;
 
@@ -85,12 +94,16 @@ fn parse_privhead(b: &[u8]) -> Option<PrivHead> {
     })
 }
 
-/// Finds the `PRIVHEAD` of `dev`: sector 6 (MBR dynamic disks), then the last 2 MiB.
+/// Finds the `PRIVHEAD` of `dev`: sector 6 (MBR dynamic disks), the last LBA of the
+/// GPT LDM metadata partition (GPT dynamic disks), then the last 2 MiB.
 pub fn read_privhead(dev: &dyn BlockDevice) -> Option<PrivHead> {
     if let Some(p) = read_vec(dev, 6 * 512, 512)
         .ok()
         .and_then(|b| parse_privhead(&b))
     {
+        return Some(p);
+    }
+    if let Some(p) = gpt_privhead(dev) {
         return Some(p);
     }
     let sectors = dev.len() / 512;
@@ -102,6 +115,49 @@ pub fn read_privhead(dev: &dyn BlockDevice) -> Option<PrivHead> {
         .iter()
         .rev()
         .find_map(|s| parse_privhead(s))
+}
+
+/// Reads the `PRIVHEAD` from the last LBA of the GPT LDM metadata partition, trying
+/// 512-byte and 4 KiB logical sectors.
+fn gpt_privhead(dev: &dyn BlockDevice) -> Option<PrivHead> {
+    [512u64, 4096].into_iter().find_map(|ss| {
+        let last = gpt_ldm_metadata_last_lba(dev, ss)?;
+        let b = read_vec(dev, last.checked_mul(ss)?, 512).ok()?;
+        parse_privhead(&b)
+    })
+}
+
+/// Last LBA of the first GPT partition typed as LDM metadata, for `ss`-byte sectors.
+fn gpt_ldm_metadata_last_lba(dev: &dyn BlockDevice, ss: u64) -> Option<u64> {
+    let h = read_vec(dev, ss, 512).ok()?;
+    if h.get(..8)? != b"EFI PART" {
+        return None;
+    }
+    let le32 = |o: usize| crate::util::le32(&h, o);
+    let le64 = |o: usize| crate::util::le64(&h, o);
+    let entries_lba = le64(72)?;
+    let count = u64::from(le32(80)?).min(1024);
+    let esize = u64::from(le32(84)?);
+    if !(128..=4096).contains(&esize) {
+        return None;
+    }
+    let table = read_vec(
+        dev,
+        entries_lba.checked_mul(ss)?,
+        usize::try_from(count.checked_mul(esize)?).ok()?,
+    )
+    .ok()?;
+    let sectors = dev.len() / ss;
+    table
+        .chunks_exact(usize::try_from(esize).ok()?)
+        .find_map(|e| {
+            if e.get(..16)? != GPT_LDM_METADATA_TYPE {
+                return None;
+            }
+            let first = crate::util::le64(e, 32)?;
+            let last = crate::util::le64(e, 40)?;
+            (first <= last && last < sectors).then_some(last)
+        })
 }
 
 /// One parsed `VBLK` record.
@@ -116,6 +172,8 @@ enum Vblk {
     },
     Component {
         id: u64,
+        /// Component state string (`ACTIVE` when in sync).
+        state: String,
         ctype: u8,
         parent: u64,
         chunk: u64,
@@ -182,6 +240,7 @@ fn parse_vblk(b: &[u8]) -> Option<Vblk> {
             };
             Some(Vblk::Component {
                 id,
+                state: vstr(b, 0x18 + r_name).unwrap_or_default(),
                 ctype: *b.get(0x18 + r_vstate)?,
                 parent: vnum(b, 0x2D + r_child)?,
                 chunk,
@@ -264,6 +323,12 @@ fn read_vblks(dev: &dyn BlockDevice, ph: &PrivHead) -> Result<Vec<Vblk>> {
     }
     let end = (vblk_size * last_seq).min(ph.config_size.saturating_mul(512));
     let region = read_vec(dev, vmdb_sector * 512, end as usize)?;
+    // Each fragment slot needs its own VBLK: a record claiming more fragments than the
+    // region holds, or a table growing past that (or a hard cap), is corrupt and would
+    // otherwise allocate without bound.
+    let vblk_count = usize::try_from(end.saturating_sub(vblk_off) / vblk_size).unwrap_or(0);
+    let slot_cap = vblk_count.min(MAX_FRAGMENT_SLOTS);
+    let mut slots_used = 0usize;
     let mut out = Vec::new();
     let mut frags: BTreeMap<u32, Fragments> = BTreeMap::new();
     let mut pos = vblk_off;
@@ -282,9 +347,23 @@ fn read_vblks(dev: &dyn BlockDevice, ph: &PrivHead) -> Result<Vec<Vblk>> {
             0 => {}
             1 => out.extend(parse_vblk(v)),
             n => {
-                let e = frags
-                    .entry(group)
-                    .or_insert_with(|| (n, vec![None; usize::from(n)]));
+                let want = usize::from(n);
+                if want > vblk_count || rec >= n {
+                    continue;
+                }
+                let e = match frags.entry(group) {
+                    std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        if slots_used.saturating_add(want) > slot_cap {
+                            continue;
+                        }
+                        slots_used += want;
+                        v.insert((n, vec![None; want]))
+                    }
+                };
+                if e.0 != n {
+                    continue;
+                }
                 if let Some(slot) = e.1.get_mut(usize::from(rec)) {
                     *slot = Some(v.to_vec());
                 }
@@ -352,9 +431,10 @@ pub struct LdmDiskGroup {
 }
 
 /// Assembles every dynamic disk group found on `devs`. Windows RAID-5 volumes are
-/// read with left-asymmetric parity unless [`assemble_ldm_with`] says otherwise.
+/// read with left-symmetric parity (as Windows writes them, and as `libldm` maps
+/// them to `raid5_ls`) unless [`assemble_ldm_with`] says otherwise.
 pub fn assemble_ldm(devs: &[Arc<dyn BlockDevice>]) -> Vec<LdmDiskGroup> {
-    assemble_ldm_with(devs, ParityLayout::LeftAsymmetric)
+    assemble_ldm_with(devs, ParityLayout::LeftSymmetric)
 }
 
 /// [`assemble_ldm`] with an explicit RAID-5 parity layout.
@@ -394,7 +474,7 @@ fn build_group(
     members: &[(PrivHead, Arc<dyn BlockDevice>)],
     records: &[Vblk],
     raid5: ParityLayout,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> LdmDiskGroup {
     let mut disk_dev: DiskMap = BTreeMap::new();
     let mut disks = Vec::new();
@@ -421,7 +501,7 @@ fn build_group(
             .iter()
             .filter(|c| matches!(c, Vblk::Component { parent, .. } if parent == id))
             .collect();
-        let built = build_volume(&comps, records, &disk_dev, raid5);
+        let built = build_volume(name, &comps, records, &disk_dev, raid5, &mut warnings);
         let (kind, device) = match built {
             Ok((k, d)) => (k, Ok(d)),
             Err(e) => (
@@ -452,27 +532,59 @@ fn build_group(
 
 type DiskMap = BTreeMap<u64, Option<DiskDev>>;
 
+/// Whether a component's state string says it is in sync (`ACTIVE`; an empty state
+/// is taken as in sync for databases that do not record one).
+fn component_in_sync(state: &str) -> bool {
+    state.is_empty() || state.eq_ignore_ascii_case("ACTIVE")
+}
+
 fn build_volume(
+    vol_name: &str,
     comps: &[&Vblk],
     records: &[Vblk],
     disks: &DiskMap,
     raid5: ParityLayout,
+    warnings: &mut Vec<String>,
 ) -> Result<(LdmVolumeKind, Arc<dyn BlockDevice>)> {
-    let mut built = Vec::new();
     for c in comps {
-        built.push(build_component(c, records, disks, raid5)?);
+        if let Vblk::Component { id, state, .. } = c {
+            if !component_in_sync(state) {
+                warnings.push(format!(
+                    "volume {vol_name}: component {id} is {state:?} (stale or offline); \
+                     it is read only when no in-sync copy can serve the data"
+                ));
+            }
+        }
     }
-    match built.len() {
-        0 => Err(RaidError::Corrupt("volume without components".into())),
-        1 => built
-            .pop()
-            .ok_or_else(|| RaidError::Corrupt("volume without components".into())),
-        n => {
+    match comps {
+        [] => Err(RaidError::Corrupt("volume without components".into())),
+        [c] => build_component(c, records, disks, raid5),
+        _ => {
+            // Mirror: every component holds a full copy. In-sync components are read
+            // first; stale or offline ones (and unbuildable ones) only as a fallback.
+            let n = comps.len();
+            let mut built: Vec<(bool, Arc<dyn BlockDevice>)> = Vec::new();
+            for c in comps {
+                let fresh = matches!(c, Vblk::Component { state, .. } if component_in_sync(state));
+                match build_component(c, records, disks, raid5) {
+                    Ok((_, d)) => built.push((fresh, d)),
+                    Err(e) => warnings.push(format!(
+                        "volume {vol_name}: mirror component unusable ({e})"
+                    )),
+                }
+            }
+            if built.is_empty() {
+                return Err(RaidError::Corrupt(
+                    "no mirror component could be assembled".into(),
+                ));
+            }
+            built.sort_by_key(|(fresh, _)| !*fresh);
             let size = built.iter().map(|(_, d)| d.len()).min().unwrap_or(0);
-            let members = built
+            let mut members: Vec<Option<RaidMember>> = built
                 .into_iter()
                 .map(|(_, d)| Some(RaidMember::new(d, 0)))
                 .collect();
+            members.resize(n, None);
             let geom = RaidGeometry::new(RaidLevel::Raid1, n as u32, 0).with_member_size(size);
             Ok((
                 LdmVolumeKind::Mirrored,
@@ -636,9 +748,21 @@ pub(crate) mod testgen {
         chunk: u64,
         columns: u64,
     ) -> Vec<u8> {
+        component_with_state(id, parent, ctype, children, chunk, columns, "ACTIVE")
+    }
+
+    pub(crate) fn component_with_state(
+        id: u64,
+        parent: u64,
+        ctype: u8,
+        children: u64,
+        chunk: u64,
+        columns: u64,
+        state: &str,
+    ) -> Vec<u8> {
         let mut out = vn(id);
         out.extend(vs(&format!("Volume{parent}-01")));
-        out.extend(vs("ACTIVE"));
+        out.extend(vs(state));
         let vstate_end = out.len();
         out.push(ctype); // at 0x18 + r_vstate
         out.resize(vstate_end + (0x1D - 0x18), 0);

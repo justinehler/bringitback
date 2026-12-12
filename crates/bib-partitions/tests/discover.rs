@@ -391,3 +391,66 @@ fn mbr_of_4kn_disk_image_uses_4096_byte_sectors() {
     assert_eq!(t.sector_size, 512);
     assert_eq!(t.partitions[0].offset_bytes, 2048 * 512);
 }
+
+#[test]
+fn stray_pm_bytes_do_not_hide_a_real_mbr() {
+    // A real MBR, and sector 1 happens to start with "PM" (leftover data): with no
+    // driver descriptor and no plausible map it is not an Apple Partition Map.
+    let mut disk = vec![0u8; 4 << 20];
+    put_mbr_entry(&mut disk, 0, 0, 0x80, 0x83, 2048, 4096);
+    apm_entry(
+        &mut disk,
+        1,
+        0x4000_0000,
+        77,
+        0xFFFF_FFF0,
+        "junk",
+        "garbage",
+    );
+    let t = discover_partitions(&MemoryBlockDevice::new(disk.clone())).unwrap();
+    assert_eq!(t.scheme, PartitionScheme::Mbr, "{:?}", t.warnings);
+    assert_eq!(t.partitions.len(), 1);
+
+    // An "Apple_partition_map" first entry whose map runs off the device is rejected too.
+    apm_entry(&mut disk, 1, 2, 1, 63, "Apple", "Apple_partition_map");
+    apm_entry(&mut disk, 2, 2, 64, 1 << 30, "Huge", "Apple_HFS");
+    let t = discover_partitions(&MemoryBlockDevice::new(disk)).unwrap();
+    assert_eq!(t.scheme, PartitionScheme::Mbr, "{:?}", t.warnings);
+}
+
+#[test]
+fn apm_without_driver_descriptor_still_found_when_plausible() {
+    let mut disk = vec![0u8; 4 << 20];
+    apm_entry(&mut disk, 1, 3, 1, 63, "Apple", "Apple_partition_map");
+    apm_entry(&mut disk, 2, 3, 64, 4000, "Untitled", "Apple_HFS");
+    apm_entry(&mut disk, 3, 3, 4064, 100, "", "Apple_Free");
+    let t = discover_partitions(&MemoryBlockDevice::new(disk)).unwrap();
+    assert_eq!(t.scheme, PartitionScheme::Apm);
+    assert_eq!(t.partitions.len(), 1);
+    assert!(t
+        .warnings
+        .iter()
+        .any(|w| w.contains("without a driver descriptor")));
+}
+
+#[test]
+fn backup_gpt_found_at_alternate_lba_of_cloned_disk() {
+    // A 4 MiB GPT disk cloned onto an 8 MiB disk: the backup stays where the original
+    // disk ended (the primary's alternate_lba), not at the new physical end.
+    let mut disk = gpt_disk();
+    disk.resize(8 << 20, 0);
+    // Damage the primary entry array so the backup is needed.
+    disk[2 * SS..2 * SS + 16].fill(0xFF);
+    let t = discover_partitions(&MemoryBlockDevice::new(disk.clone())).unwrap();
+    assert_eq!(t.scheme, PartitionScheme::Gpt);
+    assert_eq!(t.partitions.len(), 3, "{:?}", t.warnings);
+    assert!(t
+        .partitions
+        .iter()
+        .all(|p| p.source == PartitionSource::Backup));
+    let g = gpt::read_gpt(&MemoryBlockDevice::new(disk))
+        .unwrap()
+        .unwrap();
+    assert!(g.from_backup);
+    assert_eq!(g.header.my_lba, (4 << 20) / SS as u64 - 1);
+}
