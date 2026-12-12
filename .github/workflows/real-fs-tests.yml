@@ -315,7 +315,7 @@ jobs:
           python3 - "$REPORT_DIR/report.html" <<'PY'
           import sys
           html = open(sys.argv[1], encoding="utf-8").read()
-          assert "Content-Security-Policy" in html and "script-src 'none'" in html
+          assert "Content-Security-Policy" in html and "default-src 'none'" in html
           assert "BIB_EXT4" in html or "BringItBack" in html
           print(f"  OK [bib report]: {len(html)} bytes self-contained CSP HTML")
           PY
