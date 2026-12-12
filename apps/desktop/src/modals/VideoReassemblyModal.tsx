@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Clapperboard, FolderOpen, OctagonAlert } from "lucide-react";
-import { bridge, type ExportedClipInfo, type ReassembledClip, type Unsubscribe, type VideoRebuildProgress } from "@/api/bridge";
+import { bridge, type ExportedClipInfo, type ReassembledClip, type VideoRebuildProgress } from "@/api/bridge";
 import { Button, Callout, Modal, ProgressBar, Spinner, Tag, cx } from "@/components/ui";
-import { formatBytes, formatClock, formatCount } from "@/lib/format";
+import { formatBytes, formatClock, formatCount, isolateLtr } from "@/lib/format";
 import { getRevealLabel } from "@/lib/platform";
+import { useBackgroundJob } from "@/lib/useBackgroundJob";
 import { useApp } from "@/state/store";
 
 const CODEC_LABEL: Record<string, string> = {
@@ -49,75 +50,39 @@ export function VideoReassemblyModal() {
   const session = useApp((s) => s.session);
   const toast = useApp((s) => s.toast);
 
-  const [progress, setProgress] = useState<VideoRebuildProgress | null>(null);
-  const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exports, setExports] = useState<Record<string, ExportState>>({});
-  const unsub = useRef<Unsubscribe | null>(null);
-  const jobRef = useRef<string | null>(null);
-  const runningRef = useRef(false);
-  const openRef = useRef(open);
-  openRef.current = open;
 
-  useEffect(() => {
-    if (!open) return;
-    return () => {
-      unsub.current?.();
-      unsub.current = null;
-      const job = jobRef.current;
-      if (job && runningRef.current) {
-        void bridge().cancelVideoReassembly(job).catch(() => undefined);
-        setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
-      }
-    };
-  }, [open]);
+  const job = useBackgroundJob<VideoRebuildProgress, []>({
+    open,
+    cancelOnClose: true,
+    resetKey: session?.id,
+    startJob: () => bridge().startVideoReassembly({ sessionId: session!.id }),
+    subscribe: (jobId, cb) => bridge().onVideoRebuildProgress(jobId, cb),
+    cancelJob: (jobId) => bridge().cancelVideoReassembly(jobId),
+    initialProgress: (jobId) => ({ jobId, state: "running", bytesDone: 0, bytesTotal: session!.bytesTotal, clips: [] }),
+    onProgress: (p) => {
+      if (p.state === "failed") setError(p.error || t("videoRebuild.scanFailedFallback"));
+    },
+    onStartError: (err) => setError(err instanceof Error ? err.message : String(err)),
+    onCancelError: (err) => toast(err instanceof Error ? err.message : String(err), "error"),
+  });
+  const { progress, starting, running, done } = job;
 
   // A different scan invalidates the results.
   useEffect(() => {
-    setProgress(null);
     setExports({});
     setError(null);
-    jobRef.current = null;
   }, [session?.id]);
-
-  const running = progress?.state === "running" || starting;
-  runningRef.current = running;
 
   const start = async () => {
     if (!session || running) return;
-    setStarting(true);
     setError(null);
     setExports({});
-    setProgress(null);
-    unsub.current?.();
-    unsub.current = null;
-    try {
-      const jobId = await bridge().startVideoReassembly({ sessionId: session.id });
-      if (!openRef.current) {
-        void bridge().cancelVideoReassembly(jobId).catch(() => undefined);
-        return;
-      }
-      jobRef.current = jobId;
-      unsub.current = await bridge().onVideoRebuildProgress(jobId, (p) => {
-        if (p.jobId !== jobRef.current) return;
-        setProgress((prev) => (prev && prev.state !== "running" && p.state === "running" ? prev : p));
-        if (p.state === "failed") setError(p.error || t("videoRebuild.scanFailedFallback"));
-      });
-      setProgress((prev) => prev ?? { jobId, state: "running", bytesDone: 0, bytesTotal: session.bytesTotal, clips: [] });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setStarting(false);
-    }
+    await job.start();
   };
 
-  const cancel = () => {
-    if (!progress) return;
-    void bridge()
-      .cancelVideoReassembly(progress.jobId)
-      .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
-    setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
-  };
+  const cancel = job.cancel;
 
   const exportClip = async (clip: ReassembledClip) => {
     if (!progress || !session) return;
@@ -136,7 +101,7 @@ export function VideoReassemblyModal() {
         return;
       }
       if (check.freeBytes != null && check.freeBytes < clip.size) {
-        toast(t("videoRebuild.noSpaceError", { size: formatBytes(clip.size) }), "error");
+        toast(t("videoRebuild.noSpaceError", { size: isolateLtr(formatBytes(clip.size)) }), "error");
         return;
       }
       setExports((m) => ({ ...m, [clip.id]: { busy: true } }));
@@ -148,7 +113,7 @@ export function VideoReassemblyModal() {
       setExports((m) => ({ ...m, [clip.id]: { busy: false, info } }));
       toast(
         info.complete
-          ? t("videoRebuild.savedClipToast", { name: fileName(info.path), size: formatBytes(info.bytesWritten) })
+          ? t("videoRebuild.savedClipToast", { name: fileName(info.path), size: isolateLtr(formatBytes(info.bytesWritten)) })
           : t("videoRebuild.savedPartialClipToast", { name: fileName(info.path) }),
         info.complete ? "success" : "neutral",
       );
@@ -166,7 +131,6 @@ export function VideoReassemblyModal() {
 
   const clips = progress?.clips ?? [];
   const frac = progress && progress.bytesTotal > 0 ? progress.bytesDone / progress.bytesTotal : 0;
-  const done = progress?.state === "done";
 
   return (
     <Modal
@@ -213,7 +177,7 @@ export function VideoReassemblyModal() {
                       : t("videoRebuild.failed")}
               </span>
               <span className="tnum font-mono text-[11px]">
-                {t("recovery.bytesProgress", { done: formatBytes(progress.bytesDone), total: formatBytes(progress.bytesTotal) })}
+                {t("recovery.bytesProgress", { done: isolateLtr(formatBytes(progress.bytesDone)), total: isolateLtr(formatBytes(progress.bytesTotal)) })}
                 {clips.length > 0 && ` · ${t("common.clipCount", { count: clips.length })}`}
               </span>
             </div>

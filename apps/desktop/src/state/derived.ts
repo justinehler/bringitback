@@ -1,7 +1,7 @@
 import { useMemo, useRef } from "react";
 import type { DuplicateGroupInfo, FsEntry, ScanSession } from "@/api/bridge";
 import i18n from "@/i18n";
-import { getNameCollator } from "@/lib/format";
+import { getNameCollator, isolateLtr } from "@/lib/format";
 import { useApp, type EntryMeta, type Filters, type ListingFreezeMode, type SmartView, type SortKey, type ViewCounts } from "./store";
 
 export type { ViewCounts };
@@ -14,6 +14,7 @@ export const NAME_COLLATOR = {
 };
 const NATURAL_SORT_LIMIT = 5_000;
 const EMPTY_SELECTION_MAP = new Map<string, number>();
+const EMPTY_SELECTION_SUMMARY = { count: 0, bytes: 0, partial: 0, overwritten: 0 } as const;
 
 export function roots(entries: Entries, children: Children) {
   const top = (children.get(null) ?? []).map((id) => entries.get(id)!).filter(Boolean);
@@ -78,7 +79,7 @@ export function pathOf(entries: Entries, id: string | null): FsEntry[] {
 }
 
 export function displayPath(entries: Entries, e: FsEntry): string {
-  if (e.source.tier === "carved") return i18n.t("browser.rawScanOffset", { offset: `\u20660x${e.source.offset.toString(16)}\u2069` });
+  if (e.source.tier === "carved") return i18n.t("browser.rawScanOffset", { offset: isolateLtr(`0x${e.source.offset.toString(16)}`) });
   const parts = pathOf(entries, e.parentId).filter((p) => p.parentId !== null || p.source.tier === "orphan");
   return "/" + parts.map((p) => p.name).join("/");
 }
@@ -939,11 +940,6 @@ export function useFrozenListing(): FrozenListingResult {
   ]);
 }
 
-/** Entries shown in the center browser for the current folder / smart view, filters and sort. */
-export function useListing(): ListingResult {
-  return useFrozenListing().listing;
-}
-
 export function useViewCounts(): ViewCounts {
   const rev = useApp((s) => s.rev);
   const viewCounts = useApp((s) => s.viewCounts);
@@ -963,14 +959,16 @@ export function useViewCounts(): ViewCounts {
 
 /** Per-folder file totals, recursive byte sizes, and selected counts. */
 export function useFolderSelection() {
-  const rev = useApp((s) => s.rev);
   const entries = useApp((s) => s.entries);
   const folderTotals = useApp((s) => s.folderTotals);
   const folderBytes = useApp((s) => s.folderBytes);
   const selection = useApp((s) => s.selection);
+  // Only re-walk selected ancestors when existing entries are mutated/reparented or indexes swap,
+  // never on pure-append 900 ms live-scan `rev` bumps or when nothing is selected.
+  const mutationRev = useApp((s) => (s.selection.size > 0 ? s.entryMutationRev : 0));
 
   const selected = useMemo(() => {
-    void rev;
+    void mutationRev;
     if (selection.size === 0) return EMPTY_SELECTION_MAP;
     const s = new Map<string, number>();
     for (const id of selection) {
@@ -983,7 +981,7 @@ export function useFolderSelection() {
       }
     }
     return s;
-  }, [selection, entries, rev]);
+  }, [selection, entries, mutationRev]);
 
   return { totals: folderTotals, bytes: folderBytes, selected };
 }
@@ -991,13 +989,13 @@ export function useFolderSelection() {
 export function useSelectionSummary() {
   const selection = useApp((s) => s.selection);
   const entries = useApp((s) => s.entries);
-  const rev = useApp((s) => s.rev);
+  const mutationRev = useApp((s) => (s.selection.size > 0 ? s.entryMutationRev : 0));
   return useMemo(() => {
-    void rev;
+    void mutationRev;
+    if (selection.size === 0) return EMPTY_SELECTION_SUMMARY;
     let bytes = 0;
     let partial = 0;
     let overwritten = 0;
-    if (selection.size === 0) return { count: 0, bytes: 0, partial: 0, overwritten: 0 };
     for (const id of selection) {
       const e = entries.get(id);
       if (!e) continue;
@@ -1006,5 +1004,5 @@ export function useSelectionSummary() {
       if (e.health === "overwritten") overwritten++;
     }
     return { count: selection.size, bytes, partial, overwritten };
-  }, [selection, entries, rev]);
+  }, [selection, entries, mutationRev]);
 }

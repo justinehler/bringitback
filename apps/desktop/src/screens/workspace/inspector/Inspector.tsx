@@ -4,7 +4,7 @@ import type { TFunction } from "i18next";
 import { ChevronLeft, ChevronRight, CornerDownLeft } from "lucide-react";
 import { bridge, type ExtentRun, type FsEntry, type FsMeta, type HexBlock, type HistoryPoint } from "@/api/bridge";
 import { IconButton, Spinner, cx } from "@/components/ui";
-import { formatBytes, formatCount, formatDateTime, hex } from "@/lib/format";
+import { formatBytes, formatCount, formatDateTime, hex, isolateLtr } from "@/lib/format";
 import { useApp } from "@/state/store";
 
 export function Inspector({ entry, sessionId }: { entry: FsEntry; sessionId?: string }) {
@@ -274,7 +274,7 @@ function ExtentMap({ runs }: { runs: ExtentRun[] }) {
       )}
       <div className="flex justify-between text-[11px] text-muted">
         <span>{t("common.extentCount", { count: runs.length })}</span>
-        <span className="font-mono">{t("inspector.intactOfTotal", { intact: formatBytes(intact), total: formatBytes(total) })}</span>
+        <span className="font-mono">{t("inspector.intactOfTotal", { intact: isolateLtr(formatBytes(intact)), total: isolateLtr(formatBytes(total)) })}</span>
       </div>
       <div className="overflow-hidden rounded-[8px] border border-line" dir="ltr">
         <table className="w-full font-mono text-[11px]">

@@ -14,8 +14,17 @@ const LABEL_OPTS: Record<TimelineUnit, Intl.DateTimeFormatOptions> = {
   year: { year: "numeric" },
 };
 
+const bucketFmtCache = new Map<string, Intl.DateTimeFormat>();
+
 function bucketLabel(b: TimelineBucket, unit: TimelineUnit): string {
-  return new Intl.DateTimeFormat(i18n.language, LABEL_OPTS[unit]).format(new Date(b.start));
+  const loc = i18n.language || "en";
+  const key = `${loc}:${unit}`;
+  let fmt = bucketFmtCache.get(key);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(loc, LABEL_OPTS[unit]);
+    bucketFmtCache.set(key, fmt);
+  }
+  return fmt.format(new Date(b.start));
 }
 
 /** Indexes of the buckets the active range covers, or null when no range is set. */

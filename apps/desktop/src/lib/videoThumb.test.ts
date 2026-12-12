@@ -21,6 +21,7 @@ interface MockVideoElement {
   src: string;
   _currentTime: number;
   currentTime: number;
+  error: { code: number } | null;
   addEventListener(type: string, fn: Listener): void;
   removeEventListener(type: string, fn: Listener): void;
   dispatch(type: string): void;
@@ -85,6 +86,7 @@ function installMockDom(): { env: MockDomEnv; restore: () => void } {
             this._src = val;
           },
           _currentTime: 0,
+          error: null,
           get currentTime() {
             return this._currentTime;
           },
@@ -340,5 +342,114 @@ describe("videoThumb", () => {
     env.videos[2]!.dispatch("loadedmetadata");
     assert.equal(await rShort.promise, "blob:mock-3");
     assert.deepEqual(env.videos[2]!.currentTimeSet, []);
+  });
+
+  it("retries transient timeouts and MEDIA_ERR_NETWORK with bounded exponential backoff instead of permanently blacklisting", async () => {
+    const mgr = createVideoThumbManager({ maxConcurrency: 1, timeoutMs: 20, maxRetries: 3, retryBaseMs: 20 });
+
+    // Attempt 1 times out -> transient failure with backoff delay, NOT permanent.
+    const r1 = mgr.request("s1", "flaky", "url-flaky", 300);
+    assert.equal(await r1.promise, null);
+    assert.equal(mgr.isFailed("s1", "flaky"), true);
+    const delay1 = mgr.getRetryDelayMs("s1", "flaky");
+    assert.ok(delay1 !== null && delay1 > 0 && delay1 <= 25);
+
+    // Wait out first backoff -> becomes eligible for retry.
+    await new Promise((r) => setTimeout(r, 28));
+    assert.equal(mgr.isFailed("s1", "flaky"), false);
+
+    // Attempt 2 hits MEDIA_ERR_NETWORK (code 2) -> transient failure with larger (2x) backoff.
+    const r2 = mgr.request("s1", "flaky", "url-flaky", 300);
+    const v2 = env.videos[1]!;
+    v2.error = { code: 2 };
+    v2.dispatch("error");
+    assert.equal(await r2.promise, null);
+    const delay2 = mgr.getRetryDelayMs("s1", "flaky");
+    assert.ok(delay2 !== null && delay2 > 15);
+
+    // Wait out second backoff -> Attempt 3 succeeds and clears failure state!
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(mgr.isFailed("s1", "flaky"), false);
+    const r3 = mgr.request("s1", "flaky", "url-flaky", 300);
+    completeVideo(env.videos[2]!);
+    assert.equal(await r3.promise, "blob:mock-1");
+    assert.equal(mgr.isFailed("s1", "flaky"), false);
+    assert.equal(mgr.getRetryDelayMs("s1", "flaky"), null);
+  });
+
+  it("promotes to permanent failure after exhausting maxRetries transient errors", async () => {
+    const mgr = createVideoThumbManager({ maxConcurrency: 1, timeoutMs: 15, maxRetries: 2, retryBaseMs: 10 });
+
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      const r = mgr.request("s1", "dead-net", "url-dead", 300);
+      const v = env.videos[attempt]!;
+      v.error = { code: 2 };
+      v.dispatch("error");
+      assert.equal(await r.promise, null);
+      if (attempt < 2) {
+        assert.notEqual(mgr.getRetryDelayMs("s1", "dead-net"), null);
+        await new Promise((res) => setTimeout(res, 15 * 2 ** attempt + 10));
+      }
+    }
+    // Exhausted maxRetries (initial + 2 retries = 3 failures) -> permanently failed.
+    assert.equal(mgr.isFailed("s1", "dead-net"), true);
+    assert.equal(mgr.getRetryDelayMs("s1", "dead-net"), null);
+  });
+
+  it("tries embedded /thumb/ first, falls back to <video> on 404 or SVG poster, and backs off on 503", async () => {
+    const prevFetch = globalThis.fetch;
+    let mode: "jpeg" | "svg" | "404" | "503" = "jpeg";
+    const fetchedUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      fetchedUrls.push(String(input));
+      if (mode === "503") return new Response("busy", { status: 503 });
+      if (mode === "404") return new Response("none", { status: 404 });
+      if (mode === "svg") {
+        return new Response("<svg></svg>", { status: 200, headers: { "content-type": "image/svg+xml" } });
+      }
+      return new Response(new Uint8Array([0xff, 0xd8, 0xff]), { status: 200, headers: { "content-type": "image/jpeg" } });
+    }) as typeof fetch;
+
+    try {
+      const mgr = createVideoThumbManager({ maxConcurrency: 2, maxRetries: 3, retryBaseMs: 15 });
+
+      // 1. Embedded JPEG returned -> cached immediately without creating any <video> element!
+      mode = "jpeg";
+      const rEmbed = mgr.request("s1", "v-embed", "media-embed", 300, undefined, "thumb-embed");
+      assert.equal(await rEmbed.promise, "blob:mock-1");
+      assert.equal(env.videos.length, 0);
+      assert.deepEqual(fetchedUrls, ["thumb-embed"]);
+
+      // 2. Generic SVG poster -> falls back cleanly to offscreen <video> decode!
+      mode = "svg";
+      const rSvg = mgr.request("s1", "v-svg", "media-svg", 300, undefined, "thumb-svg");
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(env.videos.length, 1);
+      completeVideo(env.videos[0]!);
+      assert.equal(await rSvg.promise, "blob:mock-2");
+
+      // 3. 404 -> falls back cleanly to offscreen <video> decode!
+      mode = "404";
+      const r404 = mgr.request("s1", "v-404", "media-404", 300, undefined, "thumb-404");
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(env.videos.length, 2);
+      completeVideo(env.videos[1]!);
+      assert.equal(await r404.promise, "blob:mock-3");
+
+      // 4. 503 preview pool busy -> does NOT spin up <video> or permanently blacklist; retries and recovers!
+      mode = "503";
+      const r503 = mgr.request("s1", "v-503", "media-503", 300, undefined, "thumb-503");
+      assert.equal(await r503.promise, null);
+      assert.equal(env.videos.length, 2);
+      assert.notEqual(mgr.getRetryDelayMs("s1", "v-503"), null);
+
+      await new Promise((r) => setTimeout(r, 25));
+      mode = "jpeg";
+      const rRecovered = mgr.request("s1", "v-503", "media-503", 300, undefined, "thumb-503");
+      assert.equal(await rRecovered.promise, "blob:mock-4");
+      assert.equal(mgr.isFailed("s1", "v-503"), false);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 });

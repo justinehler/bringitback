@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Archive, ChevronRight, Clapperboard, Copy, DatabaseBackup, FileCode2, FileText, Files, Film, FolderSearch, HardDriveUpload, History, Image as ImageIcon, Layers, Music2, ScanSearch, Trash2 } from "lucide-react";
+import type { FsEntry } from "@/api/bridge";
 import { Checkbox, Spinner, cx } from "@/components/ui";
 import { EntryIcon } from "@/components/common";
 import { formatCount } from "@/lib/format";
@@ -260,6 +261,7 @@ function NavItem({ active, onClick, icon, label, count, indent, trailing }: { ac
 
 const MAX_TREE_DEPTH = 64;
 const SUBFOLDER_PAGE_SIZE = 200;
+const EMPTY_FOLDERS: FsEntry[] = [];
 
 function FolderTree() {
   const { t } = useTranslation();
@@ -324,12 +326,13 @@ const TreeNode = memo(function TreeNode({
   label?: string;
   defaultOpen?: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const entry = useApp((s) => s.entries.get(id));
   const children = useApp((s) => s.children);
+  const kidsVersion = useApp((s) => s.childrenVersion.get(id) ?? 0);
   const entries = useApp((s) => s.entries);
   const entryMeta = useApp((s) => s.entryMeta);
-  const folderId = useApp((s) => s.folderId);
+  const active = useApp((s) => s.folderId === id);
   const openFolder = useApp((s) => s.openFolder);
   const toggleSelect = useApp((s) => s.toggleSelect);
   const [open, setOpen] = useState(!!defaultOpen || depth < 1);
@@ -340,21 +343,29 @@ const TreeNode = memo(function TreeNode({
     if (isAncestor) setOpen(true);
   }, [isAncestor]);
 
-  if (!entry || depth >= MAX_TREE_DEPTH) return null;
-  const rawSubs = (children.get(id) ?? [])
-    .map((c) => entries.get(c)!)
-    .filter((e) => e && e.kind === "folder");
-  const subfolders =
-    rawSubs.length <= 2000
+  const lang = i18n.language;
+  const subfolders = useMemo(() => {
+    void kidsVersion;
+    void lang;
+    if (!entry || depth >= MAX_TREE_DEPTH) return EMPTY_FOLDERS;
+    const rawSubs: FsEntry[] = [];
+    for (const c of children.get(id) ?? []) {
+      const e = entries.get(c);
+      if (e && e.kind === "folder") rawSubs.push(e);
+    }
+    if (rawSubs.length <= 1) return rawSubs;
+    return rawSubs.length <= 2000
       ? rawSubs.sort((a, b) => NAME_COLLATOR.compare(a.name, b.name))
       : rawSubs.sort((a, b) => {
           const ka = entryMeta.get(a.id)?.nameKey ?? a.name.toLowerCase();
           const kb = entryMeta.get(b.id)?.nameKey ?? b.name.toLowerCase();
           return ka < kb ? -1 : ka > kb ? 1 : 0;
         });
+  }, [entry, depth, id, kidsVersion, children, entries, entryMeta, lang]);
+
+  if (!entry || depth >= MAX_TREE_DEPTH) return null;
   const total = totals.get(id) ?? 0;
   const sel = selected.get(id) ?? 0;
-  const active = folderId === id;
   const shown = open ? subfolders.slice(0, visibleLimit) : [];
   const hiddenCount = open ? Math.max(0, subfolders.length - shown.length) : 0;
 

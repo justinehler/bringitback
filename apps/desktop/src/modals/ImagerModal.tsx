@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, CheckCircle2, ChevronDown, FolderOpen, Info, OctagonAlert, RotateCcw, ShieldAlert } from "lucide-react";
-import { bridge, type DestinationCheck, type ImagingPhase, type ImagingProgress, type Unsubscribe } from "@/api/bridge";
+import { bridge, type DestinationCheck, type ImagingPhase, type ImagingProgress } from "@/api/bridge";
 import { DeviceIcon } from "@/components/common";
 import { Button, Callout, Modal, Segmented, Spinner, Switch, cx } from "@/components/ui";
-import { formatBytes, formatCount, formatDuration, formatRate } from "@/lib/format";
+import { formatBytes, formatCount, formatDuration, formatRate, isolateLtr } from "@/lib/format";
 import { isMac } from "@/lib/platform";
+import { useBackgroundJob } from "@/lib/useBackgroundJob";
 import { useApp } from "@/state/store";
 
 const MiB = 1024 * 1024;
@@ -62,34 +63,8 @@ export function ImagerModal() {
   const [mapfile, setMapfile] = useState("");
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [dest, setDest] = useState<DestinationCheck | null>(null);
-  const [progress, setProgress] = useState<ImagingProgress | null>(null);
-  const [busy, setBusy] = useState(false);
   const [openingImage, setOpeningImage] = useState(false);
-  const unsub = useRef<Unsubscribe | null>(null);
   const wasOpen = useRef(false);
-
-  useEffect(() => {
-    if (!open) {
-      wasOpen.current = false;
-      unsub.current?.();
-      unsub.current = null;
-      return;
-    }
-    // Reset only on closed -> open transition so an open modal with an active rescue is never orphaned.
-    if (!wasOpen.current) {
-      wasOpen.current = true;
-      setDeviceId(preset ?? null);
-      setDest(null);
-      setProgress(null);
-      setOpeningImage(false);
-      setMapfile("");
-    }
-  }, [open, preset]);
-
-  useEffect(() => () => {
-    unsub.current?.();
-    unsub.current = null;
-  }, []);
 
   const device = devices.find((d) => d.id === deviceId);
   const ext = format === "dmg" ? "dmg" : "img";
@@ -97,6 +72,63 @@ export function ImagerModal() {
   const blocked = !device || !dest || dest.sameDevice || !dest.writable || noSpace;
   const failingDrive = !!device?.smart && (device.smart.status === "failing" || device.smart.status === "warning" || device.smart.recommendImageFirst);
   const customised = mapfile.trim() !== "" || retries !== "1" || skipSize !== "64" || reverse || !skipBad;
+
+  const job = useBackgroundJob<ImagingProgress, []>({
+    open,
+    startJob: () =>
+      bridge().createDiskImage({
+        deviceId: device!.id,
+        partitionId: null,
+        destination: dest!.path,
+        format,
+        skipBadSectors: skipBad,
+        readRetries: Number(retries),
+        maxRetries: Number(retries),
+        mapfilePath: mapfile.trim() || null,
+        skipSize: SKIP_BYTES[skipSize],
+        reverse,
+      }),
+    subscribe: (jobId, cb) => bridge().onImagingProgress(jobId, cb),
+    cancelJob: (jobId) => bridge().cancelImaging(jobId),
+    initialProgress: (jobId) => ({
+      jobId,
+      state: "running",
+      bytesDone: 0,
+      bytesTotal: device!.size,
+      throughput: 0,
+      badSectors: 0,
+      outputPath: dest!.path,
+      phase: "copying",
+      pass: 1,
+      rescuedBytes: 0,
+      nonTriedBytes: device!.size,
+      nonTrimmedBytes: 0,
+      nonSplitBytes: 0,
+      badBytes: 0,
+      badAreas: 0,
+      readRateBps: 0,
+    }),
+    onStartError: (err, retry) => useApp.getState().handleActionError(err, retry),
+    onCancelError: (err) => toast(err instanceof Error ? err.message : String(err), "error"),
+  });
+  const { progress, starting: busy, done, failed, cancelled, finished } = job;
+  const running = progress?.state === "running";
+
+  useEffect(() => {
+    if (!open) {
+      wasOpen.current = false;
+      return;
+    }
+    // Reset only on closed -> open transition so an open modal with an active rescue is never orphaned.
+    if (!wasOpen.current) {
+      wasOpen.current = true;
+      setDeviceId(preset ?? null);
+      setDest(null);
+      job.reset();
+      setOpeningImage(false);
+      setMapfile("");
+    }
+  }, [open, preset, job.reset]);
 
   const chooseDest = async () => {
     if (!device) return;
@@ -110,53 +142,7 @@ export function ImagerModal() {
 
   const start = async () => {
     if (blocked || !device || !dest || busy) return;
-    setBusy(true);
-    try {
-      const jobId = await bridge().createDiskImage({
-        deviceId: device.id,
-        partitionId: null,
-        destination: dest.path,
-        format,
-        skipBadSectors: skipBad,
-        readRetries: Number(retries),
-        maxRetries: Number(retries),
-        mapfilePath: mapfile.trim() || null,
-        skipSize: SKIP_BYTES[skipSize],
-        reverse,
-      });
-      unsub.current?.();
-      unsub.current = await bridge().onImagingProgress(jobId, (next) => {
-        setProgress((prev) => {
-          if (prev && prev.jobId === next.jobId && prev.state !== "running" && next.state === "running") {
-            return prev;
-          }
-          return next;
-        });
-      });
-      const initial: ImagingProgress = {
-        jobId,
-        state: "running",
-        bytesDone: 0,
-        bytesTotal: device.size,
-        throughput: 0,
-        badSectors: 0,
-        outputPath: dest.path,
-        phase: "copying",
-        pass: 1,
-        rescuedBytes: 0,
-        nonTriedBytes: device.size,
-        nonTrimmedBytes: 0,
-        nonSplitBytes: 0,
-        badBytes: 0,
-        badAreas: 0,
-        readRateBps: 0,
-      };
-      setProgress((prev) => prev ?? initial);
-    } catch (err) {
-      useApp.getState().handleActionError(err, () => void start());
-    } finally {
-      setBusy(false);
-    }
+    await job.start();
   };
 
   const scanImage = async () => {
@@ -173,12 +159,6 @@ export function ImagerModal() {
       setOpeningImage(false);
     }
   };
-
-  const running = progress?.state === "running";
-  const done = progress?.state === "done";
-  const failed = progress?.state === "failed";
-  const cancelled = progress?.state === "cancelled";
-  const finished = !!progress && !running;
 
   return (
     <Modal
@@ -201,14 +181,7 @@ export function ImagerModal() {
             {t("common.close")}
           </Button>
         ) : running ? (
-          <Button
-            onClick={() => {
-              void bridge()
-                .cancelImaging(progress.jobId)
-                .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
-              setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
-            }}
-          >
+          <Button onClick={job.cancel}>
             {t("imager.stop")}
           </Button>
         ) : (
@@ -295,7 +268,7 @@ export function ImagerModal() {
               )}
             </div>
             {dest && dest.freeBytes != null && !dest.sameDevice && !noSpace && (
-              <span className="text-[11.5px] text-subtle">{t("imager.freeOnDevice", { size: formatBytes(dest.freeBytes), device: dest.deviceName })}</span>
+              <span className="text-[11.5px] text-subtle">{t("imager.freeOnDevice", { size: isolateLtr(formatBytes(dest.freeBytes)), device: dest.deviceName })}</span>
             )}
             {dest?.sameDevice && (
               <Callout tone="danger" icon={<OctagonAlert size={16} />} title={t("imager.chooseDifferentDrive")}>
@@ -309,7 +282,7 @@ export function ImagerModal() {
             )}
             {noSpace && device && (
               <Callout tone="caution" icon={<AlertTriangle size={16} />} title={t("recovery.notEnoughSpaceTitle")}>
-                {t("imager.notEnoughSpaceBody", { needed: formatBytes(device.size), available: formatBytes(dest?.freeBytes ?? 0) })}
+                {t("imager.notEnoughSpaceBody", { needed: isolateLtr(formatBytes(device.size)), available: isolateLtr(formatBytes(dest?.freeBytes ?? 0)) })}
               </Callout>
             )}
             <p className="flex items-start gap-1.5 text-[11.5px] leading-snug text-subtle">
@@ -444,10 +417,10 @@ function RescueProgress({ progress: p, retries }: { progress: ImagingProgress; r
       </div>
 
       <dl className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-[9px] border border-line bg-sunken/50 px-3.5 py-3 sm:grid-cols-4">
-        <Stat label={t("imager.rescued")} value={formatBytes(p.rescuedBytes)} sub={t("imager.ofTotal", { total: formatBytes(p.bytesTotal) })} />
-        <Stat label={t("imager.readRate")} value={running ? formatRate(rate) : "—"} sub={eta !== null ? t("imager.durationLeft", { duration: formatDuration(eta) }) : undefined} />
+        <Stat label={t("imager.rescued")} value={formatBytes(p.rescuedBytes)} sub={t("imager.ofTotal", { total: isolateLtr(formatBytes(p.bytesTotal)) })} />
+        <Stat label={t("imager.readRate")} value={running ? formatRate(rate) : "—"} sub={eta !== null ? t("imager.durationLeft", { duration: isolateLtr(formatDuration(eta)) }) : undefined} />
         <Stat label={t("imager.badAreas")} value={formatCount(p.badAreas)} tone={p.badAreas > 0 ? "caution" : undefined} />
-        <Stat label={t("imager.unreadable")} value={formatBytes(p.badBytes)} tone={p.badBytes > 0 ? "danger" : undefined} sub={pending > 0 ? t("imager.toRevisit", { size: formatBytes(pending) }) : undefined} />
+        <Stat label={t("imager.unreadable")} value={formatBytes(p.badBytes)} tone={p.badBytes > 0 ? "danger" : undefined} sub={pending > 0 ? t("imager.toRevisit", { size: isolateLtr(formatBytes(pending)) }) : undefined} />
       </dl>
 
       {running && (
@@ -472,7 +445,7 @@ function RescueProgress({ progress: p, retries }: { progress: ImagingProgress; r
       </div>
 
       {done && p.badBytes > 0 && (
-        <Callout tone="caution" icon={<AlertTriangle size={16} />} title={t("imager.unreadableTitle", { size: formatBytes(p.badBytes) })}>
+        <Callout tone="caution" icon={<AlertTriangle size={16} />} title={t("imager.unreadableTitle", { size: isolateLtr(formatBytes(p.badBytes)) })}>
           {t("imager.unreadableBody")}
         </Callout>
       )}

@@ -169,12 +169,18 @@ interface State {
   /** Mutable indexes; `rev` bumps whenever they change. */
   entries: Map<string, FsEntry>;
   children: Map<string | null, string[]>;
+  /** Monotonic per-parent version bumped whenever a folder's direct child list changes. */
+  childrenVersion: Map<string | null, number>;
   entryMeta: Map<string, EntryMeta>;
   viewCounts: ViewCounts;
   extCounts: Map<string, number>;
   folderTotals: Map<string, number>;
   folderBytes: Map<string, number>;
   rev: number;
+  /** Bumped only when existing entries are mutated/reparented or indexes reset (not pure appends). */
+  entryMutationRev: number;
+  /** True while a `reset` re-pull is staging replacement rows off to the side before atomic swap. */
+  refreshingListing: boolean;
   switchingCheckpoint: boolean;
   /** Mid-scan listing freeze mode: live updates, auto-frozen on interaction, or manually paused. */
   listingFreeze: ListingFreezeMode;
@@ -414,6 +420,146 @@ export function applyTheme(t: ThemePref) {
   document.documentElement.classList.toggle("dark", dark);
 }
 
+interface IndexBundle {
+  entries: Map<string, FsEntry>;
+  children: Map<string | null, string[]>;
+  childIndex: Map<string, number>;
+  childrenVersion: Map<string | null, number>;
+  entryMeta: Map<string, EntryMeta>;
+  viewCounts: ViewCounts;
+  extCounts: Map<string, number>;
+  folderTotals: Map<string, number>;
+  folderBytes: Map<string, number>;
+}
+
+function createEmptyIndexBundle(): IndexBundle {
+  return {
+    entries: new Map(),
+    children: new Map(),
+    childIndex: new Map(),
+    childrenVersion: new Map(),
+    entryMeta: new Map(),
+    viewCounts: emptyCounts(),
+    extCounts: new Map(),
+    folderTotals: new Map(),
+    folderBytes: new Map(),
+  };
+}
+
+function bumpChildVersion(childrenVersion: Map<string | null, number>, parentId: string | null) {
+  childrenVersion.set(parentId, (childrenVersion.get(parentId) ?? 0) + 1);
+}
+
+/** O(1) child removal using swap-remove with per-entry position tracking. */
+function removeChildO1(bundle: IndexBundle, parentId: string | null, entryId: string) {
+  const sibs = bundle.children.get(parentId);
+  if (!sibs) return;
+  let idx = bundle.childIndex.get(entryId);
+  if (idx === undefined || sibs[idx] !== entryId) {
+    idx = sibs.indexOf(entryId);
+  }
+  if (idx < 0) return;
+  const lastId = sibs.pop()!;
+  if (idx < sibs.length) {
+    sibs[idx] = lastId;
+    bundle.childIndex.set(lastId, idx);
+  }
+  bundle.childIndex.delete(entryId);
+  bumpChildVersion(bundle.childrenVersion, parentId);
+}
+
+function appendChildO1(bundle: IndexBundle, parentId: string | null, entryId: string) {
+  let sibs = bundle.children.get(parentId);
+  if (!sibs) {
+    sibs = [];
+    bundle.children.set(parentId, sibs);
+  }
+  bundle.childIndex.set(entryId, sibs.length);
+  sibs.push(entryId);
+  bumpChildVersion(bundle.childrenVersion, parentId);
+}
+
+function rebuildFolderTotalsOn(bundle: Pick<IndexBundle, "entries" | "folderTotals" | "folderBytes">) {
+  const { entries, folderTotals, folderBytes } = bundle;
+  folderTotals.clear();
+  folderBytes.clear();
+  for (const e of entries.values()) {
+    if (e.kind !== "file") continue;
+    let p = e.parentId;
+    let depth = 0;
+    while (p && depth < 128) {
+      folderTotals.set(p, (folderTotals.get(p) ?? 0) + 1);
+      folderBytes.set(p, (folderBytes.get(p) ?? 0) + e.size);
+      p = entries.get(p)?.parentId ?? null;
+      depth++;
+    }
+  }
+}
+
+function indexBatchInto(bundle: IndexBundle, list: FsEntry[]): { needsFolderRebuild: boolean; mutatedExisting: boolean } {
+  const { entries, children, entryMeta, viewCounts, extCounts, folderTotals, folderBytes } = bundle;
+  let needsFolderRebuild = false;
+  let mutatedExisting = false;
+
+  for (const e of list) {
+    const prev = entries.get(e.id);
+    const ext = e.kind === "file" ? extOf(e.name) : "";
+    if (prev) {
+      const prevMeta = entryMeta.get(e.id);
+      applyCountsDelta(viewCounts, extCounts, prev, prevMeta?.ext ?? "", -1);
+      if (prev.parentId !== e.parentId) {
+        removeChildO1(bundle, prev.parentId, e.id);
+        appendChildO1(bundle, e.parentId, e.id);
+        needsFolderRebuild = true;
+        mutatedExisting = true;
+      }
+      if (prev.size !== e.size || prev.health !== e.health) {
+        mutatedExisting = true;
+      }
+    } else {
+      appendChildO1(bundle, e.parentId, e.id);
+    }
+    entries.set(e.id, e);
+    entryMeta.set(e.id, {
+      nameKey: e.name.toLowerCase(),
+      modMs: e.modified ? Date.parse(e.modified) : 0,
+      ext,
+    });
+    applyCountsDelta(viewCounts, extCounts, e, ext, 1);
+
+    if (!prev) {
+      if (e.kind === "file") {
+        let p = e.parentId;
+        let depth = 0;
+        while (p && depth < 128) {
+          folderTotals.set(p, (folderTotals.get(p) ?? 0) + 1);
+          folderBytes.set(p, (folderBytes.get(p) ?? 0) + e.size);
+          const parent = entries.get(p);
+          if (!parent) {
+            needsFolderRebuild = true;
+            break;
+          }
+          p = parent.parentId;
+          depth++;
+        }
+      } else if (children.has(e.id)) {
+        // A folder arrived after some of its children: recompute ancestor totals lazily.
+        needsFolderRebuild = true;
+      }
+    } else if (e.kind === "file" && prev.size !== e.size) {
+      const delta = e.size - prev.size;
+      let p = e.parentId;
+      let depth = 0;
+      while (p && depth < 128) {
+        folderBytes.set(p, Math.max(0, (folderBytes.get(p) ?? 0) + delta));
+        p = entries.get(p)?.parentId ?? null;
+        depth++;
+      }
+    }
+  }
+  return { needsFolderRebuild, mutatedExisting: mutatedExisting || needsFolderRebuild };
+}
+
 const PULL_PAGE_SIZE = 8000;
 const PULL_YIELD_BUDGET_MS = 12;
 const REV_THROTTLE_MS = 450;
@@ -432,6 +578,7 @@ let revTimer: ReturnType<typeof setTimeout> | null = null;
 let folderRebuildTimer: ReturnType<typeof setTimeout> | null = null;
 let folderTotalsDirty = false;
 let lastRevAt = 0;
+let liveChildIndex = new Map<string, number>();
 let dupJobId: string | null = null;
 let dupUnsub: Unsubscribe | null = null;
 let dupEpoch = 0;
@@ -453,7 +600,22 @@ export const useApp = create<State & Actions>((set, get) => {
     folderTotalsDirty = false;
   };
 
-  const bumpRev = (immediate: boolean) => {
+  const liveBundle = (): IndexBundle => {
+    const s = get();
+    return {
+      entries: s.entries,
+      children: s.children,
+      childIndex: liveChildIndex,
+      childrenVersion: s.childrenVersion,
+      entryMeta: s.entryMeta,
+      viewCounts: s.viewCounts,
+      extCounts: s.extCounts,
+      folderTotals: s.folderTotals,
+      folderBytes: s.folderBytes,
+    };
+  };
+
+  const bumpRev = (immediate: boolean, mutatedExisting = false) => {
     const now = performance.now();
     const throttle = get().entries.size > 50_000 ? REV_THROTTLE_LARGE_MS : REV_THROTTLE_MS;
     if (immediate || lastRevAt === 0 || now - lastRevAt >= throttle) {
@@ -462,8 +624,14 @@ export const useApp = create<State & Actions>((set, get) => {
         revTimer = null;
       }
       lastRevAt = now;
-      set((s) => ({ rev: s.rev + 1 }));
+      set((s) => ({
+        rev: s.rev + 1,
+        ...(mutatedExisting ? { entryMutationRev: s.entryMutationRev + 1 } : {}),
+      }));
       return;
+    }
+    if (mutatedExisting) {
+      set((s) => ({ entryMutationRev: s.entryMutationRev + 1 }));
     }
     if (revTimer === null) {
       const waitMs = Math.max(16, throttle - (now - lastRevAt));
@@ -479,6 +647,8 @@ export const useApp = create<State & Actions>((set, get) => {
     const s = get();
     s.entries.clear();
     s.children.clear();
+    liveChildIndex.clear();
+    s.childrenVersion.clear();
     s.entryMeta.clear();
     s.extCounts.clear();
     s.folderTotals.clear();
@@ -494,20 +664,7 @@ export const useApp = create<State & Actions>((set, get) => {
       clearTimeout(folderRebuildTimer);
       folderRebuildTimer = null;
     }
-    const { entries, folderTotals, folderBytes } = get();
-    folderTotals.clear();
-    folderBytes.clear();
-    for (const e of entries.values()) {
-      if (e.kind !== "file") continue;
-      let p = e.parentId;
-      let depth = 0;
-      while (p && depth < 128) {
-        folderTotals.set(p, (folderTotals.get(p) ?? 0) + 1);
-        folderBytes.set(p, (folderBytes.get(p) ?? 0) + e.size);
-        p = entries.get(p)?.parentId ?? null;
-        depth++;
-      }
-    }
+    rebuildFolderTotalsOn(get());
   };
 
   const scheduleFolderRebuild = (immediate: boolean) => {
@@ -521,101 +678,78 @@ export const useApp = create<State & Actions>((set, get) => {
         folderRebuildTimer = null;
         if (folderTotalsDirty) {
           rebuildFolderTotals();
-          bumpRev(false);
+          bumpRev(false, true);
         }
       }, FOLDER_REBUILD_MS);
     }
   };
 
+  const commitStagedBundle = (staged: IndexBundle) => {
+    clearTimers();
+    liveChildIndex = staged.childIndex;
+    lastRevAt = performance.now();
+    set((s) => ({
+      entries: staged.entries,
+      children: staged.children,
+      childrenVersion: staged.childrenVersion,
+      entryMeta: staged.entryMeta,
+      viewCounts: staged.viewCounts,
+      extCounts: staged.extCounts,
+      folderTotals: staged.folderTotals,
+      folderBytes: staged.folderBytes,
+      refreshingListing: false,
+      rev: s.rev + 1,
+      entryMutationRev: s.entryMutationRev + 1,
+    }));
+  };
+
   const index = (list: FsEntry[], reset: boolean, immediateRev = false) => {
     const s = get();
-    const { entries, children, entryMeta, viewCounts, extCounts, folderTotals, folderBytes } = s;
-    const wasEmpty = entries.size === 0;
-    if (reset) clearIndexes();
-
-    let needsFolderRebuild = false;
-    for (const e of list) {
-      const prev = entries.get(e.id);
-      const ext = e.kind === "file" ? extOf(e.name) : "";
-      if (prev) {
-        const prevMeta = entryMeta.get(e.id);
-        applyCountsDelta(viewCounts, extCounts, prev, prevMeta?.ext ?? "", -1);
-        if (prev.parentId !== e.parentId) {
-          const oldSibs = children.get(prev.parentId);
-          if (oldSibs) {
-            const idx = oldSibs.indexOf(e.id);
-            if (idx >= 0) oldSibs.splice(idx, 1);
-          }
-          const newSibs = children.get(e.parentId);
-          if (newSibs) newSibs.push(e.id);
-          else children.set(e.parentId, [e.id]);
-          needsFolderRebuild = true;
-        }
-      } else {
-        const arr = children.get(e.parentId);
-        if (arr) arr.push(e.id);
-        else children.set(e.parentId, [e.id]);
-      }
-      entries.set(e.id, e);
-      entryMeta.set(e.id, {
-        nameKey: e.name.toLowerCase(),
-        modMs: e.modified ? Date.parse(e.modified) : 0,
-        ext,
-      });
-      applyCountsDelta(viewCounts, extCounts, e, ext, 1);
-
-      if (!prev) {
-        if (e.kind === "file") {
-          let p = e.parentId;
-          let depth = 0;
-          while (p && depth < 128) {
-            folderTotals.set(p, (folderTotals.get(p) ?? 0) + 1);
-            folderBytes.set(p, (folderBytes.get(p) ?? 0) + e.size);
-            const parent = entries.get(p);
-            if (!parent) {
-              needsFolderRebuild = true;
-              break;
-            }
-            p = parent.parentId;
-            depth++;
-          }
-        } else if (children.has(e.id)) {
-          // A folder arrived after some of its children: recompute ancestor totals lazily.
-          needsFolderRebuild = true;
-        }
-      } else if (e.kind === "file" && prev.size !== e.size) {
-        const delta = e.size - prev.size;
-        let p = e.parentId;
-        let depth = 0;
-        while (p && depth < 128) {
-          folderBytes.set(p, Math.max(0, (folderBytes.get(p) ?? 0) + delta));
-          p = entries.get(p)?.parentId ?? null;
-          depth++;
-        }
-      }
+    const wasEmpty = s.entries.size === 0;
+    if (reset) {
+      const staged = createEmptyIndexBundle();
+      const { needsFolderRebuild } = indexBatchInto(staged, list);
+      if (needsFolderRebuild) rebuildFolderTotalsOn(staged);
+      commitStagedBundle(staged);
+      return;
     }
+
+    const { needsFolderRebuild, mutatedExisting } = indexBatchInto(liveBundle(), list);
     if (needsFolderRebuild || (immediateRev && folderTotalsDirty)) {
-      scheduleFolderRebuild(immediateRev || reset);
+      scheduleFolderRebuild(immediateRev);
     }
-    if (list.length > 0 || reset) {
-      bumpRev(immediateRev || reset || wasEmpty);
+    if (list.length > 0) {
+      bumpRev(immediateRev || wasEmpty, mutatedExisting);
     }
   };
 
-  const pullEntries = async (sessionId: string, token: number) => {
+  const pullEntries = async (sessionId: string, token: number, stagedReset = false) => {
     if (pulling) {
       pullAgain = true;
       return;
     }
     pulling = true;
     let sliceStart = performance.now();
+    let staged: IndexBundle | null = stagedReset ? createEmptyIndexBundle() : null;
+    let stagedDirty = false;
     try {
       while (token === pullToken) {
         pullAgain = false;
         const page = await bridge().getEntriesPage(sessionId, pullCursor, PULL_PAGE_SIZE);
         if (token !== pullToken) return;
         pullCursor = page.nextCursor;
-        if (page.entries.length > 0) {
+        if (staged) {
+          if (page.entries.length > 0) {
+            const { needsFolderRebuild } = indexBatchInto(staged, page.entries);
+            if (needsFolderRebuild) stagedDirty = true;
+          }
+          if (!page.hasMore) {
+            if (stagedDirty) rebuildFolderTotalsOn(staged);
+            commitStagedBundle(staged);
+            staged = null;
+            stagedDirty = false;
+          }
+        } else if (page.entries.length > 0) {
           index(page.entries, false, !page.hasMore);
         } else if (!page.hasMore) {
           if (folderTotalsDirty) rebuildFolderTotals();
@@ -634,10 +768,14 @@ export const useApp = create<State & Actions>((set, get) => {
       }
     } catch (err) {
       if (token === pullToken && get().session?.id === sessionId) {
+        if (staged) set({ refreshingListing: false });
         handleActionError(err);
       }
     } finally {
-      if (token === pullToken) pulling = false;
+      if (token === pullToken) {
+        pulling = false;
+        if (get().refreshingListing) set({ refreshingListing: false });
+      }
     }
   };
 
@@ -647,9 +785,17 @@ export const useApp = create<State & Actions>((set, get) => {
     lastExpectedPulled = -1;
     pulling = false;
     pullAgain = false;
-    clearIndexes();
-    bumpRev(true);
-    void pullEntries(sessionId, token);
+    // Stage replacement rows off to the side whenever we already have entries mounted,
+    // so <ListView>/<GridView> never unmounts into <EmptyState> and loses scroll anchor.
+    const stageAtomically = get().entries.size > 0;
+    if (stageAtomically) {
+      set({ refreshingListing: true });
+      void pullEntries(sessionId, token, true);
+    } else {
+      clearIndexes();
+      bumpRev(true, true);
+      void pullEntries(sessionId, token, false);
+    }
   };
 
   const onEvent = (ev: ScanEvent) => {
@@ -781,12 +927,15 @@ export const useApp = create<State & Actions>((set, get) => {
     session: null,
     entries: new Map(),
     children: new Map(),
+    childrenVersion: new Map(),
     entryMeta: new Map(),
     viewCounts: emptyCounts(),
     extCounts: new Map(),
     folderTotals: new Map(),
     folderBytes: new Map(),
     rev: 0,
+    entryMutationRev: 0,
+    refreshingListing: false,
     switchingCheckpoint: false,
     listingFreeze: "live",
     listingRefreshSeq: 0,
@@ -933,6 +1082,8 @@ export const useApp = create<State & Actions>((set, get) => {
         session: s,
         screen: "workspace",
         rev: 0,
+        entryMutationRev: 0,
+        refreshingListing: false,
         switchingCheckpoint: false,
         listingFreeze: "live",
         listingRefreshSeq: 0,
@@ -985,6 +1136,8 @@ export const useApp = create<State & Actions>((set, get) => {
         selection: new Set(),
         focusedId: null,
         rev: 0,
+        entryMutationRev: 0,
+        refreshingListing: false,
         switchingCheckpoint: false,
         listingFreeze: "live",
         listingRefreshSeq: 0,
@@ -1029,6 +1182,7 @@ export const useApp = create<State & Actions>((set, get) => {
           focusedId: null,
           folderId: null,
           view: { kind: "all" },
+          filters: DEFAULT_FILTERS,
           listingFreeze: "live",
           listingRefreshSeq: 0,
           ...resetSessionTools(),

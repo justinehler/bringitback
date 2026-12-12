@@ -11,8 +11,8 @@ type AudioPayload = Extract<PreviewPayload, { kind: "audio" }>;
 
 /**
  * Shared playback clock. With a real media URL (engine-backed) it follows the
- * element; without one (sample data) it advances on its own so the controls,
- * scrubber and damaged-range behaviour can be exercised.
+ * element; without one (sample data) it advances on its own so the controls
+ * and scrubber can be exercised.
  */
 function usePlayback(initialDuration: number, el: HTMLMediaElement | null, hasUrl: boolean) {
   const [time, setTime] = useState(0);
@@ -116,7 +116,7 @@ function usePlayback(initialDuration: number, el: HTMLMediaElement | null, hasUr
   return { time, duration, playing, toggle, seek, muted, toggleMute, mediaError };
 }
 
-function Scrubber({ time, duration, damaged, onSeek, children }: { time: number; duration: number; damaged: Array<[number, number]>; onSeek: (t: number) => void; children?: React.ReactNode }) {
+function Scrubber({ time, duration, onSeek, children }: { time: number; duration: number; onSeek: (t: number) => void; children?: React.ReactNode }) {
   const { t } = useTranslation();
   const ref = useRef<HTMLDivElement>(null);
   const pct = duration > 0 ? Math.max(0, Math.min(100, (time / duration) * 100)) : 0;
@@ -149,10 +149,6 @@ function Scrubber({ time, duration, damaged, onSeek, children }: { time: number;
       dir="ltr"
     >
       {children}
-      {duration > 0 &&
-        damaged.map(([a, b], i) => (
-          <div key={i} title={t("health.overwritten")} className="hatch-overwritten absolute inset-y-0 opacity-70" style={{ left: `${(a / duration) * 100}%`, width: `${((b - a) / duration) * 100}%` }} />
-        ))}
       <div className="pointer-events-none absolute inset-y-0 w-0.5 -translate-x-1/2 rounded bg-accent" style={{ left: `${pct}%` }} />
     </div>
   );
@@ -162,7 +158,6 @@ export function VideoPreview({ p, fullViewport = false }: { p: VideoPayload; ful
   const { t } = useTranslation();
   const [el, setEl] = useState<HTMLVideoElement | null>(null);
   const { time, duration, playing, toggle, seek, muted, toggleMute, mediaError } = usePlayback(p.durationSec, el, !!p.url);
-  const inDamage = p.damaged.some(([a, b]) => time >= a && time < b);
   const pct = duration > 0 ? Math.max(0, Math.min(100, (time / duration) * 100)) : 0;
 
   return (
@@ -176,9 +171,6 @@ export function VideoPreview({ p, fullViewport = false }: { p: VideoPayload; ful
             alt=""
             draggable={false}
             className="size-full object-cover"
-            style={{
-              filter: inDamage ? "grayscale(1) contrast(2.2) brightness(0.55)" : undefined,
-            }}
           />
         )}
         {mediaError && (
@@ -186,12 +178,7 @@ export function VideoPreview({ p, fullViewport = false }: { p: VideoPayload; ful
             {mediaError}
           </div>
         )}
-        {!mediaError && inDamage && (
-          <div className="absolute inset-0 flex items-center justify-center bg-[repeating-linear-gradient(0deg,rgba(255,255,255,0.05)_0_2px,transparent_2px_6px)]">
-            <span className="rounded-[6px] bg-black/75 px-2.5 py-1 text-[12px] font-medium text-white">{t("detail.overwrittenSegment")}</span>
-          </div>
-        )}
-        {!mediaError && !playing && !inDamage && (
+        {!mediaError && !playing && (
           <div className="absolute inset-0 flex items-center justify-center">
             <span className="flex size-12 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm">
               <Play size={20} fill="currentColor" className="ml-0.5" />
@@ -207,7 +194,7 @@ export function VideoPreview({ p, fullViewport = false }: { p: VideoPayload; ful
           {formatClock(time)} / {duration > 0 ? formatClock(duration) : "—"}
         </span>
         <div className="relative h-5 flex-1">
-          <Scrubber time={time} duration={duration} damaged={p.damaged} onSeek={seek}>
+          <Scrubber time={time} duration={duration} onSeek={seek}>
             <div className="absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 rounded-full bg-white/20" />
             <div className="absolute top-1/2 left-0 h-1 -translate-y-1/2 rounded-full bg-white/70" style={{ width: `${pct}%` }} />
           </Scrubber>
@@ -250,13 +237,12 @@ export function AudioPreview({ p }: { p: AudioPayload }) {
             {playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" className="ml-0.5" />}
           </button>
           <div className="relative h-14 flex-1">
-            <Scrubber time={time} duration={duration} damaged={p.damaged} onSeek={seek}>
+            <Scrubber time={time} duration={duration} onSeek={seek}>
               {bars.length > 0 ? (
                 <div className="absolute inset-0 flex items-center gap-[2px]">
                   {bars.map((v, i) => {
                     const at = i / bars.length;
-                    const dmg = duration > 0 && p.damaged.some(([a, b]) => at * duration >= a && at * duration < b);
-                    return <div key={i} className={cx("flex-1 rounded-full", dmg ? "bg-overwritten/35" : at <= progress ? "bg-accent" : "bg-line-strong")} style={{ height: `${Math.max(6, v * 100)}%` }} />;
+                    return <div key={i} className={cx("flex-1 rounded-full", at <= progress ? "bg-accent" : "bg-line-strong")} style={{ height: `${Math.max(6, v * 100)}%` }} />;
                   })}
                 </div>
               ) : (

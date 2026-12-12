@@ -3,7 +3,8 @@ import { useTranslation } from "react-i18next";
 import { CheckCircle2, Circle, DatabaseBackup, Filter, FolderOpen, Info, OctagonAlert, RotateCcw } from "lucide-react";
 import { bridge, type BackupDiffPhase, type BackupDiffProgress } from "@/api/bridge";
 import { Button, Callout, Modal, ProgressBar, Spinner, cx } from "@/components/ui";
-import { formatBytes, formatCount } from "@/lib/format";
+import { formatBytes, formatCount, isolateLtr } from "@/lib/format";
+import { deriveJobStatus } from "@/lib/useBackgroundJob";
 import { useApp } from "@/state/store";
 
 const PHASES: Array<{ key: Exclude<BackupDiffPhase, "done">; labelKey: string }> = [
@@ -35,8 +36,8 @@ export function BackupDiffModal() {
     // Only when the dialog opens: picking a new folder must not be overridden by old results.
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const running = starting || progress?.state === "running";
-  const finished = progress && progress.state !== "running" ? progress : null;
+  const { running, finished: isFinished } = deriveJobStatus(progress, starting);
+  const finished = isFinished ? progress : null;
   const close = () => setOpen(false);
 
   const pick = async () => {
@@ -163,7 +164,7 @@ function RunningView({ p }: { p: BackupDiffProgress | null }) {
       <div className="tnum flex flex-wrap justify-between gap-x-4 gap-y-1 font-mono text-[11.5px] text-muted">
         <span>{t("backupDiff.backupFilesIndexed", { count: p?.backupFilesWalked ?? 0 })}</span>
         {p && p.filesTotal > 0 && <span>{t("backupDiff.filesCompared", { done: formatCount(p.filesChecked), total: formatCount(p.filesTotal) })}</span>}
-        {p && p.bytesHashed > 0 && <span dir="ltr">{t("backupDiff.bytesHashed", { size: formatBytes(p.bytesHashed) })}</span>}
+        {p && p.bytesHashed > 0 && <span dir="ltr">{t("backupDiff.bytesHashed", { size: isolateLtr(formatBytes(p.bytesHashed)) })}</span>}
       </div>
       <p className="text-[11.5px] text-subtle">{t("backupDiff.backgroundHint")}</p>
     </section>

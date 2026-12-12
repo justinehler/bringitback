@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { isolateLtr } from "../lib/format";
 import { SUPPORTED_LOCALES, getLocaleInfo, resolveLocaleTag } from "./locales";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -206,4 +208,116 @@ test("all present locale JSON bundles have exact CLDR key parity and matching pl
     }
     assert.deepEqual(extra, [], `[${code}] unexpected extra keys: ${extra.join(", ")}`);
   }
+});
+
+const LTR_ISOLATE_FUNCS = new Set(["formatBytes", "formatRate", "formatDuration", "hex"]);
+const HEX_PREFIX_RE = /(?:^|[^A-Za-z0-9_])0x/i;
+
+function hasUnbalancedBidiControls(text: string): string | null {
+  let isolateDepth = 0;
+  let embedDepth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\u2066" || ch === "\u2067" || ch === "\u2068") {
+      isolateDepth++;
+    } else if (ch === "\u2069") {
+      isolateDepth--;
+      if (isolateDepth < 0) return "unmatched PDI (U+2069)";
+    } else if (ch === "\u202A" || ch === "\u202B" || ch === "\u202D" || ch === "\u202E") {
+      embedDepth++;
+    } else if (ch === "\u202C") {
+      embedDepth--;
+      if (embedDepth < 0) return "unmatched PDF (U+202C)";
+    }
+  }
+  if (isolateDepth !== 0) return `${isolateDepth} unclosed BiDi isolate(s)`;
+  if (embedDepth !== 0) return `${embedDepth} unclosed BiDi embedding/override(s)`;
+  return null;
+}
+
+test("isolateLtr wraps LTR tokens in LRI..PDI and is idempotent", () => {
+  assert.equal(isolateLtr(""), "");
+  assert.equal(isolateLtr("12.4 GB"), "\u206612.4 GB\u2069");
+  assert.equal(isolateLtr(isolateLtr("12.4 GB")), "\u206612.4 GB\u2069");
+  assert.equal(isolateLtr("0x1A2B"), "\u20660x1A2B\u2069");
+  // Two adjacent already-isolated spans are not a single outer isolate, so wrapping isolates the whole pair.
+  assert.equal(isolateLtr("\u20661 MB\u2069 / \u20662 MB\u2069"), "\u2066\u20661 MB\u2069 / \u20662 MB\u2069\u2069");
+  assert.equal(hasUnbalancedBidiControls(isolateLtr("12.4 GB")), null);
+});
+
+test("every formatBytes/formatRate/formatDuration/hex/0x interpolation in t() is wrapped in isolateLtr()", () => {
+  const violations: string[] = [];
+
+  for (const file of walkSourceFiles(SRC_ROOT)) {
+    const src = fs.readFileSync(file, "utf8");
+    const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+
+    const checkValueExpr = (node: ts.Node) => {
+      // Stop descending once safely wrapped in isolateLtr(...).
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "isolateLtr") {
+        return;
+      }
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression;
+        const name = ts.isIdentifier(callee)
+          ? callee.text
+          : ts.isPropertyAccessExpression(callee)
+            ? callee.name.text
+            : null;
+        if (name && LTR_ISOLATE_FUNCS.has(name)) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push(`${path.relative(SRC_ROOT, file)}:${line}: ${node.getText(sf)}`);
+          return;
+        }
+      } else if (
+        (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) &&
+        HEX_PREFIX_RE.test(node.text)
+      ) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        violations.push(`${path.relative(SRC_ROOT, file)}:${line}: ${node.getText(sf)}`);
+        return;
+      }
+      ts.forEachChild(node, checkValueExpr);
+    };
+
+    const visit = (node: ts.Node) => {
+      if (ts.isCallExpression(node) && node.arguments.length >= 2) {
+        const expr = node.expression;
+        const isT =
+          (ts.isIdentifier(expr) && expr.text === "t") ||
+          (ts.isPropertyAccessExpression(expr) && expr.name.text === "t");
+        if (isT && ts.isObjectLiteralExpression(node.arguments[1]!)) {
+          for (const prop of node.arguments[1]!.properties) {
+            if (ts.isPropertyAssignment(prop)) {
+              checkValueExpr(prop.initializer);
+            } else if (ts.isSpreadAssignment(prop)) {
+              checkValueExpr(prop.expression);
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+
+    visit(sf);
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found LTR tokens passed into t() without isolateLtr():\n${violations.join("\n")}`,
+  );
+});
+
+test("RTL locales (ar, he, fa, ur) have zero unbalanced BiDi control characters", () => {
+  const rtlLocales = ["ar", "he", "fa", "ur"];
+  const problems: string[] = [];
+  for (const code of rtlLocales) {
+    const locMap = loadLocaleJson(code);
+    for (const [k, v] of locMap) {
+      const err = hasUnbalancedBidiControls(v);
+      if (err) problems.push(`[${code}] ${k}: ${err}`);
+    }
+  }
+  assert.deepEqual(problems, [], `Unbalanced BiDi control characters found:\n${problems.join("\n")}`);
 });

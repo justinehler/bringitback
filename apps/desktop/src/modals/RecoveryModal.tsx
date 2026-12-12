@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CheckCircle2, Film, FolderOpen, HardDrive, Minimize2, OctagonAlert, ShieldAlert, AlertTriangle, X } from "lucide-react";
+import { CheckCircle2, Film, FolderOpen, Minimize2, OctagonAlert, ShieldAlert, AlertTriangle, X } from "lucide-react";
 import { bridge, type ConflictStrategy, type DestinationCheck, type DestinationInfo, type RecoveryProgress } from "@/api/bridge";
 import { cancelRecoveryJob, enqueueRecoveryJob, minimizeRecoveryJob, releaseRecoveryJob, takePendingModalJob, useRecoveryJobs } from "@/components/RecoveryTray";
 import { Button, Callout, IconButton, Modal, ProgressBar, Segmented, Spinner, Switch, Tag, cx } from "@/components/ui";
-import { formatBytes, formatCount } from "@/lib/format";
+import { formatBytes, formatCount, isolateLtr } from "@/lib/format";
 import { getRevealLabel } from "@/lib/platform";
 import { descendantFiles } from "@/state/derived";
 import { useApp } from "@/state/store";
@@ -51,10 +51,8 @@ function RecoveryModalInner() {
   const rev = useApp((s) => s.rev);
   const session = useApp((s) => s.session);
   const devices = useApp((s) => s.devices);
-  const mode = useApp((s) => s.mode);
   const toast = useApp((s) => s.toast);
 
-  const [suggested, setSuggested] = useState<DestinationInfo[]>([]);
   const [dest, setDest] = useState<DestinationCheck | null>(null);
   const [lastDest, setLastDest] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
@@ -129,10 +127,6 @@ function RecoveryModalInner() {
     const pending = takePendingModalJob();
     jobRef.current = pending;
     setJobId(pending);
-    void bridge()
-      .suggestedDestinations()
-      .then((d) => mountedRef.current && setSuggested(d))
-      .catch(() => undefined);
 
     // Pre-select the folder used last time, when it's still a safe place to write.
     const last = readLastDest();
@@ -289,7 +283,7 @@ function RecoveryModalInner() {
     setOpen(false);
   };
 
-  const recoverSummary = t("recovery.recoverSummary", { files: t("common.fileCount", { count: stats.recoverable }), size: formatBytes(stats.bytes) });
+  const recoverSummary = t("recovery.recoverSummary", { files: t("common.fileCount", { count: stats.recoverable }), size: isolateLtr(formatBytes(stats.bytes)) });
   const title = done
     ? progress.state === "done"
       ? t("recovery.complete")
@@ -300,7 +294,7 @@ function RecoveryModalInner() {
       ? t("recovery.recoveringFiles")
       : recoverSummary;
 
-  const showPath = dest && !suggested.some((s) => s.path === dest.path);
+  const showPath = dest !== null;
 
   return (
     <Modal
@@ -366,38 +360,6 @@ function RecoveryModalInner() {
 
           <section className="flex flex-col gap-2">
             <h3 className="text-[12.5px] font-semibold">{t("recovery.saveRecoveredTo")}</h3>
-            {mode === "mock" && suggested.length > 0 && (
-              <div className="flex flex-col overflow-hidden rounded-[9px] border border-line" role="radiogroup" aria-label={t("recovery.destinationAria")}>
-                {suggested.map((d) => {
-                  const same = d.deviceId === session?.deviceId;
-                  const sel = dest?.path === d.path;
-                  return (
-                    <button
-                      key={d.path}
-                      type="button"
-                      role="radio"
-                      aria-checked={sel}
-                      onClick={() => void choose(d)}
-                      className={cx("flex items-center gap-3 border-b border-line px-3 py-2 text-start last:border-b-0", sel ? "bg-accent-soft" : "hover:bg-hover")}
-                    >
-                      <span className={cx("flex size-4 items-center justify-center rounded-full border", sel ? "border-accent" : "border-line-strong")}>{sel && <span className="size-2 rounded-full bg-accent" />}</span>
-                      <HardDrive size={15} className="text-subtle" />
-                      <span className="min-w-0 flex-1">
-                        <span className="flex items-center gap-1.5">
-                          <span className="truncate text-[12.5px]">{d.label}</span>
-                          {d.path === lastDest && <Tag tone="accent">{t("recovery.lastUsed")}</Tag>}
-                        </span>
-                        <span className="block truncate text-[11px] text-subtle">
-                          {d.deviceName}
-                          {same && <span className="ms-1.5 text-overwritten">{t("recovery.sameDriveAsScan")}</span>}
-                        </span>
-                      </span>
-                      <span className="font-mono text-[11px] text-subtle">{d.freeBytes != null ? t("recovery.freeBytes", { size: formatBytes(d.freeBytes) }) : ""}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
             <div className="flex min-w-0 items-center gap-2">
               <Button icon={<FolderOpen size={14} />} onClick={() => void pick()}>
                 {showPath ? t("recovery.changeFolder") : t("recovery.chooseFolder")}
@@ -420,8 +382,8 @@ function RecoveryModalInner() {
             )}
             {dest && !dest.sameDevice && noSpace && (
               <Callout tone="caution" icon={<AlertTriangle size={16} />} title={t("recovery.notEnoughSpaceTitle")}>
-                {t("recovery.notEnoughSpaceBody", { needed: formatBytes(stats.bytes), available: formatBytes(effectiveFree ?? 0) })}
-                {pendingDestBytes > 0 ? ` ${t("recovery.reservedByRunning", { reserved: formatBytes(pendingDestBytes) })}` : ""}.
+                {t("recovery.notEnoughSpaceBody", { needed: isolateLtr(formatBytes(stats.bytes)), available: isolateLtr(formatBytes(effectiveFree ?? 0)) })}
+                {pendingDestBytes > 0 ? ` ${t("recovery.reservedByRunning", { reserved: isolateLtr(formatBytes(pendingDestBytes)) })}` : ""}.
               </Callout>
             )}
             {dest && !dest.writable && (
@@ -548,7 +510,7 @@ function ProgressView({ p }: { p: RecoveryProgress }) {
       <ProgressBar value={frac} />
       <div className="flex justify-between font-mono text-[11.5px] text-muted">
         <span>{t("recovery.filesProgress", { done: formatCount(p.filesDone), total: formatCount(p.filesTotal) })}</span>
-        <span dir="ltr">{t("recovery.bytesProgress", { done: formatBytes(p.bytesDone), total: formatBytes(p.bytesTotal) })}</span>
+        <span dir="ltr">{t("recovery.bytesProgress", { done: isolateLtr(formatBytes(p.bytesDone)), total: isolateLtr(formatBytes(p.bytesTotal)) })}</span>
       </div>
       <div className="truncate text-[12px] text-subtle" dir="ltr">
         {p.currentFile ?? t("common.preparing")}

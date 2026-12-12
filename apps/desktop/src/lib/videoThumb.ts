@@ -12,12 +12,16 @@ export const MAX_VIDEO_THUMB_ENTRIES = 120;
 export const MAX_VIDEO_THUMB_FAILED = 512;
 export const MAX_VIDEO_THUMB_CONCURRENCY = 2;
 export const VIDEO_THUMB_TIMEOUT_MS = 8_000;
+export const VIDEO_THUMB_MAX_RETRIES = 3;
+export const VIDEO_THUMB_RETRY_BASE_MS = 1_000;
 
 export interface VideoThumbOptions {
   maxEntries?: number;
   maxFailed?: number;
   maxConcurrency?: number;
   timeoutMs?: number;
+  maxRetries?: number;
+  retryBaseMs?: number;
 }
 
 export interface VideoThumbRequest {
@@ -34,16 +38,32 @@ interface PendingJob {
   key: string;
   sessionId: string;
   mediaUrl: string;
+  embeddedThumbUrl: string | null;
   size: number;
   waiters: Set<Waiter>;
   active: boolean;
   abortController: AbortController | null;
 }
 
+interface FailureRecord {
+  attempts: number;
+  nextRetryAt: number;
+  permanent: boolean;
+}
+
 export interface VideoThumbManager {
   getCached(sessionId: string, entryId: string): string | null;
   isFailed(sessionId: string, entryId: string): boolean;
-  request(sessionId: string, entryId: string, mediaUrl: string, size: number, signal?: AbortSignal): VideoThumbRequest;
+  /** Remaining backoff ms for a transient failure, or null if not failed or permanently failed. */
+  getRetryDelayMs(sessionId: string, entryId: string): number | null;
+  request(
+    sessionId: string,
+    entryId: string,
+    mediaUrl: string,
+    size: number,
+    signal?: AbortSignal,
+    embeddedThumbUrl?: string | null,
+  ): VideoThumbRequest;
   clear(sessionId?: string): void;
   stats(): { cached: number; failed: number; active: number; queued: number };
 }
@@ -52,12 +72,49 @@ function makeKey(sessionId: string, entryId: string): string {
   return `${sessionId}:${entryId}`;
 }
 
-function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number, signal: AbortSignal): Promise<Blob | null> {
-  if (signal.aborted || typeof document === "undefined") {
-    return Promise.resolve(null);
+type ExtractOutcome =
+  | { kind: "ok"; blob: Blob }
+  | { kind: "transient" }
+  | { kind: "permanent" }
+  | { kind: "aborted" };
+
+async function tryEmbeddedThumb(embeddedThumbUrl: string, signal: AbortSignal): Promise<ExtractOutcome | null> {
+  if (signal.aborted) return { kind: "aborted" };
+  if (typeof fetch !== "function") return null;
+  try {
+    const res = await fetch(embeddedThumbUrl, { signal });
+    if (signal.aborted) return { kind: "aborted" };
+    if (res.status === 503 || res.status >= 500) {
+      return { kind: "transient" };
+    }
+    if (res.ok) {
+      const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+      // `/thumb/` returns a generic `image/svg+xml` placeholder when a video has no embedded cover art.
+      // Only treat real raster image responses (JPEG/PNG/WebP/etc.) as embedded thumbnails.
+      if (ct.startsWith("image/") && !ct.includes("svg")) {
+        const blob = await res.blob();
+        if (signal.aborted) return { kind: "aborted" };
+        if (blob.size > 0) return { kind: "ok", blob };
+      }
+    }
+    // 404 or generic SVG placeholder -> fall back to `<video>` frame extraction.
+    return null;
+  } catch {
+    if (signal.aborted) return { kind: "aborted" };
+    // Network/scheme fetch failure: allow `<video>` element fallback to try directly.
+    return null;
+  }
+}
+
+function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number, signal: AbortSignal): Promise<ExtractOutcome> {
+  if (signal.aborted) {
+    return Promise.resolve({ kind: "aborted" });
+  }
+  if (typeof document === "undefined") {
+    return Promise.resolve({ kind: "permanent" });
   }
 
-  return new Promise<Blob | null>((resolve) => {
+  return new Promise<ExtractOutcome>((resolve) => {
     const video = document.createElement("video");
     let settled = false;
     let seeking = false;
@@ -82,22 +139,22 @@ function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number
       }
     };
 
-    const finish = (blob: Blob | null) => {
+    const finish = (outcome: ExtractOutcome) => {
       if (settled) return;
       settled = true;
       cleanup();
-      resolve(blob);
+      resolve(outcome);
     };
 
     const captureFrame = () => {
       if (settled || signal.aborted) {
-        finish(null);
+        finish({ kind: "aborted" });
         return;
       }
       const vw = video.videoWidth;
       const vh = video.videoHeight;
       if (!vw || !vh) {
-        finish(null);
+        finish({ kind: "permanent" });
         return;
       }
       try {
@@ -109,20 +166,22 @@ function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number
         canvas.height = h;
         const ctx = canvas.getContext("2d");
         if (!ctx) {
-          finish(null);
+          finish({ kind: "permanent" });
           return;
         }
         ctx.drawImage(video, 0, 0, w, h);
         canvas.toBlob(
           (blob) => {
-            finish(signal.aborted ? null : blob);
+            if (signal.aborted) finish({ kind: "aborted" });
+            else if (blob) finish({ kind: "ok", blob });
+            else finish({ kind: "permanent" });
           },
           "image/jpeg",
           0.78,
         );
       } catch {
         // SecurityError (tainted canvas) or canvas allocation error.
-        finish(null);
+        finish({ kind: "permanent" });
       }
     };
 
@@ -155,11 +214,13 @@ function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number
     };
 
     const onError = () => {
-      finish(null);
+      // MEDIA_ERR_NETWORK (2) is transient (e.g. 503 preview pool busy); decode/format errors are permanent.
+      const code = (video as { error?: { code?: number } | null }).error?.code;
+      finish({ kind: code === 2 ? "transient" : "permanent" });
     };
 
     const onAbort = () => {
-      finish(null);
+      finish({ kind: "aborted" });
     };
 
     video.crossOrigin = "anonymous";
@@ -174,15 +235,30 @@ function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number
     signal.addEventListener("abort", onAbort, { once: true });
 
     timer = setTimeout(() => {
-      finish(null);
+      // Stalled reads/timeouts are transient and eligible for bounded backoff retry.
+      finish({ kind: "transient" });
     }, timeoutMs);
 
     try {
       video.src = mediaUrl;
     } catch {
-      finish(null);
+      finish({ kind: "permanent" });
     }
   });
+}
+
+async function resolveVideoThumbOutcome(
+  mediaUrl: string,
+  embeddedThumbUrl: string | null,
+  size: number,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<ExtractOutcome> {
+  if (embeddedThumbUrl) {
+    const embedded = await tryEmbeddedThumb(embeddedThumbUrl, signal);
+    if (embedded !== null) return embedded;
+  }
+  return extractVideoFrameBlob(mediaUrl, size, timeoutMs, signal);
 }
 
 export function createVideoThumbManager(options: VideoThumbOptions = {}): VideoThumbManager {
@@ -190,9 +266,11 @@ export function createVideoThumbManager(options: VideoThumbOptions = {}): VideoT
   const maxFailed = Math.max(1, options.maxFailed ?? MAX_VIDEO_THUMB_FAILED);
   const maxConcurrency = Math.max(1, options.maxConcurrency ?? MAX_VIDEO_THUMB_CONCURRENCY);
   const timeoutMs = Math.max(10, options.timeoutMs ?? VIDEO_THUMB_TIMEOUT_MS);
+  const maxRetries = Math.max(0, options.maxRetries ?? VIDEO_THUMB_MAX_RETRIES);
+  const retryBaseMs = Math.max(1, options.retryBaseMs ?? VIDEO_THUMB_RETRY_BASE_MS);
 
   const cache = new Map<string, string>();
-  const failed = new Set<string>();
+  const failed = new Map<string, FailureRecord>();
   const jobs = new Map<string, PendingJob>();
   const queue: PendingJob[] = [];
   let activeCount = 0;
@@ -207,6 +285,7 @@ export function createVideoThumbManager(options: VideoThumbOptions = {}): VideoT
   };
 
   const putCache = (key: string, url: string) => {
+    failed.delete(key);
     const existing = cache.get(key);
     if (existing !== undefined) {
       cache.delete(key);
@@ -222,14 +301,24 @@ export function createVideoThumbManager(options: VideoThumbOptions = {}): VideoT
     }
   };
 
-  const markFailed = (key: string) => {
-    if (failed.has(key)) failed.delete(key);
-    failed.add(key);
+  const markFailed = (key: string, transient: boolean) => {
+    const prev = failed.get(key);
+    if (prev) failed.delete(key);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const permanent = !transient || attempts > maxRetries;
+    const nextRetryAt = permanent ? Infinity : Date.now() + retryBaseMs * 2 ** (attempts - 1);
+    failed.set(key, { attempts, nextRetryAt, permanent });
     while (failed.size > maxFailed) {
-      const oldest = failed.values().next().value;
+      const oldest = failed.keys().next().value;
       if (oldest === undefined) break;
       failed.delete(oldest);
     }
+  };
+
+  const isBlockedByFailure = (key: string): boolean => {
+    const rec = failed.get(key);
+    if (!rec) return false;
+    return rec.permanent || Date.now() < rec.nextRetryAt;
   };
 
   const removeFromQueue = (job: PendingJob) => {
@@ -261,23 +350,23 @@ export function createVideoThumbManager(options: VideoThumbOptions = {}): VideoT
       activeCount++;
       const jobEpoch = clearEpoch;
 
-      void extractVideoFrameBlob(job.mediaUrl, job.size, timeoutMs, ac.signal)
-        .then((blob) => {
-          const aborted = ac.signal.aborted || jobEpoch !== clearEpoch || job.waiters.size === 0;
+      void resolveVideoThumbOutcome(job.mediaUrl, job.embeddedThumbUrl, job.size, timeoutMs, ac.signal)
+        .then((outcome) => {
+          const aborted = ac.signal.aborted || jobEpoch !== clearEpoch || job.waiters.size === 0 || outcome.kind === "aborted";
           if (aborted) {
             settleWaiters(job, null);
             return;
           }
-          if (!blob) {
-            markFailed(job.key);
+          if (outcome.kind !== "ok") {
+            markFailed(job.key, outcome.kind === "transient");
             settleWaiters(job, null);
             return;
           }
           let objectUrl: string;
           try {
-            objectUrl = URL.createObjectURL(blob);
+            objectUrl = URL.createObjectURL(outcome.blob);
           } catch {
-            markFailed(job.key);
+            markFailed(job.key, false);
             settleWaiters(job, null);
             return;
           }
@@ -291,7 +380,7 @@ export function createVideoThumbManager(options: VideoThumbOptions = {}): VideoT
         })
         .catch(() => {
           if (!ac.signal.aborted && jobEpoch === clearEpoch) {
-            markFailed(job.key);
+            markFailed(job.key, true);
           }
           settleWaiters(job, null);
         })
@@ -317,10 +406,16 @@ export function createVideoThumbManager(options: VideoThumbOptions = {}): VideoT
     },
 
     isFailed(sessionId, entryId) {
-      return failed.has(makeKey(sessionId, entryId));
+      return isBlockedByFailure(makeKey(sessionId, entryId));
     },
 
-    request(sessionId, entryId, mediaUrl, size, signal) {
+    getRetryDelayMs(sessionId, entryId) {
+      const rec = failed.get(makeKey(sessionId, entryId));
+      if (!rec || rec.permanent) return null;
+      return Math.max(0, rec.nextRetryAt - Date.now());
+    },
+
+    request(sessionId, entryId, mediaUrl, size, signal, embeddedThumbUrl = null) {
       const key = makeKey(sessionId, entryId);
       const cached = cache.get(key);
       if (cached !== undefined) {
@@ -328,7 +423,7 @@ export function createVideoThumbManager(options: VideoThumbOptions = {}): VideoT
         cache.set(key, cached);
         return { promise: Promise.resolve(cached), cancel: () => {} };
       }
-      if (failed.has(key) || signal?.aborted) {
+      if (isBlockedByFailure(key) || signal?.aborted) {
         return { promise: Promise.resolve(null), cancel: () => {} };
       }
 
@@ -338,6 +433,7 @@ export function createVideoThumbManager(options: VideoThumbOptions = {}): VideoT
           key,
           sessionId,
           mediaUrl,
+          embeddedThumbUrl,
           size,
           waiters: new Set(),
           active: false,
@@ -408,7 +504,7 @@ export function createVideoThumbManager(options: VideoThumbOptions = {}): VideoT
           revokeUrl(url);
         }
       }
-      for (const k of [...failed]) {
+      for (const k of [...failed.keys()]) {
         if (k.startsWith(prefix)) failed.delete(k);
       }
       for (const [k, job] of [...jobs.entries()]) {
@@ -442,14 +538,19 @@ export function isVideoThumbnailFailed(sessionId: string, entryId: string): bool
   return defaultManager.isFailed(sessionId, entryId);
 }
 
+export function getVideoThumbnailRetryDelay(sessionId: string, entryId: string): number | null {
+  return defaultManager.getRetryDelayMs(sessionId, entryId);
+}
+
 export function requestVideoThumbnail(
   sessionId: string,
   entryId: string,
   mediaUrl: string,
   size: number,
   signal?: AbortSignal,
+  embeddedThumbUrl?: string | null,
 ): VideoThumbRequest {
-  return defaultManager.request(sessionId, entryId, mediaUrl, size, signal);
+  return defaultManager.request(sessionId, entryId, mediaUrl, size, signal, embeddedThumbUrl);
 }
 
 export function clearVideoThumbCache(sessionId?: string): void {

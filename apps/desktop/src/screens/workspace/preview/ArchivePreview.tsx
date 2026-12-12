@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { AlertTriangle, File, Folder, Lock, Search, X } from "lucide-react";
 import type { PreviewPayload } from "@/api/bridge";
 import { Button, cx } from "@/components/ui";
-import { formatBytes, formatCount, formatDate } from "@/lib/format";
+import { formatBytes, formatCount, formatDate, isolateLtr } from "@/lib/format";
 
 type ArchivePayload = Extract<PreviewPayload, { kind: "archive" }>;
 
@@ -109,7 +109,7 @@ export function ArchivePreview({ p, fullViewport = false }: { p: ArchivePayload;
                   <span
                     className="tnum w-[68px] shrink-0 text-end font-mono text-[11px] text-muted"
                     dir="ltr"
-                    title={ratio !== null && ratio > 0 ? t("archivePreview.compressedTooltip", { size: formatBytes(e.compressedSize!), percent: ratio }) : undefined}
+                    title={ratio !== null && ratio > 0 ? t("archivePreview.compressedTooltip", { size: isolateLtr(formatBytes(e.compressedSize!)), percent: ratio }) : undefined}
                   >
                     {formatBytes(e.size)}
                   </span>

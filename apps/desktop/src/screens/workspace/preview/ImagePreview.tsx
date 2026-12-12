@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { ImageOff, Maximize2, RotateCw, ZoomIn, ZoomOut } from "lucide-react";
 import type { PreviewPayload } from "@/api/bridge";
 import { IconButton, Spinner, cx } from "@/components/ui";
-import { formatCount, formatDateTime } from "@/lib/format";
+import { formatCount } from "@/lib/format";
 
 type ImagePayload = Extract<PreviewPayload, { kind: "image" }>;
 const STEPS = [1, 1.5, 2, 3, 4, 6];
@@ -157,13 +157,6 @@ export function ImagePreview({ p, fullViewport = false }: { p: ImagePayload; ful
                   transform: rotation ? `rotate(${rotation}deg)${rotated && fullViewport && zoom === 0 ? " scale(0.75)" : ""}` : undefined,
                 }}
               />
-              {p.damagedFromRow !== undefined && loaded && (
-                <div className="pointer-events-none absolute inset-x-0 border-t border-dashed border-overwritten" style={{ top: `${p.damagedFromRow * 100}%` }}>
-                  <span className="absolute top-1 end-1 rounded-[4px] bg-overwritten px-1.5 py-0.5 text-[10.5px] font-medium text-white">
-                    {t("detail.overwrittenBelowLine")}
-                  </span>
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -187,36 +180,6 @@ export function ImagePreview({ p, fullViewport = false }: { p: ImagePayload; ful
           </IconButton>
         </div>
       </div>
-
-      {p.exif && !fullViewport && (
-        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-[12px]">
-          {(
-            [
-              ["camera", t("detail.exifCamera"), p.exif.camera],
-              ["lens", t("detail.exifLens"), p.exif.lens],
-              ["exposure", t("detail.exifExposure"), [p.exif.shutter, p.exif.aperture, p.exif.iso ? `ISO ${p.exif.iso}` : undefined, p.exif.focalLength].filter(Boolean).join("   ")],
-              ["taken", t("detail.exifTaken"), p.exif.taken ? formatDateTime(p.exif.taken) : undefined],
-              ["location", t("detail.exifLocation"), p.exif.gps],
-              ["color", t("detail.exifColor"), p.exif.colorSpace],
-            ] as Array<[string, string, string | undefined]>
-          )
-            .filter(([, , v]) => v)
-            .map(([id, k, v]) => (
-              <div key={id} className="contents">
-                <dt className="text-subtle">{k}</dt>
-                <dd className="truncate text-fg" data-selectable>
-                  {id === "exposure" || id === "location" ? (
-                    <span className="font-mono text-[11.5px]" dir="ltr">
-                      {v}
-                    </span>
-                  ) : (
-                    v
-                  )}
-                </dd>
-              </div>
-            ))}
-        </dl>
-      )}
     </div>
   );
 }

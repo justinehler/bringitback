@@ -353,3 +353,5 @@ describe("scroll-anchor preservation", () => {
     assert.equal(nextTop, 8 * rowStep + 25);
   });
 });
+
+import "./prop_listing_scroll.test";

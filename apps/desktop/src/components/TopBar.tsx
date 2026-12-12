@@ -6,7 +6,7 @@ import { useApp, type ThemePref } from "@/state/store";
 import { useSelectionSummary } from "@/state/derived";
 import { saveCurrentSession } from "@/state/actions";
 import { MOD } from "@/lib/platform";
-import { formatBytes, formatCount, formatDuration, formatRate } from "@/lib/format";
+import { formatBytes, formatCount, formatDuration, formatRate, isolateLtr } from "@/lib/format";
 import { LogoMarkAdaptive } from "./common";
 import { RecoveryTrayPill } from "./RecoveryTray";
 import { Button, FsPill, IconButton, Kbd, Modal, Segmented, Spinner, Tag, cx } from "./ui";
@@ -255,7 +255,7 @@ function InlineScanPill({ session: s }: { session: ScanSession }) {
                 {running
                   ? s.throughput > 0
                     ? s.etaSeconds != null && Number.isFinite(s.etaSeconds)
-                      ? t("topBar.rateAndEta", { rate: formatRate(s.throughput), duration: formatDuration(s.etaSeconds) })
+                      ? t("topBar.rateAndEta", { rate: isolateLtr(formatRate(s.throughput)), duration: isolateLtr(formatDuration(s.etaSeconds)) })
                       : formatRate(s.throughput)
                     : t("topBar.estimatingSpeed")
                   : t("topBar.paused")}
@@ -280,13 +280,13 @@ function InlineScanPill({ session: s }: { session: ScanSession }) {
       ) : s.state === "cancelled" ? (
         <span className="truncate font-mono text-[11.5px] text-muted">
           {s.bytesScanned > 0
-            ? t("topBar.stoppedWithBytes", { bytes: `\u2066${formatBytes(s.bytesScanned)}\u2069`, files: foundFilesLabel })
+            ? t("topBar.stoppedWithBytes", { bytes: isolateLtr(formatBytes(s.bytesScanned)), files: foundFilesLabel })
             : t("topBar.stopped", { files: foundFilesLabel })}
         </span>
       ) : (
         <span className="truncate font-mono text-[11.5px] text-muted">
           {s.bytesScanned > 0
-            ? t("topBar.scannedWithBytes", { bytes: `\u2066${formatBytes(s.bytesScanned)}\u2069`, files: foundFilesLabel })
+            ? t("topBar.scannedWithBytes", { bytes: isolateLtr(formatBytes(s.bytesScanned)), files: foundFilesLabel })
             : t("topBar.metadataScanned", { files: foundFilesLabel })}
         </span>
       )}

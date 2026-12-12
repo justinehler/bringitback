@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, Copy, ScanSearch, Search } from "lucide-react";
-import { bridge, type RawSearchHit, type RawSearchProgress, type SearchMode, type Unsubscribe } from "@/api/bridge";
+import { bridge, type RawSearchHit, type RawSearchProgress, type SearchMode } from "@/api/bridge";
 import { Button, Callout, Modal, ProgressBar, Segmented, Spinner, Switch, cx } from "@/components/ui";
-import { formatBytes, formatCount } from "@/lib/format";
+import { formatBytes, formatCount, isolateLtr } from "@/lib/format";
+import { useBackgroundJob } from "@/lib/useBackgroundJob";
 import { useApp } from "@/state/store";
 
 /** Hits kept in the list; the engine can report up to 100 000. */
@@ -27,95 +28,63 @@ export function RawSearchModal() {
   const [mode, setMode] = useState<SearchMode>("utf8");
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [maxHits, setMaxHits] = useState<MaxHits>("1000");
-  const [progress, setProgress] = useState<RawSearchProgress | null>(null);
   const [hits, setHits] = useState<RawSearchHit[]>([]);
-  const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showHex, setShowHex] = useState(false);
   const [copied, setCopied] = useState<number | null>(null);
-  const unsub = useRef<Unsubscribe | null>(null);
-  const jobRef = useRef<string | null>(null);
-  const openRef = useRef(open);
-  openRef.current = open;
 
-  const stopListening = () => {
-    unsub.current?.();
-    unsub.current = null;
-  };
-
-  // Closing the dialog stops a running search so it doesn't keep reading the drive.
-  useEffect(() => {
-    if (!open) return;
-    return () => {
-      stopListening();
-      const job = jobRef.current;
-      jobRef.current = null;
-      if (job) {
-        void bridge().cancelRawSearch(job).catch(() => undefined);
-        setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
-      }
-    };
-  }, [open]);
-
-  // Results belong to one scan; start fresh when another one opens.
-  useEffect(() => {
-    setProgress(null);
-    setHits([]);
-    setError(null);
-  }, [session?.id]);
-
-  const running = progress?.state === "running" || starting;
   const trimmed = query.trim();
   const hexInvalid = mode === "hex" && trimmed !== "" && !HEX_RE.test(trimmed);
-  const canSearch = !!session && trimmed !== "" && !hexInvalid && !running;
 
-  const start = async () => {
-    if (!session || !canSearch) return;
-    setStarting(true);
-    setError(null);
-    setHits([]);
-    setProgress(null);
-    stopListening();
-    try {
-      const jobId = await bridge().startRawSearch({
-        sessionId: session.id,
+  const job = useBackgroundJob<RawSearchProgress, []>({
+    open,
+    cancelOnClose: true,
+    resetKey: session?.id,
+    startJob: () =>
+      bridge().startRawSearch({
+        sessionId: session!.id,
         query: mode === "hex" ? trimmed : query,
         mode,
         caseSensitive: mode === "hex" ? true : caseSensitive,
         maxHits: Number(maxHits),
-      });
-      if (!openRef.current) {
-        void bridge().cancelRawSearch(jobId).catch(() => undefined);
-        return;
-      }
-      jobRef.current = jobId;
-      unsub.current = await bridge().onRawSearchProgress(jobId, (p) => {
-        if (p.jobId !== jobRef.current) return;
-        if (p.hits.length > 0) setHits((prev) => (prev.length >= DISPLAY_CAP ? prev : prev.concat(p.hits.slice(0, DISPLAY_CAP - prev.length))));
-        // Keep the last running snapshot's counters when a late event arrives after a stop.
-        setProgress((prev) => (prev && prev.state !== "running" && p.state === "running" ? prev : p));
-        if (p.state !== "running") {
-          jobRef.current = null;
-          if (p.state === "failed") setError(p.error || t("rawSearch.searchFailedFallback"));
-        }
-      });
-      setProgress((prev) => prev ?? { jobId, state: "running", bytesDone: 0, bytesTotal: session.bytesTotal, hits: [], totalHits: 0, hitLimitReached: false, unreadableBytes: 0 });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setStarting(false);
-    }
+      }),
+    subscribe: (jobId, cb) => bridge().onRawSearchProgress(jobId, cb),
+    cancelJob: (jobId) => bridge().cancelRawSearch(jobId),
+    initialProgress: (jobId) => ({
+      jobId,
+      state: "running",
+      bytesDone: 0,
+      bytesTotal: session!.bytesTotal,
+      hits: [],
+      totalHits: 0,
+      hitLimitReached: false,
+      unreadableBytes: 0,
+    }),
+    onProgress: (p) => {
+      if (p.hits.length > 0) setHits((prev) => (prev.length >= DISPLAY_CAP ? prev : prev.concat(p.hits.slice(0, DISPLAY_CAP - prev.length))));
+      if (p.state === "failed") setError(p.error || t("rawSearch.searchFailedFallback"));
+    },
+    onStartError: (err) => setError(err instanceof Error ? err.message : String(err)),
+    onCancelError: (err) => toast(err instanceof Error ? err.message : String(err), "error"),
+  });
+  const { progress, starting, running, done } = job;
+
+  // Results belong to one scan; start fresh when another one opens.
+  useEffect(() => {
+    setHits([]);
+    setError(null);
+  }, [session?.id]);
+
+  const canSearch = !!session && trimmed !== "" && !hexInvalid && !running;
+
+  const start = async () => {
+    if (!session || !canSearch) return;
+    setError(null);
+    setHits([]);
+    await job.start();
   };
 
-  const cancel = () => {
-    const job = jobRef.current;
-    if (!job) return;
-    void bridge()
-      .cancelRawSearch(job)
-      .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
-    jobRef.current = null;
-    setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
-  };
+  const cancel = job.cancel;
 
   const copyOffset = async (hit: RawSearchHit) => {
     try {
@@ -129,7 +98,6 @@ export function RawSearchModal() {
 
   const frac = progress && progress.bytesTotal > 0 ? progress.bytesDone / progress.bytesTotal : 0;
   const total = progress?.totalHits ?? hits.length;
-  const finished = !!progress && progress.state !== "running";
 
   return (
     <Modal open={open} onClose={() => setOpen(false)} width={720} title={t("rawSearch.title")} icon={<ScanSearch size={16} className="text-accent" />}>
@@ -220,11 +188,11 @@ export function RawSearchModal() {
                       : t("rawSearch.searchFailed")}
               </span>
               <span className="tnum font-mono text-[11px]">
-                {t("recovery.bytesProgress", { done: formatBytes(progress.bytesDone), total: formatBytes(progress.bytesTotal) })} · {t("common.hitCount", { count: total })}
+                {t("recovery.bytesProgress", { done: isolateLtr(formatBytes(progress.bytesDone)), total: isolateLtr(formatBytes(progress.bytesTotal)) })} · {t("common.hitCount", { count: total })}
               </span>
             </div>
             <ProgressBar value={progress.state === "done" ? 1 : frac} tone={progress.state === "done" ? "intact" : "accent"} />
-            {progress.unreadableBytes > 0 && <div className="text-[11.5px] text-partial">{t("partitions.unreadableSkipped", { size: formatBytes(progress.unreadableBytes) })}</div>}
+            {progress.unreadableBytes > 0 && <div className="text-[11.5px] text-partial">{t("partitions.unreadableSkipped", { size: isolateLtr(formatBytes(progress.unreadableBytes)) })}</div>}
           </div>
         )}
 
@@ -275,7 +243,7 @@ export function RawSearchModal() {
           </div>
         )}
 
-        {finished && hits.length === 0 && progress.state === "done" && (
+        {done && hits.length === 0 && (
           <div className="rounded-[9px] border border-dashed border-line px-4 py-6 text-center text-[12.5px] text-muted">{t("rawSearch.noMatches")}</div>
         )}
       </div>

@@ -23,7 +23,7 @@ import {
 import { bridge, type DeviceInfo, type PartitionInfo, type RecentSessionInfo } from "@/api/bridge";
 import { Button, Callout, FsPill, IconButton, Spinner, Tag, cx } from "@/components/ui";
 import { DeviceIcon } from "@/components/common";
-import { encryptionLabel, formatBytes, formatCount, formatRelativeTime } from "@/lib/format";
+import { encryptionLabel, formatBytes, formatCount, formatRelativeTime, isolateLtr } from "@/lib/format";
 import { PartitionScanModal } from "@/modals/PartitionScanModal";
 import { RaidModal, virtualKindInfo } from "@/modals/RaidModal";
 import { loadSavedScan, openDiskImage } from "@/state/actions";
@@ -419,7 +419,7 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
   const subtitle = virtual
     ? `${virtual.detail} · ${formatBytes(device.size)} · ${t("home.readOnly")}`
     : device.media === "image"
-      ? (device.imagePath ?? t("home.virtualDiskImage", { size: formatBytes(device.size) }))
+      ? (device.imagePath ?? t("home.virtualDiskImage", { size: isolateLtr(formatBytes(device.size)) }))
       : `${device.isInternal ? t("home.internal") : t("home.external")} · ${mediaLabel} · ${formatBytes(device.size)}`;
   const busy = startingTarget !== null;
   const startingWhole = startingTarget === `${device.id}:whole`;

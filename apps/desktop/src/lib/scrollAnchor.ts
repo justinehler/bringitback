@@ -55,16 +55,26 @@ export function captureScrollAnchor(
   return { id: item.id, offsetPx };
 }
 
+/** Builds an O(1) `id -> index` lookup table for a listing array. */
+export function buildItemIndex(items: ReadonlyArray<{ id: string }>): Map<string, number> {
+  const map = new Map<string, number>();
+  for (let i = 0; i < items.length; i++) {
+    map.set(items[i]!.id, i);
+  }
+  return map;
+}
+
 /** Computes the new `scrollTop` that keeps `anchor` visually pinned at the same offset. */
 export function resolveAnchorScrollTop(
   anchor: ScrollAnchor | null,
   newItems: ReadonlyArray<{ id: string }>,
   newMetrics: ScrollMetrics,
+  indexById?: ReadonlyMap<string, number>,
 ): number | null {
   if (!anchor || newItems.length === 0 || newMetrics.rowStep <= 0 || newMetrics.cols <= 0) {
     return null;
   }
-  const newIdx = newItems.findIndex((x) => x.id === anchor.id);
+  const newIdx = indexById ? (indexById.get(anchor.id) ?? -1) : newItems.findIndex((x) => x.id === anchor.id);
   if (newIdx < 0) return null;
   const newRow = Math.floor(newIdx / newMetrics.cols);
   const newVTop = newRow * newMetrics.rowStep + anchor.offsetPx;

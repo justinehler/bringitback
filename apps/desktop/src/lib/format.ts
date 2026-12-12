@@ -1,9 +1,12 @@
 import { currentLocale, onLocaleChange } from "@/i18n";
 
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
+const LRI = "\u2066";
+const PDI = "\u2069";
 
 let cachedLocale = "";
 let numFmt = new Intl.NumberFormat("en");
+const fixedNumFmts = new Map<number, Intl.NumberFormat>();
 let dateFmt = new Intl.DateTimeFormat("en", { year: "numeric", month: "short", day: "numeric" });
 let dateTimeFmt = new Intl.DateTimeFormat("en", {
   year: "numeric",
@@ -20,6 +23,7 @@ function ensureFormatters(): string {
   if (loc !== cachedLocale) {
     cachedLocale = loc;
     numFmt = new Intl.NumberFormat(loc);
+    fixedNumFmts.clear();
     dateFmt = new Intl.DateTimeFormat(loc, { year: "numeric", month: "short", day: "numeric" });
     dateTimeFmt = new Intl.DateTimeFormat(loc, {
       year: "numeric",
@@ -56,11 +60,15 @@ export function formatBytes(bytes: number, digits = 1): string {
     u++;
   }
   const d = v >= 100 ? 0 : digits;
-  const formatted = new Intl.NumberFormat(loc, {
-    minimumFractionDigits: d,
-    maximumFractionDigits: d,
-  }).format(v);
-  return `${formatted} ${UNITS[u]}`;
+  let fmt = fixedNumFmts.get(d);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat(loc, {
+      minimumFractionDigits: d,
+      maximumFractionDigits: d,
+    });
+    fixedNumFmts.set(d, fmt);
+  }
+  return `${fmt.format(v)} ${UNITS[u]}`;
 }
 
 export function formatRate(bytesPerSec: number): string {
@@ -122,6 +130,33 @@ export function formatRelativeTime(iso: string): string {
 
 export function hex(n: number, width = 0): string {
   return `0x${n.toString(16).toUpperCase().padStart(width, "0")}`;
+}
+
+/**
+ * Wraps an inherently LTR token (byte size, transfer rate, duration, hex offset)
+ * in Unicode Left-to-Right Isolate (LRI..PDI) so it renders cleanly inside RTL
+ * translated strings. Idempotent if `value` is already wrapped in a single outer
+ * LRI..PDI pair.
+ */
+export function isolateLtr(value: string): string {
+  if (!value) return value;
+  if (value.startsWith(LRI) && value.endsWith(PDI)) {
+    let depth = 0;
+    let outerClosedEarly = false;
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i];
+      if (ch === "\u2066" || ch === "\u2067" || ch === "\u2068") depth++;
+      else if (ch === "\u2069") {
+        depth--;
+        if (depth === 0 && i < value.length - 1) {
+          outerClosedEarly = true;
+          break;
+        }
+      }
+    }
+    if (!outerClosedEarly && depth === 0) return value;
+  }
+  return `${LRI}${value}${PDI}`;
 }
 
 export function extOf(name: string): string {

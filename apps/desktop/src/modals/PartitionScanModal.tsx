@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, Lock, OctagonAlert, Plus, ScanSearch, SearchCheck } from "lucide-react";
-import { bridge, type DeviceInfo, type PartitionScanProgress, type RecoveredPartition, type Unsubscribe } from "@/api/bridge";
+import { bridge, type DeviceInfo, type PartitionScanProgress, type RecoveredPartition } from "@/api/bridge";
 import { DeviceIcon } from "@/components/common";
 import { Button, Callout, FsPill, Modal, ProgressBar, Segmented, Spinner, Tag, cx } from "@/components/ui";
-import { formatBytes, formatCount, hex } from "@/lib/format";
+import { formatBytes, formatCount, hex, isolateLtr } from "@/lib/format";
+import { useBackgroundJob } from "@/lib/useBackgroundJob";
 import { useApp } from "@/state/store";
 
 type Depth = "smart" | "deep";
@@ -26,19 +27,40 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
 
   const [deviceId, setDeviceId] = useState<string | null>(null);
   const [depth, setDepth] = useState<Depth>("smart");
-  const [progress, setProgress] = useState<PartitionScanProgress | null>(null);
-  const [starting, setStarting] = useState(false);
   const [adding, setAdding] = useState<string | null>(null);
   /** Found range key -> partition id it was attached as. */
   const [added, setAdded] = useState<Map<string, string>>(new Map());
-  const unsub = useRef<Unsubscribe | null>(null);
   const wasOpen = useRef(false);
+
+  // Physical drives and opened images; system disk images rarely hide lost partitions.
+  const candidates = devices.filter((d) => d.media !== "image" || d.imagePath != null || d.virtualInfo);
+  const device = devices.find((d) => d.id === deviceId);
+
+  const job = useBackgroundJob<PartitionScanProgress, []>({
+    open,
+    startJob: () => bridge().startPartitionScan(device!.id, depth === "deep"),
+    subscribe: (jobId, cb) => bridge().onPartitionScanProgress(jobId, cb),
+    cancelJob: (jobId) => bridge().cancelPartitionScan(jobId),
+    initialProgress: (jobId) => ({
+      jobId,
+      deviceId: device!.id,
+      deep: depth === "deep",
+      state: "running",
+      bytesDone: 0,
+      bytesTotal: device!.size,
+      hits: 0,
+      found: [],
+      unreadableBytes: 0,
+    }),
+    onStartError: (err, retry) => useApp.getState().handleActionError(err, retry),
+    onCancelError: (err) => toast(err instanceof Error ? err.message : String(err), "error"),
+  });
+  const { progress, starting, finished } = job;
+  const running = progress?.state === "running";
 
   useEffect(() => {
     if (!open) {
       wasOpen.current = false;
-      unsub.current?.();
-      unsub.current = null;
       return;
     }
     // Reset only on closed -> open transition, never while a search is already in flight.
@@ -46,42 +68,16 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
       wasOpen.current = true;
       setDeviceId(initialDeviceId);
       setDepth("smart");
-      setProgress(null);
+      job.reset();
       setAdding(null);
       setAdded(new Map());
     }
-  }, [open, initialDeviceId]);
-
-  useEffect(() => () => {
-    unsub.current?.();
-    unsub.current = null;
-  }, []);
-
-  // Physical drives and opened images; system disk images rarely hide lost partitions.
-  const candidates = devices.filter((d) => d.media !== "image" || d.imagePath != null || d.virtualInfo);
-  const device = devices.find((d) => d.id === deviceId);
-  const running = progress?.state === "running";
-  const finished = !!progress && !running;
+  }, [open, initialDeviceId, job.reset]);
 
   const startConfirmed = async () => {
     if (!device || starting) return;
-    setStarting(true);
     setAdded(new Map());
-    try {
-      const jobId = await bridge().startPartitionScan(device.id, depth === "deep");
-      unsub.current?.();
-      unsub.current = await bridge().onPartitionScanProgress(jobId, (next) => {
-        setProgress((prev) => (prev && prev.jobId === next.jobId && prev.state !== "running" && next.state === "running" ? prev : next));
-      });
-      setProgress(
-        (prev) =>
-          prev ?? { jobId, deviceId: device.id, deep: depth === "deep", state: "running", bytesDone: 0, bytesTotal: device.size, hits: 0, found: [], unreadableBytes: 0 },
-      );
-    } catch (err) {
-      useApp.getState().handleActionError(err, () => void startConfirmed());
-    } finally {
-      setStarting(false);
-    }
+    await job.start();
   };
 
   const start = () => {
@@ -90,13 +86,7 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
     else void startConfirmed();
   };
 
-  const cancel = () => {
-    if (!progress) return;
-    void bridge()
-      .cancelPartitionScan(progress.jobId)
-      .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
-    setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
-  };
+  const cancel = job.cancel;
 
   const attach = async (f: RecoveredPartition) => {
     if (!device || adding) return;
@@ -145,7 +135,7 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
           <Button onClick={cancel}>{t("common.cancel")}</Button>
         ) : finished ? (
           <>
-            <Button variant="ghost" onClick={() => setProgress(null)}>
+            <Button variant="ghost" onClick={job.reset}>
               {t("partitions.searchAgain")}
             </Button>
             <Button variant="primary" onClick={onClose}>
@@ -190,12 +180,12 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
           <div className="flex flex-col gap-2">
             <ProgressBar value={fraction} tone={progress.state === "done" ? "intact" : progress.state === "failed" ? "overwritten" : "accent"} />
             <div className="flex flex-wrap justify-between gap-2 font-mono text-[11.5px] text-muted">
-              <span dir="ltr">{t("recovery.bytesProgress", { done: formatBytes(progress.bytesDone), total: formatBytes(progress.bytesTotal) })}</span>
+              <span dir="ltr">{t("recovery.bytesProgress", { done: isolateLtr(formatBytes(progress.bytesDone)), total: isolateLtr(formatBytes(progress.bytesTotal)) })}</span>
               <span>
                 {progress.deep ? t("partitions.deepScan") : t("partitions.smartScan")} · {t("common.candidateCount", { count: progress.hits })}
               </span>
             </div>
-            {progress.unreadableBytes > 0 && <span className="text-[11.5px] text-partial">{t("partitions.unreadableSkipped", { size: formatBytes(progress.unreadableBytes) })}</span>}
+            {progress.unreadableBytes > 0 && <span className="text-[11.5px] text-partial">{t("partitions.unreadableSkipped", { size: isolateLtr(formatBytes(progress.unreadableBytes)) })}</span>}
           </div>
 
           {progress.state === "failed" && (
