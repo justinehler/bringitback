@@ -174,6 +174,7 @@ export async function enqueueRecoveryJob(input: EnqueueRecoveryInput): Promise<s
       failed: [],
       destination: input.plan.destination,
       repaired: 0,
+      resumed: 0,
     },
   };
   useRecoveryJobs.setState((s) => ({
@@ -388,6 +389,7 @@ function summaryLine(p: RecoveryProgress): string {
   const parts = [i18n.t("recovery.summaryRecovered", { count: formatCount(p.recovered) })];
   if (p.partial > 0) parts.push(i18n.t("recovery.summaryPartial", { count: formatCount(p.partial) }));
   if (p.repaired > 0) parts.push(i18n.t("recovery.summaryRepaired", { count: formatCount(p.repaired) }));
+  if ((p.resumed ?? 0) > 0) parts.push(i18n.t("recovery.summaryResumed", { count: formatCount(p.resumed) }));
   if (p.failed.length > 0) parts.push(i18n.t("recovery.summaryFailed", { count: formatCount(p.failed.length) }));
   if (p.state === "cancelled") parts.unshift(i18n.t("imager.stop"));
   return parts.join(" · ");

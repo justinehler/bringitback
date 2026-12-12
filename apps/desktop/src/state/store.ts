@@ -2,6 +2,7 @@ import { create } from "zustand";
 import {
   bridge,
   BridgeError,
+  type BackupDiffProgress,
   type DeviceInfo,
   type DuplicateGroupInfo,
   type DuplicateScanProgress,
@@ -46,6 +47,12 @@ export interface Filters {
   text: string;
   /** Hide noisy OS and developer cache paths (.Spotlight-V100, .DS_Store, node_modules, Caches…). Off by default. */
   hideSystemFiles: boolean;
+  /** Timeline range start (ISO date or timestamp, inclusive). Null = no lower bound. Off by default. */
+  dateFrom: string | null;
+  /** Timeline range end (ISO date or timestamp, inclusive). Null = no upper bound. Off by default. */
+  dateTo: string | null;
+  /** Show only these entry ids (Backup Diff "missing from backup"). Null = off (the default). */
+  onlyEntryIds: string[] | null;
 }
 
 /** A named set of filter criteria. Built-in presets ship with the app; custom ones live in localStorage. */
@@ -58,12 +65,18 @@ export interface FilterPreset {
   filters: Partial<Filters>;
 }
 
-export type WorkspaceTool = "raw-search" | "video-rebuild" | "custom-rules" | "duplicates";
+export type WorkspaceTool = "raw-search" | "video-rebuild" | "custom-rules" | "duplicates" | "backup-diff" | "mount";
+
+export interface ToastAction {
+  label: string;
+  run: () => void;
+}
 
 export interface Toast {
   id: number;
   tone: "neutral" | "success" | "error";
   text: string;
+  action?: ToastAction;
 }
 
 export type DetailTab = "preview" | "inspector";
@@ -205,6 +218,12 @@ interface State {
   rawSearchOpen: boolean;
   videoRebuildOpen: boolean;
   customRulesOpen: boolean;
+  backupDiffOpen: boolean;
+  mountOpen: boolean;
+  /** Latest progress of the open scan's backup comparison (kept when the dialog closes). */
+  backupDiff: BackupDiffProgress | null;
+  /** A comparison is being started (before its first progress event). */
+  backupDiffStarting: boolean;
 }
 
 interface Actions {
@@ -245,7 +264,7 @@ interface Actions {
   requestSmartGuard(deviceId: string | null | undefined, onProceed: () => void): void;
   dismissSmartPrompt(): void;
   proceedSmartPrompt(): void;
-  toast(text: string, tone?: Toast["tone"]): void;
+  toast(text: string, tone?: Toast["tone"], action?: ToastAction): void;
   dismissToast(id: number): void;
 
   applyFilterPreset(p: FilterPreset): void;
@@ -258,6 +277,13 @@ interface Actions {
   setRawSearchOpen(v: boolean): void;
   setVideoRebuildOpen(v: boolean): void;
   setCustomRulesOpen(v: boolean): void;
+  setBackupDiffOpen(v: boolean): void;
+  setMountOpen(v: boolean): void;
+  startBackupDiff(backupDir: string): Promise<void>;
+  cancelBackupDiff(): void;
+  clearBackupDiff(): void;
+  /** Narrows the listing to the files a finished backup comparison found missing. */
+  filterToBackupMissing(): void;
   openTool(tool: WorkspaceTool): void;
 }
 
@@ -271,6 +297,9 @@ export const DEFAULT_FILTERS: Filters = {
   ext: "all",
   text: "",
   hideSystemFiles: false,
+  dateFrom: null,
+  dateTo: null,
+  onlyEntryIds: null,
 };
 
 function hasActiveFilters(f: Filters): boolean {
@@ -278,6 +307,9 @@ function hasActiveFilters(f: Filters): boolean {
     f.deletedOnly ||
     f.hideOverwritten ||
     f.hideSystemFiles ||
+    f.dateFrom !== null ||
+    f.dateTo !== null ||
+    f.onlyEntryIds !== null ||
     f.dateRange !== "all" ||
     f.sizeRange !== "all" ||
     f.typeFilter !== "all" ||
@@ -345,9 +377,9 @@ const writePresets = (list: FilterPreset[]) => {
   }
 };
 
-/** Filters a preset produces (everything else back to defaults; the system-files toggle is kept). */
+/** Filters a preset produces (everything else back to defaults; the system-files toggle and the backup-diff scope are kept). */
 export function presetFilters(p: FilterPreset, current: Filters): Filters {
-  return { ...DEFAULT_FILTERS, hideSystemFiles: current.hideSystemFiles, ...p.filters };
+  return { ...DEFAULT_FILTERS, hideSystemFiles: current.hideSystemFiles, onlyEntryIds: current.onlyEntryIds, ...p.filters };
 }
 
 /** True when `f` is exactly what applying preset `p` would produce. */
@@ -403,6 +435,9 @@ let lastRevAt = 0;
 let dupJobId: string | null = null;
 let dupUnsub: Unsubscribe | null = null;
 let dupEpoch = 0;
+let diffJobId: string | null = null;
+let diffUnsub: Unsubscribe | null = null;
+let diffEpoch = 0;
 const smartAcknowledged = new Set<string>();
 
 export const useApp = create<State & Actions>((set, get) => {
@@ -650,8 +685,33 @@ export const useApp = create<State & Actions>((set, get) => {
     }
   };
 
-  /** Drops duplicate-scan subscriptions and per-session power-tool state. */
-  const resetSessionTools = (): Pick<State, "recoveredIds" | "duplicateGroups" | "duplicateScanning" | "duplicateProgress" | "foldDuplicates" | "rawSearchOpen" | "videoRebuildOpen"> => {
+  /** Drops duplicate-scan and backup-diff subscriptions and per-session power-tool state. */
+  const resetSessionTools = (): Pick<
+    State,
+    | "recoveredIds"
+    | "duplicateGroups"
+    | "duplicateScanning"
+    | "duplicateProgress"
+    | "foldDuplicates"
+    | "rawSearchOpen"
+    | "videoRebuildOpen"
+    | "backupDiffOpen"
+    | "mountOpen"
+    | "backupDiff"
+    | "backupDiffStarting"
+  > => {
+    ++diffEpoch;
+    diffUnsub?.();
+    diffUnsub = null;
+    if (diffJobId) {
+      const id = diffJobId;
+      diffJobId = null;
+      void bridge()
+        .cancelBackupDiff(id)
+        .catch(() => {
+          /* job already finished */
+        });
+    }
     ++dupEpoch;
     dupUnsub?.();
     dupUnsub = null;
@@ -672,6 +732,10 @@ export const useApp = create<State & Actions>((set, get) => {
       foldDuplicates: false,
       rawSearchOpen: false,
       videoRebuildOpen: false,
+      backupDiffOpen: false,
+      mountOpen: false,
+      backupDiff: null,
+      backupDiffStarting: false,
     };
   };
 
@@ -757,6 +821,10 @@ export const useApp = create<State & Actions>((set, get) => {
     rawSearchOpen: false,
     videoRebuildOpen: false,
     customRulesOpen: false,
+    backupDiffOpen: false,
+    mountOpen: false,
+    backupDiff: null,
+    backupDiffStarting: false,
 
     init(mode) {
       set({ mode });
@@ -1086,10 +1154,10 @@ export const useApp = create<State & Actions>((set, get) => {
       set({ smartPrompt: null });
       p.onProceed();
     },
-    toast(text, tone = "neutral") {
+    toast(text, tone = "neutral", action) {
       const id = ++toastSeq;
-      set((s) => ({ toasts: [...s.toasts.slice(-2), { id, text, tone }] }));
-      setTimeout(() => get().dismissToast(id), tone === "error" ? 6000 : 3500);
+      set((s) => ({ toasts: [...s.toasts.slice(-2), { id, text, tone, ...(action ? { action } : {}) }] }));
+      setTimeout(() => get().dismissToast(id), tone === "error" || action ? 6000 : 3500);
     },
     dismissToast(id) {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
@@ -1105,7 +1173,8 @@ export const useApp = create<State & Actions>((set, get) => {
     saveFilterPreset(name) {
       const trimmed = name.trim().slice(0, 80);
       if (!trimmed) return null;
-      const { text, ...rest } = get().filters;
+      // Timeline ranges and backup-diff scopes belong to one scan, so presets never store them.
+      const { text, dateFrom: _from, dateTo: _to, onlyEntryIds: _only, ...rest } = get().filters;
       const filters: Partial<Filters> = { ...rest, ...(text.trim() ? { text } : {}) };
       const preset: FilterPreset = { id: `custom:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, name: trimmed, filters };
       const next = [...get().filterPresets.filter((p) => p.name.toLowerCase() !== trimmed.toLowerCase()), preset];
@@ -1203,6 +1272,83 @@ export const useApp = create<State & Actions>((set, get) => {
     setCustomRulesOpen(customRulesOpen) {
       set({ customRulesOpen });
     },
+    setBackupDiffOpen(backupDiffOpen) {
+      set({ backupDiffOpen });
+    },
+    setMountOpen(mountOpen) {
+      set({ mountOpen });
+    },
+
+    async startBackupDiff(backupDir) {
+      const s = get().session;
+      if (!s || diffJobId || get().backupDiffStarting) return;
+      const epoch = ++diffEpoch;
+      diffUnsub?.();
+      diffUnsub = null;
+      set({ backupDiff: null, backupDiffStarting: true });
+      try {
+        const jobId = await bridge().startBackupDiff(s.id, backupDir);
+        if (epoch !== diffEpoch) {
+          void bridge().cancelBackupDiff(jobId).catch(() => undefined);
+          return;
+        }
+        diffJobId = jobId;
+        const unsub = await bridge().onBackupDiff(jobId, (p) => {
+          if (epoch !== diffEpoch || p.jobId !== diffJobId) return;
+          if (p.state !== "running") {
+            diffUnsub?.();
+            diffUnsub = null;
+            diffJobId = null;
+          }
+          set({ backupDiff: p, backupDiffStarting: false });
+        });
+        if (epoch !== diffEpoch) {
+          unsub();
+          return;
+        }
+        if (diffJobId === null) {
+          unsub();
+          return;
+        }
+        diffUnsub = unsub;
+        // A very small comparison can finish before the listener is attached: pick up its last state.
+        const jobs = await bridge()
+          .listJobs("backupDiff")
+          .catch(() => []);
+        const last = jobs.find((j) => j.jobId === jobId)?.lastProgress as BackupDiffProgress | null | undefined;
+        if (epoch === diffEpoch && diffJobId === jobId && last && last.state !== "running") {
+          diffUnsub?.();
+          diffUnsub = null;
+          diffJobId = null;
+          set({ backupDiff: last, backupDiffStarting: false });
+        }
+      } catch (err) {
+        if (epoch !== diffEpoch) return;
+        diffJobId = null;
+        set({ backupDiffStarting: false });
+        handleActionError(err);
+      }
+    },
+    cancelBackupDiff() {
+      const jobId = diffJobId;
+      if (!jobId) return;
+      // Keep listening: the engine reports the cancelled state as the final event.
+      void bridge()
+        .cancelBackupDiff(jobId)
+        .catch((err: unknown) => handleActionError(err));
+    },
+    clearBackupDiff() {
+      if (diffJobId) return;
+      set({ backupDiff: null });
+    },
+    filterToBackupMissing() {
+      const d = get().backupDiff;
+      if (!d || d.state !== "done") return;
+      // Show the missing files across the whole scan, not just the folder that happens to be open.
+      set((s) => ({ backupDiffOpen: false, view: { kind: "all" }, folderId: null, listingFreeze: s.listingFreeze === "manual" ? "manual" : "live" }));
+      get().setFilters({ onlyEntryIds: d.missingEntryIds });
+    },
+
     openTool(tool) {
       const s = get();
       switch (tool) {
@@ -1219,6 +1365,12 @@ export const useApp = create<State & Actions>((set, get) => {
           if (!s.session) break;
           if (s.duplicateGroups.length > 0) s.setFoldDuplicates(true);
           else void s.runDuplicateScan();
+          break;
+        case "backup-diff":
+          if (s.session) set({ backupDiffOpen: true });
+          break;
+        case "mount":
+          if (s.session) set({ mountOpen: true });
           break;
       }
     },

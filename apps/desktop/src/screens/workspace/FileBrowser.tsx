@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, EyeOff, FilterX, Pause, Play, RefreshCw, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, CalendarRange, Check, ChevronDown, ChevronRight, Copy, DatabaseBackup, EyeOff, FilterX, Pause, Play, RefreshCw, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { bridge, type EntrySource, type FsEntry } from "@/api/bridge";
 import { Button, Checkbox, HealthBadge, ProgressBar, Spinner, Switch, cx, hasOpenModal } from "@/components/ui";
 import { EntryIcon, Thumb } from "@/components/common";
@@ -31,6 +31,7 @@ import {
 } from "@/state/derived";
 import { BUILTIN_PRESETS, DEFAULT_FILTERS, presetMatches, useApp, type DateRangeFilter, type FilterPreset, type Filters, type SizeFilter, type SortKey, type TypeFilter } from "@/state/store";
 import { CheckpointBar } from "./CheckpointBar";
+import { TimelineScrubber, dateRangeLabel } from "./TimelineScrubber";
 
 export function sourceLabel(s: EntrySource): string {
   switch (s.tier) {
@@ -109,10 +110,13 @@ export function FileBrowser() {
   const view = useApp((s) => s.view);
   const session = useApp((s) => s.session)!;
   const showCheckpointBar = session.checkpoints.length > 0 && (view?.kind === "checkpoints" || session.activeCheckpoint !== null);
+  // Collapsed by default so the list keeps its space; the range itself is an ordinary filter.
+  const [timelineOpen, setTimelineOpen] = useState(false);
 
   return (
     <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label={t("sidebar.files")}>
-      <UnifiedBrowserBar frozen={frozen} pendingNewCount={pendingNewCount} />
+      <UnifiedBrowserBar frozen={frozen} pendingNewCount={pendingNewCount} timelineOpen={timelineOpen} onToggleTimeline={() => setTimelineOpen((v) => !v)} />
+      {timelineOpen && <TimelineScrubber listing={listing} onClose={() => setTimelineOpen(false)} />}
       <DuplicateBanner />
       {showCheckpointBar && <CheckpointBar />}
       {listing.items.length === 0 ? <EmptyState listing={listing} /> : layout === "list" ? <ListView listing={listing} /> : <GridView listing={listing} />}
@@ -196,7 +200,17 @@ function ScanFreezeControls({ frozen, pendingNewCount }: { frozen: boolean; pend
   );
 }
 
-function UnifiedBrowserBar({ frozen, pendingNewCount }: { frozen: boolean; pendingNewCount: number }) {
+function UnifiedBrowserBar({
+  frozen,
+  pendingNewCount,
+  timelineOpen,
+  onToggleTimeline,
+}: {
+  frozen: boolean;
+  pendingNewCount: number;
+  timelineOpen: boolean;
+  onToggleTimeline: () => void;
+}) {
   const { t } = useTranslation();
   const filters = useApp((s) => s.filters);
   const setFilters = useApp((s) => s.setFilters);
@@ -239,6 +253,7 @@ function UnifiedBrowserBar({ frozen, pendingNewCount }: { frozen: boolean; pendi
     setFilters(DEFAULT_FILTERS);
   };
   const deletedBasis = filters.dateBasis === "deleted";
+  const timelineRange = dateRangeLabel(filters);
 
   const dateOptions = DATE_OPTION_KEYS.map((o) => {
     const label = t(o.key);
@@ -321,6 +336,26 @@ function UnifiedBrowserBar({ frozen, pendingNewCount }: { frozen: boolean; pendi
         {filters.typeFilter !== "all" && (
           <Chip active onClick={() => setFilters({ typeFilter: "all" })} title={t("browser.showEveryTypeTooltip")}>
             {t(TYPE_LABEL_KEY[filters.typeFilter])}
+            <X size={11} className="-me-0.5 text-subtle" />
+          </Chip>
+        )}
+
+        <Chip active={timelineOpen || timelineRange !== null} onClick={onToggleTimeline} title={timelineOpen ? t("timeline.hide") : t("timeline.show")}>
+          <CalendarRange size={12} />
+          <span className="sr-only @[720px]:not-sr-only">{t("timeline.title")}</span>
+        </Chip>
+
+        {timelineRange && !timelineOpen && (
+          <Chip active onClick={() => setFilters({ dateFrom: null, dateTo: null })} title={t("timeline.clearRangeTooltip")}>
+            <span className="max-w-[220px] truncate">{timelineRange}</span>
+            <X size={11} className="-me-0.5 text-subtle" />
+          </Chip>
+        )}
+
+        {filters.onlyEntryIds && (
+          <Chip active onClick={() => setFilters({ onlyEntryIds: null })} title={t("backupDiff.filterPillTooltip")}>
+            <DatabaseBackup size={12} />
+            {t("backupDiff.filterPill", { count: filters.onlyEntryIds.length })}
             <X size={11} className="-me-0.5 text-subtle" />
           </Chip>
         )}
@@ -483,7 +518,7 @@ function PresetsMenu() {
   }, [open]);
 
   const choose = (p: FilterPreset) => {
-    if (activePreset?.id === p.id) setFilters({ ...DEFAULT_FILTERS, hideSystemFiles: filters.hideSystemFiles });
+    if (activePreset?.id === p.id) setFilters({ ...DEFAULT_FILTERS, hideSystemFiles: filters.hideSystemFiles, onlyEntryIds: filters.onlyEntryIds });
     else applyPreset(p);
     setOpen(false);
   };
@@ -496,7 +531,8 @@ function PresetsMenu() {
     setName("");
   };
 
-  const canSave = filtersActive({ ...filters, hideSystemFiles: false });
+  // Timeline ranges and backup-diff scopes belong to one scan, so they don't make a preset.
+  const canSave = filtersActive({ ...filters, hideSystemFiles: false, dateFrom: null, dateTo: null, onlyEntryIds: null });
 
   return (
     <div ref={rootRef} className="relative">

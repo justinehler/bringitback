@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Archive, ChevronRight, Clapperboard, Copy, FileCode2, FileText, Files, Film, FolderSearch, History, Image as ImageIcon, Layers, Music2, ScanSearch, Trash2 } from "lucide-react";
+import { Archive, ChevronRight, Clapperboard, Copy, DatabaseBackup, FileCode2, FileText, Files, Film, FolderSearch, HardDriveUpload, History, Image as ImageIcon, Layers, Music2, ScanSearch, Trash2 } from "lucide-react";
 import { Checkbox, Spinner, cx } from "@/components/ui";
 import { EntryIcon } from "@/components/common";
 import { formatCount } from "@/lib/format";
@@ -137,6 +137,9 @@ function PowerTools() {
   const openTool = useApp((s) => s.openTool);
   const dup = useDuplicateIndex();
   const scanned = groups.length > 0;
+  const diff = useApp((s) => s.backupDiff);
+  const diffRunning = useApp((s) => s.backupDiffStarting || s.backupDiff?.state === "running");
+  const diffFilterOn = useApp((s) => s.filters.onlyEntryIds !== null);
 
   const dupTitle = scanning
     ? t("sidebar.duplicatesLooking")
@@ -174,6 +177,23 @@ function PowerTools() {
       <ToolLink icon={<ScanSearch size={14} />} label={t("sidebar.rawSearch")} title={t("sidebar.rawSearchTooltip")} onClick={() => openTool("raw-search")} />
       <ToolLink icon={<Clapperboard size={14} />} label={t("sidebar.videoRebuild")} title={t("sidebar.videoRebuildTooltip")} onClick={() => openTool("video-rebuild")} />
       <ToolLink icon={<FileCode2 size={14} />} label={t("sidebar.customRules")} title={t("sidebar.customRulesTooltip")} onClick={() => openTool("custom-rules")} />
+      <ToolLink
+        icon={<DatabaseBackup size={14} />}
+        label={t("sidebar.backupDiff")}
+        title={t("sidebar.backupDiffTooltip")}
+        onClick={() => openTool("backup-diff")}
+        active={diffFilterOn}
+        trailing={
+          diffRunning ? (
+            <Spinner size={11} />
+          ) : diff?.state === "done" && diff.missingEntryIds.length > 0 ? (
+            <span className="tnum font-mono text-[11px] text-subtle" title={t("sidebar.backupDiffMissingTooltip", { count: diff.missingEntryIds.length })}>
+              {formatCount(diff.missingEntryIds.length)}
+            </span>
+          ) : undefined
+        }
+      />
+      <ToolLink icon={<HardDriveUpload size={14} />} label={t("sidebar.mount")} title={t("sidebar.mountTooltip")} onClick={() => openTool("mount")} />
     </>
   );
 }

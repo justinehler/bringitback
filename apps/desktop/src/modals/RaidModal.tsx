@@ -3,19 +3,32 @@ import { useTranslation } from "react-i18next";
 import { AlertTriangle, ArrowDown, ArrowUp, Boxes, CheckCircle2, HardDrive, Info, OctagonAlert, Plus, SearchCheck, X } from "lucide-react";
 import { bridge, type DeviceInfo, type RaidCandidateInfo, type RaidLevel, type VirtualKind } from "@/api/bridge";
 import { Button, Callout, Checkbox, FsPill, IconButton, Modal, Segmented, Spinner, Tag, cx } from "@/components/ui";
+import i18n from "@/i18n";
 import { formatBytes } from "@/lib/format";
 import { useApp } from "@/state/store";
 
-/** Plain-language names for each kind of multi-disk volume. */
-export const VIRTUAL_KIND: Record<VirtualKind, { label: string; about: string }> = {
-  md: { label: "Linux RAID (mdadm)", about: "Software RAID used by Linux and most home NAS boxes." },
-  lvm: { label: "LVM2 volume group", about: "Linux's volume manager: drives pooled into flexible logical volumes." },
-  appleRaid: { label: "AppleRAID", about: "A RAID set made with macOS Disk Utility." },
-  coreStorage: { label: "Core Storage", about: "Apple's older volume manager, used by Fusion Drives and early FileVault." },
-  ldm: { label: "Windows dynamic disk", about: "Spanned, striped or mirrored volumes made in Windows Disk Management." },
-  storageSpaces: { label: "Storage Spaces", about: "A Windows Storage Spaces pool built from several drives." },
-  manualRaid: { label: "Manual RAID", about: "Put together from the settings you entered." },
+/** i18n keys for the plain-language name and description of each kind of multi-disk volume. */
+const VIRTUAL_KIND_KEYS: Record<VirtualKind, { label: string; about: string }> = {
+  md: { label: "raid.kindMd", about: "raid.kindMdAbout" },
+  lvm: { label: "raid.kindLvm", about: "raid.kindLvmAbout" },
+  appleRaid: { label: "raid.kindAppleRaid", about: "raid.kindAppleRaidAbout" },
+  coreStorage: { label: "raid.kindCoreStorage", about: "raid.kindCoreStorageAbout" },
+  ldm: { label: "raid.kindLdm", about: "raid.kindLdmAbout" },
+  storageSpaces: { label: "raid.kindStorageSpaces", about: "raid.kindStorageSpacesAbout" },
+  manualRaid: { label: "raid.kindManualRaid", about: "raid.kindManualRaidAbout" },
+  btrfsPool: { label: "raid.kindBtrfsPool", about: "raid.kindBtrfsPoolAbout" },
+  zfsPool: { label: "raid.kindZfsPool", about: "raid.kindZfsPoolAbout" },
 };
+
+/** Plain-language name and one-line description of a multi-disk volume kind. */
+export function virtualKindInfo(kind: VirtualKind): { label: string; about: string } {
+  const keys = VIRTUAL_KIND_KEYS[kind];
+  if (!keys) return { label: kind, about: "" };
+  return { label: i18n.t(keys.label), about: i18n.t(keys.about) };
+}
+
+/** Pools (ZFS, Btrfs) whose members are read through their own metadata, not a RAID layout. */
+const isPool = (kind: VirtualKind) => kind === "zfsPool" || kind === "btrfsPool";
 
 type Tab = "auto" | "manual";
 type ManualLevel = Exclude<RaidLevel, "linear">;
@@ -476,8 +489,8 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
 
 function CandidateRow({ c, checked, onChange }: { c: RaidCandidateInfo; checked: boolean; onChange: (v: boolean) => void }) {
   const { t } = useTranslation();
-  const info = VIRTUAL_KIND[c.kind];
-  const degraded = c.warnings.some((w) => /missing|degraded|absent/i.test(w));
+  const info = virtualKindInfo(c.kind);
+  const degraded = c.warnings.some((w) => /missing|degraded|absent|faulted|unavail/i.test(w));
   const ready = c.available && !c.deviceId;
   return (
     <div className={cx("flex items-start gap-3 border-b border-line px-3 py-2.5 last:border-b-0", !ready && "opacity-80")}>
@@ -511,6 +524,15 @@ function CandidateRow({ c, checked, onChange }: { c: RaidCandidateInfo; checked:
           {info.label} · {t("raid.membersFound", { members: t("common.memberCount", { count: c.members.length }) })}
         </div>
         <div className="text-[11.5px] text-subtle">{info.about}</div>
+        {isPool(c.kind) && (
+          <div className="mt-1 flex items-start gap-1.5 text-[11.5px] leading-snug text-muted">
+            <Info size={12} className="mt-px shrink-0 text-active" />
+            <span>
+              {c.kind === "zfsPool" ? t("raid.zfsPoolNote") : t("raid.btrfsPoolNote")}
+              {degraded ? ` ${t("raid.poolDegradedNote")}` : ""}
+            </span>
+          </div>
+        )}
         {c.members.length > 0 && (
           <ul className="mt-1.5 flex flex-col gap-0.5">
             {c.members.map((m) => (

@@ -7,6 +7,8 @@
 import type { BibBridge, StartScanRequest } from "../bridge";
 import {
   BridgeError,
+  type ArchivePreviewEntry,
+  type BackupDiffProgress,
   type CarvedSummary,
   type CustomRulesState,
   type DestinationCheck,
@@ -23,6 +25,7 @@ import {
   type JobInfo,
   type JobKind,
   type JobState,
+  type MountStatus,
   type PartitionInfo,
   type PartitionScanProgress,
   type PreviewPayload,
@@ -143,6 +146,8 @@ const DATASET_FOR_FS: Partial<Record<FilesystemKind, string>> = {
   ntfs: "wd-ntfs",
   ext4: "wd-ext4",
   btrfs: "wd-btrfs",
+  zfs: "wd-ext4",
+  bcachefs: "wd-btrfs",
   exfat: "sd-card",
   fat32: "sd-card",
   apfs: "img-data",
@@ -158,6 +163,109 @@ header_hex  = "43 41 44 58 01 00 ?? ??"
 footer_hex  = "45 4E 44 43 41 44 58 21"
 max_size    = "256 MiB"
 `;
+
+const ARCHIVE_FORMAT: Record<string, "zip" | "tar" | "tgz" | "gzip"> = { zip: "zip", tar: "tar", tgz: "tgz", gz: "gzip" };
+const OFFICE_FORMAT: Record<string, "document" | "spreadsheet" | "presentation"> = { docx: "document", xlsx: "spreadsheet", pptx: "presentation" };
+
+/** A believable member list for archive previews, seeded by the entry. */
+function archivePreview(e: MockEntry): PreviewPayload {
+  const r = rng(`${e.id}:zip`);
+  const ext = e.name.split(".").pop()?.toLowerCase() ?? "";
+  const format = /\.tar\.gz$/i.test(e.name) ? "tgz" : (ARCHIVE_FORMAT[ext] ?? "zip");
+  const base = e.name.replace(/\.(zip|tar|tgz|gz|tar\.gz)$/i, "");
+  const when = e.modified ?? "2025-07-02T10:00:00Z";
+  const entries: ArchivePreviewEntry[] = [{ path: `${base}/`, size: 0, isDir: true, modified: when, encrypted: false }];
+  const photos = /photo|selects|iceland/i.test(base);
+  const total = photos ? 184 : 37;
+  for (let i = 1; i <= Math.min(total, 60); i++) {
+    const name = photos ? `${base}/DSC0${(4100 + i * 3).toString()}.ARW` : pick(r, ["notes", "invoice", "plan", "draft", "summary"]) + `-${i}.${pick(r, ["pdf", "docx", "md", "jpg"])}`;
+    const size = photos ? intBetween(r, 24_000_000, 48_000_000) : intBetween(r, 4_000, 3_000_000);
+    entries.push({
+      path: photos ? name : `${base}/${name}`,
+      size,
+      compressedSize: Math.round(size * between(r, photos ? 0.92 : 0.35, photos ? 0.99 : 0.8)),
+      isDir: false,
+      modified: when,
+      encrypted: !photos && i === 7,
+    });
+  }
+  if (!photos) entries.push({ path: `${base}/private/`, size: 0, isDir: true, modified: when, encrypted: false });
+  const files = entries.filter((x) => !x.isDir);
+  const shownSize = files.reduce((s, x) => s + x.size, 0);
+  const truncated = total > 60;
+  return {
+    kind: "archive",
+    format,
+    entries,
+    totalEntries: total + (photos ? 1 : 2),
+    totalSize: truncated ? Math.round((shownSize / files.length) * total) : shownSize,
+    truncated,
+    warnings: e.health === "partial" ? ["The end of the archive is damaged: members after the damage can't be listed."] : [],
+  };
+}
+
+function officePreview(e: MockEntry, format: "document" | "spreadsheet" | "presentation"): PreviewPayload {
+  const title = e.name.replace(/\.[^.]+$/, "");
+  if (format === "spreadsheet") {
+    const r = rng(`${e.id}:xlsx`);
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const rows: string[][] = [["Month", "Rent", "Groceries", "Transport", "Utilities", "Total"]];
+    for (const m of months) {
+      const v = [1850, intBetween(r, 420, 690), intBetween(r, 90, 240), intBetween(r, 110, 210)];
+      rows.push([m, ...v.map(String), String(v.reduce((a, b) => a + b, 0))]);
+    }
+    return {
+      kind: "office",
+      format,
+      title,
+      sections: [
+        { title: "Monthly", paragraphs: [], rows },
+        { title: "Notes", paragraphs: [], rows: [["Item", "Note"], ["Insurance", "Renews in March"], ["Car", "Winter tires in November"]] },
+      ],
+      truncated: false,
+      warnings: [],
+    };
+  }
+  if (format === "presentation") {
+    return {
+      kind: "office",
+      format,
+      title,
+      sections: [
+        { title: "Slide 1", paragraphs: [title, "Quarterly review"] },
+        { title: "Slide 2", paragraphs: ["What went well", "Shipped the new intake flow", "Support backlog down by a third"] },
+        { title: "Slide 3", paragraphs: ["Next quarter", "Hire two engineers", "Close the Lisbon office move"] },
+      ],
+      truncated: false,
+      warnings: [],
+    };
+  }
+  const partial = e.health === "partial";
+  return {
+    kind: "office",
+    format,
+    title,
+    sections: [
+      {
+        title: "Overview",
+        paragraphs: [
+          "This draft collects the fieldwork from the spring trip and the notes from the follow-up interviews.",
+          "Each chapter ends with the open questions we still need to settle before the final review.",
+        ],
+      },
+      {
+        title: "Method",
+        paragraphs: [
+          "We visited four sites over nine days and recorded every session with two cameras.",
+          "Transcripts were checked twice; anything unclear is marked for a second listen.",
+        ],
+      },
+      ...(partial ? [] : [{ title: "Next steps", paragraphs: ["Send chapter three to the committee by Friday.", "Book the room for the defense."] }]),
+    ],
+    truncated: partial,
+    warnings: partial ? ["Part of this document was overwritten; only the beginning could be read."] : [],
+  };
+}
 
 /** Minimal validation mirroring the engine's rules parser (enough for UI development). */
 function mockRulesState(toml: string): CustomRulesState {
@@ -194,6 +302,8 @@ export function createMockBridge(): BibBridge {
   const videoClips = new Map<string, ReassembledClip[]>();
   let customRules = SAMPLE_RULES;
   const removedRecent = new Set<string>();
+  const mounts = new Map<string, MountStatus>();
+  datasetAlias.set("wd-bcachefs", "wd-btrfs");
 
   const startJob = (kind: JobKind, prefix: string) => {
     const jobId = `${prefix}-${++seq}`;
@@ -476,6 +586,8 @@ export function createMockBridge(): BibBridge {
     if (e.health === "overwritten") {
       return { kind: "none", reason: "Every data block of this file has been overwritten by newer data, so there's nothing intact to show." };
     }
+    if (ARCHIVE_FORMAT[ext] || /\.tar\.gz$/i.test(e.name)) return archivePreview(e);
+    if (OFFICE_FORMAT[ext]) return officePreview(e, OFFICE_FORMAT[ext]);
     switch (e.preview) {
       case "image": {
         const dims = e.dimensions ?? { width: 6000, height: 4000 };
@@ -610,7 +722,12 @@ export function createMockBridge(): BibBridge {
         throw new BridgeError("invalidInput", `${kind === "luks" ? "LUKS" : "VeraCrypt"} volumes are unlocked with their password.`);
       }
       if (req.hidden && kind !== "veracrypt") throw new BridgeError("invalidInput", "Only VeraCrypt volumes have hidden volumes.");
-      if (req.method === "recoveryKey" && kind === "bitlocker") {
+      if (req.method === "recoveryKey" && kind === "bcachefs") throw new BridgeError("invalidInput", "bcachefs volumes are unlocked with their passphrase.");
+      if (req.method === "recoveryKey" && kind === "zfs") {
+        if (!/^[0-9a-fA-F]{64}$/.test(req.secret.replace(/\s/g, ""))) {
+          throw new BridgeError("badSecret", "A ZFS raw key is 64 hexadecimal digits.");
+        }
+      } else if (req.method === "recoveryKey" && kind === "bitlocker") {
         if (req.secret.replace(/\D/g, "").length !== 48) {
           throw new BridgeError("badCredentials", "A BitLocker recovery key is 48 digits in eight groups of six.");
         }
@@ -631,6 +748,13 @@ export function createMockBridge(): BibBridge {
     async openDiskImage(path) {
       await wait(500);
       const dev = imageDevice(path ?? "/Users/alex/Images/MacBook-Air-2019.dmg");
+      if (!devices.some((d) => d.id === dev.id)) devices = [...devices, dev];
+      return structuredClone(dev);
+    },
+
+    async openSparseBundle() {
+      await wait(500);
+      const dev = imageDevice("/Users/alex/Backups/MacBook Pro.sparsebundle");
       if (!devices.some((d) => d.id === dev.id)) devices = [...devices, dev];
       return structuredClone(dev);
     },
@@ -680,6 +804,7 @@ export function createMockBridge(): BibBridge {
     },
 
     async closeSession(sid) {
+      mounts.delete(sid);
       const r = sessions.get(sid);
       if (r) {
         if (r.timer) clearInterval(r.timer);
@@ -831,7 +956,10 @@ export function createMockBridge(): BibBridge {
         failed: [],
         destination: plan.destination,
         repaired: 0,
+        resumed: 0,
       };
+      // Resuming skips files an earlier export to the same folder already verified.
+      const earlier = plan.resume ? (recoveredIds.get(plan.sessionId) ?? new Set<string>()) : null;
       recoveryListeners.set(jobId, new Set());
       jobLog.set(jobId, { jobId, kind: "recovery", state: "running", startedAt: new Date().toISOString(), lastProgress: null });
       const perTick = Math.max(total / 45, 1);
@@ -853,7 +981,8 @@ export function createMockBridge(): BibBridge {
           i++;
           p.filesDone = i;
           p.currentFile = f.name;
-          if (f.health === "overwritten") p.failed.push({ name: f.name, reason: "No intact data left to recover" });
+          if (earlier?.has(f.id)) p.resumed++;
+          else if (f.health === "overwritten") p.failed.push({ name: f.name, reason: "No intact data left to recover" });
           else if (f.health === "partial" && !plan.includePartial) p.skipped++;
           else if (plan.conflict === "skip" && rng(f.id)() < 0.03) p.skipped++;
           else if (f.health === "partial") p.partial++;
@@ -1087,13 +1216,105 @@ export function createMockBridge(): BibBridge {
         warnings: [],
         members: members.map((m, i) => ({ ...m, kind: "md" as const, detail: `nas:md0 · RAID 1 · member ${i + 1} of ${members.length}` })),
       };
-      const existing = devices.find((d) => d.id === cand.id);
-      if (existing) cand.deviceId = existing.id;
-      return [cand];
+      const pool: RaidCandidateInfo = {
+        id: `vdev-zfs-${deviceIds.join("-")}`,
+        kind: "zfsPool",
+        name: "tank",
+        uuid: "13664470152470846331",
+        size: size * (members.length - 1),
+        fs: "zfs",
+        available: true,
+        warnings: ["One vdev member is missing: the pool is degraded but readable from parity."],
+        members: [
+          ...members.map((m, i) => ({ ...m, kind: "zfsPool" as const, detail: `tank · raidz1-0 · disk ${i + 1}` })),
+        ],
+      };
+      const btrfs: RaidCandidateInfo = {
+        id: `vdev-btrfs-${deviceIds.join("-")}`,
+        kind: "btrfsPool",
+        name: "nas-pool",
+        uuid: "8d2f1c3e-4b5a-4f6e-9a0b-7c1d2e3f4a5b",
+        size: size,
+        fs: "btrfs",
+        available: true,
+        warnings: [],
+        members: members.map((m, i) => ({ ...m, kind: "btrfsPool" as const, detail: `nas-pool · RAID1 · devid ${i + 1}` })),
+      };
+      const out = [cand, pool, btrfs];
+      for (const c of out) {
+        const existing = devices.find((d) => d.id === c.id);
+        if (existing) c.deviceId = existing.id;
+      }
+      return out;
     },
 
     async assembleVirtualArray(req) {
       await wait(700);
+      const pools = (req.candidateIds ?? []).filter((id) => id.startsWith("vdev-zfs-") || id.startsWith("vdev-btrfs-"));
+      if (pools.length && !req.manual) {
+        const made: DeviceInfo[] = [];
+        for (const id of pools) {
+          const zfs = id.startsWith("vdev-zfs-");
+          const memberIds = (req.deviceIds ?? []).slice();
+          const size = 1_800 * GB;
+          const partId = `${id}:${zfs ? "tank-home" : "root"}`;
+          datasetAlias.set(partId, zfs ? "wd-ext4" : "wd-btrfs");
+          const dev: DeviceInfo = {
+            id,
+            name: zfs ? "tank" : "nas-pool",
+            model: zfs ? "ZFS pool" : "Btrfs pool",
+            vendor: "",
+            node: zfs ? "raidz1 · 2 of 3 members" : `RAID1 · ${memberIds.length} devices`,
+            bus: "image",
+            media: "image",
+            size,
+            sectorSize: 4096,
+            isInternal: false,
+            isRemovable: false,
+            isSystem: false,
+            trim: { supported: false, enabled: false },
+            partitions: [
+              zfs
+                ? {
+                    id: partId,
+                    deviceId: id,
+                    name: "tank/home",
+                    node: "tank/home",
+                    fs: "zfs",
+                    size,
+                    used: 1_120 * GB,
+                    offset: 0,
+                    mountPoint: null,
+                    encryption: { kind: "zfs", locked: true, accepts: ["password", "recoveryKey"], scheme: "ZFS Native", cipher: "aes-256-gcm" },
+                    advisories: [],
+                  }
+                : { id: partId, deviceId: id, name: "root", node: "subvolid=5", fs: "btrfs", size, used: 640 * GB, offset: 0, mountPoint: null, encryption: null, advisories: [] },
+            ],
+            advisories: zfs
+              ? [
+                  {
+                    code: "degradedPool",
+                    level: "caution",
+                    title: "Pool is degraded",
+                    body: "One member of raidz1-0 is missing. Files are rebuilt from parity; reads may be slower and blocks that also failed on another disk can't be recovered.",
+                  },
+                ]
+              : [{ code: "imageReadOnly", level: "info", title: "Assembled read-only", body: "BringItBack reads this pool from its member drives and never writes to them." }],
+            virtualInfo: {
+              kind: zfs ? "zfsPool" : "btrfsPool",
+              detail: zfs ? "raidz1 · 2 of 3 members" : `RAID1 · ${memberIds.length} devices`,
+              memberIds: zfs ? [...memberIds, null] : memberIds,
+              warnings: zfs ? ["1 member is missing: data is rebuilt from parity where possible"] : [],
+            },
+          };
+          devices = [...devices.filter((d) => d.id !== id), dev];
+          made.push(structuredClone(dev));
+        }
+        const others = (req.candidateIds ?? []).filter((id) => !pools.includes(id));
+        if (!others.length) return made;
+        const rest = await this.assembleVirtualArray({ ...req, candidateIds: others });
+        return [...made, ...rest];
+      }
       const manual = req.manual ?? null;
       const ids = manual ? manual.memberOrder : (req.deviceIds ?? []);
       const present = ids.filter((x): x is string => !!x);
@@ -1414,6 +1635,161 @@ export function createMockBridge(): BibBridge {
     onDuplicateScanProgress: (jobId, cb) => listenJob(jobId, cb),
 
     /* ------------------------------------ app ------------------------------------ */
+
+    /* -------------------------------- virtual mount ------------------------------- */
+
+    async mountSession(sid, mountpoint, allowOther) {
+      const r = rec(sid);
+      await wait(700);
+      void allowOther;
+      const port = 20000 + (Number(sid.replace(/\D/g, "")) % 1000) * 7;
+      const slug = r.session.sourceLabel.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      const status: MountStatus = mountpoint
+        ? { sessionId: sid, active: true, port, mountpoint, mounted: true, manualCommand: null, note: `Mounted read-only at ${mountpoint}. Nothing can be written to it.` }
+        : {
+            sessionId: sid,
+            active: true,
+            port,
+            mountpoint: null,
+            mounted: false,
+            manualCommand: `mkdir -p '/Volumes/BringItBack-${slug}' && mount_nfs -o rdonly,nolocks,vers=3,tcp,port=${port},mountport=${port} 127.0.0.1:/ '/Volumes/BringItBack-${slug}'`,
+            note: "The read-only server is running. Choose an empty folder to mount it, or run the command to mount it yourself.",
+          };
+      mounts.set(sid, status);
+      return structuredClone(status);
+    },
+
+    async unmountSession(sid) {
+      await wait(300);
+      mounts.delete(sid);
+    },
+
+    async getMountStatus(sid) {
+      const m = mounts.get(sid);
+      return m ? structuredClone(m) : null;
+    },
+
+    async pickMountFolder() {
+      await wait(250);
+      return "/Users/alex/Mounts/Recovered scan";
+    },
+
+    /* --------------------------------- backup diff -------------------------------- */
+
+    async pickBackupFolder() {
+      await wait(250);
+      return "/Volumes/WD Backup/Backups/2026-11";
+    },
+
+    async startBackupDiff(sessionId, backupDir) {
+      const r = rec(sessionId);
+      if (!backupDir.trim()) throw new BridgeError("invalidInput", "Choose the backup folder to compare against.");
+      const jobId = startJob("backupDiff", "backupdiff");
+      const files = visible(r).filter((e) => e.kind === "file" && e.size > 0);
+      const r0 = rng(`${jobId}:${backupDir}`);
+      const missing: MockEntry[] = [];
+      let already = 0;
+      let mismatch = 0;
+      for (const f of files) {
+        const roll = r0();
+        if (f.deleted || roll < 0.28) {
+          missing.push(f);
+          if (roll < 0.04) mismatch++;
+        } else already++;
+      }
+      const backupFiles = Math.round(already * 1.6) + 212;
+      const p: BackupDiffProgress = {
+        jobId,
+        sessionId,
+        backupDir,
+        state: "running",
+        phase: "walking",
+        filesChecked: 0,
+        filesTotal: files.length,
+        backupFilesWalked: 0,
+        bytesHashed: 0,
+        onlyInSession: 0,
+        alreadyInBackup: 0,
+        sizeOrHashMismatch: 0,
+        missingBytes: 0,
+        missingEntryIds: [],
+        unreadableEntries: 0,
+        walkTruncated: false,
+      };
+      const hashTotal = files.reduce((s, f) => s + Math.min(f.size, 64 * 1024 * 1024), 0);
+      runJob(
+        jobId,
+        4200,
+        (f) => {
+          if (f < 0.3) {
+            p.phase = "walking";
+            p.backupFilesWalked = Math.round((backupFiles * f) / 0.3);
+          } else if (f < 0.85) {
+            const g = (f - 0.3) / 0.55;
+            p.phase = "hashing";
+            p.backupFilesWalked = backupFiles;
+            p.filesChecked = Math.round(files.length * g);
+            p.bytesHashed = Math.round(hashTotal * g);
+          } else {
+            p.phase = "classifying";
+            p.filesChecked = files.length;
+            p.bytesHashed = hashTotal;
+          }
+          publish(jobId, p);
+        },
+        () => {
+          p.phase = "done";
+          p.state = "done";
+          p.filesChecked = files.length;
+          p.alreadyInBackup = already;
+          p.sizeOrHashMismatch = mismatch;
+          p.onlyInSession = missing.length - mismatch;
+          p.missingBytes = missing.reduce((s, f) => s + f.size, 0);
+          p.missingEntryIds = missing.map((f) => f.id);
+          p.unreadableEntries = missing.filter((f) => f.health === "overwritten").length;
+          publish(jobId, p);
+        },
+      );
+      return jobId;
+    },
+
+    async cancelBackupDiff(jobId) {
+      cancelJob(jobId, () => {
+        const last = jobLog.get(jobId)?.lastProgress as BackupDiffProgress | null;
+        if (last) publish(jobId, { ...last, state: "cancelled" as const });
+      });
+    },
+
+    onBackupDiff: (jobId, cb) => listenJob(jobId, cb),
+
+    /* -------------------------------- recovery report ------------------------------ */
+
+    async pickReportDestination(_title, defaultName) {
+      await wait(250);
+      return `/Users/alex/Desktop/${defaultName}`;
+    },
+
+    async exportHealthReport(sessionId, destination) {
+      rec(sessionId);
+      await wait(600);
+      return /\.html?$/i.test(destination) ? destination : `${destination}.html`;
+    },
+
+    async checkNativeUpdate() {
+      await wait(500);
+      return {
+        supported: false,
+        available: false,
+        currentVersion: "0.0.8",
+        latestVersion: null,
+        notes: null,
+        reason: "In-app updates aren't available in the browser preview.",
+      };
+    },
+
+    async installNativeUpdate() {
+      throw new BridgeError("unsupported", "In-app updates aren't available in the browser preview.");
+    },
 
     async checkForUpdates() {
       await wait(800);

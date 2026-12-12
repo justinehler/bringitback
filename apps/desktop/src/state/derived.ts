@@ -162,7 +162,68 @@ interface MatchCtx {
   f: Filters;
   text: string;
   cutoffMs: number;
+  /** Timeline bounds in ms (inclusive); null = open-ended. */
+  fromMs: number | null;
+  toMs: number | null;
+  /** Backup-diff scope: only these ids match. */
+  only: Set<string> | null;
   isSystem: ((e: FsEntry) => boolean) | null;
+}
+
+/** Date-only bounds ("2024-05-01") cover the whole local day; timestamps are used as given. */
+export function parseDateBound(value: string | null, end: boolean): number | null {
+  if (!value) return null;
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.exec(value);
+  if (dateOnly) {
+    const [y, m, d] = value.split("-").map(Number) as [number, number, number];
+    return end ? new Date(y, m - 1, d + 1).getTime() - 1 : new Date(y, m - 1, d).getTime();
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** The timestamp the date filters and the timeline use: deletion time on the "deleted" basis, else last modified. */
+export function entryTimestamp(e: FsEntry, meta: EntryMeta | undefined, basis: Filters["dateBasis"]): number {
+  if (basis === "deleted" && e.deletedAt) return Date.parse(e.deletedAt) || 0;
+  return meta ? meta.modMs : e.modified ? Date.parse(e.modified) || 0 : 0;
+}
+
+const onlySetCache = new WeakMap<string[], Set<string>>();
+function onlySetOf(ids: string[] | null): Set<string> | null {
+  if (!ids) return null;
+  let set = onlySetCache.get(ids);
+  if (!set) {
+    set = new Set(ids);
+    onlySetCache.set(ids, set);
+  }
+  return set;
+}
+
+function cutoffFor(range: Filters["dateRange"], nowMs: number): number {
+  switch (range) {
+    case "all":
+      return 0;
+    case "24h":
+      return nowMs - DAY_MS;
+    case "7d":
+      return nowMs - 7 * DAY_MS;
+    case "30d":
+      return nowMs - 30 * DAY_MS;
+    case "1y":
+      return nowMs - 365 * DAY_MS;
+  }
+}
+
+function makeMatchCtx(filters: Filters, entries: Entries, entryMeta: Map<string, EntryMeta>): MatchCtx {
+  return {
+    f: filters,
+    text: filters.text.trim().toLowerCase(),
+    cutoffMs: cutoffFor(filters.dateRange, Date.now()),
+    fromMs: parseDateBound(filters.dateFrom, false),
+    toMs: parseDateBound(filters.dateTo, true),
+    only: onlySetOf(filters.onlyEntryIds),
+    isSystem: filters.hideSystemFiles ? makeSystemTester(entries, entryMeta) : null,
+  };
 }
 
 function inType(e: FsEntry, t: Filters["typeFilter"]): boolean {
@@ -178,6 +239,7 @@ function inType(e: FsEntry, t: Filters["typeFilter"]): boolean {
 
 function matches(e: FsEntry, meta: EntryMeta | undefined, ctx: MatchCtx): boolean {
   const { f, text, cutoffMs } = ctx;
+  if (ctx.only && !ctx.only.has(e.id)) return false;
   if (f.deletedOnly && !e.deleted) return false;
   if (f.hideOverwritten && e.health === "overwritten") return false;
   if (f.typeFilter !== "all" && !inType(e, f.typeFilter)) return false;
@@ -200,6 +262,12 @@ function matches(e: FsEntry, meta: EntryMeta | undefined, ctx: MatchCtx): boolea
             ? Date.parse(e.modified)
             : 0;
     if (!ts || ts < cutoffMs) return false;
+  }
+  if (ctx.fromMs !== null || ctx.toMs !== null) {
+    const ts = entryTimestamp(e, meta, f.dateBasis);
+    if (!ts) return false;
+    if (ctx.fromMs !== null && ts < ctx.fromMs) return false;
+    if (ctx.toMs !== null && ts > ctx.toMs) return false;
   }
   if (f.ext !== "all") {
     const ext = meta ? meta.ext : entryExt(e.name);
@@ -236,6 +304,9 @@ export const filtersActive = (f: Filters) =>
   f.deletedOnly ||
   f.hideOverwritten ||
   f.hideSystemFiles ||
+  f.dateFrom !== null ||
+  f.dateTo !== null ||
+  f.onlyEntryIds !== null ||
   f.dateRange !== "all" ||
   f.sizeRange !== "all" ||
   f.typeFilter !== "all" ||
@@ -256,19 +327,7 @@ export function matchingDescendantFiles(
 ): string[] {
   const active = filtersActive(filters);
   if (!active && !hideDup) return descendantFiles(children, entries, folderId);
-  const text = filters.text.trim().toLowerCase();
-  const nowMs = Date.now();
-  const cutoffMs =
-    filters.dateRange === "all"
-      ? 0
-      : filters.dateRange === "24h"
-        ? nowMs - DAY_MS
-        : filters.dateRange === "7d"
-          ? nowMs - 7 * DAY_MS
-          : filters.dateRange === "30d"
-            ? nowMs - 30 * DAY_MS
-            : nowMs - 365 * DAY_MS;
-  const ctx: MatchCtx = { f: filters, text, cutoffMs, isSystem: filters.hideSystemFiles ? makeSystemTester(entries, entryMeta) : null };
+  const ctx = makeMatchCtx(filters, entries, entryMeta);
 
   const out: string[] = [];
   const seen = new Set<string>([folderId]);
@@ -467,22 +526,11 @@ export interface ComputeListingInput {
 }
 
 /** Pure listing computation for a folder or smart view, applying active filters and sort. */
-export function computeListing(input: ComputeListingInput): ListingResult {
+export function computeListing(input: ComputeListingInput, opts?: { skipSort?: boolean }): ListingResult {
   const { entries, children, entryMeta, folderBytes, viewCounts, view, folderId, filters, sort, foldDuplicates, dupIndex } = input;
-  const text = filters.text.trim().toLowerCase();
   const hideDup = foldDuplicates && dupIndex.hidden.size > 0 ? dupIndex.hidden : null;
-  const nowMs = Date.now();
-  const cutoffMs =
-    filters.dateRange === "all"
-      ? 0
-      : filters.dateRange === "24h"
-        ? nowMs - DAY_MS
-        : filters.dateRange === "7d"
-          ? nowMs - 7 * DAY_MS
-          : filters.dateRange === "30d"
-            ? nowMs - 30 * DAY_MS
-            : nowMs - 365 * DAY_MS;
-  const ctx: MatchCtx = { f: filters, text, cutoffMs, isSystem: filters.hideSystemFiles ? makeSystemTester(entries, entryMeta) : null };
+  const ctx = makeMatchCtx(filters, entries, entryMeta);
+  const skipSort = opts?.skipSort === true;
 
   const { lost } = roots(entries, children);
   const listFolder = (fid: string): ListingResult => {
@@ -497,14 +545,16 @@ export function computeListing(input: ComputeListingInput): ListingResult {
     const files = kids.filter(
       (k) => k.kind === "file" && !(hideDup && hideDup.has(k.id)) && (!active || matches(k, entryMeta.get(k.id), ctx)),
     );
-    sortEntries(
-      folders,
-      sort.key === "size" ? "size" : "name",
-      sort.key === "name" || sort.key === "size" ? sort.dir : 1,
-      entryMeta,
-      folderBytes,
-    );
-    sortEntries(files, sort.key, sort.dir, entryMeta);
+    if (!skipSort) {
+      sortEntries(
+        folders,
+        sort.key === "size" ? "size" : "name",
+        sort.key === "name" || sort.key === "size" ? sort.dir : 1,
+        entryMeta,
+        folderBytes,
+      );
+      sortEntries(files, sort.key, sort.dir, entryMeta);
+    }
     return { items: [...folders, ...files], mode: "folder", fileCount: files.length };
   };
 
@@ -527,8 +577,142 @@ export function computeListing(input: ComputeListingInput): ListingResult {
     if (active && !matches(e, entryMeta.get(e.id), ctx)) continue;
     items.push(e);
   }
-  sortEntries(items, sort.key, sort.dir, entryMeta);
+  if (!skipSort) sortEntries(items, sort.key, sort.dir, entryMeta);
   return { items, mode: "view", fileCount: items.length };
+}
+
+/* -------------------------------- timeline ------------------------------- */
+
+export type TimelineUnit = "day" | "week" | "month" | "year";
+
+export interface TimelineBucket {
+  /** Inclusive start, ms. */
+  start: number;
+  /** Exclusive end, ms. */
+  end: number;
+  count: number;
+}
+
+export interface TimelineData {
+  unit: TimelineUnit;
+  buckets: TimelineBucket[];
+  /** Files with no usable date (or one outside 1980 – next year), never matched by a range. */
+  undated: number;
+  /** Files in the histogram. */
+  dated: number;
+}
+
+/** Earliest date treated as real: older timestamps are almost always zeroed or corrupt metadata. */
+const TIMELINE_MIN_MS = Date.UTC(1980, 0, 1);
+
+function floorUnit(ms: number, unit: TimelineUnit): number {
+  const d = new Date(ms);
+  switch (unit) {
+    case "day":
+      return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    case "week": {
+      const day = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+      // Weeks start on Monday.
+      day.setDate(day.getDate() - ((day.getDay() + 6) % 7));
+      return day.getTime();
+    }
+    case "month":
+      return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+    case "year":
+      return new Date(d.getFullYear(), 0, 1).getTime();
+  }
+}
+
+function addUnit(ms: number, unit: TimelineUnit): number {
+  const d = new Date(ms);
+  switch (unit) {
+    case "day":
+      return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+    case "week":
+      return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 7).getTime();
+    case "month":
+      return new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
+    case "year":
+      return new Date(d.getFullYear() + 1, 0, 1).getTime();
+  }
+}
+
+/** Calendar-aligned histogram of file dates, at most ~100 buckets. */
+export function buildTimeline(files: FsEntry[], entryMeta: Map<string, EntryMeta>, basis: Filters["dateBasis"], nowMs = Date.now()): TimelineData {
+  const maxMs = nowMs + 365 * DAY_MS;
+  const stamps: number[] = [];
+  let undated = 0;
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const e of files) {
+    if (e.kind !== "file") continue;
+    const ts = entryTimestamp(e, entryMeta.get(e.id), basis);
+    if (!ts || ts < TIMELINE_MIN_MS || ts > maxMs) {
+      undated++;
+      continue;
+    }
+    stamps.push(ts);
+    if (ts < lo) lo = ts;
+    if (ts > hi) hi = ts;
+  }
+  if (stamps.length === 0) return { unit: "month", buckets: [], undated, dated: 0 };
+  const days = (hi - lo) / DAY_MS;
+  const unit: TimelineUnit = days <= 90 ? "day" : days <= 730 ? "week" : days <= 365 * 8 ? "month" : "year";
+  const buckets: TimelineBucket[] = [];
+  for (let start = floorUnit(lo, unit); start <= hi && buckets.length < 400; ) {
+    const end = addUnit(start, unit);
+    buckets.push({ start, end, count: 0 });
+    start = end;
+  }
+  for (const ts of stamps) {
+    // Binary search: buckets are sorted and contiguous.
+    let a = 0;
+    let b = buckets.length - 1;
+    while (a < b) {
+      const mid = (a + b + 1) >> 1;
+      if (buckets[mid]!.start <= ts) a = mid;
+      else b = mid - 1;
+    }
+    buckets[a]!.count++;
+  }
+  return { unit, buckets, undated, dated: stamps.length };
+}
+
+/**
+ * Timeline for the current listing. The histogram ignores the timeline's own range so the whole
+ * distribution stays visible while a range is selected; every other filter applies.
+ */
+export function useTimeline(listing: ListingResult, enabled: boolean): TimelineData | null {
+  const filters = useApp((s) => s.filters);
+  const ranged = filters.dateFrom !== null || filters.dateTo !== null;
+  return useMemo(() => {
+    if (!enabled) return null;
+    const st = useApp.getState();
+    let files: FsEntry[];
+    if (!ranged) {
+      files = listing.items;
+    } else {
+      const base = computeListing(
+        {
+          entries: st.entries,
+          children: st.children,
+          entryMeta: st.entryMeta,
+          folderBytes: st.folderBytes,
+          viewCounts: st.viewCounts,
+          view: st.view,
+          folderId: st.folderId,
+          filters: { ...filters, dateFrom: null, dateTo: null },
+          sort: st.sort,
+          foldDuplicates: st.foldDuplicates,
+          dupIndex: duplicateIndexOf(st.duplicateGroups),
+        },
+        { skipSort: true },
+      );
+      files = base.items;
+    }
+    return buildTimeline(files, st.entryMeta, filters.dateBasis);
+    // `listing` changes whenever the (possibly frozen) result is recomputed, so this follows freezing.
+  }, [enabled, listing, filters, ranged]);
 }
 
 /** Stable string key for a SmartView. */

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Boxes,
@@ -23,9 +23,9 @@ import {
 import { bridge, type DeviceInfo, type PartitionInfo, type RecentSessionInfo } from "@/api/bridge";
 import { Button, Callout, FsPill, IconButton, Spinner, Tag, cx } from "@/components/ui";
 import { DeviceIcon } from "@/components/common";
-import { formatBytes, formatCount, formatRelativeTime } from "@/lib/format";
+import { encryptionLabel, formatBytes, formatCount, formatRelativeTime } from "@/lib/format";
 import { PartitionScanModal } from "@/modals/PartitionScanModal";
-import { RaidModal, VIRTUAL_KIND } from "@/modals/RaidModal";
+import { RaidModal, virtualKindInfo } from "@/modals/RaidModal";
 import { loadSavedScan, openDiskImage } from "@/state/actions";
 import { useApp } from "@/state/store";
 
@@ -93,9 +93,7 @@ export function Home() {
         <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
           <h1 className="text-[20px] font-semibold tracking-[-0.02em]">{t("home.title")}</h1>
           <div className="flex flex-wrap items-center gap-2">
-            <Button icon={<Disc3 size={14} />} onClick={() => void openDiskImage()}>
-              {t("home.openDiskImage")}
-            </Button>
+            <OpenImageButton />
             <Button icon={<FolderOpen size={14} />} onClick={() => void loadSavedScan()}>
               {t("home.loadScan")}
             </Button>
@@ -325,6 +323,76 @@ function RecentScans({ items, opening, open, remove }: ReturnType<typeof useRece
   );
 }
 
+/* ------------------------------- Disk images ------------------------------ */
+
+/** "Open disk image" with a small menu for Apple `.sparsebundle` folders (a plain folder on Linux and Windows). */
+function OpenImageButton() {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [open]);
+
+  const choose = (kind: "file" | "bundle") => {
+    setOpen(false);
+    void openDiskImage(kind);
+  };
+
+  return (
+    <div ref={rootRef} className="relative flex">
+      <Button icon={<Disc3 size={14} />} onClick={() => void openDiskImage("file")} className="rounded-e-none">
+        {t("home.openDiskImage")}
+      </Button>
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={t("home.moreImageOptions")}
+        title={t("home.moreImageOptions")}
+        onClick={() => setOpen((v) => !v)}
+        className="-ms-px inline-flex h-8 w-7 items-center justify-center rounded-e-[7px] border border-line-strong bg-raised text-muted shadow-[0_1px_0_rgba(0,0,0,0.04)] transition-colors hover:bg-hover hover:text-fg"
+      >
+        <ChevronDown size={13} />
+      </button>
+      {open && (
+        <div role="menu" className="anim-pop absolute top-[calc(100%+6px)] start-0 z-40 w-[250px] overflow-hidden rounded-[10px] border border-line-strong bg-raised p-1 shadow-pop">
+          <button type="button" role="menuitem" onClick={() => choose("file")} className="flex w-full items-start gap-2.5 rounded-[7px] px-2.5 py-1.5 text-start hover:bg-hover">
+            <Disc3 size={14} className="mt-0.5 shrink-0 text-subtle" />
+            <span className="min-w-0">
+              <span className="block text-[12.5px] text-fg">{t("home.openImageFile")}</span>
+              <span className="block text-[11px] text-subtle">{t("home.openImageFileDesc")}</span>
+            </span>
+          </button>
+          <button type="button" role="menuitem" onClick={() => choose("bundle")} className="flex w-full items-start gap-2.5 rounded-[7px] px-2.5 py-1.5 text-start hover:bg-hover">
+            <FolderOpen size={14} className="mt-0.5 shrink-0 text-subtle" />
+            <span className="min-w-0">
+              <span className="block text-[12.5px] text-fg">{t("home.openSparseBundle")}</span>
+              <span className="block text-[11px] text-subtle">{t("home.openSparseBundleDesc")}</span>
+            </span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* --------------------------------- Drives --------------------------------- */
 
 function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceInfo; onDeepScan: DeepScanRequest; onFindPartitions: (deviceId: string) => void }) {
@@ -378,9 +446,16 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="truncate text-[14px] font-semibold tracking-[-0.01em]" dir="auto">{device.name}</h3>
             {virtual && (
-              <span title={t("home.assembledTooltip", { about: VIRTUAL_KIND[virtual.kind].about, members: t("common.memberCount", { count: virtual.memberIds.length }) })}>
+              <span title={t("home.assembledTooltip", { about: virtualKindInfo(virtual.kind).about, members: t("common.memberCount", { count: virtual.memberIds.length }) })}>
                 <Tag tone="active" icon={<Boxes size={10.5} />}>
-                  {VIRTUAL_KIND[virtual.kind].label}
+                  {virtualKindInfo(virtual.kind).label}
+                </Tag>
+              </span>
+            )}
+            {device.advisories.some((a) => a.code === "degradedPool") && (
+              <span title={t("home.degradedPoolTooltip")}>
+                <Tag tone="caution" icon={<ShieldAlert size={10.5} />}>
+                  {t("home.degradedPool")}
                 </Tag>
               </span>
             )}
@@ -442,8 +517,8 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
           {device.advisories.map((a) => (
             <Callout
               key={a.code}
-              tone={a.code === "smartWarning" && device.smart?.status === "failing" ? "danger" : a.level === "caution" ? "caution" : "info"}
-              icon={a.level === "caution" ? <ShieldAlert size={15} /> : <Info size={15} />}
+              tone={a.code === "smartWarning" && device.smart?.status === "failing" ? "danger" : a.level === "caution" || a.code === "degradedPool" ? "caution" : "info"}
+              icon={a.level === "caution" || a.code === "degradedPool" ? <ShieldAlert size={15} /> : <Info size={15} />}
               title={a.title}
               action={
                 a.code === "smartWarning" && device.media !== "image" ? (
@@ -514,14 +589,13 @@ function PartitionRow({ device, partition: p, last, onDeepScan }: { device: Devi
               <span className="truncate text-[13.5px] font-medium" dir="auto">{p.name}</span>
               {p.encryption &&
                 (locked ? (
-                  <Tag tone="caution" icon={<Lock size={10.5} />}>
-                    {t("home.locked")}
-                  </Tag>
+                  <span title={encryptionLabel(p.encryption)}>
+                    <Tag tone="caution" icon={<Lock size={10.5} />}>
+                      {t("home.locked")}
+                    </Tag>
+                  </span>
                 ) : (
-                  <Tag icon={<LockOpen size={10.5} />}>
-                    {p.encryption.scheme ??
-                      (p.encryption.kind === "filevault" ? "FileVault" : p.encryption.kind === "bitlocker" ? "BitLocker" : p.encryption.kind === "veracrypt" ? "VeraCrypt" : "LUKS")}
-                  </Tag>
+                  <Tag icon={<LockOpen size={10.5} />}>{encryptionLabel(p.encryption)}</Tag>
                 ))}
               {p.recovered && (
                 <span title={t("home.recoveredTooltip")}>
@@ -584,7 +658,12 @@ function PartitionRow({ device, partition: p, last, onDeepScan }: { device: Devi
       {p.advisories.length > 0 && (
         <div className="mt-2.5 flex flex-col gap-2 md:ms-[64px]">
           {p.advisories.map((a) => (
-            <Callout key={a.code} tone={a.level === "caution" ? "caution" : "info"} icon={<Info size={15} />} title={a.title}>
+            <Callout
+              key={a.code}
+              tone={a.level === "caution" || a.code === "degradedPool" ? "caution" : "info"}
+              icon={a.code === "degradedPool" ? <ShieldAlert size={15} /> : <Info size={15} />}
+              title={a.title}
+            >
               {a.body}
             </Callout>
           ))}

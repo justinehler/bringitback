@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, CheckCircle2, ChevronDown, CircleArrowUp, ExternalLink, FileCode2, FileDown, FolderOpen, Globe, Monitor, Moon, RefreshCw, Search, ShieldCheck, Sun, WifiOff } from "lucide-react";
-import { bridge, type UpdateCheckResult } from "@/api/bridge";
+import { Check, CheckCircle2, ChevronDown, CircleArrowUp, Download, ExternalLink, FileCode2, FileDown, FileText, FolderOpen, Globe, Monitor, Moon, RefreshCw, Search, ShieldCheck, Sun, WifiOff } from "lucide-react";
+import { bridge, type NativeUpdateInfo, type UpdateCheckResult } from "@/api/bridge";
 import { Button, Callout, Modal, Segmented, Spinner, Switch, cx } from "@/components/ui";
 import { detectSystemLocale, getLocaleInfo, SUPPORTED_LOCALES, type LanguagePref } from "@/i18n";
 import { getRevealLabel } from "@/lib/platform";
+import { exportRecoveryReport } from "@/state/actions";
 import { useApp } from "@/state/store";
 import pkg from "../../package.json";
 
@@ -30,9 +31,14 @@ export function SettingsModal() {
   const availableUpdate = useApp((s) => s.availableUpdate);
   const setAvailableUpdate = useApp((s) => s.setAvailableUpdate);
   const toast = useApp((s) => s.toast);
+  const hasSession = useApp((s) => s.session !== null);
 
   const [open, setOpen] = useState(false);
   const [update, setUpdate] = useState<UpdateCheckResult | null>(null);
+  const [native, setNative] = useState<NativeUpdateInfo | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
+  const [reportBusy, setReportBusy] = useState(false);
   const [checking, setChecking] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exported, setExported] = useState<string | null>(null);
@@ -44,9 +50,12 @@ export function SettingsModal() {
     if (busy.current.checking) return;
     busy.current.checking = true;
     setChecking(true);
+    setInstallError(null);
     try {
-      const res = await bridge().checkForUpdates();
+      // The signed in-app feed is checked alongside GitHub Releases; it never blocks the release check.
+      const [res, nativeInfo] = await Promise.all([bridge().checkForUpdates(), bridge().checkNativeUpdate().catch(() => null)]);
       setUpdate(res);
+      setNative(nativeInfo);
       setAvailableUpdate(res.updateAvailable ? res : null);
     } catch (err) {
       setUpdate({ currentVersion: APP_VERSION, updateAvailable: false, error: errMsg(err) });
@@ -71,6 +80,30 @@ export function SettingsModal() {
     } finally {
       busy.current.exporting = false;
       setExporting(false);
+    }
+  };
+
+  const installNative = async () => {
+    if (installing) return;
+    setInstalling(true);
+    setInstallError(null);
+    try {
+      // Verifies the signature, installs and restarts the app; it only returns on failure paths.
+      await bridge().installNativeUpdate();
+    } catch (err) {
+      setInstallError(errMsg(err));
+    } finally {
+      setInstalling(false);
+    }
+  };
+
+  const exportHtmlReport = async () => {
+    if (reportBusy) return;
+    setReportBusy(true);
+    try {
+      await exportRecoveryReport();
+    } finally {
+      setReportBusy(false);
     }
   };
 
@@ -163,7 +196,11 @@ export function SettingsModal() {
               </Button>
             </div>
           </Row>
-          {shownUpdate && !checking && <UpdateResult result={shownUpdate} onOpenRelease={(u) => void openRelease(u)} onRetry={() => void checkUpdates()} />}
+          {!checking && native?.supported && native.available ? (
+            <NativeUpdateReady info={native} notes={native.notes ?? shownUpdate?.notes ?? null} installing={installing} error={installError} onInstall={() => void installNative()} />
+          ) : (
+            shownUpdate && !checking && <UpdateResult result={shownUpdate} onOpenRelease={(u) => void openRelease(u)} onRetry={() => void checkUpdates()} />
+          )}
 
           <Switch
             checked={autoCheckUpdates}
@@ -181,6 +218,13 @@ export function SettingsModal() {
             <ShieldCheck size={13} className="mt-px shrink-0 text-intact" />
             {t("settings.diagnosticPrivacyNote")}
           </p>
+          {hasSession && (
+            <Row label={t("settings.recoveryReport")} description={t("settings.recoveryReportDesc")}>
+              <Button size="sm" variant="ghost" icon={reportBusy ? <Spinner size={12} /> : <FileText size={13} />} disabled={reportBusy} onClick={() => void exportHtmlReport()}>
+                {reportBusy ? t("common.saving") : t("settings.exportEllipsis")}
+              </Button>
+            </Row>
+          )}
           {exported && (
             <div className="flex min-w-0 items-center gap-2 rounded-[8px] border border-line bg-sunken/60 py-1.5 pe-1.5 ps-2.5">
               <CheckCircle2 size={13} className="shrink-0 text-intact" />
@@ -351,6 +395,49 @@ function Row({ label, description, children }: { label: string; description?: st
         {description && <div className="mt-0.5 text-[12px] leading-snug text-muted">{description}</div>}
       </div>
       <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
+
+function NativeUpdateReady({
+  info,
+  notes,
+  installing,
+  error,
+  onInstall,
+}: {
+  info: NativeUpdateInfo;
+  notes: string | null;
+  installing: boolean;
+  error: string | null;
+  onInstall: () => void;
+}) {
+  const { t } = useTranslation();
+  const text = notes?.trim();
+  return (
+    <div className="flex flex-col gap-2">
+      <Callout
+        tone="info"
+        icon={<CircleArrowUp size={15} />}
+        title={info.latestVersion ? t("settings.updateAvailable", { version: ver(info.latestVersion) }) : t("settings.updateReady")}
+        action={
+          <Button size="sm" variant="primary" icon={installing ? <Spinner size={12} /> : <Download size={13} />} disabled={installing} onClick={onInstall}>
+            {installing ? t("settings.installing") : t("settings.downloadAndInstall")}
+          </Button>
+        }
+      >
+        {t("settings.youHaveVersion", { version: ver(info.currentVersion || APP_VERSION) })} {t("settings.restartsAfterInstall")}
+      </Callout>
+      {error && (
+        <p role="alert" className="text-[12px] leading-snug text-overwritten">
+          {t("settings.installFailed", { message: error })}
+        </p>
+      )}
+      {text && (
+        <div className="scroll-quiet max-h-36 overflow-y-auto rounded-[8px] border border-line bg-sunken/60 px-3 py-2 text-[12px] leading-relaxed whitespace-pre-wrap text-muted" data-selectable>
+          {text.length > 1500 ? `${text.slice(0, 1500)}…` : text}
+        </div>
+      )}
     </div>
   );
 }

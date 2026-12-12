@@ -9,6 +9,7 @@
  */
 import type {
   AssembleArrayRequest,
+  BackupDiffProgress,
   CustomRulesState,
   DestinationCheck,
   DestinationInfo,
@@ -24,6 +25,8 @@ import type {
   ImagingRequest,
   JobInfo,
   JobKind,
+  MountStatus,
+  NativeUpdateInfo,
   PartitionScanProgress,
   PreviewPayload,
   RaidCandidateInfo,
@@ -61,6 +64,11 @@ export interface BibBridge {
   unlockVolume(req: UnlockRequest): Promise<DeviceInfo[]>;
   /** Opens a disk image. With no path, shows the native file picker. Resolves null when cancelled. */
   openDiskImage(path?: string): Promise<DeviceInfo | null>;
+  /**
+   * Opens an Apple `.sparsebundle`. On Linux and Windows a bundle is a plain folder, so this
+   * shows a folder picker (macOS shows it as a package and also accepts it from `openDiskImage`).
+   */
+  openSparseBundle(dialogTitle: string): Promise<DeviceInfo | null>;
   /** Opens macOS System Settings -> Privacy & Security -> Full Disk Access. */
   openFullDiskAccessSettings(): Promise<void>;
 
@@ -156,8 +164,36 @@ export interface BibBridge {
   cancelDuplicateScan(jobId: string): Promise<void>;
   onDuplicateScanProgress(jobId: string, cb: (p: DuplicateScanProgress) => void): Promise<Unsubscribe>;
 
+  // Read-only virtual mount
+  /** Serves the scan as a read-only file system and mounts it when the OS allows (empty folder or a temporary one). */
+  mountSession(sessionId: string, mountpoint?: string | null, allowOther?: boolean): Promise<MountStatus>;
+  /** Unmounts and stops the mount server. */
+  unmountSession(sessionId: string): Promise<void>;
+  /** The scan's mount, or null when it isn't served. */
+  getMountStatus(sessionId: string): Promise<MountStatus | null>;
+  /** Folder picker for an (empty) mount point; resolves null when cancelled. */
+  pickMountFolder(dialogTitle: string): Promise<string | null>;
+
+  // Backup diff
+  /** Folder picker for the backup to compare against; resolves null when cancelled. */
+  pickBackupFolder(dialogTitle: string): Promise<string | null>;
+  /** Compares the scan's files against a backup folder; returns the job id. */
+  startBackupDiff(sessionId: string, backupDir: string): Promise<string>;
+  cancelBackupDiff(jobId: string): Promise<void>;
+  onBackupDiff(jobId: string, cb: (p: BackupDiffProgress) => void): Promise<Unsubscribe>;
+
+  // Recovery report
+  /** Save dialog for the HTML recovery report; resolves the chosen path or null. */
+  pickReportDestination(dialogTitle: string, defaultName: string): Promise<string | null>;
+  /** Writes the HTML health and recoverability report; resolves the file written. */
+  exportHealthReport(sessionId: string, destination: string, includeSmart?: boolean): Promise<string>;
+
   // App
   checkForUpdates(): Promise<UpdateCheckResult>;
+  /** Checks the signed in-app update feed. Never rejects for an unsupported build: see `reason`. */
+  checkNativeUpdate(): Promise<NativeUpdateInfo>;
+  /** Downloads, verifies, installs the signed update and restarts the app. */
+  installNativeUpdate(): Promise<void>;
   /** Opens an HTTPS URL (such as a GitHub release page) in the user's default browser. */
   openExternalUrl(url: string): Promise<void>;
   /** Writes the sanitized diagnostics report. With no path, shows a save dialog; resolves the path or null. */
@@ -217,11 +253,36 @@ async function createTauriBridge(): Promise<BibBridge> {
           filters: [
             {
               name: "Disk images",
-              extensions: ["img", "dd", "raw", "dmg", "iso", "bin", "e01", "E01", "qcow2", "vhd", "vhdx", "vmdk", "001", "hc", "tc"],
+              extensions: [
+                "img",
+                "dd",
+                "raw",
+                "dmg",
+                "sparseimage",
+                "sparsebundle",
+                "iso",
+                "bin",
+                "e01",
+                "E01",
+                "aff4",
+                "qcow2",
+                "vhd",
+                "vhdx",
+                "vmdk",
+                "vdi",
+                "001",
+                "hc",
+                "tc",
+              ],
             },
             { name: "All files", extensions: ["*"] },
           ],
         }));
+      if (!chosen) return null;
+      return call<DeviceInfo>("open_disk_image", { path: chosen });
+    },
+    async openSparseBundle(dialogTitle) {
+      const chosen = await dialog.open({ title: dialogTitle, multiple: false, directory: true });
       if (!chosen) return null;
       return call<DeviceInfo>("open_disk_image", { path: chosen });
     },
@@ -352,7 +413,39 @@ async function createTauriBridge(): Promise<BibBridge> {
       return listen<DuplicateScanProgress>(`bib://dedup/${jobId}`, (e) => cb(e.payload));
     },
 
+    mountSession: (sessionId, mountpoint, allowOther) =>
+      call("mount_session", { sessionId, mountpoint: mountpoint ?? null, allowOther: allowOther ?? false }),
+    unmountSession: (sessionId) => call("unmount_session", { sessionId }),
+    getMountStatus: (sessionId) => call("get_mount_status", { sessionId }),
+    async pickMountFolder(dialogTitle) {
+      const path = await dialog.open({ title: dialogTitle, directory: true, multiple: false });
+      return path || null;
+    },
+
+    async pickBackupFolder(dialogTitle) {
+      const path = await dialog.open({ title: dialogTitle, directory: true, multiple: false });
+      return path || null;
+    },
+    startBackupDiff: (sessionId, backupDir) => call("start_backup_diff", { sessionId, backupDir }),
+    cancelBackupDiff: (jobId) => call("cancel_backup_diff", { jobId }),
+    async onBackupDiff(jobId, cb) {
+      return listen<BackupDiffProgress>(`bib://backup-diff/${jobId}`, (e) => cb(e.payload));
+    },
+
+    async pickReportDestination(dialogTitle, defaultName) {
+      const path = await dialog.save({
+        title: dialogTitle,
+        defaultPath: defaultName,
+        filters: [{ name: "HTML", extensions: ["html"] }],
+      });
+      return path || null;
+    },
+    exportHealthReport: (sessionId, destination, includeSmart) =>
+      call("export_health_report", { sessionId, destination, includeSmart: includeSmart ?? false }),
+
     checkForUpdates: () => call("check_for_updates"),
+    checkNativeUpdate: () => call("check_native_update"),
+    installNativeUpdate: () => call("install_native_update"),
     openExternalUrl: (url) => call("open_external_url", { url }),
     async exportDiagnostics(path) {
       const dest =
