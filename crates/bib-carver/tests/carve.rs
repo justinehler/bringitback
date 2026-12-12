@@ -489,6 +489,7 @@ fn category_filter_limits_results() {
                     | "psd"
                     | "psb"
                     | "exr"
+                    | "procreate"
             )
         })
         .count();
