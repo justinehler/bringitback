@@ -28,7 +28,9 @@
 //! [`repair`] (best-effort repair of truncated JPEGs and unfinalized MP4/MOV
 //! recordings on export) and [`raster_preview`] (pure-Rust PNG previews of
 //! TIFF, BMP, WebP, HDR, EXR and PSD files, and embedded HEIC/AVIF
-//! thumbnails, for webviews that cannot render them).
+//! thumbnails, for webviews that cannot render them). [`validate`] checks
+//! that a recovered JPEG, PNG, MP4/MOV/CR3/HEIC, PDF, ZIP package or SQLite
+//! database is structurally decodable, not just correctly headed.
 //!
 //! Any [`bib_io::BlockDevice`] is a carving source: `dyn BlockDevice` implements
 //! [`ReadAt`] (so `&dyn BlockDevice` and `Arc<dyn BlockDevice>` can be passed
@@ -87,6 +89,7 @@ mod source;
 pub mod sqlite_carve;
 mod types;
 mod util;
+pub mod validate;
 
 pub use config::{CarveConfig, OverlapPolicy};
 pub use dedup::{ExtentIndex, ExtentRange};
@@ -95,3 +98,4 @@ pub use reader::{DeviceSource, ReadAt, read_full_at};
 pub use types::{
     CarveProgress, CarveSummary, CarvedFile, CategorySet, Confidence, FileCategory, SignatureKind,
 };
+pub use validate::{PayloadValidation, validate_payload};

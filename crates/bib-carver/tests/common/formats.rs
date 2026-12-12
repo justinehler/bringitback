@@ -754,3 +754,88 @@ Content-Type: text/plain; charset=utf-8\r\n\
 Hi Bob,\r\n\r\nThe photos from the trip are back. Caf\xc3\xa9 pictures included.\r\n"
         .to_vec()
 }
+
+// ---------------------------------------------------------------- creative
+
+/// Legacy 64-bit little-endian Blender file walked to `ENDB`.
+pub fn blend(rng: &mut Rng) -> Vec<u8> {
+    let mut v = b"BLENDER-v405".to_vec();
+    let block = |v: &mut Vec<u8>, code: &[u8; 4], data: &[u8]| {
+        v.extend_from_slice(code);
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&0x7f00_1234_5678u64.to_le_bytes());
+        v.extend_from_slice(&7u32.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(data);
+    };
+    block(&mut v, b"REND", &rng.bytes(72));
+    block(&mut v, b"TEST", &rng.bytes(4000));
+    block(&mut v, b"GLOB", &rng.bytes(1104));
+    for _ in 0..20 {
+        let n = 100 + rng.below(2000) as usize;
+        block(&mut v, b"DATA", &rng.bytes(n));
+        block(&mut v, b"OB\0\0", &rng.bytes(1300));
+    }
+    let mut dna = b"SDNANAME".to_vec();
+    dna.extend(rng.bytes(3000));
+    block(&mut v, b"DNA1", &dna);
+    block(&mut v, b"ENDB", &[]);
+    v
+}
+
+/// FL Studio project: `FLhd` + `FLdt` with a well-formed event stream.
+pub fn flp(rng: &mut Rng) -> Vec<u8> {
+    let mut ev = vec![199u8];
+    let ver = b"21.2.3.4004\0";
+    ev.push(ver.len() as u8);
+    ev.extend_from_slice(ver);
+    for i in 0..500u32 {
+        match rng.below(4) {
+            0 => ev.extend_from_slice(&[(i % 64) as u8, rng.next_u64() as u8]),
+            1 => {
+                ev.push(64 + (i % 64) as u8);
+                ev.extend_from_slice(&(rng.next_u64() as u16).to_le_bytes());
+            }
+            2 => {
+                ev.push(128 + (i % 64) as u8);
+                ev.extend_from_slice(&(rng.next_u64() as u32).to_le_bytes());
+            }
+            _ => {
+                let n = 1 + rng.below(300) as usize;
+                ev.push(192 + (i % 64) as u8);
+                let mut len = n;
+                loop {
+                    let b = (len & 0x7F) as u8;
+                    len >>= 7;
+                    if len == 0 {
+                        ev.push(b);
+                        break;
+                    }
+                    ev.push(b | 0x80);
+                }
+                ev.extend(rng.bytes(n));
+            }
+        }
+    }
+    let mut v = b"FLhd".to_vec();
+    v.extend_from_slice(&6u32.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(&96u16.to_le_bytes());
+    v.extend_from_slice(b"FLdt");
+    v.extend_from_slice(&(ev.len() as u32).to_le_bytes());
+    v.extend(ev);
+    v
+}
+
+/// Ableton Live set: gzip-wrapped XML with an `<Ableton>` root.
+pub fn als(rng: &mut Rng) -> Vec<u8> {
+    let mut xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Ableton MajorVersion=\"5\" MinorVersion=\"12.0_12049\" Creator=\"Ableton Live 12.0\">\n<LiveSet>\n".to_vec();
+    for i in 0..300 {
+        xml.extend_from_slice(format!("<AudioTrack Id=\"{i}\"><Name Value=\"").as_bytes());
+        xml.extend(rng.hex(16));
+        xml.extend_from_slice(b"\" /></AudioTrack>\n");
+    }
+    xml.extend_from_slice(b"</LiveSet>\n</Ableton>\n");
+    gzip_member(&xml, None)
+}

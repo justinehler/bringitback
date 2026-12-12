@@ -2,7 +2,8 @@
 //!
 //! * gzip: every member's deflate stream is inflated (into a small reused
 //!   buffer) to find its exact end; the CRC-32 and length trailer must match.
-//!   Concatenated members are followed.
+//!   Concatenated members are followed. Gzip-wrapped XML whose root element
+//!   is `<Ableton` is reported as an Ableton Live set (`.als`).
 //! * zstd: frames are walked block by block (3-byte block headers with sizes)
 //!   to the last block and optional checksum; skippable and concatenated
 //!   frames are followed.
@@ -23,6 +24,9 @@ use crate::source::{Src, WINDOW_SIZE};
 use crate::types::{Confidence, FileCategory, SignatureKind};
 
 const GZIP: Format = Format::new(FileCategory::Archive, "gz", "application/gzip");
+const ALS: Format = Format::new(FileCategory::Audio, "als", "application/x-ableton-live-set");
+/// Decompressed bytes kept from the first member for content classification.
+const PEEK_LEN: usize = 512;
 const ZSTD: Format = Format::new(FileCategory::Archive, "zst", "application/zstd");
 const XZ: Format = Format::new(FileCategory::Archive, "xz", "application/x-xz");
 const BZIP2: Format = Format::new(FileCategory::Archive, "bz2", "application/x-bzip2");
@@ -61,7 +65,11 @@ fn gzip_header(src: &mut Src<'_>, pos: u64) -> Option<u64> {
 /// Inflates the raw deflate stream at `pos`; returns `(compressed length,
 /// crc32 of the output, output length)`, or `Err(reached)` with how far the
 /// input was consumed when the stream is corrupt or truncated.
-fn inflate_member(src: &mut Src<'_>, pos: u64) -> Result<(u64, u32, u64), u64> {
+fn inflate_member(
+    src: &mut Src<'_>,
+    pos: u64,
+    mut peek: Option<&mut Vec<u8>>,
+) -> Result<(u64, u32, u64), u64> {
     let mut state = InflateState::new_boxed(DataFormat::Raw);
     let mut out = vec![0u8; 64 * 1024];
     let mut crc = !0u32;
@@ -81,6 +89,12 @@ fn inflate_member(src: &mut Src<'_>, pos: u64) -> Result<(u64, u32, u64), u64> {
             stalls += 1;
         }
         crc = crc32_update(crc, &out[..r.bytes_written]);
+        if let Some(p) = peek.as_deref_mut()
+            && p.len() < PEEK_LEN
+        {
+            let take = (PEEK_LEN - p.len()).min(r.bytes_written);
+            p.extend_from_slice(&out[..take]);
+        }
         total += r.bytes_written as u64;
         match r.status {
             Ok(MZStatus::StreamEnd) => return Ok((consumed, !crc, total)),
@@ -100,7 +114,7 @@ impl Detector for Gzip {
     }
 
     fn categories(&self) -> &'static [FileCategory] {
-        &[FileCategory::Archive]
+        &[FileCategory::Archive, FileCategory::Audio]
     }
 
     fn probe(&self, head: &[u8]) -> bool {
@@ -114,19 +128,21 @@ impl Detector for Gzip {
         let limit = src.limit();
         let mut pos = 0u64;
         let mut members = 0;
+        let mut peek = Vec::new();
         while let Some(hlen) = gzip_header(src, pos) {
             let data = pos + hlen;
-            match inflate_member(src, data) {
+            let peek_buf = (members == 0).then_some(&mut peek);
+            match inflate_member(src, data, peek_buf) {
                 Ok((clen, crc, isize)) => {
                     let trailer = data + clen;
                     let Some(t) = src.array::<8>(trailer) else {
-                        return GZIP.partial(limit);
+                        return gzip_format(&peek).partial(limit);
                     };
                     if le32(&t[0..4]) != crc || le32(&t[4..8]) != isize as u32 {
                         return if members == 0 && clen < 16 {
                             None
                         } else {
-                            GZIP.partial(trailer + 8)
+                            gzip_format(&peek).partial(trailer + 8)
                         };
                     }
                     pos = trailer + 8;
@@ -137,7 +153,7 @@ impl Detector for Gzip {
                     if members == 0 && reached < 64 && data + reached < limit {
                         return None;
                     }
-                    return GZIP.partial((data + reached).clamp(1, limit));
+                    return gzip_format(&peek).partial((data + reached).clamp(1, limit));
                 }
             }
             if src.cancelled() {
@@ -147,7 +163,17 @@ impl Detector for Gzip {
         if members == 0 {
             return None;
         }
-        GZIP.validated(pos, Confidence::High)
+        gzip_format(&peek).validated(pos, Confidence::High)
+    }
+}
+
+/// Classifies a gzip stream by the start of its decompressed content.
+fn gzip_format(peek: &[u8]) -> Format {
+    let body = peek.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(peek);
+    if body.starts_with(b"<?xml") && memmem::find(body, b"<Ableton").is_some() {
+        ALS
+    } else {
+        GZIP
     }
 }
 
@@ -586,5 +612,43 @@ impl Detector for Bzip2 {
             }
         }
         BZIP2.validated(pos, Confidence::High)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::testing::with_src;
+
+    fn gzip_member(data: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x1F, 0x8B, 0x08, 0, 0, 0, 0, 0, 0, 3];
+        v.extend(miniz_oxide::deflate::compress_to_vec(data, 6));
+        v.extend_from_slice(&crc32(data).to_le_bytes());
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v
+    }
+
+    fn detect(data: &[u8]) -> Option<Detection> {
+        let head = data[..data.len().min(64)].to_vec();
+        with_src(data, 0, u64::MAX, 0, |src| Gzip.detect(&head, src))
+    }
+
+    #[test]
+    fn ableton_live_sets_are_classified() {
+        let mut xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Ableton MajorVersion=\"5\" MinorVersion=\"11.0_433\" Creator=\"Ableton Live 11.3\">\n".to_vec();
+        for i in 0..500 {
+            xml.extend_from_slice(format!("  <Track Id=\"{i}\" />\n").as_bytes());
+        }
+        xml.extend_from_slice(b"</Ableton>\n");
+        let v = gzip_member(&xml);
+        let mut disk = v.clone();
+        disk.extend_from_slice(&[0x33; 1000]);
+        let d = detect(&disk).unwrap();
+        assert_eq!((d.extension, d.size), ("als", v.len() as u64));
+        assert_eq!(d.category, FileCategory::Audio);
+        assert!(d.size_validated);
+
+        let plain = gzip_member(b"<?xml version=\"1.0\"?><root>not a live set</root>");
+        assert_eq!(detect(&plain).unwrap().extension, "gz");
     }
 }

@@ -4,7 +4,7 @@
 //! descriptors are measured by locating the matching descriptor), then the
 //! central directory and End of Central Directory record (including ZIP64)
 //! give the exact archive end. Entry names classify OOXML, iWork, EPUB, ODF,
-//! JAR and APK packages.
+//! Procreate, Sketch, JAR and APK packages.
 
 use super::{Detection, Detector, Format, Lead, le16, le32};
 use crate::source::Src;
@@ -70,6 +70,13 @@ const ODP: Format = Format::new(
     "odp",
     "application/vnd.oasis.opendocument.presentation",
 );
+const ODG: Format = Format::new(
+    FileCategory::Document,
+    "odg",
+    "application/vnd.oasis.opendocument.graphics",
+);
+const PROCREATE: Format = Format::new(FileCategory::Photo, "procreate", "application/x-procreate");
+const SKETCH: Format = Format::new(FileCategory::Document, "sketch", "application/x-sketch");
 const JAR: Format = Format::new(FileCategory::Archive, "jar", "application/java-archive");
 const APK: Format = Format::new(
     FileCategory::Archive,
@@ -119,7 +126,11 @@ impl Detector for Zip {
     }
 
     fn categories(&self) -> &'static [FileCategory] {
-        &[FileCategory::Document, FileCategory::Archive]
+        &[
+            FileCategory::Document,
+            FileCategory::Archive,
+            FileCategory::Photo,
+        ]
     }
 
     fn probe(&self, head: &[u8]) -> bool {
@@ -369,11 +380,32 @@ fn classify(scan: &Scan) -> Format {
             "application/vnd.oasis.opendocument.text" => return ODT,
             "application/vnd.oasis.opendocument.spreadsheet" => return ODS,
             "application/vnd.oasis.opendocument.presentation" => return ODP,
+            "application/vnd.oasis.opendocument.graphics" => return ODG,
             _ => {}
         }
     }
     let names = &scan.names;
     let has = |prefix: &str| names.iter().any(|n| n.starts_with(prefix));
+    let exact = |name: &str| names.iter().any(|n| n == name);
+    // Procreate: an NSKeyedArchiver `Document.archive` at the root, beside
+    // per-layer UUID folders and a QuickLook thumbnail.
+    if exact("Document.archive") {
+        return PROCREATE;
+    }
+    // Sketch 43+: JSON documents with a `pages/` folder.
+    if exact("document.json") && (exact("meta.json") || has("pages/")) {
+        return SKETCH;
+    }
+    let ooxml = exact("[Content_Types].xml");
+    if has("word/") && (ooxml || exact("word/document.xml")) {
+        return DOCX;
+    }
+    if has("xl/") && (ooxml || exact("xl/workbook.xml")) {
+        return XLSX;
+    }
+    if has("ppt/") && (ooxml || exact("ppt/presentation.xml")) {
+        return PPTX;
+    }
     if has("word/") {
         return DOCX;
     }
@@ -399,4 +431,93 @@ fn classify(scan: &Scan) -> Format {
         return JAR;
     }
     ZIP
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(names: &[&str], mimetype: Option<&[u8]>) -> Scan {
+        Scan {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            mimetype: mimetype.map(<[u8]>::to_vec),
+        }
+    }
+
+    #[test]
+    fn classifies_creative_and_office_packages() {
+        let cases: &[(&[&str], Option<&[u8]>, &str)] = &[
+            (
+                &[
+                    "Document.archive",
+                    "QuickLook/Thumbnail.png",
+                    "8E1F/0~0.chunk",
+                ],
+                None,
+                "procreate",
+            ),
+            (
+                &[
+                    "document.json",
+                    "meta.json",
+                    "pages/A1.json",
+                    "previews/preview.png",
+                ],
+                None,
+                "sketch",
+            ),
+            (
+                &["[Content_Types].xml", "_rels/.rels", "word/document.xml"],
+                None,
+                "docx",
+            ),
+            (
+                &[
+                    "[Content_Types].xml",
+                    "xl/workbook.xml",
+                    "xl/worksheets/sheet1.xml",
+                ],
+                None,
+                "xlsx",
+            ),
+            (
+                &["[Content_Types].xml", "ppt/presentation.xml"],
+                None,
+                "pptx",
+            ),
+            (
+                &["mimetype", "content.xml"],
+                Some(b"application/vnd.oasis.opendocument.text"),
+                "odt",
+            ),
+            (
+                &["mimetype"],
+                Some(b"application/vnd.oasis.opendocument.spreadsheet"),
+                "ods",
+            ),
+            (
+                &["mimetype"],
+                Some(b"application/vnd.oasis.opendocument.presentation"),
+                "odp",
+            ),
+            (
+                &["mimetype"],
+                Some(b"application/vnd.oasis.opendocument.graphics"),
+                "odg",
+            ),
+            (
+                &["mimetype", "OEBPS/content.opf"],
+                Some(b"application/epub+zip"),
+                "epub",
+            ),
+            (&["readme.txt"], None, "zip"),
+        ];
+        for (names, mime, ext) in cases {
+            assert_eq!(classify(&scan(names, *mime)).extension, *ext, "{names:?}");
+        }
+        assert_eq!(
+            classify(&scan(&["Document.archive"], None)).category,
+            FileCategory::Photo
+        );
+    }
 }

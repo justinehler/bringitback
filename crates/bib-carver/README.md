@@ -35,18 +35,23 @@ let summary = Carver::new().carve_stream(
 | JPEG | jpg | Segment walk by length (steps over EXIF thumbnails), entropy scan to EOI |
 | PNG | png | IHDR + CRC, chunk walk to IEND + CRC |
 | GIF | gif | Extension/image sub-block walk to the `;` trailer |
-| WebP, AVI, WAV/RF64 | webp, avi, wav | RIFF size confirmed by a chunk walk; AVIX continuation for AVI |
+| WebP, AVI, WAV/RF64 | webp, avi, wav | RIFF size confirmed by a chunk walk (WebP: VP8/VP8L/VP8X bitstream checks, VP8X must hold an image); AVIX continuation for AVI |
 | BMP | bmp | DIB header, declared size cross-checked with the pixel array and ICC profile |
-| TIFF / RAW | tif, cr2, dng, nef, arw, pef | Furthest extent of all IFDs, strips, tiles and JPEG previews |
+| TIFF / RAW | tif, cr2, dng, nef, arw, pef, orf, rw2, srw, 3fr, erf, mef | Furthest extent of all IFDs (chained, SubIFD, EXIF, CR2 RAW IFD, Sony SR2Private), strips, tiles and JPEG previews; vendor by CR2 header, `DNGVersion`, `Make` or MakerNote signature; RW2 raw data without a byte count is estimated and reported unvalidated |
 | ISOBMFF | mp4, mov, m4v, m4a, 3gp, heic, heif, avif, cr3 | Top-level box walk (incl. 64-bit sizes); brand + `hdlr` classification |
 | Matroska | mkv, webm | EBML DocType + Segment size, or level-1 walk for unknown-size live segments |
 | PDF | pdf | Last `%%EOF` that is not followed by an incremental update or linearized section |
-| ZIP | zip, docx, xlsx, pptx, pages, numbers, key, epub, odt, ods, odp, jar, apk | Local headers, data descriptors, central directory, EOCD/ZIP64 |
+| ZIP | zip, docx, xlsx, pptx, pages, numbers, key, epub, odt, ods, odp, odg, procreate, sketch, jar, apk | Local headers, data descriptors, central directory, EOCD/ZIP64 |
+| gzip | gz, als | Every member inflated, CRC-32 + length trailer; gzip-wrapped `<Ableton` XML is an Ableton Live set |
+| Photoshop | psd, psb | Header, section lengths, `8BIM` resource walk, merged image size |
+| Blender | blend | `BLENDER` header (pointer size, endianness, version; Blender 5 large header) and block walk to `ENDB`, `DNA1` required for High |
+| FL Studio | flp | `FLhd` + `FLdt` length; event stream must tile the chunk (budgeted) |
 | RTF | rtf | Balanced braces with escape handling |
 | SQLite | sqlite | Page size x in-header page count (when the header is current) |
 | FLAC | flac | STREAMINFO, metadata walk, frame walk; last frame closed by its CRC-16 |
 | Ogg | ogg, opus, oga, ogv | CRC-checked page walk until every logical stream reaches EOS |
 | MP3 | mp3 | ID3v2 + consistent MPEG frames (+ ID3v1), or a 16+ frame run without a tag |
+| E-mail (opt-in) | eml, mbox | RFC 5322 header block with a real-message header; multipart ends at the closing MIME boundary, otherwise at the text end or the next block-aligned message |
 | Text (opt-in) | txt, json, xml, html, md, source code, ... | Clean UTF-8 run, ended by zeroed block slack |
 
 Enable the text heuristic by adding `FileCategory::Text` to `CarveConfig::enabled_categories`.
@@ -58,6 +63,7 @@ bound every length they trust, and never panic on hostile input.
 
 | Module | Entry point | What it does |
 | --- | --- | --- |
+| `validate` | `validate_payload(ext, data)` | Deep structural check of a recovered file: JPEG marker/scan walk to EOI (restart order, zero-filled scans), PNG chunk CRCs + IDAT inflate to the exact image size, ISOBMFF box chain with `stco`/`co64`/`iloc` reachability, PDF `startxref`/xref entries/`%%EOF`, ZIP EOCD/central directory/local headers/member CRCs + package members, SQLite header and schema root pages. Returns `Valid`, `Truncated`, `Corrupt` or `Unsupported`. |
 | `raw_thumb` | `extract_raw_preview(reader, max_bytes)` | Largest valid embedded JPEG from CR2, NEF, ARW, DNG, ORF, PEF, RW2 (IFD0/SubIFD/EXIF walk: `0x0201`/`0x0202`, JPEG strips, `JpgFromRaw`), CR3 (`PRVW`/`THMB` boxes, JPEG tracks) and RAF (offsets at 84/88). Lossless sensor JPEG is rejected; the result is trimmed to `FF D9`. |
 | `archive_peek` | `peek_archive(reader, max_entries)` | Entry names, sizes and directories of ZIP (central directory incl. ZIP64, or local headers when the end was lost), OOXML/iWork/EPUB detection, TAR (USTAR, GNU long names, PAX) and TAR.GZ (streaming `miniz_oxide`). |
 | `sqlite_carve` | `carve_sqlite_deleted(db, wal, max_records)` | Deleted rows from freeblocks (rebuilding the 4 clobbered header bytes from the schema), unallocated space, freelist trunk/leaf pages, orphan pages, and superseded `-wal` frames; maps pages to tables via `sqlite_master`, applies column affinity, and drops stale copies of live rows. |

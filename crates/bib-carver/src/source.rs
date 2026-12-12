@@ -115,6 +115,23 @@ impl<'a> Src<'a> {
             .is_some_and(|abs| abs % self.block_size == 0)
     }
 
+    /// Block size of the underlying device (at least 1).
+    pub(crate) fn block_size(&self) -> u64 {
+        self.block_size
+    }
+
+    /// First relative offset at or after `rel` that falls on a device block
+    /// boundary.
+    pub(crate) fn next_block_boundary(&self, rel: u64) -> u64 {
+        let abs = self.base.saturating_add(rel);
+        let rem = abs % self.block_size;
+        if rem == 0 {
+            rel
+        } else {
+            rel.saturating_add(self.block_size - rem)
+        }
+    }
+
     pub(crate) fn cancelled(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }

@@ -8,12 +8,14 @@ use crate::config::CarveConfig;
 use crate::source::Src;
 use crate::types::{Confidence, FileCategory, SignatureKind};
 
+mod blend;
 mod bmp;
 mod bplist;
 mod compress;
 mod email;
 pub(crate) mod exr;
 mod flac;
+mod flp;
 mod gif;
 mod isobmff;
 mod jpeg;
@@ -144,6 +146,8 @@ pub(crate) fn registry() -> Vec<Box<dyn Detector>> {
         Box::new(tiff::Tiff),
         Box::new(raf::Raf),
         Box::new(psd::Psd),
+        Box::new(blend::Blend),
+        Box::new(flp::Flp),
         Box::new(exr::Exr),
         Box::new(isobmff::Isobmff),
         Box::new(matroska::Matroska),
@@ -249,6 +253,16 @@ mod tests {
             b"\x85\x01\x0C\x03",
             b"\xC6\x33\x04",
             b"-----BEGIN PGP MESSAGE-----\n",
+            b"BLENDER-v405REND",
+            b"BLENDER_V279",
+            b"BLENDER17-01v0500",
+            b"FLhd\x06\x00\x00\x00\x00\x00\x0c\x00\x60\x00FLdt",
+            b"II*\x00\x10\x00\x00\x00CR\x02\x00",
+            b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01",
+            b"\x00\x00\x00\x1cftypheic\x00\x00\x00\x00",
+            b"RIFF\x10\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00",
+            b"RIFF\x10\x00\x00\x00WEBPVP8L",
+            b"Received: from a by b; Mon, 1 Jan 2024\n",
         ];
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = move || {
