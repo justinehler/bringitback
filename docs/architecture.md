@@ -1,3 +1,10 @@
+---
+title: "Architecture"
+category: "cli-troubleshooting"
+order: 3
+summary: "How BringItBack's pure-Rust workspace is layered across block I/O, filesystems, carving, engine, CLI, and desktop UI."
+---
+
 # Architecture
 
 BringItBack is a Rust workspace with a Tauri v2 + React desktop app and a standalone CLI (`bib`). All core Rust crates enforce `#![forbid(unsafe_code)]` and use bounds-checked parsers designed to handle damaged or untrusted disk images without panicking.
