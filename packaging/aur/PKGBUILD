@@ -1,0 +1,46 @@
+# Maintainer: Justin Ehler <https://github.com/justinehler>
+#
+# Arch Linux package for the prebuilt BringItBack release: the desktop app (from the
+# release .deb) plus the bib CLI with man pages and shell completions.
+# Bump with packaging/update-manifests.sh <version>, then regenerate .SRCINFO:
+#   makepkg --printsrcinfo > .SRCINFO
+pkgname=bringitback-bin
+pkgver=0.0.8
+pkgrel=1
+pkgdesc="Free, open-source file and partition recovery (desktop app and bib CLI)"
+arch=('x86_64')
+url="https://ehler.ca/BringItBack"
+license=('MIT')
+depends=('webkit2gtk-4.1' 'gtk3' 'hicolor-icon-theme' 'gcc-libs' 'glibc')
+provides=('bringitback' 'bib')
+conflicts=('bringitback' 'bringitback-git')
+options=('!strip' '!debug')
+_release="https://github.com/justinehler/bringitback/releases/download/v${pkgver}"
+source=("BringItBack_${pkgver}_amd64.deb::${_release}/BringItBack_${pkgver}_amd64.deb"
+        "bib-cli-${pkgver}-linux-x64.tar.gz::${_release}/bib-cli-${pkgver}-linux-x64.tar.gz")
+noextract=("BringItBack_${pkgver}_amd64.deb")
+sha256sums=('e9fe3a5fcd1e70092c1737ce0ca755bf7718ca156ab97898c07c0678c7363a9c'  # BringItBack_${pkgver}_amd64.deb
+            'c9136f16d5e57baf54c419e000068b208bffb83c53fbcef379cdadd4c5411392') # bib-cli-${pkgver}-linux-x64.tar.gz
+
+prepare() {
+  mkdir -p deb
+  bsdtar -xf "BringItBack_${pkgver}_amd64.deb" -C deb
+}
+
+package() {
+  # Desktop app: /usr/bin/bringitback-desktop, .desktop entry, icons, GStreamer asset plugin.
+  bsdtar -xf deb/data.tar.* -C "$pkgdir"
+  chmod -R u=rwX,go=rX "$pkgdir/usr"
+
+  # CLI
+  install -Dm755 bib/bib "$pkgdir/usr/bin/bib"
+  install -Dm644 bib/man/*.1 -t "$pkgdir/usr/share/man/man1/"
+  install -dm755 "$pkgdir/usr/share/bash-completion/completions" \
+    "$pkgdir/usr/share/zsh/site-functions" "$pkgdir/usr/share/fish/vendor_completions.d"
+  bib/bib completions bash > "$pkgdir/usr/share/bash-completion/completions/bib"
+  bib/bib completions zsh > "$pkgdir/usr/share/zsh/site-functions/_bib"
+  bib/bib completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/bib.fish"
+
+  install -Dm644 bib/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 bib/README.md bib/cli.md -t "$pkgdir/usr/share/doc/$pkgname/"
+}

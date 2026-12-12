@@ -1,0 +1,43 @@
+# WinGet manifest for the BringItBack desktop app (NSIS installer, per-machine).
+# Singleton form: validate and test locally with
+#   winget validate --manifest packaging/winget/JustinEhler.BringItBack.yaml
+#   winget install --manifest packaging/winget/JustinEhler.BringItBack.yaml
+# winget-pkgs takes the multi-file form; `wingetcreate update` produces it from a release
+# (see packaging/README.md). Bump with packaging/update-manifests.sh <version>.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: JustinEhler.BringItBack
+PackageVersion: 0.0.8
+PackageLocale: en-US
+Publisher: Justin Ehler
+PublisherUrl: https://github.com/justinehler
+PublisherSupportUrl: https://github.com/justinehler/bringitback/issues
+Author: Justin Ehler
+PackageName: BringItBack
+PackageUrl: https://ehler.ca/BringItBack
+License: MIT
+LicenseUrl: https://github.com/justinehler/bringitback/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Justin Ehler. MIT License.
+ShortDescription: Free, open-source file and partition recovery
+Description: >-
+  BringItBack finds deleted files, lost partitions and formatted photos on APFS, HFS+,
+  NTFS, exFAT, FAT, ext2/3/4, Btrfs, XFS and ZFS drives, previews them, and recovers them
+  safely to another drive.
+Moniker: bringitback
+Tags:
+  - data-recovery
+  - file-recovery
+  - partition-recovery
+  - undelete
+  - apfs
+  - ntfs
+ReleaseNotesUrl: https://github.com/justinehler/bringitback/releases/tag/v0.0.8
+Installers:
+  - Architecture: x64
+    InstallerType: nsis
+    Scope: machine
+    ElevationRequirement: elevatesSelf
+    UpgradeBehavior: install
+    InstallerUrl: https://github.com/justinehler/bringitback/releases/download/v0.0.8/BringItBack-0.0.8-windows-x64-setup.exe
+    InstallerSha256: 3406F70AF45F6830A74BBB2B357F6C34059CCAD6EC8924FC8DE2AB5CAB73706A
+ManifestType: singleton
+ManifestVersion: 1.6.0

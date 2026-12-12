@@ -22,6 +22,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // Signed in-app updates (`plugins.updater` in tauri.conf.json) and relaunch after
+        // installing one. Both are driven from the frontend; see packaging/README.md.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .register_asynchronous_uri_scheme_protocol(preview::SCHEME, preview::handle)
         .setup(|app| {
             let work_dir = app

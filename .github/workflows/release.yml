@@ -6,7 +6,16 @@ name: Release
 # Components are detected at build time, so this workflow is valid before they exist:
 #   - CLI:     crates/bib-cli (binary "bringitback")       -> lands in a later beat
 #   - Desktop: apps/desktop/src-tauri (Tauri 2 bundles)     -> lands in Beat 3
-# Code-signing secrets are optional; unsigned artifacts are produced without them.
+# Code-signing secrets are optional; unsigned artifacts are produced without them:
+#   - Apple:   APPLE_* (codesign + notarization of the CLI and the desktop app)
+#   - Updater: TAURI_SIGNING_PRIVATE_KEY (+ _PASSWORD) and an updater public key (committed
+#              in tauri.conf.json or the TAURI_UPDATER_PUBKEY repository variable). With both,
+#              the desktop build also emits signed updater bundles and the release gets a
+#              latest.json for the in-app updater.
+#   - Windows: AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT,
+#              AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_CERT_PROFILE (Azure Artifact Signing,
+#              formerly Trusted Signing). All six must be set to sign bib.exe and the installers.
+# See packaging/README.md for how to create each one.
 
 on:
   push:
@@ -65,6 +74,65 @@ jobs:
           echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           echo "CLI: $has_cli, desktop: $has_desktop"
           mkdir -p dist
+
+      # GitHub exposes unset secrets as empty strings and `if:` cannot read `secrets`, so
+      # decide once here which optional signing paths are configured.
+      - name: Detect optional signing
+        id: signing
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
+        run: |
+          updater=false
+          tmp="$RUNNER_TEMP"
+          # Git Bash on Windows: hand node/jq a D:/a/_temp style path.
+          if command -v cygpath >/dev/null 2>&1; then tmp="$(cygpath -m "$tmp")"; fi
+          updater_config="$tmp/tauri.updater.conf.json"
+          conf="$DESKTOP_DIR/src-tauri/tauri.conf.json"
+          pubkey="${TAURI_UPDATER_PUBKEY:-}"
+          if [[ -z "$pubkey" && -f "$conf" ]]; then
+            pubkey="$(jq -r '.plugins.updater.pubkey // ""' "$conf")"
+          fi
+          if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            echo "Updater signing key not configured: building without updater artifacts."
+          elif [[ -z "$pubkey" ]]; then
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is set but no updater public key was found (tauri.conf.json plugins.updater.pubkey or the TAURI_UPDATER_PUBKEY variable). Building without updater artifacts."
+          else
+            updater=true
+            # Merged into tauri.conf.json at build time: embeds the public key in the app
+            # and turns on the signed updater bundles.
+            jq -n --arg pk "$pubkey" \
+              '{bundle: {createUpdaterArtifacts: true}, plugins: {updater: {pubkey: $pk}}}' \
+              > "$updater_config"
+          fi
+
+          azure=false
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            missing=()
+            for v in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET \
+                     AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_CERT_PROFILE; do
+              if [[ -z "${!v:-}" ]]; then missing+=("$v"); fi
+            done
+            if (( ${#missing[@]} == 0 )); then
+              azure=true
+            elif (( ${#missing[@]} < 6 )); then
+              echo "::warning::Azure Artifact Signing is partly configured (missing: ${missing[*]}). Windows binaries will be unsigned."
+            else
+              echo "Azure Artifact Signing not configured: Windows binaries will be unsigned."
+            fi
+          fi
+
+          echo "updater=$updater" >> "$GITHUB_OUTPUT"
+          echo "updater_config=$updater_config" >> "$GITHUB_OUTPUT"
+          echo "azure=$azure" >> "$GITHUB_OUTPUT"
+          echo "Updater artifacts: $updater, Azure signing: $azure"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -131,8 +199,29 @@ jobs:
       - name: Build CLI (Windows)
         if: steps.detect.outputs.cli == 'true' && runner.os == 'Windows'
         shell: pwsh
+        run: cargo build --release --locked -p $env:CLI_PACKAGE --target ${{ matrix.tauri_target }}
+
+      - name: Sign CLI (Windows, Azure Artifact Signing)
+        if: steps.detect.outputs.cli == 'true' && steps.signing.outputs.azure == 'true'
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
+          files: ${{ github.workspace }}\target\${{ matrix.tauri_target }}\release\${{ env.CLI_BIN }}.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: BringItBack CLI (bib)
+          description-url: https://github.com/justinehler/bringitback
+
+      - name: Package CLI (Windows)
+        if: steps.detect.outputs.cli == 'true' && runner.os == 'Windows'
+        shell: pwsh
         run: |
-          cargo build --release --locked -p $env:CLI_PACKAGE --target ${{ matrix.tauri_target }}
           New-Item -ItemType Directory -Force -Path staging | Out-Null
           Copy-Item "target/${{ matrix.tauri_target }}/release/$env:CLI_BIN.exe", LICENSE, README.md, docs/cli.md staging/
           Compress-Archive -Path staging/* -DestinationPath "dist/$env:CLI_BIN-cli-${{ steps.detect.outputs.version }}-windows-x64.zip"
@@ -153,7 +242,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev patchelf rpm
+            librsvg2-dev patchelf rpm ${{ steps.signing.outputs.updater == 'true' && 'libfuse2' || '' }}
 
       - uses: pnpm/action-setup@v4
         if: steps.detect.outputs.desktop == 'true'
@@ -186,6 +275,8 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          UPDATER: ${{ steps.signing.outputs.updater }}
+          UPDATER_CONFIG: ${{ steps.signing.outputs.updater_config }}
         run: |
           # GitHub Actions exposes unset repository secrets as empty strings.
           # Unset any empty signing/notarization variables so tauri-bundler
@@ -207,8 +298,21 @@ jobs:
             export APPLE_API_KEY_PATH="$key_path"
             unset APPLE_ID APPLE_PASSWORD
           fi
+          bundles="${{ matrix.tauri_bundles }}"
+          config_args=()
+          if [[ "$UPDATER" == "true" ]]; then
+            # Signed updater bundles: .app.tar.gz (macOS), signed installers (Windows) and an
+            # AppImage (Linux; the only Linux format the updater can replace in place).
+            config_args=(--config "$UPDATER_CONFIG")
+            [[ "${{ runner.os }}" == "Linux" ]] && bundles="$bundles,appimage"
+            # A key generated without a password still needs the variable present (empty).
+            export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+          else
+            unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          fi
           pnpm install --frozen-lockfile
-          pnpm exec tauri build --target "${{ matrix.tauri_target }}" --bundles "${{ matrix.tauri_bundles }}"
+          pnpm exec tauri build --target "${{ matrix.tauri_target }}" --bundles "$bundles" \
+            ${config_args[@]+"${config_args[@]}"}
           if [[ "${{ runner.os }}" == "macOS" && -n "${APPLE_API_KEY_PATH:-}" && -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
             shopt -s nullglob
             for dmg in src-tauri/target/"${{ matrix.tauri_target }}"/release/bundle/dmg/*.dmg; do
@@ -221,6 +325,48 @@ jobs:
             done
           fi
 
+      # Signs the finished installers. The app binary inside them is not signed here: the
+      # Tauri bundler patches it per installer type while bundling, which would invalidate
+      # an earlier signature (see packaging/README.md).
+      - name: Sign desktop installers (Windows, Azure Artifact Signing)
+        if: steps.detect.outputs.desktop == 'true' && steps.signing.outputs.azure == 'true'
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\apps\desktop\src-tauri\target\${{ matrix.tauri_target }}\release\bundle
+          files-folder-filter: exe,msi
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: BringItBack
+          description-url: https://github.com/justinehler/bringitback
+
+      - name: Re-sign updater signatures (Windows)
+        if: >-
+          steps.detect.outputs.desktop == 'true' && steps.signing.outputs.azure == 'true' &&
+          steps.signing.outputs.updater == 'true'
+        shell: bash
+        working-directory: ${{ env.DESKTOP_DIR }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          # Authenticode signing rewrote the installers, so the minisign signatures that
+          # `tauri build` produced no longer match them. Sign the final bytes again.
+          shopt -s nullglob
+          bundle="src-tauri/target/${{ matrix.tauri_target }}/release/bundle"
+          for f in "$bundle"/nsis/*.exe "$bundle"/msi/*.msi; do
+            rm -f "$f.sig"
+            pnpm exec tauri signer sign "$f"
+            test -s "$f.sig"
+          done
+
       - name: Collect desktop bundles
         if: steps.detect.outputs.desktop == 'true'
         shell: bash
@@ -232,14 +378,27 @@ jobs:
           case "${{ runner.os }}" in
             macOS)
               for f in "$bundle"/dmg/*.dmg; do cp "$f" "dist/BringItBack-$version-macos-universal.dmg"; done
+              # Updater bundle (only built when updater signing is configured).
+              for f in "$bundle"/macos/*.app.tar.gz; do
+                cp "$f" "dist/BringItBack-$version-macos-universal.app.tar.gz"
+                if [[ -f "$f.sig" ]]; then cp "$f.sig" "dist/BringItBack-$version-macos-universal.app.tar.gz.sig"; fi
+              done
               ;;
             Windows)
               for f in "$bundle"/nsis/*.exe; do cp "$f" "dist/BringItBack-$version-windows-x64-setup.exe"; done
               for f in "$bundle"/msi/*.msi; do cp "$f" "dist/BringItBack-$version-windows-x64.msi"; done
+              # Updater signatures of the installers themselves (when updater signing is on).
+              for f in "$bundle"/nsis/*.exe.sig; do cp "$f" "dist/BringItBack-$version-windows-x64-setup.exe.sig"; done
+              for f in "$bundle"/msi/*.msi.sig; do cp "$f" "dist/BringItBack-$version-windows-x64.msi.sig"; done
               ;;
             Linux)
               for f in "$bundle"/deb/*.deb; do cp "$f" "dist/"; done
               for f in "$bundle"/rpm/*.rpm; do cp "$f" "dist/"; done
+              # AppImage + updater signature (only built when updater signing is configured).
+              for f in "$bundle"/appimage/*.AppImage; do
+                cp "$f" "dist/BringItBack-$version-linux-x64.AppImage"
+                if [[ -f "$f.sig" ]]; then cp "$f.sig" "dist/BringItBack-$version-linux-x64.AppImage.sig"; fi
+              done
               # Portable tarball of the desktop binary.
               app_bin="$(find "$DESKTOP_DIR/src-tauri/target/${{ matrix.tauri_target }}/release" target/${{ matrix.tauri_target }}/release \
                 -maxdepth 1 -type f -perm -u+x -iname 'bringitback*' 2>/dev/null | head -n 1)"
@@ -271,6 +430,52 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
+
+      # The in-app updater reads releases/latest/download/latest.json. It is written only for
+      # tag builds whose desktop bundles came with updater signatures; otherwise skipped.
+      - name: Generate updater manifest (latest.json)
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p dist
+          python3 - <<'EOF'
+          import datetime, json, os, pathlib
+
+          dist = pathlib.Path("dist")
+          tag = os.environ["TAG"]
+          version = tag[1:] if tag.startswith("v") else tag
+          base = f"https://github.com/{os.environ['REPO']}/releases/download/{tag}"
+          # Asset -> updater platform keys. "<os>-<arch>-<installer>" keys win over the plain
+          # "<os>-<arch>" fallback, so NSIS and MSI installs each update with their own format.
+          targets = {
+              f"BringItBack-{version}-macos-universal.app.tar.gz": [
+                  "darwin-aarch64", "darwin-x86_64", "darwin-aarch64-app", "darwin-x86_64-app"],
+              f"BringItBack-{version}-windows-x64-setup.exe": ["windows-x86_64", "windows-x86_64-nsis"],
+              f"BringItBack-{version}-windows-x64.msi": ["windows-x86_64-msi"],
+              f"BringItBack-{version}-linux-x64.AppImage": ["linux-x86_64", "linux-x86_64-appimage"],
+          }
+          platforms = {}
+          for name, keys in targets.items():
+              asset, sig = dist / name, dist / f"{name}.sig"
+              if asset.is_file() and sig.is_file():
+                  entry = {"signature": sig.read_text().strip(), "url": f"{base}/{name}"}
+                  for key in keys:
+                      platforms[key] = entry
+          if not platforms:
+              print("No signed updater bundles found; skipping latest.json.")
+              raise SystemExit(0)
+          manifest = {
+              "version": version,
+              "notes": f"https://github.com/{os.environ['REPO']}/releases/tag/{tag}",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          (dist / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2))
+          EOF
 
       - name: Compute checksums
         id: sums
