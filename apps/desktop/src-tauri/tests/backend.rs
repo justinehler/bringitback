@@ -529,6 +529,7 @@ fn open_scan_preview_hex_recover_save_and_reload() {
         write_manifest: true,
         repair_media: false,
         reference_video_path: None,
+        resume: false,
     };
     let err = b
         .start_recovery(plan(
@@ -681,6 +682,7 @@ fn checkpoints_switch_the_visible_tree() {
             write_manifest: true,
             repair_media: false,
             reference_video_path: None,
+            resume: false,
         })
         .unwrap();
     let fin = wait_job(&s.sink.recovery, |p: &RecoveryProgress| {

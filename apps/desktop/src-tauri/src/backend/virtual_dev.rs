@@ -10,6 +10,11 @@
 //!   assembled array). It exists while the app runs; unlocking or assembling again
 //!   recreates the same id, so saved scans of it reopen.
 //!
+//! Multi-device Btrfs filesystems and ZFS pools are grouped from their member disks
+//! (filesystem UUID / pool GUID) and registered as a read-only pool device that reads
+//! through the most complete member; the driver's missing-member and degraded-chunk
+//! diagnostics travel with it as warnings.
+//!
 //! Nothing here writes to a member device. Destination checks walk down to the physical
 //! drives and image files underneath ([`Backend::guard_destination`]).
 
@@ -174,6 +179,240 @@ fn kind_label(k: VirtualKind) -> &'static str {
         VirtualKind::Ldm => "Dynamic disk volume",
         VirtualKind::StorageSpaces => "Storage Space",
         VirtualKind::ManualRaid => "RAID array",
+        VirtualKind::BtrfsPool => "Btrfs pool",
+        VirtualKind::ZfsPool => "ZFS pool",
+    }
+}
+
+/// What a Btrfs or ZFS member disk says about its pool (from the mounted driver).
+struct PoolMember {
+    kind: VirtualKind,
+    /// Btrfs filesystem UUID / ZFS pool GUID.
+    uuid: String,
+    name: String,
+    /// e.g. `Btrfs device 2 of 3 · data raid1` or `ZFS raidz1 member 1 of 4`.
+    detail: String,
+    /// Member disks of the pool (when the metadata says).
+    expected: Option<u64>,
+    /// Pool parts this disk alone can't read (lower is better).
+    degraded: u64,
+    warnings: Vec<String>,
+    size: u64,
+}
+
+fn json_strings(v: Option<&serde_json::Value>) -> Vec<String> {
+    v.and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Reads the pool membership of a Btrfs / ZFS member disk (`None` for anything else).
+/// The cheap superblock probe runs first; only pool members are mounted.
+fn pool_member(inner: &Inner, dev: &Arc<dyn BlockDevice>) -> Option<PoolMember> {
+    use bib_fs::FilesystemKind as F;
+    let probed = inner.registry.best_match(dev.as_ref())?;
+    if !matches!(probed.result.kind, F::Btrfs | F::Zfs) {
+        return None;
+    }
+    let fs = probed.driver.open(Arc::clone(dev)).ok()?;
+    let info = fs.info();
+    let d = &info.details;
+    let uuid = info.uuid.clone().or(probed.result.uuid.clone())?;
+    let mut warnings = json_strings(d.get("warnings"));
+    match info.kind {
+        F::Btrfs => {
+            let devs = d.get("devices");
+            let num = devs
+                .and_then(|x| x.get("num_devices"))
+                .and_then(serde_json::Value::as_u64);
+            let missing = devs
+                .and_then(|x| x.get("missing"))
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len) as u64;
+            let degraded = devs
+                .and_then(|x| x.get("degraded_chunks"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let devid = d.get("devid").and_then(serde_json::Value::as_u64);
+            let data_profile = devs
+                .and_then(|x| x.get("profiles"))
+                .and_then(|x| x.get("data"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if missing > 0 && degraded > 0 {
+                warnings.insert(
+                    0,
+                    format!(
+                        "{degraded} chunk{} of this filesystem also live on {missing} other \
+                         member disk{}; data stored only there reads as zeros and the files \
+                         touching it are marked damaged.",
+                        if degraded == 1 { "" } else { "s" },
+                        if missing == 1 { "" } else { "s" },
+                    ),
+                );
+            }
+            let mut detail = match (devid, num) {
+                (Some(i), Some(n)) => format!("Btrfs device {i} of {n}"),
+                _ => "Btrfs member device".to_string(),
+            };
+            if let Some(p) = data_profile {
+                detail.push_str(&format!(" · data {p}"));
+            }
+            Some(PoolMember {
+                kind: VirtualKind::BtrfsPool,
+                uuid,
+                name: info.label.clone().unwrap_or_else(|| "Btrfs pool".into()),
+                detail,
+                expected: num,
+                degraded,
+                warnings,
+                size: dev.len(),
+            })
+        }
+        _ => {
+            let vdev = d.get("vdev");
+            let kind = vdev
+                .and_then(|v| v.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("disk")
+                .to_string();
+            let members = vdev
+                .and_then(|v| v.get("members"))
+                .and_then(serde_json::Value::as_u64)
+                .filter(|n| *n > 0);
+            let top = vdev
+                .and_then(|v| v.get("top_level_vdevs"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            let index = vdev
+                .and_then(|v| v.get("member_index"))
+                .and_then(serde_json::Value::as_u64);
+            let detail = match (index, members) {
+                (Some(i), Some(n)) => format!("ZFS {kind} member {} of {n}", i + 1),
+                _ => format!("ZFS {kind} disk"),
+            };
+            let expected = members.map(|n| n.saturating_mul(top.max(1)));
+            // The vdev warnings name exactly what this disk alone can't read.
+            let degraded = warnings.len() as u64;
+            Some(PoolMember {
+                kind: VirtualKind::ZfsPool,
+                uuid,
+                name: info.label.clone().unwrap_or_else(|| "ZFS pool".into()),
+                detail,
+                expected,
+                degraded,
+                warnings,
+                size: dev.len(),
+            })
+        }
+    }
+}
+
+/// A [`PoolGroup`] with each member's own description.
+struct PoolGroupInfo {
+    group: PoolGroup,
+    member_details: Vec<(usize, String)>,
+}
+
+impl std::ops::Deref for PoolGroupInfo {
+    type Target = PoolGroup;
+    fn deref(&self) -> &PoolGroup {
+        &self.group
+    }
+}
+
+/// A Btrfs filesystem or ZFS pool found across the probed disks.
+struct PoolGroup {
+    kind: VirtualKind,
+    uuid: String,
+    name: String,
+    /// Indexes into the opened members, the most complete member first.
+    members: Vec<usize>,
+    expected: Option<u64>,
+    /// How degraded the primary member's own view of the pool is.
+    degraded: u64,
+    warnings: Vec<String>,
+    size: u64,
+}
+
+/// Groups Btrfs / ZFS members by filesystem UUID / pool GUID. The member whose own view
+/// of the pool is least degraded comes first: the pool device reads through it.
+fn group_pools(found: &[(usize, PoolMember)]) -> Vec<PoolGroup> {
+    let mut groups: Vec<PoolGroup> = Vec::new();
+    for (i, m) in found {
+        let at = groups
+            .iter_mut()
+            .find(|g| g.kind == m.kind && g.uuid == m.uuid);
+        match at {
+            Some(group) => {
+                if m.degraded < group.degraded {
+                    group.degraded = m.degraded;
+                    group.members.insert(0, *i);
+                    group.warnings = m.warnings.clone();
+                    group.size = m.size;
+                } else {
+                    group.members.push(*i);
+                }
+                group.expected = group.expected.max(m.expected);
+            }
+            None => {
+                groups.push(PoolGroup {
+                    kind: m.kind,
+                    uuid: m.uuid.clone(),
+                    name: m.name.clone(),
+                    members: vec![*i],
+                    expected: m.expected,
+                    degraded: m.degraded,
+                    warnings: m.warnings.clone(),
+                    size: m.size,
+                });
+            }
+        }
+    }
+    // A single-disk filesystem is scanned directly: only multi-disk pools are listed.
+    groups.retain(|g| g.members.len() > 1 || g.expected.is_some_and(|n| n > 1));
+    for g in &mut groups {
+        let found = g.members.len() as u64;
+        if let Some(n) = g.expected.filter(|n| *n > found) {
+            g.warnings.insert(
+                0,
+                format!(
+                    "{found} of {n} member disks found. Select the other member disks too; \
+                     until then, files with data on the missing disks are marked damaged."
+                ),
+            );
+        }
+        if found > 1 && g.degraded > 0 {
+            g.warnings.push(
+                "This version reads the pool through its most complete member disk, so data \
+                 striped onto the other selected disks stays unreadable even though they are \
+                 connected."
+                    .into(),
+            );
+        }
+    }
+    groups
+}
+
+fn pool_detail(g: &PoolGroup) -> String {
+    let found = g.members.len();
+    match g.expected {
+        Some(n) => format!(
+            "{} · {} · {found} of {n} member disk{}",
+            kind_label(g.kind),
+            bib_engine::format_bytes(g.size),
+            if n == 1 { "" } else { "s" }
+        ),
+        None => format!(
+            "{} · {} · {found} member disk{}",
+            kind_label(g.kind),
+            bib_engine::format_bytes(g.size),
+            if found == 1 { "" } else { "s" }
+        ),
     }
 }
 
@@ -649,6 +888,16 @@ impl Backend {
                    them."
                 .into(),
         }];
+        if matches!(vinfo.kind, VirtualKind::BtrfsPool | VirtualKind::ZfsPool)
+            && !vinfo.warnings.is_empty()
+        {
+            d.advisories.push(Advisory {
+                code: AdvisoryCode::DegradedPool,
+                level: AdvisoryLevel::Caution,
+                title: "Some pool data can't be read".into(),
+                body: vinfo.warnings.join(" "),
+            });
+        }
         for p in &mut d.partitions {
             p.node = match split_partition_id(&p.id).and_then(|(_, n)| n) {
                 Some(n) => format!("{} · partition {n}", v.name),
@@ -890,6 +1139,37 @@ impl Backend {
                 members,
             });
         }
+        for g in self.pool_groups(&opened) {
+            let id = candidate_id(g.kind, &g.uuid, &g.name);
+            let members = g
+                .members
+                .iter()
+                .filter_map(|&i| {
+                    let (_, detail) = g.member_details.iter().find(|(j, _)| *j == i)?;
+                    let mut p = probes.get(i)?.clone();
+                    p.kind = Some(g.kind);
+                    p.detail = Some(detail.clone());
+                    Some(p)
+                })
+                .collect();
+            out.push(RaidCandidateInfo {
+                device_id: registered.contains(&id).then(|| id.clone()),
+                id,
+                kind: g.kind,
+                name: g.name.clone(),
+                uuid: g.uuid.clone(),
+                size: Some(g.size),
+                fs: if g.kind == VirtualKind::BtrfsPool {
+                    FilesystemKind::Btrfs
+                } else {
+                    FilesystemKind::Zfs
+                },
+                available: true,
+                error: None,
+                warnings: g.warnings.clone(),
+                members,
+            });
+        }
         for kind in [VirtualKind::CoreStorage, VirtualKind::StorageSpaces] {
             let members: Vec<RaidMemberProbe> = probes
                 .iter()
@@ -918,6 +1198,28 @@ impl Backend {
             });
         }
         Ok(out)
+    }
+
+    /// Btrfs filesystems and ZFS pools among the opened members (pure read-only probes).
+    fn pool_groups(&self, opened: &[(String, OpenedBlock)]) -> Vec<PoolGroupInfo> {
+        let found: Vec<(usize, PoolMember)> = opened
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, b))| pool_member(&self.inner, &b.device).map(|m| (i, m)))
+            .collect();
+        let details: Vec<(usize, String)> =
+            found.iter().map(|(i, m)| (*i, m.detail.clone())).collect();
+        group_pools(&found)
+            .into_iter()
+            .map(|g| PoolGroupInfo {
+                member_details: details
+                    .iter()
+                    .filter(|(i, _)| g.members.contains(i))
+                    .cloned()
+                    .collect(),
+                group: g,
+            })
+            .collect()
     }
 
     fn open_members(&self, ids: &[String]) -> BridgeResult<OpenedMembers> {
@@ -1012,10 +1314,53 @@ impl Backend {
             )?;
             registered.push(cid);
         }
+        for g in self.pool_groups(&opened) {
+            let cid = candidate_id(g.kind, &g.uuid, &g.name);
+            if req
+                .candidate_ids
+                .as_ref()
+                .is_some_and(|want| !want.contains(&cid))
+            {
+                continue;
+            }
+            let Some((_, primary)) = g.members.first().and_then(|&i| opened.get(i)) else {
+                continue;
+            };
+            let device = Arc::clone(&primary.device);
+            let pool_roots: Vec<PathBuf> = dedup_paths(
+                g.members
+                    .iter()
+                    .filter_map(|&i| opened.get(i))
+                    .flat_map(|(_, b)| b.roots.clone()),
+            );
+            let mut member_ids: Vec<Option<String>> = g
+                .members
+                .iter()
+                .filter_map(|&i| opened.get(i).map(|(id, _)| Some(id.clone())))
+                .collect();
+            if let Some(n) = g.expected {
+                while (member_ids.len() as u64) < n && member_ids.len() < 64 {
+                    member_ids.push(None);
+                }
+            }
+            self.register_array(
+                cid.clone(),
+                g.name.clone(),
+                device,
+                pool_roots,
+                VirtualDeviceInfo {
+                    kind: g.kind,
+                    detail: pool_detail(&g),
+                    member_ids,
+                    warnings: g.warnings.clone(),
+                },
+            )?;
+            registered.push(cid);
+        }
         if registered.is_empty() {
             return Err(BridgeError::NotFound(if errors.is_empty() {
-                "No RAID, LVM, AppleRAID or dynamic-disk metadata was found on those drives. \
-                 Enter the array's layout manually instead."
+                "No RAID, LVM, AppleRAID, dynamic-disk, Btrfs or ZFS pool metadata was found \
+                 on those drives. Enter the array's layout manually instead."
                     .into()
             } else {
                 format!("The array couldn't be assembled: {}", errors.join("; "))
@@ -1248,6 +1593,7 @@ impl Backend {
             }
         }
         self.inner.io_priority.wake_all();
+        self.stop_mounts_where(|s| reads_from(s, root));
         // With the sessions lock released: a reset waits for in-flight reads.
         for h in &affected {
             Self::reset_views(h);
@@ -1271,7 +1617,7 @@ impl Backend {
         }
         let (offset, length, parent) = parse_slice_path(source_path)?;
         let parent_path = PathBuf::from(parent);
-        let device_id = if parent_path.is_file() {
+        let device_id = if super::is_image_path(&parent_path) {
             self.register_image(&parent_path).ok()?.id
         } else {
             self.physical_cached()
@@ -1402,4 +1748,44 @@ fn crypto_error(e: bib_crypto::CryptoError) -> BridgeError {
 
 fn raid_error(e: bib_raid::RaidError) -> BridgeError {
     BridgeError::InvalidInput(format!("The array can't be assembled: {e}"))
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    fn member(kind: VirtualKind, uuid: &str, expected: u64, degraded: u64) -> PoolMember {
+        PoolMember {
+            kind,
+            uuid: uuid.into(),
+            name: "tank".into(),
+            detail: String::new(),
+            expected: Some(expected),
+            degraded,
+            warnings: (0..degraded).map(|i| format!("w{i}")).collect(),
+            size: 1 << 30,
+        }
+    }
+
+    #[test]
+    fn pool_members_group_by_uuid_with_the_most_complete_first() {
+        let found = vec![
+            (0, member(VirtualKind::BtrfsPool, "fs-a", 3, 5)),
+            (1, member(VirtualKind::ZfsPool, "pool-b", 1, 0)),
+            (2, member(VirtualKind::BtrfsPool, "fs-a", 3, 1)),
+            (3, member(VirtualKind::ZfsPool, "pool-c", 2, 1)),
+        ];
+        let groups = group_pools(&found);
+        // The single-disk ZFS pool is scanned directly, not listed as a pool.
+        assert_eq!(groups.len(), 2);
+        let btrfs = groups.iter().find(|g| g.uuid == "fs-a").unwrap();
+        assert_eq!(btrfs.members, vec![2, 0]);
+        assert_eq!(btrfs.degraded, 1);
+        assert!(btrfs.warnings[0].starts_with("2 of 3 member disks found"));
+        assert!(btrfs.warnings.iter().any(|w| w == "w0"));
+        assert!(pool_detail(btrfs).contains("2 of 3 member disks"));
+        let zfs = groups.iter().find(|g| g.uuid == "pool-c").unwrap();
+        assert_eq!(zfs.members, vec![3]);
+        assert!(zfs.warnings[0].starts_with("1 of 2 member disks found"));
+    }
 }

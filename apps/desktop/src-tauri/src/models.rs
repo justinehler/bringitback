@@ -58,6 +58,10 @@ pub enum EncryptionKind {
     Bitlocker,
     Luks,
     Veracrypt,
+    /// OpenZFS native (per-dataset) encryption.
+    Zfs,
+    /// bcachefs ChaCha20/Poly1305 encryption.
+    Bcachefs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +80,7 @@ pub struct EncryptionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
     /// Exact container format: `"LUKS1"`, `"LUKS2"`, `"BitLocker"`, `"VeraCrypt"`,
-    /// `"FileVault"`.
+    /// `"FileVault"`, `"ZFS Native"`, `"bcachefs"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
     /// Payload cipher, when the header names it (`aes-xts-plain64`, ...).
@@ -118,6 +122,8 @@ pub enum AdvisoryCode {
     SmartWarning,
     ImageReadOnly,
     SystemVolume,
+    /// A multi-disk Btrfs / ZFS pool with member disks missing (data on them unreadable).
+    DegradedPool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +236,10 @@ pub enum VirtualKind {
     StorageSpaces,
     /// Assembled from manually entered RAID parameters.
     ManualRaid,
+    /// A multi-device Btrfs filesystem, read through its most complete member disk.
+    BtrfsPool,
+    /// A ZFS pool, read through its most complete member disk.
+    ZfsPool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -665,6 +675,57 @@ pub enum PreviewPayload {
     None {
         reason: String,
     },
+    /// The member listing of a ZIP, TAR, `.tar.gz` / `.tgz` or `.gz` archive.
+    Archive {
+        /// `zip`, `tar`, `tgz` or `gzip`.
+        format: String,
+        entries: Vec<ArchivePreviewEntry>,
+        total_entries: usize,
+        /// Sum of the members' uncompressed sizes.
+        total_size: u64,
+        truncated: bool,
+        warnings: Vec<String>,
+    },
+    /// The text of a Word, Excel or PowerPoint document.
+    Office {
+        /// `document` (Word), `spreadsheet` (Excel) or `presentation` (PowerPoint).
+        format: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        sections: Vec<OfficePreviewSection>,
+        truncated: bool,
+        warnings: Vec<String>,
+    },
+}
+
+/// One member of an archive preview. `path` is display text only (never a file path).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivePreviewEntry {
+    pub path: String,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressed_size: Option<u64>,
+    pub is_dir: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
+    pub encrypted: bool,
+}
+
+/// One section of an Office preview: a Word heading or slide with its paragraphs, or an
+/// Excel sheet with its cell rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficePreviewSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub paragraphs: Vec<String>,
+    /// Spreadsheet cells, row by row (empty for documents and slides).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<Vec<String>>,
+    /// The sheet had more rows than shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -698,6 +759,11 @@ pub struct RecoveryPlan {
     /// A healthy video from the same camera, used to rebuild a missing MP4 index.
     #[serde(default)]
     pub reference_video_path: Option<String>,
+    /// Continue an interrupted export into the same destination: files already there
+    /// with the expected size and checksum (from the previous run's manifest) are kept
+    /// and counted in [`RecoveryProgress::resumed`] instead of being copied again.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -734,6 +800,9 @@ pub struct RecoveryProgress {
     /// Damaged photos and videos repaired after export (`repair_media`).
     #[serde(default)]
     pub repaired: u64,
+    /// Files already complete in the destination from an earlier run (`resume`).
+    #[serde(default)]
+    pub resumed: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1255,6 +1324,7 @@ pub enum JobKind {
     RawSearch,
     VideoRebuild,
     DuplicateScan,
+    BackupDiff,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1310,4 +1380,88 @@ pub struct UpdateCheckResult {
     pub notes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/* ------------------------------------------------------------------------ */
+/* Virtual read-only mount                                                   */
+/* ------------------------------------------------------------------------ */
+
+/// State of a scan's loopback NFS server (`mount_session`, `get_mount_status`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountStatus {
+    pub session_id: String,
+    /// The read-only loopback server is running.
+    pub active: bool,
+    /// TCP port on `127.0.0.1` (both `port=` and `mountport=`).
+    pub port: u16,
+    /// Where the scan is (or should be) mounted.
+    pub mountpoint: Option<String>,
+    /// The operating system mounted it at `mountpoint`.
+    pub mounted: bool,
+    /// The exact command to mount it by hand (macOS / Linux), when it isn't mounted.
+    pub manual_command: Option<String>,
+    /// A short plain-language explanation for the UI.
+    pub note: Option<String>,
+}
+
+/* ------------------------------------------------------------------------ */
+/* Backup diff                                                               */
+/* ------------------------------------------------------------------------ */
+
+/// Emitted on `bib://backup-diff` (and `bib://backup-diff/<job id>`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupDiffProgress {
+    pub job_id: String,
+    pub session_id: String,
+    pub backup_dir: String,
+    pub state: JobState,
+    /// `walking` (indexing the backup), `hashing` (comparing contents), `classifying`
+    /// or `done`.
+    pub phase: String,
+    /// Scan files compared so far (estimated while hashing; exact once done).
+    pub files_checked: u64,
+    /// Scan files to compare.
+    pub files_total: u64,
+    /// Backup files looked at.
+    pub backup_files_walked: u64,
+    /// Bytes read and hashed (backup and source).
+    pub bytes_hashed: u64,
+    /// Missing files with no file of the same size in the backup.
+    pub only_in_session: u64,
+    /// Files whose exact content is already in the backup.
+    pub already_in_backup: u64,
+    /// Missing files whose size matches a backup file but whose content differs (or
+    /// couldn't be read).
+    pub size_or_hash_mismatch: u64,
+    /// Total size of the missing files.
+    pub missing_bytes: u64,
+    /// Entry ids (same format as `FsEntry::id`) of every missing file, ready to select
+    /// and recover. Filled in the final `done` event only.
+    pub missing_entry_ids: Vec<String>,
+    /// Scan files that couldn't be read (counted as missing).
+    pub unreadable_entries: u64,
+    /// The backup walk stopped early (too many files or folders too deep).
+    pub walk_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/* ------------------------------------------------------------------------ */
+/* Native updater                                                            */
+/* ------------------------------------------------------------------------ */
+
+/// Result of `check_native_update`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeUpdateInfo {
+    /// Signed in-app updates are configured and work on this platform / install.
+    pub supported: bool,
+    pub available: bool,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub notes: Option<String>,
+    /// Why updates aren't supported, or why the check failed.
+    pub reason: Option<String>,
 }

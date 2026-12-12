@@ -14,6 +14,7 @@ pub mod convert;
 mod extras;
 mod jobs;
 pub mod media;
+mod mount;
 mod virtual_dev;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -66,6 +67,8 @@ pub trait EventSink: Send + Sync {
     fn video_rebuild_progress(&self, _progress: &VideoRebuildProgress) {}
     /// Content-duplicate scan progress (`bib://dedup/<job>`).
     fn duplicate_scan_progress(&self, _progress: &DuplicateScanProgress) {}
+    /// Backup diff progress and result (`bib://backup-diff`).
+    fn backup_diff_progress(&self, _progress: &BackupDiffProgress) {}
 }
 
 /// An [`EventSink`] that drops everything.
@@ -91,6 +94,17 @@ pub fn absolute(path: &str) -> BridgeResult<PathBuf> {
         )));
     }
     Ok(p)
+}
+
+/// `true` for a disk image the user can open: an image file, or an Apple
+/// `.sparsebundle` directory (the engine opens its bands directly).
+pub(crate) fn is_image_path(p: &Path) -> bool {
+    p.is_file()
+        || (p.is_dir()
+            && matches!(
+                bib_io::detect_image_format(p),
+                Ok(bib_io::ImageFormat::SparseBundle)
+            ))
 }
 
 /// Writes `bytes` to `path` through a same-directory temporary file and a rename.
@@ -1014,6 +1028,8 @@ struct Inner {
     job_log: Mutex<Vec<jobs::JobRecord>>,
     /// Camera video reassembly results, for export.
     video_results: jobs::VideoResults,
+    /// Loopback NFS servers of scans (`mount_session`), by session id.
+    mounts: Mutex<HashMap<String, mount::ActiveMount>>,
     seq: AtomicU64,
     job_delay: Duration,
 }
@@ -1312,14 +1328,17 @@ impl Backend {
                 recent,
                 job_log: jobs::empty_job_log(),
                 video_results: jobs::empty_video_results(),
+                mounts: Mutex::new(HashMap::new()),
                 seq: AtomicU64::new(1),
                 job_delay: Duration::from_millis(400),
             }),
         }
     }
 
-    /// Cancels all active jobs/scans and shuts down the privileged helper (called on app exit).
+    /// Cancels all active jobs/scans, unmounts and stops every loopback mount server and
+    /// shuts down the privileged helper (called on app exit).
     pub fn shutdown(&self) {
+        self.stop_mounts_where(|_| true);
         let sessions: Vec<Arc<ScanHandle>> = lock(&self.inner.sessions).values().cloned().collect();
         for h in sessions {
             h.cancel_requested.store(true, Ordering::Relaxed);
@@ -1335,6 +1354,8 @@ impl Backend {
     /// Closes a scan session in the backend (cancelling if still running) so SQLite
     /// connections, cached entries, and raw-device handles are freed promptly.
     pub fn close_session(&self, session_id: &str) -> BridgeResult<()> {
+        // Its mounted folder goes first: the server reads through this scan.
+        self.stop_mount(session_id, true)?;
         // Take the handle out and release the sessions lock before resetting views:
         // a reset waits for any in-flight preview read on that view, and holding the
         // global sessions lock meanwhile would stall every other command.
@@ -1546,13 +1567,17 @@ impl Backend {
         Ok(out)
     }
 
-    /// Opens a disk image read-only and probes every partition with every driver.
+    /// Opens a disk image read-only and probes every partition with every driver: an
+    /// image file (raw, DMG, VHD(X), VMDK, QCOW2, E01, `.sparseimage`, `.vdi`, `.aff4`,
+    /// ...) or an Apple `.sparsebundle` directory.
     pub fn open_disk_image(&self, path: &str) -> BridgeResult<DeviceInfo> {
         let p = absolute(path)?;
-        if !p.is_file() {
-            return Err(BridgeError::InvalidInput(format!(
-                "“{path}” isn't a disk image file."
-            )));
+        if !is_image_path(&p) {
+            return Err(BridgeError::InvalidInput(if p.is_dir() {
+                format!("“{path}” is a folder, not a disk image or .sparsebundle.")
+            } else {
+                format!("“{path}” isn't a disk image file.")
+            }));
         }
         self.register_image(&p)
     }
@@ -1636,7 +1661,8 @@ impl Backend {
             self.unlock_container(&req, block, info)?;
             return self.list_devices();
         }
-        // Filesystem-level encryption (APFS FileVault), else a VeraCrypt guess.
+        // Filesystem-level encryption (APFS FileVault, ZFS native encryption, bcachefs),
+        // else a VeraCrypt guess.
         let mut fs = match self.inner.registry.open_best(Arc::clone(&block.device)) {
             Ok((_, fs)) if fs.info().encrypted => fs,
             Ok(_) => {
@@ -1656,30 +1682,65 @@ impl Backend {
                 };
             }
         };
-        let creds = match req.method {
-            UnlockMethod::Password => UnlockCredentials {
+        let fs_kind = fs.info().kind;
+        let creds = match (req.method, fs_kind) {
+            // bcachefs only has a passphrase: accept it from either field.
+            (_, EngineFs::Bcachefs) => UnlockCredentials {
                 password: Some(req.secret),
                 recovery_key: None,
             },
-            UnlockMethod::RecoveryKey => UnlockCredentials {
+            (UnlockMethod::Password, _) => UnlockCredentials {
+                password: Some(req.secret),
+                recovery_key: None,
+            },
+            // ZFS: the raw 32-byte wrapping key as 64 hex digits (spaces tolerated).
+            (UnlockMethod::RecoveryKey, EngineFs::Zfs) => UnlockCredentials {
+                password: None,
+                recovery_key: Some(req.secret.split_whitespace().collect::<String>()),
+            },
+            (UnlockMethod::RecoveryKey, _) => UnlockCredentials {
                 password: None,
                 recovery_key: Some(req.secret),
             },
         };
+        // ZFS fails with `BadCredentials` unless the key opens at least one dataset.
         fs.unlock(&creds).map_err(bib_engine::EngineError::from)?;
-        lock(&self.inner.unlocked).insert(req.partition_id.clone(), creds.clone());
+        drop(fs);
+        self.remember_unlock(&req.partition_id, creds);
+        self.list_devices()
+    }
+
+    /// Keeps the credentials that unlocked `partition_id` for this run (scans, previews,
+    /// mounts, backup diffs and exports of the volume read through them) and refreshes
+    /// the open scans of that volume.
+    fn remember_unlock(&self, partition_id: &str, creds: UnlockCredentials) {
+        lock(&self.inner.unlocked).insert(partition_id.to_string(), creds.clone());
         // Scans of this volume can now read contents too. Collect them first and reset
         // their views with the sessions lock released (a reset waits for in-flight reads).
         let affected: Vec<Arc<ScanHandle>> = lock(&self.inner.sessions)
             .values()
-            .filter(|h| h.partition_id.as_deref() == Some(req.partition_id.as_str()))
+            .filter(|h| Self::scan_volume_id(h) == partition_id)
             .cloned()
             .collect();
         for h in affected {
             *lock(&h.creds) = Some(creds.clone());
             Self::reset_views(&h);
         }
-        self.list_devices()
+    }
+
+    /// The wire id of the volume a scan reads (`<device>:whole` for whole-device scans).
+    fn scan_volume_id(h: &ScanHandle) -> String {
+        h.partition_id
+            .clone()
+            .unwrap_or_else(|| partition_id(&h.device_id, None))
+    }
+
+    /// Unlock credentials kept for a volume (a partition, or the whole device).
+    fn creds_for(&self, device_id: &str, partition: Option<&str>) -> Option<UnlockCredentials> {
+        let key = partition
+            .map(str::to_string)
+            .unwrap_or_else(|| partition_id(device_id, None));
+        lock(&self.inner.unlocked).get(&key).cloned()
     }
 
     /* ------------------------------- scanning ------------------------------ */
@@ -1750,10 +1811,7 @@ impl Backend {
         // session snapshot to the UI, so immediate page pulls never race file creation
         // or schema initialization while the worker discovers history points.
         EngineSession::create(&session_path)?;
-        let creds = req
-            .partition_id
-            .as_ref()
-            .and_then(|p| lock(&self.inner.unlocked).get(p).cloned());
+        let creds = self.creds_for(&req.device_id, req.partition_id.as_deref());
         let h = Arc::new(ScanHandle {
             id: id.clone(),
             device_id: req.device_id.clone(),
@@ -2661,7 +2719,7 @@ impl Backend {
             .flatten();
         let device_id = if let Some((d, _)) = &virtual_ids {
             d.clone()
-        } else if source_path.is_file() {
+        } else if is_image_path(&source_path) {
             self.register_image(&source_path)
                 .map(|d| d.id)
                 .unwrap_or_else(|_| format!("missing:{}", meta.source_path))
@@ -3880,6 +3938,12 @@ impl Backend {
                         if st == EngineContentStatus::ZeroedTrim {
                             return Ok((st, None));
                         }
+                        // Structured archive listings and Office text first.
+                        if convert::has_document_preview(&ext, &e.name) {
+                            if let Ok(Some(doc)) = ctx.document_preview(id) {
+                                return Ok((st, Some(convert::document_preview_payload(doc))));
+                            }
+                        }
                         if let Ok(reader) = EntryReadAt::open(ctx, id) {
                             if matches!(
                                 ext.as_str(),
@@ -4446,6 +4510,7 @@ impl Backend {
             failed: Vec::new(),
             destination: plan.destination.clone(),
             repaired: 0,
+            resumed: 0,
         };
         self.emit_recovery(&p);
         let creds = h.creds();
@@ -4522,7 +4587,7 @@ impl Backend {
                 set_times: plan.preserve_timestamps,
                 stop_flag: Arc::clone(stop),
                 write_manifest: plan.write_manifest,
-                resume: false,
+                resume: plan.resume,
             };
             let mut last = Instant::now();
             let mut progress = |x: &bib_engine::ExportProgress| {
@@ -4554,6 +4619,7 @@ impl Backend {
                     p.partial += partial;
                     p.recovered += report.files_recovered.saturating_sub(partial);
                     p.skipped += report.skipped.len() as u64;
+                    p.resumed += report.resumed;
                     p.failed.extend(report.errors.iter().map(|i| FailedFile {
                         name: i.path.rsplit('/').next().unwrap_or(&i.path).to_string(),
                         reason: i.reason.clone(),
@@ -4655,7 +4721,12 @@ impl Backend {
         let owner = self.mount_owner(&dest_c).map(|(id, _)| id);
         let physical = self.physical_cached();
         let same_device = self.source_roots(&src).iter().any(|root| {
-            if root.is_file() {
+            if root.is_dir() {
+                // A `.sparsebundle`: never write the image inside the bundle.
+                std::fs::canonicalize(root)
+                    .ok()
+                    .is_some_and(|r| dest_c.starts_with(&r))
+            } else if root.is_file() {
                 std::fs::canonicalize(root).ok() == dest_file
             } else {
                 let root_s = root.to_string_lossy();
