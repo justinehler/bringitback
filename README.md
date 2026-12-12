@@ -31,6 +31,12 @@
 
 **BringItBack** recovers deleted files, lost partitions, and data from damaged, encrypted, or multi-disk volumes across **APFS, HFS+/HFSX, Classic HFS, NTFS, exFAT/FAT, ReFS, ext2/3/4, Btrfs, XFS, ZFS, F2FS, bcachefs, ReiserFS, JFS, UDF/ISO 9660, and UFS**, plus raw signature carving when filesystem metadata is gone.
 
+## Why BringItBack?
+
+Good free file recovery software is surprisingly hard to find. Most desktop recovery apps lock actual recovery behind subscriptions or steep paywalls — often after making you sit through a full scan — while the capable open-source tools are mostly command-line utilities that aren't friendly when you're already stressed about lost files.
+
+The filesystem formats and recovery techniques are public; what was missing was putting in the work to wrap a fast, capable recovery engine in a clean desktop app that's straightforward to use. BringItBack exists to fill that gap — free, open-source, and strictly read-only.
+
 - **Strictly read-only:** Source drives and disk images are never modified. Recovery refuses to write back to the source drive, supports resumable exports, and can generate a SHA-256 verification manifest.
 - **Desktop app & CLI:** Browse recovered folders as they stream in, preview photos, camera RAWs, videos, archives, Office docs, and SQLite tables before recovering, or script everything with the `bib` CLI.
 - **Built for real failures:** Includes `ddrescue`-style multi-pass disk imaging with resumable mapfiles, lost partition scanning, snapshot/checkpoint time travel, software RAID assembly, encrypted volume unlock, and a read-only virtual mount.
@@ -71,17 +77,6 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
-
-### Real Apple APFS Fixtures
-
-On macOS, you can generate a real APFS disk image with `hdiutil` and `ditto` and run the verification suite against it:
-
-```sh
-scripts/generate-macos-fixtures.sh /tmp/bib-apfs-fixtures
-BIB_APFS_REAL_IMAGE=/tmp/bib-apfs-fixtures/apfs-real-basic.img cargo test -p fs-apfs
-```
-
-Set `BIB_REQUIRE_REAL_IMAGE=1` to fail if the fixture is absent (enabled automatically in macOS CI).
 
 ## Downloads & Releases
 
