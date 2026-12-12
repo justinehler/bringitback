@@ -1,0 +1,150 @@
+{
+  "categories": [
+    {
+      "id": "start-here",
+      "title": "Start here",
+      "description": "What to do right after data loss, how to install BringItBack and grant read-only disk access, and a quick walkthrough of your first recovery.",
+      "order": 1
+    },
+    {
+      "id": "scanning-recovery",
+      "title": "Scanning & recovery",
+      "description": "Scan modes, resumable sessions, inline previews, Timeline filtering, safe manifest-backed exports, Backup Diff, virtual mounts, and supported formats.",
+      "order": 2
+    },
+    {
+      "id": "damaged-encrypted",
+      "title": "Damaged, encrypted & multi-disk drives",
+      "description": "Handling failing hardware, lost partitions, encrypted volumes, and software RAID or multi-disk pools strictly read-only.",
+      "order": 3
+    },
+    {
+      "id": "cli-troubleshooting",
+      "title": "CLI & troubleshooting",
+      "description": "Full bib CLI reference, common recovery questions and error fixes, and the workspace architecture.",
+      "order": 4
+    }
+  ],
+  "articles": [
+    {
+      "slug": "first-steps",
+      "path": "docs/first-steps.md",
+      "title": "First steps after data loss",
+      "category": "start-here",
+      "order": 1,
+      "summary": "What to do (and stop doing) right after you delete files, format a drive, or hear a disk start to fail."
+    },
+    {
+      "slug": "install-and-permissions",
+      "path": "docs/install-and-permissions.md",
+      "title": "Installing & permissions",
+      "category": "start-here",
+      "order": 2,
+      "summary": "How to install the BringItBack desktop app and bib CLI on macOS, Windows, and Linux, and grant read-only access to raw drives."
+    },
+    {
+      "slug": "quick-start",
+      "path": "docs/quick-start.md",
+      "title": "Quick start: recover deleted files",
+      "category": "start-here",
+      "order": 3,
+      "summary": "A short walkthrough of the standard BringItBack recovery flow: pick a drive or image, scan, preview, and export safely."
+    },
+    {
+      "slug": "scan-modes-and-sessions",
+      "path": "docs/scan-modes-and-sessions.md",
+      "title": "Scan modes & sessions",
+      "category": "scanning-recovery",
+      "order": 1,
+      "summary": "How Quick, Deep, Full, and Carved scans differ, how live streaming and checkpoints work, and how to pause and resume .bibscan sessions."
+    },
+    {
+      "slug": "browsing-previews-timeline",
+      "path": "docs/browsing-previews-timeline.md",
+      "title": "Browsing, previews & timeline",
+      "category": "scanning-recovery",
+      "order": 2,
+      "summary": "How to filter scan results, narrow files by date with the Timeline scrubber, and inspect inline previews before recovering."
+    },
+    {
+      "slug": "safe-export-and-backup-diff",
+      "path": "docs/safe-export-and-backup-diff.md",
+      "title": "Safe export, resume & Backup Diff",
+      "category": "scanning-recovery",
+      "order": 3,
+      "summary": "How BringItBack protects your source drive during export, verifies files with SHA-256 manifests, resumes interrupted copies, and compares scans against an existing backup."
+    },
+    {
+      "slug": "virtual-mount",
+      "path": "docs/virtual-mount.md",
+      "title": "Virtual read-only mount",
+      "category": "scanning-recovery",
+      "order": 4,
+      "summary": "Browse a scan session directly in Finder or your Linux file manager as a read-only folder — without copying everything to another drive first."
+    },
+    {
+      "slug": "supported-formats",
+      "path": "docs/supported-formats.md",
+      "title": "Supported formats & custom carving",
+      "category": "scanning-recovery",
+      "order": 5,
+      "summary": "Complete list of filesystems, disk image containers, encryption schemes, RAID layouts, built-in carving signatures, and custom TOML carving rules."
+    },
+    {
+      "slug": "failing-drives-and-imaging",
+      "path": "docs/failing-drives-and-imaging.md",
+      "title": "Failing drives & disk imaging",
+      "category": "damaged-encrypted",
+      "order": 1,
+      "summary": "How to spot a failing drive with S.M.A.R.T. checks and clone it safely using BringItBack's multi-pass ddrescue-style disk imager before scanning."
+    },
+    {
+      "slug": "lost-partitions",
+      "path": "docs/lost-partitions.md",
+      "title": "Lost & formatted partitions",
+      "category": "damaged-encrypted",
+      "order": 2,
+      "summary": "How BringItBack recovers missing or deleted partitions across GPT, MBR/EBR, and APM tables, and how to use Smart vs. Deep signature scanning."
+    },
+    {
+      "slug": "encrypted-volumes",
+      "path": "docs/encrypted-volumes.md",
+      "title": "Encrypted volumes",
+      "category": "damaged-encrypted",
+      "order": 3,
+      "summary": "How BringItBack unlocks FileVault, BitLocker, LUKS1/2, VeraCrypt/TrueCrypt, native ZFS, and native bcachefs volumes strictly read-only."
+    },
+    {
+      "slug": "raid-and-pools",
+      "path": "docs/raid-and-pools.md",
+      "title": "Software RAID & multi-disk pools",
+      "category": "damaged-encrypted",
+      "order": 4,
+      "summary": "How to probe and assemble Linux mdadm, LVM2, AppleRAID/Core Storage, Windows LDM/Storage Spaces, Btrfs multi-device, and ZFS multi-vdev pools read-only."
+    },
+    {
+      "slug": "cli",
+      "path": "docs/cli.md",
+      "title": "CLI reference (bib)",
+      "category": "cli-troubleshooting",
+      "order": 1,
+      "summary": "Complete reference for the bib command-line tool: subcommands, flags, exit codes, JSON automation, and shell completions."
+    },
+    {
+      "slug": "troubleshooting",
+      "path": "docs/troubleshooting.md",
+      "title": "Troubleshooting & FAQ",
+      "category": "cli-troubleshooting",
+      "order": 2,
+      "summary": "Answers to common recovery issues: TRIM-zeroed SSD files, Partial/Overwritten health indicators, permission denied errors, locked drives, and exporting diagnostics or HTML reports."
+    },
+    {
+      "slug": "architecture",
+      "path": "docs/architecture.md",
+      "title": "Architecture",
+      "category": "cli-troubleshooting",
+      "order": 3,
+      "summary": "How BringItBack's pure-Rust workspace is layered across block I/O, filesystems, carving, engine, CLI, and desktop UI."
+    }
+  ]
+}
