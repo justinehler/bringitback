@@ -2,6 +2,12 @@
 
 use super::{slice, CorruptExt, Error, Result};
 
+/// Decodes an LZVN stream into at most `expected_len` bytes (alias of
+/// [`lzvn_decode`]); callers needing an exact size compare the length.
+pub fn decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+    lzvn_decode(src, expected_len)
+}
+
 /// Decodes an LZVN stream into exactly `expected_len` bytes (or fewer, if the stream
 /// ends early, which the caller treats as corruption).
 pub fn lzvn_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {

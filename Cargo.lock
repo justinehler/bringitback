@@ -221,6 +221,7 @@ dependencies = [
  "bib-io",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

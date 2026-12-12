@@ -49,8 +49,22 @@ pub fn score_extents(bitmap: &dyn AllocationBitmap, extents: &[ExtentRun]) -> Re
     }
 }
 
-/// Largest bitmap [`BlockBitmap`] will allocate (2^35 blocks = 4 GiB of bits).
-pub const MAX_BITMAP_BLOCKS: u64 = 1 << 35;
+/// Largest bitmap [`BlockBitmap`] will allocate (2^34 blocks = 2 GiB of bits; 64 TiB at
+/// 4 KiB blocks). A block count read from a damaged superblock should also be bounded by
+/// the device with [`BlockBitmap::new_bounded`] / [`BlockBitmap::for_device`].
+pub const MAX_BITMAP_BLOCKS: u64 = 1 << 34;
+
+/// Blocks of `block_size` bytes starting at device byte `base_offset` that overlap a
+/// device of `device_len` bytes (a partial last block counts), capped at
+/// [`MAX_BITMAP_BLOCKS`]. `0` for a zero block size or a base past the end.
+pub fn max_blocks_for_device(device_len: u64, base_offset: u64, block_size: u32) -> u64 {
+    if block_size == 0 || base_offset >= device_len {
+        return 0;
+    }
+    (device_len - base_offset)
+        .div_ceil(u64::from(block_size))
+        .min(MAX_BITMAP_BLOCKS)
+}
 
 /// A simple in-memory allocation bitmap (one bit per block, set = allocated) that any
 /// driver can fill from its native structures.
@@ -88,6 +102,27 @@ impl BlockBitmap {
             block_count,
             words: vec![fill; n],
         })
+    }
+
+    /// [`new`](Self::new) with `block_count` clamped to the blocks that overlap a device
+    /// of `device_len` bytes (see [`max_blocks_for_device`]): a corrupt block count can
+    /// not make the bitmap larger than the device it describes. Blocks past the device
+    /// are outside the bitmap (reported as allocated / unknown).
+    pub fn new_bounded(
+        base_offset: u64,
+        block_size: u32,
+        block_count: u64,
+        allocated: bool,
+        device_len: u64,
+    ) -> Result<Self, BibFsError> {
+        let max = max_blocks_for_device(device_len, base_offset, block_size);
+        Self::new(base_offset, block_size, block_count.min(max), allocated)
+    }
+
+    /// A bitmap covering a whole device of `device_len` bytes from byte 0, every block
+    /// free.
+    pub fn for_device(device_len: u64, block_size: u32) -> Result<Self, BibFsError> {
+        Self::new_bounded(0, block_size, u64::MAX, false, device_len)
     }
 
     /// Builds a bitmap from an on-disk, LSB-first bitmap (bit `i` of byte `i / 8` is
@@ -330,6 +365,19 @@ mod tests {
         // Beyond the supplied bytes: allocated.
         assert!(bm.is_allocated(16) && bm.is_allocated(19));
         assert!(BlockBitmap::new(0, 4096, MAX_BITMAP_BLOCKS + 1, false).is_err());
+    }
+
+    #[test]
+    fn bounded_by_device() {
+        let bm = BlockBitmap::for_device(10 * 4096 + 1, 4096).unwrap();
+        assert_eq!(bm.block_count(), 11);
+        assert!(!bm.is_allocated(10) && bm.is_allocated(11));
+        // A corrupt superblock claiming 2^40 blocks on a 1 MiB device.
+        let bm = BlockBitmap::new_bounded(4096, 4096, 1 << 40, true, 1 << 20).unwrap();
+        assert_eq!(bm.block_count(), 255);
+        assert_eq!(max_blocks_for_device(100, 200, 512), 0);
+        assert_eq!(max_blocks_for_device(u64::MAX, 0, 1), MAX_BITMAP_BLOCKS);
+        assert!(BlockBitmap::for_device(4096, 0).is_err());
     }
 
     #[test]

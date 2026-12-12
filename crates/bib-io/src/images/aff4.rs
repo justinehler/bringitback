@@ -37,14 +37,16 @@ use std::sync::Arc;
 
 use self::turtle::Graph;
 use self::zip::Entry;
-use super::codec::{lz4, snappy};
 use super::util::{
     add, copy_padded, corrupt, le_u32_table, le_u64, read_mapped, read_vec, sub, unsupported, Lru,
     Weigh, MAX_TABLE_BYTES, MAX_UNIT_BYTES,
 };
+use crate::codec::{lz4, snappy};
 use crate::{BlockDevice, FileBlockDevice, Result};
 
-const MAX_TURTLE_BYTES: u64 = 64 << 20;
+/// Largest `information.turtle` member read (real metadata is a few KiB to a few
+/// hundred KiB); also the cap on all such members together.
+const MAX_TURTLE_BYTES: u64 = 4 << 20;
 const MAX_IDX_BYTES: u64 = 1 << 20;
 const DEFAULT_CHUNK_SIZE: u64 = 32 * 1024;
 const DEFAULT_CHUNKS_PER_SEGMENT: u64 = 1024;
@@ -422,12 +424,23 @@ impl Volume {
         }
         let mut graph = Graph::default();
         let mut found = false;
+        let mut turtle_left = MAX_TURTLE_BYTES;
         for e in archive
             .entries
             .iter()
             .filter(|e| e.name == "information.turtle")
         {
-            let text = zip::read_member(inner.as_ref(), e, MAX_TURTLE_BYTES)?;
+            if turtle_left == 0 {
+                break;
+            }
+            let text = match zip::read_member(inner.as_ref(), e, turtle_left) {
+                Ok(t) => t,
+                // An extra (e.g. appended) metadata member that is damaged or over the
+                // remaining budget does not hide the ones already read.
+                Err(_) if found => continue,
+                Err(err) => return Err(err),
+            };
+            turtle_left = turtle_left.saturating_sub(text.len() as u64);
             graph.add(turtle::parse(&String::from_utf8_lossy(&text)));
             found = true;
         }

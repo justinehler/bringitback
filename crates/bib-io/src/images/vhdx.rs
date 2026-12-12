@@ -21,10 +21,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::codec::crc32c;
 use super::util::{
     corrupt, le_u16, le_u32, le_u64, read_mapped, read_vec, sub, unsupported, MAX_TABLE_BYTES,
 };
+use crate::checksum::crc32c;
 use crate::{BlockDevice, FileBlockDevice, Result};
 
 const KIB: u64 = 1024;

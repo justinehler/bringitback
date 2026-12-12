@@ -16,6 +16,10 @@
 //!   `.sparseimage`, VirtualBox `.vdi`, AFF4) and [`open_image_auto`].
 //! - [`smart`]: cross-platform SMART health ([`read_smart_health`]), so a failing drive
 //!   can be imaged before it is scanned.
+//! - Shared parsing primitives for every format crate: [`bytes`] (bounds-checked
+//!   endian readers, hex, UTF-16, UUID/GUID text, FNV ids, civil dates), [`checksum`]
+//!   (CRC-32C, CRC-32, CRC-64, xxHash, Adler-32) and [`codec`] (bounded LZFSE, LZVN,
+//!   LZ4, bzip2, Snappy, ADC and zstd decoders).
 //!
 //! Errors are plain [`std::io::Error`]s, so drivers convert them with `?`.
 //! Nothing in this crate ever writes to a source device.
@@ -31,6 +35,9 @@
 )]
 #![warn(missing_docs, missing_debug_implementations)]
 
+pub mod bytes;
+pub mod checksum;
+pub mod codec;
 pub mod descriptor;
 pub mod device;
 pub mod imager;

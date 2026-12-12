@@ -19,6 +19,10 @@
 //! Every data type is `serde`-serializable for the desktop UI and JSON reports.
 //! Conventions shared by all drivers (ids, paths, timestamps, extents) are documented on
 //! [`FsEntry`]; [`conformance`] checks them.
+//!
+//! Shared driver plumbing: [`tree`] turns flat parsed records into conforming entries
+//! (path resolution, orphan placement, incremental streaming) and [`stream`] batches
+//! events, paces incremental flushes and tracks what was sent.
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -37,7 +41,9 @@ pub mod driver;
 pub mod error;
 pub mod extents;
 pub mod registry;
+pub mod stream;
 pub mod time;
+pub mod tree;
 pub mod types;
 
 pub use bib_io::BlockDevice;

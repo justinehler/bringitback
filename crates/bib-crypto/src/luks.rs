@@ -19,8 +19,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use crate::aead::ct_eq;
 use crate::error::{CryptoError, Result};
-use crate::primitives::{af_merge, argon2, pbkdf2, Argon2Kind, HashAlg, KdfBudget};
+use crate::primitives::{
+    af_merge, argon2, kdf_cost_estimate, pbkdf2, Argon2Kind, HashAlg, KdfBudget,
+};
 use crate::sector::{read_sectors, SectorCipher};
 use crate::util::{be16, be32, be64, read_vec, text};
 
@@ -38,6 +41,21 @@ const MAX_JSON: u64 = 4 << 20;
 pub(crate) const MAX_KEYSLOTS: usize = 32;
 /// Most LUKS2 digests considered.
 const MAX_DIGESTS: usize = 32;
+/// Shortest and longest LUKS2 digest accepted (SHA-1 to SHA-512 output).
+const DIGEST_LEN: std::ops::RangeInclusive<usize> = 20..=64;
+/// Offsets where cryptsetup may place the LUKS2 secondary (`SKUL`) header: the
+/// primary's `hdr_size`, which is one of these.
+pub const LUKS2_SECONDARY_OFFSETS: [u64; 9] = [
+    16384,
+    32768,
+    65536,
+    131_072,
+    262_144,
+    524_288,
+    1 << 20,
+    2 << 20,
+    4 << 20,
+];
 
 /// One keyslot as shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,15 +93,20 @@ pub struct LuksHeader {
     pub warnings: Vec<String>,
 }
 
-/// Recognizes a LUKS header and returns its version.
+/// Recognizes a LUKS header and returns its version. A LUKS2 container whose primary
+/// header is unreadable or overwritten is still recognized by its secondary (`SKUL`)
+/// header at one of [`LUKS2_SECONDARY_OFFSETS`].
 pub fn detect(dev: &dyn BlockDevice) -> Option<u16> {
     let mut h = [0u8; 8];
-    dev.read_exact_at(0, &mut h).ok()?;
-    if h.get(..6)? != LUKS_MAGIC {
-        return None;
+    if dev.read_exact_at(0, &mut h).is_ok() && h.get(..6) == Some(LUKS_MAGIC) {
+        let v = be16(&h, 6)?;
+        return matches!(v, 1 | 2).then_some(v);
     }
-    let v = be16(&h, 6)?;
-    matches!(v, 1 | 2).then_some(v)
+    LUKS2_SECONDARY_OFFSETS.iter().find_map(|&off| {
+        let mut h = [0u8; 8];
+        dev.read_exact_at(off, &mut h).ok()?;
+        (h.get(..6) == Some(LUKS2_SECONDARY_MAGIC) && be16(&h, 6) == Some(2)).then_some(2)
+    })
 }
 
 /// Reads the header of the LUKS container on `dev`.
@@ -208,12 +231,18 @@ impl Luks1 {
     fn unlock(&self, dev: Arc<dyn BlockDevice>, pass: &[u8]) -> Result<LuksDevice> {
         let mut last_err = CryptoError::WrongCredentials;
         let mut budget = KdfBudget::default();
-        for s in self.slots.iter().filter(|s| s.active) {
+        // Cheapest slots first: a hostile slot cannot spend the budget of real ones.
+        let mut slots: Vec<&Luks1Slot> = self.slots.iter().filter(|s| s.active).collect();
+        slots.sort_by_key(|s| s.iterations);
+        for s in slots {
             if s.stripes == 0 || s.stripes > MAX_STRIPES {
                 last_err = CryptoError::Corrupt("LUKS1 keyslot stripes".into());
                 continue;
             }
-            budget.pbkdf2(s.iterations)?;
+            if let Err(e) = budget.pbkdf2(s.iterations) {
+                last_err = e;
+                continue;
+            }
             let res = (|| -> Result<Option<Zeroizing<Vec<u8>>>> {
                 let dk = pbkdf2(self.hash, pass, &s.salt, s.iterations, self.key_bytes)?;
                 let mk = decrypt_af(
@@ -227,7 +256,7 @@ impl Luks1 {
                 )?;
                 budget.pbkdf2(self.mk_iter)?;
                 let check = pbkdf2(self.hash, &mk, &self.mk_salt, self.mk_iter, 20)?;
-                Ok((check.as_slice() == self.mk_digest).then_some(mk))
+                Ok(ct_eq(&check, &self.mk_digest).then_some(mk))
             })();
             match res {
                 Ok(Some(mk)) => {
@@ -311,6 +340,24 @@ struct Segment2 {
     iv_tweak: u64,
     encryption: String,
     sector_size: u32,
+}
+
+impl Keyslot2 {
+    /// Estimated derivation cost (see [`kdf_cost_estimate`]).
+    fn cost(&self) -> u64 {
+        match &self.kdf {
+            Kdf::Pbkdf2 { iterations, .. } => kdf_cost_estimate(u64::from(*iterations), 0, 0),
+            Kdf::Argon2 { time, memory, .. } => kdf_cost_estimate(0, *time, *memory),
+        }
+    }
+}
+
+/// The keyslots an unlock tries, in order: priority 0 (ignore) skipped, higher
+/// priority first, then the cheapest key derivation, then the id.
+fn unlock_order(keyslots: &[Keyslot2]) -> Vec<&Keyslot2> {
+    let mut order: Vec<&Keyslot2> = keyslots.iter().filter(|k| k.priority != 0).collect();
+    order.sort_by_key(|k| (std::cmp::Reverse(k.priority), k.cost(), k.id));
+    order
 }
 
 struct Luks2 {
@@ -399,21 +446,11 @@ impl Luks2 {
         let mut secondary = Err(CryptoError::Corrupt("no LUKS2 secondary header".into()));
         let mut offs = vec![];
         if let Ok(b) = read_vec(dev, 0, 16) {
-            if let Some(s) = be64(&b, 8) {
+            if let Some(s) = be64(&b, 8).filter(|_| b.get(..6) == Some(LUKS_MAGIC)) {
                 offs.push(s);
             }
         }
-        offs.extend([
-            16384u64,
-            32768,
-            65536,
-            131_072,
-            262_144,
-            524_288,
-            1 << 20,
-            2 << 20,
-            4 << 20,
-        ]);
+        offs.extend(LUKS2_SECONDARY_OFFSETS);
         offs.dedup();
         for o in offs {
             if let Ok(s) = luks2_header_at(dev, o, true) {
@@ -502,10 +539,13 @@ impl Luks2 {
                         },
                         other => return Err(CryptoError::Unsupported(format!("KDF {other}"))),
                     };
-                    let key_size = num(s.get("key_size")).ok_or_else(|| bad("key_size"))? as usize;
+                    let key_size = num(s.get("key_size")).ok_or_else(|| bad("key_size"))?;
                     let stripes = num(af.get("stripes")).ok_or_else(|| bad("stripes"))?;
-                    if key_size == 0
-                        || key_size > MAX_KEY_BYTES
+                    let area_key_size =
+                        num(area.get("key_size")).ok_or_else(|| bad("area key_size"))?;
+                    let key_ok = |k: u64| (1..=MAX_KEY_BYTES as u64).contains(&k);
+                    if !key_ok(key_size)
+                        || !key_ok(area_key_size)
                         || stripes == 0
                         || stripes > u64::from(MAX_STRIPES)
                     {
@@ -513,16 +553,14 @@ impl Luks2 {
                     }
                     Ok(Keyslot2 {
                         id,
-                        key_size,
+                        key_size: key_size as usize,
                         area_offset: num(area.get("offset")).ok_or_else(|| bad("area offset"))?,
                         area_encryption: area
                             .get("encryption")
                             .and_then(Value::as_str)
                             .ok_or_else(|| bad("area encryption"))?
                             .to_string(),
-                        area_key_size: num(area.get("key_size"))
-                            .ok_or_else(|| bad("area key_size"))?
-                            as usize,
+                        area_key_size: area_key_size as usize,
                         stripes: stripes as usize,
                         af_hash: HashAlg::parse(
                             af.get("hash").and_then(Value::as_str).unwrap_or(""),
@@ -566,21 +604,31 @@ impl Luks2 {
                     obj.len()
                 ));
             }
-            for d in obj.values().take(MAX_DIGESTS) {
+            for (k, d) in obj.iter().take(MAX_DIGESTS) {
                 if d.get("type").and_then(Value::as_str) != Some("pbkdf2") {
                     warnings.push("non-PBKDF2 digest ignored".into());
                     continue;
                 }
-                digests.push(Digest2 {
-                    keyslots: ids(d.get("keyslots")),
-                    segments: ids(d.get("segments")),
-                    hash: HashAlg::parse(d.get("hash").and_then(Value::as_str).unwrap_or(""))?,
-                    iterations: num(d.get("iterations"))
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| bad("digest iterations"))?,
-                    salt: b64(d.get("salt").ok_or_else(|| bad("digest salt"))?)?,
-                    digest: b64(d.get("digest").ok_or_else(|| bad("digest"))?)?,
-                });
+                let parsed = (|| -> Result<Digest2> {
+                    let digest = b64(d.get("digest").ok_or_else(|| bad("digest"))?)?;
+                    if !DIGEST_LEN.contains(&digest.len()) {
+                        return Err(bad("digest length"));
+                    }
+                    Ok(Digest2 {
+                        keyslots: ids(d.get("keyslots")),
+                        segments: ids(d.get("segments")),
+                        hash: HashAlg::parse(d.get("hash").and_then(Value::as_str).unwrap_or(""))?,
+                        iterations: num(d.get("iterations"))
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| bad("digest iterations"))?,
+                        salt: b64(d.get("salt").ok_or_else(|| bad("digest salt"))?)?,
+                        digest,
+                    })
+                })();
+                match parsed {
+                    Ok(x) => digests.push(x),
+                    Err(e) => warnings.push(format!("digest {k} ignored: {e}")),
+                }
             }
         }
 
@@ -651,13 +699,16 @@ impl Luks2 {
     fn unlock(&self, dev: Arc<dyn BlockDevice>, pass: &[u8]) -> Result<LuksDevice> {
         let mut last_err = CryptoError::WrongCredentials;
         let mut budget = KdfBudget::default();
-        for ks in &self.keyslots {
-            if ks.priority == 0 {
+        // Preferred slots first, then the cheapest: a few hostile expensive slots
+        // cannot spend the budget legitimate ones need. Over-limit slots are skipped.
+        for ks in unlock_order(&self.keyslots) {
+            let charged = match &ks.kdf {
+                Kdf::Pbkdf2 { iterations, .. } => budget.pbkdf2(*iterations),
+                Kdf::Argon2 { time, memory, .. } => budget.argon2(*time, *memory),
+            };
+            if let Err(e) = charged {
+                last_err = e;
                 continue;
-            }
-            match &ks.kdf {
-                Kdf::Pbkdf2 { iterations, .. } => budget.pbkdf2(*iterations)?,
-                Kdf::Argon2 { time, memory, .. } => budget.argon2(*time, *memory)?,
             }
             let res = (|| -> Result<Option<Zeroizing<Vec<u8>>>> {
                 let dk = match &ks.kdf {
@@ -686,7 +737,7 @@ impl Luks2 {
                 for d in self.digests.iter().filter(|d| d.keyslots.contains(&ks.id)) {
                     budget.pbkdf2(d.iterations)?;
                     let c = pbkdf2(d.hash, &mk, &d.salt, d.iterations, d.digest.len())?;
-                    if c.as_slice() == d.digest.as_slice() {
+                    if ct_eq(&c, &d.digest) {
                         if !d.segments.is_empty() && !d.segments.contains(&self.segment.id) {
                             return Err(CryptoError::Unsupported(
                                 "keyslot does not unlock the data segment".into(),
@@ -795,5 +846,50 @@ impl BlockDevice for LuksDevice {
     }
     fn block_size(&self) -> u32 {
         self.sector_size as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(id: u32, priority: i64, kdf: Kdf) -> Keyslot2 {
+        Keyslot2 {
+            id,
+            key_size: 64,
+            area_offset: 0,
+            area_encryption: "aes-xts-plain64".into(),
+            area_key_size: 64,
+            stripes: 4000,
+            af_hash: HashAlg::Sha256,
+            kdf,
+            priority,
+        }
+    }
+
+    #[test]
+    fn cheap_preferred_slots_are_tried_first() {
+        let argon = |time, memory| Kdf::Argon2 {
+            kind: Argon2Kind::Id,
+            time,
+            memory,
+            cpus: 4,
+            salt: Vec::new(),
+        };
+        let pbkdf = |iterations| Kdf::Pbkdf2 {
+            hash: HashAlg::Sha256,
+            iterations,
+            salt: Vec::new(),
+        };
+        let slots = vec![
+            slot(0, 1, argon(32, 1 << 20)),
+            slot(1, 1, pbkdf(2_000_000)),
+            slot(2, 1, argon(4, 1 << 20)),
+            slot(3, 0, pbkdf(1000)),
+            slot(4, 2, argon(10, 1 << 20)),
+            slot(5, 1, pbkdf(2_000_000)),
+        ];
+        let ids: Vec<u32> = unlock_order(&slots).iter().map(|k| k.id).collect();
+        assert_eq!(ids, vec![4, 1, 5, 2, 0]);
     }
 }

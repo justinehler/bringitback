@@ -12,7 +12,7 @@ const STREAM_ID: &[u8; 10] = b"\xff\x06\x00\x00sNaPpY";
 
 /// Decodes `src`, which is either a raw Snappy block or a framed Snappy stream, into at
 /// most `max_len` bytes.
-pub(crate) fn decode(src: &[u8], max_len: usize) -> Result<Vec<u8>> {
+pub fn decode(src: &[u8], max_len: usize) -> Result<Vec<u8>> {
     if src.starts_with(STREAM_ID) {
         decode_framed(src, max_len)
     } else {
@@ -36,7 +36,7 @@ fn varint(src: &[u8], i: &mut usize) -> Result<u64> {
 }
 
 /// Decodes one raw Snappy block into at most `max_len` bytes.
-pub(crate) fn decode_block(src: &[u8], max_len: usize) -> Result<Vec<u8>> {
+pub fn decode_block(src: &[u8], max_len: usize) -> Result<Vec<u8>> {
     let mut i = 0usize;
     let declared = varint(src, &mut i)?;
     let declared = usize::try_from(declared)

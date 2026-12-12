@@ -26,11 +26,11 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::codec;
 use super::util::{
     add, be_u32, be_u64, corrupt, mul, read_head, read_vec, sub, unsupported, Lru, MAX_TABLE_BYTES,
     MAX_UNIT_BYTES,
 };
+use crate::codec;
 use crate::{BlockDevice, FileBlockDevice, Result};
 
 const SECTOR: u64 = 512;
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn bzip2_chunks() {
-        let data = crate::images::codec::bzip2::tests::sample_input();
+        let data = crate::codec::bzip2::tests::sample_input();
         let sectors = (data.len() / 512) as u64;
         let img = testgen::dmg(&data, sectors, &[DmgPart::Bzip2], sectors);
         let dev = DmgBlockDevice::new(mem(img)).unwrap();

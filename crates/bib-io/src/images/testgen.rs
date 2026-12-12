@@ -600,17 +600,17 @@ pub(crate) fn dmg(data: &[u8], spc: u64, parts: &[DmgPart], covered: u64) -> Vec
                 0x8000_0005,
                 miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6),
             ),
-            DmgPart::Adc => (0x8000_0004, crate::images::codec::adc::encode(bytes)),
+            DmgPart::Adc => (0x8000_0004, crate::codec::adc::encode(bytes)),
             DmgPart::Lzfse => {
                 let mut out = Vec::new();
                 lzfse_rust::encode_bytes(bytes, &mut out).unwrap();
                 (0x8000_0007, out)
             }
             DmgPart::Bzip2 => {
-                assert!(bytes == crate::images::codec::bzip2::tests::sample_input());
+                assert!(bytes == crate::codec::bzip2::tests::sample_input());
                 (
                     0x8000_0006,
-                    include_bytes!("codec/testdata/sample.bz2").to_vec(),
+                    include_bytes!("../codec/testdata/sample.bz2").to_vec(),
                 )
             }
         };
@@ -638,7 +638,7 @@ pub(crate) fn dmg(data: &[u8], spc: u64, parts: &[DmgPart], covered: u64) -> Vec
         put_be32(&mut m, 32, 2056); // buffers needed, as hdiutil writes
         put_be32(&mut m, 36, 0xFFFF_FFFE);
         // CRC-32 of the partition's decompressed bytes.
-        let crc = crate::images::codec::crc32(
+        let crc = crate::checksum::crc32_ieee(
             &effective[first as usize * 512..(first + count) as usize * 512],
         );
         put_be32(&mut m, 64, 2);
@@ -697,10 +697,10 @@ pub(crate) fn dmg(data: &[u8], spc: u64, parts: &[DmgPart], covered: u64) -> Vec
     // Data fork and master checksums (CRC-32): Apple's tools refuse images without them.
     put_be32(&mut k, 80, 2);
     put_be32(&mut k, 84, 32);
-    put_be32(&mut k, 88, crate::images::codec::crc32(&fork));
+    put_be32(&mut k, 88, crate::checksum::crc32_ieee(&fork));
     put_be32(&mut k, 352, 2);
     put_be32(&mut k, 356, 32);
-    put_be32(&mut k, 360, crate::images::codec::crc32(&part_crcs));
+    put_be32(&mut k, 360, crate::checksum::crc32_ieee(&part_crcs));
     put_be64(&mut k, 216, xml_at);
     put_be64(&mut k, 224, xml.len() as u64);
     put_be32(&mut k, 488, 2); // image variant, as hdiutil writes
@@ -1087,7 +1087,7 @@ pub(crate) fn zip(members: &[ZipMember], comment: &[u8], zip64: bool) -> Vec<u8>
         } else {
             m.data.clone()
         };
-        let crc = super::codec::crc32(&m.data);
+        let crc = crate::checksum::crc32_ieee(&m.data);
         let method: u16 = if m.deflate { 8 } else { 0 };
         let local_off = out.len() as u64;
         let mut local = vec![0u8; 30];

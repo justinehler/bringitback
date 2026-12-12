@@ -19,6 +19,17 @@
 //! cache), decompresses chunks through a second LRU cache, and exposes the acquired
 //! media as a read-only [`BlockDevice`]. EWF2 (`.Ex01`) and logical evidence (`.L01`)
 //! files are rejected as unsupported.
+//!
+//! Damage is handled the way `libewf` does:
+//!
+//! * a `table` whose header or entry Adler-32 does not verify is replaced by its
+//!   `table2` backup when that one verifies;
+//! * EnCase 6.7+ segments larger than 2 GiB overflow the 31-bit offsets: once an entry's
+//!   masked offset drops below its predecessor's, the following entries are read as raw
+//!   32-bit offsets (and compression is inferred from the stored size);
+//! * a truncated segment or a broken section chain still opens (**degraded**): chunks
+//!   whose table was lost fail with an [`io::Error`] when read, instead of the whole
+//!   image failing to open. [`E01BlockDevice::warnings`] lists what was damaged.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,16 +58,7 @@ const COMPRESSED: u32 = 1 << 31;
 
 /// Adler-32 checksum, as used by EWF descriptors, tables and stored chunks.
 pub(crate) fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for chunk in data.chunks(5552) {
-        for &x in chunk {
-            a += u32::from(x);
-            b += a;
-        }
-        a %= 65_521;
-        b %= 65_521;
-    }
-    (b << 16) | a
+    crate::checksum::adler32(data)
 }
 
 /// Media geometry and acquisition metadata of an E01 image.
@@ -80,14 +82,43 @@ pub struct E01Info {
     pub sha1: Option<[u8; 20]>,
 }
 
+/// Where one copy (`table` or `table2`) of a chunk table's entries lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TableCopy {
+    entries_at: u64,
+    base: u64,
+    /// The section has room for the 4-byte Adler-32 of the entries.
+    has_footer: bool,
+    /// The 24-byte table header's Adler-32 verified.
+    header_ok: bool,
+}
+
 /// One chunk table: `count` chunks starting at `first_chunk`.
 #[derive(Debug, Clone, Copy)]
 struct Table {
     first_chunk: u64,
     count: u64,
     segment: usize,
-    entries_at: u64,
-    base: u64,
+    primary: TableCopy,
+    backup: Option<TableCopy>,
+}
+
+/// How a chunk is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    /// Raw, followed by an Adler-32.
+    Raw,
+    /// zlib-compressed.
+    Compressed,
+    /// Unknown (an overflowed 32-bit offset): decided from the stored size.
+    Unknown,
+}
+
+/// A decoded table entry: the chunk's absolute offset in its segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkLoc {
+    offset: u64,
+    storage: Storage,
 }
 
 /// One segment file: its device and the byte ranges of its sections.
@@ -105,8 +136,9 @@ pub struct E01BlockDevice {
     size: u64,
     chunk_size: u64,
     tables: Vec<Table>,
-    table_cache: Lru<Vec<u32>>,
+    table_cache: Lru<Vec<ChunkLoc>>,
     chunk_cache: Lru<Vec<u8>>,
+    warnings: Vec<String>,
 }
 
 impl std::fmt::Debug for E01BlockDevice {
@@ -125,8 +157,13 @@ impl std::fmt::Debug for E01BlockDevice {
 struct SegmentScan {
     number: u16,
     sections: Vec<(u64, u64)>,
-    /// `(chunk count, entries offset, base offset)` of each `table` section.
-    tables: Vec<(u64, u64, u64)>,
+    /// `(chunk count, primary copy, table2 copy)` of each chunk table; `None` count
+    /// for a table that could not be parsed (indexing stops there).
+    tables: Vec<(Option<u64>, TableCopy, Option<TableCopy>)>,
+    /// The previous section was a `table` (a following `table2` is its backup).
+    last_table: Option<usize>,
+    /// Why the section chain could not be followed to its end, if it could not.
+    damage: Option<String>,
     volume: Option<E01Info>,
     header_text: Option<String>,
     md5: Option<[u8; 16]>,
@@ -169,6 +206,28 @@ fn parse_volume(data: &[u8]) -> Result<E01Info> {
     })
 }
 
+/// Parses a `table` / `table2` section header: `(count, copy)`; `count` is `None` when
+/// the header is unusable (bad checksum and implausible count).
+fn parse_table(
+    dev: &dyn BlockDevice,
+    data_at: u64,
+    data_len: u64,
+) -> Result<(Option<u64>, TableCopy)> {
+    let th = read_vec(dev, data_at, 24.min(data_len), 24, "EWF table header")?;
+    let count = u64::from(le_u32(&th, 0)?);
+    let base = le_u64(&th, 8)?;
+    let header_ok = le_u32(&th, 20)? == adler32(sub(&th, 0, 20)?);
+    let entries_len = mul(count, 4)?;
+    let fits = count <= MAX_TABLE_ENTRIES && add(24, entries_len)? <= data_len;
+    let copy = TableCopy {
+        entries_at: data_at + 24,
+        base,
+        has_footer: add(28, entries_len)? <= data_len,
+        header_ok,
+    };
+    Ok((fits.then_some(count), copy))
+}
+
 fn section_type(desc: &[u8]) -> Result<String> {
     let raw = sub(desc, 0, 16)?;
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -192,93 +251,123 @@ fn scan_segment(dev: &dyn BlockDevice) -> Result<SegmentScan> {
     let len = dev.len();
     let mut pos = FILE_HEADER;
     for _ in 0..MAX_SECTIONS {
-        if add(pos, DESCRIPTOR)? > len {
-            return Err(corrupt(format!(
-                "EWF segment {} ends inside a section descriptor at {pos} (truncated?)",
-                scan.number
-            )));
-        }
-        let desc = read_vec(dev, pos, DESCRIPTOR, DESCRIPTOR, "EWF section descriptor")?;
-        if le_u32(&desc, 72)? != adler32(sub(&desc, 0, 72)?) {
-            return Err(corrupt(format!(
-                "EWF section descriptor checksum mismatch at offset {pos}"
-            )));
-        }
-        let typ = section_type(&desc)?;
-        let next = le_u64(&desc, 16)?;
-        let size = le_u64(&desc, 24)?;
-        let data_at = pos + DESCRIPTOR;
-        let end = if size >= DESCRIPTOR {
-            add(pos, size)?
-        } else {
-            data_at
-        };
-        if end > len {
-            return Err(corrupt(format!(
-                "EWF `{typ}` section at {pos} runs past the end of segment {}",
-                scan.number
-            )));
-        }
-        scan.sections.push((pos, end));
-        let data_len = end - data_at;
-        match typ.as_str() {
-            "volume" | "disk" | "data" if scan.volume.is_none() => {
-                let data = read_vec(dev, data_at, data_len, 4096, "EWF volume section")?;
-                scan.volume = Some(parse_volume(&data)?);
-            }
-            "header" if scan.header_text.is_none() => {
-                let raw = read_vec(dev, data_at, data_len, MAX_TABLE_BYTES, "EWF header")?;
-                if let Ok(text) =
-                    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, MAX_HEADER_TEXT)
-                {
-                    scan.header_text = Some(String::from_utf8_lossy(&text).into_owned());
-                }
-            }
-            "hash" | "digest" => {
-                let data = read_vec(dev, data_at, data_len.min(36), 36, "EWF hash")?;
-                if let Ok(md5) = sub(&data, 0, 16) {
-                    let mut a = [0u8; 16];
-                    a.copy_from_slice(md5);
-                    if a != [0; 16] {
-                        scan.md5 = Some(a);
-                    }
-                }
-                if typ == "digest" {
-                    if let Ok(sha1) = sub(&data, 16, 20) {
-                        let mut a = [0u8; 20];
-                        a.copy_from_slice(sha1);
-                        if a != [0; 20] {
-                            scan.sha1 = Some(a);
-                        }
-                    }
-                }
-            }
-            "table" => {
-                let th = read_vec(dev, data_at, 24, 24, "EWF table header")?;
-                let count = u64::from(le_u32(&th, 0)?);
-                let base = le_u64(&th, 8)?;
-                if count > MAX_TABLE_ENTRIES || add(24, mul(count, 4)?)? > data_len {
-                    return Err(corrupt(format!(
-                        "EWF table at {pos} claims {count} entries in a {data_len}-byte section"
-                    )));
-                }
-                scan.tables.push((count, data_at + 24, base));
-            }
-            "next" | "done" => return Ok(scan),
-            _ => {}
-        }
-        if next <= pos || next > len {
-            // Some writers end the last segment without a `done` section.
-            if next == len || (next <= pos && end == len) {
+        match scan_section(dev, &mut scan, pos, len) {
+            Ok(Some(next)) => pos = next,
+            Ok(None) => return Ok(scan),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => return Err(e),
+            Err(e) => {
+                // A damaged or truncated chain: keep what was found so far.
+                scan.damage = Some(format!("EWF segment {}: {e}", scan.number));
                 return Ok(scan);
             }
-            return Err(corrupt(format!(
-                "EWF section chain broken at offset {pos} (next {next})"
-            )));
         }
-        pos = next;
     }
-    Err(corrupt("too many EWF sections"))
+    scan.damage = Some(format!("EWF segment {}: too many sections", scan.number));
+    Ok(scan)
+}
+
+/// Reads the section at `pos`. Returns the next section's offset, or `None` at the end
+/// of the segment.
+fn scan_section(
+    dev: &dyn BlockDevice,
+    scan: &mut SegmentScan,
+    pos: u64,
+    len: u64,
+) -> Result<Option<u64>> {
+    if add(pos, DESCRIPTOR)? > len {
+        return Err(corrupt(format!(
+            "ends inside a section descriptor at {pos} (truncated?)"
+        )));
+    }
+    let desc = read_vec(dev, pos, DESCRIPTOR, DESCRIPTOR, "EWF section descriptor")?;
+    if le_u32(&desc, 72)? != adler32(sub(&desc, 0, 72)?) {
+        return Err(corrupt(format!(
+            "section descriptor checksum mismatch at offset {pos}"
+        )));
+    }
+    let typ = section_type(&desc)?;
+    let next = le_u64(&desc, 16)?;
+    let size = le_u64(&desc, 24)?;
+    let data_at = pos + DESCRIPTOR;
+    let end = if size >= DESCRIPTOR {
+        add(pos, size)?
+    } else {
+        data_at
+    };
+    if end > len {
+        return Err(corrupt(format!(
+            "`{typ}` section at {pos} runs past the end of the segment (truncated?)"
+        )));
+    }
+    scan.sections.push((pos, end));
+    let data_len = end - data_at;
+    let mut last_table = None;
+    match typ.as_str() {
+        "volume" | "disk" | "data" if scan.volume.is_none() => {
+            let data = read_vec(dev, data_at, data_len, 4096, "EWF volume section")?;
+            scan.volume = Some(parse_volume(&data)?);
+        }
+        "header" if scan.header_text.is_none() => {
+            let raw = read_vec(dev, data_at, data_len, MAX_TABLE_BYTES, "EWF header")?;
+            if let Ok(text) =
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, MAX_HEADER_TEXT)
+            {
+                scan.header_text = Some(String::from_utf8_lossy(&text).into_owned());
+            }
+        }
+        "hash" | "digest" => {
+            let data = read_vec(dev, data_at, data_len.min(36), 36, "EWF hash")?;
+            if let Ok(md5) = sub(&data, 0, 16) {
+                let mut a = [0u8; 16];
+                a.copy_from_slice(md5);
+                if a != [0; 16] {
+                    scan.md5 = Some(a);
+                }
+            }
+            if typ == "digest" {
+                if let Ok(sha1) = sub(&data, 16, 20) {
+                    let mut a = [0u8; 20];
+                    a.copy_from_slice(sha1);
+                    if a != [0; 20] {
+                        scan.sha1 = Some(a);
+                    }
+                }
+            }
+        }
+        "table" => {
+            let (count, copy) = parse_table(dev, data_at, data_len)?;
+            last_table = Some(scan.tables.len());
+            scan.tables.push((count, copy, None));
+        }
+        "table2" => {
+            let (count, copy) = parse_table(dev, data_at, data_len)?;
+            match scan.last_table.and_then(|i| scan.tables.get_mut(i)) {
+                Some(t) => {
+                    // The backup's count stands in for a primary whose header is bad.
+                    let primary_good = t.0.is_some() && t.1.header_ok;
+                    if !primary_good && count.is_some() && (copy.header_ok || t.0.is_none()) {
+                        t.0 = count;
+                    }
+                    t.2 = Some(copy);
+                }
+                // A `table2` with no `table` before it (the primary was lost).
+                None => scan.tables.push((count, copy, None)),
+            }
+        }
+        "next" | "done" => return Ok(None),
+        _ => {}
+    }
+    scan.last_table = last_table;
+    if next <= pos || next > len {
+        // Some writers end the last segment without a `done` section.
+        if next == len || (next <= pos && end == len) {
+            return Ok(None);
+        }
+        return Err(corrupt(format!(
+            "section chain broken at offset {pos} (next {next})"
+        )));
+    }
+    Ok(Some(next))
 }
 
 /// The file name of segment `n` (1-based) next to `first`: `.E01`..`.E99`, then
@@ -361,6 +450,36 @@ pub(crate) fn discover_segments(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Decodes raw 32-bit table entries into absolute chunk offsets (libewf semantics):
+/// the low 31 bits are an offset relative to `base` and the top bit marks compression,
+/// until an entry's masked offset drops below its predecessor's while its raw value
+/// does not. That is EnCase 6.7's >2 GiB segment overflow: from there on entries are
+/// raw 32-bit offsets and compression is inferred from the stored size.
+fn decode_entries(raw: &[u8], base: u64) -> Vec<ChunkLoc> {
+    let mut out = Vec::with_capacity(raw.len() / 4);
+    let mut overflow = false;
+    let mut prev = 0u64;
+    for (i, e) in super::util::le_u32_table(raw).into_iter().enumerate() {
+        let masked = u64::from(e & !COMPRESSED);
+        if !overflow && i > 0 && masked < prev && u64::from(e) >= prev {
+            overflow = true;
+        }
+        let (rel, storage) = if overflow {
+            (u64::from(e), Storage::Unknown)
+        } else if e & COMPRESSED != 0 {
+            (masked, Storage::Compressed)
+        } else {
+            (masked, Storage::Raw)
+        };
+        prev = rel;
+        out.push(ChunkLoc {
+            offset: base.saturating_add(rel),
+            storage,
+        });
+    }
+    out
+}
+
 impl E01BlockDevice {
     /// Opens an E01 image from any of its segment files; the other segments (`.E02`,
     /// `.E03`, ...) are found next to it.
@@ -425,9 +544,34 @@ impl E01BlockDevice {
 
         let mut tables = Vec::new();
         let mut segments = Vec::with_capacity(scanned.len());
+        let mut warnings = Vec::new();
         let mut next_chunk = 0u64;
+        // Once a table's chunk count is lost, later chunk numbers are unknown: indexing
+        // stops there and the remaining chunks read as errors.
+        let mut index_broken = false;
         for (i, (scan, dev)) in scanned.into_iter().enumerate() {
-            for &(count, entries_at, base) in &scan.tables {
+            if let Some(d) = &scan.damage {
+                warnings.push(d.clone());
+            }
+            for &(count, primary, backup) in &scan.tables {
+                if index_broken {
+                    break;
+                }
+                let Some(count) = count else {
+                    warnings.push(format!(
+                        "EWF segment {}: unreadable chunk table; chunks from {next_chunk} on \
+                         are unavailable",
+                        scan.number
+                    ));
+                    index_broken = true;
+                    break;
+                };
+                if !primary.header_ok && backup.is_none_or(|b| !b.header_ok) {
+                    warnings.push(format!(
+                        "EWF segment {}: chunk table header checksum mismatch (used anyway)",
+                        scan.number
+                    ));
+                }
                 if count == 0 {
                     continue;
                 }
@@ -435,10 +579,14 @@ impl E01BlockDevice {
                     first_chunk: next_chunk,
                     count,
                     segment: i,
-                    entries_at,
-                    base,
+                    primary,
+                    backup,
                 });
                 next_chunk = add(next_chunk, count)?;
+            }
+            if scan.damage.is_some() && scan.tables.is_empty() && !index_broken {
+                // A truncated segment without its tables: nothing after it can be placed.
+                index_broken = true;
             }
             let mut sections = scan.sections;
             sections.sort_unstable();
@@ -446,10 +594,15 @@ impl E01BlockDevice {
         }
         let needed = size.div_ceil(chunk_size);
         if next_chunk < needed {
-            return Err(corrupt(format!(
+            warnings.push(format!(
                 "EWF tables index {next_chunk} chunks but the media needs {needed} \
-                 (missing or truncated segment files?)"
-            )));
+                 (missing or truncated segment files?): the rest reads as errors"
+            ));
+        }
+        if tables.is_empty() && needed > 0 {
+            return Err(corrupt(
+                "EWF image without any readable chunk table (truncated or damaged)",
+            ));
         }
         Ok(Self {
             segments,
@@ -460,6 +613,7 @@ impl E01BlockDevice {
             tables,
             table_cache: Lru::new(8),
             chunk_cache: Lru::new(64),
+            warnings,
         })
     }
 
@@ -483,20 +637,73 @@ impl E01BlockDevice {
         &self.paths
     }
 
-    fn table_entries(&self, t: usize, table: &Table) -> Result<Arc<Vec<u32>>> {
+    /// Damage found while opening (truncated segments, unreadable or unverified
+    /// chunk tables). Empty for a healthy image.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Number of chunks the chunk tables index (less than the media needs when the
+    /// image was opened degraded).
+    pub fn indexed_chunks(&self) -> u64 {
+        self.tables
+            .last()
+            .map_or(0, |t| t.first_chunk.saturating_add(t.count))
+    }
+
+    fn table_entries(&self, t: usize, table: &Table) -> Result<Arc<Vec<ChunkLoc>>> {
         self.table_cache.get_or_load(t as u64, || {
             let seg = self
                 .segments
                 .get(table.segment)
                 .ok_or_else(|| corrupt("EWF table segment out of range"))?;
-            let raw = read_vec(
-                seg.dev.as_ref(),
-                table.entries_at,
-                mul(table.count, 4)?,
-                MAX_TABLE_BYTES,
-                "EWF table entries",
-            )?;
-            Ok(super::util::le_u32_table(&raw))
+            // Prefer the copy whose header verified; take the first copy whose entry
+            // checksum verifies, else the preferred one as-is.
+            let mut copies = vec![table.primary];
+            if let Some(b) = table.backup {
+                if b.header_ok && !table.primary.header_ok {
+                    copies.insert(0, b);
+                } else {
+                    copies.push(b);
+                }
+            }
+            let entries_len = mul(table.count, 4)?;
+            let mut fallback: Option<(Vec<u8>, u64)> = None;
+            let mut last_err = None;
+            for copy in copies {
+                let want = if copy.has_footer {
+                    entries_len + 4
+                } else {
+                    entries_len
+                };
+                let raw = match read_vec(
+                    seg.dev.as_ref(),
+                    copy.entries_at,
+                    want,
+                    MAX_TABLE_BYTES + 4,
+                    "EWF table entries",
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                let entries = sub(&raw, 0, entries_len as usize)?.to_vec();
+                let verified =
+                    !copy.has_footer || le_u32(&raw, entries_len as usize)? == adler32(&entries);
+                if verified {
+                    return Ok(decode_entries(&entries, copy.base));
+                }
+                if fallback.is_none() {
+                    fallback = Some((entries, copy.base));
+                }
+            }
+            match fallback {
+                // Neither copy verifies: use the preferred one as-is (like libewf).
+                Some((entries, base)) => Ok(decode_entries(&entries, base)),
+                None => Err(last_err.unwrap_or_else(|| corrupt("EWF table unreadable"))),
+            }
         })
     }
 
@@ -521,7 +728,7 @@ impl E01BlockDevice {
             return Err(corrupt(format!("EWF chunk {index} is not in any table")));
         }
         let entries = self.table_entries(t, &table)?;
-        let entry = |k: u64| -> Result<u32> {
+        let entry = |k: u64| -> Result<ChunkLoc> {
             usize::try_from(k)
                 .ok()
                 .and_then(|k| entries.get(k).copied())
@@ -532,11 +739,11 @@ impl E01BlockDevice {
             .segments
             .get(table.segment)
             .ok_or_else(|| corrupt("EWF segment out of range"))?;
-        let start = add(table.base, u64::from(e & !COMPRESSED))?;
+        let start = e.offset;
         // The stored chunk ends where the next one starts, or at the end of the section
         // that holds it.
         let end = if i + 1 < table.count {
-            add(table.base, u64::from(entry(i + 1)? & !COMPRESSED))?
+            entry(i + 1)?.offset
         } else {
             let k = seg.sections.partition_point(|(s, _)| *s <= start);
             match k.checked_sub(1).and_then(|k| seg.sections.get(k)) {
@@ -551,7 +758,14 @@ impl E01BlockDevice {
             .chunk_size
             .min(self.size.saturating_sub(mul(index, self.chunk_size)?));
         let stored = end - start;
-        if e & COMPRESSED != 0 {
+        let compressed = match e.storage {
+            Storage::Compressed => true,
+            Storage::Raw => false,
+            // Raw chunks are stored with a 4-byte Adler-32 (or, for the last chunk,
+            // possibly without one); anything else is compressed.
+            Storage::Unknown => stored != want + 4 && stored != want,
+        };
+        if compressed {
             let raw = read_vec(
                 seg.dev.as_ref(),
                 start,
@@ -691,9 +905,22 @@ mod tests {
         devs.reverse();
         assert_reads_match(&E01BlockDevice::from_segments(devs).unwrap(), &data);
 
-        // A missing middle segment is a clean error.
+        // A missing middle segment: the segments before the gap open degraded (their
+        // chunks read correctly, the rest fail cleanly); a gap among explicitly given
+        // segments is an error, since later chunk numbers cannot be placed.
         std::fs::remove_file(dir.join("evidence.E02")).unwrap();
-        let err = E01BlockDevice::open(dir.join("evidence.E01")).unwrap_err();
+        let dev = E01BlockDevice::open(dir.join("evidence.E01")).unwrap();
+        assert_eq!(dev.segment_count(), 1);
+        assert!(!dev.warnings().is_empty());
+        let mut buf = vec![0u8; 4096];
+        dev.read_exact_at(0, &mut buf).unwrap();
+        assert_eq!(buf, data[..4096]);
+        let err = dev
+            .read_exact_at(data.len() as u64 - 4096, &mut buf)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let gap = vec![mem(segs[0].clone()), mem(segs[2].clone())];
+        let err = E01BlockDevice::from_segments(gap).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -718,7 +945,21 @@ mod tests {
         let mut bad_desc = seg.clone();
         bad_desc[13 + 20] ^= 1;
         assert!(E01BlockDevice::new(mem(bad_desc)).is_err());
-        assert!(E01BlockDevice::new(mem(seg[..seg.len() / 2].to_vec())).is_err());
+        // A truncated segment opens degraded (or not at all), never with wrong data:
+        // every chunk that reads matches, the lost ones fail.
+        if let Ok(dev) = E01BlockDevice::new(mem(seg[..seg.len() / 2].to_vec())) {
+            assert!(!dev.warnings().is_empty());
+            let cs = dev.chunk_size() as usize;
+            let mut buf = vec![0u8; cs];
+            let mut failed = 0;
+            for (k, chunk) in data.chunks(cs).enumerate() {
+                match dev.read_exact_at((k * cs) as u64, &mut buf[..chunk.len()]) {
+                    Ok(()) => assert_eq!(&buf[..chunk.len()], chunk, "chunk {k}"),
+                    Err(_) => failed += 1,
+                }
+            }
+            assert!(failed > 0);
+        }
         assert!(E01BlockDevice::new(mem(seg[..10].to_vec())).is_err());
 
         // Random damage: opening or reading may fail, but never panics.
@@ -741,6 +982,128 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Offsets of the section descriptors named `typ` in a segment.
+    fn sections_named(seg: &[u8], typ: &str) -> Vec<usize> {
+        let mut name = [0u8; 16];
+        name[..typ.len()].copy_from_slice(typ.as_bytes());
+        seg.windows(16)
+            .enumerate()
+            .filter(|(i, w)| {
+                *w == name && adler32(&seg[*i..*i + 72]) == le_u32(seg, *i + 72).unwrap()
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[test]
+    fn damaged_primary_tables_fall_back_to_table2() {
+        let data = pattern(512 << 10);
+        let seg = testgen::e01(&data, 16, usize::MAX).remove(0);
+        let tables = sections_named(&seg, "table");
+        assert_eq!(tables.len(), 2);
+        // Damaged entries (entry checksum mismatch) in the first table.
+        let mut bad_entries = seg.clone();
+        let at = tables[0] + 76 + 24;
+        bad_entries[at] ^= 0x55;
+        bad_entries[at + 1] ^= 0x55;
+        let dev = E01BlockDevice::new(mem(bad_entries)).unwrap();
+        assert_reads_match(&dev, &data);
+        // Damaged header (bad count, header checksum mismatch) in the second table.
+        let mut bad_header = seg.clone();
+        let at = tables[1] + 76;
+        bad_header[at..at + 4].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+        let dev = E01BlockDevice::new(mem(bad_header)).unwrap();
+        assert_reads_match(&dev, &data);
+        // Both copies of a table lost: the image still opens; earlier chunks read,
+        // later ones fail cleanly.
+        let mut both = seg.clone();
+        for t in sections_named(&seg, "table2")
+            .into_iter()
+            .chain([tables[1]])
+        {
+            both[t + 76..t + 80].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+        }
+        let dev = E01BlockDevice::new(mem(both)).unwrap();
+        assert!(!dev.warnings().is_empty());
+        assert!(dev.indexed_chunks() > 0);
+        let cs = dev.chunk_size() as usize;
+        let mut buf = vec![0u8; cs];
+        dev.read_exact_at(0, &mut buf).unwrap();
+        assert_eq!(buf, data[..cs]);
+        assert!(dev
+            .read_exact_at(data.len() as u64 - 512, &mut buf[..512])
+            .is_err());
+    }
+
+    #[test]
+    fn missing_trailing_segments_open_degraded() {
+        let data = pattern(3 << 20);
+        let segs = testgen::e01(&data, 64, 20);
+        assert!(segs.len() >= 3);
+        let dev = E01BlockDevice::from_segments(vec![mem(segs[0].clone())]).unwrap();
+        assert!(!dev.warnings().is_empty());
+        let indexed = dev.indexed_chunks() as usize * dev.chunk_size() as usize;
+        assert!(indexed > 0 && indexed < data.len());
+        let mut head = vec![0u8; indexed];
+        dev.read_exact_at(0, &mut head).unwrap();
+        assert_eq!(head, data[..indexed]);
+        let mut tail = vec![0u8; 512];
+        assert!(dev.read_exact_at(indexed as u64, &mut tail).is_err());
+    }
+
+    #[test]
+    fn overflowed_offsets_switch_to_raw_32_bit() {
+        let c = COMPRESSED;
+        // Two compressed chunks below 2 GiB, then EnCase 6.7 overflow: offsets past
+        // 2^31 are stored raw (top bit set, but not meaning "compressed").
+        let entries = [0x7FFF_0000 | c, 0x7FFF_8000 | c, 0x8000_1000, 0x8000_9000];
+        let raw: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
+        let locs = decode_entries(&raw, 100);
+        assert_eq!(
+            locs[0],
+            ChunkLoc {
+                offset: 100 + 0x7FFF_0000,
+                storage: Storage::Compressed
+            }
+        );
+        assert_eq!(locs[1].offset, 100 + 0x7FFF_8000);
+        assert_eq!(
+            locs[2],
+            ChunkLoc {
+                offset: 100 + 0x8000_1000,
+                storage: Storage::Unknown
+            }
+        );
+        assert_eq!(
+            locs[3],
+            ChunkLoc {
+                offset: 100 + 0x8000_9000,
+                storage: Storage::Unknown
+            }
+        );
+        // An ordinary table (top bit = compression) is not mistaken for an overflow,
+        // and neither is a damaged entry that goes backwards in raw value too.
+        let normal = [0x1000 | c, 0x2000, 0x3000 | c, 0x10, 0x4000];
+        let raw: Vec<u8> = normal.iter().flat_map(|e| e.to_le_bytes()).collect();
+        let locs = decode_entries(&raw, 0);
+        assert_eq!(locs[0].storage, Storage::Compressed);
+        assert_eq!(locs[1].storage, Storage::Raw);
+        assert_eq!(
+            locs[3],
+            ChunkLoc {
+                offset: 0x10,
+                storage: Storage::Raw
+            }
+        );
+        assert_eq!(
+            locs[4],
+            ChunkLoc {
+                offset: 0x4000,
+                storage: Storage::Raw
+            }
+        );
     }
 
     // ------------------------------------------------------------ libewf interop --

@@ -6,7 +6,8 @@
 //! transform and the final run-length expansion. Block and stream CRCs are verified.
 //! Deprecated "randomised" blocks (never produced by bzip2 ≥ 0.9.5) are rejected.
 
-use super::{CorruptExt, Crc32Msb, Error, Result};
+use super::{CorruptExt, Error, Result};
+use crate::checksum::Crc32Bzip2 as Crc32Msb;
 
 const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
 const EOS_MAGIC: u64 = 0x1772_4538_5090;
@@ -174,7 +175,7 @@ impl Rle1<'_> {
 
 /// Decompresses one or more concatenated bzip2 streams. Output larger than
 /// `expected_len` bytes is treated as corruption.
-pub(crate) fn decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+pub fn decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(expected_len.min(64 << 20));
     let mut bits = Bits { data: src, pos: 0 };
     let mut streams = 0usize;

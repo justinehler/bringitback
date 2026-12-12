@@ -66,6 +66,32 @@ fn mem(d: Vec<u8>) -> Arc<dyn BlockDevice> {
     Arc::new(MemoryBlockDevice::new(d))
 }
 
+/// A device whose reads touching `[bad.0, bad.1)` fail (a bad sector).
+struct FailingDev {
+    inner: MemoryBlockDevice,
+    bad: Vec<(u64, u64)>,
+}
+
+impl BlockDevice for FailingDev {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
+        let end = offset + buf.len() as u64;
+        if self.bad.iter().any(|&(a, b)| offset < b && a < end) {
+            return Err(std::io::Error::other("bad sector"));
+        }
+        self.inner.read_at(offset, buf)
+    }
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+fn failing(d: Vec<u8>, bad: &[(u64, u64)]) -> Arc<dyn BlockDevice> {
+    Arc::new(FailingDev {
+        inner: MemoryBlockDevice::new(d),
+        bad: bad.to_vec(),
+    })
+}
+
 // ------------------------------------------------------------------------- LUKS1
 
 fn build_luks1(pass: &str, hash: HashAlg, mode: &str, key_bytes: usize, plain: &[u8]) -> Vec<u8> {
@@ -367,10 +393,123 @@ fn kdf_work_budget_is_bounded() {
     for _ in 0..1000 {
         b.argon2(1, MAX_ARGON2_MEMORY_KIB + 1).unwrap();
     }
-    for _ in 0..16 {
-        b.argon2(1, MAX_ARGON2_MEMORY_KIB).unwrap();
+    // A single slot above the per-slot ceiling is refused without being charged...
+    for _ in 0..1000 {
+        assert!(matches!(
+            b.argon2(33, MAX_ARGON2_MEMORY_KIB),
+            Err(CryptoError::Unsupported(_))
+        ));
+    }
+    // ... so 32 legitimate 1 GiB / 4-pass keyslots still fit.
+    for _ in 0..32 {
+        b.argon2(4, MAX_ARGON2_MEMORY_KIB).unwrap();
     }
     assert!(matches!(b.argon2(1, 8), Err(CryptoError::Unsupported(_))));
+}
+
+#[test]
+fn luks2_primary_header_lost_or_unreadable_uses_secondary() {
+    let plain = plaintext(64 * KIB);
+    let img = build_luks2("pw2", Kdf2::Pbkdf2, 512, &plain, "lbl");
+    // Overwritten primary binary header: still recognized through `SKUL`.
+    let mut zeroed = img.clone();
+    zeroed[..4096].fill(0);
+    for dev in [mem(zeroed), failing(img, &[(0, 512)])] {
+        assert_eq!(crate::luks::detect(&*dev), Some(2));
+        let info = probe_encrypted_container(&*dev).unwrap();
+        assert_eq!(info.kind, ContainerKind::Luks2);
+        assert!(
+            info.warnings.iter().any(|w| w.contains("primary")),
+            "{:?}",
+            info.warnings
+        );
+        let open = unlock_container(dev, &ContainerCredentials::passphrase("pw2")).unwrap();
+        assert_eq!(read_all(&*open), plain);
+    }
+    // Nothing at all: not LUKS.
+    assert_eq!(crate::luks::detect(&*mem(vec![0u8; 8 * MIB])), None);
+}
+
+#[test]
+fn luks2_oversized_area_key_and_bad_digest_length_are_rejected_at_parse() {
+    let plain = plaintext(16 * KIB);
+    let dev = mem(build_luks2_with(
+        "pw",
+        Kdf2::Pbkdf2,
+        512,
+        &plain,
+        "",
+        &|j| {
+            j.replace(
+                r#""aes-xts-plain64","key_size":64"#,
+                r#""aes-xts-plain64","key_size":4096"#,
+            )
+        },
+    ));
+    let info = probe_encrypted_container(&*dev).unwrap();
+    assert!(!info.key_slots[0].active);
+    assert!(
+        info.warnings.iter().any(|w| w.contains("keyslot 0")),
+        "{:?}",
+        info.warnings
+    );
+    assert!(unlock_container(dev, &ContainerCredentials::passphrase("pw")).is_err());
+
+    // A 3-byte digest can never match a real key and is ignored with a warning.
+    let dev = mem(build_luks2_with(
+        "pw",
+        Kdf2::Pbkdf2,
+        512,
+        &plain,
+        "",
+        &|j| {
+            let at = j.find(r#""digest":""#).unwrap() + 10;
+            let end = at + j[at..].find('"').unwrap();
+            format!("{}AAAA{}", &j[..at], &j[end..])
+        },
+    ));
+    let info = probe_encrypted_container(&*dev).unwrap();
+    assert!(
+        info.warnings.iter().any(|w| w.contains("digest")),
+        "{:?}",
+        info.warnings
+    );
+    assert!(matches!(
+        unlock_container(dev, &ContainerCredentials::passphrase("pw")),
+        Err(CryptoError::WrongCredentials)
+    ));
+}
+
+#[test]
+fn luks2_over_limit_argon2_slot_is_skipped_not_fatal() {
+    let plain = plaintext(16 * KIB);
+    // A preferred keyslot demanding 1000 passes over 1 GiB next to the real one.
+    let dev = mem(build_luks2_with(
+        "pw",
+        Kdf2::Pbkdf2,
+        512,
+        &plain,
+        "",
+        &|j| {
+            let start = j.find(r#""0":{"#).unwrap() + 4;
+            let end = j.find(r#"},"tokens""#).unwrap();
+            let slot = &j[start..end];
+            let kdf_at = slot.find(r#""kdf":"#).unwrap();
+            let evil = format!(
+                r#"{}"kdf":{{"type":"argon2id","time":1000,"memory":1048576,"cpus":4,"salt":"AAAAAAAAAAAAAAAAAAAAAA=="}},"priority":2}}"#,
+                &slot[..kdf_at]
+            );
+            format!(r#"{},"1":{evil}{}"#, &j[..end], &j[end..])
+        },
+    ));
+    let info = probe_encrypted_container(&*dev).unwrap();
+    assert_eq!(info.key_slots.len(), 2);
+    let t = std::time::Instant::now();
+    let open = unlock_container(dev.clone(), &ContainerCredentials::passphrase("pw")).unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(read_all(&*open), plain);
+    // With a wrong password, the skipped slot is reported (it could not be tried).
+    assert!(unlock_container(dev, &ContainerCredentials::passphrase("x")).is_err());
 }
 
 // --------------------------------------------------------------------- BitLocker
@@ -624,6 +763,30 @@ fn bitlocker_recovery_password_with_diffuser() {
     ));
 }
 
+#[test]
+fn bitlocker_to_go_discovery_volume() {
+    let mut plain = ntfs_like_plain(6 * MIB);
+    let mut img = build_bitlocker(
+        EncryptionMethod::AesXts128,
+        &[Prot::Password("ToGo pass")],
+        &mut plain,
+    );
+    let offsets: Vec<u8> = img[176..200].to_vec();
+    img[3..11].copy_from_slice(bitlocker::TO_GO_OEM);
+    img[176..200].fill(0);
+    img[424..440].copy_from_slice(&bitlocker::TO_GO_GUID);
+    img[440..464].copy_from_slice(&offsets);
+    let dev = mem(img.clone());
+    assert!(bitlocker::detect(&*dev) && bitlocker::is_to_go(&*dev));
+    let info = probe_encrypted_container(&*dev).unwrap();
+    assert_eq!(info.kind, ContainerKind::BitLocker);
+    let open = unlock_container(dev, &ContainerCredentials::passphrase("ToGo pass")).unwrap();
+    assert_eq!(read_all(&*open), plain);
+    // A plain FAT32 volume with the same OEM name but no To Go GUID is not BitLocker.
+    img[424..440].fill(0);
+    assert!(!bitlocker::detect(&*mem(img)));
+}
+
 // --------------------------------------------------------------------- VeraCrypt
 
 struct Vc {
@@ -713,6 +876,24 @@ fn veracrypt_custom_pim_sha256_and_backup_header() {
     ));
     assert!(format!("{creds:?}").contains("<redacted>"));
     assert!(!format!("{creds:?}").contains("pim pass"));
+}
+
+#[test]
+fn veracrypt_unreadable_first_sector_uses_backup_header() {
+    let vc = build_veracrypt("bad sector", Prf::Sha512, Some(1), MIB);
+    let len = vc.img.len() as u64;
+    let dev = failing(vc.img.clone(), &[(0, 512)]);
+    let open = veracrypt::unlock(dev, b"bad sector", Some(1)).unwrap();
+    assert_eq!(
+        open.header().location,
+        veracrypt::HeaderLocation::StandardBackup
+    );
+    // Every header location unreadable: the read error is reported.
+    let dev = failing(vc.img, &[(0, 2 * 65_536), (len - 2 * 65_536, len)]);
+    assert!(matches!(
+        veracrypt::unlock(dev, b"bad sector", Some(1)),
+        Err(CryptoError::Io(_))
+    ));
 }
 
 #[test]

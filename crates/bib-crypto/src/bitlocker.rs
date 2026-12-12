@@ -3,7 +3,9 @@
 //! Layout handled here:
 //!
 //! * The **FVE boot sector** (`-FVE-FS-` at byte 3) names three copies of the **FVE
-//!   metadata block** (offsets at 176, 184 and 192). Each block starts with a 64-byte
+//!   metadata block** (offsets at 176, 184 and 192). A **BitLocker To Go** volume
+//!   instead starts with a FAT32 "discovery volume" boot sector (`MSWIN4.1` at byte 3)
+//!   carrying the To Go GUID at 424 and the three offsets at 440, 448 and 456. Each block starts with a 64-byte
 //!   block header (version 2: encrypted volume size, number of relocated volume-header
 //!   sectors, the three metadata offsets and the relocated volume-header offset) followed
 //!   by a 48-byte metadata header (size, volume GUID, encryption method) and a list of
@@ -240,10 +242,43 @@ impl std::fmt::Debug for BitLockerVolume {
     }
 }
 
-/// Recognizes a BitLocker boot sector.
+/// OEM name of a BitLocker To Go discovery volume's boot sector.
+pub const TO_GO_OEM: &[u8; 8] = b"MSWIN4.1";
+/// BitLocker To Go identifier `4967D63B-2E29-4AD8-8399-F6A339E3D001` as stored at byte
+/// 424 of the boot sector.
+pub const TO_GO_GUID: [u8; 16] = [
+    0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01,
+];
+const TO_GO_GUID_OFFSET: usize = 424;
+/// Byte offset of the first FVE metadata block offset in a regular boot sector.
+const FVE_OFFSETS: usize = 176;
+/// ... and in a BitLocker To Go boot sector.
+const TO_GO_OFFSETS: usize = 440;
+
+/// Where the three FVE metadata offsets are in `boot` (a BitLocker or BitLocker To Go
+/// boot sector), or `None` for anything else.
+fn metadata_offsets_at(boot: &[u8]) -> Option<usize> {
+    match boot.get(3..11)? {
+        s if s == FVE_SIGNATURE => Some(FVE_OFFSETS),
+        s if s == TO_GO_OEM
+            && boot.get(TO_GO_GUID_OFFSET..TO_GO_GUID_OFFSET + 16) == Some(&TO_GO_GUID[..]) =>
+        {
+            Some(TO_GO_OFFSETS)
+        }
+        _ => None,
+    }
+}
+
+/// Recognizes a BitLocker (or BitLocker To Go) boot sector.
 pub fn detect(dev: &dyn BlockDevice) -> bool {
-    let mut b = [0u8; 11];
-    dev.read_exact_at(0, &mut b).is_ok() && b.get(3..11) == Some(FVE_SIGNATURE)
+    let mut b = [0u8; 512];
+    dev.read_exact_at(0, &mut b).is_ok() && metadata_offsets_at(&b).is_some()
+}
+
+/// Recognizes a BitLocker To Go boot sector.
+pub fn is_to_go(dev: &dyn BlockDevice) -> bool {
+    let mut b = [0u8; 512];
+    dev.read_exact_at(0, &mut b).is_ok() && metadata_offsets_at(&b) == Some(TO_GO_OFFSETS)
 }
 
 struct Entry<'a> {
@@ -283,16 +318,16 @@ impl BitLockerVolume {
     /// Parses the boot sector and the first readable FVE metadata block of `dev`.
     pub fn read(dev: &dyn BlockDevice) -> Result<Self> {
         let boot = read_vec(dev, 0, 512)?;
-        if boot.get(3..11) != Some(FVE_SIGNATURE) {
+        let Some(offsets) = metadata_offsets_at(&boot) else {
             return Err(CryptoError::NotEncrypted);
-        }
+        };
         let bps = u32::from(le16(&boot, 11).unwrap_or(512));
         if !matches!(bps, 512 | 1024 | 2048 | 4096) {
             return Err(CryptoError::Corrupt(format!("bytes per sector {bps}")));
         }
         let mut last = CryptoError::Corrupt("no readable FVE metadata block".into());
         for slot in 0..3 {
-            let Some(off) = le64(&boot, 176 + slot * 8) else {
+            let Some(off) = le64(&boot, offsets + slot * 8) else {
                 continue;
             };
             if off == 0 {

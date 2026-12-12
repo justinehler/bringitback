@@ -14,7 +14,7 @@ use super::{CorruptExt, Error, Result};
 
 /// Decodes an ADC stream. Decoding stops once `expected_len` bytes are produced or the
 /// input ends; producing more than `expected_len` bytes is treated as corruption.
-pub(crate) fn decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+pub fn decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::with_capacity(expected_len);
     let mut i = 0usize;
     let byte = |pos: usize| -> Result<usize> {

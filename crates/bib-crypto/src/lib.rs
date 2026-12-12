@@ -11,7 +11,9 @@
 //!
 //! Filesystem-native encryption (ZFS, bcachefs) uses the building blocks in [`aead`]
 //! (AES-GCM, AES-CCM, ChaCha20, Poly1305, ChaCha20-Poly1305) and [`kdf`] (PBKDF2,
-//! scrypt, HKDF), all pure Rust and checked against the NIST / RFC test vectors.
+//! scrypt, HKDF), all pure Rust and checked against the NIST / RFC test vectors, and
+//! [`primitives`] (raw AES, XTS-AES with numbered data units, PBKDF2-HMAC-SHA256,
+//! HMAC-SHA256, RFC 3394 AES key wrap, constant-time comparison).
 //!
 //! [`probe_encrypted_container`] identifies a container; [`unlock_container`] opens it
 //! with [`ContainerCredentials`] and returns the plaintext as an `Arc<dyn BlockDevice>`,
@@ -37,7 +39,7 @@ pub mod bitlocker;
 pub mod error;
 pub mod kdf;
 pub mod luks;
-mod primitives;
+pub mod primitives;
 mod sector;
 mod util;
 pub mod veracrypt;

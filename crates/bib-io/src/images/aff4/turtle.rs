@@ -6,7 +6,12 @@
 //! language tags), bare numbers and booleans, blank-node property lists `[ ... ]`,
 //! collections `( ... )`, and `;` / `,` lists. A statement it cannot parse is skipped up
 //! to the next `.`, so one damaged statement does not hide the rest of the graph.
-//! Nesting depth and output size are bounded.
+//!
+//! Hostile input is bounded on every axis: nesting depth ([`MAX_DEPTH`]), token count
+//! ([`MAX_TOKENS`]), triple count ([`MAX_TRIPLES`]) and the total bytes of expanded
+//! subject / predicate / object text ([`MAX_GRAPH_BYTES`]). The last one matters
+//! because prefix expansion multiplies: a 10 KiB file declaring a 4 KiB `@prefix` and
+//! using it thousands of times would otherwise expand to gigabytes.
 
 use std::collections::HashMap;
 
@@ -39,8 +44,15 @@ pub(crate) struct Triple {
 }
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-const MAX_DEPTH: usize = 32;
-const MAX_TRIPLES: usize = 4_000_000;
+/// Deepest `[ ... ]` / `( ... )` nesting followed.
+pub(crate) const MAX_DEPTH: usize = 32;
+/// Most triples produced from one document.
+pub(crate) const MAX_TRIPLES: usize = 1_000_000;
+/// Most tokens read from one document (the rest is ignored).
+pub(crate) const MAX_TOKENS: usize = 1 << 20;
+/// Most bytes of expanded subject, predicate and object text produced from one
+/// document (prefix-expansion bombs stop here).
+pub(crate) const MAX_GRAPH_BYTES: usize = 32 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -59,6 +71,9 @@ fn tokenize(text: &str) -> Vec<Tok> {
     let mut toks = Vec::new();
     let mut it = text.char_indices().peekable();
     while let Some(&(i, c)) = it.peek() {
+        if toks.len() >= MAX_TOKENS {
+            break;
+        }
         match c {
             c if c.is_whitespace() => {
                 it.next();
@@ -204,6 +219,10 @@ struct Parser {
     base: String,
     blank: usize,
     triples: Vec<Triple>,
+    /// Bytes of triple text produced so far (see [`MAX_GRAPH_BYTES`]).
+    bytes: usize,
+    /// Set once a budget is spent: parsing stops.
+    exhausted: bool,
 }
 
 type PResult<T> = std::result::Result<T, ()>;
@@ -239,6 +258,9 @@ impl Parser {
     fn expand(&self, name: &str) -> String {
         match name.split_once(':') {
             Some((prefix, local)) => match self.prefixes.get(prefix) {
+                // A single expansion beyond the whole budget is refused outright (it
+                // could never be emitted).
+                Some(ns) if ns.len().saturating_add(local.len()) > MAX_GRAPH_BYTES => String::new(),
                 Some(ns) => format!("{ns}{local}"),
                 None => name.to_owned(),
             },
@@ -251,10 +273,31 @@ impl Parser {
         format!("_:b{}", self.blank)
     }
 
+    /// Charges `n` bytes of produced text against [`MAX_GRAPH_BYTES`].
+    fn charge(&mut self, n: usize) -> PResult<()> {
+        match self.bytes.checked_add(n) {
+            Some(total) if total <= MAX_GRAPH_BYTES => {
+                self.bytes = total;
+                Ok(())
+            }
+            _ => {
+                self.exhausted = true;
+                Err(())
+            }
+        }
+    }
+
     fn emit(&mut self, subject: &str, predicate: &str, object: Term) -> PResult<()> {
         if self.triples.len() >= MAX_TRIPLES {
+            self.exhausted = true;
             return Err(());
         }
+        self.charge(
+            subject
+                .len()
+                .saturating_add(predicate.len())
+                .saturating_add(object.text().len()),
+        )?;
         self.triples.push(Triple {
             subject: subject.to_owned(),
             predicate: predicate.to_owned(),
@@ -342,6 +385,7 @@ impl Parser {
                 return Err(());
             };
             let iri = self.iri(&iri);
+            self.charge(name.len().saturating_add(iri.len()))?;
             self.prefixes.insert(name, iri);
         } else if k == "base" {
             let Tok::Iri(iri) = self.next().ok_or(())? else {
@@ -397,11 +441,13 @@ pub(crate) fn parse(text: &str) -> Vec<Triple> {
         base: String::new(),
         blank: 0,
         triples: Vec::new(),
+        bytes: 0,
+        exhausted: false,
     };
     while p.pos < p.toks.len() {
         let start = p.pos;
         if p.statement().is_err() {
-            if p.triples.len() >= MAX_TRIPLES {
+            if p.exhausted {
                 break;
             }
             // Resynchronize after the next `.` (at least one token forward).
@@ -568,6 +614,22 @@ this is not turtle at all .
             let _ = parse(text);
         }
         assert_eq!(norm_local("http://aff4.org/Schema#chunk_Size"), "chunksize");
+
+        // A prefix-expansion bomb: a 4 KiB namespace used 100 000 times in a few
+        // hundred KiB of text must stay within the byte budget.
+        let mut bomb = format!("@prefix p: <a:{}> .\n<a:s> <a:q> ", "x".repeat(4096));
+        bomb.push_str(&vec!["p:y"; 100_000].join(" , "));
+        bomb.push_str(" .\n");
+        let triples = parse(&bomb);
+        let total: usize = triples
+            .iter()
+            .map(|t| t.subject.len() + t.predicate.len() + t.object.text().len())
+            .sum();
+        assert!(total <= MAX_GRAPH_BYTES, "{total}");
+        assert!(triples.len() < 100_000);
+        // Token flood: bounded.
+        let flood = ";".repeat(MAX_TOKENS + 10);
+        assert!(tokenize(&flood).len() <= MAX_TOKENS);
         assert_eq!(norm_local("http://code.google.com/p/snappy/"), "");
         assert_eq!(norm_local("aff4:Map"), "map");
     }

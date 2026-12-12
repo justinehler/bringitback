@@ -215,13 +215,22 @@ pub struct ProbeResult {
 
 /// Credentials for [`MountedFs::unlock`](crate::MountedFs::unlock).
 ///
-/// The `Debug` output redacts both secrets.
+/// The `Debug` output redacts both secrets, and dropping the credentials overwrites
+/// them in memory.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockCredentials {
     /// User password.
     pub password: Option<String>,
     /// Recovery key (FileVault personal recovery key, BitLocker recovery password, ...).
     pub recovery_key: Option<String>,
+}
+
+impl Drop for UnlockCredentials {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+        self.recovery_key.zeroize();
+    }
 }
 
 impl std::fmt::Debug for UnlockCredentials {

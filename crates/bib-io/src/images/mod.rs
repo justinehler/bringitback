@@ -25,7 +25,6 @@
 //! split images and sparse bundles, its name or directory layout).
 
 pub mod aff4;
-mod codec;
 pub mod dmg;
 pub mod e01;
 pub mod qcow2;

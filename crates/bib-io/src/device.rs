@@ -4,9 +4,10 @@
 //! to the underlying storage. Errors are plain [`std::io::Error`]s so that every crate can
 //! convert them with `?`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{invalid_input, Result};
@@ -211,21 +212,7 @@ impl BlockDevice for FileBlockDevice {
         if align <= 1 || (offset.is_multiple_of(align) && (want as u64).is_multiple_of(align)) {
             return read_full(&self.file, offset, buf);
         }
-        let start = offset - offset % align;
-        let end = offset
-            .checked_add(want as u64)
-            .and_then(|e| e.checked_add(align - 1))
-            .map(|e| e - e % align)
-            .ok_or_else(|| invalid_input("read range overflows"))?;
-        let span = usize::try_from(end - start).map_err(|_| invalid_input("read too large"))?;
-        let mut bounce = vec![0u8; span];
-        let got = read_full(&self.file, start, &mut bounce)?;
-        let skip = (offset - start) as usize;
-        let avail = got.saturating_sub(skip).min(want);
-        if let (Some(d), Some(s)) = (buf.get_mut(..avail), bounce.get(skip..skip + avail)) {
-            d.copy_from_slice(s);
-        }
-        Ok(avail)
+        read_unaligned(&self.file, offset, buf, align)
     }
     fn len(&self) -> u64 {
         self.len
@@ -233,6 +220,73 @@ impl BlockDevice for FileBlockDevice {
     fn block_size(&self) -> u32 {
         self.alignment.max(512)
     }
+}
+
+/// Largest bounce buffer kept on the stack for unaligned reads of raw devices.
+const STACK_BOUNCE: usize = 16 << 10;
+
+/// Serves an unaligned read of `buf.len()` bytes at `offset` from a file that only
+/// accepts `align`-aligned reads. Small spans go through one stack bounce buffer; larger
+/// ones read the aligned middle straight into `buf` and bounce only the partial first and
+/// last blocks, so no per-read heap allocation is made for alignments up to 16 KiB.
+fn read_unaligned(file: &PositionalFile, offset: u64, buf: &mut [u8], align: u64) -> Result<usize> {
+    let want = buf.len();
+    let start = offset - offset % align;
+    let end = offset
+        .checked_add(want as u64)
+        .and_then(|e| e.checked_add(align - 1))
+        .map(|e| e - e % align)
+        .ok_or_else(|| invalid_input("read range overflows"))?;
+    let span = usize::try_from(end - start).map_err(|_| invalid_input("read too large"))?;
+    let skip = usize::try_from(offset - start).map_err(|_| invalid_input("read too large"))?;
+    let mut stack = [0u8; STACK_BOUNCE];
+    if span <= STACK_BOUNCE {
+        let bounce = stack.get_mut(..span).unwrap_or_default();
+        let got = read_full(file, start, bounce)?;
+        let avail = got.saturating_sub(skip).min(want);
+        if let (Some(d), Some(s)) = (buf.get_mut(..avail), bounce.get(skip..skip + avail)) {
+            d.copy_from_slice(s);
+        }
+        return Ok(avail);
+    }
+    let block = usize::try_from(align).map_err(|_| invalid_input("alignment too large"))?;
+    let mut heap = Vec::new();
+    let bounce: &mut [u8] = if block <= STACK_BOUNCE {
+        stack.get_mut(..block).unwrap_or_default()
+    } else {
+        heap.resize(block, 0);
+        &mut heap
+    };
+    let mut done = 0usize;
+    while done < want {
+        let pos = offset + done as u64;
+        let within = (pos % align) as usize;
+        let left = want - done;
+        if within == 0 && left >= block {
+            // Aligned middle: read directly into the caller's buffer.
+            let n = left - left % block;
+            let dst = buf.get_mut(done..done + n).unwrap_or_default();
+            let got = read_full(file, pos, dst)?;
+            done += got;
+            if got < n {
+                break;
+            }
+            continue;
+        }
+        let got = read_full(file, pos - within as u64, bounce)?;
+        let take = got.saturating_sub(within).min(left).min(block - within);
+        if let (Some(d), Some(s)) = (
+            buf.get_mut(done..done + take),
+            bounce.get(within..within + take),
+        ) {
+            d.copy_from_slice(s);
+        }
+        done += take;
+        if take < (block - within).min(left) {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 fn read_full(file: &PositionalFile, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -375,150 +429,28 @@ pub fn is_fatal_device_error(e: &std::io::Error) -> bool {
 
 /// Cap on stored bad-sector interval entries so a completely failing drive cannot OOM.
 const MAX_BAD_RANGES: usize = 65_536;
-/// Stop retrying individual sectors within one read after this many consecutive failures.
+/// After this many consecutive failed sectors within one read, the reader stops
+/// retrying sector by sector and starts skipping ahead (see [`TolerantBlockDevice`]).
 const MAX_CONSECUTIVE_BAD_SECTORS: usize = 64;
+/// First skip-ahead window inside a dead region (rounded up to whole sectors).
+const MIN_SKIP_BYTES: u64 = 16 << 10;
+/// Largest skip-ahead window: the window doubles after every failed probe up to this.
+const MAX_SKIP_BYTES: u64 = 1 << 20;
+/// The slow path handles a failing read in windows of this many bytes.
+const SLOW_PATH_WINDOW: u64 = 1 << 20;
 
-/// Wraps a failing device and keeps going: unreadable sectors are zero-filled and
-/// recorded as coalesced byte ranges instead of aborting the whole read.
-///
-/// Fatal transport / device-unplugged errors (`ENXIO`, `ENODEV`, `BrokenPipe`, etc.)
-/// propagate immediately so scans fail cleanly instead of zero-filling terabytes.
-#[derive(Debug)]
-pub struct TolerantBlockDevice<D> {
-    inner: D,
-    sector_size: u32,
-    /// Sorted, non-overlapping, coalesced half-open bad byte ranges `[start, end)`.
-    bad: Mutex<Vec<(u64, u64)>>,
-}
+/// Sorted, non-overlapping, coalesced half-open byte ranges `[start, end)`, capped at
+/// [`MAX_BAD_RANGES`] entries.
+#[derive(Debug, Default)]
+struct RangeSet(Vec<(u64, u64)>);
 
-impl<D: BlockDevice> TolerantBlockDevice<D> {
-    /// Wraps `inner`, using its reported block size as the retry granularity.
-    pub fn new(inner: D) -> Self {
-        let sector = inner.block_size().max(1);
-        Self::with_sector_size(inner, sector)
-    }
-
-    /// Wraps `inner` with an explicit retry granularity.
-    pub fn with_sector_size(inner: D, sector_size: u32) -> Self {
-        Self {
-            inner,
-            sector_size: sector_size.max(1),
-            bad: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Byte offsets of bad sectors recorded so far (capped to avoid huge allocations
-    /// if millions of sectors failed).
-    pub fn bad_sectors(&self) -> Vec<u64> {
-        let sector = u64::from(self.sector_size);
-        let Ok(ranges) = self.bad.lock() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for &(start, end) in ranges.iter() {
-            let mut pos = start;
-            while pos < end && out.len() < 100_000 {
-                out.push(pos);
-                pos = pos.saturating_add(sector);
-            }
-            if out.len() >= 100_000 {
-                break;
-            }
-        }
-        out
-    }
-
-    /// Number of bad sectors recorded so far.
-    pub fn bad_sector_count(&self) -> usize {
-        let sector = u64::from(self.sector_size);
-        self.bad
-            .lock()
-            .map(|ranges| {
-                ranges
-                    .iter()
-                    .map(|&(s, e)| usize::try_from((e - s) / sector).unwrap_or(usize::MAX))
-                    .fold(0usize, usize::saturating_add)
-            })
-            .unwrap_or(0)
-    }
-
-    /// Size of the retry granularity in bytes.
-    pub fn sector_size(&self) -> u32 {
-        self.sector_size
-    }
-
-    /// The wrapped device.
-    pub fn inner(&self) -> &D {
-        &self.inner
-    }
-
-    fn next_known_bad_overlap(&self, start: u64, end: u64) -> Option<(u64, u64)> {
-        let Ok(ranges) = self.bad.lock() else {
-            return None;
-        };
-        let idx = ranges.partition_point(|&(_, e)| e <= start);
-        ranges.get(idx).copied().filter(|&(s, _)| s < end)
-    }
-
-    fn read_subdivide(
-        &self,
-        pos: u64,
-        dst: &mut [u8],
-        sector: u64,
-        already_failed: bool,
-        consecutive_bad: &mut usize,
-    ) -> Result<()> {
-        if dst.is_empty() {
-            return Ok(());
-        }
-        let end = pos + dst.len() as u64;
-        let sector_start = pos - pos % sector;
-        if *consecutive_bad >= MAX_CONSECUTIVE_BAD_SECTORS {
-            // Avoid thousands of consecutive hardware timeouts inside one dead region.
-            dst.fill(0);
-            let rem_end = end.div_ceil(sector).saturating_mul(sector);
-            self.mark_bad_range(sector_start, rem_end);
-            return Ok(());
-        }
-        if !already_failed {
-            match self.inner.read_exact_at(pos, dst) {
-                Ok(()) => {
-                    *consecutive_bad = 0;
-                    return Ok(());
-                }
-                Err(e) if is_fatal_device_error(&e) => return Err(e),
-                Err(_) => {}
-            }
-        }
-        let first_boundary = sector_start.saturating_add(sector);
-        if first_boundary >= end {
-            // Isolated single bad sector.
-            dst.fill(0);
-            self.mark_bad_range(sector_start, first_boundary);
-            *consecutive_bad += 1;
-            return Ok(());
-        }
-        let mid_raw = pos + (dst.len() as u64) / 2;
-        let mut split = mid_raw - mid_raw % sector;
-        if split <= pos {
-            split = first_boundary;
-        }
-        let left_len = (split - pos) as usize;
-        let (left, right) = dst.split_at_mut(left_len);
-        self.read_subdivide(pos, left, sector, false, consecutive_bad)?;
-        self.read_subdivide(split, right, sector, false, consecutive_bad)?;
-        Ok(())
-    }
-
-    fn mark_bad_range(&self, start: u64, end: u64) {
+impl RangeSet {
+    fn insert(&mut self, start: u64, end: u64) {
         if start >= end {
             return;
         }
-        let Ok(mut ranges) = self.bad.lock() else {
-            return;
-        };
+        let ranges = &mut self.0;
         let idx = ranges.partition_point(|&(s, _)| s < start);
-        // Merge with predecessor if overlapping/adjacent.
         let mut merge_start = start;
         let mut merge_end = end;
         let mut first = idx;
@@ -546,12 +478,365 @@ impl<D: BlockDevice> TolerantBlockDevice<D> {
         ranges.splice(first..last, [(merge_start, merge_end)]);
     }
 
-    fn range_has_known_bad(&self, start: u64, end: u64) -> bool {
+    /// Removes `[start, end)`, splitting ranges that straddle it.
+    fn remove(&mut self, start: u64, end: u64) {
+        if start >= end || self.0.is_empty() {
+            return;
+        }
+        let ranges = &mut self.0;
+        let first = ranges.partition_point(|&(_, e)| e <= start);
+        let mut last = first;
+        while ranges.get(last).is_some_and(|&(s, _)| s < end) {
+            last += 1;
+        }
+        if first == last {
+            return;
+        }
+        let mut keep = Vec::with_capacity(2);
+        if let Some(&(s, _)) = ranges.get(first) {
+            if s < start {
+                keep.push((s, start));
+            }
+        }
+        if let Some(&(_, e)) = last.checked_sub(1).and_then(|l| ranges.get(l)) {
+            if e > end {
+                keep.push((end, e));
+            }
+        }
+        ranges.splice(first..last, keep);
+    }
+
+    fn next_overlap(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        let idx = self.0.partition_point(|&(_, e)| e <= start);
+        self.0.get(idx).copied().filter(|&(s, _)| s < end)
+    }
+
+    fn total(&self) -> u64 {
+        self.0
+            .iter()
+            .map(|&(s, e)| e - s)
+            .fold(0u64, u64::saturating_add)
+    }
+}
+
+/// Per-read state of the slow path: how many sectors failed in a row and how far the
+/// next skip-ahead jumps.
+#[derive(Debug)]
+struct BadRun {
+    consecutive: usize,
+    /// Size of the next skip window.
+    skip: u64,
+    /// Bytes of the current skip window still to zero-fill before the next probe.
+    skip_left: u64,
+    min_skip: u64,
+}
+
+impl BadRun {
+    fn new(sector: u64) -> Self {
+        let min_skip = MIN_SKIP_BYTES
+            .div_ceil(sector)
+            .max(1)
+            .saturating_mul(sector);
+        Self {
+            consecutive: 0,
+            skip: min_skip,
+            skip_left: 0,
+            min_skip,
+        }
+    }
+
+    fn success(&mut self) {
+        self.consecutive = 0;
+        self.skip = self.min_skip;
+        self.skip_left = 0;
+    }
+
+    /// Records one more failed sector; entering a dead region arms the first skip.
+    fn failed(&mut self) {
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.consecutive == MAX_CONSECUTIVE_BAD_SECTORS {
+            self.skip_left = self.skip;
+        }
+    }
+}
+
+/// Wraps a failing device and keeps going: unreadable sectors are zero-filled and
+/// recorded as coalesced byte ranges instead of aborting the whole read.
+///
+/// A failing read is binary-subdivided down to single sectors, so every readable sector
+/// is still returned. Inside a long dead region (more than 64 consecutive failed
+/// sectors in one read) the reader skips ahead like `ddrescue`: it zero-fills a small
+/// window (16 KiB, doubling up to 1 MiB while probes keep failing), probes the next
+/// sector, and resumes normal reading as soon as a probe succeeds. Skipped bytes were
+/// never attempted, so they are **not** recorded as bad: they are reported separately
+/// by [`skipped_ranges`](Self::skipped_ranges) and read again by later reads.
+///
+/// Fatal transport / device-unplugged errors (`ENXIO`, `ENODEV`, `BrokenPipe`, etc.)
+/// propagate immediately so scans fail cleanly instead of zero-filling terabytes.
+#[derive(Debug)]
+pub struct TolerantBlockDevice<D> {
+    inner: D,
+    sector_size: u32,
+    /// Sectors that were read and failed.
+    bad: Mutex<RangeSet>,
+    /// Bytes zero-filled by skip-ahead without being attempted.
+    skipped: Mutex<RangeSet>,
+    any_skipped: AtomicBool,
+}
+
+impl<D: BlockDevice> TolerantBlockDevice<D> {
+    /// Wraps `inner`, using its reported block size as the retry granularity.
+    pub fn new(inner: D) -> Self {
+        let sector = inner.block_size().max(1);
+        Self::with_sector_size(inner, sector)
+    }
+
+    /// Wraps `inner` with an explicit retry granularity.
+    pub fn with_sector_size(inner: D, sector_size: u32) -> Self {
+        Self {
+            inner,
+            sector_size: sector_size.max(1),
+            bad: Mutex::new(RangeSet::default()),
+            skipped: Mutex::new(RangeSet::default()),
+            any_skipped: AtomicBool::new(false),
+        }
+    }
+
+    /// Byte offsets of bad sectors recorded so far (capped to avoid huge allocations
+    /// if millions of sectors failed).
+    pub fn bad_sectors(&self) -> Vec<u64> {
+        let sector = u64::from(self.sector_size);
         let Ok(ranges) = self.bad.lock() else {
-            return false;
+            return Vec::new();
         };
-        let idx = ranges.partition_point(|&(_, e)| e <= start);
-        ranges.get(idx).is_some_and(|&(s, _)| s < end)
+        let mut out = Vec::new();
+        for &(start, end) in ranges.0.iter() {
+            let mut pos = start;
+            while pos < end && out.len() < 100_000 {
+                out.push(pos);
+                pos = pos.saturating_add(sector);
+            }
+            if out.len() >= 100_000 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Number of bad sectors recorded so far.
+    pub fn bad_sector_count(&self) -> usize {
+        let sector = u64::from(self.sector_size);
+        self.bad
+            .lock()
+            .map(|ranges| {
+                ranges
+                    .0
+                    .iter()
+                    .map(|&(s, e)| usize::try_from((e - s) / sector).unwrap_or(usize::MAX))
+                    .fold(0usize, usize::saturating_add)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Coalesced `[start, end)` byte ranges of sectors that were read and failed.
+    pub fn bad_ranges(&self) -> Vec<(u64, u64)> {
+        self.bad.lock().map(|r| r.0.clone()).unwrap_or_default()
+    }
+
+    /// Coalesced `[start, end)` byte ranges that skip-ahead zero-filled **without
+    /// reading** them (inside a dead region). They are retried by later reads and drop
+    /// out of this list once read successfully.
+    pub fn skipped_ranges(&self) -> Vec<(u64, u64)> {
+        self.skipped.lock().map(|r| r.0.clone()).unwrap_or_default()
+    }
+
+    /// Total bytes currently in [`skipped_ranges`](Self::skipped_ranges).
+    pub fn skipped_bytes(&self) -> u64 {
+        self.skipped.lock().map(|r| r.total()).unwrap_or(0)
+    }
+
+    /// Size of the retry granularity in bytes.
+    pub fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    /// The wrapped device.
+    pub fn inner(&self) -> &D {
+        &self.inner
+    }
+
+    fn next_known_bad_overlap(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        self.bad.lock().ok()?.next_overlap(start, end)
+    }
+
+    fn range_has_known_bad(&self, start: u64, end: u64) -> bool {
+        self.next_known_bad_overlap(start, end).is_some()
+    }
+
+    fn mark_bad_range(&self, start: u64, end: u64) {
+        if let Ok(mut ranges) = self.bad.lock() {
+            ranges.insert(start, end);
+        }
+        self.clear_skipped(start, end);
+    }
+
+    fn mark_skipped(&self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        if let Ok(mut ranges) = self.skipped.lock() {
+            ranges.insert(start, end);
+            self.any_skipped.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Forgets skipped bytes in `[start, end)` (they were read, or found bad).
+    fn clear_skipped(&self, start: u64, end: u64) {
+        if !self.any_skipped.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut ranges) = self.skipped.lock() {
+            ranges.remove(start, end);
+            if ranges.0.is_empty() {
+                self.any_skipped.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Reads a span with no known-bad sectors in windows of at most
+    /// [`SLOW_PATH_WINDOW`] bytes, which bounds the recursion of
+    /// [`read_subdivide`](Self::read_subdivide) and [`skip_ahead`](Self::skip_ahead)
+    /// however large the request is.
+    fn read_span(
+        &self,
+        pos: u64,
+        dst: &mut [u8],
+        sector: u64,
+        already_failed: bool,
+        run: &mut BadRun,
+    ) -> Result<()> {
+        let window = SLOW_PATH_WINDOW
+            .div_ceil(sector)
+            .max(1)
+            .saturating_mul(sector);
+        if dst.len() as u64 <= window {
+            return self.read_subdivide(pos, dst, sector, already_failed, run);
+        }
+        let end = pos + dst.len() as u64;
+        let mut p = pos;
+        while p < end {
+            let w_end = (p - p % window).saturating_add(window).min(end);
+            if let Some(d) = dst.get_mut((p - pos) as usize..(w_end - pos) as usize) {
+                self.read_subdivide(p, d, sector, false, run)?;
+            }
+            p = w_end;
+        }
+        Ok(())
+    }
+
+    fn read_subdivide(
+        &self,
+        pos: u64,
+        dst: &mut [u8],
+        sector: u64,
+        already_failed: bool,
+        run: &mut BadRun,
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = pos + dst.len() as u64;
+        let sector_start = pos - pos % sector;
+        if run.consecutive >= MAX_CONSECUTIVE_BAD_SECTORS {
+            return self.skip_ahead(pos, dst, sector, run);
+        }
+        if !already_failed {
+            match self.inner.read_exact_at(pos, dst) {
+                Ok(()) => {
+                    run.success();
+                    self.clear_skipped(pos, end);
+                    return Ok(());
+                }
+                Err(e) if is_fatal_device_error(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let first_boundary = sector_start.saturating_add(sector);
+        if first_boundary >= end {
+            // Isolated single bad sector.
+            dst.fill(0);
+            self.mark_bad_range(sector_start, first_boundary);
+            run.failed();
+            return Ok(());
+        }
+        let mid_raw = pos + (dst.len() as u64) / 2;
+        let mut split = mid_raw - mid_raw % sector;
+        if split <= pos {
+            split = first_boundary;
+        }
+        let left_len = (split - pos) as usize;
+        let (left, right) = dst.split_at_mut(left_len);
+        self.read_subdivide(pos, left, sector, false, run)?;
+        self.read_subdivide(split, right, sector, false, run)?;
+        Ok(())
+    }
+
+    /// Inside a dead region: zero-fill what is left of the current skip window
+    /// (recorded as skipped, not bad), then probe one sector. A good probe resumes
+    /// normal reading; a bad one doubles the window (up to [`MAX_SKIP_BYTES`]). The
+    /// window carries over between calls, so it spans subdivision boundaries.
+    fn skip_ahead(&self, pos: u64, dst: &mut [u8], sector: u64, run: &mut BadRun) -> Result<()> {
+        let end = pos + dst.len() as u64;
+        let mut cur = pos;
+        while cur < end {
+            if run.skip_left > 0 {
+                let skip_end = cur
+                    .saturating_add(run.skip_left)
+                    .div_ceil(sector)
+                    .saturating_mul(sector)
+                    .clamp(cur, end);
+                if let Some(d) = dst.get_mut((cur - pos) as usize..(skip_end - pos) as usize) {
+                    d.fill(0);
+                }
+                self.mark_skipped(
+                    cur - cur % sector,
+                    skip_end.div_ceil(sector).saturating_mul(sector),
+                );
+                // Rounding up to a sector boundary can only finish the window early.
+                run.skip_left = run.skip_left.saturating_sub(skip_end - cur);
+                cur = skip_end;
+                continue;
+            }
+            // Probe the next sector.
+            let probe_sector = cur - cur % sector;
+            let probe_end = probe_sector.saturating_add(sector).min(end);
+            let Some(pdst) = dst.get_mut((cur - pos) as usize..(probe_end - pos) as usize) else {
+                break;
+            };
+            match self.inner.read_exact_at(cur, pdst) {
+                Ok(()) => {
+                    run.success();
+                    self.clear_skipped(cur, probe_end);
+                    let rest = dst
+                        .get_mut((probe_end - pos) as usize..)
+                        .unwrap_or_default();
+                    return self.read_subdivide(probe_end, rest, sector, false, run);
+                }
+                Err(e) if is_fatal_device_error(&e) => return Err(e),
+                Err(_) => {
+                    pdst.fill(0);
+                    self.mark_bad_range(probe_sector, probe_sector.saturating_add(sector));
+                    run.consecutive = run.consecutive.saturating_add(1);
+                    run.skip = run
+                        .skip
+                        .saturating_mul(2)
+                        .min(MAX_SKIP_BYTES.max(run.min_skip));
+                    run.skip_left = run.skip;
+                    cur = probe_end;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -572,7 +857,10 @@ impl<D: BlockDevice> BlockDevice for TolerantBlockDevice<D> {
         let mut top_failed = false;
         if !has_known_bad {
             match self.inner.read_at(offset, buf) {
-                Ok(got) if got == n => return Ok(n),
+                Ok(got) if got == n => {
+                    self.clear_skipped(offset, end);
+                    return Ok(n);
+                }
                 Ok(_) => {}
                 Err(e) if is_fatal_device_error(&e) => return Err(e),
                 Err(_) => top_failed = true,
@@ -582,7 +870,7 @@ impl<D: BlockDevice> BlockDevice for TolerantBlockDevice<D> {
         // down to individual sectors, zero-filling localized media failures while
         // propagating fatal disconnect errors immediately.
         let mut pos = offset;
-        let mut consecutive_bad = 0usize;
+        let mut run = BadRun::new(sector);
         while pos < end {
             let dst_off = (pos - offset) as usize;
             if let Some((bad_start, bad_end)) = self.next_known_bad_overlap(pos, end) {
@@ -590,7 +878,7 @@ impl<D: BlockDevice> BlockDevice for TolerantBlockDevice<D> {
                     let span_end = bad_start.min(end);
                     let span_len = (span_end - pos) as usize;
                     if let Some(dst) = buf.get_mut(dst_off..dst_off + span_len) {
-                        self.read_subdivide(pos, dst, sector, false, &mut consecutive_bad)?;
+                        self.read_span(pos, dst, sector, false, &mut run)?;
                     }
                     pos = span_end;
                     continue;
@@ -606,7 +894,7 @@ impl<D: BlockDevice> BlockDevice for TolerantBlockDevice<D> {
             let span_len = (end - pos) as usize;
             let already_failed = top_failed && pos == offset && span_len == n;
             if let Some(dst) = buf.get_mut(dst_off..dst_off + span_len) {
-                self.read_subdivide(pos, dst, sector, already_failed, &mut consecutive_bad)?;
+                self.read_span(pos, dst, sector, already_failed, &mut run)?;
             }
             pos = end;
         }
@@ -635,11 +923,18 @@ struct CacheSlot {
     referenced: bool,
 }
 
+/// Most page indices remembered as unreadable by [`CachedBlockDevice`] (oldest
+/// forgotten first).
+const MAX_FAILED_PAGES: usize = 4096;
+
 struct PageCache {
     map: HashMap<u64, usize>,
     slots: Vec<CacheSlot>,
     max_pages: usize,
     hand: usize,
+    /// Pages whose widened read failed: served by exact reads from then on.
+    failed: HashSet<u64>,
+    failed_order: VecDeque<u64>,
 }
 
 impl PageCache {
@@ -650,6 +945,20 @@ impl PageCache {
             slots: Vec::with_capacity(cap.min(4096)),
             max_pages: cap,
             hand: 0,
+            failed: HashSet::new(),
+            failed_order: VecDeque::new(),
+        }
+    }
+
+    fn mark_failed(&mut self, page_idx: u64) {
+        if !self.failed.insert(page_idx) {
+            return;
+        }
+        self.failed_order.push_back(page_idx);
+        while self.failed_order.len() > MAX_FAILED_PAGES {
+            if let Some(old) = self.failed_order.pop_front() {
+                self.failed.remove(&old);
+            }
         }
     }
 
@@ -710,7 +1019,8 @@ impl PageCache {
 ///
 /// If a widened 16 KiB page read fails (e.g. due to a bad sector in a neighboring block),
 /// the read falls back to an exact uncached read on the underlying device so error
-/// boundaries remain identical.
+/// boundaries remain identical, and the page is remembered (up to 4096 pages) so later
+/// reads go straight to exact reads instead of re-issuing the failing page read.
 pub struct CachedBlockDevice<D> {
     inner: D,
     len: u64,
@@ -748,13 +1058,20 @@ impl<D: BlockDevice> CachedBlockDevice<D> {
         &self.inner
     }
 
-    /// Fetches aligned page `page_idx` from the cache or underlying device.
-    /// Returns `Ok(None)` if the widened read could not cover the requested bytes cleanly
-    /// (caller should fall back to a direct uncached read).
-    fn fetch_page(&self, page_idx: u64) -> Result<Arc<[u8]>> {
+    /// Fetches aligned page `page_idx` from the cache or the underlying device.
+    ///
+    /// Returns `Ok(None)` when the page is known to be unreadable as a whole (a bad
+    /// sector somewhere in it, or a short read before the end of the device): the
+    /// caller then reads exactly the bytes it needs, uncached. A page that fails is
+    /// remembered (in a bounded set) so it is not re-read as a whole on every access.
+    /// Only the last page of the device may be cached short.
+    fn fetch_page(&self, page_idx: u64) -> Result<Option<Arc<[u8]>>> {
         if let Ok(mut guard) = self.cache.lock() {
             if let Some(hit) = guard.get(page_idx) {
-                return Ok(hit);
+                return Ok(Some(hit));
+            }
+            if guard.failed.contains(&page_idx) {
+                return Ok(None);
             }
         }
         let page_off = page_idx
@@ -766,20 +1083,33 @@ impl<D: BlockDevice> CachedBlockDevice<D> {
             .min(CACHE_PAGE_SIZE as u64) as usize;
         let mut buf = vec![0u8; want];
         let mut done = 0usize;
+        let mut failed = false;
         while done < want {
             let dst = buf.get_mut(done..).unwrap_or_default();
             match self.inner.read_at(page_off + done as u64, dst) {
-                Ok(0) => break,
+                Ok(0) => {
+                    failed = true; // short before the device's reported end
+                    break;
+                }
                 Ok(n) => done += n,
-                Err(e) => return Err(e),
+                Err(e) if is_fatal_device_error(&e) => return Err(e),
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
             }
         }
-        buf.truncate(done);
+        if failed {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.mark_failed(page_idx);
+            }
+            return Ok(None);
+        }
         let data: Arc<[u8]> = Arc::from(buf);
         if let Ok(mut guard) = self.cache.lock() {
-            return Ok(guard.insert(page_idx, data));
+            return Ok(Some(guard.insert(page_idx, data)));
         }
-        Ok(data)
+        Ok(Some(data))
     }
 }
 
@@ -799,14 +1129,23 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDevice<D> {
             let pos = offset.saturating_add(done as u64);
             let page_idx = pos / ps;
             let within = (pos % ps) as usize;
-            let page = match self.fetch_page(page_idx) {
-                Ok(p) => p,
-                Err(_) => {
-                    // Widened read hit a bad sector (possibly outside `[offset, offset+want)`):
-                    // retry the exact remaining range directly without caching.
-                    let rest = buf.get_mut(done..want).unwrap_or_default();
-                    let n = self.inner.read_at(pos, rest)?;
-                    return Ok(done + n);
+            let page = match self.fetch_page(page_idx)? {
+                Some(p) => p,
+                None => {
+                    // The page cannot be read whole (e.g. a bad sector elsewhere in
+                    // it): read exactly the requested bytes inside this page, uncached,
+                    // so error boundaries stay those of the underlying device.
+                    let page_end = page_idx.saturating_add(1).saturating_mul(ps);
+                    let take = usize::try_from(page_end - pos)
+                        .unwrap_or(usize::MAX)
+                        .min(want - done);
+                    let piece = buf.get_mut(done..done + take).unwrap_or_default();
+                    let n = self.inner.read_at(pos, piece)?;
+                    done += n;
+                    if n < take {
+                        break;
+                    }
+                    continue;
                 }
             };
             let avail = page.len().saturating_sub(within);
@@ -1018,5 +1357,180 @@ mod tests {
         cf.read_exact_at(0, &mut ok_blk).unwrap();
         assert!(ok_blk.iter().all(|&x| x == 0xCD));
         assert!(cf.read_exact_at(8192, &mut ok_blk).is_err());
+    }
+
+    /// Counts reads and fails any read touching `bad`.
+    struct CountingFaulty {
+        data: Vec<u8>,
+        bad: std::ops::Range<u64>,
+        reads: AtomicUsize,
+    }
+    impl BlockDevice for CountingFaulty {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let end = offset + buf.len() as u64;
+            if offset < self.bad.end && end > self.bad.start {
+                return Err(std::io::Error::other("injected"));
+            }
+            Ok(read_from_slice(&self.data, offset, buf))
+        }
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
+    #[test]
+    fn tolerant_dead_region_keeps_good_tail() {
+        // 1 MiB read: 100 bad sectors (50 KiB) at the start, then good data. The old
+        // reader gave up after 64 bad sectors and zero-filled (and marked bad) the
+        // remaining ~990 KiB.
+        let data: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 249) as u8 + 1).collect();
+        let bad_end = 100 * 512;
+        let t = TolerantBlockDevice::with_sector_size(
+            CountingFaulty {
+                data: data.clone(),
+                bad: 0..bad_end,
+                reads: AtomicUsize::new(0),
+            },
+            512,
+        );
+        let mut buf = vec![0xEEu8; 1 << 20];
+        assert_eq!(t.read_at(0, &mut buf).unwrap(), 1 << 20);
+        assert!(buf[..bad_end as usize].iter().all(|&b| b == 0));
+        // Everything after the skip window that crossed the end of the dead region is
+        // real data: at most one skip window (<= 1 MiB cap, here 16-64 KiB) is lost.
+        let first_good = buf
+            .iter()
+            .enumerate()
+            .skip(bad_end as usize)
+            .find(|(_, &b)| b != 0)
+            .map(|(i, _)| i)
+            .unwrap();
+        assert!(first_good < 256 << 10, "lost {first_good} bytes");
+        assert_eq!(buf[first_good..], data[first_good..]);
+        // Only attempted sectors are bad; skipped ones are reported separately and
+        // nothing past the dead region is recorded as bad.
+        let bad = t.bad_ranges();
+        assert!(bad.iter().all(|&(_, e)| e <= bad_end), "{bad:?}");
+        let skipped = t.skipped_ranges();
+        assert!(!skipped.is_empty());
+        assert!(t.skipped_bytes() > 0);
+        // The skipped bytes are retried by a later read: the good ones are recovered
+        // and drop out of the skipped list.
+        let tail_skipped: Vec<(u64, u64)> = skipped
+            .iter()
+            .filter(|&&(_, e)| e > bad_end)
+            .copied()
+            .collect();
+        for (s, e) in tail_skipped {
+            let s = s.max(bad_end);
+            let mut b = vec![0u8; (e - s) as usize];
+            t.read_exact_at(s, &mut b).unwrap();
+            assert_eq!(b, data[s as usize..e as usize]);
+        }
+        assert!(t.skipped_ranges().iter().all(|&(_, e)| e <= bad_end));
+        // The number of underlying reads stays bounded (no per-sector storm over the
+        // whole dead region, no unbounded retries).
+        assert!(t.inner().reads.load(Ordering::Relaxed) < 2000);
+    }
+
+    #[test]
+    fn tolerant_fully_dead_read_is_bounded() {
+        let t = TolerantBlockDevice::with_sector_size(
+            CountingFaulty {
+                data: vec![1u8; 8 << 20],
+                bad: 0..(8 << 20),
+                reads: AtomicUsize::new(0),
+            },
+            512,
+        );
+        let mut buf = vec![1u8; 8 << 20];
+        assert_eq!(t.read_at(0, &mut buf).unwrap(), 8 << 20);
+        assert!(buf.iter().all(|&b| b == 0));
+        // ~64 sectors per 1 MiB window plus logarithmic probes, not 16384 sectors.
+        let reads = t.inner().reads.load(Ordering::Relaxed);
+        assert!(reads < 8 * 400, "{reads} reads");
+        assert!(t.bad_sector_count() < 16384);
+        assert!(t.skipped_bytes() > 0);
+    }
+
+    #[test]
+    fn range_set_insert_and_remove() {
+        let mut r = RangeSet::default();
+        r.insert(10, 20);
+        r.insert(30, 40);
+        r.insert(20, 30);
+        assert_eq!(r.0, vec![(10, 40)]);
+        r.remove(15, 25);
+        assert_eq!(r.0, vec![(10, 15), (25, 40)]);
+        r.remove(0, 12);
+        assert_eq!(r.0, vec![(12, 15), (25, 40)]);
+        r.remove(14, 100);
+        assert_eq!(r.0, vec![(12, 14)]);
+        assert_eq!(r.total(), 2);
+        assert_eq!(r.next_overlap(0, 13), Some((12, 14)));
+        assert_eq!(r.next_overlap(14, 20), None);
+    }
+
+    #[test]
+    fn cached_device_remembers_failed_pages() {
+        let cf = CachedBlockDevice::new(CountingFaulty {
+            data: vec![0xCD; 64 << 10],
+            bad: 8192..12288,
+            reads: AtomicUsize::new(0),
+        });
+        let mut blk = vec![0u8; 4096];
+        cf.read_exact_at(0, &mut blk).unwrap();
+        // One failed page read + one exact read.
+        assert_eq!(cf.inner().reads.load(Ordering::Relaxed), 2);
+        for _ in 0..10 {
+            cf.read_exact_at(0, &mut blk).unwrap();
+            cf.read_exact_at(4096, &mut blk).unwrap();
+        }
+        // Exact reads only from then on: no repeated full-page attempts.
+        assert_eq!(cf.inner().reads.load(Ordering::Relaxed), 22);
+        assert!(cf.read_exact_at(8192, &mut blk).is_err());
+        // Other pages are still cached normally.
+        cf.read_exact_at(16384, &mut blk).unwrap();
+        let before = cf.inner().reads.load(Ordering::Relaxed);
+        cf.read_exact_at(20480, &mut blk).unwrap();
+        assert_eq!(cf.inner().reads.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn cached_device_caches_short_last_page_only() {
+        let data: Vec<u8> = (0..20_000u32).map(|i| i as u8).collect();
+        let cached = CachedBlockDevice::new(MemoryBlockDevice::new(data.clone()));
+        let mut b = vec![0u8; 8000];
+        assert_eq!(cached.read_at(16_384, &mut b).unwrap(), 20_000 - 16_384);
+        assert_eq!(b[..20_000 - 16_384], data[16_384..]);
+    }
+
+    #[test]
+    fn file_device_unaligned_large_and_small_reads() {
+        let dir = std::env::temp_dir().join(format!("bib-io-device-ua-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img.bin");
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        for align in [512u32, 4096, 32768] {
+            let f = FileBlockDevice::open_with_alignment(&path, align).unwrap();
+            for (off, len) in [
+                (1usize, 10usize),
+                (511, 2),
+                (4095, 20_000),
+                (100, 100_000),
+                (199_990, 100),
+                (0, 200_000),
+                (12_345, 150_000),
+            ] {
+                let mut b = vec![0u8; len];
+                let n = f.read_at(off as u64, &mut b).unwrap();
+                let expect = len.min(data.len() - off);
+                assert_eq!(n, expect, "align {align} off {off} len {len}");
+                assert_eq!(b[..n], data[off..off + n]);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

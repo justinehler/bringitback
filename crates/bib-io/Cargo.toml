@@ -15,7 +15,7 @@ serde_json.workspace = true
 # (QCOW2 compression type 1). All pure Rust.
 miniz_oxide.workspace = true
 plist = { version = "1.7", default-features = false }
-ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+ruzstd.workspace = true
 
 [dev-dependencies]
 # Encoder used only to build LZFSE-compressed DMG test fixtures.

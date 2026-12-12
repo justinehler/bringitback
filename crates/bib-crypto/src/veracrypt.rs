@@ -180,17 +180,24 @@ pub fn unlock(
             attempts.push((off, loc, prf, iterations(prf, pim, tc)));
         }
     }
-    let mut cache: Vec<(u64, Vec<u8>)> = Vec::new();
+    // Read every header location once. An unreadable location (a bad sector 0, say)
+    // is skipped: the backup header at the end of the volume may still open it.
+    let mut headers: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut read_err = None;
+    for &(off, _) in &locs {
+        match read_vec(&*dev, off, HEADER_SIZE) {
+            Ok(r) => headers.push((off, r)),
+            Err(e) => read_err = Some(e),
+        }
+    }
+    if headers.is_empty() {
+        return Err(read_err.unwrap_or(CryptoError::NotEncrypted));
+    }
     for (off, loc, prf, iters) in attempts {
-        let raw = match cache.iter().find(|(o, _)| *o == off) {
-            Some((_, r)) => r.clone(),
-            None => {
-                let r = read_vec(&*dev, off, HEADER_SIZE)?;
-                cache.push((off, r.clone()));
-                r
-            }
+        let Some((_, raw)) = headers.iter().find(|(o, _)| *o == off) else {
+            continue;
         };
-        if let Some((hdr, keys)) = try_header(&raw, password, prf, iters, loc)? {
+        if let Some((hdr, keys)) = try_header(raw, password, prf, iters, loc)? {
             return VeraCryptDevice::new(dev, hdr, &keys);
         }
     }

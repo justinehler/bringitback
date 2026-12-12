@@ -21,7 +21,9 @@
 //! non-canonical names, such as upper-case hex or leading zeros, are still found), and
 //! keeps a bounded LRU of open band files so that even a Time Machine bundle with tens of
 //! thousands of bands never exhausts file descriptors. Encrypted bundles are rejected as
-//! unsupported.
+//! unsupported. Only regular files are opened: a band or plist that is a symlink, FIFO or
+//! device node is refused, so a crafted bundle can neither hang the reader nor make it
+//! read outside the bundle.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -170,7 +172,23 @@ pub(crate) fn parse_info(bytes: &[u8]) -> Result<SparseBundleInfo> {
     })
 }
 
+/// Fails unless `path` itself is a regular file: a symlink (which could point outside
+/// the bundle), a FIFO (opening it would block until a writer appears), a socket or a
+/// device node is refused. `NotFound` is passed through unchanged.
+fn regular_file(path: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_file() {
+        Ok(())
+    } else {
+        Err(corrupt(format!(
+            "{} is not a regular file (symlink, FIFO or device)",
+            path.display()
+        )))
+    }
+}
+
 fn read_small(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    regular_file(path)?;
     let file = std::fs::File::open(path)?;
     let mut v = Vec::new();
     file.take(max + 1).read_to_end(&mut v)?;
@@ -327,10 +345,10 @@ impl BlockDevice for SparseBundleBlockDevice {
                     dst.fill(0);
                     return Ok(());
                 };
-                let handle = match self
-                    .handles
-                    .get_or_load(band, || FileBlockDevice::open(&path).map(Band))
-                {
+                let handle = match self.handles.get_or_load(band, || {
+                    regular_file(&path)?;
+                    FileBlockDevice::open(&path).map(Band)
+                }) {
                     Ok(h) => h,
                     // Deleted since the bundle was opened: still a hole.
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -532,6 +550,46 @@ mod tests {
         assert!(SparseBundleBlockDevice::open(&dir).is_err());
         std::fs::remove_dir_all(root.join("bands")).unwrap();
         assert!(SparseBundleBlockDevice::open(&root).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_and_fifo_members_are_refused() {
+        let dir = scratch_dir("sb-links");
+        let band = 4096usize;
+        let data = sample(band * 7, band);
+        let root =
+            testgen::sparsebundle(&dir, "l.sparsebundle", &data, band, BundleOpts::default());
+        // A band replaced by a symlink to a file outside the bundle: reading it fails
+        // instead of following the link.
+        let outside = dir.join("outside.bin");
+        std::fs::write(&outside, vec![0x77u8; band]).unwrap();
+        std::fs::remove_file(root.join("bands/0")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("bands/0")).unwrap();
+        let dev = SparseBundleBlockDevice::open(&root).unwrap();
+        let mut buf = vec![0u8; 512];
+        let err = dev.read_at(0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Other bands still read.
+        dev.read_exact_at(3 * band as u64, &mut buf).unwrap();
+        // A symlinked Info.plist is not followed (Info.bckup takes over).
+        let plist = std::fs::read(root.join("Info.plist")).unwrap();
+        let elsewhere = dir.join("elsewhere.plist");
+        std::fs::write(&elsewhere, &plist).unwrap();
+        std::fs::remove_file(root.join("Info.plist")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("Info.plist")).unwrap();
+        let dev = SparseBundleBlockDevice::open(&root).unwrap();
+        assert!(dev.info().from_backup);
+        // A FIFO in place of Info.bckup must not block the open.
+        std::fs::remove_file(root.join("Info.bckup")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.join("Info.bckup"))
+            .status()
+            .is_ok_and(|s| s.success());
+        if made {
+            assert!(SparseBundleBlockDevice::open(&root).is_err());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
