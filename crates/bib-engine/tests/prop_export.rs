@@ -56,7 +56,7 @@ fn random_name(rng: &mut Rng) -> String {
                 s.push_str(&" ".repeat(rng.usize(3)));
             }
             if rng.chance(1, 2) {
-                s.push_str(*rng.pick(&[".txt", ".tar.gz", ".", "..", ". ", ".jpg  "]));
+                s.push_str(rng.pick_str(&[".txt", ".tar.gz", ".", "..", ". ", ".jpg  "]));
             }
         }
         // Long names around the 240-byte limit, multi-byte characters at the cut.
@@ -67,12 +67,12 @@ fn random_name(rng: &mut Rng) -> String {
                 s.push_str(unit);
             }
             if rng.chance(1, 2) {
-                s.push_str(*rng.pick(&[".jpeg", ".x", ".verylongextension123", "...", ".  "]));
+                s.push_str(rng.pick_str(&[".jpeg", ".x", ".verylongextension123", "...", ".  "]));
             }
         }
         _ => {
             for _ in 0..rng.range(0, 12) {
-                s.push_str(*rng.pick(&PIECES));
+                s.push_str(rng.pick_str(&PIECES));
             }
         }
     }
@@ -200,7 +200,7 @@ fn same_run_collisions_never_lose_data_under_any_policy() {
         // Files of the user already in the destination.
         let mut user: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for _ in 0..rng.below(4) {
-            let name = sanitize_component(*rng.pick(&POOL));
+            let name = sanitize_component(rng.pick_str(&POOL));
             let bytes = format!("user file {name}").into_bytes();
             std::fs::write(out.join(&name), &bytes).unwrap();
             user.insert(name, bytes);

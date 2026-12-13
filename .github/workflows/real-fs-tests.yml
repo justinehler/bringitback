@@ -325,8 +325,7 @@ jobs:
           # Real Linux kernel NFSv3 mount test
           if command -v mount.nfs >/dev/null 2>&1 || [[ -x /sbin/mount.nfs ]]; then
             echo "==> Testing real Linux kernel mount -t nfs against bib mount"
-            MNT_NFS="$WORK/nfs-mnt"
-            mkdir -p "$MNT_NFS"
+            MNT_NFS="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-nfs-mnt.XXXXXX")"
             FIFO="$WORK/mount.fifo"
             mkfifo "$FIFO"
             exec 3<>"$FIFO"
@@ -382,6 +381,7 @@ jobs:
               sudo umount -lf "$MNT_NFS" >/dev/null 2>&1 || true
             fi
             wait "$MOUNT_PID" 2>/dev/null || true
+            rm -rf "$MNT_NFS"
             MOUNT_PID=""
             MNT_NFS=""
           else
@@ -657,8 +657,7 @@ jobs:
           # Real macOS mount_nfs test against bib mount
           echo ""
           echo "==> Testing real macOS mount_nfs against bib mount"
-          MNT_NFS="$WORK/nfs-mnt"
-          mkdir -p "$MNT_NFS"
+          MNT_NFS="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-nfs-mnt.XXXXXX")"
           FIFO="$WORK/mount.fifo"
           mkfifo "$FIFO"
           exec 3<>"$FIFO"
@@ -706,6 +705,7 @@ jobs:
             umount -f "$MNT_NFS" >/dev/null 2>&1 || true
           fi
           wait "$MOUNT_PID" 2>/dev/null || true
+          rm -rf "$MNT_NFS"
           MOUNT_PID=""
           MNT_NFS=""
           echo "REAL MACOS SPARSE & NFS SUITE PASSED"

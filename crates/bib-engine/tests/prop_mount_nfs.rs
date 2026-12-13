@@ -847,7 +847,7 @@ mod nfs {
                 entries.push(fs_entry(
                     100 + i as u64,
                     Some(2),
-                    rng.pick(&names),
+                    rng.pick(&names).as_str(),
                     kind,
                     size,
                 ));

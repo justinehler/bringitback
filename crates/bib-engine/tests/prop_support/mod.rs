@@ -53,6 +53,11 @@ impl Rng {
         &items[self.usize(items.len())]
     }
 
+    #[allow(dead_code)]
+    pub fn pick_str<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.usize(items.len())]
+    }
+
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
         for i in (1..items.len()).rev() {
             let j = self.usize(i + 1);

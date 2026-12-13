@@ -636,9 +636,9 @@ const EXTS: [&str; 7] = [".jpg", ".txt", ".pdf", ".mp4", ".zip", "", ".JPG"];
 fn random_file_name(rng: &mut Rng) -> String {
     let mut s = String::new();
     for _ in 0..rng.range(1, 4) {
-        s.push_str(rng.pick(&NAME_PIECES));
+        s.push_str(rng.pick_str(&NAME_PIECES));
     }
-    s.push_str(rng.pick(&EXTS));
+    s.push_str(rng.pick_str(&EXTS));
     s
 }
 
