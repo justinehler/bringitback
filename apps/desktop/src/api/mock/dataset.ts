@@ -25,6 +25,8 @@ export interface MockEntry extends FsEntry {
   deletedXid: number | null;
   physical: number;
   scene?: Scene;
+  /** Pixel size of photos and videos, for painting mock previews. */
+  dimensions?: { width: number; height: number };
   /** Deleted data reads back as zeros (TRIM) rather than foreign data. */
   zeroFill: boolean;
   /** Only found by the signature carver (deep scan). */

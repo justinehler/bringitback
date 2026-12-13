@@ -102,8 +102,6 @@ export interface BibBridge {
 
   // Recovery
   pickDestination(): Promise<DestinationInfo | null>;
-  /** Mock mode offers a fixed list of destinations; Tauri mode returns []. */
-  suggestedDestinations(): Promise<DestinationInfo[]>;
   checkDestination(path: string, sessionId: string): Promise<DestinationCheck>;
   startRecovery(plan: RecoveryPlan): Promise<string>;
   cancelRecovery(jobId: string): Promise<void>;
@@ -344,7 +342,6 @@ async function createTauriBridge(): Promise<BibBridge> {
       if (!path) return null;
       return call<DestinationInfo>("describe_path", { path });
     },
-    suggestedDestinations: async () => [],
     checkDestination: (path, sessionId) => call("check_destination", { path, sessionId }),
     startRecovery: (plan) => call("start_recovery", { plan }),
     cancelRecovery: (jobId) => call("cancel_recovery", { jobId }),

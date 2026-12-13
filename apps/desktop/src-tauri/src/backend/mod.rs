@@ -10,6 +10,7 @@
 //! block (the shell calls them from `spawn_blocking`). Each scan writes through its own
 //! SQLite connection while previews and queries read through others (WAL mode).
 
+mod cache;
 pub mod convert;
 mod devices;
 mod extras;
@@ -44,10 +45,14 @@ use bib_io::{
 
 use crate::error::{BridgeError, BridgeResult};
 use crate::models::*;
+use cache::LruCache;
 use convert::{fs_entry, iso_ms, now_ms, parse_entry_id, partition_id, preview_kind, VolumeCtx};
 use io_priority::*;
 use preview_ops::*;
-pub use preview_ops::{StreamInfo, TRANSCODE_MAX_DIM, TRANSCODE_MAX_SOURCE};
+pub use preview_ops::{
+    StreamInfo, THUMB_MAX_SIZE, THUMB_MAX_SOURCE, THUMB_MIN_SIZE, TRANSCODE_MAX_DIM,
+    TRANSCODE_MAX_SOURCE,
+};
 #[cfg(test)]
 use recovery::*;
 use scan::*;
@@ -184,17 +189,11 @@ struct Inner {
     unlocked: Mutex<HashMap<String, UnlockCredentials>>,
     sessions: Mutex<HashMap<String, Arc<ScanHandle>>>,
     jobs: Mutex<HashMap<String, jobs::RunningJob>>,
-    /// Small LRU of extracted camera RAW embedded JPEG previews so `get_preview` +
-    /// `bib-preview://` don't extract the same 16 MiB RAW file twice.
-    raw_thumb_cache: Mutex<Vec<RawThumbEntry>>,
-    /// Byte-budgeted LRU of recently previewed small files (<= 4 MiB) so `bib-preview://`
-    /// and repeat `get_preview` calls serve them straight from RAM.
-    preview_bytes_cache: Mutex<Vec<PreviewBytesEntry>>,
+    /// Bounded LRUs of preview content (small files, RAW previews, transcoded rasters
+    /// and grid thumbnails) so `get_preview` and `bib-preview://` hit RAM, not the disk.
+    preview_caches: PreviewCaches,
     /// Priority gate so interactive previews and recovery preempt background scan reads.
     io_priority: Arc<IoPriority>,
-    /// Small LRU of raster previews decoded to PNG (TIFF, PSD, EXR, HEIC, ...):
-    /// `(mime, bytes, width, height)`.
-    transcode_cache: Mutex<Vec<TranscodeEntry>>,
     /// Decrypted containers and assembled arrays, by virtual id.
     virtuals: Mutex<HashMap<String, Arc<virtual_dev::VirtualDevice>>>,
     /// Encrypted partition id -> virtual id of its decrypted plaintext.
@@ -220,7 +219,6 @@ struct Inner {
 
 /// A decoded raster preview: `(mime, bytes, source width, source height)`.
 pub type TranscodedPreview = (&'static str, Vec<u8>, u32, u32);
-type TranscodeEntry = ((String, String), TranscodedPreview);
 type CryptoCache =
     Mutex<HashMap<String, (Instant, HashMap<u32, bib_crypto::EncryptedContainerInfo>)>>;
 
@@ -351,10 +349,8 @@ impl Backend {
                 unlocked: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 jobs: Mutex::new(HashMap::new()),
-                raw_thumb_cache: Mutex::new(Vec::new()),
-                preview_bytes_cache: Mutex::new(Vec::new()),
+                preview_caches: PreviewCaches::new(),
                 io_priority: Arc::new(IoPriority::default()),
-                transcode_cache: Mutex::new(Vec::new()),
                 virtuals: Mutex::new(HashMap::new()),
                 containers: Mutex::new(HashMap::new()),
                 attached: Mutex::new(attached),
@@ -424,9 +420,7 @@ impl Backend {
     /// Forgets the cached preview bytes, RAW thumbnails and transcoded previews of a
     /// scan (decrypted content must not linger in memory once its source is locked).
     fn purge_preview_caches(&self, session_id: &str) {
-        lock(&self.inner.raw_thumb_cache).retain(|((sid, _), _)| sid != session_id);
-        lock(&self.inner.preview_bytes_cache).retain(|((sid, _), _)| sid != session_id);
-        lock(&self.inner.transcode_cache).retain(|((sid, _), _)| sid != session_id);
+        self.inner.preview_caches.purge_session(session_id);
     }
 
     fn open_source(&self, path: &Path) -> BridgeResult<Source> {

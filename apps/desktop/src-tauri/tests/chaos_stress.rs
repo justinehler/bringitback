@@ -782,11 +782,12 @@ fn suite1_lock_convoy_and_priority_inversion() {
 
         // Measure standalone TIFF transcode time so we know how expensive CPU decode+PNG encode is
         let t0 = Instant::now();
-        let transcoded = backend
-            .read_transcoded_preview(&sess.id, &tiff_a.id)
-            .unwrap();
+        let transcoded = backend.get_preview(&sess.id, &tiff_a.id).unwrap();
         let tiff_cpu_time = t0.elapsed();
-        assert!(transcoded.is_some(), "TIFF should transcode to PNG");
+        assert!(
+            matches!(transcoded, PreviewPayload::Image { width, .. } if width > 0),
+            "TIFF should transcode to PNG"
+        );
 
         // Now start transcoding tiff_b on a background thread while firing concurrent fast
         // previews & read_hex on jpg and notes!
@@ -795,8 +796,8 @@ fn suite1_lock_convoy_and_priority_inversion() {
         let tid_b = tiff_b.id.clone();
         let transcode_thread = std::thread::spawn(move || {
             let t = Instant::now();
-            let res = b1.read_transcoded_preview(&sid1, &tid_b).unwrap();
-            assert!(res.is_some());
+            let res = b1.get_preview(&sid1, &tid_b).unwrap();
+            assert!(matches!(res, PreviewPayload::Image { width, .. } if width > 0));
             t.elapsed()
         });
 

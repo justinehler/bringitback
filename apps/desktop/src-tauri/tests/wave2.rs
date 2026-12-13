@@ -180,7 +180,7 @@ fn scanned() -> Setup {
     let session = backend
         .wait_for_scan(&started.id, Duration::from_secs(60))
         .unwrap();
-    let entries = backend.get_all_entries(&session.id).unwrap();
+    let entries = backend.get_entries(&session.id).unwrap();
     Setup {
         _tmp: tmp,
         root,

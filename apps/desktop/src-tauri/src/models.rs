@@ -200,8 +200,6 @@ pub struct DeviceInfo {
     pub name: String,
     pub model: String,
     pub vendor: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub serial: Option<String>,
     pub node: String,
     pub bus: BusKind,
     pub media: MediaKind,
@@ -511,13 +509,6 @@ pub enum EntryKind {
     Folder,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Dimensions {
-    pub width: u32,
-    pub height: u32,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FsEntry {
@@ -538,8 +529,6 @@ pub struct FsEntry {
     pub source: EntrySource,
     pub preview: PreviewKind,
     pub meta: FsMeta,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dimensions: Option<Dimensions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_sec: Option<f64>,
 }
@@ -593,29 +582,6 @@ pub struct HexBlock {
     pub file_size: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExifInfo {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub camera: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lens: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub focal_length: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub aperture: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shutter: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub iso: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub taken: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gps: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color_space: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TextLanguage {
@@ -641,9 +607,6 @@ pub enum PreviewPayload {
         width: u32,
         height: u32,
         format: String,
-        exif: Option<ExifInfo>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        damaged_from_row: Option<f64>,
     },
     Text {
         language: TextLanguage,

@@ -16,7 +16,6 @@ import {
   type DeviceInfo,
   type DuplicateGroupInfo,
   type DuplicateScanProgress,
-  type ExifInfo,
   type ExtentRun,
   type FilesystemKind,
   type FsEntry,
@@ -556,31 +555,6 @@ export function createMockBridge(): BibBridge {
 
   /* -------------------------------- previews ------------------------------ */
 
-  function exifFor(e: MockEntry): ExifInfo | null {
-    if (e.name.toLowerCase().endsWith(".png")) return null;
-    const r = rng(`${e.id}:exif`);
-    const cam = /^IMG_/.test(e.name) ? "Apple iPhone 15 Pro" : /^DJI/.test(e.name) ? "DJI Mini 4 Pro" : e.scene === "document" ? "Apple iPhone 13" : "Sony ILCE-7M4";
-    const lens = cam.startsWith("Apple") ? "iPhone 15 Pro back triple camera 6.765mm f/1.78" : cam.startsWith("DJI") ? "24mm f/1.7" : pick(r, ["FE 24-70mm F2.8 GM II", "FE 85mm F1.8", "FE 16-35mm F4 G"]);
-    const gps: Record<string, string> = {
-      glacier: "64.1466° N, 21.9426° W",
-      alpine: "46.4102° N, 11.8440° E",
-      coast: "38.7139° N, 9.1334° W",
-      night: "38.7110° N, 9.1366° W",
-      aerial: "46.5405° N, 12.1357° E",
-    };
-    return {
-      camera: cam,
-      lens,
-      focalLength: cam.startsWith("Sony") ? `${pick(r, [24, 35, 50, 70, 85])} mm` : "24 mm",
-      aperture: `f/${pick(r, [1.8, 2.8, 4, 5.6, 8, 11])}`,
-      shutter: `1/${pick(r, [60, 125, 250, 500, 1000, 2000])} s`,
-      iso: pick(r, [100, 200, 400, 800, 1600, 3200]),
-      taken: e.modified ?? undefined,
-      gps: e.scene ? gps[e.scene] : undefined,
-      colorSpace: cam.startsWith("Apple") ? "Display P3" : "sRGB",
-    };
-  }
-
   async function preview(e: MockEntry): Promise<PreviewPayload> {
     const ext = e.name.split(".").pop()?.toLowerCase() ?? "";
     if (e.health === "overwritten") {
@@ -596,7 +570,7 @@ export function createMockBridge(): BibBridge {
         const damagedFrom = e.health === "partial" ? Math.max(0.28, Math.min(0.85, e.recoverable)) : undefined;
         const url = await paintToUrl({ scene: e.scene ?? "coast", seed: e.id, width: w, height: h, damagedFrom });
         const format = ext === "arw" ? "Sony ARW (embedded JPEG preview)" : ext === "heic" ? "HEIC" : ext.toUpperCase();
-        return { kind: "image", url, width: dims.width, height: dims.height, format, exif: exifFor(e), damagedFromRow: damagedFrom };
+        return { kind: "image", url, width: dims.width, height: dims.height, format };
       }
       case "text": {
         const sample = textSampleFor(e.name);
@@ -919,10 +893,6 @@ export function createMockBridge(): BibBridge {
     async pickDestination() {
       await wait(300);
       return PICKED;
-    },
-
-    async suggestedDestinations() {
-      return DESTINATIONS;
     },
 
     async checkDestination(path, sid) {

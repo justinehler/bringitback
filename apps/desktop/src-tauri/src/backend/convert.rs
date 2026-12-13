@@ -487,7 +487,6 @@ pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> Dev
         name: d.name.clone(),
         model: d.name.clone(),
         vendor: String::new(),
-        serial: None,
         node: d.path.clone(),
         bus: bus_kind(d.bus_type, d.is_removable),
         media: media_kind(d),
@@ -734,7 +733,6 @@ pub fn image_device(
         name: name.clone(),
         model: "Disk image".into(),
         vendor: String::new(),
-        serial: None,
         node: info.path.clone(),
         bus: BusKind::Image,
         media: MediaKind::Image,
@@ -1179,7 +1177,6 @@ pub fn fs_entry(
         source: entry_source(e, d, vol),
         preview: preview_kind(e.kind, e.extension.as_deref()),
         meta: fs_meta(e, d, vol, parent_inode),
-        dimensions: None,
         duration_sec: None,
     }
 }

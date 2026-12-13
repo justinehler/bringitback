@@ -59,6 +59,9 @@ bib-crypto = { path = "../../../crates/bib-crypto" }
 bib-raid = { path = "../../../crates/bib-raid" }
 # SHA-256 of repaired copies added to the recovery manifest.
 sha2 = "0.10"
+# Server-side grid thumbnails: decode JPEG/PNG and re-encode a small JPEG (the same
+# `image` crate and codecs the engine already links; no new dependencies).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [dev-dependencies]
 apfs-testgen = { path = "../../../crates/apfs-testgen" }

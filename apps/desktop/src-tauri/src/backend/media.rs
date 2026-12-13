@@ -100,6 +100,90 @@ pub fn image_info(head: &[u8]) -> Option<(u32, u32, &'static str)> {
     None
 }
 
+/// The EXIF thumbnail of a JPEG (the `JPEGInterchangeFormat` of `IFD1`) and the
+/// image's EXIF orientation (1-8), from the head of the file: APP1 holds at most 64 KiB
+/// and comes before the image data, so the first ~72 KiB always contain it. `None` when
+/// the file has no EXIF thumbnail.
+pub fn jpeg_exif_thumbnail(head: &[u8]) -> Option<(&[u8], Option<u8>)> {
+    if head.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut pos = 2usize;
+    for _ in 0..64 {
+        if *head.get(pos)? != 0xFF {
+            return None;
+        }
+        let mut m = pos + 1;
+        while *head.get(m)? == 0xFF {
+            m += 1;
+        }
+        let marker = *head.get(m)?;
+        let seg = m + 1;
+        // Start of scan / end of image: no EXIF before the image data.
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            pos = seg;
+            continue;
+        }
+        let len = usize::try_from(be16(head, seg)?).ok()?;
+        if len < 2 {
+            return None;
+        }
+        let body = head.get(seg + 2..seg + len)?;
+        if marker == 0xE1 && body.starts_with(b"Exif\0\0") {
+            return exif_thumbnail(body.get(6..)?);
+        }
+        pos = seg + len;
+    }
+    None
+}
+
+/// Reads IFD0 (orientation) and IFD1 (thumbnail offset and length) of a TIFF-structured
+/// EXIF block.
+fn exif_thumbnail(tiff: &[u8]) -> Option<(&[u8], Option<u8>)> {
+    let le = match tiff.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| if le { le16(tiff, at) } else { be16(tiff, at) };
+    let u32_at = |at: usize| if le { le32(tiff, at) } else { be32(tiff, at) };
+    let offset = |v: u32| usize::try_from(v).ok().filter(|&o| o < tiff.len());
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let ifd0 = offset(u32_at(4)?)?;
+    let n0 = usize::try_from(u16_at(ifd0)?).ok()?.min(512);
+    let mut orientation = None;
+    for i in 0..n0 {
+        let e = ifd0 + 2 + i * 12;
+        if u16_at(e)? == 0x0112 {
+            orientation = u16_at(e + 8)
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|v| (1..=8).contains(v));
+        }
+    }
+    let ifd1 = offset(u32_at(ifd0 + 2 + n0 * 12)?).filter(|&o| o > 0)?;
+    let n1 = usize::try_from(u16_at(ifd1)?).ok()?.min(512);
+    let (mut start, mut len) = (None, None);
+    for i in 0..n1 {
+        let e = ifd1 + 2 + i * 12;
+        match u16_at(e)? {
+            0x0201 => start = u32_at(e + 8),
+            0x0202 => len = u32_at(e + 8),
+            _ => {}
+        }
+    }
+    let start = usize::try_from(start?).ok()?;
+    let end = start.checked_add(usize::try_from(len?).ok()?)?;
+    let thumb = tiff.get(start..end)?;
+    thumb
+        .starts_with(&[0xFF, 0xD8])
+        .then_some((thumb, orientation))
+}
+
 /// Duration, width, height and codec of an MP4/MOV/M4A file, from its `moov` box.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MovieInfo {
@@ -463,8 +547,77 @@ pub fn pdf_title(data: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A minimal JPEG whose APP1 EXIF block (byte order `bo`) has an orientation in IFD0
+    /// and a thumbnail in IFD1.
+    pub(crate) fn jpeg_with_exif_thumb(little: bool, orientation: u16, thumb: &[u8]) -> Vec<u8> {
+        let w16 = |v: u16| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
+        let w32 = |v: u32| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
+        let mut t = Vec::new();
+        t.extend_from_slice(if little { b"II" } else { b"MM" });
+        t.extend_from_slice(&w16(42));
+        t.extend_from_slice(&w32(8));
+        // IFD0: one entry (orientation, SHORT), then the IFD1 offset.
+        t.extend_from_slice(&w16(1));
+        t.extend_from_slice(&w16(0x0112));
+        t.extend_from_slice(&w16(3));
+        t.extend_from_slice(&w32(1));
+        t.extend_from_slice(&w16(orientation));
+        t.extend_from_slice(&[0, 0]);
+        let ifd1 = 8 + 2 + 12 + 4;
+        t.extend_from_slice(&w32(ifd1));
+        // IFD1: thumbnail offset and length, no next IFD.
+        let data = ifd1 + 2 + 2 * 12 + 4;
+        t.extend_from_slice(&w16(2));
+        for (tag, v) in [(0x0201u16, data), (0x0202, thumb.len() as u32)] {
+            t.extend_from_slice(&w16(tag));
+            t.extend_from_slice(&w16(4));
+            t.extend_from_slice(&w32(1));
+            t.extend_from_slice(&w32(v));
+        }
+        t.extend_from_slice(&w32(0));
+        t.extend_from_slice(thumb);
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(&t);
+        let mut f = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0]; // a tiny APP0 first
+        f.extend_from_slice(&[0xFF, 0xE1]);
+        f.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        f.extend_from_slice(&app1);
+        f.extend_from_slice(&[0xFF, 0xDA, 0, 2, 0xFF, 0xD9]);
+        f
+    }
+
+    #[test]
+    fn exif_thumbnails_and_orientation_are_found_in_both_byte_orders() {
+        let thumb = [0xFF, 0xD8, 0xFF, 0xD9];
+        for little in [true, false] {
+            let f = jpeg_with_exif_thumb(little, 6, &thumb);
+            let (t, o) = jpeg_exif_thumbnail(&f).unwrap();
+            assert_eq!(t, thumb);
+            assert_eq!(o, Some(6));
+        }
+        // No EXIF, truncated heads and garbage never panic.
+        assert!(jpeg_exif_thumbnail(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]).is_none());
+        let f = jpeg_with_exif_thumb(true, 1, &thumb);
+        for cut in 0..f.len() {
+            let _ = jpeg_exif_thumbnail(&f[..cut]);
+        }
+        assert!(jpeg_exif_thumbnail(b"not a jpeg").is_none());
+    }
 
     #[test]
     fn png_and_gif_sizes() {

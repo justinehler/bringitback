@@ -1,24 +1,96 @@
 //! Inspection: entry lookups, previews (raster, RAW, video, text, PDF, audio,
-//! archives), history, extents and hex reads, with their in-memory caches.
+//! archives), grid thumbnails, history, extents and hex reads, with their in-memory
+//! caches.
+
+use std::io::Cursor;
 
 use super::*;
 
 /// Files up to this size are cached in RAM when previewed so `bib-preview://` serves
 /// them instantly without going back to a busy disk a second time.
 pub(super) const PREVIEW_CACHE_MAX_BYTES: u64 = 4 << 20;
-pub(super) const PREVIEW_CACHE_MAX_ENTRIES: usize = 64;
-pub(super) const PREVIEW_CACHE_MAX_TOTAL_BYTES: usize = 32 << 20;
+const PREVIEW_CACHE_MAX_ENTRIES: usize = 64;
+const PREVIEW_CACHE_MAX_TOTAL_BYTES: usize = 32 << 20;
+const TRANSCODE_CACHE_ENTRIES: usize = 8;
+const RAW_CACHE_ENTRIES: usize = 16;
+const THUMB_CACHE_ENTRIES: usize = 512;
+const THUMB_CACHE_MAX_BYTES: usize = 24 << 20;
 
-#[derive(Clone)]
+/// Smallest grid thumbnail served (longest side, pixels).
+pub const THUMB_MIN_SIZE: u32 = 64;
+/// Largest grid thumbnail served (longest side, pixels).
+pub const THUMB_MAX_SIZE: u32 = 512;
+/// Largest image file decoded for a grid thumbnail.
+pub const THUMB_MAX_SOURCE: u64 = 16 << 20;
+/// Head of a JPEG read to find its EXIF thumbnail (APP1 holds at most 64 KiB).
+const EXIF_THUMB_PROBE: u64 = 72 << 10;
+/// Most memory one thumbnail decode may allocate (about 64 megapixels of RGBA).
+const THUMB_DECODE_MAX_ALLOC: u64 = 256 << 20;
+const THUMB_JPEG_QUALITY: u8 = 80;
+
+/// A camera RAW's embedded JPEG preview.
 pub(super) struct RawThumbCacheEntry {
-    pub(super) jpeg_bytes: Vec<u8>,
+    pub(super) jpeg_bytes: Arc<[u8]>,
     pub(super) width: Option<u32>,
     pub(super) height: Option<u32>,
     pub(super) source_format: &'static str,
 }
 
-pub(super) type RawThumbEntry = ((String, String), RawThumbCacheEntry);
-pub(super) type PreviewBytesEntry = ((String, String), Vec<u8>);
+/// A grid thumbnail ready to serve.
+pub(super) struct GridThumb {
+    pub(super) mime: &'static str,
+    pub(super) bytes: Vec<u8>,
+}
+
+/// `(session id, entry id)`.
+pub(super) type PreviewKey = (String, String);
+
+fn preview_key(session_id: &str, entry_id: &str) -> PreviewKey {
+    (session_id.to_string(), entry_id.to_string())
+}
+
+/// The bounded in-memory preview caches of every open scan. Values are `Arc`s, so a
+/// hit never copies a multi-megabyte buffer.
+pub(super) struct PreviewCaches {
+    /// The whole content of recently previewed small files (<= 4 MiB).
+    bytes: Mutex<LruCache<PreviewKey, Arc<[u8]>>>,
+    /// Raster previews decoded to PNG (TIFF, PSD, EXR, HEIC, ...).
+    transcoded: Mutex<LruCache<PreviewKey, Arc<TranscodedPreview>>>,
+    /// Embedded JPEG previews of camera RAW files, so `get_preview` and the preview
+    /// protocol don't extract the same RAW file twice.
+    raw: Mutex<LruCache<PreviewKey, Arc<RawThumbCacheEntry>>>,
+    /// Grid thumbnails, keyed by `(session, "<entry>@<size>")`.
+    thumbs: Mutex<LruCache<PreviewKey, Arc<GridThumb>>>,
+}
+
+impl PreviewCaches {
+    pub(super) fn new() -> Self {
+        Self {
+            bytes: Mutex::new(LruCache::new(
+                PREVIEW_CACHE_MAX_ENTRIES,
+                PREVIEW_CACHE_MAX_TOTAL_BYTES,
+                |b| b.len(),
+            )),
+            transcoded: Mutex::new(LruCache::with_entries(TRANSCODE_CACHE_ENTRIES)),
+            raw: Mutex::new(LruCache::with_entries(RAW_CACHE_ENTRIES)),
+            thumbs: Mutex::new(LruCache::new(
+                THUMB_CACHE_ENTRIES,
+                THUMB_CACHE_MAX_BYTES,
+                |t| t.bytes.len(),
+            )),
+        }
+    }
+
+    /// Forgets everything cached for a scan (decrypted content must not linger in
+    /// memory once its source is closed or locked).
+    pub(super) fn purge_session(&self, session_id: &str) {
+        let keep = |(s, _): &PreviewKey| s != session_id;
+        lock(&self.bytes).retain(keep);
+        lock(&self.transcoded).retain(keep);
+        lock(&self.raw).retain(keep);
+        lock(&self.thumbs).retain(keep);
+    }
+}
 
 /// What the preview protocol needs to stream an entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,8 +99,8 @@ pub struct StreamInfo {
     pub mime: &'static str,
     pub preview: PreviewKind,
     pub is_raw_image: bool,
-    /// Served decoded to PNG (or as an embedded JPEG) via
-    /// [`Backend::read_transcoded_preview`]; the original bytes when that fails.
+    /// Served decoded to PNG (or as an embedded JPEG) through the transcoded preview;
+    /// the original bytes when that fails.
     pub transcode: bool,
 }
 
@@ -36,7 +108,201 @@ pub struct StreamInfo {
 pub const TRANSCODE_MAX_DIM: u32 = 2048;
 /// Largest source file decoded for a transcoded preview.
 pub const TRANSCODE_MAX_SOURCE: u64 = 256 << 20;
-pub(super) const TRANSCODE_CACHE_ENTRIES: usize = 8;
+
+/// Decodes a TIFF, PSD, EXR, HDR, WebP, HEIC or AVIF file to a display-ready PNG (or its
+/// embedded JPEG): `(mime, bytes, source width, source height)`.
+fn transcode(ext: &str, bytes: &[u8]) -> Option<TranscodedPreview> {
+    bib_carver::raster_preview::transcode_preview_to_png(ext, bytes, TRANSCODE_MAX_DIM).map(|p| {
+        (
+            p.mime,
+            p.bytes,
+            p.source_width.unwrap_or(p.width),
+            p.source_height.unwrap_or(p.height),
+        )
+    })
+}
+
+/// The embedded JPEG preview of a camera RAW entry, streamed from the source.
+fn extract_raw(ctx: &RecoveryContext, id: i64) -> Option<RawThumbCacheEntry> {
+    let reader = EntryReadAt::open(ctx, id).ok()?;
+    bib_carver::raw_thumb::extract_raw_preview(&reader, 16 << 20).map(|p| RawThumbCacheEntry {
+        jpeg_bytes: Arc::from(p.jpeg_bytes),
+        width: p.width,
+        height: p.height,
+        source_format: p.source_format,
+    })
+}
+
+/// Up to `len` bytes at `offset` of an entry through an already-open reader (fewer at
+/// the end), for the media parsers. One reader serves every box of an MP4, instead of
+/// looking the entry's extents up again for each read.
+fn read_reader_range(
+    reader: &bib_engine::EntryReader<'_>,
+    offset: u64,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let avail = usize::try_from(reader.len().saturating_sub(offset)).unwrap_or(usize::MAX);
+    let mut buf = vec![0u8; avail.min(len)];
+    let mut done = 0usize;
+    while let Some(rest) = buf.get_mut(done..).filter(|r| !r.is_empty()) {
+        match reader.read_at(offset.saturating_add(done as u64), rest) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(done);
+    Some(buf)
+}
+
+/// The first `cap` bytes of an entry of `size` bytes (empty when unreadable).
+fn read_head(ctx: &RecoveryContext, id: i64, size: u64, cap: u64) -> Vec<u8> {
+    ctx.read_entry_range(id, 0, usize::try_from(size.min(cap)).unwrap_or(0))
+        .unwrap_or_default()
+}
+
+/// Decodes `bytes` (any raster format the engine links, with the file's own codec for
+/// PSD composites and HEIF thumbnails as a fallback) and scales it to at most `size`
+/// pixels on its longest side, honouring the EXIF orientation: a small JPEG, or a PNG
+/// when the image has transparency.
+pub(super) fn scale_to_thumb(bytes: &[u8], ext: &str, size: u32) -> Option<GridThumb> {
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(THUMB_DECODE_MAX_ALLOC);
+    let decoded = (|| {
+        let mut reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        reader.limits(limits.clone());
+        let mut decoder = reader.into_decoder().ok()?;
+        let orientation = decoder.orientation().ok();
+        let mut img = DynamicImage::from_decoder(decoder).ok()?;
+        if let Some(o) = orientation {
+            img.apply_orientation(o);
+        }
+        Some(img)
+    })();
+    let img = match decoded {
+        Some(img) => img,
+        None => {
+            let p = bib_carver::raster_preview::transcode_preview_to_png(ext, bytes, size)?;
+            let mut reader = ImageReader::with_format(
+                Cursor::new(p.bytes.as_slice()),
+                match p.mime {
+                    "image/jpeg" => ImageFormat::Jpeg,
+                    _ => ImageFormat::Png,
+                },
+            );
+            reader.limits(limits);
+            reader.decode().ok()?
+        }
+    };
+    encode_thumb(img, size)
+}
+
+/// Scales an image down to `size` and encodes it (JPEG, or PNG when it has
+/// transparent pixels).
+fn encode_thumb(img: image::DynamicImage, size: u32) -> Option<GridThumb> {
+    use image::ImageFormat;
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+    let img = if img.width() > size || img.height() > size {
+        img.thumbnail(size, size)
+    } else {
+        img
+    };
+    let mut out = Vec::new();
+    // Decoders often hand back RGBA for fully opaque images: only real transparency
+    // needs a PNG (checked on the already-small thumbnail).
+    let transparent = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < u8::MAX);
+    if transparent {
+        img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .ok()?;
+        return Some(GridThumb {
+            mime: "image/png",
+            bytes: out,
+        });
+    }
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, THUMB_JPEG_QUALITY)
+        .encode_image(&img.to_rgb8())
+        .ok()?;
+    Some(GridThumb {
+        mime: "image/jpeg",
+        bytes: out,
+    })
+}
+
+/// A JPEG's EXIF thumbnail when it is big enough for a `size` tile (at least half of
+/// it: tiles are drawn at half their pixel size on high-density screens), rotated to
+/// the image's EXIF orientation (the thumbnail itself carries none).
+fn exif_thumb(head: &[u8], size: u32) -> Option<GridThumb> {
+    let (thumb, orientation) = media::jpeg_exif_thumbnail(head)?;
+    let (w, h, _) = media::image_info(thumb)?;
+    if w.max(h).saturating_mul(2) < size {
+        return None;
+    }
+    match orientation.and_then(image::metadata::Orientation::from_exif) {
+        None | Some(image::metadata::Orientation::NoTransforms) => Some(GridThumb {
+            mime: "image/jpeg",
+            bytes: thumb.to_vec(),
+        }),
+        Some(o) => {
+            let mut img =
+                image::load_from_memory_with_format(thumb, image::ImageFormat::Jpeg).ok()?;
+            img.apply_orientation(o);
+            encode_thumb(img, size)
+        }
+    }
+}
+
+/// What every preview arm needs: the scan, its view, the entry and what is known of
+/// its content.
+pub(super) struct PreviewJob<'a> {
+    pub(super) h: &'a ScanHandle,
+    pub(super) view: &'a View,
+    pub(super) creds: Option<&'a UnlockCredentials>,
+    pub(super) e: &'a SessionEntry,
+    pub(super) ext: String,
+    pub(super) kind: PreviewKind,
+    /// The content status already known (stored, or implied), if any.
+    pub(super) pre_status: Option<EngineContentStatus>,
+    pub(super) is_running: bool,
+}
+
+impl PreviewJob<'_> {
+    /// The known status, else one classified from the whole content in `bytes`.
+    fn status_from(&self, bytes: &[u8]) -> EngineContentStatus {
+        self.pre_status
+            .unwrap_or_else(|| Backend::classify_from_full_bytes(self.e, bytes))
+    }
+
+    /// The known status, else one probed from the head and tail of the content.
+    fn probe_status(&self, ctx: &RecoveryContext) -> EngineContentStatus {
+        self.pre_status
+            .unwrap_or_else(|| verify_entry_content(ctx, self.e))
+    }
+
+    /// The whole content when it is at most `full_limit` bytes (classified from it),
+    /// else the status probed and the first `head_cap` bytes (nothing once the blocks
+    /// are known to be zeroed).
+    fn full_or_head(
+        &self,
+        ctx: &RecoveryContext,
+        full_limit: u64,
+        head_cap: u64,
+    ) -> (EngineContentStatus, Vec<u8>) {
+        if self.e.size <= full_limit {
+            let full = read_head(ctx, self.e.id, self.e.size, u64::MAX);
+            return (self.status_from(&full), full);
+        }
+        let st = self.probe_status(ctx);
+        if st == EngineContentStatus::ZeroedTrim {
+            return (st, Vec::new());
+        }
+        (st, read_head(ctx, self.e.id, self.e.size, head_cap))
+    }
+}
 
 /// Adapts a single recovered entry to `bib_carver::ReadAt` so RAW thumbnail
 /// extraction, Archive Peek and SQLite deleted-record carving stream straight
@@ -168,6 +434,124 @@ pub(super) fn format_sqlite_preview(res: &bib_carver::sqlite_carve::SqliteCarveR
     out
 }
 
+/// `true` when the content can't be parsed at all (erased, or other data now).
+fn is_unusable(st: EngineContentStatus) -> bool {
+    matches!(
+        st,
+        EngineContentStatus::ZeroedTrim | EngineContentStatus::HeaderMismatch
+    )
+}
+
+/// Duration, size and codecs of an MP4/MOV entry, read through one entry reader.
+fn movie_info(ctx: &RecoveryContext, id: i64, size: u64) -> Option<media::MovieInfo> {
+    let reader = ctx.open_entry_reader(id).ok()?;
+    media::movie_info(size, &mut |off, len| read_reader_range(&reader, off, len))
+}
+
+/// Structured previews of entries with no media preview: Office text and archive
+/// listings, and the deleted rows of SQLite databases.
+fn structured_preview(
+    ctx: &RecoveryContext,
+    e: &SessionEntry,
+    ext: &str,
+) -> Option<PreviewPayload> {
+    if convert::has_document_preview(ext, &e.name) {
+        if let Ok(Some(doc)) = ctx.document_preview(e.id) {
+            return Some(convert::document_preview_payload(doc));
+        }
+    }
+    let reader = EntryReadAt::open(ctx, e.id).ok()?;
+    if matches!(
+        ext,
+        "zip"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "pages"
+            | "numbers"
+            | "key"
+            | "epub"
+            | "tar"
+            | "tgz"
+            | "gz"
+    ) {
+        if let Ok(summary) = bib_carver::archive_peek::peek_archive(&reader, 500) {
+            return Some(PreviewPayload::Text {
+                language: TextLanguage::Plain,
+                text: format_archive_preview(&summary),
+                truncated: summary.truncated,
+            });
+        }
+    }
+    if matches!(ext, "sqlite" | "sqlite3" | "db") {
+        // Cap the scan to the first 16 MiB so previewing a 500 MB database stays fast
+        // without holding the session lock.
+        struct BoundedReadAt<'a, R>(&'a R, u64);
+        impl<R: bib_carver::ReadAt> bib_carver::ReadAt for BoundedReadAt<'_, R> {
+            fn len(&self) -> u64 {
+                self.0.len().min(self.1)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                let cap = self.len();
+                if offset >= cap {
+                    return Ok(0);
+                }
+                let want = usize::try_from(cap - offset)
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len());
+                self.0
+                    .read_at(offset, buf.get_mut(..want).unwrap_or_default())
+            }
+        }
+        let res = bib_carver::sqlite_carve::carve_sqlite_deleted(
+            &BoundedReadAt(&reader, 16 << 20),
+            None,
+            200,
+        );
+        if res.page_size > 0 {
+            return Some(PreviewPayload::Text {
+                language: TextLanguage::Plain,
+                text: format_sqlite_preview(&res),
+                truncated: res.truncated || e.size > 16 << 20,
+            });
+        }
+    }
+    None
+}
+
+/// The `Image` payload of the preview pane.
+fn image_payload(
+    url: &dyn Fn(&str) -> String,
+    width: u32,
+    height: u32,
+    format: String,
+) -> PreviewPayload {
+    PreviewPayload::Image {
+        url: url("file"),
+        width,
+        height,
+        format,
+    }
+}
+
+fn raw_payload(raw: &RawThumbCacheEntry, url: &dyn Fn(&str) -> String) -> PreviewPayload {
+    image_payload(
+        url,
+        raw.width.unwrap_or(0),
+        raw.height.unwrap_or(0),
+        format!("{} RAW", raw.source_format),
+    )
+}
+
+/// `len` bytes of `bytes` at `offset` (fewer at the end, none past it).
+fn slice_at(bytes: &[u8], offset: u64, len: usize) -> Vec<u8> {
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let end = start.saturating_add(len).min(bytes.len());
+    bytes.get(start..end).unwrap_or_default().to_vec()
+}
+
 impl Backend {
     /* ------------------------------ inspection ----------------------------- */
 
@@ -183,6 +567,19 @@ impl Backend {
         Ok((h, view, id))
     }
 
+    /// The stored row of an entry of a view.
+    pub(super) fn entry_row(
+        &self,
+        view: &View,
+        creds: Option<&UnlockCredentials>,
+        id: i64,
+    ) -> BridgeResult<SessionEntry> {
+        view.with_session(&self.inner, creds, |s| {
+            s.get_entry(id)?
+                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))
+        })
+    }
+
     /// Returns a single entry by id (used by pop-out preview windows).
     pub fn get_entry(&self, session_id: &str, entry_id: &str) -> BridgeResult<FsEntry> {
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
@@ -195,113 +592,47 @@ impl Backend {
         Ok(fs_entry(&e, &d, vol, view.xid, parent))
     }
 
-    pub(super) fn cached_preview_slice(
+    /* -------------------------------- caches ------------------------------- */
+
+    fn caches(&self) -> &PreviewCaches {
+        &self.inner.preview_caches
+    }
+
+    fn cached_bytes(&self, session_id: &str, entry_id: &str) -> Option<Arc<[u8]>> {
+        lock(&self.caches().bytes).get(&preview_key(session_id, entry_id))
+    }
+
+    /// Keeps the whole content of a small file (`bytes` must be all of it).
+    fn cache_bytes(&self, session_id: &str, entry_id: &str, bytes: &[u8]) {
+        if !bytes.is_empty() && bytes.len() as u64 <= PREVIEW_CACHE_MAX_BYTES {
+            lock(&self.caches().bytes).insert(preview_key(session_id, entry_id), Arc::from(bytes));
+        }
+    }
+
+    fn cached_transcode(&self, session_id: &str, entry_id: &str) -> Option<Arc<TranscodedPreview>> {
+        lock(&self.caches().transcoded).get(&preview_key(session_id, entry_id))
+    }
+
+    fn cache_transcode(&self, session_id: &str, entry_id: &str, v: TranscodedPreview) {
+        lock(&self.caches().transcoded).insert(preview_key(session_id, entry_id), Arc::new(v));
+    }
+
+    fn cached_raw(&self, session_id: &str, entry_id: &str) -> Option<Arc<RawThumbCacheEntry>> {
+        lock(&self.caches().raw).get(&preview_key(session_id, entry_id))
+    }
+
+    fn cache_raw(
         &self,
         session_id: &str,
         entry_id: &str,
-        offset: u64,
-        len: usize,
-    ) -> Option<Vec<u8>> {
-        let mut cache = lock(&self.inner.preview_bytes_cache);
-        let pos = cache
-            .iter()
-            .position(|((s, e), _)| s == session_id && e == entry_id)?;
-        let item = cache.remove(pos);
-        let bytes = &item.1;
-        let start = usize::try_from(offset).ok();
-        let slice = match start {
-            None => None,
-            Some(s) if s >= bytes.len() => Some(Vec::new()),
-            Some(s) => {
-                let end = s.saturating_add(len).min(bytes.len());
-                bytes.get(s..end).map(|b| b.to_vec())
-            }
-        };
-        cache.push(item);
-        slice
+        raw: RawThumbCacheEntry,
+    ) -> Arc<RawThumbCacheEntry> {
+        let raw = Arc::new(raw);
+        lock(&self.caches().raw).insert(preview_key(session_id, entry_id), Arc::clone(&raw));
+        raw
     }
 
-    pub(super) fn cached_preview_full(&self, session_id: &str, entry_id: &str) -> Option<Vec<u8>> {
-        let mut cache = lock(&self.inner.preview_bytes_cache);
-        let pos = cache
-            .iter()
-            .position(|((s, e), _)| s == session_id && e == entry_id)?;
-        let item = cache.remove(pos);
-        let out = item.1.clone();
-        cache.push(item);
-        Some(out)
-    }
-
-    pub(super) fn cache_preview_bytes(&self, session_id: &str, entry_id: &str, bytes: Vec<u8>) {
-        if bytes.is_empty() || bytes.len() as u64 > PREVIEW_CACHE_MAX_BYTES {
-            return;
-        }
-        let mut cache = lock(&self.inner.preview_bytes_cache);
-        cache.retain(|((s, e), _)| !(s == session_id && e == entry_id));
-        let mut total: usize = cache.iter().map(|(_, b)| b.len()).sum();
-        while !cache.is_empty()
-            && (cache.len() >= PREVIEW_CACHE_MAX_ENTRIES
-                || total.saturating_add(bytes.len()) > PREVIEW_CACHE_MAX_TOTAL_BYTES)
-        {
-            let evicted = cache.remove(0);
-            total = total.saturating_sub(evicted.1.len());
-        }
-        cache.push(((session_id.to_string(), entry_id.to_string()), bytes));
-    }
-
-    pub(super) fn cached_transcode(
-        &self,
-        session_id: &str,
-        entry_id: &str,
-    ) -> Option<TranscodedPreview> {
-        let mut cache = lock(&self.inner.transcode_cache);
-        let pos = cache
-            .iter()
-            .position(|((s, e), _)| s == session_id && e == entry_id)?;
-        let item = cache.remove(pos);
-        let out = item.1.clone();
-        cache.push(item);
-        Some(out)
-    }
-
-    pub(super) fn cache_transcode(&self, session_id: &str, entry_id: &str, v: TranscodedPreview) {
-        let mut cache = lock(&self.inner.transcode_cache);
-        cache.retain(|((s, e), _)| !(s == session_id && e == entry_id));
-        if cache.len() >= TRANSCODE_CACHE_ENTRIES {
-            cache.remove(0);
-        }
-        cache.push(((session_id.to_string(), entry_id.to_string()), v));
-    }
-
-    pub(super) fn cached_raw_thumb(
-        &self,
-        session_id: &str,
-        entry_id: &str,
-    ) -> Option<RawThumbCacheEntry> {
-        let mut cache = lock(&self.inner.raw_thumb_cache);
-        let pos = cache
-            .iter()
-            .position(|((s, e), _)| s == session_id && e == entry_id)?;
-        let item = cache.remove(pos);
-        let out = item.1.clone();
-        cache.push(item);
-        Some(out)
-    }
-
-    pub(super) fn cache_raw_thumb(
-        &self,
-        session_id: &str,
-        entry_id: &str,
-        entry: RawThumbCacheEntry,
-    ) {
-        const MAX_CACHED_RAW_THUMBS: usize = 16;
-        let mut cache = lock(&self.inner.raw_thumb_cache);
-        cache.retain(|((s, e), _)| !(s == session_id && e == entry_id));
-        if cache.len() >= MAX_CACHED_RAW_THUMBS {
-            cache.remove(0);
-        }
-        cache.push(((session_id.to_string(), entry_id.to_string()), entry));
-    }
+    /* ------------------------------- streaming ----------------------------- */
 
     /// Reads up to `len` bytes of an entry at `offset` (previews, the preview protocol).
     pub fn read_entry(
@@ -325,8 +656,8 @@ impl Backend {
         thumb: bool,
         entry_size: u64,
     ) -> BridgeResult<Vec<u8>> {
-        if let Some(hit) = self.cached_preview_slice(session_id, entry_id, offset, len) {
-            return Ok(hit);
+        if let Some(hit) = self.cached_bytes(session_id, entry_id) {
+            return Ok(slice_at(&hit, offset, len));
         }
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
         let creds = h.creds();
@@ -336,12 +667,8 @@ impl Backend {
                 Ok(ctx.read_entry_range(id, offset, len)?)
             })?
         };
-        if offset == 0
-            && entry_size > 0
-            && entry_size <= PREVIEW_CACHE_MAX_BYTES
-            && bytes.len() as u64 == entry_size
-        {
-            self.cache_preview_bytes(session_id, entry_id, bytes.clone());
+        if offset == 0 && entry_size > 0 && bytes.len() as u64 == entry_size {
+            self.cache_bytes(session_id, entry_id, &bytes);
         }
         Ok(bytes)
     }
@@ -349,11 +676,7 @@ impl Backend {
     /// Size, MIME type and preview kind of an entry, for the preview protocol.
     pub fn stream_info(&self, session_id: &str, entry_id: &str) -> BridgeResult<StreamInfo> {
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
-        let creds = h.creds();
-        let e = view.with_session(&self.inner, creds.as_ref(), |s| {
-            s.get_entry(id)?
-                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))
-        })?;
+        let e = self.entry_row(&view, h.creds().as_ref(), id)?;
         if e.kind != EntryKind::File {
             return Err(BridgeError::InvalidInput(
                 "Only files can be streamed.".into(),
@@ -374,31 +697,20 @@ impl Backend {
     }
 
     /// A display-ready PNG (or embedded JPEG) of a TIFF, PSD, EXR, HDR, WebP, HEIC or
-    /// AVIF entry, decoded once and cached: `(mime, bytes, width, height)`. `None` when
-    /// the format needs no transcoding or the data can't be decoded.
-    pub fn read_transcoded_preview(
-        &self,
-        session_id: &str,
-        entry_id: &str,
-    ) -> BridgeResult<Option<TranscodedPreview>> {
-        self.read_transcoded_preview_priority(session_id, entry_id, false)
-    }
-
+    /// AVIF entry, decoded once and cached. `None` when the format needs no
+    /// transcoding or the data can't be decoded.
     pub(crate) fn read_transcoded_preview_priority(
         &self,
         session_id: &str,
         entry_id: &str,
         thumb: bool,
-    ) -> BridgeResult<Option<TranscodedPreview>> {
+    ) -> BridgeResult<Option<Arc<TranscodedPreview>>> {
         if let Some(hit) = self.cached_transcode(session_id, entry_id) {
             return Ok(Some(hit));
         }
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
         let creds = h.creds();
-        let e = view.with_session(&self.inner, creds.as_ref(), |s| {
-            s.get_entry(id)?
-                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))
-        })?;
+        let e = self.entry_row(&view, creds.as_ref(), id)?;
         let ext = e.extension.clone().unwrap_or_default();
         if !convert::needs_raster_transcode(Some(&ext))
             || e.size == 0
@@ -415,70 +727,132 @@ impl Backend {
                 Ok(ctx.read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))?)
             })?
         };
-        let decoded =
-            bib_carver::raster_preview::transcode_preview_to_png(&ext, &bytes, TRANSCODE_MAX_DIM)
-                .map(|p| {
-                    (
-                        p.mime,
-                        p.bytes,
-                        p.source_width.unwrap_or(p.width),
-                        p.source_height.unwrap_or(p.height),
-                    )
-                });
-        if let Some(ref d) = decoded {
-            self.cache_transcode(session_id, entry_id, d.clone());
-        }
-        Ok(decoded)
+        Ok(transcode(&ext, &bytes).map(|d| {
+            let d = Arc::new(d);
+            lock(&self.caches().transcoded)
+                .insert(preview_key(session_id, entry_id), Arc::clone(&d));
+            d
+        }))
     }
 
-    /// Extracts the largest embedded JPEG preview from a camera RAW entry (cached so
-    /// `get_preview` + `bib-preview://` don't parse the same RAW file twice).
-    pub fn read_raw_preview_jpeg(
-        &self,
-        session_id: &str,
-        entry_id: &str,
-    ) -> BridgeResult<Option<Vec<u8>>> {
-        self.read_raw_preview_jpeg_priority(session_id, entry_id, false)
-    }
-
-    pub(crate) fn read_raw_preview_jpeg_priority(
+    /// The largest embedded JPEG preview of a camera RAW entry (cached so
+    /// `get_preview`, the protocol and grid thumbnails extract each RAW file once).
+    pub(super) fn read_raw_preview_priority(
         &self,
         session_id: &str,
         entry_id: &str,
         thumb: bool,
-    ) -> BridgeResult<Option<Vec<u8>>> {
-        if let Some(hit) = self.cached_raw_thumb(session_id, entry_id) {
-            return Ok(Some(hit.jpeg_bytes));
+    ) -> BridgeResult<Option<Arc<RawThumbCacheEntry>>> {
+        if let Some(hit) = self.cached_raw(session_id, entry_id) {
+            return Ok(Some(hit));
         }
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
         let creds = h.creds();
-        let e = view.with_session(&self.inner, creds.as_ref(), |s| {
-            s.get_entry(id)?
-                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))
-        })?;
+        let e = self.entry_row(&view, creds.as_ref(), id)?;
         if !convert::is_camera_raw(e.extension.as_deref()) {
             return Ok(None);
         }
         let extracted = {
             let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
             view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
-                let reader = EntryReadAt::open(ctx, id)?;
-                Ok(
-                    bib_carver::raw_thumb::extract_raw_preview(&reader, 16 << 20).map(|p| {
-                        RawThumbCacheEntry {
-                            jpeg_bytes: p.jpeg_bytes,
-                            width: p.width,
-                            height: p.height,
-                            source_format: p.source_format,
-                        }
-                    }),
-                )
+                Ok(extract_raw(ctx, id))
             })?
         };
-        if let Some(ref entry) = extracted {
-            self.cache_raw_thumb(session_id, entry_id, entry.clone());
+        Ok(extracted.map(|raw| self.cache_raw(session_id, entry_id, raw)))
+    }
+
+    /// The embedded JPEG of a camera RAW entry, for the preview protocol.
+    pub(crate) fn read_raw_preview_jpeg_priority(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<Vec<u8>>> {
+        Ok(self
+            .read_raw_preview_priority(session_id, entry_id, thumb)?
+            .map(|raw| raw.jpeg_bytes.to_vec()))
+    }
+
+    /// A grid thumbnail of an image entry, at most `size` pixels on its longest side
+    /// (clamped to `THUMB_MIN_SIZE..=THUMB_MAX_SIZE`): a JPEG's own EXIF thumbnail
+    /// when it is big enough (one small read), else the image (or a RAW file's
+    /// embedded preview) decoded and scaled down, so the webview never decodes a
+    /// full-size photo per tile. `None` for other entries and undecodable data (the
+    /// protocol then streams the original bytes).
+    pub(crate) fn read_thumbnail_priority(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        size: u32,
+    ) -> BridgeResult<Option<(&'static str, Vec<u8>)>> {
+        let size = size.clamp(THUMB_MIN_SIZE, THUMB_MAX_SIZE);
+        let key = (session_id.to_string(), format!("{entry_id}@{size}"));
+        let serve = |t: &GridThumb| (t.mime, t.bytes.clone());
+        if let Some(hit) = lock(&self.caches().thumbs).get(&key) {
+            return Ok(Some(serve(&hit)));
         }
-        Ok(extracted.map(|p| p.jpeg_bytes))
+        let (h, view, id) = self.entry_view(session_id, entry_id)?;
+        let creds = h.creds();
+        let e = self.entry_row(&view, creds.as_ref(), id)?;
+        let ext = e
+            .extension
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if e.kind != EntryKind::File
+            || e.size == 0
+            || preview_kind(e.kind, Some(&ext)) != PreviewKind::Image
+        {
+            return Ok(None);
+        }
+        let thumb = if convert::is_camera_raw(Some(&ext)) {
+            match self.read_raw_preview_priority(session_id, entry_id, true)? {
+                Some(raw) => scale_to_thumb(&raw.jpeg_bytes, "jpg", size),
+                None => None,
+            }
+        } else if let Some(t) = self.cached_transcode(session_id, entry_id) {
+            scale_to_thumb(&t.1, "png", size)
+        } else if e.size > THUMB_MAX_SOURCE {
+            None
+        } else {
+            let is_jpeg = matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif");
+            let read = |len: u64| -> BridgeResult<Vec<u8>> {
+                let _io = self.inner.io_priority.enter_for(&h.source_path, true);
+                view.with_ctx_for(&self.inner, creds.as_ref(), true, |ctx| {
+                    Ok(ctx.read_entry_range(id, 0, usize::try_from(len).unwrap_or(0))?)
+                })
+            };
+            let mut found = None;
+            let full = match self.cached_bytes(session_id, entry_id) {
+                Some(b) => Some(b),
+                None => {
+                    if is_jpeg && e.size > EXIF_THUMB_PROBE {
+                        found = exif_thumb(&read(EXIF_THUMB_PROBE)?, size);
+                    }
+                    if found.is_none() {
+                        let bytes = read(e.size)?;
+                        if bytes.len() as u64 == e.size {
+                            self.cache_bytes(session_id, entry_id, &bytes);
+                        }
+                        Some(Arc::from(bytes))
+                    } else {
+                        None
+                    }
+                }
+            };
+            found.or_else(|| {
+                let full = full?;
+                is_jpeg
+                    .then(|| exif_thumb(&full, size))
+                    .flatten()
+                    .or_else(|| scale_to_thumb(&full, &ext, size))
+            })
+        };
+        Ok(thumb.map(|t| {
+            let out = serve(&t);
+            lock(&self.caches().thumbs).insert(key, Arc::new(t));
+            out
+        }))
     }
 
     /// Extracts an embedded JPEG/PNG cover-art or camera thumbnail atom from an MP4/M4V/MOV
@@ -492,10 +866,7 @@ impl Backend {
     ) -> BridgeResult<Option<(&'static str, Vec<u8>)>> {
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
         let creds = h.creds();
-        let e = view.with_session(&self.inner, creds.as_ref(), |s| {
-            s.get_entry(id)?
-                .ok_or_else(|| BridgeError::NotFound("That file isn't in this scan.".into()))
-        })?;
+        let e = self.entry_row(&view, creds.as_ref(), id)?;
         let ext = e
             .extension
             .as_deref()
@@ -506,10 +877,14 @@ impl Backend {
         }
         let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
         view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
-            let mut reader = |off: u64, len: usize| ctx.read_entry_range(id, off, len).ok();
-            Ok(media::movie_thumbnail(e.size, &mut reader))
+            let reader = ctx.open_entry_reader(id)?;
+            Ok(media::movie_thumbnail(e.size, &mut |off, len| {
+                read_reader_range(&reader, off, len)
+            }))
         })
     }
+
+    /* ------------------------------- previews ------------------------------ */
 
     /// Classifies content status from an already-read full buffer in RAM (avoiding
     /// redundant head + tail disk seeks for deleted files during preview).
@@ -567,82 +942,70 @@ impl Backend {
                 reason: "This file is empty.".into(),
             });
         }
-        let ext = entry.extension.clone().unwrap_or_default();
-        let kind = preview_kind(entry.kind, entry.extension.as_deref());
         let is_running = lock(&h.live).state == ScanState::Running;
-        let pre_status = stored_status.or_else(|| {
-            ((!entry.deleted && is_running) || entry.carved.is_some())
-                .then_some(EngineContentStatus::Verified)
-        });
-        if let Some(early) = Self::early_reject_preview(pre_status, kind, &ext) {
+        let job = PreviewJob {
+            h: &h,
+            view: &view,
+            creds: creds.as_ref(),
+            e: &entry,
+            ext: entry.extension.clone().unwrap_or_default(),
+            kind: preview_kind(entry.kind, entry.extension.as_deref()),
+            pre_status: stored_status.or_else(|| {
+                ((!entry.deleted && is_running) || entry.carved.is_some())
+                    .then_some(EngineContentStatus::Verified)
+            }),
+            is_running,
+        };
+        if let Some(early) = Self::early_reject_preview(job.pre_status, job.kind, &job.ext) {
             return Ok(early);
         }
-
-        // Fast-path RAM cache hits: zero disk I/O, zero `View` ctx lock, zero `DeviceGate`.
-        if kind == PreviewKind::Image {
-            if convert::is_camera_raw(Some(&ext)) {
-                if let Some(raw) = self.cached_raw_thumb(session_id, entry_id) {
-                    return Ok(PreviewPayload::Image {
-                        url: url("file"),
-                        width: raw.width.unwrap_or(0),
-                        height: raw.height.unwrap_or(0),
-                        format: format!("{} RAW", raw.source_format),
-                        exif: None,
-                        damaged_from_row: None,
-                    });
-                }
-            } else if convert::needs_raster_transcode(Some(&ext))
-                && entry.size <= TRANSCODE_MAX_SOURCE
-            {
-                if let Some((_, _, width, height)) = self.cached_transcode(session_id, entry_id) {
-                    return Ok(PreviewPayload::Image {
-                        url: url("file"),
-                        width,
-                        height,
-                        format: ext.to_ascii_uppercase(),
-                        exif: None,
-                        damaged_from_row: None,
-                    });
-                }
-            } else if entry.size <= PREVIEW_CACHE_MAX_BYTES {
-                if let Some(cached_bytes) = self.cached_preview_full(session_id, entry_id) {
-                    let status = pre_status.unwrap_or_else(|| {
-                        let s = Self::classify_from_full_bytes(&entry, &cached_bytes);
-                        self.persist_content_status(&view, creds.as_ref(), is_running, id, s);
-                        s
-                    });
-                    if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
-                        return Ok(early);
-                    }
-                    return Ok(Self::finalize_raster_preview(
-                        &cached_bytes,
-                        &ext,
-                        status,
-                        &url,
-                    ));
-                }
+        // RAM cache hits: zero disk I/O, zero `View` ctx lock, zero `DeviceGate`.
+        if job.kind == PreviewKind::Image {
+            if let Some(hit) = self.cached_image_preview(&job, session_id, entry_id, &url) {
+                return Ok(hit);
             }
         }
-
-        let res = self.build_preview_unlocked(
-            &h,
-            &view,
-            creds.as_ref(),
-            session_id,
-            entry_id,
-            &entry,
-            kind,
-            pre_status,
-            is_running,
-            &url,
-        );
-        Ok(match res {
-            Ok(p) => p,
-            Err(BridgeError::Unsupported(m)) => PreviewPayload::None { reason: m },
-            Err(e) => PreviewPayload::None {
-                reason: format!("This file can't be read right now: {e}"),
+        Ok(
+            match self.build_preview_unlocked(&job, session_id, entry_id, &url) {
+                Ok(p) => p,
+                Err(BridgeError::Unsupported(m)) => PreviewPayload::None { reason: m },
+                Err(e) => PreviewPayload::None {
+                    reason: format!("This file can't be read right now: {e}"),
+                },
             },
-        })
+        )
+    }
+
+    /// The image preview of an entry served from the RAM caches, if they hold it.
+    fn cached_image_preview(
+        &self,
+        job: &PreviewJob<'_>,
+        session_id: &str,
+        entry_id: &str,
+        url: &dyn Fn(&str) -> String,
+    ) -> Option<PreviewPayload> {
+        let ext = job.ext.as_str();
+        if convert::is_camera_raw(Some(ext)) {
+            let raw = self.cached_raw(session_id, entry_id)?;
+            return Some(raw_payload(&raw, url));
+        }
+        if convert::needs_raster_transcode(Some(ext)) && job.e.size <= TRANSCODE_MAX_SOURCE {
+            let t = self.cached_transcode(session_id, entry_id)?;
+            return Some(image_payload(url, t.2, t.3, ext.to_ascii_uppercase()));
+        }
+        if job.e.size > PREVIEW_CACHE_MAX_BYTES {
+            return None;
+        }
+        let bytes = self.cached_bytes(session_id, entry_id)?;
+        let status = job.pre_status.unwrap_or_else(|| {
+            let s = Self::classify_from_full_bytes(job.e, &bytes);
+            self.persist_content_status(job.view, job.creds, job.is_running, job.e.id, s);
+            s
+        });
+        Some(
+            Self::early_reject_preview(Some(status), job.kind, ext)
+                .unwrap_or_else(|| Self::finalize_raster_preview(&bytes, ext, status, url)),
+        )
     }
 
     pub(super) fn early_reject_preview(
@@ -706,227 +1069,123 @@ impl Backend {
             0,
             ext.to_ascii_uppercase(),
         ));
-        PreviewPayload::Image {
-            url: url("file"),
-            width,
-            height,
-            format,
-            exif: None,
-            damaged_from_row: None,
+        image_payload(url, width, height, format)
+    }
+
+    /// Runs `read` under the drive's interactive gate and the view's recovery context
+    /// (both released before any decoding), stores a newly classified content status,
+    /// and turns a status that rules the preview out into the payload explaining why.
+    fn read_and_classify<T>(
+        &self,
+        job: &PreviewJob<'_>,
+        read: impl FnOnce(&RecoveryContext) -> BridgeResult<(EngineContentStatus, T)>,
+    ) -> BridgeResult<Result<(EngineContentStatus, T), PreviewPayload>> {
+        let (status, value) = {
+            let _io = self.inner.io_priority.enter(&job.h.source_path);
+            job.view.with_ctx(&self.inner, job.creds, read)?
+        };
+        if job.pre_status.is_none() {
+            self.persist_content_status(job.view, job.creds, job.is_running, job.e.id, status);
         }
+        Ok(
+            match Self::early_reject_preview(Some(status), job.kind, &job.ext) {
+                Some(early) => Err(early),
+                None => Ok((status, value)),
+            },
+        )
     }
 
     /// Reads the minimal bytes needed under `DeviceGate` + `View::interactive_conn`, then
     /// drops both BEFORE running CPU-heavy decoding, PNG transcoding, or parsing.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_preview_unlocked(
         &self,
-        h: &ScanHandle,
-        view: &View,
-        creds: Option<&UnlockCredentials>,
+        job: &PreviewJob<'_>,
         session_id: &str,
         entry_id: &str,
-        e: &SessionEntry,
-        kind: PreviewKind,
-        pre_status: Option<EngineContentStatus>,
-        is_running: bool,
         url: &dyn Fn(&str) -> String,
     ) -> BridgeResult<PreviewPayload> {
-        let ext = e.extension.clone().unwrap_or_default();
+        let e = job.e;
+        let ext = job.ext.as_str();
         let id = e.id;
+        macro_rules! classified {
+            ($read:expr) => {
+                match self.read_and_classify(job, $read)? {
+                    Ok(v) => v,
+                    Err(early) => return Ok(early),
+                }
+            };
+        }
 
-        match kind {
-            PreviewKind::Image => {
-                if convert::is_camera_raw(Some(&ext)) {
-                    let (status, raw) = {
-                        let _io = self.inner.io_priority.enter(&h.source_path);
-                        view.with_ctx(&self.inner, creds, |ctx| {
-                            let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
-                            if st == EngineContentStatus::ZeroedTrim {
-                                return Ok((st, None));
-                            }
-                            let extracted = EntryReadAt::open(ctx, id).ok().and_then(|reader| {
-                                bib_carver::raw_thumb::extract_raw_preview(&reader, 16 << 20).map(
-                                    |p| RawThumbCacheEntry {
-                                        jpeg_bytes: p.jpeg_bytes,
-                                        width: p.width,
-                                        height: p.height,
-                                        source_format: p.source_format,
-                                    },
-                                )
-                            });
-                            Ok((st, extracted))
-                        })?
-                    };
-                    if pre_status.is_none() {
-                        self.persist_content_status(view, creds, is_running, id, status);
-                    }
-                    if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
-                        return Ok(early);
-                    }
-                    if let Some(raw) = raw {
-                        let width = raw.width.unwrap_or(0);
-                        let height = raw.height.unwrap_or(0);
-                        let format = format!("{} RAW", raw.source_format);
-                        self.cache_raw_thumb(session_id, entry_id, raw);
-                        return Ok(PreviewPayload::Image {
-                            url: url("file"),
-                            width,
-                            height,
-                            format,
-                            exif: None,
-                            damaged_from_row: None,
-                        });
-                    }
-                    return Ok(PreviewPayload::None {
+        match job.kind {
+            PreviewKind::Image if convert::is_camera_raw(Some(ext)) => {
+                let (_, raw) = classified!(|ctx| {
+                    let st = job.probe_status(ctx);
+                    Ok((
+                        st,
+                        (st != EngineContentStatus::ZeroedTrim)
+                            .then(|| extract_raw(ctx, id))
+                            .flatten(),
+                    ))
+                });
+                Ok(match raw {
+                    Some(raw) => raw_payload(&self.cache_raw(session_id, entry_id, raw), url),
+                    None => PreviewPayload::None {
                         reason: format!(
                             "No embedded JPEG preview was found in this .{} RAW file. Recover it to open it.",
                             ext.to_ascii_uppercase()
                         ),
-                    });
-                }
+                    },
+                })
+            }
 
-                if convert::needs_raster_transcode(Some(&ext)) && e.size <= TRANSCODE_MAX_SOURCE {
-                    // Single disk read under lock+gate, then release BOTH before CPU decode & PNG encode!
-                    let bytes = {
-                        let _io = self.inner.io_priority.enter(&h.source_path);
-                        view.with_ctx(&self.inner, creds, |ctx| {
-                            Ok(ctx
-                                .read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))
-                                .unwrap_or_default())
-                        })?
-                    };
-                    let status = pre_status.unwrap_or_else(|| {
-                        let s = Self::classify_from_full_bytes(e, &bytes);
-                        self.persist_content_status(view, creds, is_running, id, s);
-                        s
-                    });
-                    if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
-                        return Ok(early);
-                    }
-                    let decoded = bib_carver::raster_preview::transcode_preview_to_png(
-                        &ext,
-                        &bytes,
-                        TRANSCODE_MAX_DIM,
-                    )
-                    .map(|p| {
-                        (
-                            p.mime,
-                            p.bytes,
-                            p.source_width.unwrap_or(p.width),
-                            p.source_height.unwrap_or(p.height),
-                        )
-                    });
-                    if let Some(v) = decoded {
-                        let (_, _, width, height) = v;
-                        self.cache_transcode(session_id, entry_id, v);
-                        return Ok(PreviewPayload::Image {
-                            url: url("file"),
-                            width,
-                            height,
-                            format: ext.to_ascii_uppercase(),
-                            exif: None,
-                            damaged_from_row: None,
-                        });
-                    }
-                    if !matches!(
-                        ext.as_str(),
-                        "webp" | "avif" | "heic" | "heif" | "tif" | "tiff"
-                    ) {
-                        return Ok(PreviewPayload::None {
-                            reason: format!(
-                                "This .{ext} file couldn't be decoded for a preview; it may be \
-                                 damaged or use an unsupported variant. Recover it to open it."
-                            ),
-                        });
-                    }
-                    if e.size <= PREVIEW_CACHE_MAX_BYTES && bytes.len() as u64 == e.size {
-                        self.cache_preview_bytes(session_id, entry_id, bytes.clone());
-                    }
-                    return Ok(Self::finalize_raster_preview(&bytes, &ext, status, url));
+            PreviewKind::Image
+                if convert::needs_raster_transcode(Some(ext)) && e.size <= TRANSCODE_MAX_SOURCE =>
+            {
+                // One disk read under the gate, then decode and encode without it.
+                let (status, bytes) = classified!(|ctx| {
+                    let bytes = read_head(ctx, id, e.size, u64::MAX);
+                    Ok((job.status_from(&bytes), bytes))
+                });
+                if let Some(v) = transcode(ext, &bytes) {
+                    let (width, height) = (v.2, v.3);
+                    self.cache_transcode(session_id, entry_id, v);
+                    return Ok(image_payload(url, width, height, ext.to_ascii_uppercase()));
                 }
+                if !matches!(ext, "webp" | "avif" | "heic" | "heif" | "tif" | "tiff") {
+                    return Ok(PreviewPayload::None {
+                        reason: format!(
+                            "This .{ext} file couldn't be decoded for a preview; it may be \
+                             damaged or use an unsupported variant. Recover it to open it."
+                        ),
+                    });
+                }
+                if bytes.len() as u64 == e.size {
+                    self.cache_bytes(session_id, entry_id, &bytes);
+                }
+                Ok(Self::finalize_raster_preview(&bytes, ext, status, url))
+            }
 
-                // Regular raster image (JPEG, PNG, GIF, BMP, WebP, ...):
-                // For files <= 4 MiB, read the whole file ONCE (classifying deleted files
-                // from the same buffer with ZERO extra head/tail seeks!) and cache it in RAM.
-                let read_full = e.size <= PREVIEW_CACHE_MAX_BYTES;
-                let (status, head_bytes) = {
-                    let _io = self.inner.io_priority.enter(&h.source_path);
-                    view.with_ctx(&self.inner, creds, |ctx| {
-                        if read_full {
-                            let full = ctx
-                                .read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))
-                                .unwrap_or_default();
-                            let st = pre_status
-                                .unwrap_or_else(|| Self::classify_from_full_bytes(e, &full));
-                            Ok((st, full))
-                        } else {
-                            let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
-                            if st == EngineContentStatus::ZeroedTrim {
-                                return Ok((st, Vec::new()));
-                            }
-                            let head = ctx
-                                .read_entry_range(
-                                    id,
-                                    0,
-                                    usize::try_from(e.size.min(256 * 1024)).unwrap_or(0),
-                                )
-                                .unwrap_or_default();
-                            Ok((st, head))
-                        }
-                    })?
-                };
-                if pre_status.is_none() {
-                    self.persist_content_status(view, creds, is_running, id, status);
+            // Regular raster image (JPEG, PNG, GIF, BMP, WebP, ...): files up to 4 MiB are
+            // read whole ONCE (classified from the same buffer, with no extra head/tail
+            // seeks) and kept in RAM; larger ones only need their header.
+            PreviewKind::Image => {
+                let (status, bytes) = classified!(|ctx| Ok(job.full_or_head(
+                    ctx,
+                    PREVIEW_CACHE_MAX_BYTES,
+                    256 << 10
+                )));
+                if bytes.len() as u64 == e.size {
+                    self.cache_bytes(session_id, entry_id, &bytes);
                 }
-                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
-                    return Ok(early);
-                }
-                if read_full && !head_bytes.is_empty() && head_bytes.len() as u64 == e.size {
-                    self.cache_preview_bytes(session_id, entry_id, head_bytes.clone());
-                }
-                Ok(Self::finalize_raster_preview(
-                    &head_bytes,
-                    &ext,
-                    status,
-                    url,
-                ))
+                Ok(Self::finalize_raster_preview(&bytes, ext, status, url))
             }
 
             PreviewKind::Text => {
-                let read_full = e.size <= MAX_TEXT_PREVIEW;
-                let (status, bytes) = {
-                    let _io = self.inner.io_priority.enter(&h.source_path);
-                    view.with_ctx(&self.inner, creds, |ctx| {
-                        if read_full {
-                            let full = ctx
-                                .read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))
-                                .unwrap_or_default();
-                            let st = pre_status
-                                .unwrap_or_else(|| Self::classify_from_full_bytes(e, &full));
-                            Ok((st, full))
-                        } else {
-                            let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
-                            if st == EngineContentStatus::ZeroedTrim {
-                                return Ok((st, Vec::new()));
-                            }
-                            let head = ctx
-                                .read_entry_range(
-                                    id,
-                                    0,
-                                    usize::try_from(e.size.min(MAX_TEXT_PREVIEW)).unwrap_or(0),
-                                )
-                                .unwrap_or_default();
-                            Ok((st, head))
-                        }
-                    })?
-                };
-                if pre_status.is_none() {
-                    self.persist_content_status(view, creds, is_running, id, status);
-                }
-                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
-                    return Ok(early);
-                }
+                let (status, bytes) = classified!(|ctx| Ok(job.full_or_head(
+                    ctx,
+                    MAX_TEXT_PREVIEW,
+                    MAX_TEXT_PREVIEW
+                )));
                 if status == EngineContentStatus::HeaderMismatch {
                     let printable = bytes
                         .iter()
@@ -942,7 +1201,7 @@ impl Backend {
                         });
                     }
                 }
-                let language = match ext.as_str() {
+                let language = match ext {
                     "md" | "markdown" => TextLanguage::Markdown,
                     "json" => TextLanguage::Json,
                     "ts" | "tsx" | "js" | "jsx" | "mjs" => TextLanguage::Typescript,
@@ -961,45 +1220,31 @@ impl Backend {
                 // Probe only the first and last 256 KiB (not 8 MiB) so large PDFs open
                 // instantly; pdf.js streams exact pages via HTTP Range requests.
                 const PDF_PROBE: u64 = 256 * 1024;
-                let (status, probe) = {
-                    let _io = self.inner.io_priority.enter(&h.source_path);
-                    view.with_ctx(&self.inner, creds, |ctx| {
-                        let head_len = usize::try_from(e.size.min(PDF_PROBE)).unwrap_or(0);
-                        let mut buf = ctx.read_entry_range(id, 0, head_len).unwrap_or_default();
-                        let tail = if e.size > PDF_PROBE {
-                            let tail_off = e.size.saturating_sub(PDF_PROBE);
-                            ctx.read_entry_range(id, tail_off, PDF_PROBE as usize).ok()
-                        } else {
-                            None
-                        };
-                        let st = pre_status.unwrap_or_else(|| {
-                            let probe_n = bib_engine::verify::PROBE_LEN;
-                            let h_slice = buf.get(..buf.len().min(probe_n)).unwrap_or(&buf);
-                            let t_slice = match &tail {
-                                Some(t) => t.get(t.len().saturating_sub(probe_n)..).unwrap_or(t),
-                                None => {
-                                    buf.get(buf.len().saturating_sub(probe_n)..).unwrap_or(&buf)
-                                }
-                            };
-                            bib_engine::verify::classify_content(
-                                e.extension.as_deref(),
-                                e.deleted,
-                                h_slice,
-                                t_slice,
-                            )
-                        });
-                        if let Some(t) = tail {
-                            buf.extend_from_slice(&t);
-                        }
-                        Ok((st, buf))
-                    })?
-                };
-                if pre_status.is_none() {
-                    self.persist_content_status(view, creds, is_running, id, status);
-                }
-                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
-                    return Ok(early);
-                }
+                let (_, probe) = classified!(|ctx| {
+                    let mut buf = read_head(ctx, id, e.size, PDF_PROBE);
+                    let tail = (e.size > PDF_PROBE)
+                        .then(|| {
+                            ctx.read_entry_range(id, e.size - PDF_PROBE, PDF_PROBE as usize)
+                                .ok()
+                        })
+                        .flatten();
+                    let st = job.pre_status.unwrap_or_else(|| {
+                        let n = bib_engine::verify::PROBE_LEN;
+                        let head = buf.get(..buf.len().min(n)).unwrap_or(&buf);
+                        let last = tail.as_deref().unwrap_or(&buf);
+                        let last = last.get(last.len().saturating_sub(n)..).unwrap_or(last);
+                        bib_engine::verify::classify_content(
+                            e.extension.as_deref(),
+                            e.deleted,
+                            head,
+                            last,
+                        )
+                    });
+                    if let Some(t) = tail {
+                        buf.extend_from_slice(&t);
+                    }
+                    Ok((st, buf))
+                });
                 Ok(PreviewPayload::Pdf {
                     url: url("file"),
                     page_count: if e.size <= PDF_PROBE * 2 {
@@ -1012,30 +1257,13 @@ impl Backend {
             }
 
             PreviewKind::Video => {
-                let (status, info) = {
-                    let _io = self.inner.io_priority.enter(&h.source_path);
-                    view.with_ctx(&self.inner, creds, |ctx| {
-                        let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
-                        if matches!(
-                            st,
-                            EngineContentStatus::ZeroedTrim | EngineContentStatus::HeaderMismatch
-                        ) {
-                            return Ok((st, None));
-                        }
-                        let mut reader =
-                            |off: u64, len: usize| ctx.read_entry_range(id, off, len).ok();
-                        let info = matches!(ext.as_str(), "mp4" | "m4v" | "mov")
-                            .then(|| media::movie_info(e.size, &mut reader))
-                            .flatten();
-                        Ok((st, info))
-                    })?
-                };
-                if pre_status.is_none() {
-                    self.persist_content_status(view, creds, is_running, id, status);
-                }
-                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
-                    return Ok(early);
-                }
+                let (_, info) = classified!(|ctx| {
+                    let st = job.probe_status(ctx);
+                    if is_unusable(st) || !matches!(ext, "mp4" | "m4v" | "mov") {
+                        return Ok((st, None));
+                    }
+                    Ok((st, movie_info(ctx, id, e.size)))
+                });
                 Ok(PreviewPayload::Video {
                     url: Some(url("file")),
                     poster_url: url("thumb"),
@@ -1050,40 +1278,20 @@ impl Backend {
             }
 
             PreviewKind::Audio => {
-                let is_mp4_audio = matches!(ext.as_str(), "m4a" | "aac" | "mp4");
-                let (status, head_bytes, movie) = {
-                    let _io = self.inner.io_priority.enter(&h.source_path);
-                    view.with_ctx(&self.inner, creds, |ctx| {
-                        let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
-                        if matches!(
-                            st,
-                            EngineContentStatus::ZeroedTrim | EngineContentStatus::HeaderMismatch
-                        ) {
-                            return Ok((st, Vec::new(), None));
-                        }
-                        let head = ctx
-                            .read_entry_range(
-                                id,
-                                0,
-                                usize::try_from(e.size.min(1 << 20)).unwrap_or(0),
-                            )
-                            .unwrap_or_default();
-                        let mv = if is_mp4_audio {
-                            let mut reader =
-                                |off: u64, len: usize| ctx.read_entry_range(id, off, len).ok();
-                            media::movie_info(e.size, &mut reader)
-                        } else {
-                            None
-                        };
-                        Ok((st, head, mv))
-                    })?
-                };
-                if pre_status.is_none() {
-                    self.persist_content_status(view, creds, is_running, id, status);
-                }
-                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
-                    return Ok(early);
-                }
+                let is_mp4_audio = matches!(ext, "m4a" | "aac" | "mp4");
+                let (_, (head, movie)) = classified!(|ctx| {
+                    let st = job.probe_status(ctx);
+                    if is_unusable(st) {
+                        return Ok((st, (Vec::new(), None)));
+                    }
+                    let head = read_head(ctx, id, e.size, 1 << 20);
+                    let movie = if is_mp4_audio {
+                        movie_info(ctx, id, e.size)
+                    } else {
+                        None
+                    };
+                    Ok((st, (head, movie)))
+                });
                 let (duration, codec) = if is_mp4_audio {
                     movie
                         .map(|i| {
@@ -1094,15 +1302,14 @@ impl Backend {
                         })
                         .unwrap_or((0.0, ext.to_ascii_uppercase()))
                 } else {
-                    media::audio_info(&head_bytes, e.size)
-                        .unwrap_or((0.0, ext.to_ascii_uppercase()))
+                    media::audio_info(&head, e.size).unwrap_or((0.0, ext.to_ascii_uppercase()))
                 };
                 Ok(PreviewPayload::Audio {
                     url: Some(url("file")),
                     duration_sec: duration,
                     codec,
                     peaks: if ext == "wav" {
-                        media::wav_peaks(&head_bytes, 64)
+                        media::wav_peaks(&head, 64)
                     } else {
                         Vec::new()
                     },
@@ -1111,101 +1318,14 @@ impl Backend {
             }
 
             PreviewKind::None => {
-                let (status, payload) = {
-                    let _io = self.inner.io_priority.enter(&h.source_path);
-                    view.with_ctx(&self.inner, creds, |ctx| {
-                        let st = pre_status.unwrap_or_else(|| verify_entry_content(ctx, e));
-                        if st == EngineContentStatus::ZeroedTrim {
-                            return Ok((st, None));
-                        }
-                        // Structured archive listings and Office text first.
-                        if convert::has_document_preview(&ext, &e.name) {
-                            if let Ok(Some(doc)) = ctx.document_preview(id) {
-                                return Ok((st, Some(convert::document_preview_payload(doc))));
-                            }
-                        }
-                        if let Ok(reader) = EntryReadAt::open(ctx, id) {
-                            if matches!(
-                                ext.as_str(),
-                                "zip"
-                                    | "docx"
-                                    | "xlsx"
-                                    | "pptx"
-                                    | "pages"
-                                    | "numbers"
-                                    | "key"
-                                    | "epub"
-                                    | "tar"
-                                    | "tgz"
-                                    | "gz"
-                            ) {
-                                if let Ok(summary) =
-                                    bib_carver::archive_peek::peek_archive(&reader, 500)
-                                {
-                                    return Ok((
-                                        st,
-                                        Some(PreviewPayload::Text {
-                                            language: TextLanguage::Plain,
-                                            text: format_archive_preview(&summary),
-                                            truncated: summary.truncated,
-                                        }),
-                                    ));
-                                }
-                            }
-                            if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db") {
-                                // Cap preview scan to the first 16 MiB so previewing a 500 MB
-                                // database stays fast without holding the session lock.
-                                struct BoundedReadAt<'a, R>(&'a R, u64);
-                                impl<R: bib_carver::ReadAt> bib_carver::ReadAt
-                                    for BoundedReadAt<'_, R>
-                                {
-                                    fn len(&self) -> u64 {
-                                        self.0.len().min(self.1)
-                                    }
-                                    fn read_at(
-                                        &self,
-                                        offset: u64,
-                                        buf: &mut [u8],
-                                    ) -> std::io::Result<usize> {
-                                        let cap = self.len();
-                                        if offset >= cap {
-                                            return Ok(0);
-                                        }
-                                        let want = usize::try_from(cap - offset)
-                                            .unwrap_or(usize::MAX)
-                                            .min(buf.len());
-                                        self.0.read_at(offset, &mut buf[..want])
-                                    }
-                                }
-                                let bounded = BoundedReadAt(&reader, 16 << 20);
-                                let res = bib_carver::sqlite_carve::carve_sqlite_deleted(
-                                    &bounded, None, 200,
-                                );
-                                if res.page_size > 0 {
-                                    return Ok((
-                                        st,
-                                        Some(PreviewPayload::Text {
-                                            language: TextLanguage::Plain,
-                                            text: format_sqlite_preview(&res),
-                                            truncated: res.truncated || e.size > 16 << 20,
-                                        }),
-                                    ));
-                                }
-                            }
-                        }
-                        Ok((st, None))
-                    })?
-                };
-                if pre_status.is_none() {
-                    self.persist_content_status(view, creds, is_running, id, status);
-                }
-                if let Some(early) = Self::early_reject_preview(Some(status), kind, &ext) {
-                    return Ok(early);
-                }
-                if let Some(p) = payload {
-                    return Ok(p);
-                }
-                Ok(PreviewPayload::None {
+                let (_, payload) = classified!(|ctx| {
+                    let st = job.probe_status(ctx);
+                    if st == EngineContentStatus::ZeroedTrim {
+                        return Ok((st, None));
+                    }
+                    Ok((st, structured_preview(ctx, e, ext)))
+                });
+                Ok(payload.unwrap_or_else(|| PreviewPayload::None {
                     reason: if ext.is_empty() {
                         "There's no built-in preview for this file. Recover it to open it.".into()
                     } else {
@@ -1214,7 +1334,7 @@ impl Backend {
                              with its app."
                         )
                     },
-                })
+                }))
             }
         }
     }
@@ -1404,5 +1524,66 @@ impl Backend {
             bytes,
             file_size: e.size,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jpeg(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, 128]));
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+            .encode_image(&img)
+            .unwrap();
+        out
+    }
+
+    fn dims(t: &GridThumb) -> (u32, u32) {
+        let img = image::load_from_memory(&t.bytes).unwrap();
+        (img.width(), img.height())
+    }
+
+    #[test]
+    fn images_are_scaled_down_never_up_and_keep_transparency() {
+        let t = scale_to_thumb(&jpeg(800, 400), "jpg", 200).unwrap();
+        assert_eq!(t.mime, "image/jpeg");
+        assert_eq!(dims(&t), (200, 100));
+        let t = scale_to_thumb(&jpeg(40, 30), "jpg", 200).unwrap();
+        assert_eq!(dims(&t), (40, 30));
+
+        let rgba = image::RgbaImage::from_pixel(300, 300, image::Rgba([10, 20, 30, 40]));
+        let mut png = Vec::new();
+        rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let t = scale_to_thumb(&png, "png", 64).unwrap();
+        assert_eq!(t.mime, "image/png");
+        assert_eq!(dims(&t), (64, 64));
+
+        assert!(scale_to_thumb(b"not an image at all", "jpg", 64).is_none());
+    }
+
+    #[test]
+    fn exif_thumbnails_are_used_when_big_enough_and_rotated_upright() {
+        let small = jpeg(160, 120);
+        let photo = media::tests::jpeg_with_exif_thumb(true, 1, &small);
+        let t = exif_thumb(&photo, 300).unwrap();
+        assert_eq!(t.bytes, small, "an upright thumbnail is served as is");
+        // Too small for a 512 tile (even at half density): decode the photo instead.
+        assert!(exif_thumb(&photo, 512).is_none());
+        // Orientation 6 (rotate 90° clockwise) swaps width and height.
+        let rotated = media::tests::jpeg_with_exif_thumb(false, 6, &small);
+        assert_eq!(dims(&exif_thumb(&rotated, 300).unwrap()), (120, 160));
+        assert!(exif_thumb(&small, 64).is_none(), "no EXIF block");
+    }
+
+    #[test]
+    fn slices_of_cached_bytes_stop_at_the_end() {
+        let b = [1u8, 2, 3, 4];
+        assert_eq!(slice_at(&b, 1, 2), vec![2, 3]);
+        assert_eq!(slice_at(&b, 3, 10), vec![4]);
+        assert!(slice_at(&b, 9, 1).is_empty());
+        assert!(slice_at(&b, u64::MAX, usize::MAX).is_empty());
     }
 }

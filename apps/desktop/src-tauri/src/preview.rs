@@ -96,7 +96,10 @@ pub fn route(path: &str, query: Option<&str>) -> Option<PreviewRoute> {
                 .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("size=")))
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(256)
-                .clamp(32, 1024);
+                .clamp(
+                    crate::backend::THUMB_MIN_SIZE,
+                    crate::backend::THUMB_MAX_SIZE,
+                );
             Some(PreviewRoute::Thumb {
                 session,
                 entry,
@@ -244,6 +247,18 @@ fn text(status: u16, body: &str) -> PreviewResponse {
     }
 }
 
+/// A whole image body (headers only for `HEAD`).
+fn image(mime: &str, bytes: Vec<u8>, head_only: bool) -> PreviewResponse {
+    let mut headers = base_headers();
+    headers.push(("Content-Type", mime.into()));
+    headers.push(("Content-Length", bytes.len().to_string()));
+    PreviewResponse {
+        status: 200,
+        headers,
+        body: if head_only { Vec::new() } else { bytes },
+    }
+}
+
 const VIDEO_POSTER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#1f2328"/><circle cx="80" cy="45" r="20" fill="#ffffff" fill-opacity="0.18"/><path d="M73 34 L93 45 L73 56 Z" fill="#ffffff" fill-opacity="0.85"/></svg>"##;
 
 /// Runs `f`, turning a panic (a decoder or parser bug on corrupt recovered data) into
@@ -261,7 +276,8 @@ pub fn thumb_too_large(info: &crate::backend::StreamInfo) -> bool {
     !info.is_raw_image && info.preview != PreviewKind::Video && info.size > MAX_THUMB
 }
 
-type TranscodedPreview = (&'static str, Vec<u8>, u32, u32);
+/// A ready-to-serve image: `(mime, bytes)`.
+type Served = (&'static str, Vec<u8>);
 
 /// Internal storage adapter so [`serve_unguarded`] can be unit-tested without mounting
 /// a real disk image.
@@ -278,13 +294,22 @@ trait PreviewStore {
         session: &str,
         entry: &str,
         thumb: bool,
-    ) -> BridgeResult<Option<TranscodedPreview>>;
+    ) -> BridgeResult<Option<Served>>;
     fn read_video_embedded_thumb_priority(
         &self,
         _session: &str,
         _entry: &str,
         _thumb: bool,
-    ) -> BridgeResult<Option<(&'static str, Vec<u8>)>> {
+    ) -> BridgeResult<Option<Served>> {
+        Ok(None)
+    }
+    /// A downscaled grid thumbnail of an image; `None` to stream the original.
+    fn read_thumbnail_priority(
+        &self,
+        _session: &str,
+        _entry: &str,
+        _size: u32,
+    ) -> BridgeResult<Option<Served>> {
         Ok(None)
     }
     fn read_entry_priority(
@@ -317,8 +342,11 @@ impl PreviewStore for Backend {
         session: &str,
         entry: &str,
         thumb: bool,
-    ) -> BridgeResult<Option<TranscodedPreview>> {
-        Backend::read_transcoded_preview_priority(self, session, entry, thumb)
+    ) -> BridgeResult<Option<Served>> {
+        Ok(
+            Backend::read_transcoded_preview_priority(self, session, entry, thumb)?
+                .map(|t| (t.0, t.1.clone())),
+        )
     }
 
     fn read_video_embedded_thumb_priority(
@@ -326,8 +354,17 @@ impl PreviewStore for Backend {
         session: &str,
         entry: &str,
         thumb: bool,
-    ) -> BridgeResult<Option<(&'static str, Vec<u8>)>> {
+    ) -> BridgeResult<Option<Served>> {
         Backend::read_video_embedded_thumb_priority(self, session, entry, thumb)
+    }
+
+    fn read_thumbnail_priority(
+        &self,
+        session: &str,
+        entry: &str,
+        size: u32,
+    ) -> BridgeResult<Option<Served>> {
+        Backend::read_thumbnail_priority(self, session, entry, size)
     }
 
     fn read_entry_priority(
@@ -369,11 +406,16 @@ fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> Previ
     let Some(route) = route(req.path, req.query) else {
         return text(404, "Unknown preview path");
     };
-    let (session, entry, is_thumb_image, is_thumb_media) = match &route {
-        PreviewRoute::File { session, entry } => (session, entry, false, false),
-        PreviewRoute::Thumb { session, entry, .. } => (session, entry, true, false),
-        PreviewRoute::ThumbMedia { session, entry } => (session, entry, false, true),
+    let (session, entry, thumb_size, is_thumb_media) = match &route {
+        PreviewRoute::File { session, entry } => (session, entry, None, false),
+        PreviewRoute::Thumb {
+            session,
+            entry,
+            size,
+        } => (session, entry, Some(*size), false),
+        PreviewRoute::ThumbMedia { session, entry } => (session, entry, None, true),
     };
+    let is_thumb_image = thumb_size.is_some();
     let low_priority_read = is_thumb_image || is_thumb_media;
     let info = match backend.stream_info(session, entry) {
         Ok(i) => i,
@@ -390,33 +432,24 @@ fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> Previ
         if is_thumb_image && thumb_too_large(&info) {
             return text(404, "Too large for a thumbnail");
         }
+        // Grid tiles get a small JPEG/PNG decoded and scaled here (or a photo's EXIF
+        // thumbnail), never the full-size original for the webview to decode.
+        if let (Some(size), PreviewKind::Image) = (thumb_size, info.preview) {
+            if let Ok(Some((mime, bytes))) = backend.read_thumbnail_priority(session, entry, size) {
+                return image(mime, bytes, head_only);
+            }
+        }
         if info.is_raw_image {
             return match backend.read_raw_preview_jpeg_priority(session, entry, is_thumb_image) {
-                Ok(Some(jpeg)) => {
-                    let mut headers = base_headers();
-                    headers.push(("Content-Type", "image/jpeg".into()));
-                    headers.push(("Content-Length", jpeg.len().to_string()));
-                    PreviewResponse {
-                        status: 200,
-                        headers,
-                        body: if head_only { Vec::new() } else { jpeg },
-                    }
-                }
+                Ok(Some(jpeg)) => image("image/jpeg", jpeg, head_only),
                 Ok(None) => text(404, "No embedded preview in this RAW file"),
                 Err(e) => text(404, &e.to_string()),
             };
         }
         if info.transcode {
             match backend.read_transcoded_preview_priority(session, entry, is_thumb_image) {
-                Ok(Some((mime, bytes, _, _))) => {
-                    let mut headers = base_headers();
-                    headers.push(("Content-Type", mime.into()));
-                    headers.push(("Content-Length", bytes.len().to_string()));
-                    return PreviewResponse {
-                        status: 200,
-                        headers,
-                        body: if head_only { Vec::new() } else { bytes },
-                    };
+                Ok(Some((mime, bytes))) => {
+                    return image(mime, bytes, head_only);
                 }
                 // Not decodable: fall back to the original bytes (WebP/AVIF/HEIC/TIFF render
                 // natively in some webviews).
@@ -433,14 +466,7 @@ fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> Previ
                     if let Ok(Some((mime, bytes))) =
                         backend.read_video_embedded_thumb_priority(session, entry, true)
                     {
-                        let mut headers = base_headers();
-                        headers.push(("Content-Type", mime.into()));
-                        headers.push(("Content-Length", bytes.len().to_string()));
-                        return PreviewResponse {
-                            status: 200,
-                            headers,
-                            body: if head_only { Vec::new() } else { bytes },
-                        };
+                        return image(mime, bytes, head_only);
                     }
                     let mut headers = base_headers();
                     headers.push(("Content-Type", "image/svg+xml".into()));
@@ -826,7 +852,7 @@ mod tests {
             Some(PreviewRoute::Thumb {
                 session: "s".into(),
                 entry: "e".into(),
-                size: 1024
+                size: crate::backend::THUMB_MAX_SIZE
             })
         );
         assert_eq!(
@@ -1061,7 +1087,7 @@ mod tests {
             _session: &str,
             _entry: &str,
             _thumb: bool,
-        ) -> BridgeResult<Option<TranscodedPreview>> {
+        ) -> BridgeResult<Option<Served>> {
             Ok(None)
         }
 

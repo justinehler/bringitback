@@ -527,10 +527,11 @@ impl Backend {
 
     /// The physical drives and image files to protect for `source_path`. A virtual
     /// device that is not open (a locked container of a reopened scan) has no known
-    /// roots: refuse instead of writing blind.
+    /// roots: refuse instead of writing blind. An open one with no roots (an in-memory
+    /// device) has nothing on disk to protect.
     fn guard_roots(&self, source_path: &Path) -> BridgeResult<Vec<PathBuf>> {
         let roots = self.source_roots(source_path);
-        if roots.is_empty() && is_virtual_path(source_path) {
+        if roots.is_empty() && is_virtual_path(source_path) && !self.source_available(source_path) {
             return Err(BridgeError::NotFound(
                 "BringItBack can't check that this destination is on a different drive while \
                  the scanned volume is locked or its array isn't assembled. Unlock the volume \
@@ -555,17 +556,19 @@ impl Backend {
                 Err(BridgeError::NotFound(_)) => return Ok(()),
                 Err(e) => return Err(e),
             };
-            return Ok(if file {
-                bib_engine::guard_output_file(&src, dest, false)?
+            if file {
+                bib_engine::guard_output_file(&src, dest, false)?;
             } else {
-                bib_engine::check_destination(&src, dest, false)?
-            });
+                bib_engine::check_destination(&src, dest, false)?;
+            }
+            return Ok(());
         }
-        Ok(if file {
-            bib_engine::guard_output_file_for_source_path(root, dest, false)?
+        if file {
+            bib_engine::guard_output_file_for_source_path(root, dest, false)?;
         } else {
-            bib_engine::check_destination_for_source_path(root, dest, false)?
-        })
+            bib_engine::check_destination_for_source_path(root, dest, false)?;
+        }
+        Ok(())
     }
 
     /// `true` when a scanned source can be opened right now (drive connected, image

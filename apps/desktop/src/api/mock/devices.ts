@@ -28,7 +28,6 @@ export function initialDevices(): DeviceInfo[] {
       name: "Samsung T7 Shield",
       model: "PSSD T7 Shield",
       vendor: "Samsung",
-      serial: "S6SKNS0W412873J",
       node: "/dev/disk4",
       bus: "usb",
       media: "ssd",

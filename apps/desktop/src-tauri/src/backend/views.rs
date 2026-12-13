@@ -326,18 +326,6 @@ impl Backend {
         })
     }
 
-    /// Every entry of the visible tree, duplicates included (the power-user view).
-    pub fn get_all_entries(&self, session_id: &str) -> BridgeResult<Vec<FsEntry>> {
-        let h = self.handle(session_id)?;
-        let view = h.active_view();
-        let vol = self.view_vol(&h, &view);
-        Ok(self
-            .view_rows(&h, &view)?
-            .iter()
-            .map(|(e, d)| fs_entry(e, d, vol, view.xid, 0))
-            .collect())
-    }
-
     /// Switches the visible tree to the state of history point `xid` (a checkpoint,
     /// snapshot, journal transaction or generation), scanning it on first use; `None`
     /// returns to the merged latest view.

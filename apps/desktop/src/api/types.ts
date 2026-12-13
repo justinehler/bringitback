@@ -99,7 +99,6 @@ export interface DeviceInfo {
   name: string;
   model: string;
   vendor: string;
-  serial?: string;
   node: string;
   bus: BusKind;
   media: MediaKind;
@@ -242,8 +241,7 @@ export interface FsEntry {
   source: EntrySource;
   preview: PreviewKind;
   meta: FsMeta;
-  /** Image dimensions or media duration where known from metadata. */
-  dimensions?: { width: number; height: number };
+  /** Media duration where known from metadata. */
   durationSec?: number;
 }
 
@@ -283,20 +281,8 @@ export interface HexBlock {
   fileSize: number;
 }
 
-export interface ExifInfo {
-  camera?: string;
-  lens?: string;
-  focalLength?: string;
-  aperture?: string;
-  shutter?: string;
-  iso?: number;
-  taken?: string;
-  gps?: string;
-  colorSpace?: string;
-}
-
 export type PreviewPayload =
-  | { kind: "image"; url: string; width: number; height: number; format: string; exif: ExifInfo | null; damagedFromRow?: number }
+  | { kind: "image"; url: string; width: number; height: number; format: string }
   | { kind: "text"; language: "markdown" | "json" | "typescript" | "rust" | "plain" | "csv"; text: string; truncated: boolean }
   | { kind: "pdf"; url: string; pageCount: number | null; title?: string }
   | {

@@ -1064,6 +1064,24 @@ fn recent_sessions_marks_dedup_repair_preview_and_diagnostics() {
         other => panic!("{other:?}"),
     }
 
+    // Grid thumbnails are decoded and re-encoded server-side as a small JPEG, never
+    // the original; sizes are clamped to 64..=512 and images are never upscaled.
+    let thumb = serve(
+        b,
+        PreviewRequest {
+            method: "GET",
+            path: &format!("/thumb/{}/{}", session.id, tif.id),
+            query: Some("size=8"),
+            range: None,
+            origin: None,
+        },
+    );
+    assert_eq!(thumb.status, 200);
+    assert_eq!(thumb.header("Content-Type"), Some("image/jpeg"));
+    assert_eq!(thumb.header("Cache-Control"), Some("no-store"));
+    let decoded = image::load_from_memory(&thumb.body).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (40, 30));
+
     // Diagnostics: counts and versions, nothing identifying.
     let report = s.root.join("diag.json");
     b.export_diagnostics(report.to_str().unwrap()).unwrap();
