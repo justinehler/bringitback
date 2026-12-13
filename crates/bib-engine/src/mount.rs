@@ -1576,542 +1576,6 @@ fn nfs_proc(shared: &Shared, proc_: u32, args: &[u8], caller: Caller) -> Option<
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::devices::Source;
-    use crate::scanner::{ScanConfig, ScanMode, ScanStatus, Scanner};
-    use crate::session::{ScanMeta, ScanSession};
-
-    /// A minimal ONC RPC client over TCP.
-    struct Client {
-        s: TcpStream,
-        xid: u32,
-        uid: u32,
-    }
-
-    impl Client {
-        fn connect(h: &MountHandle) -> Self {
-            let s = TcpStream::connect(h.local_addr()).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-            Self {
-                s,
-                xid: 1,
-                uid: 501,
-            }
-        }
-
-        /// Sends a call and returns (accept_stat, body after it).
-        fn call(&mut self, prog: u32, vers: u32, proc_: u32, args: &[u8]) -> (u32, Vec<u8>) {
-            self.xid += 1;
-            let mut w = XdrWriter::default();
-            w.u32(self.xid);
-            w.u32(0);
-            w.u32(2);
-            w.u32(prog);
-            w.u32(vers);
-            w.u32(proc_);
-            // AUTH_SYS credential.
-            let mut cred = XdrWriter::default();
-            cred.u32(0);
-            cred.opaque(b"localhost");
-            cred.u32(self.uid);
-            cred.u32(20);
-            cred.u32(0);
-            w.u32(1);
-            w.opaque(&cred.buf);
-            w.u32(0);
-            w.u32(0);
-            w.buf.extend_from_slice(args);
-            // Split into two fragments to exercise record marking.
-            let half = w.buf.len() / 2;
-            let mut out = Vec::new();
-            out.extend((half as u32).to_be_bytes());
-            out.extend(&w.buf[..half]);
-            out.extend((0x8000_0000u32 | (w.buf.len() - half) as u32).to_be_bytes());
-            out.extend(&w.buf[half..]);
-            self.s.write_all(&out).unwrap();
-            let mut body = Vec::new();
-            loop {
-                let mut hdr = [0u8; 4];
-                self.s.read_exact(&mut hdr).unwrap();
-                let h = u32::from_be_bytes(hdr);
-                let mut frag = vec![0u8; (h & 0x7FFF_FFFF) as usize];
-                self.s.read_exact(&mut frag).unwrap();
-                body.extend(frag);
-                if h & 0x8000_0000 != 0 {
-                    break;
-                }
-            }
-            let mut r = XdrReader::new(&body);
-            assert_eq!(r.u32(), Some(self.xid));
-            assert_eq!(r.u32(), Some(1));
-            assert_eq!(r.u32(), Some(0), "accepted");
-            r.u32();
-            r.opaque(400);
-            let stat = r.u32().unwrap();
-            (stat, body[r.pos..].to_vec())
-        }
-
-        fn nfs(&mut self, proc_: u32, args: &[u8]) -> Vec<u8> {
-            let (stat, body) = self.call(NFS_PROGRAM, 3, proc_, args);
-            assert_eq!(stat, 0);
-            body
-        }
-
-        fn mnt(&mut self) -> Vec<u8> {
-            let mut a = XdrWriter::default();
-            a.opaque(b"/");
-            let (stat, body) = self.call(MOUNT_PROGRAM, 3, 1, &a.buf);
-            assert_eq!(stat, 0);
-            let mut r = XdrReader::new(&body);
-            assert_eq!(r.u32(), Some(MNT3_OK));
-            let fh = r.opaque(64).unwrap().to_vec();
-            assert_eq!(r.u32(), Some(1));
-            assert_eq!(r.u32(), Some(1));
-            fh
-        }
-
-        fn lookup(&mut self, dir: &[u8], name: &str) -> std::result::Result<(Vec<u8>, Fattr), u32> {
-            let mut a = XdrWriter::default();
-            a.opaque(dir);
-            a.opaque(name.as_bytes());
-            let body = self.nfs(3, &a.buf);
-            let mut r = XdrReader::new(&body);
-            let status = r.u32().unwrap();
-            if status != NFS3_OK {
-                return Err(status);
-            }
-            let fh = r.opaque(64).unwrap().to_vec();
-            assert_eq!(r.u32(), Some(1));
-            let attr = Fattr::read(&mut r);
-            Ok((fh, attr))
-        }
-
-        fn getattr(&mut self, fh: &[u8]) -> Fattr {
-            let mut a = XdrWriter::default();
-            a.opaque(fh);
-            let body = self.nfs(1, &a.buf);
-            let mut r = XdrReader::new(&body);
-            assert_eq!(r.u32(), Some(NFS3_OK));
-            Fattr::read(&mut r)
-        }
-
-        fn read(&mut self, fh: &[u8], offset: u64, count: u32) -> (Vec<u8>, bool) {
-            let mut a = XdrWriter::default();
-            a.opaque(fh);
-            a.u64(offset);
-            a.u32(count);
-            let body = self.nfs(6, &a.buf);
-            let mut r = XdrReader::new(&body);
-            assert_eq!(r.u32(), Some(NFS3_OK));
-            assert_eq!(r.u32(), Some(1));
-            Fattr::read(&mut r);
-            let n = r.u32().unwrap();
-            let eof = r.u32().unwrap() != 0;
-            let data = r.opaque(RTMAX as usize).unwrap().to_vec();
-            assert_eq!(data.len(), n as usize);
-            (data, eof)
-        }
-
-        fn read_all(&mut self, fh: &[u8], size: u64) -> Vec<u8> {
-            let mut out = Vec::new();
-            loop {
-                let (d, eof) = self.read(fh, out.len() as u64, 7000);
-                out.extend(d);
-                if eof {
-                    break;
-                }
-                assert!(out.len() as u64 <= size);
-            }
-            out
-        }
-
-        /// READDIRPLUS through every page: (name, fileid, handle, attr).
-        fn readdirplus(&mut self, dir: &[u8], maxcount: u32) -> Vec<(String, u64, Vec<u8>, Fattr)> {
-            let mut out = Vec::new();
-            let mut cookie = 0u64;
-            let mut verf = [0u8; 8];
-            loop {
-                let mut a = XdrWriter::default();
-                a.opaque(dir);
-                a.u64(cookie);
-                a.fixed(&verf);
-                a.u32(maxcount);
-                a.u32(maxcount);
-                let body = self.nfs(17, &a.buf);
-                let mut r = XdrReader::new(&body);
-                assert_eq!(r.u32(), Some(NFS3_OK));
-                assert_eq!(r.u32(), Some(1));
-                Fattr::read(&mut r);
-                verf.copy_from_slice(r.fixed(8).unwrap());
-                while r.u32() == Some(1) {
-                    let fileid = r.u64().unwrap();
-                    let name = String::from_utf8(r.opaque(255).unwrap().to_vec()).unwrap();
-                    cookie = r.u64().unwrap();
-                    assert_eq!(r.u32(), Some(1));
-                    let attr = Fattr::read(&mut r);
-                    assert_eq!(r.u32(), Some(1));
-                    let fh = r.opaque(64).unwrap().to_vec();
-                    out.push((name, fileid, fh, attr));
-                }
-                if r.u32() == Some(1) {
-                    return out;
-                }
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    struct Fattr {
-        ftype: u32,
-        mode: u32,
-        uid: u32,
-        size: u64,
-        fileid: u64,
-        mtime: u32,
-    }
-
-    impl Fattr {
-        fn read(r: &mut XdrReader<'_>) -> Self {
-            let ftype = r.u32().unwrap();
-            let mode = r.u32().unwrap();
-            r.u32();
-            let uid = r.u32().unwrap();
-            r.u32();
-            let size = r.u64().unwrap();
-            r.u64();
-            r.u64();
-            r.u64();
-            let fileid = r.u64().unwrap();
-            r.u64();
-            let mtime = r.u32().unwrap();
-            r.u32();
-            r.u64();
-            Self {
-                ftype,
-                mode,
-                uid,
-                size,
-                fileid,
-                mtime,
-            }
-        }
-    }
-
-    /// A scanned synthetic APFS image and its fixture.
-    fn apfs_ctx() -> (RecoveryContext, apfs_testgen::fixtures::Fixture) {
-        let f = apfs_testgen::fixtures::standard();
-        let source = Source::from_device(
-            "apfs.img",
-            Arc::new(bib_io::MemoryBlockDevice::new(f.image.clone())),
-        )
-        .unwrap();
-        let mut session = ScanSession::in_memory().unwrap();
-        let summary = Scanner::new(crate::default_registry())
-            .run(
-                &source,
-                &ScanConfig {
-                    mode: ScanMode::FastOnly,
-                    ..ScanConfig::default()
-                },
-                &mut session,
-                &mut |_| {},
-            )
-            .unwrap();
-        assert_eq!(summary.status, ScanStatus::Completed);
-        let ctx = RecoveryContext::with_source(&crate::default_registry(), session, source, None)
-            .unwrap();
-        (ctx, f)
-    }
-
-    #[test]
-    fn mounts_looks_up_lists_and_reads_a_scanned_volume() {
-        let (ctx, f) = apfs_ctx();
-        let h = MountServer::start(ctx, MountOptions::default()).unwrap();
-        assert!(h.local_addr().ip().is_loopback());
-        assert_ne!(h.port(), 0);
-        let mut c = Client::connect(&h);
-
-        // NULL on both programs.
-        assert_eq!(c.call(MOUNT_PROGRAM, 3, 0, &[]).0, 0);
-        assert_eq!(c.call(NFS_PROGRAM, 3, 0, &[]).0, 0);
-        // Wrong version / program.
-        assert_eq!(c.call(NFS_PROGRAM, 4, 0, &[]).0, 2);
-        assert_eq!(c.call(100_021, 4, 0, &[]).0, 1);
-
-        // EXPORT lists "/".
-        let (_, body) = c.call(MOUNT_PROGRAM, 3, 5, &[]);
-        let mut r = XdrReader::new(&body);
-        assert_eq!(r.u32(), Some(1));
-        assert_eq!(r.opaque(1024), Some(&b"/"[..]));
-
-        let root = c.mnt();
-        assert_eq!(root.len(), FH_LEN);
-        assert_eq!(&root[..8], &0u64.to_be_bytes());
-        let ra = c.getattr(&root);
-        assert_eq!(ra.ftype, 2);
-        assert_eq!(ra.mode, 0o555);
-        assert_eq!(ra.uid, 501);
-
-        // Walk to a known file component by component.
-        let (vol, va) = c.lookup(&root, &f.volume_name).unwrap();
-        assert_eq!(va.ftype, 2);
-        let (docs, _) = c.lookup(&vol, "Documents").unwrap();
-        let want = f.files.get("Documents/readme.txt").expect("fixture file");
-        let (fh, fa) = c.lookup(&docs, "readme.txt").unwrap();
-        assert_eq!(fa.ftype, 1);
-        assert_eq!(fa.mode, 0o444);
-        assert_eq!(fa.size, want.len() as u64);
-        assert!(fa.fileid > 1);
-        assert!(fa.mtime > 0);
-        assert_eq!(c.getattr(&fh).size, want.len() as u64);
-        assert_eq!(&c.read_all(&fh, fa.size), want);
-        // Reads past the end are empty with eof set.
-        let (d, eof) = c.read(&fh, fa.size + 10, 100);
-        assert!(d.is_empty() && eof);
-        assert_eq!(c.lookup(&docs, "no-such-file").unwrap_err(), NFS3ERR_NOENT);
-        assert_eq!(c.lookup(&fh, "x").unwrap_err(), NFS3ERR_NOTDIR);
-        assert_eq!(c.lookup(&docs, "..").unwrap().0, vol);
-
-        // READDIRPLUS (small pages force several round trips) matches the session.
-        let listed = c.readdirplus(&docs, 600);
-        let names: Vec<&str> = listed.iter().map(|(n, ..)| n.as_str()).collect();
-        assert_eq!(names[0], ".");
-        assert_eq!(names[1], "..");
-        assert!(names.contains(&"readme.txt"));
-        let rd = listed.iter().find(|(n, ..)| n == "readme.txt").unwrap();
-        assert_eq!(rd.2, fh);
-        assert_eq!(rd.3.size, want.len() as u64);
-        // Names are unique, every READDIRPLUS handle is what LOOKUP returns, and every
-        // file reads back like the fixture.
-        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
-        assert_eq!(unique.len(), names.len());
-        for (name, fileid, child, attr) in &listed[2..] {
-            let (looked, la) = c.lookup(&docs, name).unwrap();
-            assert_eq!(&looked, child, "{name}");
-            assert_eq!(la.fileid, *fileid, "{name}");
-            if attr.ftype == 1 {
-                if let Some(bytes) = f.files.get(&format!("Documents/{name}")) {
-                    assert_eq!(&c.read_all(child, attr.size), bytes, "{name}");
-                }
-            }
-        }
-
-        // Writes are refused as a read-only filesystem.
-        let mut a = XdrWriter::default();
-        a.opaque(&docs);
-        a.opaque(b"new.txt");
-        a.u32(0); // UNCHECKED
-        a.buf.extend([0u8; 24]); // empty sattr3
-        let body = c.nfs(8, &a.buf);
-        assert_eq!(&body[..4], &NFS3ERR_ROFS.to_be_bytes());
-        let mut a = XdrWriter::default();
-        a.opaque(&docs);
-        a.opaque(b"readme.txt");
-        let body = c.nfs(12, &a.buf);
-        assert_eq!(&body[..4], &NFS3ERR_ROFS.to_be_bytes());
-        assert_eq!(body.len(), 12);
-        // The file is untouched.
-        assert_eq!(c.lookup(&docs, "readme.txt").unwrap().0, fh);
-        assert!(h.stats().rofs_refusals.load(Ordering::Relaxed) >= 2);
-
-        // Bad and stale handles.
-        let mut a = XdrWriter::default();
-        a.opaque(&[1, 2, 3]);
-        let body = c.nfs(1, &a.buf);
-        assert_eq!(&body[..4], &NFS3ERR_BADHANDLE.to_be_bytes());
-        // A bare entry id (the old 8-byte format) is malformed...
-        let mut a = XdrWriter::default();
-        a.opaque(&(1u64 << 40).to_be_bytes());
-        let body = c.nfs(1, &a.buf);
-        assert_eq!(&body[..4], &NFS3ERR_BADHANDLE.to_be_bytes());
-        // ...and a guessed or tampered 16-byte handle fails its MAC.
-        let mut forged = fh.clone();
-        forged[7] ^= 1;
-        let mut a = XdrWriter::default();
-        a.opaque(&forged);
-        let body = c.nfs(1, &a.buf);
-        assert_eq!(&body[..4], &NFS3ERR_STALE.to_be_bytes());
-        let mut a = XdrWriter::default();
-        a.opaque(&[0u8; FH_LEN]);
-        let body = c.nfs(6, &a.buf[..]);
-        assert_eq!(&body[..4], &NFS3ERR_STALE.to_be_bytes());
-
-        // FSINFO / FSSTAT / PATHCONF / ACCESS answer.
-        for p in [18, 19, 20] {
-            let mut a = XdrWriter::default();
-            a.opaque(&root);
-            assert_eq!(&c.nfs(p, &a.buf)[..4], &[0, 0, 0, 0]);
-        }
-        let mut a = XdrWriter::default();
-        a.opaque(&fh);
-        a.u32(0x3F);
-        let body = c.nfs(4, &a.buf);
-        let mut r = XdrReader::new(&body);
-        assert_eq!(r.u32(), Some(NFS3_OK));
-        assert_eq!(r.u32(), Some(1));
-        Fattr::read(&mut r);
-        assert_eq!(r.u32(), Some(ACCESS3_READ));
-
-        drop(c);
-        h.shutdown();
-    }
-
-    fn carved_ctx(hits: &[(u64, u64, &str)], img: Vec<u8>) -> RecoveryContext {
-        use bib_carver::{CarvedFile, Confidence, FileCategory, SignatureKind};
-        let source =
-            Source::from_device("mem", Arc::new(bib_io::MemoryBlockDevice::new(img))).unwrap();
-        let spec = source.target(None).unwrap().spec;
-        let mut session = ScanSession::in_memory().unwrap();
-        session
-            .put_scan_meta(&ScanMeta {
-                source_path: "mem".into(),
-                source_size: source.len(),
-                target: spec,
-                mode: ScanMode::CarveOnly,
-                history_id: None,
-                status: ScanStatus::Completed,
-                started_at: 1_700_000_000_000,
-                updated_at: 0,
-                finished_at: None,
-                metadata_mode: None,
-                carve_done: true,
-                carve_checkpoint: 0,
-                carve_total: 0,
-                error: None,
-            })
-            .unwrap();
-        let carved: Vec<(CarvedFile, u64)> = hits
-            .iter()
-            .enumerate()
-            .map(|(i, &(offset, size, name))| {
-                (
-                    CarvedFile {
-                        id: i as u64 + 1,
-                        kind: SignatureKind::Jpeg,
-                        category: FileCategory::Photo,
-                        extension: "jpg",
-                        mime_type: "image/jpeg",
-                        offset,
-                        size,
-                        confidence: Confidence::High,
-                        size_validated: true,
-                        suggested_name: name.to_string(),
-                        overlaps_known_extent: false,
-                        known_extent_overlap_bytes: 0,
-                    },
-                    0,
-                )
-            })
-            .collect();
-        session.insert_carved(&carved).unwrap();
-        RecoveryContext::with_source(&crate::default_registry(), session, source, None).unwrap()
-    }
-
-    #[test]
-    fn colliding_names_are_deduplicated_and_owner_is_enforced() {
-        let mut img = vec![0u8; 64 << 10];
-        img[4096..8192].fill(b'A');
-        img[16384..20480].fill(b'B');
-        img[24576..24676].fill(b'C');
-        let ctx = carved_ctx(
-            &[
-                (4096, 4096, "same.jpg"),
-                (16384, 4096, "same.jpg"),
-                (24576, 100, "we/ird.jpg"),
-            ],
-            img,
-        );
-        let h = MountServer::start(
-            ctx,
-            MountOptions {
-                owner: Some((501, 20)),
-                // The test client cannot bind a reserved port.
-                require_reserved_port: false,
-                ..MountOptions::default()
-            },
-        )
-        .unwrap();
-        let mut c = Client::connect(&h);
-        let root = c.mnt();
-        // Find the folder holding the carved files.
-        let mut dir = root;
-        loop {
-            let l = c.readdirplus(&dir, 8192);
-            let sub = l.iter().skip(2).find(|(_, _, _, a)| a.ftype == 2);
-            match sub {
-                Some((_, _, fh, _)) => dir = fh.clone(),
-                None => break,
-            }
-        }
-        let listed = c.readdirplus(&dir, 8192);
-        let mut names: Vec<&str> = listed.iter().skip(2).map(|(n, ..)| n.as_str()).collect();
-        names.sort_unstable();
-        assert_eq!(names, vec!["same (1).jpg", "same.jpg", "we_ird.jpg"]);
-        let (a, aa) = c.lookup(&dir, "same.jpg").unwrap();
-        let (b, _) = c.lookup(&dir, "same (1).jpg").unwrap();
-        assert_ne!(a, b);
-        assert_eq!(aa.mode, 0o400);
-        assert_eq!(aa.uid, 501);
-        let ca = c.read_all(&a, 4096);
-        let cb = c.read_all(&b, 4096);
-        assert!(ca.iter().all(|&x| x == ca[0]) && cb.iter().all(|&x| x == cb[0]));
-        assert_ne!(ca[0], cb[0]);
-        // Another user is refused.
-        c.uid = 777;
-        assert_eq!(c.lookup(&dir, "same.jpg").unwrap_err(), NFS3ERR_ACCES);
-        // GETATTR is refused too.
-        let mut g = XdrWriter::default();
-        g.opaque(&a);
-        assert_eq!(&c.nfs(1, &g.buf)[..4], &NFS3ERR_ACCES.to_be_bytes());
-        let mut a2 = XdrWriter::default();
-        a2.opaque(&a);
-        a2.u64(0);
-        a2.u32(10);
-        assert_eq!(&c.nfs(6, &a2.buf)[..4], &NFS3ERR_ACCES.to_be_bytes());
-        // Root is allowed.
-        c.uid = 0;
-        assert!(c.lookup(&dir, "same.jpg").is_ok());
-
-        // TOOSMALL when not even one entry fits.
-        let mut a3 = XdrWriter::default();
-        a3.opaque(&dir);
-        a3.u64(0);
-        a3.fixed(&[0u8; 8]);
-        a3.u32(50);
-        let body = c.nfs(16, &a3.buf);
-        assert_eq!(&body[..4], &NFS3ERR_TOOSMALL.to_be_bytes());
-        drop(c);
-        h.shutdown();
-    }
-
-    #[test]
-    fn refuses_non_loopback_binds_and_shuts_down_cleanly() {
-        let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
-        let opts = MountOptions {
-            bind: "0.0.0.0:0".parse().unwrap(),
-            ..MountOptions::default()
-        };
-        assert!(matches!(
-            MountServer::start(ctx, opts),
-            Err(EngineError::InvalidArgument(_))
-        ));
-        let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
-        let h = MountServer::start(ctx, MountOptions::default()).unwrap();
-        let addr = h.local_addr();
-        let _idle = TcpStream::connect(addr).unwrap();
-        let stop = h.stop_flag();
-        stop.store(true, Ordering::Relaxed);
-        h.wait();
-        // Nothing listens any more.
-        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
-        let cmd = mount_command(addr, "/", Path::new("/tmp/mnt point"));
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
-            let cmd = cmd.unwrap();
-            assert!(cmd
-                .iter()
-                .any(|a| a.contains(&format!("port={}", addr.port()))));
-            assert_eq!(cmd.last().map(String::as_str), Some("/tmp/mnt point"));
-        }
-    }
 
     #[test]
     fn names_are_made_safe() {
@@ -2151,133 +1615,685 @@ mod tests {
         assert_eq!(ms_to_nfstime(-5), (0, 0));
     }
 
-    #[test]
-    fn garbage_is_rejected_without_panicking() {
-        let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
-        let h = MountServer::start(ctx, MountOptions::default()).unwrap();
-        let mut c = Client::connect(&h);
-        // A long run of empty non-final fragments closes the connection.
-        let mut s0 = TcpStream::connect(h.local_addr()).unwrap();
-        s0.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        for _ in 0..(MAX_EMPTY_FRAGMENTS + 2) {
-            let _ = s0.write_all(&0u32.to_be_bytes());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mod server_tests {
+        use super::*;
+        use crate::devices::Source;
+        use crate::scanner::{ScanConfig, ScanMode, ScanStatus, Scanner};
+        use crate::session::{ScanMeta, ScanSession};
+
+        /// A minimal ONC RPC client over TCP.
+        struct Client {
+            s: TcpStream,
+            xid: u32,
+            uid: u32,
         }
-        let mut b0 = [0u8; 4];
-        assert!(matches!(s0.read(&mut b0), Ok(0) | Err(_)));
-        // A READDIR asking for a 4 GiB reply is answered within the cap.
-        let root = c.mnt();
-        let mut a = XdrWriter::default();
-        a.opaque(&root);
-        a.u64(0);
-        a.fixed(&[0u8; 8]);
-        a.u32(u32::MAX);
-        a.u32(u32::MAX);
-        let (stat, body) = c.call(NFS_PROGRAM, 3, 17, &a.buf);
-        assert_eq!(stat, 0);
-        assert_eq!(&body[..4], &[0, 0, 0, 0]);
-        assert!(body.len() <= MAX_DIR_REPLY as usize);
-        // Truncated GETATTR arguments: GARBAGE_ARGS.
-        assert_eq!(c.call(NFS_PROGRAM, 3, 1, &[0, 0]).0, 4);
-        // Unknown procedure: PROC_UNAVAIL.
-        assert_eq!(c.call(NFS_PROGRAM, 3, 99, &[]).0, 3);
-        // An oversized record closes the connection instead of allocating.
-        let mut s = TcpStream::connect(h.local_addr()).unwrap();
-        s.write_all(&(0x8000_0000u32 | 0x7FFF_FFFF).to_be_bytes())
-            .unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut b = [0u8; 4];
-        assert!(matches!(s.read(&mut b), Ok(0) | Err(_)));
-        // The server still answers others.
-        assert_eq!(c.call(NFS_PROGRAM, 3, 0, &[]).0, 0);
-        h.shutdown();
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn owner_restricted_servers_refuse_unprivileged_source_ports() {
-        let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
-        let h = MountServer::start(
-            ctx,
-            MountOptions {
-                owner: Some((501, 20)),
-                require_reserved_port: true,
+        impl Client {
+            fn connect(h: &MountHandle) -> Self {
+                let s = TcpStream::connect(h.local_addr()).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                Self {
+                    s,
+                    xid: 1,
+                    uid: 501,
+                }
+            }
+
+            /// Sends a call and returns (accept_stat, body after it).
+            fn call(&mut self, prog: u32, vers: u32, proc_: u32, args: &[u8]) -> (u32, Vec<u8>) {
+                self.xid += 1;
+                let mut w = XdrWriter::default();
+                w.u32(self.xid);
+                w.u32(0);
+                w.u32(2);
+                w.u32(prog);
+                w.u32(vers);
+                w.u32(proc_);
+                // AUTH_SYS credential.
+                let mut cred = XdrWriter::default();
+                cred.u32(0);
+                cred.opaque(b"localhost");
+                cred.u32(self.uid);
+                cred.u32(20);
+                cred.u32(0);
+                w.u32(1);
+                w.opaque(&cred.buf);
+                w.u32(0);
+                w.u32(0);
+                w.buf.extend_from_slice(args);
+                // Split into two fragments to exercise record marking.
+                let half = w.buf.len() / 2;
+                let mut out = Vec::new();
+                out.extend((half as u32).to_be_bytes());
+                out.extend(&w.buf[..half]);
+                out.extend((0x8000_0000u32 | (w.buf.len() - half) as u32).to_be_bytes());
+                out.extend(&w.buf[half..]);
+                self.s.write_all(&out).unwrap();
+                let mut body = Vec::new();
+                loop {
+                    let mut hdr = [0u8; 4];
+                    self.s.read_exact(&mut hdr).unwrap();
+                    let h = u32::from_be_bytes(hdr);
+                    let mut frag = vec![0u8; (h & 0x7FFF_FFFF) as usize];
+                    self.s.read_exact(&mut frag).unwrap();
+                    body.extend(frag);
+                    if h & 0x8000_0000 != 0 {
+                        break;
+                    }
+                }
+                let mut r = XdrReader::new(&body);
+                assert_eq!(r.u32(), Some(self.xid));
+                assert_eq!(r.u32(), Some(1));
+                assert_eq!(r.u32(), Some(0), "accepted");
+                r.u32();
+                r.opaque(400);
+                let stat = r.u32().unwrap();
+                (stat, body[r.pos..].to_vec())
+            }
+
+            fn nfs(&mut self, proc_: u32, args: &[u8]) -> Vec<u8> {
+                let (stat, body) = self.call(NFS_PROGRAM, 3, proc_, args);
+                assert_eq!(stat, 0);
+                body
+            }
+
+            fn mnt(&mut self) -> Vec<u8> {
+                let mut a = XdrWriter::default();
+                a.opaque(b"/");
+                let (stat, body) = self.call(MOUNT_PROGRAM, 3, 1, &a.buf);
+                assert_eq!(stat, 0);
+                let mut r = XdrReader::new(&body);
+                assert_eq!(r.u32(), Some(MNT3_OK));
+                let fh = r.opaque(64).unwrap().to_vec();
+                assert_eq!(r.u32(), Some(1));
+                assert_eq!(r.u32(), Some(1));
+                fh
+            }
+
+            fn lookup(
+                &mut self,
+                dir: &[u8],
+                name: &str,
+            ) -> std::result::Result<(Vec<u8>, Fattr), u32> {
+                let mut a = XdrWriter::default();
+                a.opaque(dir);
+                a.opaque(name.as_bytes());
+                let body = self.nfs(3, &a.buf);
+                let mut r = XdrReader::new(&body);
+                let status = r.u32().unwrap();
+                if status != NFS3_OK {
+                    return Err(status);
+                }
+                let fh = r.opaque(64).unwrap().to_vec();
+                assert_eq!(r.u32(), Some(1));
+                let attr = Fattr::read(&mut r);
+                Ok((fh, attr))
+            }
+
+            fn getattr(&mut self, fh: &[u8]) -> Fattr {
+                let mut a = XdrWriter::default();
+                a.opaque(fh);
+                let body = self.nfs(1, &a.buf);
+                let mut r = XdrReader::new(&body);
+                assert_eq!(r.u32(), Some(NFS3_OK));
+                Fattr::read(&mut r)
+            }
+
+            fn read(&mut self, fh: &[u8], offset: u64, count: u32) -> (Vec<u8>, bool) {
+                let mut a = XdrWriter::default();
+                a.opaque(fh);
+                a.u64(offset);
+                a.u32(count);
+                let body = self.nfs(6, &a.buf);
+                let mut r = XdrReader::new(&body);
+                assert_eq!(r.u32(), Some(NFS3_OK));
+                assert_eq!(r.u32(), Some(1));
+                Fattr::read(&mut r);
+                let n = r.u32().unwrap();
+                let eof = r.u32().unwrap() != 0;
+                let data = r.opaque(RTMAX as usize).unwrap().to_vec();
+                assert_eq!(data.len(), n as usize);
+                (data, eof)
+            }
+
+            fn read_all(&mut self, fh: &[u8], size: u64) -> Vec<u8> {
+                let mut out = Vec::new();
+                loop {
+                    let (d, eof) = self.read(fh, out.len() as u64, 7000);
+                    out.extend(d);
+                    if eof {
+                        break;
+                    }
+                    assert!(out.len() as u64 <= size);
+                }
+                out
+            }
+
+            /// READDIRPLUS through every page: (name, fileid, handle, attr).
+            fn readdirplus(
+                &mut self,
+                dir: &[u8],
+                maxcount: u32,
+            ) -> Vec<(String, u64, Vec<u8>, Fattr)> {
+                let mut out = Vec::new();
+                let mut cookie = 0u64;
+                let mut verf = [0u8; 8];
+                loop {
+                    let mut a = XdrWriter::default();
+                    a.opaque(dir);
+                    a.u64(cookie);
+                    a.fixed(&verf);
+                    a.u32(maxcount);
+                    a.u32(maxcount);
+                    let body = self.nfs(17, &a.buf);
+                    let mut r = XdrReader::new(&body);
+                    assert_eq!(r.u32(), Some(NFS3_OK));
+                    assert_eq!(r.u32(), Some(1));
+                    Fattr::read(&mut r);
+                    verf.copy_from_slice(r.fixed(8).unwrap());
+                    while r.u32() == Some(1) {
+                        let fileid = r.u64().unwrap();
+                        let name = String::from_utf8(r.opaque(255).unwrap().to_vec()).unwrap();
+                        cookie = r.u64().unwrap();
+                        assert_eq!(r.u32(), Some(1));
+                        let attr = Fattr::read(&mut r);
+                        assert_eq!(r.u32(), Some(1));
+                        let fh = r.opaque(64).unwrap().to_vec();
+                        out.push((name, fileid, fh, attr));
+                    }
+                    if r.u32() == Some(1) {
+                        return out;
+                    }
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        struct Fattr {
+            ftype: u32,
+            mode: u32,
+            uid: u32,
+            size: u64,
+            fileid: u64,
+            mtime: u32,
+        }
+
+        impl Fattr {
+            fn read(r: &mut XdrReader<'_>) -> Self {
+                let ftype = r.u32().unwrap();
+                let mode = r.u32().unwrap();
+                r.u32();
+                let uid = r.u32().unwrap();
+                r.u32();
+                let size = r.u64().unwrap();
+                r.u64();
+                r.u64();
+                r.u64();
+                let fileid = r.u64().unwrap();
+                r.u64();
+                let mtime = r.u32().unwrap();
+                r.u32();
+                r.u64();
+                Self {
+                    ftype,
+                    mode,
+                    uid,
+                    size,
+                    fileid,
+                    mtime,
+                }
+            }
+        }
+
+        /// A scanned synthetic APFS image and its fixture.
+        fn apfs_ctx() -> (RecoveryContext, apfs_testgen::fixtures::Fixture) {
+            let f = apfs_testgen::fixtures::standard();
+            let source = Source::from_device(
+                "apfs.img",
+                Arc::new(bib_io::MemoryBlockDevice::new(f.image.clone())),
+            )
+            .unwrap();
+            let mut session = ScanSession::in_memory().unwrap();
+            let summary = Scanner::new(crate::default_registry())
+                .run(
+                    &source,
+                    &ScanConfig {
+                        mode: ScanMode::FastOnly,
+                        ..ScanConfig::default()
+                    },
+                    &mut session,
+                    &mut |_| {},
+                )
+                .unwrap();
+            assert_eq!(summary.status, ScanStatus::Completed);
+            let ctx =
+                RecoveryContext::with_source(&crate::default_registry(), session, source, None)
+                    .unwrap();
+            (ctx, f)
+        }
+
+        #[test]
+        fn mounts_looks_up_lists_and_reads_a_scanned_volume() {
+            let (ctx, f) = apfs_ctx();
+            let h = MountServer::start(ctx, MountOptions::default()).unwrap();
+            assert!(h.local_addr().ip().is_loopback());
+            assert_ne!(h.port(), 0);
+            let mut c = Client::connect(&h);
+
+            // NULL on both programs.
+            assert_eq!(c.call(MOUNT_PROGRAM, 3, 0, &[]).0, 0);
+            assert_eq!(c.call(NFS_PROGRAM, 3, 0, &[]).0, 0);
+            // Wrong version / program.
+            assert_eq!(c.call(NFS_PROGRAM, 4, 0, &[]).0, 2);
+            assert_eq!(c.call(100_021, 4, 0, &[]).0, 1);
+
+            // EXPORT lists "/".
+            let (_, body) = c.call(MOUNT_PROGRAM, 3, 5, &[]);
+            let mut r = XdrReader::new(&body);
+            assert_eq!(r.u32(), Some(1));
+            assert_eq!(r.opaque(1024), Some(&b"/"[..]));
+
+            let root = c.mnt();
+            assert_eq!(root.len(), FH_LEN);
+            assert_eq!(&root[..8], &0u64.to_be_bytes());
+            let ra = c.getattr(&root);
+            assert_eq!(ra.ftype, 2);
+            assert_eq!(ra.mode, 0o555);
+            assert_eq!(ra.uid, 501);
+
+            // Walk to a known file component by component.
+            let (vol, va) = c.lookup(&root, &f.volume_name).unwrap();
+            assert_eq!(va.ftype, 2);
+            let (docs, _) = c.lookup(&vol, "Documents").unwrap();
+            let want = f.files.get("Documents/readme.txt").expect("fixture file");
+            let (fh, fa) = c.lookup(&docs, "readme.txt").unwrap();
+            assert_eq!(fa.ftype, 1);
+            assert_eq!(fa.mode, 0o444);
+            assert_eq!(fa.size, want.len() as u64);
+            assert!(fa.fileid > 1);
+            assert!(fa.mtime > 0);
+            assert_eq!(c.getattr(&fh).size, want.len() as u64);
+            assert_eq!(&c.read_all(&fh, fa.size), want);
+            // Reads past the end are empty with eof set.
+            let (d, eof) = c.read(&fh, fa.size + 10, 100);
+            assert!(d.is_empty() && eof);
+            assert_eq!(c.lookup(&docs, "no-such-file").unwrap_err(), NFS3ERR_NOENT);
+            assert_eq!(c.lookup(&fh, "x").unwrap_err(), NFS3ERR_NOTDIR);
+            assert_eq!(c.lookup(&docs, "..").unwrap().0, vol);
+
+            // READDIRPLUS (small pages force several round trips) matches the session.
+            let listed = c.readdirplus(&docs, 600);
+            let names: Vec<&str> = listed.iter().map(|(n, ..)| n.as_str()).collect();
+            assert_eq!(names[0], ".");
+            assert_eq!(names[1], "..");
+            assert!(names.contains(&"readme.txt"));
+            let rd = listed.iter().find(|(n, ..)| n == "readme.txt").unwrap();
+            assert_eq!(rd.2, fh);
+            assert_eq!(rd.3.size, want.len() as u64);
+            // Names are unique, every READDIRPLUS handle is what LOOKUP returns, and every
+            // file reads back like the fixture.
+            let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+            assert_eq!(unique.len(), names.len());
+            for (name, fileid, child, attr) in &listed[2..] {
+                let (looked, la) = c.lookup(&docs, name).unwrap();
+                assert_eq!(&looked, child, "{name}");
+                assert_eq!(la.fileid, *fileid, "{name}");
+                if attr.ftype == 1 {
+                    if let Some(bytes) = f.files.get(&format!("Documents/{name}")) {
+                        assert_eq!(&c.read_all(child, attr.size), bytes, "{name}");
+                    }
+                }
+            }
+
+            // Writes are refused as a read-only filesystem.
+            let mut a = XdrWriter::default();
+            a.opaque(&docs);
+            a.opaque(b"new.txt");
+            a.u32(0); // UNCHECKED
+            a.buf.extend([0u8; 24]); // empty sattr3
+            let body = c.nfs(8, &a.buf);
+            assert_eq!(&body[..4], &NFS3ERR_ROFS.to_be_bytes());
+            let mut a = XdrWriter::default();
+            a.opaque(&docs);
+            a.opaque(b"readme.txt");
+            let body = c.nfs(12, &a.buf);
+            assert_eq!(&body[..4], &NFS3ERR_ROFS.to_be_bytes());
+            assert_eq!(body.len(), 12);
+            // The file is untouched.
+            assert_eq!(c.lookup(&docs, "readme.txt").unwrap().0, fh);
+            assert!(h.stats().rofs_refusals.load(Ordering::Relaxed) >= 2);
+
+            // Bad and stale handles.
+            let mut a = XdrWriter::default();
+            a.opaque(&[1, 2, 3]);
+            let body = c.nfs(1, &a.buf);
+            assert_eq!(&body[..4], &NFS3ERR_BADHANDLE.to_be_bytes());
+            // A bare entry id (the old 8-byte format) is malformed...
+            let mut a = XdrWriter::default();
+            a.opaque(&(1u64 << 40).to_be_bytes());
+            let body = c.nfs(1, &a.buf);
+            assert_eq!(&body[..4], &NFS3ERR_BADHANDLE.to_be_bytes());
+            // ...and a guessed or tampered 16-byte handle fails its MAC.
+            let mut forged = fh.clone();
+            forged[7] ^= 1;
+            let mut a = XdrWriter::default();
+            a.opaque(&forged);
+            let body = c.nfs(1, &a.buf);
+            assert_eq!(&body[..4], &NFS3ERR_STALE.to_be_bytes());
+            let mut a = XdrWriter::default();
+            a.opaque(&[0u8; FH_LEN]);
+            let body = c.nfs(6, &a.buf[..]);
+            assert_eq!(&body[..4], &NFS3ERR_STALE.to_be_bytes());
+
+            // FSINFO / FSSTAT / PATHCONF / ACCESS answer.
+            for p in [18, 19, 20] {
+                let mut a = XdrWriter::default();
+                a.opaque(&root);
+                assert_eq!(&c.nfs(p, &a.buf)[..4], &[0, 0, 0, 0]);
+            }
+            let mut a = XdrWriter::default();
+            a.opaque(&fh);
+            a.u32(0x3F);
+            let body = c.nfs(4, &a.buf);
+            let mut r = XdrReader::new(&body);
+            assert_eq!(r.u32(), Some(NFS3_OK));
+            assert_eq!(r.u32(), Some(1));
+            Fattr::read(&mut r);
+            assert_eq!(r.u32(), Some(ACCESS3_READ));
+
+            drop(c);
+            h.shutdown();
+        }
+
+        fn carved_ctx(hits: &[(u64, u64, &str)], img: Vec<u8>) -> RecoveryContext {
+            use bib_carver::{CarvedFile, Confidence, FileCategory, SignatureKind};
+            let source =
+                Source::from_device("mem", Arc::new(bib_io::MemoryBlockDevice::new(img))).unwrap();
+            let spec = source.target(None).unwrap().spec;
+            let mut session = ScanSession::in_memory().unwrap();
+            session
+                .put_scan_meta(&ScanMeta {
+                    source_path: "mem".into(),
+                    source_size: source.len(),
+                    target: spec,
+                    mode: ScanMode::CarveOnly,
+                    history_id: None,
+                    status: ScanStatus::Completed,
+                    started_at: 1_700_000_000_000,
+                    updated_at: 0,
+                    finished_at: None,
+                    metadata_mode: None,
+                    carve_done: true,
+                    carve_checkpoint: 0,
+                    carve_total: 0,
+                    error: None,
+                })
+                .unwrap();
+            let carved: Vec<(CarvedFile, u64)> = hits
+                .iter()
+                .enumerate()
+                .map(|(i, &(offset, size, name))| {
+                    (
+                        CarvedFile {
+                            id: i as u64 + 1,
+                            kind: SignatureKind::Jpeg,
+                            category: FileCategory::Photo,
+                            extension: "jpg",
+                            mime_type: "image/jpeg",
+                            offset,
+                            size,
+                            confidence: Confidence::High,
+                            size_validated: true,
+                            suggested_name: name.to_string(),
+                            overlaps_known_extent: false,
+                            known_extent_overlap_bytes: 0,
+                        },
+                        0,
+                    )
+                })
+                .collect();
+            session.insert_carved(&carved).unwrap();
+            RecoveryContext::with_source(&crate::default_registry(), session, source, None).unwrap()
+        }
+
+        #[test]
+        fn colliding_names_are_deduplicated_and_owner_is_enforced() {
+            let mut img = vec![0u8; 64 << 10];
+            img[4096..8192].fill(b'A');
+            img[16384..20480].fill(b'B');
+            img[24576..24676].fill(b'C');
+            let ctx = carved_ctx(
+                &[
+                    (4096, 4096, "same.jpg"),
+                    (16384, 4096, "same.jpg"),
+                    (24576, 100, "we/ird.jpg"),
+                ],
+                img,
+            );
+            let h = MountServer::start(
+                ctx,
+                MountOptions {
+                    owner: Some((501, 20)),
+                    // The test client cannot bind a reserved port.
+                    require_reserved_port: false,
+                    ..MountOptions::default()
+                },
+            )
+            .unwrap();
+            let mut c = Client::connect(&h);
+            let root = c.mnt();
+            // Find the folder holding the carved files.
+            let mut dir = root;
+            loop {
+                let l = c.readdirplus(&dir, 8192);
+                let sub = l.iter().skip(2).find(|(_, _, _, a)| a.ftype == 2);
+                match sub {
+                    Some((_, _, fh, _)) => dir = fh.clone(),
+                    None => break,
+                }
+            }
+            let listed = c.readdirplus(&dir, 8192);
+            let mut names: Vec<&str> = listed.iter().skip(2).map(|(n, ..)| n.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, vec!["same (1).jpg", "same.jpg", "we_ird.jpg"]);
+            let (a, aa) = c.lookup(&dir, "same.jpg").unwrap();
+            let (b, _) = c.lookup(&dir, "same (1).jpg").unwrap();
+            assert_ne!(a, b);
+            assert_eq!(aa.mode, 0o400);
+            assert_eq!(aa.uid, 501);
+            let ca = c.read_all(&a, 4096);
+            let cb = c.read_all(&b, 4096);
+            assert!(ca.iter().all(|&x| x == ca[0]) && cb.iter().all(|&x| x == cb[0]));
+            assert_ne!(ca[0], cb[0]);
+            // Another user is refused.
+            c.uid = 777;
+            assert_eq!(c.lookup(&dir, "same.jpg").unwrap_err(), NFS3ERR_ACCES);
+            // GETATTR is refused too.
+            let mut g = XdrWriter::default();
+            g.opaque(&a);
+            assert_eq!(&c.nfs(1, &g.buf)[..4], &NFS3ERR_ACCES.to_be_bytes());
+            let mut a2 = XdrWriter::default();
+            a2.opaque(&a);
+            a2.u64(0);
+            a2.u32(10);
+            assert_eq!(&c.nfs(6, &a2.buf)[..4], &NFS3ERR_ACCES.to_be_bytes());
+            // Root is allowed.
+            c.uid = 0;
+            assert!(c.lookup(&dir, "same.jpg").is_ok());
+
+            // TOOSMALL when not even one entry fits.
+            let mut a3 = XdrWriter::default();
+            a3.opaque(&dir);
+            a3.u64(0);
+            a3.fixed(&[0u8; 8]);
+            a3.u32(50);
+            let body = c.nfs(16, &a3.buf);
+            assert_eq!(&body[..4], &NFS3ERR_TOOSMALL.to_be_bytes());
+            drop(c);
+            h.shutdown();
+        }
+
+        #[test]
+        fn refuses_non_loopback_binds_and_shuts_down_cleanly() {
+            let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
+            let opts = MountOptions {
+                bind: "0.0.0.0:0".parse().unwrap(),
                 ..MountOptions::default()
-            },
-        )
-        .unwrap();
-        // This test process binds an ephemeral (unreserved) port: the server drops it
-        // before reading anything, so no forged AUTH_SYS credential is ever looked at.
-        let mut s = TcpStream::connect(h.local_addr()).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let _ = s.write_all(&(0x8000_0000u32 | 40).to_be_bytes());
-        let mut b = [0u8; 4];
-        assert!(matches!(s.read(&mut b), Ok(0) | Err(_)));
-        h.shutdown();
-    }
+            };
+            assert!(matches!(
+                MountServer::start(ctx, opts),
+                Err(EngineError::InvalidArgument(_))
+            ));
+            let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
+            let h = MountServer::start(ctx, MountOptions::default()).unwrap();
+            let addr = h.local_addr();
+            let _idle = TcpStream::connect(addr).unwrap();
+            let stop = h.stop_flag();
+            stop.store(true, Ordering::Relaxed);
+            h.wait();
+            // Nothing listens any more.
+            assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
+            let cmd = mount_command(addr, "/", Path::new("/tmp/mnt point"));
+            if cfg!(any(target_os = "linux", target_os = "macos")) {
+                let cmd = cmd.unwrap();
+                assert!(cmd
+                    .iter()
+                    .any(|a| a.contains(&format!("port={}", addr.port()))));
+                assert_eq!(cmd.last().map(String::as_str), Some("/tmp/mnt point"));
+            }
+        }
 
-    #[test]
-    fn a_lone_volume_root_folder_is_flattened_into_the_mount_root() {
-        use bib_fs::{EntrySource, FsEntry, RecoveryHealth};
-        let img = vec![0u8; 64 << 10];
-        let source =
-            Source::from_device("mem", Arc::new(bib_io::MemoryBlockDevice::new(img))).unwrap();
-        let mut session = ScanSession::in_memory().unwrap();
-        let spec = source.target(None).unwrap().spec;
-        session
-            .put_scan_meta(&ScanMeta {
-                source_path: "mem".into(),
-                source_size: source.len(),
-                target: spec,
-                mode: ScanMode::FastOnly,
-                history_id: None,
-                status: ScanStatus::Completed,
-                started_at: 1_700_000_000_000,
-                updated_at: 0,
-                finished_at: None,
-                metadata_mode: None,
-                carve_done: false,
-                carve_checkpoint: 0,
-                carve_total: 0,
-                error: None,
-            })
+        #[test]
+        fn garbage_is_rejected_without_panicking() {
+            let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
+            let h = MountServer::start(ctx, MountOptions::default()).unwrap();
+            let mut c = Client::connect(&h);
+            // A long run of empty non-final fragments closes the connection.
+            let mut s0 = TcpStream::connect(h.local_addr()).unwrap();
+            s0.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            for _ in 0..(MAX_EMPTY_FRAGMENTS + 2) {
+                let _ = s0.write_all(&0u32.to_be_bytes());
+            }
+            let mut b0 = [0u8; 4];
+            assert!(matches!(s0.read(&mut b0), Ok(0) | Err(_)));
+            // A READDIR asking for a 4 GiB reply is answered within the cap.
+            let root = c.mnt();
+            let mut a = XdrWriter::default();
+            a.opaque(&root);
+            a.u64(0);
+            a.fixed(&[0u8; 8]);
+            a.u32(u32::MAX);
+            a.u32(u32::MAX);
+            let (stat, body) = c.call(NFS_PROGRAM, 3, 17, &a.buf);
+            assert_eq!(stat, 0);
+            assert_eq!(&body[..4], &[0, 0, 0, 0]);
+            assert!(body.len() <= MAX_DIR_REPLY as usize);
+            // Truncated GETATTR arguments: GARBAGE_ARGS.
+            assert_eq!(c.call(NFS_PROGRAM, 3, 1, &[0, 0]).0, 4);
+            // Unknown procedure: PROC_UNAVAIL.
+            assert_eq!(c.call(NFS_PROGRAM, 3, 99, &[]).0, 3);
+            // An oversized record closes the connection instead of allocating.
+            let mut s = TcpStream::connect(h.local_addr()).unwrap();
+            s.write_all(&(0x8000_0000u32 | 0x7FFF_FFFF).to_be_bytes())
+                .unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut b = [0u8; 4];
+            assert!(matches!(s.read(&mut b), Ok(0) | Err(_)));
+            // The server still answers others.
+            assert_eq!(c.call(NFS_PROGRAM, 3, 0, &[]).0, 0);
+            h.shutdown();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn owner_restricted_servers_refuse_unprivileged_source_ports() {
+            let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
+            let h = MountServer::start(
+                ctx,
+                MountOptions {
+                    owner: Some((501, 20)),
+                    require_reserved_port: true,
+                    ..MountOptions::default()
+                },
+            )
             .unwrap();
-        let e = |id: u64, parent: Option<u64>, name: &str, path: &str, kind: EntryKind| FsEntry {
-            id,
-            parent_id: parent,
-            name: name.into(),
-            path: path.into(),
-            kind,
-            size: 0,
-            created: None,
-            modified: None,
-            accessed: None,
-            deleted: false,
-            source: EntrySource::Live,
-            health: RecoveryHealth::Intact,
-            extents: Vec::new(),
-            fs_meta: serde_json::Value::Null,
-        };
-        session
-            .insert_fs_entries(&[
-                e(2, None, "/", "/", EntryKind::Directory),
-                e(10, Some(2), "Users", "/Users", EntryKind::Directory),
-                e(11, Some(2), "notes.txt", "/notes.txt", EntryKind::File),
-            ])
-            .unwrap();
-        let ctx = RecoveryContext::with_source(&crate::default_registry(), session, source, None)
-            .unwrap();
-        let h = MountServer::start(ctx, MountOptions::default()).unwrap();
-        let mut c = Client::connect(&h);
-        let root = c.mnt();
-        let listed = c.readdirplus(&root, 8192);
-        let mut names: Vec<&str> = listed.iter().skip(2).map(|(n, ..)| n.as_str()).collect();
-        names.sort_unstable();
-        assert_eq!(names, vec!["Users", "notes.txt"]);
-        let (users, _) = c.lookup(&root, "Users").unwrap();
-        // ".." of a top-level folder is the mount root itself.
-        assert_eq!(c.lookup(&users, "..").unwrap().0, root);
-        assert_eq!(c.lookup(&root, "_").unwrap_err(), NFS3ERR_NOENT);
-        drop(c);
-        h.shutdown();
+            // This test process binds an ephemeral (unreserved) port: the server drops it
+            // before reading anything, so no forged AUTH_SYS credential is ever looked at.
+            let mut s = TcpStream::connect(h.local_addr()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let _ = s.write_all(&(0x8000_0000u32 | 40).to_be_bytes());
+            let mut b = [0u8; 4];
+            assert!(matches!(s.read(&mut b), Ok(0) | Err(_)));
+            h.shutdown();
+        }
+
+        #[test]
+        fn a_lone_volume_root_folder_is_flattened_into_the_mount_root() {
+            use bib_fs::{EntrySource, FsEntry, RecoveryHealth};
+            let img = vec![0u8; 64 << 10];
+            let source =
+                Source::from_device("mem", Arc::new(bib_io::MemoryBlockDevice::new(img))).unwrap();
+            let mut session = ScanSession::in_memory().unwrap();
+            let spec = source.target(None).unwrap().spec;
+            session
+                .put_scan_meta(&ScanMeta {
+                    source_path: "mem".into(),
+                    source_size: source.len(),
+                    target: spec,
+                    mode: ScanMode::FastOnly,
+                    history_id: None,
+                    status: ScanStatus::Completed,
+                    started_at: 1_700_000_000_000,
+                    updated_at: 0,
+                    finished_at: None,
+                    metadata_mode: None,
+                    carve_done: false,
+                    carve_checkpoint: 0,
+                    carve_total: 0,
+                    error: None,
+                })
+                .unwrap();
+            let e =
+                |id: u64, parent: Option<u64>, name: &str, path: &str, kind: EntryKind| FsEntry {
+                    id,
+                    parent_id: parent,
+                    name: name.into(),
+                    path: path.into(),
+                    kind,
+                    size: 0,
+                    created: None,
+                    modified: None,
+                    accessed: None,
+                    deleted: false,
+                    source: EntrySource::Live,
+                    health: RecoveryHealth::Intact,
+                    extents: Vec::new(),
+                    fs_meta: serde_json::Value::Null,
+                };
+            session
+                .insert_fs_entries(&[
+                    e(2, None, "/", "/", EntryKind::Directory),
+                    e(10, Some(2), "Users", "/Users", EntryKind::Directory),
+                    e(11, Some(2), "notes.txt", "/notes.txt", EntryKind::File),
+                ])
+                .unwrap();
+            let ctx =
+                RecoveryContext::with_source(&crate::default_registry(), session, source, None)
+                    .unwrap();
+            let h = MountServer::start(ctx, MountOptions::default()).unwrap();
+            let mut c = Client::connect(&h);
+            let root = c.mnt();
+            let listed = c.readdirplus(&root, 8192);
+            let mut names: Vec<&str> = listed.iter().skip(2).map(|(n, ..)| n.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, vec!["Users", "notes.txt"]);
+            let (users, _) = c.lookup(&root, "Users").unwrap();
+            // ".." of a top-level folder is the mount root itself.
+            assert_eq!(c.lookup(&users, "..").unwrap().0, root);
+            assert_eq!(c.lookup(&root, "_").unwrap_err(), NFS3ERR_NOENT);
+            drop(c);
+            h.shutdown();
+        }
     }
 }

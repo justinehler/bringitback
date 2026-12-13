@@ -1251,45 +1251,77 @@ fn suite3_t0_startup_and_lifecycle_chaos() {
             .unwrap();
         std::thread::sleep(Duration::from_millis(80));
 
-        // Calibrate timer jitter on virtualized CI runners (same pattern as Suite 4):
-        // Linux is ~1.0x, Windows default 15.6ms timer is ~2-3x, noisy macOS VMs up to ~10x.
-        let t_cal = Instant::now();
-        std::thread::sleep(Duration::from_millis(5));
-        let sleep_scale = (t_cal.elapsed().as_secs_f64() / 0.005).clamp(1.0, 12.0);
-        let stop_slo = Duration::from_secs_f64(0.650 * sleep_scale);
+        // Calibrate timer jitter on virtualized CI runners (same 3-sample median as Suite 4):
+        // Linux is ~1.0x, Windows default 15.6ms timer is ~2-3x, and virtualized macOS CI
+        // runners can coalesce worker-thread sleeps to 30-50ms even when a main-thread probe
+        // returns quickly. Guard both bounded post-stop disk I/O and wall-clock latency.
+        let mut sleep_samples = [Duration::ZERO; 3];
+        for slot in &mut sleep_samples {
+            let s0 = Instant::now();
+            std::thread::sleep(Duration::from_millis(5));
+            *slot = s0.elapsed();
+        }
+        sleep_samples.sort();
+        let sleep_scale = (sleep_samples[1].as_secs_f64() / 0.005).clamp(1.0, 12.0);
+        let macos_floor = if cfg!(target_os = "macos") {
+            Duration::from_secs(3)
+        } else {
+            Duration::ZERO
+        };
+        let stop_slo = Duration::from_secs_f64(0.650 * sleep_scale).max(macos_floor);
 
+        let reads_before_pause = slow.read_ops.load(Ordering::Relaxed);
         let t_pause = Instant::now();
         backend.pause_scan(&sess.id).unwrap();
         let paused = backend
             .wait_for_scan(&sess.id, Duration::from_secs(5))
             .unwrap();
         let pause_dt = t_pause.elapsed();
+        let reads_during_pause = slow
+            .read_ops
+            .load(Ordering::Relaxed)
+            .saturating_sub(reads_before_pause);
         assert_eq!(paused.state, ScanState::Paused);
         assert!(
+            reads_during_pause <= 64,
+            "pause_scan issued {reads_during_pause} extra disk reads before stopping"
+        );
+        assert!(
             pause_dt < stop_slo,
-            "pause_scan took {:?} on slow HDD (SLO {:?}, scale={:.1}x)",
+            "pause_scan took {:?} on slow HDD (SLO {:?}, scale={:.1}x, extra_reads={})",
             pause_dt,
             stop_slo,
-            sleep_scale
+            sleep_scale,
+            reads_during_pause
         );
 
         // Resume, let it actively carve on the slow HDD, then measure cancel latency
         backend.resume_scan(&sess.id).unwrap();
         std::thread::sleep(Duration::from_millis(120));
 
+        let reads_before_cancel = slow.read_ops.load(Ordering::Relaxed);
         let t_cancel = Instant::now();
         backend.cancel_scan(&sess.id).unwrap();
         let cancelled = backend
             .wait_for_scan(&sess.id, Duration::from_secs(5))
             .unwrap();
         let cancel_dt = t_cancel.elapsed();
+        let reads_during_cancel = slow
+            .read_ops
+            .load(Ordering::Relaxed)
+            .saturating_sub(reads_before_cancel);
         assert_eq!(cancelled.state, ScanState::Cancelled);
         assert!(
+            reads_during_cancel <= 64,
+            "cancel_scan issued {reads_during_cancel} extra disk reads before stopping"
+        );
+        assert!(
             cancel_dt < stop_slo,
-            "cancel_scan took {:?} on slow HDD (SLO {:?}, scale={:.1}x)",
+            "cancel_scan took {:?} on slow HDD (SLO {:?}, scale={:.1}x, extra_reads={})",
             cancel_dt,
             stop_slo,
-            sleep_scale
+            sleep_scale,
+            reads_during_cancel
         );
         backend.close_session(&sess.id).unwrap();
 

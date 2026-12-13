@@ -313,6 +313,14 @@ fn mount_session_serves_on_loopback_and_stops_cleanly() {
     let id = &s.session.id;
     assert!(s.backend.get_mount_status(id).is_none());
 
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert!(matches!(
+            s.backend.mount_session(id, None, false),
+            Err(BridgeError::Unsupported(_))
+        ));
+        return;
+    }
+
     let st = s.backend.mount_session(id, None, false).unwrap();
     assert!(st.active);
     assert!(!st.mounted);
