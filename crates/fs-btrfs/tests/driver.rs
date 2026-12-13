@@ -19,7 +19,7 @@ use bib_fs::{
 };
 use bib_io::MemoryBlockDevice;
 use common::{standard, Fixture, Image, DATA_LOGICAL, DATA_PHYS, META_PHYS};
-use fs_btrfs::checksum::{self, CsumType};
+use fs_btrfs::checksum::CsumType;
 use fs_btrfs::BtrfsDriver;
 
 fn fixture() -> &'static Fixture {
@@ -492,7 +492,7 @@ fn bad_checksums_are_rejected() {
     assert_eq!(p.details["superblock_mirror"], 1);
     // Re-checksummed with the wrong algorithm: rejected too.
     let mut sb = img[0x1_0000..0x1_1000].to_vec();
-    checksum::set_block_checksum(CsumType::Sha256, &mut sb);
+    common::set_block_checksum(CsumType::Sha256, &mut sb);
     img[0x1_0000..0x1_1000].copy_from_slice(&sb);
     let p = BtrfsDriver.probe(&MemoryBlockDevice::new(img)).unwrap();
     assert_eq!(p.details["superblock_mirror"], 1);

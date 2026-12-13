@@ -50,9 +50,12 @@ pub struct LabelStatus {
 }
 
 #[derive(Default)]
+/// Decoded blocks keyed by their whole block pointer: a pointer that differs in any
+/// field (DVAs, sizes, checksum, salt / IV / MAC) is a different block, so a damaged
+/// or forged pointer can never be served another block's verified contents.
 struct Cache {
-    map: HashMap<(u64, u64, u64), Block>,
-    order: VecDeque<(u64, u64, u64)>,
+    map: HashMap<BlkPtr, Block>,
+    order: VecDeque<BlkPtr>,
     bytes: usize,
 }
 
@@ -317,11 +320,67 @@ impl Pool {
         ))
     }
 
-    fn cache_get(&self, key: (u64, u64, u64)) -> Option<Block> {
+    /// Checks the MAC of an authenticated (unencrypted object type) level-0 block of an
+    /// encrypted dataset. Such blocks are only reached through dnodes that a loaded key
+    /// decrypted, so one of the loaded keys must authenticate them.
+    fn authenticate(&self, bp: &BlkPtr, raw: &[u8]) -> Result<(), BibFsError> {
+        let keys: Vec<Arc<MasterKey>> = self.keys.read().map(|k| k.clone()).unwrap_or_default();
+        if keys.is_empty() || keys.iter().any(|k| k.block_mac_ok(bp, raw)) {
+            return Ok(());
+        }
+        Err(corrupt(format!(
+            "authenticated block at {:#x} (txg {}) does not match its MAC",
+            bp.dva(0).offset,
+            bp.phys_birth()
+        )))
+    }
+
+    /// Reads an object set and, when it belongs to an encrypted dataset whose key (DSL
+    /// directory `dir`) is loaded, verifies its MACs. A portable MAC mismatch is an
+    /// error; a local MAC mismatch (it covers only the user accounting objects, and
+    /// OpenZFS has written wrong ones) is returned as a warning.
+    pub fn read_objset_verified(
+        &self,
+        bp: &BlkPtr,
+        dir: u64,
+    ) -> Result<(ObjsetPhys, Option<String>), BibFsError> {
+        let b = self.read_bp(bp)?;
+        let os =
+            ObjsetPhys::parse(&b.data, b.endian).ok_or_else(|| corrupt("malformed object set"))?;
+        if !bp.uses_crypt() {
+            return Ok((os, None));
+        }
+        let key = self
+            .keys
+            .read()
+            .ok()
+            .and_then(|k| k.iter().find(|k| k.dir_obj == dir).cloned());
+        let Some(key) = key else {
+            return Ok((os, None));
+        };
+        match key.objset_macs_ok(&b.data, b.endian) {
+            (false, _) => Err(corrupt(format!(
+                "object set at {:#x} (txg {}) does not match its portable MAC",
+                bp.dva(0).offset,
+                bp.phys_birth()
+            ))),
+            (true, false) => Ok((
+                os,
+                Some(format!(
+                    "object set at {:#x} (txg {}): user accounting MAC mismatch (ignored)",
+                    bp.dva(0).offset,
+                    bp.phys_birth()
+                )),
+            )),
+            (true, true) => Ok((os, None)),
+        }
+    }
+
+    fn cache_get(&self, key: BlkPtr) -> Option<Block> {
         self.cache.lock().ok()?.map.get(&key).cloned()
     }
 
-    fn cache_put(&self, key: (u64, u64, u64), b: &Block) {
+    fn cache_put(&self, key: BlkPtr, b: &Block) {
         let Ok(mut c) = self.cache.lock() else {
             return;
         };
@@ -369,15 +428,24 @@ impl Pool {
             });
         }
         let d0 = bp.dva(0);
-        let key = (d0.offset, bp.phys_birth(), bp.cksum()[0]);
+        let key = *bp;
         if let Some(b) = self.cache_get(key) {
             return Ok(b);
         }
         let mut raw = self.read_physical(bp, 0)?;
         if crypt::bp_is_encrypted(bp) {
             raw = self.decrypt(bp, &raw)?;
+        } else if crypt::bp_is_authenticated(bp) && bp.typ() != crate::dnode::ot::OBJSET {
+            self.authenticate(bp, &raw)?;
         }
         let data = compress::decompress(bp.compress(), &raw, lsize_us).map_err(corrupt)?;
+        if bp.uses_crypt() && bp.level() > 0 && !crypt::indirect_mac_ok(bp, &data) {
+            return Err(corrupt(format!(
+                "indirect block at {:#x} (txg {}) does not match its MAC",
+                d0.offset,
+                bp.phys_birth()
+            )));
+        }
         let b = Block {
             data: Arc::new(data),
             endian: bp.byteorder(),

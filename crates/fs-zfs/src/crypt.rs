@@ -17,7 +17,13 @@
 //!   encrypted bonus type (system attributes) are encrypted, as one stream.
 //! * Indirect blocks and object sets are authenticated, not encrypted; the first two
 //!   checksum words of every `BP_USES_CRYPT` block (but object sets) hold the checksum,
-//!   XOR-folded for non-dedup checksums.
+//!   XOR-folded for non-dedup checksums. An indirect block's MAC (checksum words 2
+//!   and 3) is the truncated SHA-512 of its children's portable block-pointer fields
+//!   and MACs ([`indirect_mac_ok`], verifiable without the key); an object set carries
+//!   two HMAC-SHA512 MACs (portable: type and meta dnode; local: user accounting
+//!   dnodes) keyed with the dataset's HMAC key ([`MasterKey::objset_macs_ok`]); other
+//!   level-0 blocks of unencrypted object types carry an HMAC of their physical bytes
+//!   ([`MasterKey::block_mac_ok`]).
 //!
 //! Everything here only reads; key material is wiped when dropped.
 
@@ -28,6 +34,7 @@ use bib_crypto::aead::{self, AesKey};
 use bib_crypto::kdf;
 use bib_crypto::zeroize::{Zeroize, Zeroizing};
 use bib_fs::{BibFsError, UnlockCredentials};
+use sha2::{Digest, Sha512};
 
 use crate::blkptr::{BlkPtr, BLKPTR_SIZE};
 use crate::bytes::{corrupt, Endian};
@@ -357,6 +364,8 @@ pub struct MasterKey {
     pub suite: u64,
     mode: Mode,
     master: Zeroizing<Vec<u8>>,
+    /// The dataset's HMAC key (object set and authenticated-block MACs).
+    hmac: Zeroizing<Vec<u8>>,
     /// DSL directory the key was loaded for.
     pub dir_obj: u64,
     cache: Mutex<HashMap<[u8; 8], Arc<AesKey>>>,
@@ -431,10 +440,12 @@ pub fn unwrap_master_key(
         return Ok(None);
     }
     let master = Zeroizing::new(buf.get(..keylen).unwrap_or_default().to_vec());
+    let hmac = Zeroizing::new(buf.get(keylen..).unwrap_or_default().to_vec());
     Ok(Some(MasterKey {
         suite: obj.suite,
         mode,
         master,
+        hmac,
         dir_obj,
         cache: Mutex::new(HashMap::new()),
     }))
@@ -466,8 +477,13 @@ pub fn wrap_master_key(
 }
 
 impl MasterKey {
-    /// Builds a key from a raw master key (test image generators).
-    pub fn from_raw(suite: u64, master: &[u8], dir_obj: u64) -> Result<Self, BibFsError> {
+    /// Builds a key from a raw master key and HMAC key (test image generators).
+    pub fn from_raw(
+        suite: u64,
+        master: &[u8],
+        hmac: &[u8; HMAC_KEY_LEN],
+        dir_obj: u64,
+    ) -> Result<Self, BibFsError> {
         let (mode, keylen) = suite_params(suite)
             .ok_or_else(|| BibFsError::Unsupported(format!("ZFS crypto suite {suite}")))?;
         Ok(Self {
@@ -479,6 +495,7 @@ impl MasterKey {
                     .ok_or_else(|| corrupt("short key"))?
                     .to_vec(),
             ),
+            hmac: Zeroizing::new(hmac.to_vec()),
             dir_obj,
             cache: Mutex::new(HashMap::new()),
         })
@@ -533,13 +550,211 @@ impl MasterKey {
     }
 }
 
+impl MasterKey {
+    /// `HMAC-SHA512(hmac key, parts)`.
+    fn hmac(&self, parts: &[&[u8]]) -> Zeroizing<[u8; 64]> {
+        hmac_sha512(&self.hmac, parts)
+    }
+
+    /// The MAC of a level-0 block of an unencrypted object type (`spa_do_crypt_mac_abd`:
+    /// the truncated HMAC of its physical bytes).
+    pub fn block_mac(&self, raw: &[u8]) -> [u8; MAC_LEN] {
+        let d = self.hmac(&[raw]);
+        let mut mac = [0u8; MAC_LEN];
+        mac.copy_from_slice(d.get(..MAC_LEN).unwrap_or(&[0u8; MAC_LEN]));
+        mac
+    }
+
+    /// Whether the MAC of authenticated level-0 block `bp` matches its physical bytes.
+    pub fn block_mac_ok(&self, bp: &BlkPtr, raw: &[u8]) -> bool {
+        self.block_mac(raw) == bp_params(bp).2
+    }
+
+    /// The portable and local MACs of object set block `b`
+    /// (`zio_crypt_do_objset_hmacs`).
+    pub fn objset_macs(&self, b: &[u8], e: Endian) -> ([u8; OBJSET_MAC_LEN], [u8; OBJSET_MAC_LEN]) {
+        let flags = e.u64(b, OS_FLAGS_OFF);
+        let mut portable_in = Vec::with_capacity(1024);
+        // `os_type` is authenticated big-endian, the (currently empty) portable flags
+        // and every dnode core little-endian.
+        portable_in.extend_from_slice(&e.u64(b, OS_TYPE_OFF).to_be_bytes());
+        portable_in.extend_from_slice(&(flags & OBJSET_CRYPT_PORTABLE_FLAGS_MASK).to_le_bytes());
+        dnode_hmac_input(b.get(..DNODE_SIZE).unwrap_or_default(), e, &mut portable_in);
+        let mut portable = [0u8; OBJSET_MAC_LEN];
+        portable.copy_from_slice(
+            self.hmac(&[&portable_in])
+                .get(..OBJSET_MAC_LEN)
+                .unwrap_or_default(),
+        );
+        let typ = |off: usize| b.get(off).copied().unwrap_or(0);
+        let (user, group, project) = (
+            typ(OS_USERUSED_OFF),
+            typ(OS_GROUPUSED_OFF),
+            typ(OS_PROJECTUSED_OFF),
+        );
+        let mut local = [0u8; OBJSET_MAC_LEN];
+        if flags & OBJSET_FLAG_USERACCOUNTING_COMPLETE == 0
+            || (b.len() >= OBJSET_PHYS_SIZE_V3 && user == 0 && group == 0 && project == 0)
+            || (b.len() >= OBJSET_PHYS_SIZE_V2 && user == 0 && group == 0)
+            || b.len() <= OBJSET_PHYS_SIZE_V1
+        {
+            return (portable, local);
+        }
+        let mut local_in = Vec::with_capacity(2048);
+        local_in.extend_from_slice(&(flags & !OBJSET_CRYPT_PORTABLE_FLAGS_MASK).to_le_bytes());
+        for (off, t, min_len) in [
+            (OS_USERUSED_OFF, user, 0),
+            (OS_GROUPUSED_OFF, group, 0),
+            (OS_PROJECTUSED_OFF, project, OBJSET_PHYS_SIZE_V3),
+        ] {
+            if t != 0 && b.len() >= min_len {
+                dnode_hmac_input(
+                    b.get(off..off + DNODE_SIZE).unwrap_or_default(),
+                    e,
+                    &mut local_in,
+                );
+            }
+        }
+        local.copy_from_slice(
+            self.hmac(&[&local_in])
+                .get(..OBJSET_MAC_LEN)
+                .unwrap_or_default(),
+        );
+        (portable, local)
+    }
+
+    /// Verifies the MACs object set block `b` stores: `(portable ok, local ok)`.
+    pub fn objset_macs_ok(&self, b: &[u8], e: Endian) -> (bool, bool) {
+        let (p, l) = self.objset_macs(b, e);
+        (
+            b.get(OS_PORTABLE_MAC_OFF..OS_PORTABLE_MAC_OFF + OBJSET_MAC_LEN) == Some(&p[..]),
+            b.get(OS_LOCAL_MAC_OFF..OS_LOCAL_MAC_OFF + OBJSET_MAC_LEN) == Some(&l[..]),
+        )
+    }
+
+    /// Stores both MACs into object set block `b` (test image generators).
+    pub fn seal_objset(&self, b: &mut [u8], e: Endian) {
+        let (p, l) = self.objset_macs(b, e);
+        crate::bytes::put(b, OS_PORTABLE_MAC_OFF, &p);
+        crate::bytes::put(b, OS_LOCAL_MAC_OFF, &l);
+    }
+}
+
 impl Drop for MasterKey {
     fn drop(&mut self) {
         if let Ok(mut c) = self.cache.lock() {
             c.clear();
         }
         self.master.zeroize();
+        self.hmac.zeroize();
     }
+}
+
+/// Object set MAC length (`ZIO_OBJSET_MAC_LEN`).
+pub const OBJSET_MAC_LEN: usize = 32;
+const OS_TYPE_OFF: usize = 704;
+const OS_FLAGS_OFF: usize = 712;
+const OS_PORTABLE_MAC_OFF: usize = 720;
+const OS_LOCAL_MAC_OFF: usize = 752;
+const OS_USERUSED_OFF: usize = 1024;
+const OS_GROUPUSED_OFF: usize = 1536;
+const OS_PROJECTUSED_OFF: usize = 2048;
+const OBJSET_PHYS_SIZE_V1: usize = 1024;
+const OBJSET_PHYS_SIZE_V2: usize = 2048;
+const OBJSET_PHYS_SIZE_V3: usize = 4096;
+const OBJSET_FLAG_USERACCOUNTING_COMPLETE: u64 = 1;
+/// No object set flag is portable yet.
+const OBJSET_CRYPT_PORTABLE_FLAGS_MASK: u64 = 0;
+
+/// HMAC-SHA512 (RFC 2104) of the concatenation of `parts`.
+fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 64]> {
+    const BLOCK: usize = 128;
+    let mut k = Zeroizing::new([0u8; BLOCK]);
+    if key.len() > BLOCK {
+        let h = Sha512::digest(key);
+        k.get_mut(..64).unwrap_or_default().copy_from_slice(&h);
+    } else {
+        k.get_mut(..key.len())
+            .unwrap_or_default()
+            .copy_from_slice(key);
+    }
+    let mut inner = Sha512::new();
+    inner.update(k.map(|b| b ^ 0x36));
+    for p in parts {
+        inner.update(p);
+    }
+    let ih = inner.finalize();
+    let mut outer = Sha512::new();
+    outer.update(k.map(|b| b ^ 0x5C));
+    outer.update(ih);
+    let mut out = Zeroizing::new([0u8; 64]);
+    out.copy_from_slice(&outer.finalize());
+    out
+}
+
+/// `zio_crypt_do_dnode_hmac_updates`: the portable core of one dnode (little-endian,
+/// non-portable flags and `dn_used` masked) and the authentication buffers of its
+/// block pointers.
+fn dnode_hmac_input(dn: &[u8], e: Endian, out: &mut Vec<u8>) {
+    let Some(core) = dn.get(..DNODE_CORE) else {
+        return;
+    };
+    let mut c = core.to_vec();
+    if e == Endian::Big {
+        for (off, len) in [(8usize, 2usize), (10, 2), (16, 8)] {
+            if let Some(f) = c.get_mut(off..off + len) {
+                f.reverse();
+            }
+        }
+    }
+    if let Some(f) = c.get_mut(7) {
+        *f &= DNODE_FLAG_SPILL_BLKPTR;
+    }
+    c.get_mut(24..32).unwrap_or_default().fill(0);
+    out.extend_from_slice(&c);
+    let nblkptr = usize::from(core.get(3).copied().unwrap_or(0)).min(3);
+    for j in 0..nblkptr {
+        let o = DNODE_CORE + j * BLKPTR_SIZE;
+        if let Some(raw) = dn.get(o..o + BLKPTR_SIZE) {
+            bp_auth(raw, e, KEY_VERSION, out);
+        }
+    }
+    if core.get(7).copied().unwrap_or(0) & DNODE_FLAG_SPILL_BLKPTR != 0 {
+        let o = DNODE_SIZE - BLKPTR_SIZE;
+        if let Some(raw) = dn.get(o..o + BLKPTR_SIZE) {
+            bp_auth(raw, e, KEY_VERSION, out);
+        }
+    }
+}
+
+/// The MAC of an indirect block (`zio_crypt_do_indirect_mac_checksum`): the truncated
+/// SHA-512 of the authentication buffers of its block pointers, in format `version`.
+pub fn indirect_mac(block: &[u8], e: Endian, version: u64) -> [u8; MAC_LEN] {
+    let mut h = Sha512::new();
+    let mut bab = Vec::with_capacity(32);
+    for raw in block.as_chunks::<BLKPTR_SIZE>().0 {
+        bab.clear();
+        bp_auth(raw, e, version, &mut bab);
+        h.update(&bab);
+    }
+    let d = h.finalize();
+    let mut mac = [0u8; MAC_LEN];
+    mac.copy_from_slice(d.get(..MAC_LEN).unwrap_or(&[0u8; MAC_LEN]));
+    mac
+}
+
+/// Whether the decompressed indirect block `block` matches the MAC its block pointer
+/// `bp` stores (both on-disk formats are tried, as ZFS does). Needs no key.
+pub fn indirect_mac_ok(bp: &BlkPtr, block: &[u8]) -> bool {
+    let want = bp_params(bp).2;
+    let e = bp.byteorder();
+    indirect_mac(block, e, KEY_VERSION) == want || indirect_mac(block, e, 0) == want
+}
+
+/// Whether `bp` is a level-0 block of an unencrypted object type in an encrypted
+/// dataset (`BP_IS_AUTHENTICATED`).
+pub fn bp_is_authenticated(bp: &BlkPtr) -> bool {
+    bp.uses_crypt() && !bp.is_embedded() && bp.level() == 0 && !ot_is_encrypted(bp.typ())
 }
 
 /// `blkptr_auth_buf_t` of a block pointer inside a dnode (raw bytes `raw`, read in
@@ -737,7 +952,7 @@ mod tests {
     #[test]
     fn data_and_dnode_blocks_round_trip() {
         for s in [suite::AES_256_GCM, suite::AES_128_CCM] {
-            let k = MasterKey::from_raw(s, &[0x42; 32], 1).unwrap();
+            let k = MasterKey::from_raw(s, &[0x42; 32], &[7; HMAC_KEY_LEN], 1).unwrap();
             let plain: Vec<u8> = (0..512u32).map(|i| (i * 7) as u8).collect();
             let mut ct = plain.clone();
             let mac = k
@@ -754,7 +969,7 @@ mod tests {
             assert!(bp_is_encrypted(&bp));
             assert_eq!(dva_count(&bp), 2);
             assert_eq!(k.decrypt_block(&bp, &ct).unwrap().unwrap(), plain);
-            let other = MasterKey::from_raw(s, &[0x43; 32], 1).unwrap();
+            let other = MasterKey::from_raw(s, &[0x43; 32], &[7; HMAC_KEY_LEN], 1).unwrap();
             assert!(other.decrypt_block(&bp, &ct).unwrap().is_none());
 
             // A dnode block: one SA file dnode (bonus encrypted), one free slot, one
@@ -844,5 +1059,75 @@ mod tests {
             &wrapping_keys(&creds, &raw).unwrap()[0][..],
             b"0123456789abcdef0123456789abcdef"
         );
+    }
+
+    #[test]
+    fn hmac_sha512_matches_rfc4231() {
+        // RFC 4231 test case 2.
+        let d = hmac_sha512(b"Jefe", &[b"what do ya want ", b"for nothing?"]);
+        assert_eq!(&d[..8], &[0x16, 0x4b, 0x7a, 0x7b, 0xfc, 0xf8, 0x19, 0xe2]);
+    }
+
+    #[test]
+    fn indirect_macs_cover_child_macs_and_properties() {
+        let kids = [
+            encrypted_bp([1; 8], [2; 12], [3; 16], ot::PLAIN_FILE_CONTENTS),
+            encrypted_bp([4; 8], [5; 12], [6; 16], ot::PLAIN_FILE_CONTENTS),
+        ];
+        let mut block = Vec::new();
+        for k in &kids {
+            block.extend_from_slice(&k.encode(Endian::Little));
+        }
+        let mut parent = encrypted_bp([0; 8], [0; 12], [0; 16], ot::PLAIN_FILE_CONTENTS);
+        parent.words[6] |= 1 << 56; // level 1
+        let mac = indirect_mac(&block, Endian::Little, KEY_VERSION);
+        parent.words[14] = u64::from_le_bytes(mac[..8].try_into().unwrap());
+        parent.words[15] = u64::from_le_bytes(mac[8..].try_into().unwrap());
+        assert!(indirect_mac_ok(&parent, &block));
+        // A child's MAC, size or type changes the MAC.
+        for at in [112usize, 120, 48, 128 + 50] {
+            let mut b = block.clone();
+            b[at] ^= 1;
+            assert!(!indirect_mac_ok(&parent, &b), "byte {at}");
+        }
+        // DVAs and birth txgs are not covered (ZFS's design): the child MACs catch a
+        // redirected read.
+        let mut b = block.clone();
+        b[8] ^= 1;
+        assert!(indirect_mac_ok(&parent, &b));
+        // Pools written with the version-0 layout verify too.
+        let v0 = indirect_mac(&block, Endian::Little, 0);
+        parent.words[14] = u64::from_le_bytes(v0[..8].try_into().unwrap());
+        parent.words[15] = u64::from_le_bytes(v0[8..].try_into().unwrap());
+        assert!(indirect_mac_ok(&parent, &block));
+    }
+
+    #[test]
+    fn objset_macs_cover_type_meta_dnode_and_accounting() {
+        let key =
+            MasterKey::from_raw(suite::AES_256_GCM, &[0x42; 32], &[9; HMAC_KEY_LEN], 1).unwrap();
+        let mut os = vec![0u8; OBJSET_PHYS_SIZE_V3];
+        os[0] = ot::DNODE; // meta dnode type
+        os[3] = 1; // one block pointer
+        os[OS_TYPE_OFF] = 2;
+        os[OS_FLAGS_OFF] = 1; // user accounting complete
+        os[OS_USERUSED_OFF] = 0x40; // a user accounting dnode
+        key.seal_objset(&mut os, Endian::Little);
+        assert_eq!(key.objset_macs_ok(&os, Endian::Little), (true, true));
+        assert_ne!(os[OS_LOCAL_MAC_OFF..OS_LOCAL_MAC_OFF + 32], [0u8; 32]);
+        let flip = |at: usize| {
+            let mut b = os.clone();
+            b[at] ^= 1;
+            key.objset_macs_ok(&b, Endian::Little)
+        };
+        assert_eq!(flip(OS_TYPE_OFF), (false, true));
+        assert_eq!(flip(3), (false, true));
+        assert_eq!(flip(OS_USERUSED_OFF + 1), (true, false));
+        // dn_used is not authenticated.
+        assert_eq!(flip(24), (true, true));
+        // Another key's MACs do not verify.
+        let other =
+            MasterKey::from_raw(suite::AES_256_GCM, &[0x42; 32], &[8; HMAC_KEY_LEN], 1).unwrap();
+        assert_eq!(other.objset_macs_ok(&os, Endian::Little), (false, false));
     }
 }

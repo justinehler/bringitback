@@ -384,7 +384,8 @@ mod tests {
 
     #[test]
     fn harvester_stitches_blocks_straddling_chunks() {
-        use crate::checksum::{set_block_checksum, CsumType};
+        use crate::checksum::tests::set_block_checksum;
+        use crate::checksum::CsumType;
         use crate::structs::{Key, HEADER_SIZE};
         let ns = 4096usize;
         let fsid = *b"0123456789abcdef";

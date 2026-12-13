@@ -10,11 +10,11 @@ use crate::btree::{NodeCheck, RootPtr, TreeReader, WalkStats};
 use crate::checksum::{verify_block, Verify};
 use crate::chunk::{profile_name, ChunkMap, MultiDevice};
 use crate::fstree::TreeData;
+use crate::structs::corrupt;
 use crate::structs::{
     chunk_type, key_type, objectid, parse_dir_items, BackupRoot, Chunk, RootItem, RootRef,
     Superblock, SUPER_INFO_SIZE, SUPER_MIRRORS,
 };
-use crate::util::corrupt;
 
 /// One superblock copy as found on the device.
 #[derive(Debug, Clone)]
@@ -294,7 +294,6 @@ impl BtrfsFs {
     /// mirror, then any copy with sane geometry); a copy whose chunk tree and every
     /// backup root are unreadable falls through to the next one.
     pub fn open(dev: Arc<dyn BlockDevice>, opts: OpenOptions) -> Result<Self, BibFsError> {
-        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         let cands = read_superblocks(dev.as_ref());
         let chosen =
             choose_superblock(&cands).ok_or_else(|| corrupt("no usable Btrfs superblock found"))?;
@@ -421,6 +420,9 @@ impl BtrfsFs {
                             "chunk tree: {} damaged blocks skipped",
                             stats.damaged
                         ));
+                    }
+                    if stats.capped {
+                        warnings.push("chunk tree: node limit reached; listed partially".into());
                     }
                     for c in found {
                         map.insert(c);
@@ -586,7 +588,6 @@ impl BtrfsFs {
             ));
         }
         let devid = sb.dev_item.devid;
-        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         self.devices.attach(devid, dev);
         self.devices_report = DeviceReport::build(&self.sb, &self.map, &self.devices);
         Ok(devid)
@@ -699,6 +700,7 @@ impl BtrfsFs {
         }
         data.damaged += stats.damaged;
         data.errors = stats.errors;
+        data.capped |= stats.capped;
         Ok(data)
     }
 }

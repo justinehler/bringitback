@@ -45,11 +45,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
+use bib_fs::stream::Emitter;
 use bib_fs::{
     read_from_extents, AllocationBitmap, BibFsError, BlockDevice, BlockSweep, EntryKind,
     EntrySource, ExtentRun, FilesystemDriver, FilesystemKind, FsEntry, HistoryKind, HistoryPoint,
     MountedFs, ProbeConfidence, ProbeResult, RecoveryHealth, ScanEvent, ScanMode, ScanOptions,
-    SweepObserver, UnlockCredentials, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
+    SweepObserver, UnlockCredentials, ORPHAN_DIR,
 };
 use serde_json::{json, Value};
 
@@ -64,8 +65,10 @@ use crate::structs::{
     S_IFDIR, S_IFREG,
 };
 use crate::sweep::{normalize_ranges, LeafHarvester, LiveBlocks, SWEEP_CHUNK};
-use crate::util::{fnv64, format_uuid, from_hex, sanitize_name, to_hex};
 use crate::volume::{choose_superblock, read_superblocks, BtrfsFs, OpenOptions, RootTree};
+use bib_io::bytes::{
+    fnv64_words as fnv64, format_uuid, from_hex, sanitize_component as sanitize_name, to_hex,
+};
 
 /// Prefix of generation history ids.
 pub const GENERATION_PREFIX: &str = "generation:";
@@ -784,54 +787,23 @@ struct Content {
     compressions: BTreeSet<u8>,
 }
 
-/// Batches entries and tracks counts for [`ScanEvent`]s.
-struct Emitter<'a> {
-    emit: &'a mut dyn FnMut(ScanEvent),
-    found: u64,
-}
-
-impl Emitter<'_> {
-    fn phase(&mut self, phase: &str) {
-        (self.emit)(ScanEvent::PhaseChanged {
-            phase: phase.to_string(),
-        });
-    }
-
-    fn warn(&mut self, msg: String) {
-        (self.emit)(ScanEvent::Warning(msg));
-    }
-
-    fn progress(&mut self, phase: &str, done: u64, total: u64) {
-        (self.emit)(ScanEvent::Progress {
-            phase: phase.to_string(),
-            bytes_done: done,
-            bytes_total: total,
-            entries_found: self.found,
-        });
-    }
-
-    /// Emits the entries of a phase, parents before children, in batches.
-    fn flush(&mut self, sink: &mut Sink, opts: &ScanOptions) -> Result<(), BibFsError> {
-        let mut list = std::mem::take(&mut sink.out);
-        list.sort_by_cached_key(|e| {
-            (
-                e.path.bytes().filter(|&b| b == b'/').count(),
-                e.path.clone(),
-                e.id,
-            )
-        });
-        let mut it = list.into_iter();
-        loop {
-            opts.check_cancelled()?;
-            let batch: Vec<FsEntry> = it.by_ref().take(DEFAULT_BATCH_SIZE).collect();
-            if batch.is_empty() {
-                break;
-            }
-            self.found += batch.len() as u64;
-            (self.emit)(ScanEvent::EntriesBatch(batch));
-        }
-        opts.check_cancelled()
-    }
+/// Emits the entries collected in `sink` for a phase, parents before children, in
+/// batches (checking for cancellation after each).
+/// A flush emits everything it takes (entries are never dropped half-way); a pending
+/// cancellation is reported before taking anything and after emitting.
+fn flush_sink(em: &mut Emitter<'_>, sink: &mut Sink, opts: &ScanOptions) -> Result<(), BibFsError> {
+    opts.check_cancelled()?;
+    let mut list = std::mem::take(&mut sink.out);
+    list.sort_by_cached_key(|e| {
+        (
+            e.path.bytes().filter(|&b| b == b'/').count(),
+            e.path.clone(),
+            e.id,
+        )
+    });
+    em.extend(list, &finish_opts(opts))?;
+    em.flush();
+    opts.check_cancelled()
 }
 
 /// The incremental Tier 2 orphan pool: leaves are ingested as the sweep reads them and
@@ -1013,7 +985,7 @@ impl<'a> OrphanStream<'a> {
         if !self.sink.out.is_empty() {
             self.flushes += 1;
         }
-        em.flush(&mut self.sink, opts)
+        flush_sink(em, &mut self.sink, opts)
     }
 }
 
@@ -1044,14 +1016,28 @@ struct FusedObserver<'s, 'a, 'e> {
     stream: &'s mut OrphanStream<'a>,
     em: &'s mut Emitter<'e>,
     opts: &'s ScanOptions,
+    /// The first failed incremental flush (reported once the sweep returns).
+    error: Option<BibFsError>,
 }
 
 impl SweepObserver for FusedObserver<'_, '_, '_> {
     fn on_chunk(&mut self, offset: u64, data: &[u8]) {
         self.stream.harvester.feed(offset, data);
-        if !self.opts.is_cancelled() && self.stream.should_flush() {
-            let _ = self.stream.flush(self.em, self.opts, false);
+        if self.error.is_none() && !self.opts.is_cancelled() && self.stream.should_flush() {
+            if let Err(e) = self.stream.flush(self.em, self.opts, false) {
+                self.error = Some(e);
+            }
         }
+    }
+}
+
+/// `opts` without its cancellation flag: used to send what an interrupted phase
+/// already found (buffered and deferred entries) before reporting the cancellation,
+/// so a paused scan loses nothing.
+fn finish_opts(opts: &ScanOptions) -> ScanOptions {
+    ScanOptions {
+        stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ..opts.clone()
     }
 }
 
@@ -1211,6 +1197,11 @@ impl BtrfsMounted {
             {
                 Ok(data) => {
                     view.all_nodes.extend(nodes.iter().copied());
+                    if data.capped {
+                        em.warn(format!(
+                            "tree {tree}: node limit reached; only part of it is listed"
+                        ));
+                    }
                     if data.damaged > 0 {
                         em.warn(format!(
                             "tree {tree}: {} damaged blocks or records skipped",
@@ -1416,6 +1407,11 @@ impl BtrfsMounted {
                     continue;
                 }
             };
+            if old.capped {
+                em.warn(format!(
+                    "generation {gen}: tree {tree}: node limit reached; listed partially"
+                ));
+            }
             if old.damaged > 0 {
                 em.warn(format!(
                     "generation {gen}: tree {tree}: {} stale or damaged blocks skipped",
@@ -1573,22 +1569,32 @@ impl BtrfsMounted {
         let phase = "orphaned leaves";
         let res = (|| -> Result<(), BibFsError> {
             if let Some(sweep) = fused {
-                let report = {
+                let (report, error) = {
                     let mut obs = FusedObserver {
                         stream: &mut stream,
                         em,
                         opts,
+                        error: None,
                     };
-                    sweep.run(&mut obs)
+                    let r = sweep.run(&mut obs);
+                    (r, obs.error)
                 };
-                match report {
-                    Ok(r) if r.complete => return stream.flush(em, opts, true),
-                    Ok(_) => {
-                        // Stopped: report what was found, then signal the cancellation.
-                        let _ = stream.flush(em, opts, true);
+                match (report, error) {
+                    (_, Some(e)) if !matches!(e, BibFsError::Cancelled) => return Err(e),
+                    (Ok(r), _) if r.complete && !opts.is_cancelled() => {
+                        return stream.flush(em, opts, true)
+                    }
+                    (Ok(_), _) => {
+                        // Stopped (paused or cancelled): send everything found so far,
+                        // deferred files included, then signal the cancellation.
+                        stream.flush(em, &finish_opts(opts), true)?;
                         return Err(BibFsError::Cancelled);
                     }
-                    Err(e) => {
+                    (Err(BibFsError::Cancelled), _) => {
+                        stream.flush(em, &finish_opts(opts), true)?;
+                        return Err(BibFsError::Cancelled);
+                    }
+                    (Err(e), _) => {
                         em.warn(format!(
                             "combined sweep failed ({e}); sweeping metadata chunks directly"
                         ));
@@ -1617,7 +1623,10 @@ impl BtrfsMounted {
                 let mut pos = r.phys;
                 let end = r.phys.saturating_add(r.len);
                 while pos < end {
-                    opts.check_cancelled()?;
+                    if opts.is_cancelled() {
+                        stream.flush(em, &finish_opts(opts), true)?;
+                        return Err(BibFsError::Cancelled);
+                    }
                     let span = (SWEEP_CHUNK as u64).min(end - pos);
                     let Some(window) = buf.get_mut(..span as usize) else {
                         break;
@@ -1634,7 +1643,13 @@ impl BtrfsMounted {
                     pos += span;
                     done += span;
                     if stream.should_flush() {
-                        stream.flush(em, opts, false)?;
+                        match stream.flush(em, opts, false) {
+                            Err(BibFsError::Cancelled) => {
+                                stream.flush(em, &finish_opts(opts), true)?;
+                                return Err(BibFsError::Cancelled);
+                            }
+                            r => r?,
+                        }
                     }
                     if done - last_report >= 64 << 20 || done == total {
                         last_report = done;
@@ -1996,7 +2011,7 @@ impl MountedFs for BtrfsMounted {
 
     fn allocation_bitmap(&self) -> Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
         match self.alloc(&ScanOptions::default())? {
-            Ok(a) => Ok(Some(Box::new(SharedBitmap(a)))),
+            Ok(a) => Ok(Some(Box::new(a.bitmap_arc()))),
             Err(_) => Ok(None),
         }
     }
@@ -2026,13 +2041,13 @@ impl BtrfsMounted {
             None => Target::Live,
             Some(h) => self.parse_target(h)?,
         };
-        let mut em = Emitter { emit, found: 0 };
+        let mut em = Emitter::new(emit);
         for w in self.fs.warnings() {
             em.warn(w.clone());
         }
         if opts.history_id.is_none() && opts.mode != ScanMode::FastOnly {
             let points = self.history_points()?;
-            (em.emit)(ScanEvent::HistoryPoints(points));
+            em.event(ScanEvent::HistoryPoints(points));
         }
         let deep = opts.mode != ScanMode::FastOnly;
         em.phase("live tree");
@@ -2058,14 +2073,15 @@ impl BtrfsMounted {
                 if opts.include_live {
                     self.emit_live(&view, &mut sink);
                 }
-                em.flush(&mut sink, opts)?;
-                em.progress("live tree", em.found, 0);
+                flush_sink(&mut em, &mut sink, opts)?;
+                let found = em.found();
+                em.progress("live tree", found, 0);
                 if deep {
                     for b in self.fs.backup_roots() {
                         opts.check_cancelled()?;
                         em.phase(&format!("generation {}", b.tree_root_gen));
                         self.scan_generation(&b, &view, opts, false, alloc, &mut em, &mut sink)?;
-                        em.flush(&mut sink, opts)?;
+                        flush_sink(&mut em, &mut sink, opts)?;
                     }
                     for s in self.snapshot_ids().into_iter().rev() {
                         if !self.fs.roots().is_history_snapshot(s) {
@@ -2074,12 +2090,12 @@ impl BtrfsMounted {
                         opts.check_cancelled()?;
                         em.phase(&format!("snapshot {s}"));
                         self.scan_snapshot(s, &view, opts, false, alloc, &mut em, &mut sink)?;
-                        em.flush(&mut sink, opts)?;
+                        flush_sink(&mut em, &mut sink, opts)?;
                     }
                     em.phase("orphaned leaves");
                     let sweep = fused.take();
                     self.scan_orphans(&view, opts, alloc, &mut em, &mut sink, sweep)?;
-                    em.flush(&mut sink, opts)?;
+                    flush_sink(&mut em, &mut sink, opts)?;
                 }
             }
             Target::Generation(b) => {
@@ -2093,15 +2109,16 @@ impl BtrfsMounted {
                     &mut em,
                     &mut sink,
                 )?;
-                em.flush(&mut sink, opts)?;
+                flush_sink(&mut em, &mut sink, opts)?;
             }
             Target::Snapshot(s) => {
                 em.phase(&format!("snapshot {s}"));
                 self.scan_snapshot(s, &view, opts, opts.include_live, alloc, &mut em, &mut sink)?;
-                em.flush(&mut sink, opts)?;
+                flush_sink(&mut em, &mut sink, opts)?;
             }
         }
-        em.progress("done", em.found, em.found);
+        let found = em.found();
+        em.progress("done", found, found);
         Ok(())
     }
 
@@ -2132,19 +2149,6 @@ impl BtrfsMounted {
             offset,
             buf,
         )?)
-    }
-}
-
-/// The allocation bitmap shared with the engine.
-struct SharedBitmap(Arc<AllocIndex>);
-
-impl AllocationBitmap for SharedBitmap {
-    fn block_size(&self) -> u32 {
-        self.0.bitmap().block_size()
-    }
-
-    fn is_range_allocated(&self, phys_offset: u64, len: u64) -> RecoveryHealth {
-        self.0.bitmap().is_range_allocated(phys_offset, len)
     }
 }
 

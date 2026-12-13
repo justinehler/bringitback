@@ -160,7 +160,7 @@ pub(crate) fn load_pruned(
         }
         Err(e) => return Err(corrupt(format!("root directory unreadable: {e}"))),
     }
-    while let Some(dir) = queue.pop_front() {
+    'walk: while let Some(dir) = queue.pop_front() {
         if stop() {
             return Err(BibFsError::Cancelled);
         }
@@ -171,6 +171,12 @@ pub(crate) fn load_pruned(
             Ok(z) => {
                 if z.damaged > 0 {
                     t.warn(format!("directory {dir}: {} damaged ZAP blocks", z.damaged));
+                }
+                if z.capped {
+                    t.warn(format!(
+                        "directory {dir}: listing stopped after {} entries",
+                        z.entries.len()
+                    ));
                 }
                 z.entries
             }
@@ -186,7 +192,10 @@ pub(crate) fn load_pruned(
                 continue;
             }
             if t.nodes.len() >= MAX_NODES {
-                return Err(BibFsError::LimitExceeded("too many files".into()));
+                t.warn(format!(
+                    "stopped listing after {MAX_NODES} objects; the rest of the tree is not listed"
+                ));
+                break 'walk;
             }
             t.links.insert(
                 obj,
@@ -298,6 +307,13 @@ pub(crate) fn load_pruned(
         for n in found {
             if t.nodes.contains_key(&n.obj) || t.system.contains(&n.obj) {
                 continue;
+            }
+            if t.nodes.len() >= MAX_NODES {
+                t.warn(format!(
+                    "dnode sweep: stopped after {MAX_NODES} objects; further unreferenced \
+                     objects are not listed"
+                ));
+                break;
             }
             t.unreachable.push(n.obj);
             t.nodes.insert(n.obj, n);

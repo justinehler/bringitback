@@ -43,9 +43,8 @@ pub mod driver;
 pub mod fstree;
 pub mod structs;
 pub mod sweep;
-pub(crate) mod util;
 pub mod volume;
 
+pub use bib_io::bytes::format_uuid;
 pub use driver::{entry_id, synthetic_id, BtrfsDriver, GENERATION_PREFIX, SNAPSHOT_PREFIX};
-pub use util::format_uuid;
 pub use volume::{BtrfsFs, OpenOptions};

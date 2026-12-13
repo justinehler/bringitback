@@ -62,6 +62,8 @@ pub struct TreeData {
     pub damaged: u64,
     /// The first few problems.
     pub errors: Vec<String>,
+    /// The walk stopped at the node limit: the tree is listed partially.
+    pub capped: bool,
     /// Root item of the tree, when read through the root tree.
     pub root: Option<RootItem>,
 }

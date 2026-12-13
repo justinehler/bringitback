@@ -6,7 +6,17 @@
 use bib_fs::BibFsError;
 
 use crate::checksum::CsumType;
-use crate::util::{bytes, corrupt, u16_at, u32_at, u64_at, u8_at};
+use bib_io::bytes::{array as bytes, try_le16 as u16_at, try_le32 as u32_at, try_le64 as u64_at};
+
+/// Byte at `off`, or `None` when out of bounds.
+pub(crate) fn u8_at(b: &[u8], off: usize) -> Option<u8> {
+    b.get(off).copied()
+}
+
+/// `Corrupt` error helper.
+pub(crate) fn corrupt(msg: impl Into<String>) -> BibFsError {
+    BibFsError::Corrupt(msg.into())
+}
 
 /// Byte offset of the primary superblock.
 pub const SUPER_INFO_OFFSET: u64 = 0x1_0000;

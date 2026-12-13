@@ -1,92 +1,64 @@
 //! Decompression of bcachefs data extents: LZ4 (raw block), gzip (raw deflate) and
-//! zstd (a 4-byte little-endian compressed length, then a zstd frame).
+//! zstd (a 4-byte little-endian compressed length, then a zstd frame). LZ4 and zstd
+//! are decoded by the bounded decoders of [`bib_io::codec`].
 
-use std::io::Read;
+use bib_io::codec::{lz4, zstd};
 
 use crate::values::compression;
 
-const MAX_ZSTD_WINDOW: u64 = 1 << 27;
-
-/// Raw LZ4 block decompression, producing at most `max_out` bytes.
-pub fn lz4_block(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
-    let mut out: Vec<u8> = Vec::with_capacity(max_out.min(1 << 24));
+/// Length of the LZ4 block at the start of `src` that produces `max_out` bytes.
+///
+/// bcachefs stores the block padded with zeros to whole sectors and decodes it with
+/// `LZ4_decompress_safe_partial`, which stops once the expected output is complete.
+/// Only the sequence lengths are walked here (no bytes are produced); the block itself
+/// is decoded by [`lz4::decode_block`].
+fn lz4_block_len(src: &[u8], max_out: usize) -> usize {
     let mut i = 0usize;
-    let byte = |i: &mut usize| -> Result<usize, String> {
-        let b = src.get(*i).copied().ok_or("lz4: input exhausted")?;
+    let mut out = 0usize;
+    let ext = |i: &mut usize, mut n: usize| loop {
+        let Some(&b) = src.get(*i) else {
+            return n;
+        };
         *i += 1;
-        Ok(usize::from(b))
+        n = n.saturating_add(usize::from(b));
+        if b != 255 {
+            return n;
+        }
     };
-    while i < src.len() {
-        let token = byte(&mut i)?;
-        let mut lit = token >> 4;
+    while let Some(&token) = src.get(i) {
+        i += 1;
+        let mut lit = usize::from(token >> 4);
         if lit == 15 {
-            loop {
-                let b = byte(&mut i)?;
-                lit = lit.checked_add(b).ok_or("lz4: overflow")?;
-                if b != 255 {
-                    break;
-                }
-            }
+            lit = ext(&mut i, lit);
         }
-        let lits = src
-            .get(i..i.checked_add(lit).ok_or("lz4: overflow")?)
-            .ok_or("lz4: literals past end")?;
-        if out
-            .len()
-            .checked_add(lits.len())
-            .is_none_or(|n| n > max_out)
-        {
-            return Err("lz4: output overflow".into());
-        }
-        out.extend_from_slice(lits);
-        i += lit;
-        if i >= src.len() || out.len() == max_out {
+        i = i.saturating_add(lit);
+        out = out.saturating_add(lit);
+        if i >= src.len() || out >= max_out {
             break;
         }
-        let off = byte(&mut i)? | (byte(&mut i)? << 8);
-        if off == 0 || off > out.len() {
-            return Err("lz4: bad match offset".into());
+        i = i.saturating_add(2);
+        let mut m = usize::from(token & 15);
+        if m == 15 {
+            m = ext(&mut i, m);
         }
-        let mut mlen = token & 15;
-        if mlen == 15 {
-            loop {
-                let b = byte(&mut i)?;
-                mlen = mlen.checked_add(b).ok_or("lz4: overflow")?;
-                if b != 255 {
-                    break;
-                }
-            }
-        }
-        mlen = mlen.checked_add(4).ok_or("lz4: overflow")?;
-        if out.len().checked_add(mlen).is_none_or(|n| n > max_out) {
-            return Err("lz4: output overflow".into());
-        }
-        let start = out.len() - off;
-        for k in 0..mlen {
-            let b = out.get(start + k).copied().ok_or("lz4: bad match")?;
-            out.push(b);
+        out = out.saturating_add(m.saturating_add(4));
+        if out >= max_out {
+            break;
         }
     }
-    Ok(out)
+    i.min(src.len())
 }
 
-fn zstd(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+fn zstd_extent(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     let len = src
         .get(..4)
         .and_then(|h| <[u8; 4]>::try_from(h).ok())
         .map(u32::from_le_bytes)
         .ok_or("zstd: short extent")? as usize;
-    let mut body = src
+    let body = src
         .get(4..4usize.saturating_add(len))
         .ok_or("zstd: compressed length exceeds extent")?;
-    let dec =
-        ruzstd::decoding::StreamingDecoder::new_with_max_window_size(&mut body, MAX_ZSTD_WINDOW)
-            .map_err(|e| format!("zstd: {e}"))?;
-    let mut out = Vec::new();
-    dec.take(max_out as u64)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("zstd: {e}"))?;
-    Ok(out)
+    zstd::decode(body, max_out).map_err(|e| e.to_string())
 }
 
 fn gzip(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
@@ -107,15 +79,18 @@ pub fn decompress(codec: u8, src: &[u8], max_out: usize) -> Result<Vec<u8>, Stri
             .get(..max_out.min(src.len()))
             .unwrap_or_default()
             .to_vec()),
-        compression::LZ4 | compression::LZ4_OLD => lz4_block(src, max_out),
+        compression::LZ4 | compression::LZ4_OLD => {
+            let block = src.get(..lz4_block_len(src, max_out)).unwrap_or(src);
+            lz4::decode_block(block, max_out).map_err(|e| e.to_string())
+        }
         compression::GZIP => gzip(src, max_out),
-        compression::ZSTD => zstd(src, max_out),
+        compression::ZSTD => zstd_extent(src, max_out),
         c => Err(format!("unknown compression type {c}")),
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -123,11 +98,30 @@ mod tests {
     fn codecs() {
         // "abcabcabcabc" as LZ4: 3 literals then a 9-byte match at offset 3.
         let lz = [0x35, b'a', b'b', b'c', 3, 0];
-        assert_eq!(lz4_block(&lz, 64).unwrap(), b"abcabcabcabc");
-        assert!(lz4_block(&lz, 5).is_err());
+        assert_eq!(
+            decompress(compression::LZ4, &lz, 64).unwrap(),
+            b"abcabcabcabc"
+        );
+        assert!(decompress(compression::LZ4, &lz, 5).is_err());
+        // Sector padding after a complete block is ignored.
+        let mut padded = lz.to_vec();
+        padded.resize(512, 0);
+        assert_eq!(
+            decompress(compression::LZ4, &padded, 12).unwrap(),
+            b"abcabcabcabc"
+        );
         let data: Vec<u8> = (0..5000u32).map(|i| (i % 7) as u8).collect();
         let d = miniz_oxide::deflate::compress_to_vec(&data, 6);
         assert_eq!(decompress(compression::GZIP, &d, 5000).unwrap(), data);
         assert!(decompress(9, &d, 10).is_err());
+        let z = ruzstd::encoding::compress_to_vec(
+            &data[..],
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let mut framed = (z.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(&z);
+        framed.extend_from_slice(&[0u8; 7]);
+        assert_eq!(decompress(compression::ZSTD, &framed, 5000).unwrap(), data);
+        assert!(decompress(compression::ZSTD, &framed[..10], 5000).is_err());
     }
 }

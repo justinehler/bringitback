@@ -25,6 +25,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use fs_btrfs::checksum::{self, CsumType};
 use fs_btrfs::structs::{key_type as kt, Key};
 
+/// Writes the checksum of `block[32..]` into `block[..32]` (superblocks and tree
+/// blocks).
+pub fn set_block_checksum(csum: CsumType, block: &mut [u8]) -> bool {
+    let Some(sum) = checksum::compute(csum, &block[checksum::CSUM_SIZE..]) else {
+        return false;
+    };
+    block[..checksum::CSUM_SIZE].copy_from_slice(&sum);
+    true
+}
+
 pub const MIB: u64 = 1 << 20;
 pub const SYS_LOGICAL: u64 = MIB;
 pub const SYS_PHYS: u64 = MIB;
@@ -633,7 +643,7 @@ impl Image {
                 put(&mut b, at + 25, &g.to_le_bytes());
             }
         }
-        assert!(checksum::set_block_checksum(self.csum, &mut b));
+        assert!(set_block_checksum(self.csum, &mut b));
         b
     }
 
@@ -1057,7 +1067,7 @@ impl Image {
             b[at + 154] = c.extent_level;
             b[at + 155] = c.fs_level;
         }
-        assert!(checksum::set_block_checksum(self.csum, &mut b));
+        assert!(set_block_checksum(self.csum, &mut b));
         b
     }
 

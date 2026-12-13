@@ -12,11 +12,17 @@ use bib_fs::{BibFsError, BlockDevice};
 
 use crate::checksum::{verify_block, CsumType, Verify};
 use crate::chunk::ChunkMap;
+use crate::structs::corrupt;
 use crate::structs::{Header, Key, HEADER_SIZE, ITEM_SIZE, KEY_PTR_SIZE, MAX_LEVEL};
-use crate::util::{corrupt, u32_at, u64_at};
+use bib_io::bytes::{try_le32 as u32_at, try_le64 as u64_at};
 
 /// Maximum number of nodes one walk visits.
 pub const MAX_WALK_NODES: u64 = 1 << 24;
+/// Nodes of one tree level read and visited together: sorted by physical address and
+/// physically contiguous blocks coalesced into single reads.
+const WALK_WINDOW: usize = 512;
+/// Largest coalesced read of contiguous tree blocks.
+const MAX_RUN_BYTES: u64 = 8 << 20;
 /// Errors kept per walk (the rest are only counted).
 const MAX_KEPT_ERRORS: usize = 16;
 
@@ -163,6 +169,8 @@ pub struct WalkStats {
     pub errors: Vec<String>,
     /// The walk was stopped by the caller.
     pub cancelled: bool,
+    /// The walk stopped at [`MAX_WALK_NODES`]: the rest of the tree was not visited.
+    pub capped: bool,
 }
 
 impl WalkStats {
@@ -200,20 +208,79 @@ impl<'a> TreeReader<'a> {
         Self { dev, map, check }
     }
 
-    fn read_copy(&self, logical: u64, nodesize: u64) -> Vec<Result<Vec<u8>, String>> {
-        let mut out = Vec::new();
-        for copy in self.map.map_all(logical) {
+    /// Validates a block image read for `logical` (see [`read_node`](Self::read_node)).
+    fn accept(
+        &self,
+        data: Vec<u8>,
+        logical: u64,
+        level: Option<u8>,
+        generation: Option<u64>,
+    ) -> Result<Node, String> {
+        let header = self.check.validate(&data)?;
+        if header.bytenr != logical {
+            return Err(format!(
+                "tree block at {logical} claims address {} (stale)",
+                header.bytenr
+            ));
+        }
+        if level.is_some_and(|l| l != header.level) {
+            return Err(format!(
+                "tree block {logical} has level {}, expected {level:?}",
+                header.level
+            ));
+        }
+        if generation.is_some_and(|g| g != header.generation) {
+            return Err(format!(
+                "tree block {logical} has generation {}, expected {generation:?} (stale)",
+                header.generation
+            ));
+        }
+        Ok(Node::new(header, data))
+    }
+
+    /// The device offset of the first copy of the block at `logical` (where a walk
+    /// reads it), when the whole block lies in one stripe.
+    fn first_copy(&self, logical: u64, nodesize: u64) -> Option<u64> {
+        self.map
+            .map_all(logical)
+            .into_iter()
+            .find(|c| c.len >= nodesize)
+            .map(|c| c.phys)
+    }
+
+    /// Reads and validates the block at `logical`, one mirror at a time: copy 0 first,
+    /// the next copy only when a copy cannot be read or fails validation (a DUP or
+    /// RAID1 block costs one read, not one per copy). Copies before `from` are
+    /// skipped (already tried by the caller).
+    fn read_node_from(
+        &self,
+        logical: u64,
+        level: Option<u8>,
+        generation: Option<u64>,
+        from: usize,
+    ) -> Result<Node, BibFsError> {
+        let nodesize = u64::from(self.check.nodesize);
+        let mut last = format!("tree block {logical} unreadable");
+        let mut whole = false;
+        let copies: Vec<_> = self
+            .map
+            .map_all(logical)
+            .into_iter()
+            .filter(|c| c.len >= nodesize)
+            .collect();
+        whole |= !copies.is_empty();
+        for copy in copies.into_iter().skip(from) {
             let mut buf = vec![0u8; nodesize as usize];
-            if copy.len >= nodesize {
-                out.push(
-                    self.dev
-                        .read_exact_at(copy.phys, &mut buf)
-                        .map(|_| buf)
-                        .map_err(|e| format!("read of tree block {logical}: {e}")),
-                );
+            if let Err(e) = self.dev.read_exact_at(copy.phys, &mut buf) {
+                last = format!("read of tree block {logical}: {e}");
+                continue;
+            }
+            match self.accept(buf, logical, level, generation) {
+                Ok(n) => return Ok(n),
+                Err(e) => last = e,
             }
         }
-        if out.is_empty() {
+        if !whole && from == 0 {
             // The block straddles a stripe boundary (or is unmapped): stitch it together.
             match self.map.map_range(logical, nodesize) {
                 Some(ranges) => {
@@ -221,69 +288,94 @@ impl<'a> TreeReader<'a> {
                     for r in ranges {
                         let mut part = vec![0u8; r.len as usize];
                         if let Err(e) = self.dev.read_exact_at(r.phys, &mut part) {
-                            out.push(Err(format!("read of tree block {logical}: {e}")));
-                            return out;
+                            return Err(corrupt(format!("read of tree block {logical}: {e}")));
                         }
                         buf.extend_from_slice(&part);
                     }
-                    out.push(Ok(buf));
+                    match self.accept(buf, logical, level, generation) {
+                        Ok(n) => return Ok(n),
+                        Err(e) => last = e,
+                    }
                 }
-                None => out.push(Err(format!(
-                    "tree block {logical} is not mapped by any chunk"
-                ))),
+                None => last = format!("tree block {logical} is not mapped by any chunk"),
             }
         }
-        out
+        Err(corrupt(last))
     }
 
-    /// Reads and validates the block at `logical`, trying every mirror.
+    /// Reads and validates the block at `logical`, trying its mirrors lazily (see
+    /// [`read_node_from`](Self::read_node_from)).
     pub fn read_node(
         &self,
         logical: u64,
         level: Option<u8>,
         generation: Option<u64>,
     ) -> Result<Node, BibFsError> {
+        self.read_node_from(logical, level, generation, 0)
+    }
+
+    /// Reads a window of blocks `(logical, level, generation)`: first copies sorted by
+    /// device offset, physically contiguous ones in one read; a block whose first
+    /// copy fails validation falls back to [`read_node`](Self::read_node) (its other
+    /// mirrors). Results are in the order of `want`.
+    fn read_window(&self, want: &[(u64, u8, u64)]) -> Vec<Result<Node, BibFsError>> {
         let nodesize = u64::from(self.check.nodesize);
-        let mut last = format!("tree block {logical} unreadable");
-        for attempt in self.read_copy(logical, nodesize) {
-            let data = match attempt {
-                Ok(d) => d,
-                Err(e) => {
-                    last = e;
-                    continue;
+        let mut out: Vec<Option<Result<Node, BibFsError>>> = want.iter().map(|_| None).collect();
+        let mut placed: Vec<(u64, usize)> = Vec::new();
+        for (i, &(logical, _, _)) in want.iter().enumerate() {
+            match self.first_copy(logical, nodesize) {
+                Some(p) => placed.push((p, i)),
+                None => {
+                    if let Some(slot) = out.get_mut(i) {
+                        let &(l, lv, g) = want.get(i).unwrap_or(&(logical, 0, 0));
+                        *slot = Some(self.read_node(l, Some(lv), Some(g)));
+                    }
                 }
-            };
-            let header = match self.check.validate(&data) {
-                Ok(h) => h,
-                Err(e) => {
-                    last = e;
-                    continue;
-                }
-            };
-            if header.bytenr != logical {
-                last = format!(
-                    "tree block at {logical} claims address {} (stale)",
-                    header.bytenr
-                );
-                continue;
             }
-            if level.is_some_and(|l| l != header.level) {
-                last = format!(
-                    "tree block {logical} has level {}, expected {level:?}",
-                    header.level
-                );
-                continue;
-            }
-            if generation.is_some_and(|g| g != header.generation) {
-                last = format!(
-                    "tree block {logical} has generation {}, expected {generation:?} (stale)",
-                    header.generation
-                );
-                continue;
-            }
-            return Ok(Node::new(header, data));
         }
-        Err(corrupt(last))
+        placed.sort_unstable();
+        let mut k = 0usize;
+        while let Some(&(first, _)) = placed.get(k) {
+            let mut j = k + 1;
+            while let (Some(&(prev, _)), Some(&(next, _))) = (placed.get(j - 1), placed.get(j)) {
+                if prev.checked_add(nodesize) != Some(next)
+                    || next.saturating_sub(first).saturating_add(nodesize) > MAX_RUN_BYTES
+                {
+                    break;
+                }
+                j += 1;
+            }
+            let run = placed.get(k..j).unwrap_or_default();
+            let len = (run.len() as u64).saturating_mul(nodesize);
+            let mut buf = vec![0u8; usize::try_from(len).unwrap_or(0)];
+            let read_ok = run.len() > 1 && self.dev.read_exact_at(first, &mut buf).is_ok();
+            for (n, &(_, i)) in run.iter().enumerate() {
+                let Some(&(logical, level, gen)) = want.get(i) else {
+                    continue;
+                };
+                let got = if read_ok {
+                    let at = n * nodesize as usize;
+                    let image = buf
+                        .get(at..at + nodesize as usize)
+                        .unwrap_or_default()
+                        .to_vec();
+                    match self.accept(image, logical, Some(level), Some(gen)) {
+                        Ok(node) => Ok(node),
+                        // Copy 0 is stale or damaged: try the other mirrors.
+                        Err(_) => self.read_node_from(logical, Some(level), Some(gen), 1),
+                    }
+                } else {
+                    self.read_node(logical, Some(level), Some(gen))
+                };
+                if let Some(slot) = out.get_mut(i) {
+                    *slot = Some(got);
+                }
+            }
+            k = j;
+        }
+        out.into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(corrupt("tree block not read"))))
+            .collect()
     }
 
     /// Visits every leaf item of the tree rooted at `root` in key order. Damaged or
@@ -322,49 +414,73 @@ impl<'a> TreeReader<'a> {
         }
         let mut visited: HashSet<u64> = HashSet::new();
         visited.insert(root.bytenr);
-        let mut stack: Vec<Result<Node, (u64, u8, u64)>> = vec![Ok(root_node)];
-        while let Some(next) = stack.pop() {
-            if stop() {
-                stats.cancelled = true;
-                break;
-            }
-            let node = match next {
-                Ok(n) => n,
-                Err((ptr, level, gen)) => match self.read_node(ptr, Some(level), Some(gen)) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        stats.fail(e.to_string());
+        // Breadth-first, one level at a time, each level in key order. A level is read
+        // in windows whose blocks are fetched in physical order with contiguous
+        // blocks coalesced, then processed in key order (so leaf items are still
+        // visited in key order).
+        let mut level_nodes: Vec<Result<Node, BibFsError>> = vec![Ok(root_node)];
+        let mut pending: Vec<(u64, u8, u64)> = Vec::new();
+        loop {
+            let mut next: Vec<(u64, u8, u64)> = Vec::new();
+            let mut todo = std::mem::take(&mut level_nodes).into_iter();
+            let mut queue = pending.chunks(WALK_WINDOW);
+            loop {
+                let batch: Vec<Result<Node, BibFsError>> = match todo.next() {
+                    Some(n) => vec![n],
+                    None => match queue.next() {
+                        Some(w) => self.read_window(w),
+                        None => break,
+                    },
+                };
+                for node in batch {
+                    if stop() {
+                        stats.cancelled = true;
+                        return Ok(stats);
+                    }
+                    let node = match node {
+                        Ok(n) => n,
+                        Err(e) => {
+                            stats.fail(e.to_string());
+                            continue;
+                        }
+                    };
+                    stats.nodes += 1;
+                    if stats.nodes > MAX_WALK_NODES {
+                        stats.capped = true;
+                        stats.fail(format!(
+                            "node limit of {MAX_WALK_NODES} reached; the rest of the tree is \
+                             not listed"
+                        ));
+                        return Ok(stats);
+                    }
+                    if let Some(cb) = on_node.as_deref_mut() {
+                        cb(node.header.bytenr, node.header.generation);
+                    }
+                    if node.header.level == 0 {
+                        for (key, data) in node.items() {
+                            visit(&node.header, &key, data);
+                        }
                         continue;
                     }
-                },
-            };
-            stats.nodes += 1;
-            if stats.nodes > MAX_WALK_NODES {
-                stats.fail("node limit reached".into());
-                break;
-            }
-            if let Some(cb) = on_node.as_deref_mut() {
-                cb(node.header.bytenr, node.header.generation);
-            }
-            if node.header.level == 0 {
-                for (key, data) in node.items() {
-                    visit(&node.header, &key, data);
-                }
-                continue;
-            }
-            let child_level = node.header.level - 1;
-            for kp in node.key_ptrs().into_iter().rev() {
-                if let Some(skip) = skip_nodes {
-                    if skip.contains(&(kp.blockptr, kp.generation)) {
-                        continue;
+                    let child_level = node.header.level - 1;
+                    for kp in node.key_ptrs() {
+                        if let Some(skip) = skip_nodes {
+                            if skip.contains(&(kp.blockptr, kp.generation)) {
+                                continue;
+                            }
+                        }
+                        if !visited.insert(kp.blockptr) {
+                            stats.fail(format!("tree block {} referenced twice", kp.blockptr));
+                            continue;
+                        }
+                        next.push((kp.blockptr, child_level, kp.generation));
                     }
                 }
-                if !visited.insert(kp.blockptr) {
-                    stats.fail(format!("tree block {} referenced twice", kp.blockptr));
-                    continue;
-                }
-                stack.push(Err((kp.blockptr, child_level, kp.generation)));
             }
+            if next.is_empty() {
+                break;
+            }
+            pending = next;
         }
         Ok(stats)
     }

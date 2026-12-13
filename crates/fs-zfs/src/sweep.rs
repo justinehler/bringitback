@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use bib_fs::{AllocationBitmap, BlockBitmap, RecoveryHealth};
 
-use crate::compress;
 use crate::dnode::DNODE_SIZE;
 use crate::label::{parse_uberblock, Uberblock, UBERBLOCK_MAGIC};
 
@@ -167,7 +166,7 @@ impl ByteScanner {
             .unwrap_or(0) as usize;
         if (16..SWEEP_DNODE_BLOCK).contains(&clen) {
             if let Some(body) = here.get(4..4 + clen) {
-                if let Ok(d) = compress::lz4_block_decompress(body, SWEEP_DNODE_BLOCK) {
+                if let Ok(d) = bib_io::codec::lz4::decode_block(body, SWEEP_DNODE_BLOCK) {
                     if d.len() >= DNODE_SIZE && d.len().is_multiple_of(DNODE_SIZE) {
                         out.push(Find::Dnodes {
                             at: abs,

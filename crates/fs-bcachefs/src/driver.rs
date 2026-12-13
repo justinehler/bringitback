@@ -16,7 +16,10 @@
 //! `fs_meta.compressed` with their nonce and MAC) are authenticated and decrypted by
 //! [`MountedFs::read_entry_at`].
 
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use bib_crypto::zeroize::Zeroizing;
 
 use bib_fs::{
     AllocationBitmap, BibFsError, BlockBitmap, BlockDevice, BlockSweep, EncryptionInfo, EntryKind,
@@ -29,7 +32,7 @@ use crate::compress::decompress;
 use crate::crypt::Key;
 use crate::fs::{BcachefsFs, Model};
 use crate::sb::{find_superblock, Superblock, SB_SECTOR};
-use crate::tree::{read_entry, read_raw, Emitter};
+use bib_fs::tree::{read_entry, read_raw, Emitter};
 
 /// The bcachefs driver.
 #[derive(Debug, Clone, Copy, Default)]
@@ -126,6 +129,7 @@ impl FilesystemDriver for BcachefsDriver {
             fs,
             model: OnceLock::new(),
             bitmap: OnceLock::new(),
+            cache: Mutex::new(ExtentCache::default()),
         }))
     }
 }
@@ -136,6 +140,7 @@ pub struct BcachefsMounted {
     fs: BcachefsFs,
     model: OnceLock<Result<Arc<Model>, String>>,
     bitmap: OnceLock<Result<Arc<BlockBitmap>, String>>,
+    cache: Mutex<ExtentCache>,
 }
 
 impl BcachefsMounted {
@@ -221,16 +226,13 @@ fn decrypt_extent(
     raw: &mut [u8],
     logical: u64,
 ) -> Result<(), BibFsError> {
-    let Some(nonce) = c.get("nonce").and_then(Value::as_array) else {
+    if c.get("nonce").and_then(Value::as_array).is_none() {
         return Ok(());
-    };
+    }
     let key = key.ok_or_else(|| {
         BibFsError::Locked("bcachefs extent is encrypted; unlock the volume first".into())
     })?;
-    let mut n = [0u32; 4];
-    for (d, s) in n.iter_mut().zip(nonce) {
-        *d = s.as_u64().and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
-    }
+    let n = nonce_of(c);
     let g = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
     let ty = u8::try_from(g("csum_type")).unwrap_or(u8::MAX);
     if key.verify(ty, n, raw, g("csum_lo"), g("csum_hi")) != Some(true) {
@@ -242,58 +244,196 @@ fn decrypt_extent(
     Ok(())
 }
 
-/// Overlays the compressed (and encrypted) extents listed in `fs_meta.compressed` on
-/// `buf` (the bytes of the entry at `offset`).
-fn overlay_compressed(
-    dev: &dyn BlockDevice,
-    key: Option<&Key>,
-    meta: &Value,
-    offset: u64,
-    buf: &mut [u8],
-) -> Result<(), BibFsError> {
-    let Some(list) = meta.get("compressed").and_then(Value::as_array) else {
+/// Most decompressed extents kept by [`ExtentCache`].
+const CACHE_ENTRIES: usize = 64;
+/// Most decompressed bytes kept by [`ExtentCache`].
+const CACHE_BYTES: usize = 64 << 20;
+
+/// Identity of a stored extent: device offset, stored and uncompressed sizes, codec,
+/// and the nonce and MAC of an encrypted one.
+type ExtentId = (u64, u64, u64, u8, [u32; 4], u64, u64);
+
+/// A small LRU of decompressed (and decrypted) extents, so sequential reads of a
+/// compressed file decompress each extent once instead of once per read call.
+/// Plaintext is wiped when evicted and when the filesystem is dropped.
+#[derive(Default)]
+struct ExtentCache {
+    map: HashMap<ExtentId, Arc<Zeroizing<Vec<u8>>>>,
+    order: VecDeque<ExtentId>,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for ExtentCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtentCache")
+            .field("entries", &self.map.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl ExtentCache {
+    fn get(&mut self, id: &ExtentId) -> Option<Arc<Zeroizing<Vec<u8>>>> {
+        let v = Arc::clone(self.map.get(id)?);
+        if let Some(pos) = self.order.iter().position(|x| x == id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(*id);
+        Some(v)
+    }
+
+    fn put(&mut self, id: ExtentId, v: Arc<Zeroizing<Vec<u8>>>) {
+        if v.len() > CACHE_BYTES || self.map.contains_key(&id) {
+            return;
+        }
+        while self.map.len() >= CACHE_ENTRIES || self.bytes + v.len() > CACHE_BYTES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(o) = self.map.remove(&old) {
+                self.bytes -= o.len();
+            }
+        }
+        self.bytes += v.len();
+        self.order.push_back(id);
+        self.map.insert(id, v);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
+fn nonce_of(c: &Value) -> [u32; 4] {
+    let mut n = [0u32; 4];
+    if let Some(nonce) = c.get("nonce").and_then(Value::as_array) {
+        for (d, s) in n.iter_mut().zip(nonce) {
+            *d = s.as_u64().and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
+        }
+    }
+    n
+}
+
+/// Fails when `[offset, end)` overlaps a range listed in `fs_meta.unreadable` (content
+/// that exists but cannot be served: never return zeros for it).
+fn check_unreadable(meta: &Value, offset: u64, end: u64) -> Result<(), BibFsError> {
+    let Some(list) = meta.get("unreadable").and_then(Value::as_array) else {
         return Ok(());
     };
-    let end = offset.saturating_add(buf.len() as u64);
-    for c in list {
-        let g = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
-        let (logical, len, phys, csize, usz, skip) = (
-            g("logical"),
-            g("len"),
-            g("phys"),
-            g("csize"),
-            g("usize"),
-            g("skip"),
-        );
-        let codec = u8::try_from(g("codec")).unwrap_or(u8::MAX);
-        let lo = logical.max(offset);
-        let hi = logical.saturating_add(len).min(end);
-        if lo >= hi || csize > MAX_EXTENT_BYTES || usz > MAX_EXTENT_BYTES {
-            continue;
-        }
-        let Some(mut raw) =
-            crate::bytes::read_vec(dev, phys, csize as usize, MAX_EXTENT_BYTES as usize)
-        else {
-            continue;
-        };
-        decrypt_extent(c, key, &mut raw, logical)?;
-        let Ok(plain) = decompress(codec, &raw, usz as usize) else {
-            continue;
-        };
-        let (Ok(src), Ok(dst), Ok(n)) = (
-            usize::try_from(skip.saturating_add(lo - logical)),
-            usize::try_from(lo - offset),
-            usize::try_from(hi - lo),
-        ) else {
-            continue;
-        };
-        if let Some(d) = buf.get_mut(dst..dst.saturating_add(n)) {
-            for (k, slot) in d.iter_mut().enumerate() {
-                *slot = plain.get(src + k).copied().unwrap_or(0);
-            }
+    for u in list {
+        let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let (logical, len) = (g("logical"), g("len"));
+        if logical < end && offset < logical.saturating_add(len) {
+            let reason = u
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unreadable");
+            return Err(BibFsError::Corrupt(format!(
+                "bcachefs file bytes {logical}..{} cannot be read: {reason}",
+                logical.saturating_add(len)
+            )));
         }
     }
     Ok(())
+}
+
+impl BcachefsMounted {
+    /// The plaintext of the compressed / encrypted extent listed as `c`: read whole,
+    /// authenticated, decrypted and decompressed (cached).
+    fn extent_plain(&self, c: &Value, logical: u64) -> Result<Arc<Zeroizing<Vec<u8>>>, BibFsError> {
+        let g = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let (phys, csize, usz) = (g("phys"), g("csize"), g("usize"));
+        let codec = u8::try_from(g("codec")).unwrap_or(u8::MAX);
+        let id: ExtentId = (
+            phys,
+            csize,
+            usz,
+            codec,
+            nonce_of(c),
+            g("csum_lo"),
+            g("csum_hi"),
+        );
+        if let Some(v) = self.lock_cache().get(&id) {
+            return Ok(v);
+        }
+        if csize > MAX_EXTENT_BYTES || usz > MAX_EXTENT_BYTES {
+            return Err(BibFsError::Unsupported(format!(
+                "bcachefs extent at file byte {logical} is larger than {MAX_EXTENT_BYTES} bytes"
+            )));
+        }
+        let dev = self.fs.dev();
+        let end = phys.checked_add(csize).filter(|&e| e <= dev.len());
+        if end.is_none() {
+            return Err(BibFsError::Corrupt(format!(
+                "bcachefs extent at file byte {logical} lies past the end of the device"
+            )));
+        }
+        let mut raw = Zeroizing::new(vec![0u8; csize as usize]);
+        dev.read_exact_at(phys, &mut raw)?;
+        decrypt_extent(c, self.fs.key(), &mut raw, logical)?;
+        let plain = decompress(codec, &raw, usz as usize).map_err(|e| {
+            BibFsError::Corrupt(format!(
+                "bcachefs extent at file byte {logical} does not decompress: {e}"
+            ))
+        })?;
+        let plain = Arc::new(Zeroizing::new(plain));
+        self.lock_cache().put(id, Arc::clone(&plain));
+        Ok(plain)
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, ExtentCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Overlays the compressed (and encrypted) extents listed in `fs_meta.compressed`
+    /// on `buf` (the bytes of the entry at `offset`). Any extent that cannot be read,
+    /// authenticated or decompressed is an error, never silent zeros.
+    fn overlay_compressed(
+        &self,
+        meta: &Value,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), BibFsError> {
+        let end = offset.saturating_add(buf.len() as u64);
+        check_unreadable(meta, offset, end)?;
+        let Some(list) = meta.get("compressed").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        for c in list {
+            let g = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let (logical, len, skip) = (g("logical"), g("len"), g("skip"));
+            let lo = logical.max(offset);
+            let hi = logical.saturating_add(len).min(end);
+            if lo >= hi {
+                continue;
+            }
+            let plain = self.extent_plain(c, logical)?;
+            let (Ok(src), Ok(dst), Ok(n)) = (
+                usize::try_from(skip.saturating_add(lo - logical)),
+                usize::try_from(lo - offset),
+                usize::try_from(hi - lo),
+            ) else {
+                return Err(BibFsError::Corrupt(format!(
+                    "bcachefs extent at file byte {logical}: offsets out of range"
+                )));
+            };
+            let s = plain.get(src..src.saturating_add(n)).ok_or_else(|| {
+                BibFsError::Corrupt(format!(
+                    "bcachefs extent at file byte {logical} decompressed to {} bytes, \
+                     shorter than its live part",
+                    plain.len()
+                ))
+            })?;
+            if let Some(d) = buf.get_mut(dst..dst.saturating_add(n)) {
+                d.copy_from_slice(s);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl MountedFs for BcachefsMounted {
@@ -313,6 +453,7 @@ impl MountedFs for BcachefsMounted {
         // Nothing was read while locked, but never reuse a model built without the key.
         self.model = OnceLock::new();
         self.bitmap = OnceLock::new();
+        self.lock_cache().clear();
         Ok(())
     }
 
@@ -348,7 +489,7 @@ impl MountedFs for BcachefsMounted {
         }
         let n = read_entry(self.fs.dev(), entry, offset, buf)?;
         if let Some(b) = buf.get_mut(..n) {
-            overlay_compressed(self.fs.dev(), self.fs.key(), &entry.fs_meta, offset, b)?;
+            self.overlay_compressed(&entry.fs_meta, offset, b)?;
         }
         Ok(n)
     }

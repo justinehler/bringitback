@@ -85,6 +85,8 @@ pub struct Zap {
     pub micro: bool,
     /// Leaf blocks that could not be read.
     pub damaged: usize,
+    /// Listing stopped at `MAX_ENTRIES`: `entries` is partial.
+    pub capped: bool,
 }
 
 impl Zap {
@@ -113,6 +115,7 @@ pub fn read(pool: &Pool, dn: &Dnode) -> Result<Zap, BibFsError> {
             entries: parse_micro(&b0.data, e),
             micro: true,
             damaged: 0,
+            capped: false,
         }),
         ZBT_HEADER => read_fat(pool, dn, &b0.data, e),
         other => Err(corrupt(format!("not a ZAP (block type {other:#x})"))),
@@ -207,13 +210,20 @@ fn read_fat(pool: &Pool, dn: &Dnode, hdr: &[u8], e: Endian) -> Result<Zap, BibFs
             Err(_) => damaged += 1,
         }
         if entries.len() > MAX_ENTRIES {
-            return Err(BibFsError::LimitExceeded("ZAP has too many entries".into()));
+            entries.truncate(MAX_ENTRIES);
+            return Ok(Zap {
+                entries,
+                micro: false,
+                damaged,
+                capped: true,
+            });
         }
     }
     Ok(Zap {
         entries,
         micro: false,
         damaged,
+        capped: false,
     })
 }
 

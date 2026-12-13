@@ -12,6 +12,7 @@
 //!   data is intact even though its blocks are "in use".
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bib_fs::{BibFsError, BlockBitmap, RecoveryHealth};
 
@@ -43,7 +44,7 @@ pub struct DiskRun {
 /// Live allocation state.
 #[derive(Debug, Clone)]
 pub struct AllocIndex {
-    bitmap: BlockBitmap,
+    bitmap: Arc<BlockBitmap>,
     data_extents: BTreeMap<u64, (u64, u64)>,
     /// Extent tree blocks that could not be read.
     pub damaged: u64,
@@ -105,7 +106,7 @@ impl AllocIndex {
             return Err(BibFsError::Cancelled);
         }
         Ok(Self {
-            bitmap,
+            bitmap: Arc::new(bitmap),
             data_extents,
             damaged: stats.damaged,
         })
@@ -114,6 +115,11 @@ impl AllocIndex {
     /// The physical bitmap.
     pub fn bitmap(&self) -> &BlockBitmap {
         &self.bitmap
+    }
+
+    /// The physical bitmap, shared (the engine's [`bib_fs::AllocationBitmap`]).
+    pub fn bitmap_arc(&self) -> Arc<BlockBitmap> {
+        Arc::clone(&self.bitmap)
     }
 
     /// `true` when exactly this extent (start, length, generation) is still allocated.

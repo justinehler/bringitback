@@ -4,8 +4,8 @@
 //! bcachefs [`bib_fs::FilesystemDriver`] ([`BcachefsDriver`]).
 //!
 //! Layering:
-//! - [`bytes`], [`csum`]: bounds-checked readers; CRC-32C / CRC-64 / xxHash64
-//!   checksums.
+//! - [`csum`]: the `BCH_CSUM_*` checksum types (CRC-32C / CRC-64 / xxHash64 from
+//!   [`bib_io::checksum`]); byte readers come from [`bib_io::bytes`].
 //! - [`crypt`]: encrypted volumes (scrypt-wrapped key, ChaCha20/Poly1305 nodes,
 //!   journal entries and extents).
 //! - [`sb`]: the superblock (primary at 4 KiB, layout backups), its fields
@@ -15,13 +15,14 @@
 //! - [`node`]: btree nodes and their bsets (checksummed).
 //! - [`values`]: inodes (v1 / v2 / v3, varint fields), dirents, extent entries
 //!   (pointers, CRC / compression descriptors), subvolumes and snapshots.
-//! - [`compress`]: LZ4, gzip and zstd extents.
+//! - [`compress`]: LZ4, gzip and zstd extents (LZ4 / zstd via [`bib_io::codec`]).
 //! - [`journal`]: journal entries (roots for unclean volumes, replay, history).
 //! - [`fs`]: roots, the btree walk, bset / journal merging and snapshot visibility.
 //! - [`scan`], [`driver`]: the recovery scan (live tree, overridden keys, journal
 //!   history, fused orphaned-node sweep) and the driver.
-//! - [`tree`], [`stream`]: generic path resolution, entry emission and incremental
-//!   orphan placement.
+//!
+//! Path resolution, entry emission and incremental orphan placement come from
+//! [`bib_fs::tree`].
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -35,7 +36,6 @@
 #![warn(missing_debug_implementations)]
 
 pub mod bkey;
-pub mod bytes;
 pub mod compress;
 pub mod crypt;
 pub mod csum;
@@ -45,8 +45,6 @@ pub mod journal;
 pub mod node;
 pub mod sb;
 pub mod scan;
-pub mod stream;
-pub mod tree;
 pub mod values;
 
 pub use driver::BcachefsDriver;

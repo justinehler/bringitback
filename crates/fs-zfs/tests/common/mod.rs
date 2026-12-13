@@ -37,13 +37,15 @@
     clippy::panic
 )]
 
+pub mod codecs;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use fs_zfs::blkptr::{BlkPtr, BpSpec, Dva, VDEV_LABEL_START};
 use fs_zfs::bytes::{put, Endian};
 use fs_zfs::checksum::{self, kind as ck};
-use fs_zfs::compress::{self, kind as cz};
+use fs_zfs::compress::kind as cz;
 use fs_zfs::crypt::{self, KeyObject, MasterKey};
 use fs_zfs::dnode::{ost, ot, Dnode, ObjsetPhys};
 use fs_zfs::label::{self, Uberblock, LABEL_SIZE, UB_RING_OFFSET};
@@ -337,6 +339,7 @@ pub struct Writer {
     pub tag: Tag,
     pub allocs: Vec<(u64, u64, Tag)>,
     pub fuzzable: bool,
+    pub no_checksums: bool,
     /// Master key of the encrypted dataset being written: encrypted object types are
     /// sealed, every block pointer is marked `BP_USES_CRYPT`.
     pub crypt: Option<Arc<MasterKey>>,
@@ -358,6 +361,7 @@ impl Writer {
             tag: Tag::Meta(0, 0),
             allocs: Vec::new(),
             fuzzable: false,
+            no_checksums: false,
             crypt: None,
             iv_counter: 0,
             data_cache: HashMap::new(),
@@ -380,8 +384,8 @@ impl Writer {
     pub fn compress(comp: Comp, logical: &[u8]) -> (u8, Vec<u8>) {
         let c = match comp {
             Comp::Off => None,
-            Comp::Lz4 => Some((cz::LZ4, compress::lz4_zfs_compress(logical))),
-            Comp::Lzjb => compress::lzjb_compress(logical).map(|v| (cz::LZJB, v)),
+            Comp::Lz4 => Some((cz::LZ4, codecs::lz4_zfs_compress(logical))),
+            Comp::Lzjb => codecs::lzjb_compress(logical).map(|v| (cz::LZJB, v)),
             Comp::Gzip => Some((
                 cz::GZIP_1 + 5,
                 miniz_oxide::deflate::compress_to_vec_zlib(logical, 6),
@@ -391,9 +395,9 @@ impl Writer {
                     logical,
                     ruzstd::encoding::CompressionLevel::Fastest,
                 );
-                Some((cz::ZSTD, compress::zstd_zfs_frame(&f, 3)))
+                Some((cz::ZSTD, codecs::zstd_zfs_frame(&f, 3)))
             }
-            Comp::Zle => Some((cz::ZLE, compress::zle_compress(logical, 64))),
+            Comp::Zle => Some((cz::ZLE, codecs::zle_compress(logical, 64))),
         };
         match c {
             Some((k, v)) if v.len() <= logical.len() - logical.len() / 8 => (k, v),
@@ -414,6 +418,8 @@ impl Writer {
         assert!(logical.len().is_multiple_of(512) && !logical.is_empty());
         let (comp, cksum) = if self.fuzzable && (typ != ot::PLAIN_FILE_CONTENTS || level > 0) {
             (Comp::Off, ck::OFF)
+        } else if self.no_checksums {
+            (comp, ck::OFF)
         } else {
             (comp, cksum)
         };
@@ -428,6 +434,17 @@ impl Writer {
         phys.resize(round512(phys.len()), 0);
         let psize = phys.len() as u64;
         let mut sealed = None;
+        // Indirect blocks carry the hash of their children's MACs, other unencrypted
+        // types an HMAC of their physical bytes (object sets carry theirs inside).
+        let auth_mac = key.as_ref().and_then(|key| {
+            if level > 0 {
+                Some(crypt::indirect_mac(logical, self.e, crypt::KEY_VERSION))
+            } else if !crypt::ot_is_encrypted(typ) && typ != ot::OBJSET {
+                Some(key.block_mac(&phys))
+            } else {
+                None
+            }
+        });
         if let Some(key) = key
             .as_ref()
             .filter(|_| level == 0 && crypt::ot_is_encrypted(typ))
@@ -473,7 +490,7 @@ impl Writer {
         }
         .build();
         if key.is_some() {
-            self.seal_bp(&mut bp, cksum, typ, sealed);
+            self.seal_bp(&mut bp, cksum, typ, sealed, auth_mac);
         }
         bp
     }
@@ -486,6 +503,7 @@ impl Writer {
         cksum: u8,
         typ: u8,
         sealed: Option<([u8; 8], [u8; 12], [u8; 16])>,
+        auth_mac: Option<[u8; 16]>,
     ) {
         let e = self.e;
         let word = |b: &[u8]| {
@@ -500,10 +518,9 @@ impl Writer {
             let folded = crypt::crypt_checksum(cksum, &bp.cksum());
             bp.words[12] = folded[0];
             bp.words[13] = folded[1];
-            // Authenticated-only blocks keep a MAC there too; readers only check the
-            // folded checksum of those.
-            bp.words[14] = 0;
-            bp.words[15] = 0;
+            let mac = auth_mac.unwrap_or([0; 16]);
+            bp.words[14] = word(&mac[..8]);
+            bp.words[15] = word(&mac[8..]);
         }
         if let Some((salt, iv, mac)) = sealed {
             assert_eq!(bp.words[4], 0, "third DVA in use");
@@ -673,13 +690,16 @@ impl Writer {
             });
         }
         let meta = self.object(l0, ot::DNODE, META_BS, 3, 2);
-        let os = ObjsetPhys {
+        let mut os = ObjsetPhys {
             meta_dnode: meta,
             os_type,
             flags: 0,
             has_mac: false,
         }
         .encode();
+        if let Some(key) = &self.crypt {
+            key.seal_objset(&mut os, self.e);
+        }
         self.block(&os, ot::OBJSET, 0, Comp::Lz4, ck::FLETCHER_4, 3)
     }
 
@@ -929,6 +949,9 @@ pub struct Options {
     pub encrypted_dataset: bool,
     /// Metadata blocks uncompressed and without checksums, so mutations reach parsers.
     pub fuzzable: bool,
+    /// No block (data included) carries a checksum: only the MACs of the encrypted
+    /// datasets protect their blocks, so mutations reach the MAC checks.
+    pub no_checksums: bool,
 }
 
 impl Default for Options {
@@ -937,6 +960,7 @@ impl Default for Options {
             endian: Endian::Little,
             encrypted_dataset: false,
             fuzzable: false,
+            no_checksums: false,
         }
     }
 }
@@ -1036,7 +1060,7 @@ fn key_object(
     obj.master = m;
     obj.hmac = h;
     obj.mac = mac;
-    let key = Arc::new(MasterKey::from_raw(suite, &master, dir).unwrap());
+    let key = Arc::new(MasterKey::from_raw(suite, &master, &hmac, dir).unwrap());
     (obj, key)
 }
 
@@ -1403,6 +1427,7 @@ fn write_txg(
 pub fn build(o: Options) -> Fixture {
     let mut w = Writer::new(o.endian);
     w.fuzzable = o.fuzzable;
+    w.no_checksums = o.no_checksums;
     let mut live: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut deleted: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut roots = BTreeMap::new();

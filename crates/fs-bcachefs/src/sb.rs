@@ -3,8 +3,10 @@
 //! The primary superblock is at sector 8 (byte 4096) with the layout at sector 7;
 //! backups are listed in the layout (`sb_offset[]`). The magic UUID sits at byte 24.
 
-use crate::bytes::{format_uuid, le16, le32, le64, read_vec, slice, u8_at};
+use bib_io::bytes::{format_uuid, le16, le32, le64, slice, u8_at};
+
 use crate::csum;
+use crate::fs::read_vec;
 
 /// Original bcache / bcachefs magic (`c68573f6-4e1a-45ca-8265-f57f48ba6d81`).
 pub const BCACHE_MAGIC: [u8; 16] = [
@@ -230,6 +232,9 @@ pub struct Superblock {
     pub crypt: Option<Crypt>,
     /// The clean section: `(journal_seq, entries)`.
     pub clean: Option<(u64, Vec<JsetEntry>)>,
+    /// `journal_seq_blacklist`: journal sequence ranges `[start, end)` that were never
+    /// committed (their jsets and the bsets written under them are ignored).
+    pub journal_seq_blacklist: Vec<(u64, u64)>,
 }
 
 fn bits(v: u64, lo: u32, hi: u32) -> u64 {
@@ -299,6 +304,7 @@ impl Superblock {
             journal_buckets: Vec::new(),
             crypt: None,
             clean: None,
+            journal_seq_blacklist: Vec::new(),
         };
         sb.parse_fields(slice(b, FIELDS_OFF, end - FIELDS_OFF));
         Some(sb)
@@ -373,6 +379,14 @@ impl Superblock {
                         passphrase: le64(body, 24) != BCH_KEY_MAGIC,
                     });
                 }
+                field::JOURNAL_SEQ_BLACKLIST => {
+                    for k in (8..body.len()).step_by(16).take(1 << 12) {
+                        let (start, end) = (le64(body, k), le64(body, k + 8));
+                        if start < end {
+                            self.journal_seq_blacklist.push((start, end));
+                        }
+                    }
+                }
                 field::CLEAN => {
                     self.clean = Some((
                         le64(body, 16),
@@ -393,6 +407,13 @@ impl Superblock {
     /// Btree node size in sectors.
     pub fn btree_node_sectors(&self) -> u64 {
         bits(self.flags[0], 12, 28)
+    }
+
+    /// Whether journal sequence number `seq` is blacklisted (never committed).
+    pub fn seq_blacklisted(&self, seq: u64) -> bool {
+        self.journal_seq_blacklist
+            .iter()
+            .any(|&(start, end)| seq >= start && seq < end)
     }
 
     /// `BCH_SB_CLEAN`.

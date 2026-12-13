@@ -5,7 +5,7 @@
 //! the three header bytes (`u64s`, `format`, `type`) sit in the low bits of the first
 //! word. Fields are stored relative to the format's `field_offset`.
 
-use crate::bytes::{le32, le64, u8_at};
+use bib_io::bytes::{le32, le64, u8_at};
 
 /// Fields of a key, in packing order.
 pub const NR_FIELDS: usize = 6;

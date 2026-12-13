@@ -7,9 +7,11 @@
 //! ChaCha20-encrypted under [`crate::crypt::journal_nonce`] and the checksum is a
 //! Poly1305 MAC of the ciphertext.
 
-use crate::bytes::{le32, le64, read_vec};
+use bib_io::bytes::{le32, le64};
+
 use crate::crypt::{self, Key};
 use crate::csum;
+use crate::fs::read_vec;
 use crate::sb::{parse_jset_entries, JsetEntry, Superblock};
 
 /// Size of the jset header.
@@ -30,6 +32,9 @@ pub struct Jset {
     pub offset: u64,
     /// Entries.
     pub entries: Vec<JsetEntry>,
+    /// Its sequence number is in the superblock's journal blacklist: it was never
+    /// committed, so it is neither a root source nor replayed (history only).
+    pub blacklisted: bool,
 }
 
 fn round_up(x: u64, to: u64) -> u64 {
@@ -45,18 +50,24 @@ pub struct Journal {
     pub bad: usize,
     /// Encrypted jsets skipped for want of the key.
     pub locked: usize,
+    /// Cleartext jsets rejected on a passphrase-protected volume (unauthenticated).
+    pub unauthenticated: usize,
 }
 
 /// Reads every valid jset in the journal buckets of `sb` (bucket size `bucket` bytes,
-/// block size `block` bytes), decrypting with `key` on encrypted volumes.
+/// block size `block` bytes), decrypting with `key` on encrypted volumes. With
+/// `require_mac` (a passphrase-protected volume) a jset must be ChaCha20/Poly1305
+/// sealed: its checksum type is not authenticated, so a cleartext one is forged.
 pub fn read_journal(
     dev: &dyn bib_fs::BlockDevice,
     sb: &Superblock,
     bucket: u64,
     block: u64,
     key: Option<&Key>,
+    require_mac: bool,
 ) -> Journal {
     let mut locked = 0usize;
+    let mut unauthenticated = 0usize;
     let magic = sb.jset_magic();
     let mut out: Vec<Jset> = Vec::new();
     let mut bad = 0usize;
@@ -109,6 +120,10 @@ pub fn read_journal(
                     }
                 }
                 ok
+            } else if require_mac {
+                unauthenticated += 1;
+                pos += block;
+                continue;
             } else {
                 csum::verify(
                     ty,
@@ -122,8 +137,10 @@ pub fn read_journal(
                 pos += block;
                 continue;
             }
+            let seq = le64(&j, 24);
             out.push(Jset {
-                seq: le64(&j, 24),
+                seq,
+                blacklisted: sb.seq_blacklisted(seq),
                 last_seq: le64(&j, 48),
                 offset: pos,
                 entries: parse_jset_entries(j.get(JSET_HEADER..).unwrap_or_default()),
@@ -137,5 +154,6 @@ pub fn read_journal(
         jsets: out,
         bad,
         locked,
+        unauthenticated,
     }
 }

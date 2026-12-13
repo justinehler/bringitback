@@ -119,7 +119,30 @@ pub enum Variant {
     Unclean,
     /// Clean, with a `crypt` field (encrypted).
     Encrypted,
+    /// [`Variant::Encrypted`] with the extents of `/docs/readme.txt` (inode 4098) left
+    /// unsealed (plain CRC entries): data no real encrypted volume holds.
+    EncryptedUnsealedExtent,
+    /// Clean, with subvolumes: the root subvolume (1) moved to snapshot `SNAP - 4`
+    /// (a child of `SNAP`) whose extent key overrides `/docs/big.bin` sectors 8..24;
+    /// `/snap` is a snapshot subvolume (3, snapshot `SNAP - 3`, also a child of `SNAP`)
+    /// and `/sub` a separate subvolume (2, snapshot `SNAP - 2`, root inode 4200)
+    /// holding `inside.txt` (inode 4201).
+    Subvolumes,
+    /// Clean, with inode number 4110 reused: `/docs/old.txt` (generation 7) is deleted
+    /// and `/docs/new.txt` (generation 8, [`REUSED`]) takes its number in bset 2.
+    ReusedInode,
 }
+
+/// Contents of `/docs/new.txt` in [`Variant::ReusedInode`].
+pub const REUSED: &[u8] = b"a new file that took over inode number 4110";
+
+/// Bytes `/docs/big.bin` holds at sectors 8..24 in [`Variant::Subvolumes`].
+pub fn override_data() -> Vec<u8> {
+    pattern(201, 16 * 512)
+}
+
+/// Contents of `/sub/inside.txt` in [`Variant::Subvolumes`].
+pub const INSIDE: &[u8] = b"a file inside a separate subvolume\n";
 
 pub struct Fixture {
     pub image: Vec<u8>,
@@ -376,6 +399,7 @@ pub struct InodeSpec {
     pub nlink: u32,
     pub dir: u64,
     pub version: u8,
+    pub generation: u64,
 }
 
 fn times(inum: u64) -> [u64; 4] {
@@ -400,7 +424,7 @@ pub fn inode_key(s: &InodeSpec) -> Key {
             1000u64,
             1000,
             u64::from(s.nlink),
-            7,
+            s.generation,
             0,
             0,
             0,
@@ -778,20 +802,45 @@ fn data_sector(bucket: usize, block: usize) -> u64 {
 }
 
 pub fn build(variant: Variant) -> Fixture {
-    let encrypted = variant == Variant::Encrypted;
+    let encrypted = matches!(
+        variant,
+        Variant::Encrypted | Variant::EncryptedUnsealedExtent
+    );
     SEAL.with(|s| *s.borrow_mut() = encrypted.then(|| CryptKey::new(&MASTER_KEY)));
     let fx = build_inner(variant);
     SEAL.with(|s| *s.borrow_mut() = None);
     fx
 }
 
+/// A cleartext (CRC-32C, unauthenticated) dirents leaf with sequence `seq`, as
+/// someone without the key could forge it.
+pub fn cleartext_dirents_leaf(seq: u64, entries: &[(u64, u64, u64, u8, &str)]) -> Vec<u8> {
+    assert!(sealing().is_none());
+    let keys: Vec<Key> = entries
+        .iter()
+        .map(|&(dir, hash, target, d_type, name)| dirent_key(dir, hash, target, d_type, name))
+        .collect();
+    btree_node(B_DIRENTS, 0, seq, 100, &FMT_ZERO, &[keys])
+}
+
+/// Byte offset of live node `slot` (4: the dirents leaf, sequence `0xD1`).
+pub fn node_offset(slot: usize) -> usize {
+    node_sector(slot) as usize * SECTOR
+}
+
 fn build_inner(variant: Variant) -> Fixture {
     let seal = sealing();
+    let unsealed = (variant == Variant::EncryptedUnsealedExtent).then_some(4098u64);
+    let subvols = variant == Variant::Subvolumes;
+    let reused = variant == Variant::ReusedInode;
     let mut next_version = 0x1_0000u64;
     // Seals the data extents among `keys` of an encrypted image (a no-op otherwise).
     let mut seal_keys = |img: &mut Vec<u8>, keys: Vec<Key>| -> Vec<Key> {
         keys.into_iter()
             .map(|mut k| {
+                if unsealed == Some(k.inode) {
+                    return k;
+                }
                 if let (Some(key), T_EXTENT) = (&seal, k.ty) {
                     next_version += 1;
                     // Exercise the CRC nonce (a keystream offset) on some extents.
@@ -940,10 +989,52 @@ fn build_inner(variant: Variant) -> Fixture {
         extent_val_plain(data_sector(17, 0), None),
         T_EXTENT,
     ));
+    if subvols {
+        let ov = override_data();
+        put(&mut img, data_sector(40, 0), &ov);
+        let mut k = extent(
+            4099,
+            8,
+            16,
+            extent_val_plain(data_sector(40, 0), None),
+            T_EXTENT,
+        );
+        k.snapshot = SNAP - 4;
+        ex1.push(k);
+        put(&mut img, data_sector(41, 0), INSIDE);
+        let mut k = extent(
+            4201,
+            0,
+            1,
+            extent_val_plain(data_sector(41, 0), None),
+            T_EXTENT,
+        );
+        k.snapshot = SNAP - 2;
+        ex1.push(k);
+    }
     let ex1 = seal_keys(&mut img, ex1);
+    // old.txt's extent is deleted in bset 2 (and, with `reused`, its inode number
+    // gets a new one-sector extent first: keys sort by end position).
     let mut del = extent(4110, 0, 4, Vec::new(), T_WHITEOUT);
     del.size = 0;
-    let extents_node = btree_node(B_EXTENTS, 0, 0xE1, 100, &FMT_ZERO, &[ex1, vec![del]]);
+    let ex2 = if reused {
+        put(&mut img, data_sector(42, 0), REUSED);
+        let mut v = seal_keys(
+            &mut img,
+            vec![extent(
+                4110,
+                0,
+                1,
+                extent_val_plain(data_sector(42, 0), None),
+                T_EXTENT,
+            )],
+        );
+        v.push(del);
+        v
+    } else {
+        vec![del]
+    };
+    let extents_node = btree_node(B_EXTENTS, 0, 0xE1, 100, &FMT_ZERO, &[ex1, ex2]);
 
     // ---- Inodes: interior (slot 1) -> leaf A (slot 2), leaf B (slot 3, 2 bsets).
     let ino = |inum: u64, mode: u16, size: u64, nlink: u32, dir: u64, version: u8| {
@@ -954,6 +1045,7 @@ fn build_inner(variant: Variant) -> Fixture {
             nlink,
             dir,
             version,
+            generation: 7,
         })
     };
     let leaf_a = vec![
@@ -973,7 +1065,27 @@ fn build_inner(variant: Variant) -> Fixture {
     leaf_b1.push(ino(4106, REG, v1.len() as u64, 0, 4097, 1));
     leaf_b1.push(ino(4107, REG, v2.len() as u64, 0, 4097, 2));
     leaf_b1.push(ino(4110, REG, old.len() as u64, 0, 4097, 3));
-    let leaf_b2 = vec![key(T_DELETED, 0, 4110, Vec::new())];
+    if subvols {
+        let mut d = ino(4200, DIR, 0, 0, 0, 3);
+        d.snapshot = SNAP - 2;
+        let mut f = ino(4201, REG, INSIDE.len() as u64, 0, 4200, 3);
+        f.snapshot = SNAP - 2;
+        leaf_b1.push(d);
+        leaf_b1.push(f);
+    }
+    let leaf_b2 = if reused {
+        vec![inode_key(&InodeSpec {
+            inum: 4110,
+            mode: REG,
+            size: REUSED.len() as u64,
+            nlink: 0,
+            dir: 4097,
+            version: 3,
+            generation: 8,
+        })]
+    } else {
+        vec![key(T_DELETED, 0, 4110, Vec::new())]
+    };
     let ia = btree_node(B_INODES, 0, 0xA1, 100, &FMT_ZERO, &[leaf_a]);
     let ib = btree_node(B_INODES, 0, 0xB1, 100, &FMT_ZERO, &[leaf_b1, leaf_b2]);
     let mut pa = key(T_BTREE_PTR_V2, 0, 4099, btree_ptr_val(node_sector(2), 0xA1));
@@ -1009,22 +1121,59 @@ fn build_inner(variant: Variant) -> Fixture {
     let mut other = dirent_key(4097, 0x180, 4098, 8, "snapshot_only.txt");
     other.snapshot = SNAP - 1;
     d1.push(other);
+    if subvols {
+        d1.push(dirent_key(ROOT, 0x700, 2, 16, "sub"));
+        d1.push(dirent_key(ROOT, 0x710, 3, 16, "snap"));
+        let mut inside = dirent_key(4200, 0x720, 4201, 8, "inside.txt");
+        inside.snapshot = SNAP - 2;
+        d1.push(inside);
+    }
     let mut wo = key(T_HASH_WHITEOUT, 4097, 0x170, Vec::new());
     wo.packed = true;
-    let dirents_node = btree_node(B_DIRENTS, 0, 0xD1, 100, &FMT_DIRENTS, &[d1, vec![wo]]);
+    let mut d2 = vec![wo];
+    if reused {
+        let mut n = dirent_key(4097, 0x190, 4110, 8, "new.txt");
+        n.packed = true;
+        d2.push(n);
+    }
+    let dirents_node = btree_node(B_DIRENTS, 0, 0xD1, 100, &FMT_DIRENTS, &[d1, d2]);
 
     // ---- Subvolumes (slot 5) and snapshots (slot 6).
-    let mut sv = vec![0u8; 16];
-    sv[4..8].copy_from_slice(&SNAP.to_le_bytes());
-    sv[8..16].copy_from_slice(&ROOT.to_le_bytes());
-    let mut svk = key(T_SUBVOL, 0, 1, sv);
-    svk.snapshot = 0;
-    let subvols_node = btree_node(B_SUBVOLS, 0, 0x51, 100, &FMT_ZERO, &[vec![svk]]);
-    let mut sn = vec![0u8; 24];
-    sn[16..20].copy_from_slice(&1u32.to_le_bytes());
-    let mut snk = key(T_SNAPSHOT, 0, u64::from(SNAP), sn);
-    snk.snapshot = 0;
-    let snapshots_node = btree_node(B_SNAPSHOTS, 0, 0x52, 100, &FMT_ZERO, &[vec![snk]]);
+    let subvol = |id: u64, snap: u32, root: u64| {
+        let mut sv = vec![0u8; 16];
+        sv[4..8].copy_from_slice(&snap.to_le_bytes());
+        sv[8..16].copy_from_slice(&root.to_le_bytes());
+        let mut k = key(T_SUBVOL, 0, id, sv);
+        k.snapshot = 0;
+        k
+    };
+    let snapshot = |id: u32, parent: u32, subvol: u32| {
+        let mut sn = vec![0u8; 24];
+        sn[4..8].copy_from_slice(&parent.to_le_bytes());
+        sn[16..20].copy_from_slice(&subvol.to_le_bytes());
+        let mut k = key(T_SNAPSHOT, 0, u64::from(id), sn);
+        k.snapshot = 0;
+        k
+    };
+    let (svks, snks) = if subvols {
+        (
+            vec![
+                subvol(1, SNAP - 4, ROOT),
+                subvol(2, SNAP - 2, 4200),
+                subvol(3, SNAP - 3, ROOT),
+            ],
+            vec![
+                snapshot(SNAP - 4, SNAP, 1),
+                snapshot(SNAP - 3, SNAP, 3),
+                snapshot(SNAP - 2, 0, 2),
+                snapshot(SNAP, 0, 0),
+            ],
+        )
+    } else {
+        (vec![subvol(1, SNAP, ROOT)], vec![snapshot(SNAP, 0, 1)])
+    };
+    let subvols_node = btree_node(B_SUBVOLS, 0, 0x51, 100, &FMT_ZERO, &[svks]);
+    let snapshots_node = btree_node(B_SNAPSHOTS, 0, 0x52, 100, &FMT_ZERO, &[snks]);
 
     for (slot, n) in [
         (0usize, &extents_node),
@@ -1171,7 +1320,8 @@ fn build_inner(variant: Variant) -> Fixture {
         Variant::Unclean => None,
         _ => Some(roots.concat()),
     };
-    let wrapped = (variant == Variant::Encrypted)
+    let wrapped = seal
+        .is_some()
         .then(|| crypt::wrap_key(&UUID, &user_key(PASSPHRASE), &MASTER_KEY));
     let sb = superblock(8, clean_body.as_deref(), wrapped.as_ref());
     put(&mut img, 8, &sb);

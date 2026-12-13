@@ -4,6 +4,7 @@
 //! rest of the block (`block[32..]`). Digests shorter than 32 bytes are stored
 //! little-endian and zero-padded. BLAKE2b (type 3) is recognized but not verified.
 
+use bib_io::checksum::{crc32c, crc32c_update, xxhash64};
 use sha2::{Digest, Sha256};
 
 /// Size of the on-disk checksum field.
@@ -67,117 +68,9 @@ impl CsumType {
     }
 }
 
-// `i < 256` indexes a 256-entry array in a const context.
-#[allow(clippy::indexing_slicing)]
-const fn make_crc32c_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0x82F6_3B78 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-}
-
-static CRC32C_TABLE: [u32; 256] = make_crc32c_table();
-
-/// Raw CRC32C register update with no pre/post inversion (Linux `crc32c()` semantics).
-pub fn crc32c_raw(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = CRC32C_TABLE.get(idx).copied().unwrap_or(0) ^ (crc >> 8);
-    }
-    crc
-}
-
-/// Standard CRC32C (initial value and final XOR `0xFFFF_FFFF`).
-pub fn crc32c(data: &[u8]) -> u32 {
-    !crc32c_raw(!0, data)
-}
-
 /// The hash used as the key offset of `DIR_ITEM`s: `crc32c(~1, name)`.
 pub fn name_hash(name: &[u8]) -> u64 {
-    u64::from(crc32c_raw(!1u32, name))
-}
-
-const P1: u64 = 0x9E37_79B1_85EB_CA87;
-const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-const P3: u64 = 0x1656_67B1_9E37_79F9;
-const P4: u64 = 0x85EB_CA77_C2B2_AE63;
-const P5: u64 = 0x27D4_EB2F_1656_67C5;
-
-fn le64(b: &[u8]) -> u64 {
-    crate::util::u64_at(b, 0).unwrap_or(0)
-}
-
-fn xxh_round(acc: u64, input: u64) -> u64 {
-    acc.wrapping_add(input.wrapping_mul(P2))
-        .rotate_left(31)
-        .wrapping_mul(P1)
-}
-
-fn xxh_merge(acc: u64, val: u64) -> u64 {
-    (acc ^ xxh_round(0, val)).wrapping_mul(P1).wrapping_add(P4)
-}
-
-/// XXH64 of `data` with `seed`.
-pub fn xxh64(data: &[u8], seed: u64) -> u64 {
-    let (blocks, rest) = data.as_chunks::<32>();
-    let mut h = if blocks.is_empty() {
-        seed.wrapping_add(P5)
-    } else {
-        let mut v1 = seed.wrapping_add(P1).wrapping_add(P2);
-        let mut v2 = seed.wrapping_add(P2);
-        let mut v3 = seed;
-        let mut v4 = seed.wrapping_sub(P1);
-        for c in blocks {
-            v1 = xxh_round(v1, le64(c.get(0..).unwrap_or_default()));
-            v2 = xxh_round(v2, le64(c.get(8..).unwrap_or_default()));
-            v3 = xxh_round(v3, le64(c.get(16..).unwrap_or_default()));
-            v4 = xxh_round(v4, le64(c.get(24..).unwrap_or_default()));
-        }
-        let mut h = v1
-            .rotate_left(1)
-            .wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12))
-            .wrapping_add(v4.rotate_left(18));
-        h = xxh_merge(h, v1);
-        h = xxh_merge(h, v2);
-        h = xxh_merge(h, v3);
-        xxh_merge(h, v4)
-    };
-    h = h.wrapping_add(data.len() as u64);
-    let mut p = rest;
-    while p.len() >= 8 {
-        h ^= xxh_round(0, le64(p));
-        h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
-        p = p.get(8..).unwrap_or_default();
-    }
-    if p.len() >= 4 {
-        let v = u64::from(crate::util::u32_at(p, 0).unwrap_or(0));
-        h ^= v.wrapping_mul(P1);
-        h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
-        p = p.get(4..).unwrap_or_default();
-    }
-    for &b in p {
-        h ^= u64::from(b).wrapping_mul(P5);
-        h = h.rotate_left(11).wrapping_mul(P1);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(P2);
-    h ^= h >> 29;
-    h = h.wrapping_mul(P3);
-    h ^ (h >> 32)
+    u64::from(crc32c_update(!1u32, name))
 }
 
 /// Computes the 32-byte checksum field of `data` (the bytes after the field).
@@ -191,7 +84,7 @@ pub fn compute(csum: CsumType, data: &[u8]) -> Option<[u8; CSUM_SIZE]> {
         }
         CsumType::XxHash64 => {
             out.get_mut(..8)?
-                .copy_from_slice(&xxh64(data, 0).to_le_bytes());
+                .copy_from_slice(&xxhash64(data, 0).to_le_bytes());
         }
         CsumType::Sha256 => {
             out.copy_from_slice(&Sha256::digest(data));
@@ -237,42 +130,28 @@ pub fn verify_block(csum: CsumType, block: &[u8]) -> Verify {
     }
 }
 
-/// Writes the checksum of `block[32..]` into `block[..32]` (used by test generators).
-pub fn set_block_checksum(csum: CsumType, block: &mut [u8]) -> bool {
-    let Some(sum) = block.get(CSUM_SIZE..).and_then(|b| compute(csum, b)) else {
-        return false;
-    };
-    match block.get_mut(..CSUM_SIZE) {
-        Some(head) => {
-            head.copy_from_slice(&sum);
-            true
-        }
-        None => false,
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn crc32c_vectors() {
-        assert_eq!(crc32c(b""), 0);
-        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    fn name_hash_matches_linux() {
         // Linux btrfs_name_hash("default") as stored in the root tree dir item.
-        assert_eq!(name_hash(b"default"), u64::from(crc32c_raw(!1, b"default")));
+        assert_eq!(
+            name_hash(b"default"),
+            u64::from(crc32c_update(!1, b"default"))
+        );
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
     }
 
-    #[test]
-    fn xxh64_vectors() {
-        assert_eq!(xxh64(b"", 0), 0xEF46_DB37_51D8_E999);
-        assert_eq!(xxh64(b"a", 0), 0xD24E_C4F1_A98C_6E5B);
-        assert_eq!(xxh64(b"abc", 0), 0x44BC_2CF5_AD77_0999);
-        assert_eq!(
-            xxh64(b"Nobody inspects the spammish repetition", 0),
-            0xFBCE_A83C_8A37_8BF1
-        );
+    /// Writes the checksum of `block[32..]` into `block[..32]`.
+    pub(crate) fn set_block_checksum(csum: CsumType, block: &mut [u8]) -> bool {
+        let Some(sum) = compute(csum, &block[CSUM_SIZE..]) else {
+            return false;
+        };
+        block[..CSUM_SIZE].copy_from_slice(&sum);
+        true
     }
 
     #[test]

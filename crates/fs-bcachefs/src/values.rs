@@ -3,7 +3,7 @@
 //! snapshots.
 
 use crate::bkey::ty;
-use crate::bytes::{le16, le32, le64, u8_at};
+use bib_io::bytes::{le16, le32, le64, u8_at};
 
 /// The root directory's inode number.
 pub const ROOT_INO: u64 = 4096;

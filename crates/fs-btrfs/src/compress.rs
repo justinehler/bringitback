@@ -4,10 +4,10 @@
 //! panic on hostile input. On damaged input the bytes decoded so far are returned with
 //! an error flag, so recovery can still salvage a prefix.
 
-use std::io::Read;
+use bib_io::bytes::try_le32 as u32_at;
+use bib_io::codec::zstd as zstd_codec;
 
 use crate::structs::Compression;
-use crate::util::u32_at;
 
 /// Largest uncompressed size accepted for one extent (Btrfs itself caps compressed
 /// extents at 128 KiB; inline extents at one sector).
@@ -74,24 +74,14 @@ fn zlib(src: &[u8], max_out: usize) -> Decoded {
     }
 }
 
+/// zstd via [`bib_io::codec::zstd`]: output beyond `max_out` (the extent's
+/// `ram_bytes`) is cut off without making the extent incomplete.
 fn zstd(src: &[u8], max_out: usize) -> Decoded {
-    let mut input = src;
-    let mut out = Vec::new();
-    let mut complete = true;
-    match ruzstd::decoding::StreamingDecoder::new_with_max_window_size(&mut input, MAX_ZSTD_WINDOW)
-    {
-        Ok(dec) => {
-            let mut limited = dec.take(max_out as u64);
-            if limited.read_to_end(&mut out).is_err() {
-                complete = false;
-            }
-        }
-        Err(_) => complete = false,
-    }
-    Decoded {
-        data: out,
-        complete,
-    }
+    let p = zstd_codec::decode_partial(src, max_out.saturating_add(1), MAX_ZSTD_WINDOW);
+    let mut data = p.data;
+    let complete = p.complete || data.len() > max_out;
+    data.truncate(max_out);
+    Decoded { data, complete }
 }
 
 /// Btrfs LZO framing: a 4-byte total length, then segments of

@@ -467,3 +467,74 @@ fn mirror_members_read_fully_and_multi_vdev_pools_explain_what_is_missing() {
     );
     assert_eq!(fs.info().details["vdev"]["top_level_vdevs"], 3);
 }
+
+/// Pausing (or cancelling) during the fused sweep still sends what the sweep already
+/// found (swept dnodes, queued orphaned uberblocks) before `Cancelled`.
+#[test]
+fn paused_sweep_still_sends_what_it_found() {
+    let f = build(Options::default());
+    let dev = device(f.image.clone());
+    let fs = ZfsDriver.open(Arc::clone(&dev)).unwrap();
+    for stop_early in [false, true] {
+        let opts = ScanOptions::new(ScanMode::FullWithCarve);
+        let mut sweep = TestSweep {
+            dev: Arc::clone(&dev),
+            chunk: 1 << 20,
+            pos: Arc::new(Mutex::new(0)),
+            // Incomplete (the engine stopped early) or complete.
+            limit: if stop_early {
+                dev.len() - 4096
+            } else {
+                u64::MAX
+            },
+        };
+        let flag = Arc::clone(&opts.stop_flag);
+        struct Pausing<'a>(&'a mut TestSweep, Arc<std::sync::atomic::AtomicBool>);
+        impl BlockSweep for Pausing<'_> {
+            fn run(&mut self, o: &mut dyn SweepObserver) -> Result<SweepReport, BibFsError> {
+                // Paused as the sweep starts: nothing is flushed while it runs, so all
+                // finds are still buffered when it returns.
+                self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.0.run(o)
+            }
+        }
+        let mut entries: Vec<FsEntry> = Vec::new();
+        let r = fs.scan_with_sweep(
+            &opts,
+            &mut |ev| {
+                if let ScanEvent::EntriesBatch(b) = ev {
+                    entries.extend(b);
+                }
+            },
+            &mut Pausing(&mut sweep, flag),
+        );
+        assert!(matches!(r, Err(BibFsError::Cancelled)), "{r:?}");
+        let swept: Vec<&FsEntry> = entries
+            .iter()
+            .filter(|e| e.fs_meta["found_in"] == "dnode sweep")
+            .collect();
+        assert!(
+            swept.iter().any(
+                |e| bib_fs::conformance::read_all(fs.as_ref(), e).is_ok_and(|d| d == f.ancient)
+            ),
+            "stop_early={stop_early}: ancient.txt not sent ({} swept)",
+            swept.len()
+        );
+    }
+}
+
+#[test]
+fn sweep_chunking_does_not_change_results() {
+    let f = build(Options::default());
+    let dev = device(f.image.clone());
+    let fs = ZfsDriver.open(Arc::clone(&dev)).unwrap();
+    bib_fs::conformance::assert_sweep_chunk_invariance(
+        fs.as_ref(),
+        dev.as_ref(),
+        &bib_fs::conformance::SweepCheck {
+            reference_mode: ScanMode::FullWithCarve,
+            rounds: 1,
+            ..bib_fs::conformance::SweepCheck::default()
+        },
+    );
+}

@@ -435,3 +435,141 @@ fn single_device_reports_its_profiles() {
     assert_eq!(d["missing"].as_array().unwrap().len(), 0);
     assert_eq!(d["degraded_chunks"], 0);
 }
+
+/// A sweep that requests cancellation (as the engine does on pause) once it reaches
+/// `at`, then reports an incomplete sweep.
+struct StoppingSweep {
+    dev: Arc<dyn BlockDevice>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    at: u64,
+}
+
+impl BlockSweep for StoppingSweep {
+    fn run(&mut self, observer: &mut dyn SweepObserver) -> Result<SweepReport, BibFsError> {
+        let mut buf = vec![0u8; 1 << 20];
+        let mut off = 0u64;
+        while off < self.dev.len() {
+            if off >= self.at {
+                self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            let n = (self.dev.len() - off).min(buf.len() as u64) as usize;
+            self.dev.read_exact_at(off, &mut buf[..n]).unwrap();
+            observer.on_chunk(off, &buf[..n]);
+            off += n as u64;
+        }
+        Ok(SweepReport {
+            start_offset: 0,
+            bytes_scanned: off,
+            complete: false,
+        })
+    }
+}
+
+#[test]
+fn paused_sweep_still_sends_buffered_and_deferred_orphans() {
+    let sc = scenario();
+    let dev = device(sc.image.clone());
+    let fs = BtrfsDriver.open(Arc::clone(&dev)).unwrap();
+    let opts = ScanOptions::new(ScanMode::FullWithCarve);
+    let mut sweep = StoppingSweep {
+        dev,
+        stop: Arc::clone(&opts.stop_flag),
+        at: 40 * MIB,
+    };
+    let mut events = Vec::new();
+    let r = fs.scan_with_sweep(&opts, &mut |ev| events.push(ev), &mut sweep);
+    assert!(matches!(r, Err(BibFsError::Cancelled)), "{r:?}");
+    let problems = bib_fs::conformance::check_stream_events(&events);
+    assert!(problems.is_empty(), "{problems:#?}");
+    let emitted: Vec<(u64, FsEntry)> = events
+        .into_iter()
+        .filter_map(|ev| match ev {
+            ScanEvent::EntriesBatch(b) => Some(b),
+            _ => None,
+        })
+        .flatten()
+        .map(|e| (0, e))
+        .collect();
+    let m = final_state(&emitted);
+    // Found before the pause (its extents were still incomplete, so it was held
+    // back): sent before the cancellation is reported.
+    assert!(
+        m.contains_key("/$Orphans/top-level/#1000/multi.bin"),
+        "{:?}",
+        m.keys().collect::<Vec<_>>()
+    );
+}
+
+/// A device that records the offset of every read.
+struct CountingDevice {
+    inner: MemoryBlockDevice,
+    reads: Mutex<Vec<(u64, usize)>>,
+}
+
+impl BlockDevice for CountingDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads.lock().unwrap().push((offset, buf.len()));
+        self.inner.read_at(offset, buf)
+    }
+
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+}
+
+#[test]
+fn dup_metadata_reads_only_the_first_copy_when_it_is_good() {
+    let f = standard(CsumType::Crc32c);
+    let dev = Arc::new(CountingDevice {
+        inner: MemoryBlockDevice::new(f.image.clone()),
+        reads: Mutex::new(Vec::new()),
+    });
+    let fs = BtrfsDriver
+        .open(Arc::clone(&dev) as Arc<dyn BlockDevice>)
+        .unwrap();
+    let mut entries = Vec::new();
+    fs.scan(&ScanOptions::new(ScanMode::FastOnly), &mut |ev| {
+        if let ScanEvent::EntriesBatch(b) = ev {
+            entries.extend(b);
+        }
+    })
+    .unwrap();
+    assert!(!entries.is_empty());
+    let reads = dev.reads.lock().unwrap().clone();
+    let (m0, m1) = (META_PHYS[0], META_PHYS[1]);
+    let in_copy = |base: u64| {
+        reads
+            .iter()
+            .filter(|&&(o, _)| o >= base && o < base + 8 * MIB)
+            .count()
+    };
+    assert!(in_copy(m0) > 0);
+    assert_eq!(in_copy(m1), 0, "the second DUP copy was read");
+    // Tree blocks are read a level at a time with contiguous blocks coalesced: never
+    // more reads than blocks.
+    let bytes: usize = reads
+        .iter()
+        .filter(|&&(o, _)| o >= m0 && o < m0 + 8 * MIB)
+        .map(|&(_, n)| n)
+        .sum();
+    assert!(
+        in_copy(m0) <= bytes / NODESIZE as usize,
+        "{} reads for {} blocks",
+        in_copy(m0),
+        bytes / NODESIZE as usize
+    );
+}
+
+#[test]
+fn sweep_chunking_does_not_change_results() {
+    let f = standard(CsumType::Crc32c);
+    let dev = MemoryBlockDevice::new(f.image.clone());
+    let fs = BtrfsDriver.open(device(f.image.clone())).unwrap();
+    let check = bib_fs::conformance::SweepCheck {
+        reference_mode: ScanMode::FullWithCarve,
+        rounds: 1,
+        ..Default::default()
+    };
+    bib_fs::conformance::assert_sweep_chunk_invariance(fs.as_ref(), &dev, &check);
+}

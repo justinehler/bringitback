@@ -3,7 +3,7 @@
 //! ZFS writes every structure in the native byte order of the host that wrote it and
 //! records that order (block pointer `BYTEORDER` bit, magic numbers), so every reader
 //! takes an [`Endian`]. Out-of-bounds reads return `0` / `None`; callers validate sizes
-//! up front.
+//! up front. Byte-order-neutral helpers come from [`bib_io::bytes`].
 
 use bib_fs::BibFsError;
 
@@ -94,82 +94,12 @@ impl Endian {
     }
 }
 
-/// Writes `bytes` at `off` in `buf` if it fits (silently ignored otherwise).
-pub fn put(buf: &mut [u8], off: usize, bytes: &[u8]) {
-    if let Some(dst) = off
-        .checked_add(bytes.len())
-        .and_then(|end| buf.get_mut(off..end))
-    {
-        dst.copy_from_slice(bytes);
-    }
-}
+pub(crate) use bib_io::bytes::{fnv64_words as fnv64, sanitize_component as sanitize_name};
+pub use bib_io::bytes::{from_hex, put, to_hex};
 
 /// `Corrupt` error helper.
 pub(crate) fn corrupt(msg: impl Into<String>) -> BibFsError {
     BibFsError::Corrupt(msg.into())
-}
-
-/// Lowercase hex encoding.
-pub fn to_hex(b: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(b.len() * 2);
-    for &x in b {
-        s.push(char::from(
-            HEX.get(usize::from(x >> 4)).copied().unwrap_or(b'0'),
-        ));
-        s.push(char::from(
-            HEX.get(usize::from(x & 15)).copied().unwrap_or(b'0'),
-        ));
-    }
-    s
-}
-
-/// Decodes hex; `None` on malformed input.
-pub fn from_hex(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    if !b.len().is_multiple_of(2) {
-        return None;
-    }
-    let nib = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    b.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[h, l]| Some((nib(*h)? << 4) | nib(*l)?))
-        .collect()
-}
-
-/// 64-bit FNV-1a over a list of words (stable synthetic ids).
-pub fn fnv64(words: &[u64]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for w in words {
-        for b in w.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h
-}
-
-/// Turns raw on-disk name bytes into a safe single path component: invalid UTF-8 is
-/// replaced, `/` and NUL become `_`, and empty / `.` / `..` names use `fallback`.
-pub fn sanitize_name(raw: &[u8], fallback: &str) -> String {
-    let s = String::from_utf8_lossy(raw);
-    let s: String = s
-        .chars()
-        .map(|c| if c == '/' || c == '\0' { '_' } else { c })
-        .collect();
-    if s.is_empty() || s == "." || s == ".." {
-        fallback.to_string()
-    } else {
-        s
-    }
 }
 
 #[cfg(test)]

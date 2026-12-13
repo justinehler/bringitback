@@ -512,7 +512,7 @@ fn torn_newest_txg_rolls_back() {
 }
 
 #[test]
-fn health_is_measured_by_checksums() {
+fn damaged_blocks_are_read_errors_and_health_comes_from_the_bitmap() {
     let f = fixture();
     let mut img = f.image.clone();
     let bps = &f.file_bps["/tank/docs/old/nested.bin"];
@@ -522,18 +522,20 @@ fn health_is_measured_by_checksums() {
     let fs = open(img);
     let s = scan(fs.as_ref(), &mode(ScanMode::DeepMetadata)).unwrap();
     let e = by_path(&s.entries)["/tank/docs/old/nested.bin"];
-    match e.health {
-        RecoveryHealth::Partial { intact_ratio } => {
-            assert!((intact_ratio - 2.0 / 3.0).abs() < 0.01)
-        }
-        h => panic!("expected partial health, got {h:?}"),
-    }
-    // The damaged block reads as zeros; the others are intact.
-    let data = read_all(fs.as_ref(), e);
+    // Its blocks are free in the live space maps: nothing has reused them (the scan
+    // does not read file data to find out more).
+    assert_eq!(e.health, RecoveryHealth::Intact);
+    // The damaged block is an error, never zeros; the others read intact.
     let want = &f.deleted["/tank/docs/old/nested.bin"];
-    assert_eq!(&data[..4096], &want[..4096]);
-    assert!(data[4096..8192].iter().all(|&b| b == 0));
-    assert_eq!(&data[8192..], &want[8192..]);
+    let mut buf = vec![0u8; 4096];
+    assert_eq!(fs.read_entry_at(e, 0, &mut buf).unwrap(), 4096);
+    assert_eq!(&buf[..], &want[..4096]);
+    assert!(matches!(
+        fs.read_entry_at(e, 4096, &mut buf),
+        Err(BibFsError::Corrupt(_))
+    ));
+    let n = fs.read_entry_at(e, 8192, &mut buf).unwrap();
+    assert_eq!(&buf[..n], &want[8192..]);
 }
 
 #[test]
@@ -805,7 +807,14 @@ fn scan_external_image_when_requested() {
     let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::FileBlockDevice::open(&path).unwrap());
     let p = ZfsDriver.probe(dev.as_ref()).expect("probe");
     eprintln!("probe: {:?} {:?} {:?}", p.confidence, p.label, p.details);
-    let fs = ZfsDriver.open(dev).expect("open");
+    let mut fs = ZfsDriver.open(dev).expect("open");
+    if let Ok(pass) = std::env::var("BIB_ZFS_PASSPHRASE") {
+        let creds = bib_fs::UnlockCredentials {
+            password: Some(pass),
+            recovery_key: None,
+        };
+        fs.unlock(&creds).expect("unlock");
+    }
     eprintln!(
         "{}",
         serde_json::to_string_pretty(&fs.info().details).unwrap()
@@ -844,5 +853,35 @@ fn scan_external_image_when_requested() {
             let name = e.path.trim_start_matches('/').replace('/', "__");
             std::fs::write(format!("{d}/{name}"), &data).unwrap();
         }
+    }
+}
+
+#[test]
+fn test_codecs_roundtrip_through_the_driver_decoders() {
+    use fs_zfs::compress::{decompress, kind, lz4_zfs_decompress};
+    let mut data = Vec::new();
+    for i in 0..4000u32 {
+        data.extend_from_slice(format!("line {} of the zfs sample {}\n", i % 37, i % 5).as_bytes());
+    }
+    data.extend(std::iter::repeat_n(0u8, 3000));
+    data.extend((0..997u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8));
+
+    let z = common::codecs::lzjb_compress(&data).unwrap();
+    assert!(z.len() < data.len());
+    assert_eq!(decompress(kind::LZJB, &z, data.len()).unwrap(), data);
+    let l = common::codecs::lz4_zfs_compress(&data);
+    assert!(l.len() < data.len());
+    let mut padded = l.clone();
+    padded.resize(l.len() + 100, 0);
+    assert_eq!(decompress(kind::LZ4, &padded, data.len()).unwrap(), data);
+    let zl = common::codecs::zle_compress(&data, 64);
+    assert_eq!(decompress(kind::ZLE, &zl, data.len()).unwrap(), data);
+    let frame =
+        ruzstd::encoding::compress_to_vec(&data[..], ruzstd::encoding::CompressionLevel::Fastest);
+    let zs = common::codecs::zstd_zfs_frame(&frame, 3);
+    assert_eq!(decompress(kind::ZSTD, &zs, data.len()).unwrap(), data);
+    for small in [&b""[..], b"a", b"abcdabcdabcdabcd", b"0123456789abc"] {
+        let c = common::codecs::lz4_zfs_compress(small);
+        assert_eq!(lz4_zfs_decompress(&c, small.len()).unwrap(), small);
     }
 }

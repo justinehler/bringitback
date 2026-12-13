@@ -27,10 +27,18 @@ fn fixture(v: Variant) -> &'static Fixture {
     static A: OnceLock<Fixture> = OnceLock::new();
     static B: OnceLock<Fixture> = OnceLock::new();
     static C: OnceLock<Fixture> = OnceLock::new();
+    static D: OnceLock<Fixture> = OnceLock::new();
+    static E: OnceLock<Fixture> = OnceLock::new();
+    static F: OnceLock<Fixture> = OnceLock::new();
     match v {
         Variant::Clean => A.get_or_init(|| build(Variant::Clean)),
         Variant::Unclean => B.get_or_init(|| build(Variant::Unclean)),
         Variant::Encrypted => C.get_or_init(|| build(Variant::Encrypted)),
+        Variant::EncryptedUnsealedExtent => {
+            D.get_or_init(|| build(Variant::EncryptedUnsealedExtent))
+        }
+        Variant::Subvolumes => E.get_or_init(|| build(Variant::Subvolumes)),
+        Variant::ReusedInode => F.get_or_init(|| build(Variant::ReusedInode)),
     }
 }
 
@@ -488,4 +496,177 @@ fn damaged_roots_fall_back_to_the_node_sweep() {
         fs.scan(&opts, &mut |_| {}),
         Err(BibFsError::Cancelled)
     ));
+}
+
+#[test]
+fn cleartext_nodes_are_rejected_on_passphrase_protected_volumes() {
+    // Someone without the key replaces the sealed dirents leaf with a cleartext one
+    // (valid CRC-32C) naming a file of their choosing. The bset checksum type is not
+    // authenticated, so it must not downgrade the node to an unauthenticated one.
+    let f = fixture(Variant::Encrypted);
+    let mut img = f.image.clone();
+    let forged = common::cleartext_dirents_leaf(
+        0xD1,
+        &[
+            (common::ROOT, 0x100, 4097, 4, "docs"),
+            (4097, 0x110, 4098, 8, "planted.txt"),
+        ],
+    );
+    let at = common::node_offset(4);
+    img[at..at + forged.len()].copy_from_slice(&forged);
+    let mut fs = open(img);
+    fs.unlock(&password(common::PASSPHRASE)).unwrap();
+    let (e, warnings) = scan_w(fs.as_ref(), ScanMode::DeepMetadata);
+    assert!(
+        e.iter().all(|x| x.name != "planted.txt"),
+        "a forged cleartext node was trusted"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("dirents btree")),
+        "{warnings:?}"
+    );
+    // Sealed nodes are still read (the orphaned dirents leaf names this one).
+    assert!(e.iter().any(|x| x.name == "lost_photo.jpg"));
+}
+
+#[test]
+fn unsealed_extents_on_encrypted_volumes_are_errors_not_data() {
+    let f = fixture(Variant::EncryptedUnsealedExtent);
+    let mut fs = open(f.image.clone());
+    fs.unlock(&password(common::PASSPHRASE)).unwrap();
+    let e = scan(fs.as_ref(), ScanMode::FastOnly);
+    let readme = find(&e, "/docs/readme.txt");
+    assert!(
+        readme.fs_meta["unreadable"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not sealed"),
+        "{:?}",
+        readme.fs_meta
+    );
+    let mut buf = vec![0u8; 64];
+    assert!(matches!(
+        fs.read_entry_at(readme, 0, &mut buf),
+        Err(BibFsError::Corrupt(_))
+    ));
+    // Sealed files still read.
+    assert_eq!(
+        read_all(fs.as_ref(), find(&e, "/photos/a.jpg")),
+        f.files["/photos/a.jpg"]
+    );
+    // With encryption switched off (no passphrase) unsealed extents are legitimate.
+    let f = fixture(Variant::Clean);
+    let fs = open(f.image.clone());
+    let e = scan(fs.as_ref(), ScanMode::FastOnly);
+    assert_eq!(
+        read_all(fs.as_ref(), find(&e, "/docs/readme.txt")),
+        f.files["/docs/readme.txt"]
+    );
+}
+
+#[test]
+fn damaged_compressed_extents_are_errors_not_zeros() {
+    let f = fixture(Variant::Clean);
+    let fs = open(f.image.clone());
+    let e = scan(fs.as_ref(), ScanMode::FastOnly);
+    let big = find(&e, "/docs/big.bin").clone();
+    let gz = big.fs_meta["compressed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["codec_name"] == "gzip")
+        .unwrap()
+        .clone();
+    let phys = gz["phys"].as_u64().unwrap() as usize;
+    let logical = gz["logical"].as_u64().unwrap();
+    let mut img = f.image.clone();
+    img[phys..phys + 64].fill(0xFF);
+    let fs = open(img);
+    let mut buf = vec![0u8; 512];
+    let r = fs.read_entry_at(&big, logical, &mut buf);
+    assert!(matches!(r, Err(BibFsError::Corrupt(_))), "{r:?}");
+    // Other parts of the file still read.
+    let n = fs.read_entry_at(&big, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], &f.files["/docs/big.bin"][..n]);
+}
+
+#[test]
+fn subvolumes_snapshots_and_overlapping_extents() {
+    let f = fixture(Variant::Subvolumes);
+    let fs = open(f.image.clone());
+    let e = scan(fs.as_ref(), ScanMode::FastOnly);
+    // A separate subvolume is read through its own snapshot.
+    let inside = find(&e, "/sub/inside.txt");
+    assert_eq!(read_all(fs.as_ref(), inside), common::INSIDE);
+    assert_eq!(inside.fs_meta["subvolume"], 2);
+    // The root subvolume's own snapshot overrides sectors 8..24 of big.bin: the
+    // nearer snapshot wins where the keys overlap (across a plain and an LZ4
+    // extent), and only there.
+    let big = &f.files["/docs/big.bin"];
+    let mut want = big.clone();
+    want[8 * 512..24 * 512].copy_from_slice(&common::override_data());
+    assert_eq!(read_all(fs.as_ref(), find(&e, "/docs/big.bin")), want);
+    // The snapshot subvolume still sees the original file, under its own ids.
+    let snap_big = find(&e, "/snap/docs/big.bin");
+    assert_eq!(&read_all(fs.as_ref(), snap_big), big);
+    assert_ne!(snap_big.id, find(&e, "/docs/big.bin").id);
+    assert_eq!(
+        read_all(fs.as_ref(), find(&e, "/snap/photos/b.jpg")),
+        f.files["/photos/b.jpg"]
+    );
+    // Keys of a snapshot no subvolume reaches stay hidden.
+    assert!(e.iter().all(|x| x.name != "snapshot_only.txt"));
+    let mut ids: Vec<u64> = e.iter().map(|x| x.id).collect();
+    ids.sort_unstable();
+    let n = ids.len();
+    ids.dedup();
+    assert_eq!(ids.len(), n, "duplicate ids");
+}
+
+#[test]
+fn sweep_chunking_does_not_change_results() {
+    for v in [Variant::Clean, Variant::Unclean] {
+        let f = fixture(v);
+        let dev = MemoryBlockDevice::new(f.image.clone());
+        let fs = open(f.image.clone());
+        conformance::assert_sweep_chunk_invariance(
+            fs.as_ref(),
+            &dev,
+            &conformance::SweepCheck::default(),
+        );
+    }
+}
+
+#[test]
+fn older_generation_of_a_reused_inode_number_is_kept() {
+    let f = fixture(Variant::ReusedInode);
+    let fs = open(f.image.clone());
+    for mode in [ScanMode::FastOnly, ScanMode::DeepMetadata] {
+        let e = scan(fs.as_ref(), mode);
+        // The live file owns inode 4110 now...
+        let new = find(&e, "/docs/new.txt");
+        assert!(!new.deleted);
+        assert_eq!(new.id, 4110);
+        assert_eq!(read_all(fs.as_ref(), new), common::REUSED);
+        // ...and the deleted file that had it before is a separate entry with its own
+        // name and content (not hidden behind the live inode, not mixed with it).
+        let old = find(&e, "/docs/old.txt");
+        assert!(old.deleted, "{mode:?}");
+        assert_ne!(old.id, new.id);
+        assert_eq!(old.fs_meta["inode"], 4110);
+        assert_eq!(old.fs_meta["generation"], 7);
+        assert_eq!(
+            old.fs_meta["inode_reused_by_generation"],
+            serde_json::json!([8])
+        );
+        assert_eq!(read_all(fs.as_ref(), old), f.files["old"], "{mode:?}");
+    }
+    // Without reuse, the same deleted file keeps its plain inode id.
+    let clean = fixture(Variant::Clean);
+    let fs = open(clean.image.clone());
+    let e = scan(fs.as_ref(), ScanMode::FastOnly);
+    assert!(find(&e, "/docs/old.txt")
+        .fs_meta
+        .get("inode_reused_by_generation")
+        .is_none());
 }

@@ -12,9 +12,9 @@
 //! fails, the node is unreadable.
 
 use crate::bkey::{keys, Bpos, Format, KeyVal};
-use crate::bytes::{le16, le32, le64};
 use crate::crypt::{self, Key};
 use crate::csum;
+use bib_io::bytes::{le16, le32, le64};
 
 /// Size of the node header before the first bset.
 pub const HEADER: usize = 136;
@@ -149,15 +149,46 @@ fn decrypt_bset(
     true
 }
 
-/// Parses the node image `b` read from byte `offset`; `block` is the filesystem
-/// block size in bytes and `key` the master key of an encrypted volume.
-pub fn parse_node(
-    mut b: Vec<u8>,
-    offset: u64,
-    magic: u64,
-    block: usize,
-    key: Option<&Key>,
-) -> Option<Node> {
+/// How node images are read and verified.
+#[derive(Clone, Copy)]
+pub struct ReadCtx<'a> {
+    /// The filesystem's bset magic.
+    pub magic: u64,
+    /// Filesystem block size in bytes.
+    pub block: usize,
+    /// Master key of an unlocked encrypted volume.
+    pub key: Option<&'a Key>,
+    /// Accept only ChaCha20/Poly1305-sealed bsets. Set on volumes unlocked with a
+    /// passphrase: every btree node is written encrypted there, and the bset's
+    /// checksum type is not authenticated, so a bset claiming a cleartext checksum
+    /// (`none`, CRC-32C, ...) is forged and must not bypass the MAC.
+    pub require_mac: bool,
+    /// Blacklisted journal sequence ranges `[start, end)`: a later bset written
+    /// under one was never committed and is ignored.
+    pub blacklist: &'a [(u64, u64)],
+}
+
+impl std::fmt::Debug for ReadCtx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadCtx")
+            .field("magic", &self.magic)
+            .field("block", &self.block)
+            .field("key", &self.key.is_some())
+            .field("require_mac", &self.require_mac)
+            .field("blacklist", &self.blacklist)
+            .finish()
+    }
+}
+
+impl ReadCtx<'_> {
+    fn blacklisted(&self, seq: u64) -> bool {
+        self.blacklist.iter().any(|&(s, e)| seq >= s && seq < e)
+    }
+}
+
+/// Parses the node image `b` read from byte `offset` (see [`ReadCtx`]).
+pub fn parse_node(mut b: Vec<u8>, offset: u64, ctx: &ReadCtx<'_>) -> Option<Node> {
+    let (magic, block, key) = (ctx.magic, ctx.block, ctx.key);
     if !has_magic(&b, magic) || b.len() < HEADER + BSET_HEADER {
         return None;
     }
@@ -165,6 +196,10 @@ pub fn parse_node(
     // node header is encrypted.
     let first_flags = le32(&b, HEADER + 16);
     let first_ty = (first_flags & 0xF) as u8;
+    if ctx.require_mac && !crypt::is_encryption(first_ty) {
+        // A cleartext node on a passphrase-protected volume: unauthenticated.
+        return None;
+    }
     let first_end = HEADER + BSET_HEADER + usize::from(le16(&b, HEADER + 22)) * 8;
     if crypt::is_encryption(first_ty)
         && (first_end > b.len() || !decrypt_bset(&mut b, key?, first_ty, HEADER, 0, first_end, 0))
@@ -220,23 +255,29 @@ pub fn parse_node(
             break;
         }
         let ty = (fl & 0xF) as u8;
+        let jseq = le64(&b, bs + 8);
         if crypt::is_encryption(ty) {
             match key {
                 Some(k) if decrypt_bset(&mut b, k, ty, bs, off, e, off) => {
-                    bsets.push(Bset {
-                        start: bs + BSET_HEADER,
-                        end: e,
-                        journal_seq: le64(&b, bs + 8),
-                        csum_ok: Some(true),
-                    });
+                    if !ctx.blacklisted(jseq) {
+                        bsets.push(Bset {
+                            start: bs + BSET_HEADER,
+                            end: e,
+                            journal_seq: jseq,
+                            csum_ok: Some(true),
+                        });
+                    }
                     off = round_up(e, block)?;
                     continue;
                 }
                 _ => break,
             }
         }
+        if ctx.require_mac {
+            break;
+        }
         let ok = csum::verify(
-            (fl & 0xF) as u8,
+            ty,
             b.get(bs..e).unwrap_or_default(),
             le64(&b, off),
             le64(&b, off + 8),
@@ -244,12 +285,14 @@ pub fn parse_node(
         if ok == Some(false) {
             break;
         }
-        bsets.push(Bset {
-            start: bs + BSET_HEADER,
-            end: e,
-            journal_seq: le64(&b, bs + 8),
-            csum_ok: ok,
-        });
+        if !ctx.blacklisted(jseq) {
+            bsets.push(Bset {
+                start: bs + BSET_HEADER,
+                end: e,
+                journal_seq: jseq,
+                csum_ok: ok,
+            });
+        }
         off = round_up(e, block)?;
     }
     Some(Node {
