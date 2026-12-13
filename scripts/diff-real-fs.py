@@ -33,6 +33,7 @@ import random
 import select
 import shutil
 import struct
+import tempfile
 import subprocess
 import sys
 import time
@@ -828,10 +829,7 @@ def verify_nfs_mount(
         print(f"  SKIP [{fs_label} nfs]: NFS client (mount.nfs) not installed")
         return
 
-    mnt_nfs = work / "nfs-mnt"
-    if mnt_nfs.exists():
-        shutil.rmtree(mnt_nfs)
-    mnt_nfs.mkdir(parents=True)
+    mnt_nfs = Path(tempfile.mkdtemp(prefix="bib-diff-nfs-"))
 
     use_sudo = sys.platform.startswith("linux") and os.geteuid() != 0
     cmd: list[str] = []
@@ -968,6 +966,7 @@ def verify_nfs_mount(
             force_kill()
         if mounted:
             force_unmount()
+        shutil.rmtree(mnt_nfs, ignore_errors=True)
 
 
 def verify_phase(args: argparse.Namespace) -> None:

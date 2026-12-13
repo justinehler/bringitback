@@ -197,13 +197,28 @@ fn same_run_collisions_never_lose_data_under_any_policy() {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
+        // Probe whether the temp filesystem is case-insensitive (macOS APFS / Windows NTFS).
+        let case_insensitive = {
+            let probe = out.join(".bib_case_probe");
+            std::fs::write(&probe, b"").unwrap();
+            let ci = out.join(".BIB_CASE_PROBE").exists();
+            let _ = std::fs::remove_file(&probe);
+            ci
+        };
+        let fs_key = |s: &str| {
+            if case_insensitive {
+                s.to_lowercase()
+            } else {
+                s.to_string()
+            }
+        };
         // Files of the user already in the destination.
         let mut user: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for _ in 0..rng.below(4) {
             let name = sanitize_component(rng.pick_str(&POOL));
             let bytes = format!("user file {name}").into_bytes();
             std::fs::write(out.join(&name), &bytes).unwrap();
-            user.insert(name, bytes);
+            user.insert(fs_key(&name), bytes);
         }
         let report = export(&ctx, &ids, &out, &opts(policy));
         let ctx_msg = format!("trial {trial} {policy:?} names {names:?} user {user:?}");
@@ -214,6 +229,8 @@ fn same_run_collisions_never_lose_data_under_any_policy() {
             !after.keys().any(|k| k.starts_with(".bib-recover-")),
             "{ctx_msg}: temporary file left: {after:?}"
         );
+        let after_keyed: BTreeMap<String, Vec<u8>> =
+            after.iter().map(|(k, v)| (fs_key(k), v.clone())).collect();
         // Every written file holds its own entry's content, under a name no other
         // entry of the run got (case-insensitively).
         let by_id: BTreeMap<i64, &Hit> = ids.iter().copied().zip(hits.iter()).collect();
@@ -225,9 +242,14 @@ fn same_run_collisions_never_lose_data_under_any_policy() {
                 f.path
             );
             let want = content(&img, by_id[&f.entry_id]);
-            assert_eq!(after.get(&f.path), Some(&want), "{ctx_msg}: {}", f.path);
+            assert_eq!(
+                after_keyed.get(&fs_key(&f.path)),
+                Some(&want),
+                "{ctx_msg}: {}",
+                f.path
+            );
         }
-        let written: HashSet<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+        let written: HashSet<String> = report.files.iter().map(|f| fs_key(&f.path)).collect();
         assert_eq!(
             report.files.len() + report.skipped.len(),
             n,
@@ -241,7 +263,10 @@ fn same_run_collisions_never_lose_data_under_any_policy() {
                 // Only a file of the user's makes an entry skip.
                 for s in &report.skipped {
                     let name = sanitize_component(&by_id[&s.entry_id].2);
-                    assert!(user.contains_key(&name), "{ctx_msg}: skipped {name}");
+                    assert!(
+                        user.contains_key(&fs_key(&name)),
+                        "{ctx_msg}: skipped {name}"
+                    );
                 }
             }
             ConflictPolicy::Overwrite => {
@@ -249,11 +274,11 @@ fn same_run_collisions_never_lose_data_under_any_policy() {
             }
         }
         // Files of the user are untouched unless Overwrite replaced them by name.
-        for (name, bytes) in &user {
-            if policy == ConflictPolicy::Overwrite && written.contains(name.as_str()) {
+        for (k, bytes) in &user {
+            if policy == ConflictPolicy::Overwrite && written.contains(k) {
                 continue;
             }
-            assert_eq!(after.get(name), Some(bytes), "{ctx_msg}: user file {name}");
+            assert_eq!(after_keyed.get(k), Some(bytes), "{ctx_msg}: user file {k}");
         }
     }
 }

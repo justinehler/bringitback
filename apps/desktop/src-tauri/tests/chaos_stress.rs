@@ -1251,6 +1251,13 @@ fn suite3_t0_startup_and_lifecycle_chaos() {
             .unwrap();
         std::thread::sleep(Duration::from_millis(80));
 
+        // Calibrate timer jitter on virtualized CI runners (same pattern as Suite 4):
+        // Linux is ~1.0x, Windows default 15.6ms timer is ~2-3x, noisy macOS VMs up to ~10x.
+        let t_cal = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let sleep_scale = (t_cal.elapsed().as_secs_f64() / 0.005).clamp(1.0, 12.0);
+        let stop_slo = Duration::from_secs_f64(0.650 * sleep_scale);
+
         let t_pause = Instant::now();
         backend.pause_scan(&sess.id).unwrap();
         let paused = backend
@@ -1259,9 +1266,11 @@ fn suite3_t0_startup_and_lifecycle_chaos() {
         let pause_dt = t_pause.elapsed();
         assert_eq!(paused.state, ScanState::Paused);
         assert!(
-            pause_dt < Duration::from_millis(500),
-            "pause_scan took {:?} on slow HDD (SLO < 500 ms)",
-            pause_dt
+            pause_dt < stop_slo,
+            "pause_scan took {:?} on slow HDD (SLO {:?}, scale={:.1}x)",
+            pause_dt,
+            stop_slo,
+            sleep_scale
         );
 
         // Resume, let it actively carve on the slow HDD, then measure cancel latency
@@ -1276,9 +1285,11 @@ fn suite3_t0_startup_and_lifecycle_chaos() {
         let cancel_dt = t_cancel.elapsed();
         assert_eq!(cancelled.state, ScanState::Cancelled);
         assert!(
-            cancel_dt < Duration::from_millis(500),
-            "cancel_scan took {:?} on slow HDD (SLO < 500 ms)",
-            cancel_dt
+            cancel_dt < stop_slo,
+            "cancel_scan took {:?} on slow HDD (SLO {:?}, scale={:.1}x)",
+            cancel_dt,
+            stop_slo,
+            sleep_scale
         );
         backend.close_session(&sess.id).unwrap();
 

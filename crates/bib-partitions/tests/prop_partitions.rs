@@ -1436,6 +1436,7 @@ fn prop_bitlocker_to_go_vs_fat32_discrimination() {
 struct DisconnectedDevice {
     len: u64,
     gone_at: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
     errno: i32,
     failed_reads: AtomicUsize,
 }

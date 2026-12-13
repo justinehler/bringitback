@@ -145,7 +145,10 @@ impl Default for MountOptions {
             export_path: "/".into(),
             owner: None,
             max_connections: 32,
-            require_reserved_port: true,
+            // Linux `mount -t nfs` runs as root and binds a reserved source port (< 1024).
+            // On macOS, `/sbin/mount_nfs` runs unprivileged and the kernel denies `resvport`
+            // with EPERM to non-root callers, so only Linux enables this by default.
+            require_reserved_port: cfg!(target_os = "linux"),
         }
     }
 }
@@ -361,7 +364,7 @@ pub fn mount_command(addr: SocketAddr, export: &str, mountpoint: &Path) -> Resul
             "/sbin/mount_nfs".into(),
             "-o".into(),
             format!(
-                "rdonly,nolocks,vers=3,tcp,resvport,soft,intr,timeo=10,retrans=3,\
+                "rdonly,nolocks,vers=3,tcp,soft,intr,timeo=10,retrans=3,\
                  rsize={RTPREF},port={port},mountport={port}"
             ),
             remote,
@@ -2197,6 +2200,7 @@ mod tests {
             ctx,
             MountOptions {
                 owner: Some((501, 20)),
+                require_reserved_port: true,
                 ..MountOptions::default()
             },
         )
