@@ -7,6 +7,8 @@ use super::*;
 pub(super) const RATE_WINDOW: Duration = Duration::from_secs(15);
 /// Smallest interval between rate samples appended to the sliding window.
 pub(super) const RATE_SAMPLE_STEP: Duration = Duration::from_millis(250);
+/// How long a save waits for a just-started scan to write its metadata.
+const SAVE_META_WAIT: Duration = Duration::from_secs(3);
 
 pub(super) struct Live {
     pub(super) state: ScanState,
@@ -1288,6 +1290,21 @@ impl Backend {
             let tmp = PathBuf::from(tmp);
             let copied = (|| -> BridgeResult<()> {
                 let s = EngineSession::open(&h.main.path)?;
+                // A scan in its first instant has no metadata yet (the engine writes it
+                // once the drive is probed), and a copy without it can't be reopened:
+                // wait a moment for it, and refuse rather than write a file
+                // `load_session` would reject.
+                let deadline = Instant::now() + SAVE_META_WAIT;
+                while s.scan_meta()?.is_none() {
+                    let live =
+                        matches!(lock(&h.live).state, ScanState::Running | ScanState::Paused);
+                    if !live || Instant::now() >= deadline {
+                        return Err(BridgeError::Busy(
+                            "This scan is still starting; save it again in a moment.".into(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 s.save_copy(&tmp)?;
                 std::fs::rename(&tmp, &dest)?;
                 Ok(())
