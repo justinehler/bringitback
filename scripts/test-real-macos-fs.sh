@@ -167,8 +167,22 @@ test_macos_fat_fs() { # test_macos_fat_fs <label> <hdiutil_fs> <size>
   local out_del="$WORK/recovered/${label}-del"
   mkdir -p "$WORK/images" "$WORK/sessions" "$mnt" "$out_del"
 
-  hdiutil create -quiet -size "$size" -layout GPTSPUD -fs "$fs_arg" -volname "BIB${label}" -type UDIF "$dmg"
-  hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$mnt" "$dmg"
+  local attempt
+  for attempt in 1 2 3; do
+    rm -f "$dmg"
+    if hdiutil create -quiet -size "$size" -layout GPTSPUD -fs "$fs_arg" -volname "BIB${label}" -type UDIF "$dmg"; then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then return 1; fi
+    sleep 2
+  done
+  for attempt in 1 2 3; do
+    if hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$mnt" "$dmg"; then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then return 1; fi
+    sleep 2
+  done
   ATTACHED+=("$mnt")
 
   # Prevent macOS background daemons (Spotlight / fseventsd) from writing into

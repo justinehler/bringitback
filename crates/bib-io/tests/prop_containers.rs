@@ -17,10 +17,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bib_io::checksum::{adler32, crc32_ieee, crc32c};
+#[cfg(unix)]
+use bib_io::images::SparseBundleBlockDevice;
 use bib_io::images::{
-    Aff4BlockDevice, DmgBlockDevice, E01BlockDevice, Qcow2BlockDevice, SparseBundleBlockDevice,
-    SparseImageBlockDevice, SplitRawBlockDevice, VdiBlockDevice, VhdBlockDevice, VhdxBlockDevice,
-    VmdkBlockDevice,
+    Aff4BlockDevice, DmgBlockDevice, E01BlockDevice, Qcow2BlockDevice, SparseImageBlockDevice,
+    SplitRawBlockDevice, VdiBlockDevice, VhdBlockDevice, VhdxBlockDevice, VmdkBlockDevice,
 };
 use bib_io::{
     detect_image_format, open_device_auto, open_image, BlockDevice, ImageFormat, MemoryBlockDevice,
