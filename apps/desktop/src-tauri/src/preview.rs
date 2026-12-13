@@ -263,9 +263,18 @@ const VIDEO_POSTER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 
 /// Runs `f`, turning a panic (a decoder or parser bug on corrupt recovered data) into
 /// a 500 response, so the webview always gets an answer instead of waiting forever.
-fn guarded(f: impl FnOnce() -> PreviewResponse) -> PreviewResponse {
+pub fn guarded(f: impl FnOnce() -> PreviewResponse) -> PreviewResponse {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .unwrap_or_else(|_| text(500, "This file couldn't be previewed (internal error)."))
+}
+
+/// The answer to a thumbnail request shed by a full queue: `503` with `Retry-After`,
+/// which the grid retries while the tile is still on screen.
+pub fn busy_response(origin: Option<&str>) -> PreviewResponse {
+    let mut r = text(503, "Thumbnail queue busy");
+    r.headers.push(("Retry-After", "1".into()));
+    apply_cors(&mut r, origin);
+    r
 }
 
 /// `true` when a grid thumbnail of this entry would read too much: images are scaled
@@ -715,6 +724,16 @@ impl WorkerPool {
     pub fn workers(&self) -> usize {
         self.workers
     }
+
+    /// Most low-priority (thumbnail) jobs run at once; the other workers stay free for
+    /// full previews.
+    pub fn low_slots(&self) -> usize {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .max_low
+    }
 }
 
 impl Drop for WorkerPool {
@@ -796,9 +815,7 @@ pub fn handle<R: tauri::Runtime>(
                     .unwrap_or_else(|p| p.into_inner())
                     .take()
                 {
-                    let mut r = text(503, "Thumbnail queue busy");
-                    r.headers.push(("Retry-After", "1".into()));
-                    apply_cors(&mut r, shed_origin.as_deref());
+                    let r = busy_response(shed_origin.as_deref());
                     send_response(resp, r);
                 }
             },
