@@ -59,7 +59,7 @@ export function VideoReassemblyModal() {
     resetKey: session?.id,
     startJob: () => bridge().startVideoReassembly({ sessionId: session!.id }),
     subscribe: (jobId, cb) => bridge().onVideoRebuildProgress(jobId, cb),
-    cancelJob: (jobId) => bridge().cancelVideoReassembly(jobId),
+    cancelJob: (jobId) => bridge().cancelJob(jobId),
     initialProgress: (jobId) => ({ jobId, state: "running", bytesDone: 0, bytesTotal: session!.bytesTotal, clips: [] }),
     onProgress: (p) => {
       if (p.state === "failed") setError(p.error || t("videoRebuild.scanFailedFallback"));

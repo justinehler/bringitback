@@ -348,13 +348,10 @@ impl Backend {
         out
     }
 
-    /// Active and recent recovery jobs, newest first.
-    pub fn list_recovery_jobs(&self) -> Vec<JobInfo> {
-        self.list_jobs(Some(JobKind::Recovery))
-    }
-
-    /// Cancels any background job by id (scans have their own commands).
-    pub fn cancel_background_job(&self, job_id: &str) -> BridgeResult<()> {
+    /// Stops any background job by id: a recovery or imaging job after the current
+    /// file or chunk, the others as soon as they notice (what they found so far is
+    /// reported). Scans have their own commands. Unknown or finished jobs are ignored.
+    pub fn cancel_job(&self, job_id: &str) -> BridgeResult<()> {
         if let Some(j) = lock(&self.inner.jobs).get(job_id) {
             j.stop.store(true, Ordering::Relaxed);
         }
@@ -491,11 +488,6 @@ impl Backend {
                 me.emit_partscan(&p);
             },
         )
-    }
-
-    /// Stops a lost-partition scan (what it found so far is reported).
-    pub fn cancel_partition_scan(&self, job_id: &str) -> BridgeResult<()> {
-        self.cancel_background_job(job_id)
     }
 
     /* ---------------------------- search targets ----------------------------- */
@@ -665,11 +657,6 @@ impl Backend {
         )
     }
 
-    /// Stops a raw search.
-    pub fn cancel_raw_search(&self, job_id: &str) -> BridgeResult<()> {
-        self.cancel_background_job(job_id)
-    }
-
     /* -------------------------- camera video rebuild -------------------------- */
 
     /// Finds fragmented camera/drone MP4 and MOV files on a scanned drive (or any device)
@@ -781,11 +768,6 @@ impl Backend {
                 me.emit_video(p);
             },
         )
-    }
-
-    /// Stops a camera video reassembly.
-    pub fn cancel_video_reassembly(&self, job_id: &str) -> BridgeResult<()> {
-        self.cancel_background_job(job_id)
     }
 
     /// Writes a reassembled clip to `dest_path` (a folder, or a new file name). The
@@ -968,11 +950,6 @@ impl Backend {
         )
     }
 
-    /// Stops a duplicate scan.
-    pub fn cancel_duplicate_scan(&self, job_id: &str) -> BridgeResult<()> {
-        self.cancel_background_job(job_id)
-    }
-
     /* ------------------------------ backup diff ------------------------------ */
 
     /// Compares the files of a scan (its current view) with an existing backup folder
@@ -1097,21 +1074,19 @@ impl Backend {
                         .copied()
                         .filter(|id| !hidden.contains(id))
                         .collect();
-                    let wanted: HashSet<u64> = missing
-                        .iter()
-                        .filter_map(|id| sizes.get(id).copied())
-                        .collect();
-                    let present = sizes_in_backup(&dir, &wanted, &opts)?;
+                    // Same-size files whose content differs: the engine counts every
+                    // session file that shared a size with a backup file (the matched
+                    // ones included). Hidden duplicates may be among them, so the count
+                    // is capped at the visible missing files.
+                    let mismatch = r
+                        .same_size_candidates
+                        .saturating_sub(r.matched_entry_ids.len() as u64)
+                        .min(missing.len() as u64);
                     let view_xid = view.xid;
-                    let mut mismatch = 0u64;
-                    let mut missing_bytes = 0u64;
-                    for id in &missing {
-                        let size = sizes.get(id).copied().unwrap_or(0);
-                        missing_bytes = missing_bytes.saturating_add(size);
-                        if present.contains(&size) {
-                            mismatch += 1;
-                        }
-                    }
+                    let missing_bytes = missing
+                        .iter()
+                        .map(|id| sizes.get(id).copied().unwrap_or(0))
+                        .fold(0u64, u64::saturating_add);
                     p.already_in_backup = r
                         .matched_entry_ids
                         .iter()
@@ -1151,60 +1126,6 @@ impl Backend {
             },
         )
     }
-
-    /// Stops a backup diff.
-    pub fn cancel_backup_diff(&self, job_id: &str) -> BridgeResult<()> {
-        self.cancel_background_job(job_id)
-    }
-}
-
-/// Which of the `wanted` file sizes occur among the regular files under `root` (file
-/// metadata only, no content read; symbolic links are never followed). Stops early once
-/// every size is found, and within the same depth / file limits as the diff itself.
-fn sizes_in_backup(
-    root: &Path,
-    wanted: &HashSet<u64>,
-    opts: &bib_engine::BackupDiffOptions,
-) -> BridgeResult<HashSet<u64>> {
-    let mut found = HashSet::new();
-    if wanted.is_empty() {
-        return Ok(found);
-    }
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    let mut seen = 0u64;
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            if opts.stop_flag.load(Ordering::Relaxed) {
-                return Err(BridgeError::Engine("cancelled".into()));
-            }
-            seen += 1;
-            if seen > opts.max_files {
-                return Ok(found);
-            }
-            // `DirEntry::file_type` / `metadata` never follow symbolic links.
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_dir() {
-                if depth < opts.max_depth {
-                    stack.push((entry.path(), depth + 1));
-                }
-            } else if ft.is_file() {
-                if let Ok(m) = entry.metadata() {
-                    if wanted.contains(&m.len())
-                        && found.insert(m.len())
-                        && found.len() == wanted.len()
-                    {
-                        return Ok(found);
-                    }
-                }
-            }
-        }
-    }
-    Ok(found)
 }
 
 /// `dir/<stem>.<ext>`, or `dir/<stem> (n).<ext>` when taken.

@@ -40,7 +40,7 @@ export function PartitionScanModal({ open, deviceId: initialDeviceId, onClose }:
     open,
     startJob: () => bridge().startPartitionScan(device!.id, depth === "deep"),
     subscribe: (jobId, cb) => bridge().onPartitionScanProgress(jobId, cb),
-    cancelJob: (jobId) => bridge().cancelPartitionScan(jobId),
+    cancelJob: (jobId) => bridge().cancelJob(jobId),
     initialProgress: (jobId) => ({
       jobId,
       deviceId: device!.id,

@@ -1035,7 +1035,7 @@ fn recent_sessions_marks_dedup_repair_preview_and_diagnostics() {
     want.sort();
     assert_eq!(marked, want);
     assert!(b
-        .list_recovery_jobs()
+        .list_jobs(Some(JobKind::Recovery))
         .iter()
         .any(|j| j.state == JobState::Done && j.kind == JobKind::Recovery));
 

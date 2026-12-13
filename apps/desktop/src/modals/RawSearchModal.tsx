@@ -49,7 +49,7 @@ export function RawSearchModal() {
         maxHits: Number(maxHits),
       }),
     subscribe: (jobId, cb) => bridge().onRawSearchProgress(jobId, cb),
-    cancelJob: (jobId) => bridge().cancelRawSearch(jobId),
+    cancelJob: (jobId) => bridge().cancelJob(jobId),
     initialProgress: (jobId) => ({
       jobId,
       state: "running",

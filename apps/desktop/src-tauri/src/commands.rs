@@ -82,6 +82,27 @@ where
         .map_err(|e| BridgeError::Engine(format!("The operation stopped unexpectedly: {e}")))?
 }
 
+/// The label of the app's main window (`tauri.conf.json`).
+const MAIN_WINDOW: &str = "main";
+
+/// Refuses a command unless it comes from the main window. Pop-out preview windows
+/// only show one file: they never unlock, scan, image, mount, export or change
+/// sessions, so a compromised preview can't drive the rest of the app.
+fn require_main(window: &tauri::WebviewWindow) -> BridgeResult<()> {
+    if window.label() == MAIN_WINDOW {
+        Ok(())
+    } else {
+        Err(BridgeError::Unsupported(
+            "This can only be done from the main BringItBack window.".into(),
+        ))
+    }
+}
+
+/// The label of the pop-out preview window of one entry.
+fn preview_label(session_id: &str, entry_id: &str) -> String {
+    format!("preview-{:x}-{:x}", fnv1a(session_id), fnv1a(entry_id))
+}
+
 /* ------------------------------- sources -------------------------------- */
 
 #[tauri::command]
@@ -91,19 +112,27 @@ pub async fn list_devices(state: State<'_, Backend>) -> BridgeResult<Vec<DeviceI
 
 #[tauri::command]
 pub async fn unlock_volume(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     req: UnlockRequest,
 ) -> BridgeResult<Vec<DeviceInfo>> {
+    require_main(&window)?;
     blocking(&state, move |b| b.unlock_volume(req)).await
 }
 
 #[tauri::command]
-pub async fn open_disk_image(state: State<'_, Backend>, path: String) -> BridgeResult<DeviceInfo> {
+pub async fn open_disk_image(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    path: String,
+) -> BridgeResult<DeviceInfo> {
+    require_main(&window)?;
     blocking(&state, move |b| b.open_disk_image(&path)).await
 }
 
 #[tauri::command]
-pub async fn open_full_disk_access_settings() -> BridgeResult<()> {
+pub async fn open_full_disk_access_settings(window: tauri::WebviewWindow) -> BridgeResult<()> {
+    require_main(&window)?;
     crate::elevation::open_full_disk_access_settings()
 }
 
@@ -111,33 +140,52 @@ pub async fn open_full_disk_access_settings() -> BridgeResult<()> {
 
 #[tauri::command]
 pub async fn start_scan(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     req: StartScanRequest,
 ) -> BridgeResult<ScanSession> {
+    require_main(&window)?;
     blocking(&state, move |b| b.start_scan(req)).await
 }
 
 #[tauri::command]
-pub async fn pause_scan(state: State<'_, Backend>, session_id: String) -> BridgeResult<()> {
+pub async fn pause_scan(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+) -> BridgeResult<()> {
+    require_main(&window)?;
     blocking(&state, move |b| b.pause_scan(&session_id)).await
 }
 
 #[tauri::command]
-pub async fn resume_scan(state: State<'_, Backend>, session_id: String) -> BridgeResult<()> {
+pub async fn resume_scan(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+) -> BridgeResult<()> {
+    require_main(&window)?;
     blocking(&state, move |b| b.resume_scan(&session_id)).await
 }
 
 #[tauri::command]
-pub async fn cancel_scan(state: State<'_, Backend>, session_id: String) -> BridgeResult<()> {
+pub async fn cancel_scan(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+) -> BridgeResult<()> {
+    require_main(&window)?;
     blocking(&state, move |b| b.cancel_scan(&session_id)).await
 }
 
 #[tauri::command]
 pub async fn close_session(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, Backend>,
     session_id: String,
 ) -> BridgeResult<()> {
+    require_main(&window)?;
     let prefix = format!("preview-{:x}-", fnv1a(&session_id));
     for (label, win) in app.webview_windows() {
         if label.starts_with(&prefix) {
@@ -149,15 +197,22 @@ pub async fn close_session(
 
 #[tauri::command]
 pub async fn save_session(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     path: String,
 ) -> BridgeResult<()> {
+    require_main(&window)?;
     blocking(&state, move |b| b.save_session(&session_id, &path)).await
 }
 
 #[tauri::command]
-pub async fn load_session(state: State<'_, Backend>, path: String) -> BridgeResult<ScanSession> {
+pub async fn load_session(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    path: String,
+) -> BridgeResult<ScanSession> {
+    require_main(&window)?;
     blocking(&state, move |b| b.load_session(&path)).await
 }
 
@@ -184,10 +239,12 @@ pub async fn get_entries_page(
 
 #[tauri::command]
 pub async fn set_checkpoint(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     xid: Option<u64>,
 ) -> BridgeResult<ScanSession> {
+    require_main(&window)?;
     blocking(&state, move |b| b.set_checkpoint(&session_id, xid)).await
 }
 
@@ -222,12 +279,14 @@ fn pct_encode(s: &str) -> String {
 
 #[tauri::command]
 pub async fn open_preview_window(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     session_id: String,
     entry_id: String,
     title: String,
 ) -> BridgeResult<()> {
-    let label = format!("preview-{:x}-{:x}", fnv1a(&session_id), fnv1a(&entry_id));
+    require_main(&window)?;
+    let label = preview_label(&session_id, &entry_id);
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.unminimize();
         let _ = existing.set_focus();
@@ -326,13 +385,17 @@ pub async fn check_destination(
 }
 
 #[tauri::command]
-pub async fn start_recovery(state: State<'_, Backend>, plan: RecoveryPlan) -> BridgeResult<String> {
+pub async fn start_recovery(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    plan: RecoveryPlan,
+) -> BridgeResult<String> {
+    // A pop-out preview may recover only the one file it shows.
+    let own_entry = matches!(plan.entry_ids.as_slice(), [e] if window.label() == preview_label(&plan.session_id, e));
+    if !own_entry {
+        require_main(&window)?;
+    }
     blocking(&state, move |b| b.start_recovery(plan)).await
-}
-
-#[tauri::command]
-pub async fn cancel_recovery(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
-    blocking(&state, move |b| b.cancel_recovery(&job_id)).await
 }
 
 #[tauri::command]
@@ -364,44 +427,40 @@ pub async fn check_image_destination(
     state: State<'_, Backend>,
     path: String,
     device_id: String,
+    mapfile_path: Option<String>,
 ) -> BridgeResult<DestinationCheck> {
     blocking(&state, move |b| {
-        b.check_image_destination(&path, &device_id)
+        b.check_image_destination(&path, &device_id, mapfile_path.as_deref())
     })
     .await
 }
 
 #[tauri::command]
 pub async fn create_disk_image(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     req: ImagingRequest,
 ) -> BridgeResult<String> {
+    require_main(&window)?;
     blocking(&state, move |b| b.create_disk_image(req)).await
-}
-
-#[tauri::command]
-pub async fn cancel_imaging(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
-    blocking(&state, move |b| b.cancel_imaging(&job_id)).await
 }
 
 /* --------------------------- lost partitions ---------------------------- */
 
 #[tauri::command]
 pub async fn start_partition_scan(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     device_id: String,
     deep: bool,
 ) -> BridgeResult<String> {
+    require_main(&window)?;
     blocking(&state, move |b| b.start_partition_scan(&device_id, deep)).await
 }
 
 #[tauri::command]
-pub async fn cancel_partition_scan(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
-    blocking(&state, move |b| b.cancel_partition_scan(&job_id)).await
-}
-
-#[tauri::command]
 pub async fn add_recovered_partition(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     device_id: String,
     offset: u64,
@@ -409,6 +468,7 @@ pub async fn add_recovered_partition(
     label: Option<String>,
     fs_hint: Option<String>,
 ) -> BridgeResult<DeviceInfo> {
+    require_main(&window)?;
     blocking(&state, move |b| {
         b.add_recovered_partition(&device_id, offset, length, label, fs_hint)
     })
@@ -417,9 +477,11 @@ pub async fn add_recovered_partition(
 
 #[tauri::command]
 pub async fn remove_recovered_partition(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     partition_id: String,
 ) -> BridgeResult<()> {
+    require_main(&window)?;
     blocking(&state, move |b| b.remove_recovered_partition(&partition_id)).await
 }
 
@@ -427,25 +489,31 @@ pub async fn remove_recovered_partition(
 
 #[tauri::command]
 pub async fn probe_raid_members(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     device_ids: Vec<String>,
 ) -> BridgeResult<Vec<RaidCandidateInfo>> {
+    require_main(&window)?;
     blocking(&state, move |b| b.probe_raid_members(&device_ids)).await
 }
 
 #[tauri::command]
 pub async fn assemble_virtual_array(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     req: AssembleArrayRequest,
 ) -> BridgeResult<Vec<DeviceInfo>> {
+    require_main(&window)?;
     blocking(&state, move |b| b.assemble_virtual_array(req)).await
 }
 
 #[tauri::command]
 pub async fn remove_virtual_device(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     device_id: String,
 ) -> BridgeResult<()> {
+    require_main(&window)?;
     blocking(&state, move |b| b.remove_virtual_device(&device_id)).await
 }
 
@@ -453,42 +521,35 @@ pub async fn remove_virtual_device(
 
 #[tauri::command]
 pub async fn start_raw_search(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     req: RawSearchRequest,
 ) -> BridgeResult<String> {
+    require_main(&window)?;
     blocking(&state, move |b| b.start_raw_search(req)).await
-}
-
-#[tauri::command]
-pub async fn cancel_raw_search(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
-    blocking(&state, move |b| b.cancel_raw_search(&job_id)).await
 }
 
 /* ------------------------- camera video rebuild ------------------------- */
 
 #[tauri::command]
 pub async fn start_video_reassembly(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     req: VideoReassemblyRequest,
 ) -> BridgeResult<String> {
+    require_main(&window)?;
     blocking(&state, move |b| b.start_video_reassembly(req)).await
 }
 
 #[tauri::command]
-pub async fn cancel_video_reassembly(
-    state: State<'_, Backend>,
-    job_id: String,
-) -> BridgeResult<()> {
-    blocking(&state, move |b| b.cancel_video_reassembly(&job_id)).await
-}
-
-#[tauri::command]
 pub async fn export_reassembled_video(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     job_id: String,
     clip_id: String,
     dest_path: String,
 ) -> BridgeResult<ExportedClipInfo> {
+    require_main(&window)?;
     blocking(&state, move |b| {
         b.export_reassembled_video(&job_id, &clip_id, &dest_path)
     })
@@ -504,9 +565,11 @@ pub async fn get_custom_rules(state: State<'_, Backend>) -> BridgeResult<CustomR
 
 #[tauri::command]
 pub async fn save_custom_rules(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     toml: String,
 ) -> BridgeResult<CustomRulesState> {
+    require_main(&window)?;
     blocking(&state, move |b| b.save_custom_rules(&toml)).await
 }
 
@@ -521,10 +584,12 @@ pub async fn list_recent_sessions(
 
 #[tauri::command]
 pub async fn remove_recent_session(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     path: String,
     delete_file: Option<bool>,
 ) -> BridgeResult<()> {
+    require_main(&window)?;
     blocking(&state, move |b| {
         b.remove_recent_session(&path, delete_file.unwrap_or(false))
     })
@@ -549,33 +614,39 @@ pub async fn list_jobs(
     blocking(&state, move |b| Ok(b.list_jobs(kind))).await
 }
 
+/// Stops any background job (recovery, imaging, partition scan, raw search, video
+/// reassembly, duplicate scan, backup diff) by id.
 #[tauri::command]
-pub async fn list_recovery_jobs(state: State<'_, Backend>) -> BridgeResult<Vec<JobInfo>> {
-    blocking(&state, |b| Ok(b.list_recovery_jobs())).await
+pub async fn cancel_job(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    job_id: String,
+) -> BridgeResult<()> {
+    require_main(&window)?;
+    blocking(&state, move |b| b.cancel_job(&job_id)).await
 }
 
 #[tauri::command]
 pub async fn start_duplicate_scan(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
 ) -> BridgeResult<String> {
+    require_main(&window)?;
     blocking(&state, move |b| b.start_duplicate_scan(&session_id)).await
-}
-
-#[tauri::command]
-pub async fn cancel_duplicate_scan(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
-    blocking(&state, move |b| b.cancel_duplicate_scan(&job_id)).await
 }
 
 /* --------------------------- virtual NFS mount --------------------------- */
 
 #[tauri::command]
 pub async fn mount_session(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     mountpoint: Option<String>,
     allow_other: Option<bool>,
 ) -> BridgeResult<MountStatus> {
+    require_main(&window)?;
     blocking(&state, move |b| {
         b.mount_session(
             &session_id,
@@ -587,7 +658,12 @@ pub async fn mount_session(
 }
 
 #[tauri::command]
-pub async fn unmount_session(state: State<'_, Backend>, session_id: String) -> BridgeResult<()> {
+pub async fn unmount_session(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+) -> BridgeResult<()> {
+    require_main(&window)?;
     blocking(&state, move |b| b.unmount_session(&session_id)).await
 }
 
@@ -603,19 +679,16 @@ pub async fn get_mount_status(
 
 #[tauri::command]
 pub async fn start_backup_diff(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     backup_dir: String,
 ) -> BridgeResult<String> {
+    require_main(&window)?;
     blocking(&state, move |b| {
         b.start_backup_diff(&session_id, &backup_dir)
     })
     .await
-}
-
-#[tauri::command]
-pub async fn cancel_backup_diff(state: State<'_, Backend>, job_id: String) -> BridgeResult<()> {
-    blocking(&state, move |b| b.cancel_backup_diff(&job_id)).await
 }
 
 /* ------------------------- updates and diagnostics ------------------------ */
@@ -626,17 +699,24 @@ pub async fn check_for_updates(state: State<'_, Backend>) -> BridgeResult<Update
 }
 
 #[tauri::command]
-pub async fn export_diagnostics(state: State<'_, Backend>, path: String) -> BridgeResult<()> {
+pub async fn export_diagnostics(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    path: String,
+) -> BridgeResult<()> {
+    require_main(&window)?;
     blocking(&state, move |b| b.export_diagnostics(&path)).await
 }
 
 #[tauri::command]
 pub async fn export_health_report(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     destination: String,
     include_smart: Option<bool>,
 ) -> BridgeResult<String> {
+    require_main(&window)?;
     blocking(&state, move |b| {
         b.export_health_report(&session_id, &destination, include_smart.unwrap_or(false))
     })
@@ -749,12 +829,7 @@ pub async fn install_native_update(
     window: tauri::WebviewWindow,
     state: State<'_, Backend>,
 ) -> BridgeResult<()> {
-    // Like the updater capability: only the main window may install updates.
-    if window.label() != "main" {
-        return Err(BridgeError::InvalidInput(
-            "Updates can only be installed from the main window.".into(),
-        ));
-    }
+    require_main(&window)?;
     let update = match fetch_native_update(&app).await {
         Ok(Some(u)) => u,
         Ok(None) => {

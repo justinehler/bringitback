@@ -104,21 +104,19 @@ export interface BibBridge {
   pickDestination(): Promise<DestinationInfo | null>;
   checkDestination(path: string, sessionId: string): Promise<DestinationCheck>;
   startRecovery(plan: RecoveryPlan): Promise<string>;
-  cancelRecovery(jobId: string): Promise<void>;
   onRecoveryProgress(jobId: string, cb: (p: RecoveryProgress) => void): Promise<Unsubscribe>;
   revealPath(path: string): Promise<void>;
 
   // Imaging
   pickImageDestination(suggestedName: string): Promise<DestinationInfo | null>;
-  checkImageDestination(path: string, deviceId: string): Promise<DestinationCheck>;
+  /** Same-drive and free-space check for an image; with a rescue map to resume, only the bytes still missing count. */
+  checkImageDestination(path: string, deviceId: string, mapfilePath?: string | null): Promise<DestinationCheck>;
   createDiskImage(req: ImagingRequest): Promise<string>;
-  cancelImaging(jobId: string): Promise<void>;
   onImagingProgress(jobId: string, cb: (p: ImagingProgress) => void): Promise<Unsubscribe>;
 
   // Lost partitions
   /** Scans a device for filesystems missing from its partition table (deep = every 512-byte boundary). */
   startPartitionScan(deviceId: string, deep: boolean): Promise<string>;
-  cancelPartitionScan(jobId: string): Promise<void>;
   onPartitionScanProgress(jobId: string, cb: (p: PartitionScanProgress) => void): Promise<Unsubscribe>;
   /** Attaches a found range to the device's partition list; returns the updated device. */
   addRecoveredPartition(deviceId: string, offset: number, length: number, label?: string | null, fsHint?: string | null): Promise<DeviceInfo>;
@@ -134,12 +132,10 @@ export interface BibBridge {
 
   // Raw search
   startRawSearch(req: RawSearchRequest): Promise<string>;
-  cancelRawSearch(jobId: string): Promise<void>;
   onRawSearchProgress(jobId: string, cb: (p: RawSearchProgress) => void): Promise<Unsubscribe>;
 
   // Camera video reassembly
   startVideoReassembly(req: VideoReassemblyRequest): Promise<string>;
-  cancelVideoReassembly(jobId: string): Promise<void>;
   onVideoRebuildProgress(jobId: string, cb: (p: VideoRebuildProgress) => void): Promise<Unsubscribe>;
   /** Writes a reassembled clip. With no destination, shows a folder picker; resolves null when cancelled. */
   exportReassembledVideo(jobId: string, clipId: string, destPath?: string): Promise<ExportedClipInfo | null>;
@@ -157,9 +153,10 @@ export interface BibBridge {
   /** Entry ids of a scan already recovered (this run or earlier). */
   getRecoveredIds(sessionId: string): Promise<string[]>;
   listJobs(kind?: JobKind): Promise<JobInfo[]>;
-  listRecoveryJobs(): Promise<JobInfo[]>;
+  /** Stops any background job (recovery, imaging, partition scan, raw search, video
+   * reassembly, duplicate scan, backup diff) by id; unknown or finished jobs are ignored. */
+  cancelJob(jobId: string): Promise<void>;
   startDuplicateScan(sessionId: string): Promise<string>;
-  cancelDuplicateScan(jobId: string): Promise<void>;
   onDuplicateScanProgress(jobId: string, cb: (p: DuplicateScanProgress) => void): Promise<Unsubscribe>;
 
   // Read-only virtual mount
@@ -177,7 +174,6 @@ export interface BibBridge {
   pickBackupFolder(dialogTitle: string): Promise<string | null>;
   /** Compares the scan's files against a backup folder; returns the job id. */
   startBackupDiff(sessionId: string, backupDir: string): Promise<string>;
-  cancelBackupDiff(jobId: string): Promise<void>;
   onBackupDiff(jobId: string, cb: (p: BackupDiffProgress) => void): Promise<Unsubscribe>;
 
   // Recovery report
@@ -344,7 +340,6 @@ async function createTauriBridge(): Promise<BibBridge> {
     },
     checkDestination: (path, sessionId) => call("check_destination", { path, sessionId }),
     startRecovery: (plan) => call("start_recovery", { plan }),
-    cancelRecovery: (jobId) => call("cancel_recovery", { jobId }),
     async onRecoveryProgress(jobId, cb) {
       return listen<RecoveryProgress>(`bib://recovery/${jobId}`, (e) => cb(e.payload));
     },
@@ -358,15 +353,13 @@ async function createTauriBridge(): Promise<BibBridge> {
       if (!path) return null;
       return call<DestinationInfo>("describe_path", { path });
     },
-    checkImageDestination: (path, deviceId) => call("check_image_destination", { path, deviceId }),
+    checkImageDestination: (path, deviceId, mapfilePath) => call("check_image_destination", { path, deviceId, mapfilePath: mapfilePath ?? null }),
     createDiskImage: (req) => call("create_disk_image", { req }),
-    cancelImaging: (jobId) => call("cancel_imaging", { jobId }),
     async onImagingProgress(jobId, cb) {
       return listen<ImagingProgress>(`bib://imaging/${jobId}`, (e) => cb(e.payload));
     },
 
     startPartitionScan: (deviceId, deep) => call("start_partition_scan", { deviceId, deep }),
-    cancelPartitionScan: (jobId) => call("cancel_partition_scan", { jobId }),
     async onPartitionScanProgress(jobId, cb) {
       return listen<PartitionScanProgress>(`bib://partscan/${jobId}`, (e) => cb(e.payload));
     },
@@ -379,13 +372,11 @@ async function createTauriBridge(): Promise<BibBridge> {
     removeVirtualDevice: (deviceId) => call("remove_virtual_device", { deviceId }),
 
     startRawSearch: (req) => call("start_raw_search", { req }),
-    cancelRawSearch: (jobId) => call("cancel_raw_search", { jobId }),
     async onRawSearchProgress(jobId, cb) {
       return listen<RawSearchProgress>(`bib://search/${jobId}`, (e) => cb(e.payload));
     },
 
     startVideoReassembly: (req) => call("start_video_reassembly", { req }),
-    cancelVideoReassembly: (jobId) => call("cancel_video_reassembly", { jobId }),
     async onVideoRebuildProgress(jobId, cb) {
       return listen<VideoRebuildProgress>(`bib://videorebuild/${jobId}`, (e) => cb(e.payload));
     },
@@ -403,9 +394,8 @@ async function createTauriBridge(): Promise<BibBridge> {
 
     getRecoveredIds: (sessionId) => call("get_recovered_ids", { sessionId }),
     listJobs: (kind) => call("list_jobs", { kind: kind ?? null }),
-    listRecoveryJobs: () => call("list_recovery_jobs"),
+    cancelJob: (jobId) => call("cancel_job", { jobId }),
     startDuplicateScan: (sessionId) => call("start_duplicate_scan", { sessionId }),
-    cancelDuplicateScan: (jobId) => call("cancel_duplicate_scan", { jobId }),
     async onDuplicateScanProgress(jobId, cb) {
       return listen<DuplicateScanProgress>(`bib://dedup/${jobId}`, (e) => cb(e.payload));
     },
@@ -424,7 +414,6 @@ async function createTauriBridge(): Promise<BibBridge> {
       return path || null;
     },
     startBackupDiff: (sessionId, backupDir) => call("start_backup_diff", { sessionId, backupDir }),
-    cancelBackupDiff: (jobId) => call("cancel_backup_diff", { jobId }),
     async onBackupDiff(jobId, cb) {
       return listen<BackupDiffProgress>(`bib://backup-diff/${jobId}`, (e) => cb(e.payload));
     },

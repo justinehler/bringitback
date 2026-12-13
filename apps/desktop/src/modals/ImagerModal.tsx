@@ -68,7 +68,8 @@ export function ImagerModal() {
 
   const device = devices.find((d) => d.id === deviceId);
   const ext = format === "dmg" ? "dmg" : "img";
-  const noSpace = !!device && dest?.freeBytes != null && dest.freeBytes < device.size;
+  // The backend counts only what is still to be written (a resumed image already holds its rescued bytes).
+  const noSpace = dest?.enoughSpace === false;
   const blocked = !device || !dest || dest.sameDevice || !dest.writable || noSpace;
   const failingDrive = !!device?.smart && (device.smart.status === "failing" || device.smart.status === "warning" || device.smart.recommendImageFirst);
   const customised = mapfile.trim() !== "" || retries !== "1" || skipSize !== "64" || reverse || !skipBad;
@@ -89,7 +90,7 @@ export function ImagerModal() {
         reverse,
       }),
     subscribe: (jobId, cb) => bridge().onImagingProgress(jobId, cb),
-    cancelJob: (jobId) => bridge().cancelImaging(jobId),
+    cancelJob: (jobId) => bridge().cancelJob(jobId),
     initialProgress: (jobId) => ({
       jobId,
       state: "running",
@@ -130,11 +131,31 @@ export function ImagerModal() {
     }
   }, [open, preset, job.reset]);
 
+  // A rescue map changes how much is left to write: check the destination again.
+  const destPath = dest?.path;
+  const checkedDeviceId = device?.id;
+  useEffect(() => {
+    if (!destPath || !checkedDeviceId) return;
+    let live = true;
+    const timer = setTimeout(() => {
+      bridge()
+        .checkImageDestination(destPath, checkedDeviceId, mapfile.trim() || null)
+        .then((d) => {
+          if (live) setDest(d);
+        })
+        .catch(() => undefined);
+    }, 300);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [destPath, checkedDeviceId, mapfile]);
+
   const chooseDest = async () => {
     if (!device) return;
     try {
       const d = await bridge().pickImageDestination(`${device.name}.${ext}`);
-      if (d) setDest(await bridge().checkImageDestination(d.path, device.id));
+      if (d) setDest(await bridge().checkImageDestination(d.path, device.id, mapfile.trim() || null));
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     }

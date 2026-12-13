@@ -547,15 +547,6 @@ impl Backend {
         self.emit_recovery(&p);
     }
 
-    /// Stops a recovery after the file being written (which is removed).
-    pub fn cancel_recovery(&self, job_id: &str) -> BridgeResult<()> {
-        self.cancel_job(job_id)
-    }
-
-    pub(super) fn cancel_job(&self, job_id: &str) -> BridgeResult<()> {
-        self.cancel_background_job(job_id)
-    }
-
     /* -------------------------------- imaging ------------------------------ */
 
     pub(super) fn device_size(&self, device_id: &str, partition: Option<&str>) -> Option<u64> {
@@ -831,11 +822,6 @@ impl Backend {
             }
         }
         self.emit_imaging(&p);
-    }
-
-    /// Stops an imaging job after the current chunk.
-    pub fn cancel_imaging(&self, job_id: &str) -> BridgeResult<()> {
-        self.cancel_job(job_id)
     }
 }
 

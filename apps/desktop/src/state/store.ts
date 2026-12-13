@@ -853,7 +853,7 @@ export const useApp = create<State & Actions>((set, get) => {
       const id = diffJobId;
       diffJobId = null;
       void bridge()
-        .cancelBackupDiff(id)
+        .cancelJob(id)
         .catch(() => {
           /* job already finished */
         });
@@ -865,7 +865,7 @@ export const useApp = create<State & Actions>((set, get) => {
       const id = dupJobId;
       dupJobId = null;
       void bridge()
-        .cancelDuplicateScan(id)
+        .cancelJob(id)
         .catch(() => {
           /* job already finished */
         });
@@ -1380,7 +1380,7 @@ export const useApp = create<State & Actions>((set, get) => {
       try {
         const jobId = await bridge().startDuplicateScan(s.id);
         if (epoch !== dupEpoch) {
-          void bridge().cancelDuplicateScan(jobId).catch(() => undefined);
+          void bridge().cancelJob(jobId).catch(() => undefined);
           return;
         }
         dupJobId = jobId;
@@ -1411,7 +1411,7 @@ export const useApp = create<State & Actions>((set, get) => {
       dupUnsub = null;
       dupJobId = null;
       set({ duplicateScanning: false, duplicateProgress: null });
-      if (jobId) void bridge().cancelDuplicateScan(jobId).catch(() => undefined);
+      if (jobId) void bridge().cancelJob(jobId).catch(() => undefined);
     },
     setFoldDuplicates(foldDuplicates) {
       set({ foldDuplicates });
@@ -1443,7 +1443,7 @@ export const useApp = create<State & Actions>((set, get) => {
       try {
         const jobId = await bridge().startBackupDiff(s.id, backupDir);
         if (epoch !== diffEpoch) {
-          void bridge().cancelBackupDiff(jobId).catch(() => undefined);
+          void bridge().cancelJob(jobId).catch(() => undefined);
           return;
         }
         diffJobId = jobId;
@@ -1488,7 +1488,7 @@ export const useApp = create<State & Actions>((set, get) => {
       if (!jobId) return;
       // Keep listening: the engine reports the cancelled state as the final event.
       void bridge()
-        .cancelBackupDiff(jobId)
+        .cancelJob(jobId)
         .catch((err: unknown) => handleActionError(err));
     },
     clearBackupDiff() {

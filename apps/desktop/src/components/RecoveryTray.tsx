@@ -192,7 +192,7 @@ export async function enqueueRecoveryJob(input: EnqueueRecoveryInput): Promise<s
 
   // Catch a finish that happened before the listener was attached (very small jobs).
   void bridge()
-    .listRecoveryJobs()
+    .listJobs("recovery")
     .then((list) => {
       const last = list.find((j) => j.jobId === jobId)?.lastProgress as RecoveryProgress | undefined;
       if (last && typeof last === "object" && "filesDone" in last && last.state !== "running") applyProgress(jobId, last);
@@ -204,7 +204,7 @@ export async function enqueueRecoveryJob(input: EnqueueRecoveryInput): Promise<s
 
 export async function cancelRecoveryJob(jobId: string) {
   try {
-    await bridge().cancelRecovery(jobId);
+    await bridge().cancelJob(jobId);
   } catch (err) {
     useApp.getState().toast(errMsg(err), "error");
   }

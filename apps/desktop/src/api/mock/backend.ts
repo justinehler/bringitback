@@ -345,7 +345,7 @@ export function createMockBridge(): BibBridge {
     }, 120);
     jobTimers.set(jobId, timer);
   };
-  const cancelJob = (jobId: string, cancelled: () => void) => {
+  const stopTimedJob = (jobId: string, cancelled: () => void) => {
     if (!jobTimers.has(jobId)) return;
     stopJob(jobId);
     cancelled();
@@ -982,12 +982,6 @@ export function createMockBridge(): BibBridge {
       return jobId;
     },
 
-    async cancelRecovery(jobId) {
-      const t = recoveryTimers.get(jobId);
-      if (t) clearInterval(t);
-      recoveryTimers.delete(jobId);
-    },
-
     async onRecoveryProgress(jobId, cb) {
       const set = recoveryListeners.get(jobId) ?? new Set();
       recoveryListeners.set(jobId, set);
@@ -1007,7 +1001,9 @@ export function createMockBridge(): BibBridge {
     async checkImageDestination(path, deviceId) {
       const d = describe(path);
       const known = path.startsWith("/Volumes/Archive SSD") ? PICKED : d;
-      return { ...d, deviceId: known.deviceId, deviceName: known.deviceName, freeBytes: known.freeBytes, sameDevice: known.deviceId === deviceId, enoughSpace: null };
+      const size = devices.find((x) => x.id === deviceId)?.size;
+      const enoughSpace = known.freeBytes != null && size != null ? known.freeBytes >= size : null;
+      return { ...d, deviceId: known.deviceId, deviceName: known.deviceName, freeBytes: known.freeBytes, sameDevice: known.deviceId === deviceId, enoughSpace };
     },
 
     async createDiskImage(req) {
@@ -1069,12 +1065,6 @@ export function createMockBridge(): BibBridge {
       return jobId;
     },
 
-    async cancelImaging(jobId) {
-      const t = imagingTimers.get(jobId);
-      if (t) clearInterval(t);
-      imagingTimers.delete(jobId);
-    },
-
     async onImagingProgress(jobId, cb) {
       const set = imagingListeners.get(jobId) ?? new Set();
       imagingListeners.set(jobId, set);
@@ -1120,13 +1110,6 @@ export function createMockBridge(): BibBridge {
         },
       );
       return jobId;
-    },
-
-    async cancelPartitionScan(jobId) {
-      cancelJob(jobId, () => {
-        const last = jobLog.get(jobId)?.lastProgress as PartitionScanProgress | null;
-        if (last) publish(jobId, { ...last, state: "cancelled" as const });
-      });
     },
 
     onPartitionScanProgress: (jobId, cb) => listenJob(jobId, cb),
@@ -1411,13 +1394,6 @@ export function createMockBridge(): BibBridge {
       return jobId;
     },
 
-    async cancelRawSearch(jobId) {
-      cancelJob(jobId, () => {
-        const last = jobLog.get(jobId)?.lastProgress as RawSearchProgress | null;
-        if (last) publish(jobId, { ...last, hits: [], state: "cancelled" as const });
-      });
-    },
-
     onRawSearchProgress: (jobId, cb) => listenJob(jobId, cb),
 
     /* ------------------------------ video reassembly ----------------------------- */
@@ -1448,13 +1424,6 @@ export function createMockBridge(): BibBridge {
         },
       );
       return jobId;
-    },
-
-    async cancelVideoReassembly(jobId) {
-      cancelJob(jobId, () => {
-        const last = jobLog.get(jobId)?.lastProgress as VideoRebuildProgress | null;
-        if (last) publish(jobId, { ...last, state: "cancelled" as const });
-      });
     },
 
     onVideoRebuildProgress: (jobId, cb) => listenJob(jobId, cb),
@@ -1538,8 +1507,19 @@ export function createMockBridge(): BibBridge {
       return [...jobLog.values()].filter((j) => !kind || j.kind === kind).reverse().map((j) => structuredClone(j));
     },
 
-    async listRecoveryJobs() {
-      return [...jobLog.values()].filter((j) => j.kind === "recovery").reverse().map((j) => structuredClone(j));
+    async cancelJob(jobId) {
+      for (const timers of [recoveryTimers, imagingTimers]) {
+        const t = timers.get(jobId);
+        if (t) {
+          clearInterval(t);
+          timers.delete(jobId);
+          return;
+        }
+      }
+      stopTimedJob(jobId, () => {
+        const last = jobLog.get(jobId)?.lastProgress as { state: JobState; hits?: unknown[] } | null;
+        if (last) publish(jobId, { ...last, ...(last.hits ? { hits: [] } : {}), state: "cancelled" as const });
+      });
     },
 
     async startDuplicateScan(sessionId) {
@@ -1593,13 +1573,6 @@ export function createMockBridge(): BibBridge {
         },
       );
       return jobId;
-    },
-
-    async cancelDuplicateScan(jobId) {
-      cancelJob(jobId, () => {
-        const last = jobLog.get(jobId)?.lastProgress as DuplicateScanProgress | null;
-        if (last) publish(jobId, { ...last, state: "cancelled" as const });
-      });
     },
 
     onDuplicateScanProgress: (jobId, cb) => listenJob(jobId, cb),
@@ -1721,13 +1694,6 @@ export function createMockBridge(): BibBridge {
         },
       );
       return jobId;
-    },
-
-    async cancelBackupDiff(jobId) {
-      cancelJob(jobId, () => {
-        const last = jobLog.get(jobId)?.lastProgress as BackupDiffProgress | null;
-        if (last) publish(jobId, { ...last, state: "cancelled" as const });
-      });
     },
 
     onBackupDiff: (jobId, cb) => listenJob(jobId, cb),
