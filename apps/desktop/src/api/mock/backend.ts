@@ -23,6 +23,7 @@ import {
   type ImagingProgress,
   type JobInfo,
   type JobKind,
+  type FileCategory,
   type JobState,
   type MountStatus,
   type PartitionInfo,
@@ -39,6 +40,7 @@ import {
   type ScanPhase,
   type ScanSession,
   type VideoRebuildProgress,
+  type ViewSummary,
 } from "../types";
 import { between, intBetween, pick, rng } from "@/lib/seeded";
 import { datasetFor, viewAt, type Dataset, type MockEntry } from "./dataset";
@@ -105,7 +107,7 @@ function phaseWindows(deep: boolean, hasCheckpoints: boolean): Record<ScanPhase[
 }
 
 const strip = (m: MockEntry): FsEntry => {
-  const { phase: _p, createdXid: _c, deletedXid: _d, physical: _ph, scene: _s, zeroFill: _z, carveOnly: _co, checkpointOnly: _ck, ...e } = m;
+  const { phase: _p, createdXid: _c, deletedXid: _d, physical: _ph, scene: _s, zeroFill: _z, carveOnly: _co, checkpointOnly: _ck, dimensions: _dim, ...e } = m;
   return e;
 };
 
@@ -371,6 +373,18 @@ export function createMockBridge(): BibBridge {
   };
 
   const emit = (r: SessionRec, e: ScanEvent) => r.listeners.forEach((l) => l(e));
+
+  /** `/folder/sub/name` of a mock entry, for path searches. */
+  const displayPathOf = (all: MockEntry[], e: MockEntry): string => {
+    const byId = new Map(all.map((x) => [x.id, x] as const));
+    const parts = [e.name];
+    let p = e.parentId ? byId.get(e.parentId) : undefined;
+    while (p) {
+      parts.unshift(p.name);
+      p = p.parentId ? byId.get(p.parentId) : undefined;
+    }
+    return `/${parts.join("/")}`;
+  };
 
   const visible = (r: SessionRec): MockEntry[] => {
     const view = viewAt(r.ds, r.session.activeCheckpoint, r.deep);
@@ -820,6 +834,95 @@ export function createMockBridge(): BibBridge {
       const slice = all.slice(start, start + limit).map(strip);
       const nextCursor = start + slice.length;
       return { entries: slice, nextCursor, hasMore: nextCursor < all.length };
+    },
+
+    async queryViewport(sid, req) {
+      const r = rec(sid);
+      const all = visible(r);
+      const search = req.search?.trim().toLowerCase() ?? "";
+      const cats = new Set<string>((req.categories ?? []).map((c) => (c === "code" ? "text" : c)));
+      const health = new Set<string>(req.health ?? []);
+      const scope = req.scope;
+      const rows = all.filter((e) => {
+        if (scope.kind === "folder") {
+          if ((e.parentId ?? null) !== scope.parentId) return false;
+        } else {
+          if (e.kind !== "file") return false;
+          if (scope.kind === "deleted" && !e.deleted) return false;
+          if (scope.kind === "carved" && e.source.tier !== "carved") return false;
+        }
+        if (search) {
+          const hay = search.includes("/") ? displayPathOf(all, e) : e.name;
+          if (!hay.toLowerCase().includes(search)) return false;
+        }
+        if (cats.size > 0 && !cats.has(e.category === "code" ? "text" : e.category)) return false;
+        if (health.size > 0 && !health.has(e.health)) return false;
+        return true;
+      });
+      const healthRank: Record<string, number> = { intact: 0, partial: 1, unknown: 2, overwritten: 3 };
+      const byName = (a: MockEntry, b: MockEntry) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      const key = (a: MockEntry, b: MockEntry): number => {
+        switch (req.sort) {
+          case "size":
+            return a.size - b.size;
+          case "modified":
+            return (Date.parse(a.modified ?? "") || 0) - (Date.parse(b.modified ?? "") || 0);
+          case "health":
+            return (healthRank[a.health] ?? 3) - (healthRank[b.health] ?? 3);
+          case "category":
+            return a.category.localeCompare(b.category);
+          default:
+            return 0;
+        }
+      };
+      const dir = req.descending ? -1 : 1;
+      rows.sort((a, b) => {
+        if (scope.kind === "folder" && a.kind !== b.kind) return a.kind === "folder" ? -1 : 1;
+        const k = req.sort === "name" ? byName(a, b) * dir : key(a, b) * dir || byName(a, b);
+        return k || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      });
+      const limit = Math.min(req.limit || 500, 10_000);
+      const offset = Math.max(0, req.offset ?? 0);
+      return { total: rows.length, offset, limit, entries: rows.slice(offset, offset + limit).map(strip), searchIndexed: false };
+    },
+
+    async getViewSummary(sid) {
+      const r = rec(sid);
+      const files = visible(r).filter((e) => e.kind === "file");
+      const sum: ViewSummary = { files: 0, bytes: 0, deletedFiles: 0, deletedBytes: 0, carvedFiles: 0, carvedBytes: 0, folders: 0, byCategory: [], byHealth: {}, timeline: [] };
+      sum.folders = visible(r).length - files.length;
+      const cats = new Map<FileCategory, ViewSummary["byCategory"][number]>();
+      const months = new Map<string, ViewSummary["timeline"][number]>();
+      for (const e of files) {
+        sum.files += 1;
+        sum.bytes += e.size;
+        if (e.deleted) {
+          sum.deletedFiles += 1;
+          sum.deletedBytes += e.size;
+        }
+        if (e.source.tier === "carved") {
+          sum.carvedFiles += 1;
+          sum.carvedBytes += e.size;
+        }
+        sum.byHealth[e.health] = (sum.byHealth[e.health] ?? 0) + 1;
+        const category: FileCategory = e.category === "code" ? "text" : e.category;
+        const c = cats.get(category) ?? { category, files: 0, deletedFiles: 0, bytes: 0 };
+        c.files += 1;
+        c.bytes += e.size;
+        if (e.deleted) c.deletedFiles += 1;
+        cats.set(category, c);
+        const month = e.modified ? e.modified.slice(0, 7) : "";
+        if (month) {
+          const m = months.get(month) ?? { month, files: 0, deletedFiles: 0, bytes: 0 };
+          m.files += 1;
+          m.bytes += e.size;
+          if (e.deleted) m.deletedFiles += 1;
+          months.set(month, m);
+        }
+      }
+      sum.byCategory = [...cats.values()].sort((a, b) => b.files - a.files || a.category.localeCompare(b.category));
+      sum.timeline = [...months.values()].sort((a, b) => a.month.localeCompare(b.month));
+      return sum;
     },
 
     async setCheckpoint(sid, xid) {

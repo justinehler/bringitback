@@ -54,6 +54,8 @@ pub fn run() {
             commands::load_session,
             commands::get_entries,
             commands::get_entries_page,
+            commands::query_viewport,
+            commands::get_view_summary,
             commands::set_checkpoint,
             commands::get_entry,
             commands::open_preview_window,

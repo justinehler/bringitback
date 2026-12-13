@@ -786,6 +786,34 @@ fn is_code_extension(ext: &str) -> bool {
     )
 }
 
+/// The engine category a UI category filters on (`code` is stored as text).
+pub fn engine_category(c: FileCategory) -> EntryCategory {
+    match c {
+        FileCategory::Photo => EntryCategory::Photo,
+        FileCategory::Video => EntryCategory::Video,
+        FileCategory::Audio => EntryCategory::Audio,
+        FileCategory::Document => EntryCategory::Document,
+        FileCategory::Archive => EntryCategory::Archive,
+        FileCategory::Database => EntryCategory::Database,
+        FileCategory::Text | FileCategory::Code => EntryCategory::Text,
+        FileCategory::Other => EntryCategory::Other,
+    }
+}
+
+/// The UI category of an engine category (text and code are counted together).
+pub fn ui_category(c: EntryCategory) -> FileCategory {
+    match c {
+        EntryCategory::Photo => FileCategory::Photo,
+        EntryCategory::Video => FileCategory::Video,
+        EntryCategory::Audio => FileCategory::Audio,
+        EntryCategory::Document => FileCategory::Document,
+        EntryCategory::Archive => FileCategory::Archive,
+        EntryCategory::Database => FileCategory::Database,
+        EntryCategory::Text => FileCategory::Text,
+        EntryCategory::Folder | EntryCategory::Other => FileCategory::Other,
+    }
+}
+
 pub fn file_category(e: &SessionEntry) -> FileCategory {
     match e.category {
         EntryCategory::Photo => FileCategory::Photo,

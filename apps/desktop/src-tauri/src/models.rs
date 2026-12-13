@@ -5,6 +5,8 @@
 //! Byte counts and offsets are `u64`; JavaScript numbers represent them
 //! exactly up to 2^53 bytes.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -909,6 +911,114 @@ pub enum ScanEvent {
         session_id: String,
         entries: Vec<FsEntry>,
     },
+}
+
+/// What a [`ViewportRequest`] lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ViewportScope {
+    /// Every file (folders left out).
+    All,
+    /// Deleted files, carved hits included.
+    Deleted,
+    /// Raw carved hits.
+    Carved,
+    /// Direct children of one folder (`None`: the top level), folders first.
+    Folder { parent_id: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewportSort {
+    Name,
+    Size,
+    Modified,
+    Health,
+    Category,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// One page of the active view, filtered and sorted by the session database
+/// (`query_viewport`): only `limit` rows cross IPC, `total` sizes the scrollbar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewportRequest {
+    pub scope: ViewportScope,
+    /// Case-insensitive part of the name (of the path when it contains `/`).
+    #[serde(default)]
+    pub search: Option<String>,
+    /// Only these categories (empty: all).
+    #[serde(default)]
+    pub categories: Vec<FileCategory>,
+    /// Only these health states (empty: all).
+    #[serde(default)]
+    pub health: Vec<RecoveryHealth>,
+    /// Leave out carved copies of named files and folded duplicates, like every other
+    /// listing (default `true`).
+    #[serde(default = "yes")]
+    pub hide_duplicates: bool,
+    pub sort: ViewportSort,
+    #[serde(default)]
+    pub descending: bool,
+    #[serde(default)]
+    pub offset: u64,
+    /// Rows (0 = 500, at most 10,000).
+    #[serde(default)]
+    pub limit: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewportResult {
+    pub total: u64,
+    pub offset: u64,
+    pub limit: u64,
+    pub entries: Vec<FsEntry>,
+    /// The name search used the full-text index (else a slower scan).
+    pub search_indexed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewCategorySummary {
+    pub category: FileCategory,
+    pub files: u64,
+    pub deleted_files: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewMonthSummary {
+    /// `YYYY-MM` (UTC).
+    pub month: String,
+    pub files: u64,
+    pub deleted_files: u64,
+    pub bytes: u64,
+}
+
+/// Counts of the active view from the session database (`get_view_summary`), every
+/// file included (also hidden duplicates); folders are counted apart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewSummary {
+    pub files: u64,
+    pub bytes: u64,
+    pub deleted_files: u64,
+    pub deleted_bytes: u64,
+    pub carved_files: u64,
+    pub carved_bytes: u64,
+    pub folders: u64,
+    pub by_category: Vec<ViewCategorySummary>,
+    pub by_health: BTreeMap<String, u64>,
+    pub timeline: Vec<ViewMonthSummary>,
 }
 
 /// One cursor-paged slice of scan entries returned by `get_entries_page`.

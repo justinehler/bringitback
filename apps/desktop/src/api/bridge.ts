@@ -43,6 +43,9 @@ import type {
   UpdateCheckResult,
   VideoReassemblyRequest,
   VideoRebuildProgress,
+  ViewportRequest,
+  ViewportResult,
+  ViewSummary,
 } from "./types";
 import { BridgeError } from "./types";
 
@@ -84,6 +87,10 @@ export interface BibBridge {
   getEntries(sessionId: string): Promise<FsEntry[]>;
   /** Pulls one cursor-paged slice of entries (used in Tauri pull mode for backpressure). */
   getEntriesPage(sessionId: string, afterId: number, limit: number): Promise<EntriesPage>;
+  /** One sorted, filtered page of the active view straight from the session database (for very large scans). */
+  queryViewport(sessionId: string, req: ViewportRequest): Promise<ViewportResult>;
+  /** Counts of the active view by category, health and month, without loading its entries. */
+  getViewSummary(sessionId: string): Promise<ViewSummary>;
   /** Switches the visible tree to an older APFS checkpoint / snapshot (null = latest). */
   setCheckpoint(sessionId: string, xid: number | null): Promise<ScanSession>;
   onScanEvent(sessionId: string, cb: (e: ScanEvent) => void): Promise<Unsubscribe>;
@@ -309,6 +316,8 @@ async function createTauriBridge(): Promise<BibBridge> {
     },
     getEntries: (sessionId) => call("get_entries", { sessionId }),
     getEntriesPage: (sessionId, afterId, limit) => call("get_entries_page", { sessionId, afterId, limit }),
+    queryViewport: (sessionId, req) => call("query_viewport", { sessionId, req }),
+    getViewSummary: (sessionId) => call("get_view_summary", { sessionId }),
     setCheckpoint: (sessionId, xid) => call("set_checkpoint", { sessionId, xid }),
     async onScanEvent(sessionId, cb) {
       return listen<ScanEvent>(`bib://scan/${sessionId}`, (e) => cb(e.payload));

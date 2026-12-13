@@ -238,6 +238,23 @@ pub async fn get_entries_page(
 }
 
 #[tauri::command]
+pub async fn query_viewport(
+    state: State<'_, Backend>,
+    session_id: String,
+    req: ViewportRequest,
+) -> BridgeResult<ViewportResult> {
+    blocking(&state, move |b| b.query_viewport(&session_id, req)).await
+}
+
+#[tauri::command]
+pub async fn get_view_summary(
+    state: State<'_, Backend>,
+    session_id: String,
+) -> BridgeResult<ViewSummary> {
+    blocking(&state, move |b| b.get_view_summary(&session_id)).await
+}
+
+#[tauri::command]
 pub async fn set_checkpoint(
     window: tauri::WebviewWindow,
     state: State<'_, Backend>,

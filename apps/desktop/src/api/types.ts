@@ -454,6 +454,54 @@ export interface EntriesPage {
   hasMore: boolean;
 }
 
+/** What a viewport query lists: every file, deleted files, carved hits, or one folder's children (folders first). */
+export type ViewportScope = { kind: "all" } | { kind: "deleted" } | { kind: "carved" } | { kind: "folder"; parentId: string | null };
+
+export type ViewportSort = "name" | "size" | "modified" | "health" | "category";
+
+/** One page of the active view, filtered and sorted by the session database. */
+export interface ViewportRequest {
+  scope: ViewportScope;
+  /** Case-insensitive part of the name (of the path when it contains `/`). */
+  search?: string | null;
+  /** Only these categories (empty: all). `code` matches every text file. */
+  categories?: FileCategory[];
+  /** Only these health states (empty: all). */
+  health?: RecoveryHealth[];
+  /** Leave out carved copies of named files and folded duplicates (default true, like every listing). */
+  hideDuplicates?: boolean;
+  sort: ViewportSort;
+  descending?: boolean;
+  offset?: number;
+  /** Rows (0 = 500, at most 10,000). */
+  limit?: number;
+}
+
+export interface ViewportResult {
+  /** Matching rows in total (sizes the scrollbar). */
+  total: number;
+  offset: number;
+  limit: number;
+  entries: FsEntry[];
+  /** The name search used the full-text index. */
+  searchIndexed: boolean;
+}
+
+/** Counts of the active view from the session database; every file included (hidden duplicates too), folders apart. */
+export interface ViewSummary {
+  files: number;
+  bytes: number;
+  deletedFiles: number;
+  deletedBytes: number;
+  carvedFiles: number;
+  carvedBytes: number;
+  folders: number;
+  byCategory: Array<{ category: FileCategory; files: number; deletedFiles: number; bytes: number }>;
+  byHealth: Record<string, number>;
+  /** Files per modification month (`YYYY-MM`, UTC), oldest first. */
+  timeline: Array<{ month: string; files: number; deletedFiles: number; bytes: number }>;
+}
+
 export type JobState = "running" | "done" | "cancelled" | "failed";
 
 /* ---------------------------- Lost partitions ---------------------------- */

@@ -326,6 +326,135 @@ impl Backend {
         })
     }
 
+    /// One page of the active view, filtered and sorted by the session database, for
+    /// lists too large to hold in the webview.
+    pub fn query_viewport(
+        &self,
+        session_id: &str,
+        req: ViewportRequest,
+    ) -> BridgeResult<ViewportResult> {
+        use bib_engine::{HealthState, ViewScope, ViewSortKey};
+        let h = self.handle(session_id)?;
+        let view = h.active_view();
+        let scope = match req.scope {
+            ViewportScope::All => ViewScope::All,
+            ViewportScope::Deleted => ViewScope::Deleted,
+            ViewportScope::Carved => ViewScope::Carved,
+            ViewportScope::Folder { parent_id: None } => ViewScope::Folder { parent_id: None },
+            ViewportScope::Folder { parent_id: Some(p) } => match parse_entry_id(&p) {
+                Some((xid, id)) if xid == view.xid => ViewScope::Folder {
+                    parent_id: Some(id),
+                },
+                _ => return Err(BridgeError::InvalidInput("Unknown folder.".into())),
+            },
+        };
+        let mut categories: Vec<bib_engine::EntryCategory> = req
+            .categories
+            .iter()
+            .map(|c| convert::engine_category(*c))
+            .collect();
+        categories.sort_by_key(|c| c.as_str());
+        categories.dedup();
+        let health = req
+            .health
+            .iter()
+            .map(|h| match h {
+                RecoveryHealth::Intact => HealthState::Intact,
+                RecoveryHealth::Partial => HealthState::Partial,
+                RecoveryHealth::Overwritten => HealthState::Overwritten,
+                RecoveryHealth::Unknown => HealthState::Unknown,
+            })
+            .collect();
+        let q = bib_engine::ViewportQuery {
+            scope,
+            search: req.search.filter(|s| !s.trim().is_empty()),
+            categories,
+            health,
+            hide_duplicates: req.hide_duplicates,
+            sort: match req.sort {
+                ViewportSort::Name => ViewSortKey::Name,
+                ViewportSort::Size => ViewSortKey::Size,
+                ViewportSort::Modified => ViewSortKey::Modified,
+                ViewportSort::Health => ViewSortKey::Health,
+                ViewportSort::Category => ViewSortKey::Category,
+            },
+            descending: req.descending,
+            offset: req.offset,
+            limit: req.limit,
+        };
+        let creds = h.creds();
+        let (page, rows) = view.with_session(&self.inner, creds.as_ref(), |s| {
+            let page = s.query_viewport(&q)?;
+            let ids: Vec<i64> = page.entries.iter().map(|e| e.id).collect();
+            let rows = s.entries_by_ids(&ids)?;
+            Ok((page, rows))
+        })?;
+        // `entries_by_ids` doesn't keep the page order.
+        let mut details: HashMap<i64, EntryDetails> =
+            rows.into_iter().map(|(e, d)| (e.id, d)).collect();
+        let vol = self.view_vol(&h, &view);
+        let mut live = lock(&h.live);
+        let mut entries = Vec::with_capacity(page.entries.len());
+        for e in &page.entries {
+            let d = details.remove(&e.id).unwrap_or_default();
+            if let Some(i) = d.fs_meta.get("inode").and_then(serde_json::Value::as_u64) {
+                live.inode_of.insert(e.id, i);
+            }
+            let parent = e
+                .parent_id
+                .and_then(|p| live.inode_of.get(&p).copied())
+                .unwrap_or(0);
+            entries.push(fs_entry(e, &d, vol, view.xid, parent));
+        }
+        Ok(ViewportResult {
+            total: page.total,
+            offset: page.offset,
+            limit: page.limit,
+            entries,
+            search_indexed: page.search_indexed,
+        })
+    }
+
+    /// Counts of the active view by category, health and month, from the session
+    /// database without loading the entries.
+    pub fn get_view_summary(&self, session_id: &str) -> BridgeResult<ViewSummary> {
+        let h = self.handle(session_id)?;
+        let view = h.active_view();
+        let c = view.with_session(&self.inner, h.creds().as_ref(), |s| {
+            Ok(s.view_summary_counts()?)
+        })?;
+        Ok(ViewSummary {
+            files: c.files,
+            bytes: c.bytes,
+            deleted_files: c.deleted_files,
+            deleted_bytes: c.deleted_bytes,
+            carved_files: c.carved_files,
+            carved_bytes: c.carved_bytes,
+            folders: c.folders,
+            by_category: c
+                .by_category
+                .iter()
+                .map(|x| ViewCategorySummary {
+                    category: convert::ui_category(x.category),
+                    files: x.files,
+                    deleted_files: x.deleted_files,
+                    bytes: x.bytes,
+                })
+                .collect(),
+            by_health: c.by_health.into_iter().collect(),
+            timeline: c
+                .timeline
+                .into_iter()
+                .map(|b| ViewMonthSummary {
+                    month: b.month,
+                    files: b.files,
+                    deleted_files: b.deleted_files,
+                    bytes: b.bytes,
+                })
+                .collect(),
+        })
+    }
+
     /// Switches the visible tree to the state of history point `xid` (a checkpoint,
     /// snapshot, journal transaction or generation), scanning it on first use; `None`
     /// returns to the merged latest view.

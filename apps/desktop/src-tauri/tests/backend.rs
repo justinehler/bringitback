@@ -916,3 +916,115 @@ fn quitting_stops_a_running_scan_within_the_grace_period() {
     // Idempotent: nothing left to wait for.
     assert!(b.shutdown_and_wait(Duration::from_millis(10)));
 }
+
+#[test]
+fn viewport_pages_match_the_listing_and_the_summary_counts_it() {
+    let s = setup();
+    let b = &s.backend;
+    let (_, session) = scan(&s, ScanMode::Deep);
+    let listed = b.get_entries(&session.id).unwrap();
+    let files: Vec<&FsEntry> = listed
+        .iter()
+        .filter(|e| e.kind == EntryKind::File)
+        .collect();
+    let req = |scope: ViewportScope| ViewportRequest {
+        scope,
+        search: None,
+        categories: Vec::new(),
+        health: Vec::new(),
+        hide_duplicates: true,
+        sort: ViewportSort::Name,
+        descending: false,
+        offset: 0,
+        limit: 0,
+    };
+
+    // Every listed file, in name order, with the same wire ids and fields.
+    let all = b
+        .query_viewport(&session.id, req(ViewportScope::All))
+        .unwrap();
+    assert_eq!(all.total as usize, files.len());
+    let mut names: Vec<String> = files.iter().map(|e| e.name.to_lowercase()).collect();
+    names.sort();
+    let got: Vec<String> = all.entries.iter().map(|e| e.name.to_lowercase()).collect();
+    assert_eq!(got, names);
+    for e in &all.entries {
+        let same = listed.iter().find(|l| l.id == e.id).expect("listed id");
+        assert_eq!(
+            (same.size, same.deleted, same.health),
+            (e.size, e.deleted, e.health)
+        );
+    }
+
+    // Paging: two pages of one row each cover the first two rows.
+    let mut one = req(ViewportScope::All);
+    one.limit = 1;
+    one.offset = 1;
+    let p = b.query_viewport(&session.id, one).unwrap();
+    assert_eq!((p.total, p.offset, p.limit), (all.total, 1, 1));
+    assert_eq!(p.entries[0].id, all.entries[1].id);
+
+    // Deleted files only, largest first.
+    let mut del = req(ViewportScope::Deleted);
+    del.sort = ViewportSort::Size;
+    del.descending = true;
+    let d = b.query_viewport(&session.id, del).unwrap();
+    assert!(d.total >= 2);
+    assert!(d.entries.iter().all(|e| e.deleted));
+    assert!(d.entries.windows(2).all(|w| w[0].size >= w[1].size));
+
+    // A name search and a category filter.
+    let mut found = req(ViewportScope::All);
+    found.search = Some("PHOTO".into());
+    let f = b.query_viewport(&session.id, found).unwrap();
+    assert!(f.entries.iter().any(|e| e.name == "photo.png"));
+    assert!(f
+        .entries
+        .iter()
+        .all(|e| e.name.to_lowercase().contains("photo")));
+    let mut docs = req(ViewportScope::All);
+    docs.categories = vec![FileCategory::Text, FileCategory::Code];
+    let t = b.query_viewport(&session.id, docs).unwrap();
+    assert!(t.entries.iter().any(|e| e.name == "notes.md"));
+    assert!(t
+        .entries
+        .iter()
+        .all(|e| matches!(e.category, FileCategory::Text | FileCategory::Code)));
+
+    // One folder's children, folders first; unknown folders are refused.
+    let pictures = listed.iter().find(|e| e.name == "Pictures").unwrap();
+    let kids = b
+        .query_viewport(
+            &session.id,
+            req(ViewportScope::Folder {
+                parent_id: Some(pictures.id.clone()),
+            }),
+        )
+        .unwrap();
+    let kid_names: Vec<&str> = kids.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(kid_names, ["photo.png", "shot.jpg"]);
+    let top = b
+        .query_viewport(&session.id, req(ViewportScope::Folder { parent_id: None }))
+        .unwrap();
+    assert!(top.total >= 1);
+    assert!(b
+        .query_viewport(
+            &session.id,
+            req(ViewportScope::Folder {
+                parent_id: Some("x999-1".into())
+            })
+        )
+        .is_err());
+
+    // The summary counts every file of the view (hidden duplicates included).
+    let sum = b.get_view_summary(&session.id).unwrap();
+    assert!(sum.files >= all.total);
+    assert!(sum.deleted_files >= d.total);
+    assert!(sum.folders >= 3);
+    assert_eq!(
+        sum.by_category.iter().map(|c| c.files).sum::<u64>(),
+        sum.files
+    );
+    assert_eq!(sum.by_health.values().sum::<u64>(), sum.files);
+    assert!(sum.timeline.iter().map(|m| m.files).sum::<u64>() <= sum.files);
+}
