@@ -1067,6 +1067,25 @@ fn should_upgrade_orphan(existing: &ExistingRow, e: &FsEntry) -> bool {
     inc > ex
 }
 
+/// [`should_upgrade_orphan`] for an existing row given as the entry it was stored from.
+pub(crate) fn orphan_upgrade_wins(existing: &FsEntry, e: &FsEntry) -> bool {
+    let row = ExistingRow {
+        id: 0,
+        parent_fs_id: existing.parent_id,
+        parent_id: None,
+        name: existing.name.clone(),
+        path: existing.path.clone(),
+        extents: serde_json::to_string(&existing.extents).unwrap_or_else(|_| "[]".into()),
+        fs_meta: if existing.fs_meta.is_null() {
+            "null".into()
+        } else {
+            existing.fs_meta.to_string()
+        },
+        health: existing.health,
+    };
+    should_upgrade_orphan(&row, e)
+}
+
 /// The incoming version `e` merged over the existing orphan row: fields the newcomer
 /// lacks (located content, a real name and its path, a parent, a newer transaction
 /// id) are kept from the existing row instead of being overwritten with empty or
@@ -1703,13 +1722,16 @@ impl ScanSession {
                             continue;
                         }
                         let m = merge_orphan(&ex, e);
-                        let parent_fs = m.parent_id.filter(|&p| p != m.id);
+                        let mut parent_fs = m.parent_id.filter(|&p| p != m.id);
                         let mut parent_id = match parent_fs {
                             Some(p) => resolve_parent(fs_ids, &mut missing_parents, &mut sel, p)?,
                             None => None,
                         };
-                        // Never drop a parent link already resolved for the same parent.
-                        if parent_id.is_none() && parent_fs == ex.parent_fs_id {
+                        // Never drop a parent link already resolved: a better version
+                        // whose own parent folder is not (yet) known keeps the row's
+                        // place in the tree instead of re-orphaning it.
+                        if parent_id.is_none() && ex.parent_id.is_some() {
+                            parent_fs = ex.parent_fs_id;
                             parent_id = ex.parent_id;
                         }
                         if let Some(p) = parent_id {

@@ -529,7 +529,7 @@ where
         )));
     }
     if let Some(secret) = app_secret {
-        let mut line = crate::util::hex_lower(secret).into_bytes();
+        let mut line = bib_io::bytes::to_hex(secret).into_bytes();
         line.push(b'\n');
         writer.write_all(&line)?;
         writer.flush()?;
@@ -1359,7 +1359,7 @@ mod tests {
             app_commit: app_commit_for(&secret),
             token_owner_uid: None,
         };
-        let commit_hex = crate::util::hex_lower(&auth.app_commit);
+        let commit_hex = bib_io::bytes::to_hex(&auth.app_commit);
         assert_eq!(parse_app_commit(&commit_hex), Some(auth.app_commit));
         assert_eq!(parse_app_commit("zz"), None);
 

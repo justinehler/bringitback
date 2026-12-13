@@ -55,6 +55,8 @@ pub mod recent;
 pub mod report;
 pub mod scanner;
 pub mod session;
+#[doc(hidden)]
+pub mod testing;
 mod util;
 pub mod verify;
 

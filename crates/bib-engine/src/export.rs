@@ -70,7 +70,9 @@ pub enum ConflictPolicy {
     /// Write `name (1).ext`, `name (2).ext`, ...
     #[default]
     KeepBoth,
-    /// Leave the existing file and report the entry as skipped.
+    /// Leave a file that existed before the export and report the entry as skipped
+    /// (two entries of the same export never skip each other: the second gets a
+    /// numbered name).
     Skip,
     /// Replace the existing file (never through a symbolic link).
     Overwrite,
@@ -242,13 +244,7 @@ fn health_name(h: &RecoveryHealth) -> String {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
+use bib_io::bytes::to_hex as hex;
 
 /// `/`-separated path of `path` below `root`.
 fn relative(root: &Path, path: &Path) -> String {
@@ -1261,11 +1257,10 @@ impl TmpFile {
                     }
                 }
             }
+            ConflictPolicy::Skip if names.is_written(&path) => {
+                self.publish_numbered(name, names).map(Some)
+            }
             ConflictPolicy::Skip => {
-                if names.is_written(&path) {
-                    self.discard();
-                    return Ok(None);
-                }
                 let TmpFile { file, tmp, .. } = self;
                 drop(file);
                 match link_no_replace(&tmp, &path) {
@@ -1889,10 +1884,12 @@ impl Exporter<'_, '_> {
                 }
             }
         }
-        // `Skip`: do not read content that cannot be written.
+        // `Skip`: do not read content that cannot be written. Only a file that was
+        // there before this run is skipped; a name this run already wrote gets a
+        // numbered name instead (no same-run data loss).
         if policy == ConflictPolicy::Skip {
             let path = dir.join(&target_name);
-            if self.names.is_written(&path) || std::fs::symlink_metadata(&path).is_ok() {
+            if !self.names.is_written(&path) && std::fs::symlink_metadata(&path).is_ok() {
                 self.report
                     .skipped
                     .push(Self::issue(&e, "already exists".into()));

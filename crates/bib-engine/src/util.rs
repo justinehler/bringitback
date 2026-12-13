@@ -147,17 +147,6 @@ pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
-/// Lowercase hex of `bytes`.
-pub(crate) fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
-}
-
 /// Constant-time equality of two byte slices of the same length (`false` when the
 /// lengths differ).
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {

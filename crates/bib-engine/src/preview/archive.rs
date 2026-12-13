@@ -1,12 +1,19 @@
-//! Bounded, pure-Rust archive listings for inline previews: ZIP (central directory,
-//! ZIP64), TAR (ustar, GNU long names, pax headers) and gzip (`.tar.gz` / `.tgz` and
-//! plain `.gz`).
+//! Bounded archive listings for inline previews: ZIP (central directory, ZIP64,
+//! self-extractor prefixes), TAR (ustar, GNU long names, pax headers) and gzip
+//! (`.tar.gz` / `.tgz` and plain `.gz`).
 //!
-//! Every parser works on an in-memory buffer of at most [`MAX_INPUT`] bytes, lists at
-//! most [`MAX_ENTRIES`] entries and inflates at most [`MAX_INFLATED`] bytes, so a
-//! hostile or corrupt archive (zip bomb, looping offsets, absurd sizes) costs bounded
-//! time and memory. Nothing is ever written to disk.
+//! This is a thin adapter over [`bib_carver::archive_peek`], which owns the parsers:
+//! here the listing is mapped onto the engine's wire types, entry names are cleaned
+//! of control characters ([`clean_name`]) and times are converted to milliseconds.
+//! Every listing works on an in-memory buffer of at most [`MAX_INPUT`] bytes and keeps
+//! at most [`MAX_ENTRIES`] entries; decompression is bounded by the carver (a gzip
+//! stream inflates at most 32 MiB, a ZIP member at most its declared size), so a
+//! hostile or corrupt archive costs bounded time and memory. Nothing is written to
+//! disk.
 
+use bib_carver::archive_peek::{
+    self, ArchiveKind, ArchiveSummary, PeekError, ZipArchive, ZipError, ZipMember,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, Result};
@@ -15,10 +22,12 @@ use crate::error::{EngineError, Result};
 pub const MAX_INPUT: usize = 16 << 20;
 /// Most entries listed per archive.
 pub const MAX_ENTRIES: usize = 1_000;
-/// Most bytes inflated from one compressed stream (gzip body or ZIP member).
+/// Most bytes inflated from the parts of one Office document, all parts together.
 pub const MAX_INFLATED: usize = 64 << 20;
 /// Longest entry path kept (longer ones are cut, on a character boundary).
 const MAX_PATH: usize = 4096;
+/// Name the carver gives a GNU long-name or long-link pseudo-entry it does not fold.
+const GNU_LONGLINK: &str = "././@LongLink";
 
 /// Archive container format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,26 +82,27 @@ fn bad(msg: impl Into<String>) -> EngineError {
     EngineError::InvalidArgument(msg.into())
 }
 
-fn u16_at(d: &[u8], off: usize) -> Option<u16> {
-    let b = d.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([*b.first()?, *b.get(1)?]))
+/// The engine error for a ZIP member or directory the carver refused.
+pub(crate) fn zip_error(e: ZipError) -> EngineError {
+    match e {
+        ZipError::Encrypted(_) | ZipError::UnsupportedMethod { .. } => {
+            EngineError::Unsupported(e.to_string())
+        }
+        _ => bad(e.to_string()),
+    }
 }
 
-fn u32_at(d: &[u8], off: usize) -> Option<u32> {
-    let b: [u8; 4] = d.get(off..off.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(b))
+fn peek_error(e: PeekError) -> EngineError {
+    match e {
+        PeekError::Io(e) => EngineError::Io(e),
+        other => bad(other.to_string()),
+    }
 }
 
-fn u64_at(d: &[u8], off: usize) -> Option<u64> {
-    let b: [u8; 8] = d.get(off..off.checked_add(8)?)?.try_into().ok()?;
-    Some(u64::from_le_bytes(b))
-}
-
-/// A lossy, length-bounded string from archive metadata (control characters removed so
-/// a name cannot smuggle terminal escapes into a listing).
-fn clean_name(raw: &[u8]) -> String {
-    let s = String::from_utf8_lossy(raw);
-    let mut out: String = s
+/// A length-bounded name from archive metadata, with control characters replaced so a
+/// name cannot smuggle terminal escapes into a listing.
+pub(crate) fn clean_name(raw: &str) -> String {
+    let mut out: String = raw
         .chars()
         .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
         .collect();
@@ -106,669 +116,171 @@ fn clean_name(raw: &[u8]) -> String {
     out
 }
 
-// ---------------------------------------------------------------------- CRC-32
-
-/// CRC-32 (IEEE 802.3, as used by ZIP and gzip).
-pub(crate) fn crc32(data: &[u8]) -> u32 {
-    // `i < 256` bounds every index of this compile-time table.
-    #[allow(clippy::indexing_slicing)]
-    const fn table() -> [u32; 256] {
-        let mut t = [0u32; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut c = i as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 {
-                    0xEDB8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
-            t[i] = c;
-            i += 1;
-        }
-        t
-    }
-    const TABLE: [u32; 256] = table();
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        let idx = ((c ^ u32::from(b)) & 0xFF) as usize;
-        c = TABLE.get(idx).copied().unwrap_or(0) ^ (c >> 8);
-    }
-    c ^ 0xFFFF_FFFF
+/// Unix seconds (as the carver reports them) in milliseconds.
+fn ms(secs: Option<i64>) -> Option<i64> {
+    secs.map(|s| s.saturating_mul(1000))
 }
 
-// ---------------------------------------------------------------------- dates
-
-/// Days since 1970-01-01 of a proleptic Gregorian date.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// MS-DOS date and time (as stored by ZIP, local time taken as UTC) in Unix ms.
-fn dos_time_ms(date: u16, time: u16) -> Option<i64> {
-    let day = i64::from(date & 0x1F);
-    let month = i64::from((date >> 5) & 0x0F);
-    let year = 1980 + i64::from(date >> 9);
-    if day == 0 || month == 0 || month > 12 {
-        return None;
-    }
-    let secs = i64::from(time & 0x1F) * 2;
-    let mins = i64::from((time >> 5) & 0x3F);
-    let hours = i64::from(time >> 11);
-    if hours > 23 || mins > 59 || secs > 59 {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    Some(((days * 24 + hours) * 60 + mins) * 60_000 + secs * 1000)
-}
-
-// ---------------------------------------------------------------------- ZIP
-
-const EOCD_SIG: u32 = 0x0605_4b50;
-const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
-const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
-const CDH_SIG: u32 = 0x0201_4b50;
-const LFH_SIG: u32 = 0x0403_4b50;
-
-/// One member as read from the central directory.
-#[derive(Debug, Clone)]
-pub(crate) struct ZipMember {
-    pub(crate) name: String,
-    pub(crate) method: u16,
-    pub(crate) flags: u16,
-    pub(crate) crc: u32,
-    pub(crate) compressed: u64,
-    pub(crate) size: u64,
-    /// Offset of the local header, relative to the start of the archive.
-    pub(crate) local_offset: u64,
-    pub(crate) modified: Option<i64>,
-}
-
-/// A parsed ZIP central directory over (part of) an archive.
-#[derive(Debug)]
-pub(crate) struct ZipArchive<'a> {
-    /// The archive bytes from `base` on.
-    data: &'a [u8],
-    /// Archive offset of `data[0]` (non-zero when only the tail was read).
-    base: u64,
-    pub(crate) members: Vec<ZipMember>,
-    pub(crate) declared: u64,
-    pub(crate) truncated: bool,
-    pub(crate) warnings: Vec<String>,
-}
-
-/// Offset of the end-of-central-directory record: the last signature whose comment
-/// fits in the data (trailing junk after the comment is tolerated, as unzip does).
-fn find_eocd(data: &[u8]) -> Option<usize> {
-    let last = data.len().checked_sub(22)?;
-    let lowest = last.saturating_sub(0xFFFF);
-    (lowest..=last).rev().find(|&i| {
-        u32_at(data, i) == Some(EOCD_SIG)
-            && u16_at(data, i + 20).is_some_and(|c| i + 22 + usize::from(c) <= data.len())
-    })
-}
-
-impl<'a> ZipArchive<'a> {
-    /// Parses the central directory of an archive whose bytes from offset `base` to the
-    /// end are `data` (`base == 0` for a whole archive). At most `max_members` members
-    /// are kept.
-    pub(crate) fn parse(data: &'a [u8], base: u64, max_members: usize) -> Result<Self> {
-        let eocd = find_eocd(data).ok_or_else(|| bad("no ZIP end-of-central-directory record"))?;
-        let mut declared = u64::from(u16_at(data, eocd + 10).unwrap_or(0));
-        let mut cd_size = u64::from(u32_at(data, eocd + 12).unwrap_or(0));
-        let mut cd_off = u64::from(u32_at(data, eocd + 16).unwrap_or(0));
-        let mut warnings = Vec::new();
-        if declared == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_off == 0xFFFF_FFFF {
-            // ZIP64: the locator sits right before the classic record.
-            let loc = eocd.checked_sub(20);
-            match loc.filter(|&l| u32_at(data, l) == Some(ZIP64_LOCATOR_SIG)) {
-                Some(l) => {
-                    let rec = u64_at(data, l + 8).unwrap_or(u64::MAX);
-                    let rec_rel = rec
-                        .checked_sub(base)
-                        .and_then(|r| usize::try_from(r).ok())
-                        .filter(|&r| u32_at(data, r) == Some(ZIP64_EOCD_SIG))
-                        .ok_or_else(|| bad("ZIP64 end-of-central-directory record not found"))?;
-                    declared = u64_at(data, rec_rel + 32).unwrap_or(0);
-                    cd_size = u64_at(data, rec_rel + 40).unwrap_or(0);
-                    cd_off = u64_at(data, rec_rel + 48).unwrap_or(0);
-                }
-                None => warnings.push("ZIP64 fields without a ZIP64 locator".into()),
-            }
-        }
-        // A self-extractor or a carved hit may have bytes in front of the archive: the
-        // central directory then sits right before the EOCD, not at `cd_off`.
-        let eocd_abs = base + eocd as u64;
-        let mut prefix = 0u64;
-        if cd_off.checked_add(cd_size) != Some(eocd_abs) {
-            if let Some(start) = eocd_abs.checked_sub(cd_size) {
-                if start >= base && start > cd_off {
-                    prefix = start - cd_off;
-                }
-            }
-        }
-        let start = cd_off
-            .checked_add(prefix)
-            .and_then(|s| s.checked_sub(base))
-            .and_then(|s| usize::try_from(s).ok())
-            .ok_or_else(|| bad("the ZIP central directory is outside the data read"))?;
-        let end = start
-            .checked_add(usize::try_from(cd_size).unwrap_or(usize::MAX))
-            .filter(|&e| e <= data.len())
-            .ok_or_else(|| bad("the ZIP central directory runs past the end"))?;
-        let mut members = Vec::new();
-        let mut pos = start;
-        let mut truncated = false;
-        let mut walked = 0u64;
-        while pos + 46 <= end {
-            if u32_at(data, pos) != Some(CDH_SIG) {
-                warnings.push(format!("corrupt central directory header at {pos}"));
-                truncated = true;
-                break;
-            }
-            walked += 1;
-            let g16 = |o: usize| u16_at(data, pos + o).unwrap_or(0);
-            let g32 = |o: usize| u32_at(data, pos + o).unwrap_or(0);
-            let flags = g16(8);
-            let method = g16(10);
-            let mtime = g16(12);
-            let mdate = g16(14);
-            let crc = g32(16);
-            let mut compressed = u64::from(g32(20));
-            let mut size = u64::from(g32(24));
-            let name_len = usize::from(g16(28));
-            let extra_len = usize::from(g16(30));
-            let comment_len = usize::from(g16(32));
-            let mut local = u64::from(g32(42));
-            let name_end = pos + 46 + name_len;
-            let extra_end = name_end + extra_len;
-            let next = extra_end + comment_len;
-            if next > end {
-                warnings.push("a central directory entry runs past its end".into());
-                truncated = true;
-                break;
-            }
-            let name = clean_name(data.get(pos + 46..name_end).unwrap_or_default());
-            let mut modified = dos_time_ms(mdate, mtime);
-            // Extra fields: ZIP64 sizes and offsets, Unix extended timestamp.
-            let extra = data.get(name_end..extra_end).unwrap_or_default();
-            let mut e = 0usize;
-            while e + 4 <= extra.len() {
-                let id = u16_at(extra, e).unwrap_or(0);
-                let len = usize::from(u16_at(extra, e + 2).unwrap_or(0));
-                let body = extra.get(e + 4..e + 4 + len).unwrap_or_default();
-                match id {
-                    0x0001 => {
-                        let mut f = 0usize;
-                        let mut take = |field: &mut u64, max: u64| {
-                            if *field == max {
-                                if let Some(v) = u64_at(body, f) {
-                                    *field = v;
-                                    f += 8;
-                                }
-                            }
-                        };
-                        take(&mut size, 0xFFFF_FFFF);
-                        take(&mut compressed, 0xFFFF_FFFF);
-                        take(&mut local, 0xFFFF_FFFF);
-                    }
-                    0x5455 if body.first().is_some_and(|f| f & 1 != 0) => {
-                        if let Some(t) = u32_at(body, 1) {
-                            modified = Some(i64::from(t) * 1000);
-                        }
-                    }
-                    _ => {}
-                }
-                e += 4 + len;
-            }
-            if members.len() < max_members {
-                members.push(ZipMember {
-                    name,
-                    method,
-                    flags,
-                    crc,
-                    compressed,
-                    size,
-                    local_offset: local.saturating_add(prefix),
-                    modified,
-                });
-            } else {
-                truncated = true;
-            }
-            pos = next;
-        }
-        if walked < declared && !truncated {
-            warnings.push(format!(
-                "the archive declares {declared} entries but {walked} were found"
-            ));
-        }
-        Ok(Self {
-            data,
-            base,
-            members,
-            declared: declared.max(walked),
-            truncated,
-            warnings,
-        })
-    }
-
-    /// A member by exact name.
-    pub(crate) fn find(&self, name: &str) -> Option<&ZipMember> {
-        self.members.iter().find(|m| m.name == name)
-    }
-
-    /// The uncompressed content of `m`, at most `limit` bytes (an error past it).
-    pub(crate) fn read(&self, m: &ZipMember, limit: usize) -> Result<Vec<u8>> {
-        if m.flags & 1 != 0 {
-            return Err(EngineError::Unsupported(format!("{} is encrypted", m.name)));
-        }
-        if m.size > limit as u64 {
-            return Err(bad(format!(
-                "{} inflates to {} bytes, over the {limit}-byte preview limit",
-                m.name, m.size
-            )));
-        }
-        let lfh = m
-            .local_offset
-            .checked_sub(self.base)
-            .and_then(|o| usize::try_from(o).ok())
-            .filter(|&o| u32_at(self.data, o) == Some(LFH_SIG))
-            .ok_or_else(|| bad(format!("local header of {} not found", m.name)))?;
-        let name_len = usize::from(u16_at(self.data, lfh + 26).unwrap_or(0));
-        let extra_len = usize::from(u16_at(self.data, lfh + 28).unwrap_or(0));
-        let start = lfh + 30 + name_len + extra_len;
-        let raw = usize::try_from(m.compressed)
-            .ok()
-            .and_then(|c| self.data.get(start..start.checked_add(c)?))
-            .ok_or_else(|| bad(format!("{} runs past the end of the archive", m.name)))?;
-        let out = match m.method {
-            0 => raw.to_vec(),
-            8 => {
-                // Ask for one byte more than declared, so a lying size is caught.
-                let cap = usize::try_from(m.size).unwrap_or(limit).saturating_add(1);
-                miniz_oxide::inflate::decompress_to_vec_with_limit(raw, cap.min(limit))
-                    .map_err(|e| bad(format!("{} cannot be inflated: {e}", m.name)))?
-            }
-            other => {
-                return Err(EngineError::Unsupported(format!(
-                    "{} uses compression method {other}",
-                    m.name
-                )))
-            }
-        };
-        if out.len() as u64 != m.size {
-            return Err(bad(format!(
-                "{} inflated to {} bytes instead of {}",
-                m.name,
-                out.len(),
-                m.size
-            )));
-        }
-        if crc32(&out) != m.crc {
-            return Err(bad(format!("{} fails its CRC-32 check", m.name)));
-        }
-        Ok(out)
-    }
-}
-
-/// Lists a ZIP archive. `data` holds the archive bytes from offset `base` to its end
-/// (`base == 0` for the whole archive; a larger file can be listed from its tail).
-pub fn list_zip(data: &[u8], base: u64) -> Result<ArchivePreview> {
-    if data.len() > MAX_INPUT {
-        return Err(bad("archive buffer over the preview limit"));
-    }
-    let zip = ZipArchive::parse(data, base, MAX_ENTRIES)?;
-    let entries: Vec<ArchiveEntry> = zip
-        .members
-        .iter()
-        .map(|m| ArchiveEntry {
-            is_dir: m.name.ends_with('/'),
-            path: m.name.clone(),
-            size: m.size,
-            compressed_size: Some(m.compressed),
-            modified: m.modified,
-            encrypted: m.flags & 1 != 0,
-        })
-        .collect();
-    Ok(ArchivePreview {
-        format: ArchiveFormat::Zip,
+fn preview(
+    format: ArchiveFormat,
+    entries: Vec<ArchiveEntry>,
+    total_entries: u64,
+    truncated: bool,
+    warnings: Vec<String>,
+) -> ArchivePreview {
+    ArchivePreview {
+        format,
         total_size: entries
             .iter()
             .map(|e| e.size)
             .fold(0u64, u64::saturating_add),
-        total_entries: zip.declared,
-        truncated: zip.truncated || (zip.declared as usize) > entries.len(),
+        total_entries,
+        truncated: truncated || total_entries > entries.len() as u64,
         entries,
-        warnings: zip.warnings,
-    })
+        warnings,
+    }
+}
+
+fn zip_entry(m: &ZipMember) -> ArchiveEntry {
+    ArchiveEntry {
+        path: clean_name(&m.name),
+        size: m.uncompressed_size,
+        compressed_size: Some(m.compressed_size),
+        is_dir: m.is_dir(),
+        modified: ms(m.modified),
+        encrypted: m.is_encrypted(),
+    }
+}
+
+/// Maps a carver listing onto the engine's, dropping GNU pseudo-entries.
+fn from_summary(format: ArchiveFormat, s: ArchiveSummary) -> ArchivePreview {
+    let listed = s.entries.len();
+    let entries: Vec<ArchiveEntry> = s
+        .entries
+        .into_iter()
+        .filter(|e| e.name != GNU_LONGLINK)
+        .map(|e| {
+            let path = clean_name(&e.name);
+            let is_dir = e.is_dir || path.ends_with('/');
+            let tar = matches!(format, ArchiveFormat::Tar | ArchiveFormat::TarGz);
+            ArchiveEntry {
+                size: if is_dir { 0 } else { e.uncompressed_size },
+                compressed_size: (!tar).then_some(e.compressed_size),
+                is_dir,
+                modified: ms(e.modified),
+                encrypted: e.encrypted,
+                path,
+            }
+        })
+        .collect();
+    let dropped = (listed - entries.len()) as u64;
+    preview(
+        format,
+        entries,
+        s.total_entries.saturating_sub(dropped),
+        s.truncated,
+        s.warnings,
+    )
+}
+
+// ---------------------------------------------------------------------- ZIP
+
+/// Lists a ZIP archive. `data` holds the archive bytes from offset `base` to its end
+/// (`base == 0` for the whole archive; a larger file can be listed from its tail).
+///
+/// A whole archive without an end-of-central-directory record (a carved or cut-short
+/// file) is listed from its local file headers and marked truncated.
+pub fn list_zip(data: &[u8], base: u64) -> Result<ArchivePreview> {
+    if data.len() > MAX_INPUT {
+        return Err(bad("archive buffer over the preview limit"));
+    }
+    match ZipArchive::parse(data, base, MAX_ENTRIES) {
+        Ok(zip) => Ok(preview(
+            ArchiveFormat::Zip,
+            zip.members.iter().map(zip_entry).collect(),
+            zip.declared,
+            zip.truncated,
+            zip.warnings,
+        )),
+        Err(ZipError::Truncated(why)) if base == 0 => {
+            let s = archive_peek::peek_archive(&data, MAX_ENTRIES)
+                .ok()
+                .filter(|s| {
+                    !matches!(
+                        s.kind,
+                        ArchiveKind::Tar | ArchiveKind::TarGz | ArchiveKind::Gzip
+                    )
+                })
+                .ok_or_else(|| bad(why))?;
+            let mut p = from_summary(ArchiveFormat::Zip, s);
+            p.truncated = true;
+            p.warnings
+                .push("the central directory is missing: listed from local file headers".into());
+            Ok(p)
+        }
+        Err(e) => Err(zip_error(e)),
+    }
 }
 
 // ---------------------------------------------------------------------- TAR
-
-/// Parses an octal (or GNU base-256) numeric tar field.
-fn tar_number(field: &[u8]) -> Option<u64> {
-    let first = *field.first()?;
-    if first & 0x80 != 0 {
-        // Base-256: big-endian two's complement in the remaining bytes.
-        let mut v = 0u64;
-        for &b in field.get(1..)? {
-            v = v.checked_mul(256)?.checked_add(u64::from(b))?;
-        }
-        return Some(v);
-    }
-    let s = field
-        .iter()
-        .skip_while(|&&b| b == b' ')
-        .take_while(|&&b| (b'0'..=b'7').contains(&b))
-        .try_fold(0u64, |acc, &b| {
-            acc.checked_mul(8)?.checked_add(u64::from(b - b'0'))
-        })?;
-    Some(s)
-}
-
-fn tar_str(field: &[u8]) -> &[u8] {
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    field.get(..end).unwrap_or_default()
-}
-
-fn tar_checksum_ok(h: &[u8]) -> bool {
-    let Some(stored) = h.get(148..156).and_then(tar_number) else {
-        return false;
-    };
-    let sum: u64 = h
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| {
-            if (148..156).contains(&i) {
-                u64::from(b' ')
-            } else {
-                u64::from(b)
-            }
-        })
-        .sum();
-    // Some old writers summed signed bytes.
-    let signed: i64 = h
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| {
-            if (148..156).contains(&i) {
-                i64::from(b' ')
-            } else {
-                i64::from(b as i8)
-            }
-        })
-        .sum();
-    stored == sum || i64::try_from(stored).ok() == Some(signed)
-}
-
-/// Parses pax extended-header records (`"<len> key=value\n"`).
-fn pax_records(data: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let mut out = Vec::new();
-    let mut rest = data;
-    while !rest.is_empty() {
-        let Some(sp) = rest.iter().position(|&b| b == b' ') else {
-            break;
-        };
-        let Some(len) = std::str::from_utf8(rest.get(..sp).unwrap_or_default())
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-        else {
-            break;
-        };
-        if len <= sp + 1 || len > rest.len() {
-            break;
-        }
-        let rec = rest.get(sp + 1..len).unwrap_or_default();
-        let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
-        if let Some(eq) = rec.iter().position(|&b| b == b'=') {
-            let key = String::from_utf8_lossy(rec.get(..eq).unwrap_or_default()).into_owned();
-            out.push((key, rec.get(eq + 1..).unwrap_or_default().to_vec()));
-        }
-        rest = rest.get(len..).unwrap_or_default();
-    }
-    out
-}
 
 /// `true` when `data` starts with a tar header (ustar magic or a valid checksum).
 pub fn looks_like_tar(data: &[u8]) -> bool {
     let Some(h) = data.get(..512) else {
         return false;
     };
-    let magic = h.get(257..262) == Some(b"ustar".as_slice());
-    magic || (h.iter().any(|&b| b != 0) && tar_checksum_ok(h))
+    h.get(257..262) == Some(b"ustar".as_slice())
+        || archive_peek::peek_archive(&h, 1).is_ok_and(|s| s.kind == ArchiveKind::Tar)
+}
+
+/// Where a TAR walk over `data` stopped short of its end-of-archive marker, if it
+/// did: the carver ends a listing quietly at a damaged header or the end of the data.
+fn tar_stop(data: &[u8], s: &ArchiveSummary) -> Option<u64> {
+    if s.truncated {
+        return None; // the entry limit, already reported
+    }
+    let last = s.entries.last()?;
+    let next = last
+        .uncompressed_size
+        .div_ceil(512)
+        .checked_mul(512)
+        .and_then(|n| n.checked_add(last.header_offset)?.checked_add(512))
+        .unwrap_or(u64::MAX);
+    let len = data.len() as u64;
+    if next == len {
+        return None;
+    }
+    let block = usize::try_from(next)
+        .ok()
+        .and_then(|n| data.get(n..n.checked_add(512)?));
+    match block {
+        Some(b) if b.iter().all(|&x| x == 0) => None,
+        _ => Some(next.min(len)),
+    }
 }
 
 /// Lists a tar archive held in `data` (the input may be cut short: the listing then
 /// stops at the last complete header and is marked truncated).
 pub fn list_tar(data: &[u8]) -> Result<ArchivePreview> {
-    list_tar_as(data, ArchiveFormat::Tar)
-}
-
-fn list_tar_as(data: &[u8], format: ArchiveFormat) -> Result<ArchivePreview> {
     if !looks_like_tar(data) {
         return Err(bad("not a tar archive"));
     }
-    let mut entries = Vec::new();
-    let mut warnings = Vec::new();
-    let mut truncated = false;
-    let mut total = 0u64;
-    let mut pos = 0usize;
-    let mut long_name: Option<String> = None;
-    let mut pax_path: Option<String> = None;
-    let mut pax_size: Option<u64> = None;
-    let mut pax_mtime: Option<i64> = None;
-    // Every iteration advances `pos` by at least one block: the walk terminates.
-    loop {
-        let Some(h) = data.get(pos..pos + 512) else {
-            if pos < data.len() {
-                truncated = true;
-            }
-            break;
-        };
-        if h.iter().all(|&b| b == 0) {
-            break; // end-of-archive marker
-        }
-        if !tar_checksum_ok(h) {
-            warnings.push(format!("corrupt tar header at byte {pos}"));
-            truncated = true;
-            break;
-        }
-        let typeflag = *h.get(156).unwrap_or(&b'0');
-        let header_size = h.get(124..136).and_then(tar_number).unwrap_or(0);
-        let size = match typeflag {
-            b'0' | 0 | b'7' => pax_size.unwrap_or(header_size),
-            _ => header_size,
-        };
-        let data_start = pos + 512;
-        let blocks = size.div_ceil(512);
-        let next = usize::try_from(blocks.saturating_mul(512))
-            .ok()
-            .and_then(|b| data_start.checked_add(b));
-        match typeflag {
-            b'L' | b'x' | b'g' | b'K' => {
-                let body = usize::try_from(size)
-                    .ok()
-                    .and_then(|s| data.get(data_start..data_start.checked_add(s)?));
-                let Some(body) = body.filter(|_| size <= 1 << 20) else {
-                    warnings.push("an extended tar header is cut short or too large".into());
-                    truncated = true;
-                    break;
-                };
-                match typeflag {
-                    b'L' => long_name = Some(clean_name(tar_str(body))),
-                    b'x' => {
-                        for (k, v) in pax_records(body) {
-                            match k.as_str() {
-                                "path" => pax_path = Some(clean_name(&v)),
-                                "size" => {
-                                    pax_size =
-                                        std::str::from_utf8(&v).ok().and_then(|s| s.parse().ok())
-                                }
-                                "mtime" => {
-                                    pax_mtime = std::str::from_utf8(&v)
-                                        .ok()
-                                        .and_then(|s| s.split('.').next())
-                                        .and_then(|s| s.parse::<i64>().ok())
-                                        .map(|s| s.saturating_mul(1000))
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {
-                total += 1;
-                let name = tar_str(h.get(0..100).unwrap_or_default());
-                let prefix = tar_str(h.get(345..500).unwrap_or_default());
-                let is_ustar = h.get(257..262) == Some(b"ustar".as_slice());
-                let header_path = if is_ustar && !prefix.is_empty() {
-                    let mut p = clean_name(prefix);
-                    p.push('/');
-                    p.push_str(&clean_name(name));
-                    p
-                } else {
-                    clean_name(name)
-                };
-                let path = pax_path.take().or(long_name.take()).unwrap_or(header_path);
-                let modified = pax_mtime.take().or_else(|| {
-                    h.get(136..148)
-                        .and_then(tar_number)
-                        .and_then(|s| i64::try_from(s).ok())
-                        .map(|s| s.saturating_mul(1000))
-                });
-                pax_size = None;
-                if entries.len() < MAX_ENTRIES {
-                    let is_dir = typeflag == b'5' || path.ends_with('/');
-                    entries.push(ArchiveEntry {
-                        is_dir,
-                        size: if is_dir { 0 } else { size },
-                        compressed_size: None,
-                        modified,
-                        encrypted: false,
-                        path,
-                    });
-                } else {
-                    truncated = true;
-                    break;
-                }
-            }
-        }
-        match next {
-            Some(n) if n <= data.len() => pos = n,
-            _ => {
-                // The member's data runs past what was read.
-                truncated = true;
-                break;
-            }
-        }
+    let s = archive_peek::peek_archive(&data, MAX_ENTRIES).map_err(peek_error)?;
+    if s.kind != ArchiveKind::Tar {
+        return Err(bad("not a tar archive"));
     }
-    Ok(ArchivePreview {
-        format,
-        total_size: entries
-            .iter()
-            .map(|e| e.size)
-            .fold(0u64, u64::saturating_add),
-        total_entries: total,
-        truncated,
-        entries,
-        warnings,
-    })
+    let stop = tar_stop(data, &s);
+    let mut p = from_summary(ArchiveFormat::Tar, s);
+    if let Some(at) = stop {
+        p.truncated = true;
+        p.warnings.push(format!(
+            "the tar listing stops at byte {at}: the archive is damaged or cut short"
+        ));
+    }
+    Ok(p)
 }
 
 // ---------------------------------------------------------------------- gzip
-
-/// A decoded gzip member.
-#[derive(Debug)]
-struct Gunzipped {
-    data: Vec<u8>,
-    name: Option<String>,
-    mtime: Option<i64>,
-    /// The body was cut at [`MAX_INFLATED`] (or the input ended early).
-    truncated: bool,
-    warning: Option<String>,
-}
-
-fn gunzip(data: &[u8]) -> Result<Gunzipped> {
-    if data.get(..3) != Some([0x1f, 0x8b, 8].as_slice()) {
-        return Err(bad("not a gzip stream"));
-    }
-    let flags = *data.get(3).unwrap_or(&0);
-    let mtime = u32_at(data, 4)
-        .filter(|&t| t != 0)
-        .map(|t| i64::from(t) * 1000);
-    let mut pos = 10usize;
-    if flags & 0x04 != 0 {
-        let xlen = usize::from(u16_at(data, pos).ok_or_else(|| bad("gzip header cut short"))?);
-        pos += 2 + xlen;
-    }
-    let mut name = None;
-    if flags & 0x08 != 0 {
-        let rest = data
-            .get(pos..)
-            .ok_or_else(|| bad("gzip header cut short"))?;
-        let end = rest
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or_else(|| bad("gzip file name is not terminated"))?;
-        name = Some(clean_name(rest.get(..end).unwrap_or_default()));
-        pos += end + 1;
-    }
-    if flags & 0x10 != 0 {
-        let rest = data
-            .get(pos..)
-            .ok_or_else(|| bad("gzip header cut short"))?;
-        let end = rest
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or_else(|| bad("gzip comment is not terminated"))?;
-        pos += end + 1;
-    }
-    if flags & 0x02 != 0 {
-        pos += 2;
-    }
-    let body = data
-        .get(pos..)
-        .ok_or_else(|| bad("gzip header cut short"))?;
-    match miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_INFLATED) {
-        Ok(out) => Ok(Gunzipped {
-            data: out,
-            name,
-            mtime,
-            truncated: false,
-            warning: None,
-        }),
-        Err(e) => {
-            // Keep what was inflated: a cut-short or oversized stream still lists.
-            let limit = matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput);
-            if e.output.is_empty() {
-                return Err(bad(format!("the gzip stream cannot be inflated: {e}")));
-            }
-            let warning = if limit {
-                format!("only the first {MAX_INFLATED} decompressed bytes were read")
-            } else {
-                format!("the gzip stream is damaged or cut short ({e})")
-            };
-            Ok(Gunzipped {
-                data: e.output,
-                name,
-                mtime,
-                truncated: true,
-                warning: Some(warning),
-            })
-        }
-    }
-}
 
 /// Lists a gzip file: the tar inside a `.tar.gz` / `.tgz`, or the single compressed
 /// file otherwise. `name` is the archive's own file name (used for a plain `.gz`).
@@ -776,52 +288,30 @@ pub fn list_gzip(data: &[u8], name: &str) -> Result<ArchivePreview> {
     if data.len() > MAX_INPUT {
         return Err(bad("archive buffer over the preview limit"));
     }
-    let gz = gunzip(data)?;
-    if looks_like_tar(&gz.data) {
-        let mut p = list_tar_as(&gz.data, ArchiveFormat::TarGz)?;
-        p.truncated |= gz.truncated;
-        p.warnings.extend(gz.warning);
-        return Ok(p);
+    if data.get(..3) != Some([0x1f, 0x8b, 8].as_slice()) {
+        return Err(bad("not a gzip stream"));
     }
-    let inner = gz.name.clone().unwrap_or_else(|| {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".gz") {
-            name.get(..name.len() - 3).unwrap_or(name).to_string()
-        } else {
-            format!("{name}.out")
-        }
-    });
-    // ISIZE is the size modulo 2^32; trust the inflated length when complete.
-    let size = if gz.truncated {
-        data.len()
-            .checked_sub(4)
-            .and_then(|o| u32_at(data, o))
-            .map(u64::from)
-            .unwrap_or(gz.data.len() as u64)
-            .max(gz.data.len() as u64)
-    } else {
-        gz.data.len() as u64
+    let s = archive_peek::peek_archive_named(&data, MAX_ENTRIES, name).map_err(peek_error)?;
+    let format = match s.kind {
+        ArchiveKind::TarGz => ArchiveFormat::TarGz,
+        ArchiveKind::Gzip => ArchiveFormat::Gzip,
+        _ => return Err(bad("not a gzip stream")),
     };
-    Ok(ArchivePreview {
-        format: ArchiveFormat::Gzip,
-        entries: vec![ArchiveEntry {
-            path: inner,
-            size,
-            compressed_size: Some(data.len() as u64),
-            is_dir: false,
-            modified: gz.mtime,
-            encrypted: false,
-        }],
-        total_entries: 1,
-        total_size: size,
-        truncated: gz.truncated,
-        warnings: gz.warning.into_iter().collect(),
-    })
+    let mut p = from_summary(format, s);
+    if format == ArchiveFormat::Gzip {
+        // The stored size of a plain `.gz` is the file itself.
+        for e in &mut p.entries {
+            e.compressed_size = Some(data.len() as u64);
+        }
+    }
+    Ok(p)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::expect_used)]
 pub(crate) mod tests {
+    use bib_io::checksum::crc32_ieee as crc32;
+
     use super::*;
 
     /// Builds a ZIP archive: `(name, content, deflate?)`.
@@ -839,32 +329,25 @@ pub(crate) mod tests {
             // 2024-05-17 13:45:30 in DOS format.
             let date: u16 = ((2024 - 1980) << 9) | (5 << 5) | 17;
             let time: u16 = (13 << 11) | (45 << 5) | 15;
-            let mut lfh = Vec::new();
-            lfh.extend(LFH_SIG.to_le_bytes());
-            lfh.extend(20u16.to_le_bytes());
-            lfh.extend(0x0800u16.to_le_bytes());
-            lfh.extend(method.to_le_bytes());
-            lfh.extend(time.to_le_bytes());
-            lfh.extend(date.to_le_bytes());
-            lfh.extend(crc.to_le_bytes());
-            lfh.extend((body.len() as u32).to_le_bytes());
-            lfh.extend((content.len() as u32).to_le_bytes());
-            lfh.extend((name.len() as u16).to_le_bytes());
-            lfh.extend(0u16.to_le_bytes());
-            lfh.extend(name.as_bytes());
-            out.extend(&lfh);
+            let mut fixed = Vec::new();
+            fixed.extend(0x0800u16.to_le_bytes());
+            fixed.extend(method.to_le_bytes());
+            fixed.extend(time.to_le_bytes());
+            fixed.extend(date.to_le_bytes());
+            fixed.extend(crc.to_le_bytes());
+            fixed.extend((body.len() as u32).to_le_bytes());
+            fixed.extend((content.len() as u32).to_le_bytes());
+            fixed.extend((name.len() as u16).to_le_bytes());
+            out.extend(b"PK\x03\x04");
+            out.extend(20u16.to_le_bytes());
+            out.extend(&fixed);
+            out.extend(0u16.to_le_bytes());
+            out.extend(name.as_bytes());
             out.extend(&body);
-            cd.extend(CDH_SIG.to_le_bytes());
+            cd.extend(b"PK\x01\x02");
             cd.extend(20u16.to_le_bytes());
             cd.extend(20u16.to_le_bytes());
-            cd.extend(0x0800u16.to_le_bytes());
-            cd.extend(method.to_le_bytes());
-            cd.extend(time.to_le_bytes());
-            cd.extend(date.to_le_bytes());
-            cd.extend(crc.to_le_bytes());
-            cd.extend((body.len() as u32).to_le_bytes());
-            cd.extend((content.len() as u32).to_le_bytes());
-            cd.extend((name.len() as u16).to_le_bytes());
+            cd.extend(&fixed);
             cd.extend([0u8; 8]);
             cd.extend(0u32.to_le_bytes());
             cd.extend(off.to_le_bytes());
@@ -872,7 +355,7 @@ pub(crate) mod tests {
         }
         let cd_off = out.len() as u32;
         out.extend(&cd);
-        out.extend(EOCD_SIG.to_le_bytes());
+        out.extend(b"PK\x05\x06");
         out.extend([0u8; 4]);
         out.extend((files.len() as u16).to_le_bytes());
         out.extend((files.len() as u16).to_le_bytes());
@@ -926,19 +409,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn crc32_matches_the_reference_vector() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(crc32(b""), 0);
-    }
-
-    #[test]
-    fn dos_dates_convert() {
-        // 1980-01-01 00:00:00
-        assert_eq!(dos_time_ms((1 << 5) | 1, 0), Some(315_532_800_000));
-        assert_eq!(dos_time_ms(0, 0), None);
-    }
-
-    #[test]
     fn zip_listing_reads_the_central_directory() {
         let z = zip(&[
             ("docs/", b"", false),
@@ -978,6 +448,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn zip_without_an_end_record_lists_local_headers() {
+        let z = zip(&[("a.txt", b"aaaa", false), ("b.txt", b"bbbb", false)]);
+        let cut = &z[..z.len() - 22];
+        let p = list_zip(cut, 0).unwrap();
+        assert!(p.truncated);
+        assert_eq!(p.entries.len(), 2);
+        assert_eq!(p.entries[1].path, "b.txt");
+        assert!(p.warnings.iter().any(|w| w.contains("local file headers")));
+        // From a tail, no local headers are in reach: an error.
+        assert!(list_zip(&cut[10..], 10).is_err());
+    }
+
+    #[test]
     fn zip_entry_limit_and_bomb_guard() {
         let names: Vec<String> = (0..1100).map(|i| format!("f{i}.txt")).collect();
         let files: Vec<(&str, &[u8], bool)> = names
@@ -1000,6 +483,16 @@ pub(crate) mod tests {
         let a = ZipArchive::parse(&z, 0, 10).unwrap();
         let err = a.read(&a.members[0], 1 << 20).unwrap_err().to_string();
         assert!(err.contains("bomb.bin"), "{err}");
+    }
+
+    #[test]
+    fn names_are_cleaned_of_control_characters() {
+        let z = zip(&[("evil\x1b[31m\u{7}.txt", b"x", false)]);
+        let p = list_zip(&z, 0).unwrap();
+        assert_eq!(p.entries[0].path, "evil\u{FFFD}[31m\u{FFFD}.txt");
+        let long = "n".repeat(5000);
+        assert_eq!(clean_name(&long).len(), MAX_PATH);
+        assert_eq!(clean_name(&"é".repeat(3000)).len(), MAX_PATH);
     }
 
     #[test]
@@ -1051,9 +544,10 @@ pub(crate) mod tests {
         assert_eq!(p.entries.len(), 3);
         assert!(p.entries[0].is_dir);
         assert_eq!(p.entries[1].size, 700);
+        assert_eq!(p.entries[1].compressed_size, None);
         assert_eq!(p.entries[2].path, "notes.txt");
         assert_eq!(p.entries[2].modified, Some(1_700_000_000_000));
-        assert!(!p.truncated);
+        assert!(!p.truncated && p.warnings.is_empty());
 
         let gz = gzip(&t, Some("bundle.tar"));
         let p = list_gzip(&gz, "bundle.tgz").unwrap();
@@ -1064,12 +558,20 @@ pub(crate) mod tests {
         let p = list_tar(&t[..1200]).unwrap();
         assert!(p.truncated);
         assert_eq!(p.entries.len(), 2);
+        // A tar without an end marker that ends on a member boundary is complete.
+        let p = list_tar(&t[..t.len() - 1024]).unwrap();
+        assert!(!p.truncated);
 
         // A plain .gz lists its single member.
-        let p = list_gzip(&gzip(b"plain text", None), "log.txt.gz").unwrap();
+        let g = gzip(b"plain text", None);
+        let p = list_gzip(&g, "log.txt.gz").unwrap();
         assert_eq!(p.format, ArchiveFormat::Gzip);
         assert_eq!(p.entries[0].path, "log.txt");
         assert_eq!(p.entries[0].size, 10);
+        assert_eq!(p.entries[0].compressed_size, Some(g.len() as u64));
+        assert_eq!(p.entries[0].modified, Some(1_700_000_000_000));
+        assert!(list_gzip(&t, "x.gz").is_err());
+        assert!(list_tar(&g).is_err());
     }
 
     #[test]
@@ -1090,16 +592,34 @@ pub(crate) mod tests {
         let p = list_tar(&l).unwrap();
         assert_eq!(p.entries.len(), 1);
         assert_eq!(p.entries[0].path, long);
+
+        // A GNU long link name ('K') is metadata, not an entry.
+        l[156] = b'K';
+        l[148..156].fill(b' ');
+        let sum: u32 = l[..512].iter().map(|&b| u32::from(b)).sum();
+        l[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let p = list_tar(&l).unwrap();
+        assert_eq!(p.entries.len(), 1);
+        assert_eq!(p.total_entries, 1);
+        assert_eq!(p.entries[0].path, "short");
+
+        // A damaged second header stops the listing with a warning.
+        let mut t = tar(&[("a.txt", b"abc"), ("b.txt", b"def")]);
+        t[1024] ^= 0x55;
+        let p = list_tar(&t).unwrap();
+        assert_eq!(p.entries.len(), 1);
+        assert!(p.truncated && !p.warnings.is_empty());
     }
 
     #[test]
     fn gzip_bomb_is_bounded() {
-        // 80 MiB of zeros compresses to ~80 KiB; only MAX_INFLATED bytes are inflated.
+        // 80 MiB of zeros compresses to ~80 KiB; the carver inflates at most 32 MiB.
         let zeros = vec![0u8; 80 << 20];
         let gz = gzip(&zeros, None);
         assert!(gz.len() < MAX_INPUT);
         let p = list_gzip(&gz, "zeros.gz").unwrap();
         assert!(p.truncated);
         assert!(!p.warnings.is_empty());
+        assert!(p.entries[0].size >= 32 << 20);
     }
 }

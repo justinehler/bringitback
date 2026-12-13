@@ -1,7 +1,8 @@
 //! Text previews of Office Open XML documents (`.docx`, `.xlsx`, `.pptx`), pure Rust.
 //!
-//! The package is read through the bounded ZIP reader of [`super::archive`] and its
-//! parts with a tiny XML tag/text scanner: no DTDs, no external entities and no entity
+//! The package is read through the bounded, CRC-checked ZIP reader of
+//! [`bib_carver::archive_peek::ZipArchive`] (at most [`MAX_INFLATED`] bytes inflated
+//! per document, failed parts included) and its parts with a tiny XML tag/text scanner: no DTDs, no external entities and no entity
 //! expansion beyond the five predefined entities and character references, so a
 //! hostile document cannot expand or reach outside the package. Output is bounded:
 //! at most [`MAX_TEXT`] bytes of text, [`MAX_ROWS`] × [`MAX_COLS`] cells per sheet,
@@ -11,7 +12,9 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::archive::{ZipArchive, MAX_INPUT};
+use bib_carver::archive_peek::{ZipArchive, ZipError};
+
+use super::archive::{zip_error, MAX_INFLATED, MAX_INPUT};
 use crate::error::{EngineError, Result};
 
 /// Most text extracted from one document (256 KiB).
@@ -26,8 +29,6 @@ pub const MAX_SHEETS: usize = 16;
 pub const MAX_SLIDES: usize = 200;
 /// Largest XML part inflated (16 MiB).
 const MAX_PART: usize = 16 << 20;
-/// Most bytes inflated from one document, all parts together (64 MiB).
-const MAX_INFLATED: usize = 64 << 20;
 /// Most members read from the package directory.
 const MAX_MEMBERS: usize = 10_000;
 /// Most shared strings kept.
@@ -339,7 +340,7 @@ impl<'a> Package<'a> {
         if data.len() > MAX_INPUT {
             return Err(bad("document over the 16 MiB preview limit"));
         }
-        let zip = ZipArchive::parse(data, 0, MAX_MEMBERS)?;
+        let zip = ZipArchive::parse(data, 0, MAX_MEMBERS).map_err(zip_error)?;
         let warnings = zip.warnings.clone();
         Ok(Self {
             zip,
@@ -367,12 +368,21 @@ impl<'a> Package<'a> {
             }
             return None;
         }
-        match self.zip.read(&m, MAX_PART.min(budget)) {
+        let limit = MAX_PART.min(budget);
+        match self.zip.read(&m, limit) {
             Ok(bytes) => {
                 self.inflated = self.inflated.saturating_add(bytes.len());
                 Some(decode_text(&bytes))
             }
             Err(e) => {
+                // A part that fails after inflating (a lying size, a bad CRC) still
+                // spends what it may have inflated, so repeated references to a broken
+                // part cannot multiply the work.
+                if matches!(e, ZipError::Corrupt(_)) {
+                    let spent = usize::try_from(m.uncompressed_size)
+                        .map_or(limit, |n| n.saturating_add(1).min(limit));
+                    self.inflated = self.inflated.saturating_add(spent);
+                }
                 self.warnings.push(e.to_string());
                 None
             }
@@ -1116,5 +1126,36 @@ pub(crate) mod tests {
         let data_at = pos + "word/document.xml".len();
         d[data_at + 2] ^= 0x55;
         assert!(extract_office(&d).is_err());
+    }
+    #[test]
+    fn a_part_failing_its_crc_is_not_inflated_past_the_budget() {
+        let content = vec![b'a'; 3 << 20];
+        let mut z = zip(&[("ppt/slides/slide1.xml", &content, true)]);
+        // Break the CRC in the local and the central header.
+        let crc = bib_io::checksum::crc32_ieee(&content).to_le_bytes();
+        let at: Vec<usize> = z
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == crc)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 2);
+        for i in at {
+            z[i] ^= 0xFF;
+        }
+        let mut pkg = Package::open(&z).unwrap();
+        for _ in 0..200 {
+            assert!(pkg.part("ppt/slides/slide1.xml").is_none());
+            assert!(pkg.inflated <= MAX_INFLATED);
+        }
+        // Only the reads that fit the remaining budget inflated anything; the rest
+        // were refused up front.
+        let inflations = pkg.warnings.iter().filter(|w| w.contains("CRC")).count();
+        assert!(inflations > 0);
+        assert!(
+            inflations <= MAX_INFLATED / content.len(),
+            "{inflations} inflations"
+        );
+        assert_eq!(pkg.warnings.len(), 200);
     }
 }
