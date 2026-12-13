@@ -2094,9 +2094,9 @@ fn prop_ldm_and_apple_raid_mirror_staleness() {
                 c.members as u64,
                 sectors,
             ));
-            for i in 0..c.members {
+            for (i, &state) in c.stale_states.iter().enumerate().take(c.members) {
                 let comp_id = 20 + i as u64;
-                recs.push(ldm_comp_rec(comp_id, 10, 2, 1, 0, 0, c.stale_states[i]));
+                recs.push(ldm_comp_rec(comp_id, 10, 2, 1, 0, 0, state));
                 recs.push(ldm_part_rec(
                     40 + i as u64,
                     0,

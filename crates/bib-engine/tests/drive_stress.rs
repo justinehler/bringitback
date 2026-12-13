@@ -2155,7 +2155,11 @@ fn stress_cross_fs_hdd_physics() {
             MemoryBlockDevice::with_block_size(img, 4096),
             DriveProfile::hdd_7200_usb3(),
         ));
-        let fs = FatDriver::new().open(sim.clone()).unwrap();
+        let cached: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::with_capacity(
+            sim.clone(),
+            bib_io::DEFAULT_CACHE_BYTES,
+        ));
+        let fs = FatDriver::new().open(cached).unwrap();
         sim.reset();
         let t0 = Instant::now();
         let mut entries = Vec::new();
@@ -2229,7 +2233,11 @@ fn stress_cross_fs_hdd_physics() {
             MemoryBlockDevice::with_block_size(img, 4096),
             DriveProfile::hdd_7200_usb3(),
         ));
-        let fs = FatDriver::new().open(sim.clone()).unwrap();
+        let cached: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::with_capacity(
+            sim.clone(),
+            bib_io::DEFAULT_CACHE_BYTES,
+        ));
+        let fs = FatDriver::new().open(cached).unwrap();
         sim.reset();
         let t0 = Instant::now();
         let mut entries = Vec::new();
@@ -2269,7 +2277,11 @@ fn stress_cross_fs_hdd_physics() {
             MemoryBlockDevice::with_block_size(fix.image, 4096),
             DriveProfile::hdd_7200_usb3(),
         ));
-        let fs = ExtDriver::new().open(sim.clone()).unwrap();
+        let cached: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::with_capacity(
+            sim.clone(),
+            bib_io::DEFAULT_CACHE_BYTES,
+        ));
+        let fs = ExtDriver::new().open(cached).unwrap();
         sim.reset();
         let t0 = Instant::now();
         let mut entries = Vec::new();
@@ -2351,7 +2363,11 @@ fn stress_cross_fs_hdd_physics() {
             MemoryBlockDevice::with_block_size(img, 4096),
             DriveProfile::hdd_7200_usb3(),
         ));
-        let fs = HfsPlusDriver::new().open(sim.clone()).unwrap();
+        let cached: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::with_capacity(
+            sim.clone(),
+            bib_io::DEFAULT_CACHE_BYTES,
+        ));
+        let fs = HfsPlusDriver::new().open(cached).unwrap();
         sim.reset();
         let t0 = Instant::now();
         let mut entries = Vec::new();
@@ -2422,7 +2438,11 @@ fn stress_cross_fs_hdd_physics() {
             MemoryBlockDevice::with_block_size(img, 4096),
             DriveProfile::hdd_7200_usb3(),
         ));
-        let fs = BtrfsDriver::new().open(sim.clone()).unwrap();
+        let cached: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::with_capacity(
+            sim.clone(),
+            bib_io::DEFAULT_CACHE_BYTES,
+        ));
+        let fs = BtrfsDriver::new().open(cached).unwrap();
         sim.reset();
         let t0 = Instant::now();
         let mut entries = Vec::new();
@@ -2477,7 +2497,11 @@ fn stress_cross_fs_hdd_physics() {
             MemoryBlockDevice::with_block_size(img, 4096),
             DriveProfile::hdd_7200_usb3(),
         ));
-        let fs = XfsDriver::new().open(sim.clone()).unwrap();
+        let cached: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::with_capacity(
+            sim.clone(),
+            bib_io::DEFAULT_CACHE_BYTES,
+        ));
+        let fs = XfsDriver::new().open(cached).unwrap();
         sim.reset();
         let t0 = Instant::now();
         let mut entries = Vec::new();
@@ -2515,7 +2539,11 @@ fn stress_cross_fs_hdd_physics() {
             MemoryBlockDevice::with_block_size(zfix.image, 4096),
             DriveProfile::hdd_7200_usb3(),
         ));
-        let fs = ZfsDriver::new().open(sim.clone()).unwrap();
+        let cached: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::with_capacity(
+            sim.clone(),
+            bib_io::DEFAULT_CACHE_BYTES,
+        ));
+        let fs = ZfsDriver::new().open(cached).unwrap();
         sim.reset();
         let t0 = Instant::now();
         let mut entries = Vec::new();
