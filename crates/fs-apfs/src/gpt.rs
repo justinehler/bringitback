@@ -15,23 +15,6 @@ use crate::error::Result;
 use crate::io::BlockDevice;
 use crate::types::{NxSuperblock, NX_MAGIC};
 
-#[allow(clippy::indexing_slicing)] // const fn; loop index is bounded by the array length
-pub(crate) const fn make_crc_table(poly: u32) -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { poly ^ (c >> 1) } else { c >> 1 };
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-}
-
 /// An `NXSB` container superblock found by a raw signature scan.
 #[derive(Debug, Clone)]
 pub struct SuperblockHit {
@@ -244,12 +227,6 @@ pub fn scan_for_containers(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn crc32c_table_matches_reflected_polynomial() {
-        const T: [u32; 256] = make_crc_table(0xEDB8_8320);
-        assert_eq!(T.get(1).copied(), Some(0x7707_3096));
-    }
 
     #[test]
     fn apfs_guid_bytes_and_display() {

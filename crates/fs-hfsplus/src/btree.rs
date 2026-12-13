@@ -14,6 +14,9 @@ use bib_io::BlockDevice;
 
 use crate::bytes::{be16, be32};
 
+/// Visitor of [`BTree::for_each_node`]: node number and bytes; `Ok(false)` stops.
+pub type NodeVisitor<'a> = dyn FnMut(u32, &[u8]) -> Result<bool, BibFsError> + 'a;
+
 /// Node descriptor size.
 pub const NODE_DESC_SIZE: usize = 14;
 /// Leaf node kind.
@@ -219,6 +222,16 @@ impl HeaderRec {
 /// Replacement node contents keyed by node number (a journal transaction's view).
 pub type Overlay = Arc<HashMap<u32, Arc<[u8]>>>;
 
+/// State of one [`BTree::leaf_nodes`] index traversal.
+struct LeafWalk<'w> {
+    seen: &'w mut HashSet<u32>,
+    out: &'w mut Vec<u32>,
+    /// Forward link of every leaf met.
+    flinks: &'w mut HashMap<u32, u32>,
+    warnings: &'w mut Vec<String>,
+    limit: usize,
+}
+
 /// A B-tree file: its content extents and its header.
 #[derive(Clone)]
 pub struct BTree {
@@ -410,12 +423,23 @@ impl BTree {
 
     /// Leaf node numbers reachable from the root (index traversal) or along the leaf
     /// chain, in key order where possible. Damaged nodes are reported in `warnings`.
+    ///
+    /// Each node is read once: the forward links of leaves met through the index are
+    /// remembered, so the leaf-chain walk only reads leaves the index did not reach.
     pub fn leaf_nodes(&self, warnings: &mut Vec<String>) -> Vec<u32> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        let mut flinks = HashMap::new();
         let limit = self.node_slots() as usize;
         if self.header.root != 0 || self.header.depth > 0 {
-            self.collect_leaves(self.header.root, 0, &mut seen, &mut out, warnings, limit);
+            let mut walk = LeafWalk {
+                seen: &mut seen,
+                out: &mut out,
+                flinks: &mut flinks,
+                warnings,
+                limit,
+            };
+            self.collect_leaves(self.header.root, 0, &mut walk);
         }
         // Follow the leaf chain too: it reaches leaves behind a damaged index node.
         let mut n = self.header.first_leaf;
@@ -423,6 +447,10 @@ impl BTree {
         let mut chain_seen = HashSet::new();
         while n != 0 && steps < limit && chain_seen.insert(n) {
             steps += 1;
+            if let Some(&next) = flinks.get(&n) {
+                n = next;
+                continue;
+            }
             let Ok(bytes) = self.read_node(n) else { break };
             let Ok(node) = Node::parse(&bytes) else { break };
             if node.desc.kind != KIND_LEAF {
@@ -436,15 +464,75 @@ impl BTree {
         out
     }
 
-    fn collect_leaves(
+    /// Calls `f(n, bytes)` for every node `n` in `range` (clipped to the tree file),
+    /// reading the tree file sequentially in large chunks (nodes replaced by the
+    /// overlay are taken from it). Nodes that cannot be read are skipped; a chunk that
+    /// fails to read is retried node by node. Stops early when `f` returns `false`.
+    pub fn for_each_node(
         &self,
-        n: u32,
-        depth: usize,
-        seen: &mut HashSet<u32>,
-        out: &mut Vec<u32>,
-        warnings: &mut Vec<String>,
-        limit: usize,
-    ) {
+        range: std::ops::Range<u32>,
+        f: &mut NodeVisitor<'_>,
+    ) -> Result<(), BibFsError> {
+        const CHUNK_BYTES: usize = 1 << 20;
+        let ns = self.node_size();
+        if ns == 0 {
+            return Ok(());
+        }
+        let end = range.end.min(self.node_slots());
+        let per = (CHUNK_BYTES / ns).max(1) as u32;
+        let mut buf = vec![0u8; per as usize * ns];
+        let mut n = range.start;
+        while n < end {
+            let count = per.min(end - n);
+            let len = count as usize * ns;
+            let chunk = buf.get_mut(..len).unwrap_or_default();
+            let whole = read_from_extents(
+                self.dev.as_ref(),
+                &self.extents,
+                self.size,
+                u64::from(n) * ns as u64,
+                chunk,
+            )
+            .is_ok_and(|got| got == len);
+            for i in 0..count {
+                let id = n + i;
+                let node: Arc<[u8]> = match self.overlay.as_ref().and_then(|o| o.get(&id)) {
+                    Some(b) => Arc::clone(b),
+                    None if whole => {
+                        let off = i as usize * ns;
+                        match chunk.get(off..off + ns) {
+                            Some(b) => {
+                                if !f(id, b)? {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                            None => continue,
+                        }
+                    }
+                    None => match self.read_node(id) {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    },
+                };
+                if !f(id, &node)? {
+                    return Ok(());
+                }
+            }
+            n += count;
+        }
+        Ok(())
+    }
+
+    fn collect_leaves(&self, n: u32, depth: usize, w: &mut LeafWalk<'_>) {
+        let LeafWalk {
+            seen,
+            out,
+            flinks,
+            warnings,
+            limit,
+        } = w;
+        let limit = *limit;
         if depth > MAX_DEPTH || seen.len() > limit || !seen.insert(n) {
             if depth <= MAX_DEPTH && seen.len() <= limit {
                 warnings.push(format!("B-tree node {n} reached twice"));
@@ -466,15 +554,19 @@ impl BTree {
             }
         };
         match node.desc.kind {
-            KIND_LEAF => out.push(n),
+            KIND_LEAF => {
+                out.push(n);
+                flinks.insert(n, node.desc.flink);
+            }
             KIND_INDEX => {
                 for i in 0..node.len() {
                     let Some((_, data)) = node.record(i).and_then(|r| self.split(r, true)) else {
-                        warnings.push(format!("B-tree node {n}: bad index record {i}"));
+                        w.warnings
+                            .push(format!("B-tree node {n}: bad index record {i}"));
                         continue;
                     };
                     if let Some(child) = be32(data, 0) {
-                        self.collect_leaves(child, depth + 1, seen, out, warnings, limit);
+                        self.collect_leaves(child, depth + 1, w);
                     }
                 }
             }

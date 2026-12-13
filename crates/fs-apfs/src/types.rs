@@ -2608,17 +2608,6 @@ impl FsRecord {
 // Directory-entry name hashing
 // ---------------------------------------------------------------------------------------
 
-const CRC32C_TABLE: [u32; 256] = crate::gpt::make_crc_table(0x82F6_3B78);
-
-/// CRC-32C (Castagnoli) without the final inversion, continuing from `crc`.
-fn crc32c_raw(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32C_TABLE.get(idx).copied().unwrap_or(0);
-    }
-    crc
-}
-
 /// Normalizes a file name the way APFS does before hashing or comparing:
 /// canonical decomposition (NFD), plus simple case folding on case-insensitive volumes.
 pub fn normalize_name(name: &str, case_insensitive: bool) -> String {
@@ -2639,7 +2628,7 @@ pub fn normalize_name(name: &str, case_insensitive: bool) -> String {
 pub fn drec_name_hash(name: &str, case_insensitive: bool) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for c in normalize_name(name, case_insensitive).chars() {
-        crc = crc32c_raw(crc, &(c as u32).to_le_bytes());
+        crc = bib_io::checksum::crc32c_update(crc, &(c as u32).to_le_bytes());
     }
     crc & (J_DREC_HASH_MASK >> J_DREC_HASH_SHIFT)
 }
@@ -2651,7 +2640,10 @@ mod tests {
 
     #[test]
     fn crc32c_check_value() {
-        assert_eq!(!crc32c_raw(0xFFFF_FFFF, b"123456789"), 0xE306_9283);
+        assert_eq!(
+            !bib_io::checksum::crc32c_update(0xFFFF_FFFF, b"123456789"),
+            0xE306_9283
+        );
     }
 
     #[test]

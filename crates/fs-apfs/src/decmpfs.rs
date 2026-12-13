@@ -6,10 +6,10 @@
 //! attribute as independently compressed 64 KiB chunks.
 //!
 //! Supported: uncompressed (1, 9, 10), zlib (3, 4), LZVN (7, 8) and LZFSE (11, 12, via
-//! the safe decoder in [`crate::lzfse`]). LZBITMAP (13, 14) is reported as unsupported.
+//! the shared safe decoders in [`bib_io::codec`]). LZBITMAP (13, 14) is reported as unsupported.
 
 use crate::error::{Error, Result};
-use crate::util::{slice, u32_at, u64_at};
+use crate::util::{u32_at, u64_at};
 
 /// `'cmpf'` stored little-endian (bytes `"fpmc"`).
 pub const DECMPFS_MAGIC: u32 = 0x636d_7066;
@@ -131,7 +131,7 @@ pub fn decode_unit(kind: Compression, src: &[u8], expected_len: usize) -> Result
             Some(&b) if b != b'b' && src.len() == expected_len + 1 => {
                 src.get(1..).unwrap_or_default().to_vec()
             }
-            Some(_) => crate::lzfse::decode(src, expected_len)?,
+            Some(_) => lzfse_decode(src, expected_len)?,
             None => Vec::new(),
         },
         Compression::Other(t) => {
@@ -256,72 +256,21 @@ pub fn resource_fork_table_len(
     Ok(len)
 }
 
+/// Maps a shared-codec error (always "damaged data") onto [`Error::Corrupt`].
+fn codec_err(e: std::io::Error) -> Error {
+    Error::corrupt(e.to_string())
+}
+
 /// Decodes an LZVN stream into exactly `expected_len` bytes (or fewer, if the stream
-/// ends early, which the caller treats as corruption).
+/// ends early, which the caller treats as corruption), via [`bib_io::codec::lzvn`].
 pub fn lzvn_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::with_capacity(expected_len);
-    let mut i = 0usize;
-    let mut d_prev = 0usize;
-    let byte = |pos: usize| -> Result<usize> {
-        src.get(pos)
-            .map(|&b| b as usize)
-            .ok_or_else(|| Error::corrupt("LZVN stream truncated"))
-    };
-    loop {
-        let op = byte(i)?;
-        let (lit, mat, dist, oplen) = match op {
-            0x06 => break, // end of stream
-            0x0e | 0x16 => (0, 0, 0, 1),
-            0x1e | 0x26 | 0x2e | 0x36 | 0x3e | 0x70..=0x7f | 0xd0..=0xdf => {
-                return Err(Error::corrupt(format!("undefined LZVN opcode {op:#04x}")))
-            }
-            0xe0 => (byte(i + 1)? + 16, 0, 0, 2),
-            0xe1..=0xef => (op & 0x0f, 0, 0, 1),
-            0xf0 => (0, byte(i + 1)? + 16, d_prev, 2),
-            0xf1..=0xff => (0, op & 0x0f, d_prev, 1),
-            0xa0..=0xbf => {
-                let b1 = byte(i + 1)?;
-                let b2 = byte(i + 2)?;
-                let l = (op >> 3) & 3;
-                let m = (((op & 7) << 2) | (b1 & 3)) + 3;
-                let d = (b2 << 6) | (b1 >> 2);
-                (l, m, d, 3)
-            }
-            _ => {
-                let l = op >> 6;
-                let m = ((op >> 3) & 7) + 3;
-                match op & 7 {
-                    6 => (l, m, d_prev, 1),
-                    7 => (l, m, byte(i + 1)? | (byte(i + 2)? << 8), 3),
-                    _ => (l, m, ((op & 7) << 8) | byte(i + 1)?, 2),
-                }
-            }
-        };
-        i += oplen;
-        if lit > 0 {
-            let lits = slice(src, i, lit, "LZVN literal")?;
-            out.extend_from_slice(lits);
-            i += lit;
-        }
-        if mat > 0 {
-            if dist == 0 || dist > out.len() {
-                return Err(Error::corrupt(format!(
-                    "LZVN match distance {dist} invalid at output {}",
-                    out.len()
-                )));
-            }
-            let start = out.len() - dist;
-            for k in 0..mat {
-                let b = out.get(start + k).copied().unwrap_or(0);
-                out.push(b);
-            }
-            d_prev = dist;
-        }
-        if out.len() > expected_len {
-            return Err(Error::corrupt("LZVN output exceeds expected size"));
-        }
-    }
-    Ok(out)
+    bib_io::codec::lzvn::lzvn_decode(src, expected_len).map_err(codec_err)
+}
+
+/// Decodes a complete LZFSE stream of exactly `expected_len` bytes, via
+/// [`bib_io::codec::lzfse`].
+pub fn lzfse_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+    bib_io::codec::lzfse::decode(src, expected_len).map_err(codec_err)
 }
 
 #[cfg(test)]

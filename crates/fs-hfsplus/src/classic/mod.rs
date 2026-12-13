@@ -907,7 +907,14 @@ impl ClassicVolume {
             return Ok(Arc::clone(b));
         }
         let total = u64::from(self.geo.total_blocks);
-        let mut bm = BlockBitmap::new(self.geo.base, self.geo.block_size, total, false)?;
+        let mut bm = BlockBitmap::new_bounded(
+            self.geo.base,
+            self.geo.block_size,
+            total,
+            false,
+            self.dev.len(),
+        )?;
+        let total = bm.block_count();
         let need = usize::try_from(total.div_ceil(8)).unwrap_or(0);
         let mut buf = vec![0u8; need];
         let start = u64::from(self.located.mdb.vbm_start) * 512;

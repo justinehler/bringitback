@@ -1149,6 +1149,20 @@ impl FileReader {
         }
     }
 
+    /// Approximate memory held by this reader (decoded data and tables), for cache
+    /// budgeting.
+    pub fn cached_bytes(&self) -> usize {
+        match &self.inner {
+            ReaderKind::Plain(r) => r.extents.len() * std::mem::size_of::<FileExtent>(),
+            ReaderKind::Inline(d) => d.len(),
+            ReaderKind::Chunked(c) => {
+                DECMPFS_CHUNK_SIZE as usize
+                    + c.chunks.len() * std::mem::size_of::<(u64, u64)>()
+                    + c.rsrc.extents.len() * std::mem::size_of::<FileExtent>()
+            }
+        }
+    }
+
     /// `true` if the file is transparently compressed.
     pub fn is_compressed(&self) -> bool {
         !matches!(self.inner, ReaderKind::Plain(_))

@@ -14,8 +14,8 @@
 //! - [`btree`], [`omap`]: generic B-tree reader and object map resolver.
 //! - [`container`], [`volume`]: high-level container, checkpoint, snapshot, volume and
 //!   file APIs.
-//! - [`spaceman`], [`decmpfs`], [`lzfse`]: allocation bitmaps (with free queues) and
-//!   transparent compression (zlib, LZVN, LZFSE).
+//! - [`spaceman`], [`decmpfs`]: allocation bitmaps (with free queues) and
+//!   transparent compression (zlib; LZVN and LZFSE via `bib_io::codec`).
 //! - [`crypto`], [`keybag`]: AES-XTS / RFC 3394 / PBKDF2 and the container and volume
 //!   keybags of APFS native encryption.
 //! - [`carve`], [`recover`]: orphaned-metadata carving and deleted-file reconstruction.
@@ -42,7 +42,7 @@ pub mod driver;
 pub mod error;
 pub mod gpt;
 pub mod keybag;
-pub mod lzfse;
+pub mod lru;
 pub use bib_io::device as io;
 pub mod omap;
 pub mod recover;

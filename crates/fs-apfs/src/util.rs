@@ -1,4 +1,5 @@
-//! Bounds-checked little-endian field readers.
+//! Bounds-checked little-endian field readers: [`bib_io::bytes`] readers that turn an
+//! out-of-range field into a contextual [`Error::Truncated`] instead of `0`.
 
 use crate::error::{Error, Result};
 
@@ -26,10 +27,12 @@ pub(crate) fn array<const N: usize>(
     offset: usize,
     context: &'static str,
 ) -> Result<[u8; N]> {
-    let s = slice(buf, offset, N, context)?;
-    let mut out = [0u8; N];
-    out.copy_from_slice(s);
-    Ok(out)
+    bib_io::bytes::array::<N>(buf, offset).ok_or(Error::Truncated {
+        context,
+        offset,
+        len: N,
+        available: buf.len(),
+    })
 }
 
 #[inline]
@@ -63,6 +66,8 @@ pub(crate) fn i64_at(buf: &[u8], offset: usize, context: &'static str) -> Result
 }
 
 /// Decodes a NUL-terminated (or unterminated) UTF-8 name, replacing invalid sequences.
+/// Unlike [`bib_io::bytes::c_string`] this never trims: APFS names may legitimately
+/// begin or end with spaces.
 pub(crate) fn c_string(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(bytes.get(..end).unwrap_or(bytes)).into_owned()

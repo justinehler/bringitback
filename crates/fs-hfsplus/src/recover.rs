@@ -2,8 +2,7 @@
 //! the live B-trees — in leaf-node slack, in freed tree nodes, in journal copies of
 //! nodes and in free allocation blocks.
 
-use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bib_fs::{BibFsError, BlockBitmap, EntrySource};
 use bib_io::BlockDevice;
@@ -77,6 +76,12 @@ pub struct Recovered {
     pub overflow: HashMap<(u32, u8), BTreeMap<u32, Vec<Extent>>>,
     /// `com.apple.decmpfs` values by file id.
     pub decmpfs: HashMap<u32, Vec<u8>>,
+    /// CNIDs whose records (copies, thread, overflow extents or decmpfs value) changed
+    /// since the last [`take_affected`](Self::take_affected).
+    pub dirty: HashSet<u32>,
+    /// Child CNIDs by parent CNID (from item keys and thread records), so a change to a
+    /// folder reaches everything placed under it.
+    pub children: HashMap<u32, HashSet<u32>>,
 }
 
 /// Records found in one buffer.
@@ -93,7 +98,13 @@ pub struct Tally {
 impl Recovered {
     /// Adds a folder / file record, keeping the best copy per location of each item.
     pub fn add(&mut self, f: Found) {
-        let v = self.items.entry((f.cnid(), f.create_date())).or_default();
+        let cnid = f.cnid();
+        self.dirty.insert(cnid);
+        self.children
+            .entry(f.key.parent_id)
+            .or_default()
+            .insert(cnid);
+        let v = self.items.entry((cnid, f.create_date())).or_default();
         if let Some(old) = v.iter_mut().find(|o| o.key == f.key) {
             if f.rank() > old.rank() {
                 *old = f;
@@ -105,6 +116,25 @@ impl Recovered {
                 *worst = f;
             }
         }
+    }
+
+    /// Takes the CNIDs changed since the last call, with every CNID below them (their
+    /// placement may depend on a changed folder): what an incremental flush must
+    /// re-place. Bounded by `limit` CNIDs (`None`: too many, re-place everything).
+    pub fn take_affected(&mut self, limit: usize) -> Option<HashSet<u32>> {
+        let mut out: HashSet<u32> = std::mem::take(&mut self.dirty);
+        let mut work: Vec<u32> = out.iter().copied().collect();
+        while let Some(c) = work.pop() {
+            for &child in self.children.get(&c).into_iter().flatten() {
+                if out.insert(child) {
+                    if out.len() > limit {
+                        return None;
+                    }
+                    work.push(child);
+                }
+            }
+        }
+        Some(out)
     }
 
     /// The copy of an item to report: the best-ranked one whose parent is not
@@ -151,7 +181,16 @@ impl Recovered {
         }
         match rec {
             CatalogRecord::Thread(t) => {
-                self.threads.entry(key.parent_id).or_insert(t);
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    self.threads.entry(key.parent_id)
+                {
+                    self.dirty.insert(key.parent_id);
+                    self.children
+                        .entry(t.parent_id)
+                        .or_default()
+                        .insert(key.parent_id);
+                    e.insert(t);
+                }
                 0
             }
             rec => {
@@ -223,6 +262,7 @@ impl Recovered {
                             u64::from(e.start_block) + u64::from(e.block_count)
                                 <= u64::from(p.total_blocks)
                         }) {
+                            self.dirty.insert(r.file_id);
                             self.overflow
                                 .entry((r.file_id, r.fork_type))
                                 .or_default()
@@ -245,6 +285,7 @@ impl Recovered {
                     if name == want {
                         if let Some(v) = attr_inline_value(d) {
                             if v.len() >= 16 && v.starts_with(b"fpmc") {
+                                self.dirty.insert(fid);
                                 self.decmpfs.entry(fid).or_insert_with(|| v.to_vec());
                                 t.decmpfs += 1;
                             }
@@ -396,60 +437,6 @@ pub fn sweep_range(
 pub(crate) fn header_signature(b: &[u8]) -> Option<u16> {
     let sig = crate::bytes::be16(b, 0)?;
     matches!(sig, SIG_HFSPLUS | SIG_HFSX | SIG_HFS).then_some(sig)
-}
-
-/// When incremental flushes of recovered entries happen during a sweep: an early first
-/// flush once a few nodes turned up (or after a few seconds), then every
-/// [`SUBSEQUENT_FLUSH_NODES`] nodes or [`SUBSEQUENT_FLUSH_INTERVAL`].
-#[derive(Debug)]
-pub(crate) struct FlushPolicy {
-    last: Instant,
-    flushes: u32,
-}
-
-/// Recovered leaf nodes that trigger the first mid-sweep flush.
-pub(crate) const FIRST_FLUSH_NODES: usize = 8;
-/// Recovered leaf nodes that trigger each later flush.
-pub(crate) const SUBSEQUENT_FLUSH_NODES: usize = 2_048;
-/// Time after which pending nodes are flushed before the first flush.
-pub(crate) const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-/// Time after which pending nodes are flushed later on.
-pub(crate) const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
-
-impl Default for FlushPolicy {
-    fn default() -> Self {
-        Self {
-            last: Instant::now(),
-            flushes: 0,
-        }
-    }
-}
-
-impl FlushPolicy {
-    /// `true` when `pending` newly recovered nodes (or a lost header, `urgent`)
-    /// should be flushed now.
-    pub(crate) fn due(&self, pending: usize, urgent: bool) -> bool {
-        if pending == 0 {
-            return urgent;
-        }
-        let (n, t) = if self.flushes == 0 {
-            (FIRST_FLUSH_NODES, FIRST_FLUSH_INTERVAL)
-        } else {
-            (SUBSEQUENT_FLUSH_NODES, SUBSEQUENT_FLUSH_INTERVAL)
-        };
-        urgent || pending >= n || self.last.elapsed() >= t
-    }
-
-    /// Records a flush.
-    pub(crate) fn flushed(&mut self) {
-        self.flushes += 1;
-        self.last = Instant::now();
-    }
-
-    /// Flushes so far.
-    pub(crate) fn count(&self) -> u32 {
-        self.flushes
-    }
 }
 
 /// Finds B-tree leaf nodes (and volume headers) at every 512-byte boundary of the

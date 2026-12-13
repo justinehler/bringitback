@@ -1,4 +1,5 @@
-//! Cryptographic primitives used by APFS native encryption.
+//! Cryptographic primitives used by APFS native encryption, as thin adapters over the
+//! audited implementations in [`bib_crypto::primitives`].
 //!
 //! * **AES-XTS** with 512-byte data units ([`XtsKey`]). APFS encrypts every 512-byte
 //!   sector separately; the tweak of a sector is its *unit number*: the byte offset of
@@ -9,101 +10,55 @@
 //! * **PBKDF2-HMAC-SHA256** ([`pbkdf2_sha256`]) turning a password or personal recovery
 //!   key into the key that unwraps a KEK.
 //!
-//! The block cipher itself comes from the RustCrypto `aes` crate; the modes are built
-//! here so they can be audited in one place. All key material is wiped on drop.
+//! All key material is wiped on drop (the shared primitives wrap key schedules and
+//! intermediate buffers in `zeroize`).
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-use aes::{Aes128, Aes256};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use zeroize::{Zeroize, Zeroizing};
+use bib_crypto::primitives::{self, Xts};
+use bib_crypto::CryptoError;
+use zeroize::Zeroizing;
+
+pub use bib_crypto::primitives::{ct_eq, hmac_sha256};
 
 use crate::error::{Error, Result};
 
 /// Size of one XTS data unit (an APFS "crypto sector").
 pub const XTS_UNIT: usize = 512;
-/// RFC 3394 default initial value.
-const KW_IV: [u8; 8] = [0xA6; 8];
 /// Upper bound on PBKDF2 iterations accepted from disk (Apple uses well under 10^7).
 pub const MAX_PBKDF2_ITERATIONS: u64 = 50_000_000;
 
-#[derive(Clone)]
-enum Aes {
-    A128(Box<Aes128>),
-    A256(Box<Aes256>),
-}
-
-impl Aes {
-    fn new(key: &[u8]) -> Result<Self> {
-        match key.len() {
-            16 => Aes128::new_from_slice(key)
-                .map(|c| Self::A128(Box::new(c)))
-                .map_err(|_| Error::InvalidArgument("bad AES-128 key".into())),
-            32 => Aes256::new_from_slice(key)
-                .map(|c| Self::A256(Box::new(c)))
-                .map_err(|_| Error::InvalidArgument("bad AES-256 key".into())),
-            n => Err(Error::InvalidArgument(format!("AES key of {n} bytes"))),
-        }
-    }
-
-    fn encrypt(&self, block: &mut [u8; 16]) {
-        let b = GenericArray::from_mut_slice(block);
-        match self {
-            Self::A128(c) => c.encrypt_block(b),
-            Self::A256(c) => c.encrypt_block(b),
-        }
-    }
-
-    fn decrypt(&self, block: &mut [u8; 16]) {
-        let b = GenericArray::from_mut_slice(block);
-        match self {
-            Self::A128(c) => c.decrypt_block(b),
-            Self::A256(c) => c.decrypt_block(b),
-        }
+fn map_err(e: CryptoError) -> Error {
+    match e {
+        CryptoError::Io(e) => Error::Io(e),
+        CryptoError::Corrupt(m) => Error::Corrupt(m),
+        CryptoError::Unsupported(m) => Error::InvalidArgument(m),
+        CryptoError::WrongCredentials => Error::BadCredentials,
+        other => Error::InvalidArgument(other.to_string()),
     }
 }
 
 /// An AES-XTS key (data key + tweak key) operating on 512-byte units.
 #[derive(Clone)]
 pub struct XtsKey {
-    data: Aes,
-    tweak: Aes,
-    bits: u32,
+    inner: Xts,
 }
 
 impl std::fmt::Debug for XtsKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "XtsKey(AES-{}-XTS, <redacted>)", self.bits)
-    }
-}
-
-/// Multiplies an XTS tweak by the primitive element α of GF(2^128) (little-endian).
-fn gf_mul_alpha(t: &mut [u8; 16]) {
-    let mut carry = 0u8;
-    for b in t.iter_mut() {
-        let next = *b >> 7;
-        *b = (*b << 1) | carry;
-        carry = next;
-    }
-    if carry != 0 {
-        t[0] ^= 0x87;
+        write!(f, "XtsKey(AES-{}-XTS, <redacted>)", self.bits())
     }
 }
 
 impl XtsKey {
     /// Creates a key from `key1 || key2`: 32 bytes for XTS-AES-128, 64 for XTS-AES-256.
     pub fn new(key: &[u8]) -> Result<Self> {
-        let half = match key.len() {
-            32 => 16,
-            64 => 32,
-            n => return Err(Error::InvalidArgument(format!("XTS key of {n} bytes"))),
-        };
-        let (k1, k2) = key.split_at(half);
+        if !matches!(key.len(), 32 | 64) {
+            return Err(Error::InvalidArgument(format!(
+                "XTS key of {} bytes",
+                key.len()
+            )));
+        }
         Ok(Self {
-            data: Aes::new(k1)?,
-            tweak: Aes::new(k2)?,
-            bits: (half * 8) as u32,
+            inner: Xts::new(key).map_err(map_err)?,
         })
     }
 
@@ -118,174 +73,57 @@ impl XtsKey {
 
     /// AES key size in bits (128 or 256).
     pub fn bits(&self) -> u32 {
-        self.bits
+        self.inner.bits()
     }
 
-    fn process(&self, buf: &mut [u8], first_unit: u64, decrypt: bool) -> Result<()> {
-        if !buf.len().is_multiple_of(XTS_UNIT) {
-            return Err(Error::InvalidArgument(format!(
+    fn check(buf: &[u8]) -> Result<()> {
+        if buf.len().is_multiple_of(XTS_UNIT) {
+            Ok(())
+        } else {
+            Err(Error::InvalidArgument(format!(
                 "XTS buffer of {} bytes is not a multiple of {XTS_UNIT}",
                 buf.len()
-            )));
+            )))
         }
-        for (i, unit) in buf.as_chunks_mut::<XTS_UNIT>().0.iter_mut().enumerate() {
-            let mut t = [0u8; 16];
-            t[..8].copy_from_slice(&first_unit.wrapping_add(i as u64).to_le_bytes());
-            self.tweak.encrypt(&mut t);
-            for block in unit.as_chunks_mut::<16>().0 {
-                let mut b = [0u8; 16];
-                for (d, (s, k)) in b.iter_mut().zip(block.iter().zip(t.iter())) {
-                    *d = s ^ k;
-                }
-                if decrypt {
-                    self.data.decrypt(&mut b);
-                } else {
-                    self.data.encrypt(&mut b);
-                }
-                for (d, (s, k)) in block.iter_mut().zip(b.iter().zip(t.iter())) {
-                    *d = s ^ k;
-                }
-                b.zeroize();
-                gf_mul_alpha(&mut t);
-            }
-        }
-        Ok(())
     }
 
     /// Decrypts `buf` in place; unit `k` of the buffer uses tweak `first_unit + k`.
     pub fn decrypt(&self, buf: &mut [u8], first_unit: u64) -> Result<()> {
-        self.process(buf, first_unit, true)
+        Self::check(buf)?;
+        self.inner
+            .decrypt_units(buf, first_unit, XTS_UNIT)
+            .map_err(map_err)
     }
 
     /// Encrypts `buf` in place (used by fixture generators).
     pub fn encrypt(&self, buf: &mut [u8], first_unit: u64) -> Result<()> {
-        self.process(buf, first_unit, false)
+        Self::check(buf)?;
+        self.inner
+            .encrypt_units(buf, first_unit, XTS_UNIT)
+            .map_err(map_err)
     }
-}
-
-/// Constant-time equality for equal-length authentication tags and key-wrap IVs.
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// Unwraps an RFC 3394 AES key wrap. Returns `None` when the integrity check fails
 /// (wrong key), an error for malformed input.
 pub fn aes_unwrap(kek: &[u8], wrapped: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    if wrapped.len() < 24 || !wrapped.len().is_multiple_of(8) || wrapped.len() > 1024 {
-        return Err(Error::corrupt(format!(
-            "wrapped key of {} bytes",
-            wrapped.len()
-        )));
-    }
-    let cipher = Aes::new(kek)?;
-    let n = wrapped.len() / 8 - 1;
-    let mut a = [0u8; 8];
-    a.copy_from_slice(wrapped.get(..8).unwrap_or(&[0; 8]));
-    let mut r = Zeroizing::new(wrapped.get(8..).unwrap_or_default().to_vec());
-    for j in (0..6u64).rev() {
-        for i in (1..=n).rev() {
-            let t = (n as u64) * j + i as u64;
-            let mut b = [0u8; 16];
-            for (d, (x, y)) in b.iter_mut().zip(a.iter().zip(t.to_be_bytes())) {
-                *d = x ^ y;
-            }
-            let ri = r
-                .get_mut((i - 1) * 8..i * 8)
-                .ok_or_else(|| Error::corrupt("key wrap index"))?;
-            b[8..].copy_from_slice(ri);
-            cipher.decrypt(&mut b);
-            a.copy_from_slice(&b[..8]);
-            ri.copy_from_slice(&b[8..]);
-            b.zeroize();
-        }
-    }
-    if ct_eq(&a, &KW_IV) {
-        Ok(Some(r))
-    } else {
-        Ok(None)
-    }
+    primitives::aes_key_unwrap(kek, wrapped).map_err(map_err)
 }
 
 /// Wraps `key` with RFC 3394 (used by fixture generators).
 pub fn aes_wrap(kek: &[u8], key: &[u8]) -> Result<Vec<u8>> {
-    if key.len() < 16 || !key.len().is_multiple_of(8) {
-        return Err(Error::InvalidArgument(format!(
-            "cannot wrap a {}-byte key",
-            key.len()
-        )));
-    }
-    let cipher = Aes::new(kek)?;
-    let n = key.len() / 8;
-    let mut a = KW_IV;
-    let mut r = key.to_vec();
-    for j in 0..6u64 {
-        for i in 1..=n {
-            let t = (n as u64) * j + i as u64;
-            let mut b = [0u8; 16];
-            b[..8].copy_from_slice(&a);
-            let ri = r
-                .get_mut((i - 1) * 8..i * 8)
-                .ok_or_else(|| Error::corrupt("key wrap index"))?;
-            b[8..].copy_from_slice(ri);
-            cipher.encrypt(&mut b);
-            for (d, x) in a.iter_mut().zip(b[..8].iter().zip(t.to_be_bytes())) {
-                *d = x.0 ^ x.1;
-            }
-            ri.copy_from_slice(&b[8..]);
-        }
-    }
-    let mut out = a.to_vec();
-    out.extend_from_slice(&r);
-    r.zeroize();
-    Ok(out)
+    primitives::aes_key_wrap(kek, key).map_err(map_err)
 }
 
-/// HMAC-SHA256.
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    // HMAC accepts keys of any length, so construction cannot fail.
-    let mut out = [0u8; 32];
-    if let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(key) {
-        mac.update(data);
-        out.copy_from_slice(&mac.finalize().into_bytes());
-    }
-    out
-}
-
-/// PBKDF2-HMAC-SHA256 (RFC 8018) filling `out`.
+/// PBKDF2-HMAC-SHA256 (RFC 8018) filling `out`; refuses `0` or more than
+/// [`MAX_PBKDF2_ITERATIONS`] iterations.
 pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u64, out: &mut [u8]) -> Result<()> {
     if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
         return Err(Error::corrupt(format!(
             "PBKDF2 iteration count {iterations}"
         )));
     }
-    let prf = <Hmac<Sha256> as Mac>::new_from_slice(password)
-        .map_err(|_| Error::InvalidArgument("PBKDF2 password".into()))?;
-    for (block_index, chunk) in out.chunks_mut(32).enumerate() {
-        let mut mac = prf.clone();
-        mac.update(salt);
-        mac.update(&(block_index as u32 + 1).to_be_bytes());
-        let mut u = Zeroizing::new([0u8; 32]);
-        u.copy_from_slice(&mac.finalize().into_bytes());
-        let mut acc = Zeroizing::new(*u);
-        for _ in 1..iterations {
-            let mut mac = prf.clone();
-            mac.update(&u[..]);
-            u.copy_from_slice(&mac.finalize().into_bytes());
-            for (a, b) in acc.iter_mut().zip(u.iter()) {
-                *a ^= b;
-            }
-        }
-        let n = chunk.len();
-        chunk.copy_from_slice(acc.get(..n).unwrap_or_default());
-    }
-    Ok(())
+    primitives::pbkdf2_sha256(password, salt, iterations, out).map_err(map_err)
 }
 
 #[cfg(test)]

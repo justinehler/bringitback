@@ -40,11 +40,13 @@ use crate::btree::{BTree, Node, KIND_LEAF};
 use crate::bytes::join;
 use crate::catalog::{CNID_ROOT, CNID_ROOT_PARENT};
 use crate::fs::{FORK_DATA, FORK_RSRC};
-use crate::recover::{header_signature, looks_like_leaf, read_free_space, FlushPolicy, NodeHunter};
+use crate::recover::{header_signature, looks_like_leaf, read_free_space, NodeHunter};
 use crate::scan::{
-    four_cc, gen_id, orphan_entry, placement_sig, runs_json, thread_id, ts, Emitter, ORPHAN_ID,
+    fork_content, four_cc, gen_id, orphan_entry, place_sig, runs_json, thread_id, ts, Emitter,
+    ORPHAN_ID,
 };
 use crate::volume::{HeaderSource, VolumeHeader, SIG_HFS};
+use bib_fs::stream::FlushPolicy;
 
 /// The filesystem kind reported for classic HFS volumes.
 pub const CLASSIC_KIND: FilesystemKind = FilesystemKind::Hfs;
@@ -1021,7 +1023,7 @@ fn emit_recovered(
     folder_out.sort();
     for (_, path, c, pid) in folder_out {
         let Some(df) = dfolders.get(&c) else { continue };
-        if em.is_current(df.id, placement_sig(&path, Some(pid), df.from_thread, 0)) {
+        if em.is_current(df.id, &place_sig(&path, Some(pid), df.from_thread, 0)) {
             continue;
         }
         let mut extra = vec![("origin", json!(df.origin))];
@@ -1053,15 +1055,27 @@ fn emit_recovered(
         let ClassicRecord::File(fr) = &d.found.rec else {
             continue;
         };
-        let hint = [FORK_DATA, FORK_RSRC]
+        // Content fingerprint: fork sizes and extents, the record's recency, and every
+        // recovered overflow extent, so a fuller copy re-sends an early placeholder.
+        let overflow: Vec<u64> = [FORK_DATA, FORK_RSRC]
             .iter()
-            .map(|&k| {
-                rec.overflow
-                    .get(&(fr.file_id, k))
-                    .map_or(0, |m| m.len() as u64)
+            .flat_map(|&k| rec.overflow.get(&(fr.file_id, k)).into_iter().flatten())
+            .flat_map(|(start, ext)| {
+                std::iter::once(u64::from(*start)).chain(
+                    ext.iter()
+                        .map(|e| u64::from(e.start_block) << 32 | u64::from(e.block_count)),
+                )
             })
-            .sum::<u64>();
-        if em.is_current(d.id, placement_sig(&path, Some(pid), false, hint)) {
+            .collect();
+        let content = fork_content(
+            [
+                (u64::from(fr.data.logical), &fr.data.extents[..]),
+                (u64::from(fr.rsrc.logical), &fr.rsrc.extents[..]),
+            ],
+            u64::from(d.found.rec.newest()),
+            bib_io::bytes::fnv64_words(&overflow),
+        );
+        if em.is_current(d.id, &place_sig(&path, Some(pid), false, content)) {
             continue;
         }
         let mut extra = vec![("origin", json!(d.found.origin))];
@@ -1084,7 +1098,7 @@ fn emit_recovered(
             d.id == u64::from(fr.file_id),
             Some(rec),
         );
-        em.push_extra(e, hint, opts)?;
+        em.push_extra(e, content, opts)?;
     }
     em.flush();
     Ok(())
@@ -1108,6 +1122,8 @@ struct Hunt<'a, 'e> {
     lost: Vec<String>,
     lost_seen: HashSet<u64>,
     reported: usize,
+    /// First mid-sweep flush failure (other than cancellation), reported at the end.
+    error: Option<BibFsError>,
 }
 
 impl Hunt<'_, '_> {
@@ -1170,29 +1186,34 @@ impl Hunt<'_, '_> {
     }
 
     /// Sends what is due (everything with `force`).
-    fn flush(&mut self, force: bool, opts: &ScanOptions) {
+    fn flush(&mut self, force: bool, opts: &ScanOptions) -> Result<(), BibFsError> {
+        self.policy.add(std::mem::take(&mut self.pending_nodes));
         let new_lost = self.lost.len() > self.reported;
-        if !force && !self.policy.due(self.pending_nodes, new_lost) {
-            return;
+        if !force && !new_lost && !self.policy.due(self.nodes_found) {
+            return Ok(());
         }
         for w in self.lost.iter().skip(self.reported) {
             self.em.warn(w.clone());
         }
         self.reported = self.lost.len();
-        if self.pending_nodes > 0 {
-            let _ = emit_recovered(self.ctx, self.rec, self.paths, opts, self.em);
+        let mut result = Ok(());
+        if self.policy.pending() > 0 {
+            result = emit_recovered(self.ctx, self.rec, self.paths, opts, self.em);
         }
-        self.pending_nodes = 0;
         self.policy.flushed();
+        result
     }
 }
 
 impl SweepObserver for Hunt<'_, '_> {
     fn on_chunk(&mut self, offset: u64, data: &[u8]) {
         self.inspect(offset, data);
-        if !self.opts.is_cancelled() {
+        if !self.opts.is_cancelled() && self.error.is_none() {
             let opts = self.opts;
-            self.flush(false, opts);
+            match self.flush(false, opts) {
+                Ok(()) | Err(BibFsError::Cancelled) => {}
+                Err(e) => self.error = Some(e),
+            }
         }
     }
 }
@@ -1359,6 +1380,7 @@ impl ClassicMounted {
             lost: Vec::new(),
             lost_seen: HashSet::new(),
             reported: 0,
+            error: None,
         };
         let outcome: Result<(), BibFsError> = match sweep {
             Some(s) => match s.run(&mut hunt) {
@@ -1385,9 +1407,13 @@ impl ClassicMounted {
             stop_flag: Arc::new(AtomicBool::new(false)),
             ..opts.clone()
         };
-        hunt.flush(true, &final_opts);
+        let finished = hunt.flush(true, &final_opts);
+        let outcome = match (hunt.error.take(), finished) {
+            (Some(e), _) | (None, Err(e)) => Err(e),
+            (None, Ok(())) => outcome,
+        };
         let found = hunt.nodes_found;
-        let flushes = hunt.policy.count();
+        let flushes = hunt.policy.flushes();
         drop(hunt);
         if found > 0 {
             em.warn(format!(

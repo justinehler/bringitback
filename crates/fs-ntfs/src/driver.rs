@@ -3,7 +3,10 @@
 //! # Entry ids
 //!
 //! * MFT records: the record number (low 48 bits).
-//! * Records found by the orphaned-record sweep: [`SWEEP_FLAG`] | device offset / 512.
+//! * Records found by the orphaned-record sweep: [`SWEEP_FLAG`] | (sequence & 0x7FFF)
+//!   << 32 | record number, so the newest copy of a record replaces older ones under
+//!   one id; [`SWEEP_FLAG`] | 1 << 47 | device offset / 512 when the record header
+//!   carries no record number.
 //! * Named streams (alternate data streams): the owning file's id | stream index << 48.
 //!
 //! The root directory (record 5) has path `/` and an empty name. NTFS metadata files
@@ -24,7 +27,7 @@
 //! * `$UsnJrnl:$J` history: a [`HistoryKind::Journal`] point (scanning it lists the
 //!   files the journal mentions) and per-file `fs_meta.usn` context.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bib_fs::{
     read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockSweep, EntryKind,
@@ -133,6 +136,7 @@ impl FilesystemDriver for NtfsDriver {
             mft,
             info: ProbeResult::default(),
             usn_record: None,
+            bitmap: OnceLock::new(),
         };
         let (label, version) = fs.volume_info();
         fs.usn_record = fs.find_extend_entry("$UsnJrnl");
@@ -149,6 +153,9 @@ pub(crate) struct NtfsMounted {
     info: ProbeResult,
     /// `$UsnJrnl` record number, found through the `$Extend` index.
     pub(crate) usn_record: Option<u64>,
+    /// `$Bitmap`, read once for the scan and [`MountedFs::allocation_bitmap`] (or why
+    /// it is unusable). Read errors are not kept, so a later call retries.
+    bitmap: OnceLock<std::result::Result<Arc<BlockBitmap>, String>>,
 }
 
 impl NtfsMounted {
@@ -360,13 +367,48 @@ impl NtfsMounted {
         )?)
     }
 
-    /// The `$Bitmap` allocation map.
-    pub(crate) fn load_bitmap(&self) -> Result<BlockBitmap> {
+    /// The `$Bitmap` allocation map, read on first use.
+    pub(crate) fn bitmap(&self) -> Result<Arc<BlockBitmap>> {
+        if let Some(cached) = self.bitmap.get() {
+            return cached.clone().map_err(corrupt);
+        }
+        match self.load_bitmap() {
+            Ok(b) => {
+                let b = Arc::new(b);
+                Ok(self.bitmap.get_or_init(|| Ok(b)).clone().map_err(corrupt)?)
+            }
+            Err(BibFsError::Io(e)) => Err(BibFsError::Io(e)),
+            Err(e) => {
+                let msg = match e {
+                    BibFsError::Corrupt(m) => m,
+                    other => other.to_string(),
+                };
+                Err(corrupt(
+                    self.bitmap
+                        .get_or_init(|| Err(msg))
+                        .clone()
+                        .err()
+                        .unwrap_or_default(),
+                ))
+            }
+        }
+    }
+
+    /// Reads the `$Bitmap` allocation map.
+    fn load_bitmap(&self) -> Result<BlockBitmap> {
         let f = self.load_file(rec::BITMAP)?;
         let s = f
             .default_stream()
             .ok_or_else(|| corrupt("$Bitmap has no $DATA"))?;
-        let clusters = self.boot.total_clusters();
+        // Bounded by the device, so a crafted cluster count cannot force a huge bitmap.
+        let clusters = self
+            .boot
+            .total_clusters()
+            .min(bib_fs::bitmap::max_blocks_for_device(
+                self.dev.len(),
+                0,
+                self.boot.cluster_size,
+            ));
         let need = clusters.div_ceil(8);
         if s.size < need {
             return Err(corrupt(format!(
@@ -569,7 +611,7 @@ impl MountedFs for NtfsMounted {
     fn allocation_bitmap(
         &self,
     ) -> std::result::Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
-        match self.load_bitmap() {
+        match self.bitmap() {
             Ok(b) => Ok(Some(Box::new(b))),
             Err(BibFsError::Io(e)) => Err(BibFsError::Io(e)),
             Err(_) => Ok(None),

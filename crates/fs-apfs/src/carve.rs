@@ -227,44 +227,24 @@ pub fn carve_with_skip_streaming(
     }
 
     let process_chunk = |res: &mut CarveResult, first: u64, chunk: &[u8]| {
-        let mut si = skip_blocks.partition_point(|&(_, e)| e <= first);
-        for (i, block) in chunk.chunks_exact(bs).enumerate() {
-            let paddr = first + i as u64;
-            while skip_blocks.get(si).is_some_and(|&(_, e)| e <= paddr) {
-                si += 1;
-            }
-            if skip_blocks.get(si).is_some_and(|&(s, _)| s <= paddr) {
-                continue;
-            }
-            inspect_block(
-                res,
-                &opts.keys,
-                &opts.live_nodes,
-                units_per_block,
-                paddr,
-                block,
-            );
-        }
+        let skipped = |paddr: u64| {
+            let si = skip_blocks.partition_point(|&(_, e)| e <= paddr);
+            skip_blocks.get(si).is_some_and(|&(s, _)| s <= paddr)
+        };
+        inspect_run(
+            res,
+            &opts.keys,
+            &opts.live_nodes,
+            units_per_block,
+            first,
+            chunk,
+            bs,
+            &skipped,
+        );
     };
 
-    let read_blocks = |first: u64, n: u64, buf: &mut [u8]| -> u64 {
-        let mut unreadable = 0u64;
-        let ok = first
-            .checked_mul(bs64)
-            .is_some_and(|off| dev.read_exact_at(off, buf).is_ok());
-        if !ok {
-            // Fall back to single blocks so one bad sector does not hide its neighbours.
-            for (i, b) in buf.chunks_exact_mut(bs).enumerate() {
-                let off = (first + i as u64).saturating_mul(bs64);
-                if dev.read_exact_at(off, b).is_err() {
-                    b.fill(0);
-                    unreadable += 1;
-                }
-            }
-        }
-        let _ = n;
-        unreadable
-    };
+    let read_blocks =
+        |first: u64, _n: u64, buf: &mut [u8]| -> u64 { read_bisect(dev, bs, first, buf) };
 
     // Double-buffered read-ahead on multi-chunk containers keeps sequential disk throughput
     // pinned near hardware line rate while the CPU classifies and checksums the previous chunk.
@@ -385,6 +365,118 @@ pub fn carve_with_skip_streaming(
         on_chunk(&mut res, total_blocks, total_blocks, true);
     }
     Ok(res)
+}
+
+/// Reads consecutive blocks starting at block `first` into `buf` (a whole number of
+/// blocks), zero-filling and counting the unreadable ones. A failed read is split in
+/// half and retried, so a few bad sectors in an 8 MiB chunk cost about `2·log2(n)`
+/// extra reads instead of one per block; when a whole half turns out to be bad, its
+/// sibling is read block by block (a broadly damaged region costs about `n` reads,
+/// not `2n`).
+fn read_bisect(dev: &dyn BlockDevice, bs: usize, first: u64, buf: &mut [u8]) -> u64 {
+    let blocks = (buf.len() / bs.max(1)) as u64;
+    if blocks == 0 {
+        return 0;
+    }
+    let ok = first
+        .checked_mul(bs as u64)
+        .is_some_and(|off| dev.read_exact_at(off, buf).is_ok());
+    if ok {
+        return 0;
+    }
+    if blocks == 1 {
+        buf.fill(0);
+        return 1;
+    }
+    let half = (blocks / 2) as usize * bs;
+    let (left, right) = buf.split_at_mut(half);
+    let left_blocks = (half / bs) as u64;
+    let bad_left = read_bisect(dev, bs, first, left);
+    let right_first = first + left_blocks;
+    if bad_left == left_blocks {
+        // Probably a broadly damaged region: don't bisect the sibling too.
+        let mut bad = bad_left;
+        for (i, b) in right.chunks_exact_mut(bs).enumerate() {
+            let off = (right_first + i as u64).saturating_mul(bs as u64);
+            if dev.read_exact_at(off, b).is_err() {
+                b.fill(0);
+                bad += 1;
+            }
+        }
+        return bad;
+    }
+    bad_left + read_bisect(dev, bs, right_first, right)
+}
+
+/// Worker threads for trial-decrypting a chunk: `min(available_parallelism - 1, 4)`,
+/// at least 1.
+fn trial_workers() -> usize {
+    static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1))
+            .unwrap_or(1)
+            .clamp(1, 4)
+    })
+}
+
+/// Fewest blocks worth splitting across trial-decryption workers.
+const PARALLEL_MIN_BLOCKS: usize = 64;
+
+/// Inspects the consecutive blocks of `chunk` (block `first` onwards), skipping those
+/// for which `skipped(paddr)` holds. Trial decryption (any `keys`) dominates the cost
+/// of a FileVault sweep, so such chunks are split into contiguous slices inspected on
+/// scoped worker threads; their finds are merged back in slice order, so the result
+/// is identical (and identically ordered) to a sequential pass.
+#[allow(clippy::too_many_arguments)]
+fn inspect_run(
+    res: &mut CarveResult,
+    keys: &[Arc<XtsKey>],
+    live_nodes: &HashSet<u64>,
+    units_per_block: u64,
+    first: u64,
+    chunk: &[u8],
+    bs: usize,
+    skipped: &(dyn Fn(u64) -> bool + Sync),
+) {
+    let run = |res: &mut CarveResult, first: u64, blocks: &[u8]| {
+        for (i, block) in blocks.chunks_exact(bs).enumerate() {
+            let paddr = first + i as u64;
+            if !skipped(paddr) {
+                inspect_block(res, keys, live_nodes, units_per_block, paddr, block);
+            }
+        }
+    };
+    let blocks = chunk.len() / bs.max(1);
+    let workers = trial_workers().min(blocks / PARALLEL_MIN_BLOCKS.max(1));
+    if keys.is_empty() || workers <= 1 {
+        run(res, first, chunk);
+        return;
+    }
+    let per = blocks.div_ceil(workers) * bs;
+    let parts: Vec<CarveResult> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunk
+            .chunks(per)
+            .enumerate()
+            .map(|(w, slice)| {
+                let slice_first = first + (w * per / bs) as u64;
+                scope.spawn(move || {
+                    let mut part = CarveResult::default();
+                    run(&mut part, slice_first, slice);
+                    part
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    for part in parts {
+        res.leaves.extend(part.leaves);
+        res.extent_refs.extend(part.extent_refs);
+        res.superblocks.extend(part.superblocks);
+    }
 }
 
 /// Word-wide zero check for skipping empty/TRIMmed blocks quickly without unsafe code.
@@ -653,30 +745,30 @@ impl BlockSweepCollector {
     }
 
     fn observe_run(&mut self, first: u64, chunk: &[u8]) {
-        let mut ig = self.ignore.partition_point(|&(_, e)| e <= first);
-        for (i, block) in chunk.chunks_exact(self.block_size).enumerate() {
-            let paddr = first + i as u64;
-            if paddr >= self.block_count {
-                break;
-            }
-            self.res.blocks_scanned += 1;
-            while self.ignore.get(ig).is_some_and(|&(_, e)| e <= paddr) {
-                ig += 1;
-            }
-            if self.ignore.get(ig).is_some_and(|&(s, _)| s <= paddr)
-                || (self.live_nodes_done && self.live_nodes.contains(&paddr))
-            {
-                continue;
-            }
-            inspect_block(
-                &mut self.res,
-                &self.keys,
-                &self.live_nodes,
-                self.units_per_block,
-                paddr,
-                block,
-            );
-        }
+        let bs = self.block_size;
+        let in_range = usize::try_from(self.block_count.saturating_sub(first))
+            .unwrap_or(usize::MAX)
+            .min(chunk.len() / bs.max(1));
+        let chunk = chunk.get(..in_range * bs).unwrap_or_default();
+        self.res.blocks_scanned += in_range as u64;
+        let ignore = &self.ignore;
+        let live_nodes = &self.live_nodes;
+        let live_done = self.live_nodes_done;
+        let skipped = |paddr: u64| {
+            let ig = ignore.partition_point(|&(_, e)| e <= paddr);
+            ignore.get(ig).is_some_and(|&(s, _)| s <= paddr)
+                || (live_done && live_nodes.contains(&paddr))
+        };
+        inspect_run(
+            &mut self.res,
+            &self.keys,
+            live_nodes,
+            self.units_per_block,
+            first,
+            chunk,
+            bs,
+            &skipped,
+        );
     }
 
     /// What was found so far.

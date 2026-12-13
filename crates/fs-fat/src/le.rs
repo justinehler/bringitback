@@ -1,30 +1,9 @@
 //! Bounds-checked little-endian readers. Out-of-range reads return zero: callers check
 //! buffer lengths up front, so a zero only ever appears for malformed input.
 
-#[inline]
-pub(crate) fn arr<const N: usize>(b: &[u8], off: usize) -> Option<[u8; N]> {
-    b.get(off..off.checked_add(N)?)?.try_into().ok()
-}
-
-#[inline]
-pub(crate) fn u8_at(b: &[u8], off: usize) -> u8 {
-    b.get(off).copied().unwrap_or(0)
-}
-
-#[inline]
-pub(crate) fn u16_at(b: &[u8], off: usize) -> u16 {
-    arr(b, off).map(u16::from_le_bytes).unwrap_or(0)
-}
-
-#[inline]
-pub(crate) fn u32_at(b: &[u8], off: usize) -> u32 {
-    arr(b, off).map(u32::from_le_bytes).unwrap_or(0)
-}
-
-#[inline]
-pub(crate) fn u64_at(b: &[u8], off: usize) -> u64 {
-    arr(b, off).map(u64::from_le_bytes).unwrap_or(0)
-}
+pub(crate) use bib_io::bytes::{
+    array as arr, le16 as u16_at, le32 as u32_at, le64 as u64_at, u8_at,
+};
 
 /// Reads as much of `[offset, offset + len)` as the device holds; the rest is zero.
 /// Returns the buffer and the number of bytes actually read.

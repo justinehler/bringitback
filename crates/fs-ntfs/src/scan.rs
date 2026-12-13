@@ -2,14 +2,12 @@
 //! rebuilding the directory tree.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
+use bib_fs::stream::{content_fingerprint, Emitter, FlushPolicy, PlaceSig, SentTracker};
 use bib_fs::{
     score_extents, BibFsError, BlockBitmap, BlockSweep, EntryKind, EntrySource, FsEntry,
-    RecoveryHealth, ScanEvent, ScanMode, ScanOptions, SweepObserver, DEFAULT_BATCH_SIZE,
-    ORPHAN_DIR,
+    RecoveryHealth, ScanEvent, ScanMode, ScanOptions, SweepObserver, ORPHAN_DIR,
 };
 use serde_json::{json, Map, Value};
 
@@ -35,45 +33,12 @@ const MAX_DEPTH: usize = 4096;
 /// Individual warnings emitted per kind of problem before summarizing.
 const WARN_SAMPLES: usize = 16;
 
-/// Batches entries and tracks counts for [`ScanEvent`]s.
-struct Emitter<'a> {
-    emit: &'a mut dyn FnMut(ScanEvent),
-    found: u64,
-}
-
-impl Emitter<'_> {
-    fn phase(&mut self, phase: &str) {
-        (self.emit)(ScanEvent::PhaseChanged {
-            phase: phase.to_string(),
-        });
-    }
-
-    fn warn(&mut self, msg: String) {
-        (self.emit)(ScanEvent::Warning(msg));
-    }
-
-    fn progress(&mut self, phase: &str, done: u64, total: u64) {
-        (self.emit)(ScanEvent::Progress {
-            phase: phase.to_string(),
-            bytes_done: done,
-            bytes_total: total,
-            entries_found: self.found,
-        });
-    }
-
-    fn entries(&mut self, list: Vec<FsEntry>, opts: &ScanOptions) -> Result<()> {
-        let mut it = list.into_iter();
-        loop {
-            opts.check_cancelled()?;
-            let batch: Vec<FsEntry> = it.by_ref().take(DEFAULT_BATCH_SIZE).collect();
-            if batch.is_empty() {
-                break;
-            }
-            self.found += batch.len() as u64;
-            (self.emit)(ScanEvent::EntriesBatch(batch));
-        }
-        Ok(())
-    }
+/// Sends `list` whole (so the sent-signature bookkeeping never claims an entry that
+/// was dropped), then reports cancellation.
+fn send_all(em: &mut Emitter<'_>, list: Vec<FsEntry>, opts: &ScanOptions) -> Result<()> {
+    em.extend(list, &ScanOptions::default())?;
+    em.flush();
+    opts.check_cancelled()
 }
 
 /// Every base record of the mounted MFT, merged with its extensions.
@@ -93,14 +58,14 @@ pub(crate) fn scan(
         Some(JOURNAL_HISTORY_ID) => true,
         Some(h) => return Err(BibFsError::NotFound(format!("history point {h:?}"))),
     };
-    let mut em = Emitter { emit, found: 0 };
+    let mut em = Emitter::new(emit);
     em.phase("mft");
     for w in &fs.mft.warnings {
         em.warn(w.clone());
     }
     let cat = catalog_mft(fs, opts, &mut em)?;
 
-    let bitmap = match fs.load_bitmap() {
+    let bitmap = match fs.bitmap() {
         Ok(b) => Some(b),
         Err(e) => {
             em.warn(format!(
@@ -111,17 +76,24 @@ pub(crate) fn scan(
     };
 
     em.phase("usn journal");
-    let hint = cat
-        .files
-        .values()
-        .find(|f| {
-            f.in_use()
-                && f.best_name().is_some_and(|n| {
-                    n.name.eq_ignore_ascii_case("$UsnJrnl")
-                        && ref_record(n.parent_ref) == rec::EXTEND
+    // The `$Extend` index already named `$UsnJrnl` at mount time; only when it did
+    // not is the catalog searched for it.
+    let hint = fs
+        .usn_record
+        .is_none()
+        .then(|| {
+            cat.files
+                .values()
+                .find(|f| {
+                    f.in_use()
+                        && f.best_name().is_some_and(|n| {
+                            n.name.eq_ignore_ascii_case("$UsnJrnl")
+                                && ref_record(n.parent_ref) == rec::EXTEND
+                        })
                 })
+                .map(|f| f.record)
         })
-        .map(|f| f.record);
+        .flatten();
     let journal = match fs.load_journal(hint) {
         Ok(j) => j,
         Err(e) => {
@@ -131,7 +103,7 @@ pub(crate) fn scan(
     };
     if let Some(j) = &journal {
         if opts.history_id.is_none() {
-            (em.emit)(ScanEvent::HistoryPoints(vec![fs.journal_point(j)]));
+            em.event(ScanEvent::HistoryPoints(vec![fs.journal_point(j)]));
         }
     }
     if journal_view && journal.is_none() {
@@ -145,15 +117,17 @@ pub(crate) fn scan(
     em.phase("tree");
     let ctx = TreeContext {
         fs,
-        bitmap: bitmap.as_ref(),
+        bitmap: bitmap.as_deref(),
         journal: journal.as_ref(),
         include_live: opts.include_live,
         journal_view,
     };
-    let mut sent = Sent::default();
-    let entries = build_tree(&ctx, &cat, &[], &mut |_, _, _| true);
-    sent.record(&entries);
-    em.entries(entries, opts)?;
+    let mut sent = SentTracker::new();
+    let entries = build_tree(&ctx, &cat, &[], Select::All, &mut |_, _| true);
+    for (e, content) in &entries {
+        sent.record_sig(e.id, PlaceSig::new(&e.path, e.parent_id, *content));
+    }
+    send_all(&mut em, entries.into_iter().map(|(e, _)| e).collect(), opts)?;
 
     if opts.mode != ScanMode::FastOnly && !journal_view {
         em.phase("orphan sweep");
@@ -168,12 +142,17 @@ pub(crate) fn scan(
         };
         // A stopped sweep still places what it found (the bytes already swept are not
         // read again when the scan resumes).
-        hunt.flush(true);
+        let finished = hunt.flush(true);
         hunt.summary();
+        if let Some(e) = hunt.error.take() {
+            return Err(e);
+        }
+        finished?;
         outcome?;
     }
-    let found = em.found;
+    let found = em.found();
     em.progress("tree", found, found);
+    em.flush();
     Ok(())
 }
 
@@ -289,53 +268,34 @@ fn catalog_mft(fs: &NtfsMounted, opts: &ScanOptions, em: &mut Emitter<'_>) -> Re
 /// Record number used for sweep records whose header does not carry one.
 const NO_RECORD: u64 = u64::MAX;
 
-/// First mid-sweep flush after this many new records.
-const FIRST_FLUSH_RECORDS: usize = 8;
-/// Later flushes after this many new records (or a quarter of those found, whichever
-/// is larger, so re-placing stays near `O(n log n)` overall).
-const SUBSEQUENT_FLUSH_RECORDS: usize = 2_048;
-/// Time after which new records are flushed before the first flush.
-const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-/// Time after which new records are flushed later on.
-const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
-
-/// Placement signature of every entry sent so far, so a flush only sends entries that
-/// are new or whose place improved (the engine upgrades orphans in place).
-#[derive(Debug, Default)]
-struct Sent {
-    /// Placement signature and "placed in the tree" (not under `/$Orphans`) per id.
-    sigs: HashMap<u64, (u64, bool)>,
-}
-
-fn place_sig(path: &str, parent: Option<u64>) -> u64 {
-    let mut h = std::hash::DefaultHasher::new();
-    path.hash(&mut h);
-    parent.hash(&mut h);
-    h.finish()
-}
-
-impl Sent {
-    fn record(&mut self, entries: &[FsEntry]) {
-        for e in entries {
-            self.sigs.insert(
-                e.id,
-                (
-                    place_sig(&e.path, e.parent_id),
-                    !e.path.starts_with(ORPHAN_DIR),
-                ),
+/// Content fingerprint of a node, known before its entries are built: its log
+/// sequence number, sequence number and flags, and the size and runs of every stream,
+/// so an early placeholder is re-sent when a fuller or newer copy of its record turns
+/// up.
+fn node_content(f: &FileInfo) -> u64 {
+    let mut words = vec![u64::from(f.sequence), u64::from(f.flags)];
+    for st in &f.streams {
+        words.push(st.size);
+        words.push(st.runs.len() as u64);
+        for r in st.runs.iter().take(64) {
+            words.push(
+                r.vcn ^ r.clusters.rotate_left(24) ^ r.lcn.map_or(u64::MAX, |l| l.rotate_left(40)),
             );
         }
     }
+    content_fingerprint(0, &[], bib_io::bytes::fnv64_words(&words) ^ f.lsn)
+}
 
-    /// `true` when sending `id` at `path` would not improve on what was sent (same
-    /// place, or a move back under `/$Orphans`).
-    fn is_current(&self, id: u64, path: &str, parent: Option<u64>) -> bool {
-        match self.sigs.get(&id) {
-            None => false,
-            Some(&(sig, in_tree)) => {
-                sig == place_sig(path, parent) || (in_tree && path.starts_with(ORPHAN_DIR))
-            }
-        }
+/// The stable key of a swept base record: its record and sequence numbers (so a newer
+/// copy of the same record found elsewhere on the device replaces the entry instead
+/// of adding a second one), or its device offset when the header carries no record
+/// number (bit 47 tells the two apart).
+fn sweep_key(f: &FileInfo, phys: u64) -> u64 {
+    const BY_OFFSET: u64 = 1 << 47;
+    if f.record != NO_RECORD && f.record <= u64::from(u32::MAX) {
+        (u64::from(f.sequence & 0x7FFF) << 32) | f.record
+    } else {
+        BY_OFFSET | ((phys / 512) & (BY_OFFSET - 1))
     }
 }
 
@@ -348,17 +308,20 @@ struct RecordHunt<'a, 'e> {
     ctx: &'a TreeContext<'a>,
     em: &'a mut Emitter<'e>,
     opts: &'a ScanOptions,
-    sent: Sent,
+    sent: SentTracker,
     excluded: Vec<(u64, u64)>,
     record_size: usize,
     found: Vec<(u64, MftRecord)>,
+    /// Index in `found` of the newest copy of each `(record number, sequence,
+    /// extension)`: older copies elsewhere on the device are not kept at all.
+    newest: HashMap<(u32, u16, bool), usize>,
     /// Merged base records by device offset, with the extension count they had.
     merged: HashMap<u64, (usize, FileInfo)>,
-    new_records: usize,
-    flushes: u32,
-    last_flush: Instant,
+    policy: FlushPolicy,
     read_errors: usize,
     capped: bool,
+    /// First mid-sweep flush failure (other than cancellation), reported at the end.
+    error: Option<BibFsError>,
 }
 
 impl<'a, 'e> RecordHunt<'a, 'e> {
@@ -368,7 +331,7 @@ impl<'a, 'e> RecordHunt<'a, 'e> {
         ctx: &'a TreeContext<'a>,
         em: &'a mut Emitter<'e>,
         opts: &'a ScanOptions,
-        sent: Sent,
+        sent: SentTracker,
     ) -> Self {
         let rs = fs.boot.mft_record_size as usize;
         let cs = u64::from(fs.boot.cluster_size);
@@ -400,12 +363,12 @@ impl<'a, 'e> RecordHunt<'a, 'e> {
             excluded: merged_ranges,
             record_size: rs,
             found: Vec::new(),
+            newest: HashMap::new(),
             merged: HashMap::new(),
-            new_records: 0,
-            flushes: 0,
-            last_flush: Instant::now(),
+            policy: FlushPolicy::new(),
             read_errors: 0,
             capped: false,
+            error: None,
         }
     }
 
@@ -440,16 +403,63 @@ impl<'a, 'e> RecordHunt<'a, 'e> {
                     }
                 };
                 if let Ok(r) = MftRecord::parse(&mut rbuf, ParseOptions::STRICT_LEAN) {
-                    if self.found.len() < MAX_SWEEP_RECORDS {
-                        self.found.push((phys, r));
-                        self.new_records += 1;
-                    } else {
-                        self.capped = true;
-                    }
+                    self.keep(phys, r);
                 }
             }
             i += SWEEP_STEP;
         }
+    }
+
+    /// Keeps a swept record unless it is a copy of what the mounted MFT holds or an
+    /// older copy of a record already kept (the newest log sequence number wins; the
+    /// first one found on a tie), so the record cap counts distinct records.
+    fn keep(&mut self, phys: u64, r: MftRecord) {
+        let ext = r.header.is_extension();
+        let Some(num) = r.header.record_number else {
+            self.push_found(phys, r);
+            return;
+        };
+        let seq = r.header.sequence;
+        if !ext
+            && self
+                .cat
+                .files
+                .get(&u64::from(num))
+                .is_some_and(|f| f.sequence == seq && f.in_use() == r.header.in_use())
+        {
+            return;
+        }
+        match self.newest.get(&(num, seq, ext)).copied() {
+            Some(i) => {
+                if let Some(slot) = self.found.get_mut(i) {
+                    if r.header.lsn > slot.1.header.lsn {
+                        *slot = (phys, r);
+                        self.policy.add(1);
+                    }
+                }
+            }
+            None => {
+                if self.push_found(phys, r) {
+                    self.newest.insert((num, seq, ext), self.found.len() - 1);
+                }
+            }
+        }
+    }
+
+    fn push_found(&mut self, phys: u64, r: MftRecord) -> bool {
+        if self.found.len() < MAX_SWEEP_RECORDS {
+            self.found.push((phys, r));
+            self.policy.add(1);
+            return true;
+        }
+        if !self.capped {
+            self.capped = true;
+            self.em.warn(format!(
+                "sweep: {MAX_SWEEP_RECORDS} distinct orphaned FILE records kept; later ones \
+                 are skipped"
+            ));
+        }
+        false
     }
 
     /// The driver's own sweep of the whole device (no fused sweep offered).
@@ -480,44 +490,38 @@ impl<'a, 'e> RecordHunt<'a, 'e> {
         Ok(())
     }
 
-    fn due(&self) -> bool {
-        if self.new_records == 0 {
-            return false;
+    /// Rebuilds the swept hierarchies and sends what is new, better placed or changed.
+    /// A mid-sweep flush re-places only the swept records that changed since the last
+    /// flush and the records below them (`O(Δ)`); the last flush re-checks the whole
+    /// tree, so anything a swept record moved is sent once more.
+    fn flush(&mut self, last: bool) -> Result<()> {
+        if self.policy.pending() == 0 && !(last && self.policy.flushes() == 0) {
+            return Ok(());
         }
-        let (n, t) = if self.flushes == 0 {
-            (FIRST_FLUSH_RECORDS, FIRST_FLUSH_INTERVAL)
+        let (infos, changed) = merge_records(self.fs, self.cat, &self.found, &mut self.merged);
+        let select = if last {
+            Select::All
         } else {
-            (
-                SUBSEQUENT_FLUSH_RECORDS.max(self.found.len() / 4),
-                SUBSEQUENT_FLUSH_INTERVAL,
-            )
+            Select::Swept(&changed)
         };
-        self.new_records >= n || self.last_flush.elapsed() >= t
-    }
-
-    /// Rebuilds the swept hierarchies and sends what is new or better placed.
-    fn flush(&mut self, last: bool) {
-        if self.new_records == 0 && !(last && self.flushes == 0) {
-            return;
-        }
-        let infos = merge_records(self.fs, self.cat, &self.found, &mut self.merged);
         let sent = &self.sent;
-        let entries = build_tree(self.ctx, self.cat, &infos, &mut |id, path, parent| {
-            !sent.is_current(id, path, parent)
+        let entries = build_tree(self.ctx, self.cat, &infos, select, &mut |id, sig| {
+            !sent.is_current(id, sig)
         });
-        self.sent.record(&entries);
-        if last {
-            // Placed even when the scan was stopped.
-            for batch in entries.chunks(DEFAULT_BATCH_SIZE) {
-                self.em.found += batch.len() as u64;
-                (self.em.emit)(ScanEvent::EntriesBatch(batch.to_vec()));
-            }
-        } else {
-            let _ = self.em.entries(entries, self.opts);
+        for (e, content) in &entries {
+            self.sent
+                .record_sig(e.id, PlaceSig::new(&e.path, e.parent_id, *content));
         }
-        self.new_records = 0;
-        self.flushes += 1;
-        self.last_flush = Instant::now();
+        let list = entries.into_iter().map(|(e, _)| e).collect();
+        // The last flush places even when the scan was stopped.
+        let opts = if last {
+            &ScanOptions::default()
+        } else {
+            self.opts
+        };
+        let result = send_all(self.em, list, opts);
+        self.policy.flushed();
+        result
     }
 
     fn summary(&mut self) {
@@ -527,16 +531,11 @@ impl<'a, 'e> RecordHunt<'a, 'e> {
                 self.read_errors
             ));
         }
-        if self.capped {
-            self.em.warn(format!(
-                "sweep: stopped keeping records after {MAX_SWEEP_RECORDS}"
-            ));
-        }
         let n = self.merged.len();
         if n > 0 {
             self.em.warn(format!(
                 "sweep: {n} orphaned FILE records found outside the MFT ({} incremental flushes)",
-                self.flushes
+                self.policy.flushes()
             ));
         }
     }
@@ -545,8 +544,11 @@ impl<'a, 'e> RecordHunt<'a, 'e> {
 impl SweepObserver for RecordHunt<'_, '_> {
     fn on_chunk(&mut self, offset: u64, data: &[u8]) {
         self.inspect(offset, data);
-        if !self.opts.is_cancelled() && self.due() {
-            self.flush(false);
+        if !self.opts.is_cancelled() && self.error.is_none() && self.policy.due(self.found.len()) {
+            match self.flush(false) {
+                Ok(()) | Err(BibFsError::Cancelled) => {}
+                Err(e) => self.error = Some(e),
+            }
         }
     }
 }
@@ -560,7 +562,7 @@ fn merge_records(
     cat: &Catalog,
     found: &[(u64, MftRecord)],
     cache: &mut HashMap<u64, (usize, FileInfo)>,
-) -> Vec<FileInfo> {
+) -> (Vec<FileInfo>, HashSet<u64>) {
     let mut best: HashMap<(u64, u16), usize> = HashMap::new();
     let mut keep = vec![true; found.len()];
     for (i, (_, r)) in found.iter().enumerate() {
@@ -613,6 +615,7 @@ fn merge_records(
         }
     }
     let mut out = Vec::new();
+    let mut changed: HashSet<u64> = HashSet::new();
     let mut live_keys: HashSet<u64> = HashSet::new();
     for &i in &kept {
         let Some((phys, r)) = found.get(i) else {
@@ -654,10 +657,21 @@ fn merge_records(
             &mut read_list,
         );
         cache.insert(*phys, (known.len(), info.clone()));
+        changed.insert(*phys);
         out.push(info);
     }
     cache.retain(|k, _| live_keys.contains(k));
-    out
+    (out, changed)
+}
+
+/// Which nodes [`build_tree`] produces entries for (with the directories needed to
+/// place them).
+#[derive(Clone, Copy)]
+enum Select<'s> {
+    /// Everything the options ask for.
+    All,
+    /// Swept records at these device offsets, and every swept record below them.
+    Swept(&'s HashSet<u64>),
 }
 
 /// Everything the tree builder needs besides the records.
@@ -712,8 +726,9 @@ fn build_tree(
     ctx: &TreeContext<'_>,
     cat: &Catalog,
     sweep: &[FileInfo],
-    want: &mut dyn FnMut(u64, &str, Option<u64>) -> bool,
-) -> Vec<FsEntry> {
+    select: Select<'_>,
+    want: &mut dyn FnMut(u64, &PlaceSig) -> bool,
+) -> Vec<(FsEntry, u64)> {
     // Node 0 is always the root directory.
     let synthetic_root = FileInfo {
         record: rec::ROOT,
@@ -771,7 +786,7 @@ fn build_tree(
         }
         nodes.push(Node {
             info: f,
-            id: SWEEP_FLAG | ((phys / 512) & KEY_MASK),
+            id: SWEEP_FLAG | (sweep_key(f, phys) & KEY_MASK),
             source: EntrySource::DeletedOrphan,
             swept_at: Some(phys),
         });
@@ -850,10 +865,51 @@ fn build_tree(
                     .is_some()
         })
     };
+    // Swept nodes at a changed offset or below one (memoized up the parent chain).
+    let mut dirty: Vec<Option<bool>> = Vec::new();
+    if let Select::Swept(changed) = select {
+        dirty = vec![None; nodes.len()];
+        for start in 0..nodes.len() {
+            let mut chain = Vec::new();
+            let mut cur = Some(start);
+            let mut result = false;
+            while let Some(c) = cur {
+                if let Some(Some(d)) = dirty.get(c) {
+                    result = *d;
+                    break;
+                }
+                let Some(at) = nodes.get(c).and_then(|n| n.swept_at) else {
+                    break; // the MFT's tree is unchanged
+                };
+                chain.push(c);
+                if changed.contains(&at) {
+                    result = true;
+                    break;
+                }
+                if chain.len() > MAX_DEPTH {
+                    break;
+                }
+                cur = parents.get(c).copied().flatten();
+                if cur.is_some_and(|p| chain.contains(&p)) {
+                    break;
+                }
+            }
+            for c in chain {
+                if let Some(d) = dirty.get_mut(c) {
+                    *d = Some(result);
+                }
+            }
+        }
+    }
+    let chosen = |i: usize| match select {
+        Select::All => true,
+        Select::Swept(_) => dirty.get(i).copied().flatten().unwrap_or(false),
+    };
     let mut selected = vec![false; nodes.len()];
     let mut included = vec![false; nodes.len()];
     for (i, n) in nodes.iter().enumerate() {
-        let wanted = (ctx.include_live || n.deleted()) && (!ctx.journal_view || in_journal(n));
+        let wanted =
+            chosen(i) && (ctx.include_live || n.deleted()) && (!ctx.journal_view || in_journal(n));
         if i == 0 || hidden.get(i).copied().unwrap_or(true) || !wanted {
             continue;
         }
@@ -874,7 +930,7 @@ fn build_tree(
             cur = parents.get(c).copied().flatten();
         }
     }
-    if ctx.include_live && !ctx.journal_view {
+    if ctx.include_live && !ctx.journal_view && matches!(select, Select::All) {
         if let Some(r) = included.get_mut(0) {
             *r = true;
         }
@@ -889,8 +945,8 @@ fn build_tree(
         }
     }
 
-    // Entries, parents first.
-    let mut out: Vec<(u32, FsEntry)> = Vec::new();
+    // Entries, parents first, each with its node's content fingerprint.
+    let mut out: Vec<(u32, FsEntry, u64)> = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         if !included.get(i).copied().unwrap_or(false) {
             continue;
@@ -899,16 +955,17 @@ fn build_tree(
             continue;
         };
         let parent_id = p.parent.and_then(|j| nodes.get(j)).map(|pn| pn.id);
-        if !want(n.id, &p.path, parent_id) {
+        let content = node_content(n.info);
+        if !want(n.id, &PlaceSig::new(&p.path, parent_id, content)) {
             continue;
         }
         let streams = i != 0 && selected.get(i).copied().unwrap_or(false);
         for e in make_entries(ctx, n, p, parent_id, i == 0, streams) {
-            out.push((p.depth, e));
+            out.push((p.depth, e, content));
         }
     }
-    out.sort_by_key(|(d, e)| (*d, e.id));
-    out.into_iter().map(|(_, e)| e).collect()
+    out.sort_by_key(|(d, e, _)| (*d, e.id));
+    out.into_iter().map(|(_, e, c)| (e, c)).collect()
 }
 
 /// Computes the path of node `start` (and of every unplaced ancestor).

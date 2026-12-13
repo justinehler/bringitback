@@ -16,9 +16,15 @@ const CHUNK: usize = 4096;
 /// Largest compression unit accepted (2 MiB clusters × 16 would be 32 MiB; cap lower).
 pub const MAX_CU_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Decompresses LZNT1 `input`, producing at most `limit` bytes. Damaged chunks end the
-/// output early instead of failing.
-pub fn decompress(input: &[u8], limit: usize) -> Vec<u8> {
+/// Decompresses LZNT1 `input`, producing at most `limit` bytes. The data ends at an
+/// end marker (a zero chunk header) or where `input` ends between chunks.
+///
+/// # Errors
+///
+/// [`BibFsError::Corrupt`](bib_fs::BibFsError::Corrupt) when a chunk is damaged (its
+/// payload runs past the end of `input`, or a back-reference points before the start
+/// of the chunk): its bytes are not known, so they are not returned as zeros.
+pub fn decompress(input: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::with_capacity(limit.min(1 << 20));
     let mut pos = 0usize;
     while out.len() < limit {
@@ -34,15 +40,17 @@ pub fn decompress(input: &[u8], limit: usize) -> Vec<u8> {
         }
         let size = usize::from(header & 0x0FFF) + 1; // payload bytes
         let Some(payload) = input.get(pos + 2..pos + 2 + size) else {
-            break;
+            return Err(corrupt(format!(
+                "LZNT1 chunk at byte {pos} runs past the compressed data"
+            )));
         };
-        pos += 2 + size;
         let chunk_start = out.len();
         if header & 0x8000 == 0 {
             out.extend_from_slice(payload);
         } else if !decompress_chunk(payload, &mut out, chunk_start) {
-            break;
+            return Err(corrupt(format!("damaged LZNT1 chunk at byte {pos}")));
         }
+        pos += 2 + size;
         // Every chunk but the last decompresses to exactly 4096 bytes.
         let produced = out.len() - chunk_start;
         if produced < CHUNK {
@@ -50,7 +58,7 @@ pub fn decompress(input: &[u8], limit: usize) -> Vec<u8> {
         }
     }
     out.truncate(limit);
-    out
+    Ok(out)
 }
 
 fn decompress_chunk(payload: &[u8], out: &mut Vec<u8>, start: usize) -> bool {
@@ -229,7 +237,7 @@ fn read_cu(
     } else if allocated >= clusters {
         Ok(raw)
     } else {
-        Ok(decompress(&raw, cu_bytes))
+        decompress(&raw, cu_bytes)
     }
 }
 
@@ -248,13 +256,13 @@ mod tests {
         let header: u16 = 0xB000 | (payload.len() as u16 - 1);
         let mut input = header.to_le_bytes().to_vec();
         input.extend_from_slice(&payload);
-        let out = decompress(&input, 12);
+        let out = decompress(&input, 12).unwrap();
         assert_eq!(&out, b"abcabcabcabc");
         // Uncompressed chunk followed by the end marker.
         let mut raw = (0x3000u16 | 4095).to_le_bytes().to_vec();
         raw.extend(std::iter::repeat_n(7u8, 4096));
         raw.extend_from_slice(&[0, 0]);
-        assert_eq!(decompress(&raw, 10_000), vec![7u8; 4096]);
+        assert_eq!(decompress(&raw, 10_000).unwrap(), vec![7u8; 4096]);
     }
 
     #[test]
@@ -318,6 +326,34 @@ mod tests {
                 x as u8
             })
             .collect();
-        assert!(decompress(&data, 65_536).len() <= 65_536);
+        if let Ok(out) = decompress(&data, 65_536) {
+            assert!(out.len() <= 65_536);
+        }
+    }
+
+    #[test]
+    fn damaged_chunks_are_corrupt_not_zeros() {
+        // A back-reference as the very first token of a chunk has nothing to copy.
+        let token: u16 = 6;
+        let mut payload = vec![0b0000_0001u8];
+        payload.extend_from_slice(&token.to_le_bytes());
+        let header: u16 = 0xB000 | (payload.len() as u16 - 1);
+        let mut input = header.to_le_bytes().to_vec();
+        input.extend_from_slice(&payload);
+        assert!(matches!(
+            decompress(&input, 4096),
+            Err(bib_fs::BibFsError::Corrupt(_))
+        ));
+        // A header claiming more payload than there is.
+        let mut short = (0xB000u16 | 100).to_le_bytes().to_vec();
+        short.extend_from_slice(&[0u8; 10]);
+        assert!(matches!(
+            decompress(&short, 4096),
+            Err(bib_fs::BibFsError::Corrupt(_))
+        ));
+        // Data ending between chunks is not damage.
+        let mut ok = (0x3000u16 | 3).to_le_bytes().to_vec();
+        ok.extend_from_slice(b"abcd");
+        assert_eq!(&decompress(&ok, 4).unwrap(), b"abcd");
     }
 }

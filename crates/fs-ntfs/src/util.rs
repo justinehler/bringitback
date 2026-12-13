@@ -1,4 +1,4 @@
-//! Bounds-checked little-endian field readers and small helpers.
+//! Bounds-checked little-endian field readers (from [`bib_io::bytes`]) and small helpers.
 
 use bib_fs::BibFsError;
 
@@ -10,54 +10,29 @@ pub(crate) fn corrupt(msg: impl Into<String>) -> BibFsError {
     BibFsError::Corrupt(msg.into())
 }
 
-#[inline]
-pub(crate) fn slice(buf: &[u8], offset: usize, len: usize) -> Option<&[u8]> {
-    buf.get(offset..offset.checked_add(len)?)
-}
+// Field readers: the shared `Option`-returning `bib_io::bytes` readers.
+pub(crate) use bib_io::bytes::sub as slice;
+pub(crate) use bib_io::bytes::try_le16 as u16_at;
+pub(crate) use bib_io::bytes::try_le32 as u32_at;
+pub(crate) use bib_io::bytes::try_le64 as u64_at;
+pub(crate) use bib_io::bytes::try_le_i64 as i64_at;
 
-#[inline]
-pub(crate) fn array<const N: usize>(buf: &[u8], offset: usize) -> Option<[u8; N]> {
-    let s = slice(buf, offset, N)?;
-    let mut out = [0u8; N];
-    out.copy_from_slice(s);
-    Some(out)
-}
-
+/// Byte at `offset`, `None` past the end.
 #[inline]
 pub(crate) fn u8_at(buf: &[u8], offset: usize) -> Option<u8> {
     buf.get(offset).copied()
 }
 
-#[inline]
-pub(crate) fn u16_at(buf: &[u8], offset: usize) -> Option<u16> {
-    array(buf, offset).map(u16::from_le_bytes)
-}
-
-#[inline]
-pub(crate) fn u32_at(buf: &[u8], offset: usize) -> Option<u32> {
-    array(buf, offset).map(u32::from_le_bytes)
-}
-
-#[inline]
-pub(crate) fn u64_at(buf: &[u8], offset: usize) -> Option<u64> {
-    array(buf, offset).map(u64::from_le_bytes)
-}
-
-#[inline]
-pub(crate) fn i64_at(buf: &[u8], offset: usize) -> Option<i64> {
-    array(buf, offset).map(i64::from_le_bytes)
-}
-
-/// Decodes UTF-16LE code units, replacing unpaired surrogates.
+/// Decodes UTF-16LE code units, replacing unpaired surrogates. NTFS names are counted,
+/// not NUL-terminated, so (unlike [`bib_io::bytes::utf16le`]) a NUL unit is kept.
 pub(crate) fn utf16le(bytes: &[u8]) -> String {
-    let units = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c));
-    char::decode_utf16(units)
-        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+    bib_io::bytes::utf16_units(
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c)),
+    )
 }
 
 /// Makes `name` safe as one path component: `/` and NUL become `_`; empty, `.` and `..`

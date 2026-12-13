@@ -226,7 +226,6 @@ impl HfsVolume {
 
     /// Opens the volume described by `located`.
     pub fn open_located(dev: Arc<dyn BlockDevice>, located: Located) -> Result<Self, BibFsError> {
-        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         let mut warnings = Vec::new();
         if let (Some(e), HeaderSource::Alternate { offset }) =
             (&located.primary_error, located.source)
@@ -483,7 +482,10 @@ impl HfsVolume {
         let total = u64::from(h.total_blocks);
         let (runs, _) = self.fork_runs(CNID_ALLOCATION, FORK_DATA, &h.allocation_file);
         let size = h.allocation_file.logical_size;
-        let mut bm = BlockBitmap::new(self.base(), h.block_size, total, false)?;
+        // Bounded by the device, so a crafted block count cannot force a huge bitmap.
+        let mut bm =
+            BlockBitmap::new_bounded(self.base(), h.block_size, total, false, self.dev.len())?;
+        let total = bm.block_count();
         let need = total.div_ceil(8).min(size);
         let mut chunk = vec![0u8; 1 << 20];
         let mut off = 0u64;

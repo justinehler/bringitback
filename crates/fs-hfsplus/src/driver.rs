@@ -46,6 +46,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use bib_fs::stream::FlushPolicy;
 use bib_fs::{
     read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockSweep, EntryKind,
     EntrySource, FilesystemDriver, FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs,
@@ -53,6 +54,7 @@ use bib_fs::{
     UnlockCredentials,
 };
 use bib_io::BlockDevice;
+use fs_apfs::lru::Lru;
 use serde_json::json;
 
 use crate::btree::{HeaderRec, Node, Overlay, NODE_DESC_SIZE};
@@ -64,8 +66,7 @@ use crate::compress;
 use crate::fs::{trim_runs, Geometry, HfsVolume};
 use crate::journal::{Journal, JournalBlock};
 use crate::recover::{
-    candidate_node_sizes, looks_like_leaf, read_free_space, FlushPolicy, NodeHunter, Recovered,
-    Tally,
+    candidate_node_sizes, looks_like_leaf, read_free_space, NodeHunter, Recovered, Tally,
 };
 use crate::scan::{emit_recovered, emit_view, runs_from_json, Ctx, Emitter, Index, Paths};
 use crate::volume::{self, HeaderSource, Located, VolumeHeader};
@@ -264,13 +265,10 @@ impl FilesystemDriver for HfsPlusDriver {
             vol,
             info,
             journal: Mutex::new(None),
-            chunk_cache: Mutex::new(None),
+            compressed: Lru::default(),
         }))
     }
 }
-
-/// A cached resource-fork chunk table: `(cache key, [(offset, len)])`.
-type ChunkTable = (u64, Vec<(u64, u64)>);
 
 /// The mined journal and what its nodes hold.
 struct JournalState {
@@ -285,8 +283,10 @@ struct HfsMounted {
     vol: HfsVolume,
     info: ProbeResult,
     journal: Mutex<Option<Arc<JournalState>>>,
-    /// Resource-fork chunk table of the compressed entry read last.
-    chunk_cache: Mutex<Option<ChunkTable>>,
+    /// Open compressed files (decoded inline data, chunk tables, last decoded chunk),
+    /// keyed by entry id and a hash of the decmpfs attribute and resource fork, so the
+    /// engine's 64 KiB reads don't re-decode the file each time.
+    compressed: Lru<(u64, u64), compress::CompressedFile>,
 }
 
 impl HfsMounted {
@@ -451,35 +451,37 @@ impl HfsMounted {
     }
 
     /// Leaf-looking nodes of `tree` outside `live`, added to `rec`.
+    /// Carves the free (non-live) leaf-looking nodes of `tree` into `rec`, reading the
+    /// tree file sequentially in large chunks. `live` is the tree's live leaf list when
+    /// already known (the catalog's, from [`Index::load`]), so the index is not walked
+    /// again.
+    #[allow(clippy::too_many_arguments)]
     fn sweep_tree(
         &self,
         tree: &crate::btree::BTree,
+        live: Option<&[u32]>,
         what: &str,
         rec: &mut Recovered,
         opts: &ScanOptions,
         em: &mut Emitter<'_>,
     ) -> Result<Tally, BibFsError> {
-        let mut w = Vec::new();
-        let live: HashSet<u32> = tree.leaf_nodes(&mut w).into_iter().collect();
+        let live: HashSet<u32> = match live {
+            Some(l) => l.iter().copied().collect(),
+            None => tree.leaf_nodes(&mut Vec::new()).into_iter().collect(),
+        };
         let p = self.vol.plausibility();
         let mut tally = Tally::default();
         let slots = tree.node_slots();
-        for n in 1..slots {
+        tree.for_each_node(1..slots, &mut |n, bytes| {
             if n % 256 == 0 {
                 opts.check_cancelled()?;
                 em.progress("free b-tree nodes", u64::from(n), u64::from(slots));
             }
-            if live.contains(&n) {
-                continue;
-            }
-            let Ok(bytes) = tree.read_node(n) else {
-                continue;
-            };
-            if !looks_like_leaf(&bytes) {
-                continue;
+            if live.contains(&n) || !looks_like_leaf(bytes) {
+                return Ok(true);
             }
             let t = rec.add_node(
-                &bytes,
+                bytes,
                 &p,
                 EntrySource::DeletedOrphan,
                 &format!("{what} free node {n}"),
@@ -488,7 +490,8 @@ impl HfsMounted {
             tally.catalog += t.catalog;
             tally.overflow += t.overflow;
             tally.decmpfs += t.decmpfs;
-        }
+            Ok(true)
+        })?;
         Ok(tally)
     }
 
@@ -560,12 +563,19 @@ impl HfsMounted {
                 }
             }
             em.phase("free b-tree nodes");
-            self.sweep_tree(vol.catalog(), "catalog", &mut rec, opts, em)?;
+            self.sweep_tree(
+                vol.catalog(),
+                Some(&index.leaves),
+                "catalog",
+                &mut rec,
+                opts,
+                em,
+            )?;
             if let Some(t) = vol.extents_tree() {
-                self.sweep_tree(t, "extents", &mut rec, opts, em)?;
+                self.sweep_tree(t, None, "extents", &mut rec, opts, em)?;
             }
             if let Some(t) = vol.attributes_tree() {
-                self.sweep_tree(t, "attributes", &mut rec, opts, em)?;
+                self.sweep_tree(t, None, "attributes", &mut rec, opts, em)?;
             }
         }
         em.phase("deleted entries");
@@ -575,7 +585,7 @@ impl HfsMounted {
             rec: Some(&rec),
             bitmap: bitmap.as_deref(),
         };
-        emit_recovered(&ctx, &rec, &mut paths, opts, em)?;
+        emit_recovered(&ctx, &rec, &mut paths, None, opts, em)?;
         em.flush();
         if opts.mode == ScanMode::FastOnly {
             return Ok(());
@@ -631,6 +641,7 @@ impl HfsMounted {
             lost: Vec::new(),
             lost_seen: HashSet::new(),
             reported: 0,
+            error: None,
         };
         let outcome = match sweep {
             Some(s) => match s.run(&mut hunt) {
@@ -658,8 +669,12 @@ impl HfsMounted {
             stop_flag: Arc::new(AtomicBool::new(false)),
             ..opts.clone()
         };
-        hunt.flush(true, &final_opts);
-        let (found, flushes) = (hunt.nodes_found, hunt.policy.count());
+        let finished = hunt.flush(true, &final_opts);
+        let outcome = match (hunt.error.take(), finished) {
+            (Some(e), _) | (None, Err(e)) => Err(e),
+            (None, Ok(())) => outcome,
+        };
+        let (found, flushes) = (hunt.nodes_found, hunt.policy.flushes());
         drop(hunt);
         if found > 0 {
             em.warn(format!(
@@ -812,21 +827,26 @@ impl MountedFs for HfsMounted {
                 .get("rsrc_size")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let mut cache = self
-                .chunk_cache
-                .lock()
-                .map_err(|_| BibFsError::Other("chunk cache poisoned".into()))?;
-            // Key the cache by id and attribute so a stale table is never reused.
-            let key = entry.id ^ u64::from(fnv1a(&attr));
-            let mut table = match cache.take() {
-                Some((k, t)) if k == key => Some(t),
-                _ => None,
-            };
-            let r = compress::read_at(dev, &attr, &rsrc, rsrc_size, &mut table, offset, buf);
-            if let Some(t) = table {
-                *cache = Some((key, t));
-            }
-            return r;
+            // Keyed by id, attribute and resource fork so a stale reader is never reused.
+            let key = (
+                entry.id,
+                bib_io::bytes::fnv64(&[
+                    &attr,
+                    &rsrc_size.to_le_bytes(),
+                    entry
+                        .fs_meta
+                        .get("rsrc_extents")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default()
+                        .as_bytes(),
+                ]),
+            );
+            let file = self.compressed.get_or_try_insert(key, || {
+                let f = compress::CompressedFile::open(dev, &attr, &rsrc, rsrc_size)?;
+                let weight = f.cached_bytes();
+                Ok::<_, BibFsError>((f, weight))
+            })?;
+            return file.read_at(dev, offset, buf);
         }
         Ok(read_from_extents(
             dev,
@@ -864,7 +884,12 @@ struct HfsHunt<'a, 'e> {
     lost: Vec<String>,
     lost_seen: HashSet<u64>,
     reported: usize,
+    /// First mid-sweep flush failure (other than cancellation), reported at the end.
+    error: Option<BibFsError>,
 }
+
+/// Most CNIDs re-placed by one incremental flush before it re-places everything.
+const MAX_AFFECTED: usize = 1 << 20;
 
 /// Adds the leaf node at the start of `bytes` (trying each node size) to `rec`;
 /// returns the size of the node that held records.
@@ -941,43 +966,45 @@ impl HfsHunt<'_, '_> {
         });
     }
 
-    /// Sends what is due (everything with `force`).
-    fn flush(&mut self, force: bool, opts: &ScanOptions) {
+    /// Sends what is due (everything with `force`). A mid-sweep flush re-places only
+    /// the items whose records changed since the last flush and the items below them
+    /// (`O(Δ)`); the final (`force`) flush re-places everything.
+    fn flush(&mut self, force: bool, opts: &ScanOptions) -> Result<(), BibFsError> {
+        self.policy.add(std::mem::take(&mut self.pending_nodes));
         let new_lost = self.lost.len() > self.reported;
-        if !force && !self.policy.due(self.pending_nodes, new_lost) {
-            return;
+        if !force && !new_lost && !self.policy.due(self.nodes_found) {
+            return Ok(());
         }
         for w in self.lost.iter().skip(self.reported) {
             self.em.warn(w.clone());
         }
         self.reported = self.lost.len();
-        if self.pending_nodes > 0 {
+        let mut result = Ok(());
+        if self.policy.pending() > 0 || force {
+            let affected = self.rec.take_affected(MAX_AFFECTED);
+            let only = if force { None } else { affected.as_ref() };
             let ctx = Ctx {
                 vol: self.vol,
                 index: self.index,
                 rec: Some(&*self.rec),
                 bitmap: self.bitmap,
             };
-            let _ = emit_recovered(&ctx, self.rec, self.paths, opts, self.em);
+            result = emit_recovered(&ctx, self.rec, self.paths, only, opts, self.em);
         }
-        self.pending_nodes = 0;
         self.policy.flushed();
+        result
     }
 }
 
 impl SweepObserver for HfsHunt<'_, '_> {
     fn on_chunk(&mut self, offset: u64, data: &[u8]) {
         self.inspect(offset, data);
-        if !self.opts.is_cancelled() {
+        if !self.opts.is_cancelled() && self.error.is_none() {
             let opts = self.opts;
-            self.flush(false, opts);
+            match self.flush(false, opts) {
+                Ok(()) | Err(BibFsError::Cancelled) => {}
+                Err(e) => self.error = Some(e),
+            }
         }
     }
-}
-
-/// FNV-1a of the decmpfs attribute (part of the chunk-cache key).
-fn fnv1a(b: &[u8]) -> u32 {
-    b.iter().fold(0x811C_9DC5u32, |h, &x| {
-        (h ^ u32::from(x)).wrapping_mul(0x0100_0193)
-    })
 }

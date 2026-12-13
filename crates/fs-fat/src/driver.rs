@@ -21,10 +21,11 @@
 
 use std::sync::Arc;
 
+use bib_fs::stream::Emitter;
 use bib_fs::{
     read_from_extents, AllocationBitmap, BibFsError, BlockSweep, EntryKind, FilesystemDriver,
     FilesystemKind, FsEntry, HistoryPoint, MountedFs, ProbeResult, ScanEvent, ScanMode,
-    ScanOptions, UnlockCredentials, DEFAULT_BATCH_SIZE,
+    ScanOptions, UnlockCredentials,
 };
 use bib_io::BlockDevice;
 use serde_json::json;
@@ -163,42 +164,12 @@ struct FatMounted {
     info: ProbeResult,
 }
 
-/// Batches entries for [`ScanEvent::EntriesBatch`].
-struct Emitter<'a> {
-    emit: &'a mut dyn FnMut(ScanEvent),
-    found: u64,
-}
-
-impl Emitter<'_> {
-    fn phase(&mut self, phase: &str) {
-        (self.emit)(ScanEvent::PhaseChanged {
-            phase: phase.to_string(),
-        });
-    }
-
-    fn entries(&mut self, list: Vec<FsEntry>, opts: &ScanOptions) -> Result<(), BibFsError> {
-        let mut it = list.into_iter();
-        loop {
-            opts.check_cancelled()?;
-            let batch: Vec<FsEntry> = it.by_ref().take(DEFAULT_BATCH_SIZE).collect();
-            if batch.is_empty() {
-                break;
-            }
-            self.found += batch.len() as u64;
-            (self.emit)(ScanEvent::EntriesBatch(batch));
-        }
-        Ok(())
-    }
-
-    fn progress(&mut self, phase: &str, opts: &ScanOptions) -> Result<(), BibFsError> {
-        (self.emit)(ScanEvent::Progress {
-            phase: phase.to_string(),
-            bytes_done: self.found,
-            bytes_total: 0,
-            entries_found: self.found,
-        });
-        opts.check_cancelled()
-    }
+/// Reports the entries found so far, then whether the scan was stopped.
+fn progress(out: &mut Emitter<'_>, phase: &str, opts: &ScanOptions) -> Result<(), BibFsError> {
+    out.flush();
+    let found = out.found();
+    out.progress(phase, found, 0);
+    opts.check_cancelled()
 }
 
 impl FatMounted {
@@ -213,9 +184,9 @@ impl FatMounted {
                 "history point {h:?} (FAT and exFAT keep no history)"
             )));
         }
-        let mut out = Emitter { emit, found: 0 };
+        let mut out = Emitter::new(emit);
         for w in self.vol.warnings() {
-            (out.emit)(ScanEvent::Warning(w.clone()));
+            out.warn(w.clone());
         }
         let mut walker = Walker::new(&self.vol, opts);
 
@@ -229,46 +200,46 @@ impl FatMounted {
                 .filter(|e| !e.deleted)
                 .cloned()
                 .collect();
-            stream.mark_emitted(live.iter().map(|e| e.id));
-            out.entries(live, opts)?;
+            stream.mark_emitted(&live);
+            out.extend(live, opts)?;
         }
-        out.progress("live tree", opts)?;
+        progress(&mut out, "live tree", opts)?;
 
         // Deleted entries the live metadata still describes, sent before the sweep.
         out.phase("deleted entries");
         walker.walk_deleted()?;
         walker.finalize();
         for w in std::mem::take(&mut walker.warnings) {
-            (out.emit)(ScanEvent::Warning(w));
+            out.warn(w);
         }
         let first = stream.take(&mut walker);
-        out.entries(first, opts)?;
+        out.extend(first, opts)?;
+        out.flush();
 
         // Orphaned directories in free space, streamed while the sweep runs.
         let mut sweep_cancelled = false;
         if opts.mode != ScanMode::FastOnly {
             if let Some(sweep) = sweep {
-                sweep_cancelled = sweep::run_with_sweep(&mut walker, out.emit, sweep, &mut stream)?;
+                sweep_cancelled = sweep::run_with_sweep(&mut walker, &mut out, sweep, &mut stream)?;
             } else {
                 out.phase("orphan sweep");
-                sweep::run(&mut walker, out.emit, &mut stream)?;
+                sweep::run(&mut walker, &mut out, &mut stream)?;
             }
         }
         walker.finalize();
         for w in std::mem::take(&mut walker.warnings) {
-            (out.emit)(ScanEvent::Warning(w));
+            out.warn(w);
         }
         let rest = stream.take(&mut walker);
         if sweep_cancelled {
             // Emit whatever was discovered before cancellation without checking the
             // stop flag again, then report Cancelled so the metadata pass is not marked done.
-            for batch in rest.chunks(DEFAULT_BATCH_SIZE) {
-                (out.emit)(ScanEvent::EntriesBatch(batch.to_vec()));
-            }
+            sweep::send(&mut out, rest);
             return Err(BibFsError::Cancelled);
         }
-        out.entries(rest, opts)?;
-        out.progress("complete", opts)
+        out.extend(rest, opts)?;
+        out.flush();
+        progress(&mut out, "complete", opts)
     }
 }
 

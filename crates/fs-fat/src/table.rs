@@ -13,8 +13,10 @@ use crate::le::read_lenient;
 pub const IN_MEMORY_FAT_LIMIT: u64 = 256 << 20;
 /// Page size of the on-demand FAT cache.
 const PAGE: u64 = 64 << 10;
-/// Pages kept by the on-demand cache before it is reset.
+/// Pages kept by the on-demand cache (128 MiB); the least recently used is evicted.
 const MAX_PAGES: usize = 2048;
+/// Pages of an on-demand table sampled (evenly spread) to score its damage.
+const SAMPLE_PAGES: u64 = 64;
 
 /// Width of FAT entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,9 +107,70 @@ enum Storage {
     Lazy {
         dev: Arc<dyn BlockDevice>,
         offset: u64,
+        /// Offsets of the other FAT copies, read for a page this copy cannot supply.
+        others: Vec<u64>,
         len: u64,
-        cache: Mutex<HashMap<u64, Arc<[u8]>>>,
+        cache: Mutex<PageCache>,
     },
+}
+
+/// Pages of an on-demand table, least recently used evicted first.
+#[derive(Default)]
+struct PageCache {
+    pages: HashMap<u64, (Arc<[u8]>, u64)>,
+    tick: u64,
+}
+
+impl PageCache {
+    /// Page `page` of the table at `offset` (`len` bytes), read on a miss. A page the
+    /// device cannot supply whole is read from the other copies instead, keeping the
+    /// most complete read.
+    fn page(
+        &mut self,
+        dev: &dyn BlockDevice,
+        offset: u64,
+        others: &[u64],
+        len: u64,
+        page: u64,
+    ) -> Option<Arc<[u8]>> {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some((d, used)) = self.pages.get_mut(&page) {
+            *used = tick;
+            return Some(Arc::clone(d));
+        }
+        let start = page.checked_mul(PAGE)?;
+        let want = usize::try_from(PAGE.min(len.checked_sub(start)?)).ok()?;
+        let mut best: Option<(Vec<u8>, usize)> = None;
+        for base in std::iter::once(offset).chain(others.iter().copied()) {
+            let Some(at) = base.checked_add(start) else {
+                continue;
+            };
+            if let Ok((buf, got)) = read_lenient(dev, at, want) {
+                let whole = got >= want;
+                if best.as_ref().is_none_or(|(_, g)| got > *g) {
+                    best = Some((buf, got));
+                }
+                if whole {
+                    break;
+                }
+            }
+        }
+        let (buf, _) = best?;
+        if self.pages.len() >= MAX_PAGES {
+            if let Some(old) = self
+                .pages
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| *k)
+            {
+                self.pages.remove(&old);
+            }
+        }
+        let d: Arc<[u8]> = buf.into();
+        self.pages.insert(page, (Arc::clone(&d), tick));
+        Some(d)
+    }
 }
 
 /// One copy of a File Allocation Table.
@@ -131,6 +194,16 @@ impl std::fmt::Debug for FatTable {
 impl FatTable {
     /// Loads FAT copy `copy` of `geo`.
     pub fn load(dev: &Arc<dyn BlockDevice>, geo: &Geometry, copy: u8) -> std::io::Result<Self> {
+        Self::load_limited(dev, geo, copy, IN_MEMORY_FAT_LIMIT)
+    }
+
+    /// [`load`](Self::load), reading tables larger than `in_memory` on demand.
+    fn load_limited(
+        dev: &Arc<dyn BlockDevice>,
+        geo: &Geometry,
+        copy: u8,
+        in_memory: u64,
+    ) -> std::io::Result<Self> {
         let width = FatWidth::for_kind(geo.kind);
         let entries = u64::from(geo.cluster_count) + 2;
         let len = width.bytes_for(entries).min(geo.fat_size);
@@ -138,7 +211,7 @@ impl FatTable {
             .fat_offset
             .checked_add(u64::from(copy) * geo.fat_size)
             .ok_or_else(|| bib_io::invalid_input("FAT offset overflows"))?;
-        let storage = if len <= IN_MEMORY_FAT_LIMIT {
+        let storage = if len <= in_memory {
             let (buf, n) = read_lenient(dev.as_ref(), offset, len as usize)?;
             if n == 0 && len > 0 {
                 return Err(std::io::Error::new(
@@ -148,11 +221,19 @@ impl FatTable {
             }
             Storage::Memory(buf)
         } else {
+            let others = (0..geo.num_fats)
+                .filter(|&c| c != copy)
+                .filter_map(|c| {
+                    geo.fat_offset
+                        .checked_add(u64::from(c).checked_mul(geo.fat_size)?)
+                })
+                .collect();
             Storage::Lazy {
                 dev: Arc::clone(dev),
                 offset,
+                others,
                 len,
-                cache: Mutex::new(HashMap::new()),
+                cache: Mutex::new(PageCache::default()),
             }
         };
         Ok(Self {
@@ -194,34 +275,29 @@ impl FatTable {
             Storage::Lazy {
                 dev,
                 offset,
+                others,
                 len,
                 cache,
             } => {
                 if at.checked_add(N as u64)? > *len {
                     return None;
                 }
+                // One lock per entry; an entry spans at most two pages.
+                let mut guard = cache.lock().ok()?;
                 let mut out = [0u8; N];
+                let mut held: Option<(u64, Arc<[u8]>)> = None;
                 for (i, o) in out.iter_mut().enumerate() {
                     let pos = at + i as u64;
                     let page = pos / PAGE;
-                    let data = {
-                        let mut guard = cache.lock().ok()?;
-                        if guard.len() >= MAX_PAGES && !guard.contains_key(&page) {
-                            guard.clear();
-                        }
-                        match guard.get(&page) {
-                            Some(d) => Arc::clone(d),
-                            None => {
-                                let want = PAGE.min(len - page * PAGE) as usize;
-                                let (buf, _) =
-                                    read_lenient(dev.as_ref(), offset + page * PAGE, want).ok()?;
-                                let d: Arc<[u8]> = buf.into();
-                                guard.insert(page, Arc::clone(&d));
-                                d
-                            }
+                    let data = match &held {
+                        Some((p, d)) if *p == page => Arc::clone(d),
+                        _ => {
+                            let d = guard.page(dev.as_ref(), *offset, others, *len, page)?;
+                            held = Some((page, Arc::clone(&d)));
+                            d
                         }
                     };
-                    *o = *data.get((pos % PAGE) as usize)?;
+                    *o = *data.get(usize::try_from(pos % PAGE).ok()?)?;
                 }
                 Some(out)
             }
@@ -311,8 +387,8 @@ impl FatTable {
     }
 
     /// A damage score of this copy (0 = looks healthy): a wrong media / signature entry
-    /// counts heavily, each out-of-range link once. Large on-demand tables only check
-    /// their header.
+    /// counts heavily, each out-of-range link once. Large on-demand tables check their
+    /// header and [`SAMPLE_PAGES`] pages spread evenly over the table.
     pub fn damage_score(&self, media: Option<u8>) -> u64 {
         let mut score = 0u64;
         let e0 = self.raw(0).unwrap_or(0);
@@ -324,10 +400,29 @@ impl FatTable {
         if !header_ok {
             score += 1 << 20;
         }
-        if let Storage::Memory(_) = self.storage {
-            for c in 2..=self.max_cluster {
-                if self.entry(c) == FatEntry::Invalid {
-                    score += 1;
+        match &self.storage {
+            Storage::Memory(_) => {
+                for c in 2..=self.max_cluster {
+                    if self.entry(c) == FatEntry::Invalid {
+                        score += 1;
+                    }
+                }
+            }
+            Storage::Lazy { len, .. } => {
+                let per_page = (PAGE / self.width.bytes_for(1).max(1)).max(1);
+                let pages = len.div_ceil(PAGE).max(1);
+                let step = (pages / SAMPLE_PAGES).max(1);
+                for page in (0..pages).step_by(usize::try_from(step).unwrap_or(1)) {
+                    let first = page.saturating_mul(per_page).max(2);
+                    let last = (page + 1)
+                        .saturating_mul(per_page)
+                        .min(u64::from(self.max_cluster) + 1);
+                    for c in first..last {
+                        let Ok(c) = u32::try_from(c) else { break };
+                        if self.entry(c) == FatEntry::Invalid {
+                            score += 1;
+                        }
+                    }
                 }
             }
         }
@@ -430,5 +525,139 @@ mod tests {
         assert_eq!(t.damage_score(Some(0xF8)), 0);
         assert!(t.damage_score(Some(0xF0)) > 0);
         assert_eq!(u32_at(&[1, 0, 0, 0], 0), 1);
+    }
+
+    /// A device whose bytes in `bad` cannot be read.
+    struct Holey {
+        data: Vec<u8>,
+        bad: std::ops::Range<u64>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BlockDevice for Holey {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let end = offset + buf.len() as u64;
+            if offset < self.bad.end && end > self.bad.start {
+                return Err(std::io::Error::other("bad sector"));
+            }
+            let Some(src) = self.data.get(offset as usize..) else {
+                return Ok(0);
+            };
+            let n = src.len().min(buf.len());
+            buf[..n].copy_from_slice(&src[..n]);
+            Ok(n)
+        }
+
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
+    fn fat32_geometry(clusters: u32) -> Geometry {
+        let fat_size = u64::from(clusters + 2) * 4;
+        Geometry {
+            kind: FilesystemKind::Fat32,
+            base: 0,
+            bytes_per_sector: 512,
+            cluster_size: 4096,
+            fat_offset: 0,
+            fat_size,
+            num_fats: 2,
+            data_offset: 2 * fat_size,
+            cluster_count: clusters,
+            declared_cluster_count: clusters,
+            root: crate::geometry::RootLocation::Cluster(2),
+            total_bytes: 2 * fat_size + u64::from(clusters) * 4096,
+        }
+    }
+
+    #[test]
+    fn lazy_tables_fall_back_per_page_and_evict_lru() {
+        // Two copies of a 200 000-cluster FAT32 table (13 pages each): cluster `c`
+        // links to `c + 1`. The third page of copy 1 is unreadable.
+        let clusters = 200_000u32;
+        let geo = fat32_geometry(clusters);
+        let fat = geo.fat_size as usize;
+        let mut data = vec![0u8; 2 * fat];
+        for copy in 0..2 {
+            for c in 0..clusters + 2 {
+                let v: u32 = match c {
+                    0 | 1 => 0x0FFF_FFF8,
+                    _ if c == clusters + 1 => 0x0FFF_FFFF,
+                    _ => c + 1,
+                };
+                let at = copy * fat + c as usize * 4;
+                data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let bad = 2 * PAGE..2 * PAGE + 512;
+        let holey = Arc::new(Holey {
+            data,
+            bad,
+            reads: Default::default(),
+        });
+        let dev: Arc<dyn BlockDevice> = holey.clone();
+        let t = FatTable::load_limited(&dev, &geo, 0, 0).unwrap();
+        assert!(matches!(t.storage, Storage::Lazy { .. }));
+        // The bad page is served by copy 2.
+        let c = u32::try_from(2 * PAGE / 4).unwrap() + 5;
+        assert_eq!(t.entry(c), FatEntry::Next(c + 1));
+        // Entries straddling no page boundary still read once per page.
+        let before = holey.reads.load(std::sync::atomic::Ordering::Relaxed);
+        for c in 2..16_000 {
+            assert_eq!(t.entry(c), FatEntry::Next(c + 1));
+        }
+        let after = holey.reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after - before <= 1, "{} reads", after - before);
+        // Sampling covers the whole table and sees no damage.
+        assert_eq!(t.damage_score(Some(0xF8)), 0);
+
+        // The cache keeps at most MAX_PAGES pages, dropping the least recently used.
+        let mut cache = PageCache::default();
+        for page in 0..MAX_PAGES as u64 + 5 {
+            let p = page % 13;
+            cache
+                .page(dev.as_ref(), 0, &[geo.fat_size], geo.fat_size, p)
+                .unwrap();
+        }
+        assert!(cache.pages.len() <= 13);
+        let mut big = PageCache::default();
+        let len = (MAX_PAGES as u64 + 3) * PAGE;
+        let mem: Arc<dyn BlockDevice> = Arc::new(bib_io::MemoryBlockDevice::new(vec![0u8; 1]));
+        for page in 0..MAX_PAGES as u64 + 3 {
+            big.page(mem.as_ref(), 0, &[], len, page).unwrap();
+            // Page 0 stays hot.
+            big.page(mem.as_ref(), 0, &[], len, 0).unwrap();
+        }
+        assert_eq!(big.pages.len(), MAX_PAGES);
+        assert!(big.pages.contains_key(&0));
+        assert!(!big.pages.contains_key(&1));
+    }
+
+    #[test]
+    fn lazy_damage_is_sampled() {
+        // Copy 1 holds garbage links throughout; copy 2 is clean.
+        let clusters = 200_000u32;
+        let geo = fat32_geometry(clusters);
+        let fat = geo.fat_size as usize;
+        let mut data = vec![0u8; 2 * fat];
+        for copy in 0..2 {
+            for c in 0..clusters + 2 {
+                let v: u32 = match (c, copy) {
+                    (0 | 1, _) => 0x0FFF_FFF8,
+                    (_, 0) if c % 7 == 0 => 1,
+                    _ => 0x0FFF_FFFF,
+                };
+                let at = copy * fat + c as usize * 4;
+                data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::MemoryBlockDevice::new(data));
+        let one = FatTable::load_limited(&dev, &geo, 0, 0).unwrap();
+        let two = FatTable::load_limited(&dev, &geo, 1, 0).unwrap();
+        assert!(one.damage_score(Some(0xF8)) > 0);
+        assert_eq!(two.damage_score(Some(0xF8)), 0);
     }
 }

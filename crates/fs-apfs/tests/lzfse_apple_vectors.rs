@@ -7,8 +7,7 @@
 //! here, and the 64 KiB text input is regenerated exactly.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use fs_apfs::decmpfs::{decode_unit, Compression};
-use fs_apfs::lzfse;
+use fs_apfs::decmpfs::{decode_unit, lzfse_decode, Compression};
 use sha2::{Digest, Sha256};
 
 fn hex(d: &[u8]) -> String {
@@ -64,18 +63,18 @@ const VECTORS: &[(&str, &[u8], usize, &str)] = &[
 #[test]
 fn apple_encoded_streams_decode_exactly() {
     for (name, data, len, sha) in VECTORS {
-        let out = lzfse::decode(data, *len).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let out = lzfse_decode(data, *len).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(&hex(&out), sha, "{name}");
         // Through decmpfs, as an inline (type 11) and a resource-fork (type 12) unit.
         for kind in [Compression::LzfseInline, Compression::LzfseResource] {
             assert_eq!(decode_unit(kind, data, *len).unwrap(), out, "{name}");
         }
         // Wrong expected sizes are rejected.
-        assert!(lzfse::decode(data, len - 1).is_err(), "{name}");
-        assert!(lzfse::decode(data, len + 1).is_err(), "{name}");
+        assert!(lzfse_decode(data, len - 1).is_err(), "{name}");
+        assert!(lzfse_decode(data, len + 1).is_err(), "{name}");
     }
     assert_eq!(
-        lzfse::decode(VECTORS[0].1, 65536).unwrap(),
+        lzfse_decode(VECTORS[0].1, 65536).unwrap(),
         text64k(),
         "regenerated input matches byte for byte"
     );
@@ -85,7 +84,7 @@ fn apple_encoded_streams_decode_exactly() {
 fn damaged_apple_streams_fail_cleanly() {
     for (name, data, len, _) in VECTORS {
         for cut in (0..data.len()).step_by(7) {
-            let _ = lzfse::decode(&data[..cut], *len);
+            let _ = lzfse_decode(&data[..cut], *len);
         }
         let mut x = 0x9E37_79B9u32;
         for _ in 0..2000 {
@@ -97,7 +96,7 @@ fn damaged_apple_streams_fail_cleanly() {
                 let i = (x as usize) % d.len();
                 d[i] ^= (x >> 8) as u8 | 1;
             }
-            let r = lzfse::decode(&d, *len);
+            let r = lzfse_decode(&d, *len);
             if let Ok(out) = r {
                 assert_eq!(out.len(), *len, "{name}");
             }

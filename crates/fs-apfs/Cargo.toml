@@ -16,10 +16,9 @@ miniz_oxide.workspace = true
 serde_json.workspace = true
 unicode-normalization.workspace = true
 sha2.workspace = true
-# APFS native encryption: AES block cipher (XTS and RFC 3394 are built on it in
-# `crypto`), HMAC for PBKDF2 / keybag blob verification, and key-material wiping.
-aes = { version = "0.8", features = ["zeroize"] }
-hmac = "0.12"
+# APFS native encryption: AES-XTS, RFC 3394, PBKDF2 and HMAC from the shared
+# `bib_crypto::primitives`, plus key-material wiping.
+bib-crypto.workspace = true
 zeroize = "1"
 
 [lints]

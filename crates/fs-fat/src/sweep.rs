@@ -4,11 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use bib_fs::{
-    BibFsError, BlockSweep, FilesystemKind, FsEntry, ScanEvent, SweepObserver, DEFAULT_BATCH_SIZE,
-};
+use bib_fs::stream::{Emitter, FlushPolicy, PlaceSig, SentTracker};
+use bib_fs::{BibFsError, BlockSweep, FilesystemKind, FsEntry, ScanOptions, SweepObserver};
 use serde_json::json;
 
 use crate::bpb::parse_fat_boot;
@@ -252,23 +250,14 @@ fn walk_fragment(w: &mut Walker<'_>, f: (u64, usize, u32, usize)) -> Result<(), 
     )
 }
 
-/// First mid-sweep flush after this many directory clusters (or any lost boot
-/// sector).
-const FIRST_FLUSH_UNITS: usize = 8;
-/// Later flushes after this many directory clusters.
-const SUBSEQUENT_FLUSH_UNITS: usize = 2_048;
-/// Time after which pending clusters are flushed before the first flush.
-const FIRST_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-/// Time after which pending clusters are flushed later on.
-const SUBSEQUENT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
-
 /// Incremental emission of the walker's entries: what is new since the last call,
 /// with the live ancestors deleted entries need (when live entries are not wanted),
-/// then entries changed since they were sent (adopted orphan subtrees).
+/// then entries whose placement or content changed since they were sent (adopted
+/// orphan subtrees).
 #[derive(Debug, Default)]
 pub(crate) struct Stream {
     next: usize,
-    emitted: HashSet<u64>,
+    sent: SentTracker,
     index: HashMap<u64, usize>,
     indexed: usize,
     include_live: bool,
@@ -282,9 +271,9 @@ impl Stream {
         }
     }
 
-    /// Records ids sent by the caller.
-    pub(crate) fn mark_emitted(&mut self, ids: impl IntoIterator<Item = u64>) {
-        self.emitted.extend(ids);
+    /// Records entries sent by the caller.
+    pub(crate) fn mark_emitted(&mut self, entries: &[FsEntry]) {
+        self.sent.record_all(entries);
     }
 
     /// Entries to send now.
@@ -300,7 +289,7 @@ impl Stream {
         let mut round: HashSet<u64> = HashSet::new();
         for i in self.next..len {
             let Some(e) = w.entries.get(i) else { break };
-            if !e.deleted || self.emitted.contains(&e.id) {
+            if !e.deleted || self.sent.contains(e.id) {
                 continue;
             }
             if !self.include_live {
@@ -309,7 +298,7 @@ impl Stream {
                 let mut guard = 0;
                 while let Some(p) = cur {
                     guard += 1;
-                    if guard > 4096 || self.emitted.contains(&p) {
+                    if guard > 4096 || self.sent.contains(p) {
                         break;
                     }
                     let Some(pe) = self.index.get(&p).and_then(|&x| w.entries.get(x)) else {
@@ -322,20 +311,28 @@ impl Stream {
                     cur = pe.parent_id;
                 }
                 for a in chain.into_iter().rev() {
-                    if self.emitted.insert(a.id) {
+                    if !self.sent.contains(a.id) {
+                        self.sent.record(&a);
                         round.insert(a.id);
                         out.push(a);
                     }
                 }
             }
-            self.emitted.insert(e.id);
+            self.sent.record(e);
             round.insert(e.id);
             out.push(e.clone());
         }
         self.next = len;
+        // Changed entries already sent: re-sent only when their place or content moved
+        // on (never back from the tree to the orphan folder).
         for i in std::mem::take(&mut w.dirty) {
             let Some(e) = w.entries.get(i) else { continue };
-            if round.insert(e.id) && self.emitted.contains(&e.id) {
+            if !round.insert(e.id) || !self.sent.contains(e.id) {
+                continue;
+            }
+            let sig = PlaceSig::of_entry(e);
+            if !self.sent.is_current(e.id, &sig) {
+                self.sent.record_sig(e.id, sig);
                 out.push(e.clone());
             }
         }
@@ -345,12 +342,10 @@ impl Stream {
 
 /// Sends `list` in batches without checking the stop flag (a stopped sweep still
 /// places what it found).
-fn send(emit: &mut dyn FnMut(ScanEvent), list: Vec<FsEntry>) {
-    let mut it = list.into_iter().peekable();
-    while it.peek().is_some() {
-        let batch: Vec<FsEntry> = it.by_ref().take(DEFAULT_BATCH_SIZE).collect();
-        emit(ScanEvent::EntriesBatch(batch));
-    }
+pub(crate) fn send(em: &mut Emitter<'_>, list: Vec<FsEntry>) {
+    // Uncancellable options never fail.
+    let _ = em.extend(list, &ScanOptions::default());
+    em.flush();
 }
 
 /// What the sweep found and has not walked yet.
@@ -365,9 +360,9 @@ struct Pending {
     vbrs_done: usize,
 }
 
-struct FatSweepObserver<'a, 'w> {
+struct FatSweepObserver<'a, 'w, 'e> {
     w: &'a mut Walker<'w>,
-    emit: &'a mut dyn FnMut(ScanEvent),
+    em: &'a mut Emitter<'e>,
     stream: &'a mut Stream,
     geo: Geometry,
     fat_opts: fat_dir::ParseOptions,
@@ -376,23 +371,21 @@ struct FatSweepObserver<'a, 'w> {
     first_reserved: u64,
     fat_limit: u64,
     pending: Pending,
-    /// Directory clusters found since the last flush.
+    /// Directory clusters found, and when to walk them.
+    policy: FlushPolicy,
+    /// Directory clusters found so far.
     units: usize,
     /// End of the last chunk seen.
     swept: u64,
-    last_flush: Instant,
-    flushes: u32,
+    /// First mid-sweep flush failure (other than cancellation), reported at the end.
+    error: Option<BibFsError>,
     /// Pending partial cluster straddling the previous chunk's end when `data_offset`
     /// is not aligned to `cluster_size`.
     carry: Option<(u32, u64, Vec<u8>)>,
 }
 
-impl<'a, 'w> FatSweepObserver<'a, 'w> {
-    fn new(
-        w: &'a mut Walker<'w>,
-        emit: &'a mut dyn FnMut(ScanEvent),
-        stream: &'a mut Stream,
-    ) -> Self {
+impl<'a, 'w, 'e> FatSweepObserver<'a, 'w, 'e> {
+    fn new(w: &'a mut Walker<'w>, em: &'a mut Emitter<'e>, stream: &'a mut Stream) -> Self {
         let geo = w.vol.geometry().clone();
         let bps = u64::from(geo.bytes_per_sector).max(512);
         let first_reserved = if geo.is_exfat() { 24 * bps } else { bps };
@@ -405,7 +398,7 @@ impl<'a, 'w> FatSweepObserver<'a, 'w> {
         };
         Self {
             w,
-            emit,
+            em,
             stream,
             geo,
             fat_opts,
@@ -414,10 +407,10 @@ impl<'a, 'w> FatSweepObserver<'a, 'w> {
             first_reserved,
             fat_limit,
             pending: Pending::default(),
+            policy: FlushPolicy::new(),
             units: 0,
             swept: 0,
-            last_flush: Instant::now(),
-            flushes: 0,
+            error: None,
             carry: None,
         }
     }
@@ -448,6 +441,7 @@ impl<'a, 'w> FatSweepObserver<'a, 'w> {
                     parent_cluster: dp.parent_cluster,
                 });
                 self.units += 1;
+                self.policy.add(1);
             }
         }
         if self.geo.is_exfat() {
@@ -461,6 +455,7 @@ impl<'a, 'w> FatSweepObserver<'a, 'w> {
                     .collect();
                 found.exfat.insert(cluster, kids);
                 self.units += 1;
+                self.policy.add(1);
             }
         } else if fat_dir::dot_pair(cl, self.geo.uses_high_cluster()).is_none() {
             let (valid, invalid, _) = fat_dir::directory_likeness(cl, &self.fat_opts);
@@ -470,69 +465,68 @@ impl<'a, 'w> FatSweepObserver<'a, 'w> {
         }
     }
 
-    /// `true` when a flush is due.
+    /// `true` when a flush is due (any lost boot sector flushes at once).
     fn due(&self) -> bool {
-        let new_vbr = self.pending.found.vbrs.len() > self.pending.vbrs_done;
-        if new_vbr {
-            return true;
-        }
-        if self.units == 0 {
-            return false;
-        }
-        let (n, t) = if self.flushes == 0 {
-            (FIRST_FLUSH_UNITS, FIRST_FLUSH_INTERVAL)
-        } else {
-            (SUBSEQUENT_FLUSH_UNITS, SUBSEQUENT_FLUSH_INTERVAL)
-        };
-        self.units >= n || self.last_flush.elapsed() >= t
+        self.pending.found.vbrs.len() > self.pending.vbrs_done || self.policy.due(self.units)
     }
 
-    /// Walks what is ready and sends the new entries.
-    fn flush(&mut self, last: bool) {
+    /// Walks what is ready and sends the new entries. A mid-sweep failure is kept and
+    /// stops further mid-sweep flushes; the last flush always places what was found
+    /// and then reports the first failure.
+    fn flush(&mut self, last: bool) -> Result<(), BibFsError> {
         let swept = if last { u64::MAX } else { self.swept };
         // The last flush places everything found even when the scan was stopped (the
         // bytes already swept are not read again when it resumes).
         self.w.ignore_stop = last;
-        let r = rebuild(self.w, &mut self.pending, &mut *self.emit, swept, last);
+        let r = rebuild(self.w, &mut self.pending, self.em, swept, last);
         self.w.ignore_stop = false;
-        if r.is_err() && !last {
-            return;
-        }
+        let r = match r {
+            Err(e) if !last => {
+                if !matches!(e, BibFsError::Cancelled) {
+                    self.error.get_or_insert(e);
+                }
+                return Ok(());
+            }
+            r => r,
+        };
         self.w.finalize();
         for w in std::mem::take(&mut self.w.warnings) {
-            (self.emit)(ScanEvent::Warning(w));
+            self.em.warn(w);
         }
         let list = self.stream.take(self.w);
-        send(&mut *self.emit, list);
-        self.units = 0;
-        self.flushes += 1;
-        self.last_flush = Instant::now();
+        send(self.em, list);
+        self.policy.flushed();
+        match self.error.take() {
+            Some(e) if last => Err(e),
+            Some(e) => {
+                self.error = Some(e);
+                Ok(())
+            }
+            None if last => r,
+            None => Ok(()),
+        }
     }
 
     /// Reports sweep progress (own read loop only).
     fn progress(&mut self, done: u64, total: u64) {
-        (self.emit)(ScanEvent::Progress {
-            phase: "orphan sweep".into(),
-            bytes_done: done,
-            bytes_total: total,
-            entries_found: self.w.entries.len() as u64,
-        });
+        self.em.progress("orphan sweep", done, total);
     }
 }
 
-impl SweepObserver for FatSweepObserver<'_, '_> {
+impl SweepObserver for FatSweepObserver<'_, '_, '_> {
     fn on_chunk(&mut self, phys_offset: u64, data: &[u8]) {
         self.observe(phys_offset, data);
         self.swept = self
             .swept
             .max(phys_offset.saturating_add(data.len() as u64));
-        if !self.w.opts.is_cancelled() && self.due() {
-            self.flush(false);
+        if !self.w.opts.is_cancelled() && self.error.is_none() && self.due() {
+            // Mid-sweep failures are kept in `self.error`.
+            let _ = self.flush(false);
         }
     }
 }
 
-impl FatSweepObserver<'_, '_> {
+impl FatSweepObserver<'_, '_, '_> {
     fn observe(&mut self, phys_offset: u64, data: &[u8]) {
         let chunk_start = phys_offset;
         let chunk_end = phys_offset.saturating_add(data.len() as u64);
@@ -611,7 +605,7 @@ impl FatSweepObserver<'_, '_> {
 
 /// Reads the reserved sectors and the free clusters itself, feeding the observer
 /// (used when the engine offers no fused sweep).
-fn read_free_space(o: &mut FatSweepObserver<'_, '_>) -> Result<(), BibFsError> {
+fn read_free_space(o: &mut FatSweepObserver<'_, '_, '_>) -> Result<(), BibFsError> {
     let geo = o.geo.clone();
     let dev = Arc::clone(o.w.vol.device());
     let cs = u64::from(geo.cluster_size);
@@ -642,10 +636,10 @@ fn read_free_space(o: &mut FatSweepObserver<'_, '_>) -> Result<(), BibFsError> {
                     let buf = buf.get(..got).unwrap_or_default();
                     o.on_chunk(phys, buf);
                 }
-                Err(e) => (o.emit)(ScanEvent::Warning(format!(
+                Err(e) => o.em.warn(format!(
                     "orphan sweep: unreadable clusters {c}..{}: {e}",
                     c + n
-                ))),
+                )),
             }
             done += u64::from(n) * cs;
             c += n;
@@ -662,13 +656,13 @@ fn read_free_space(o: &mut FatSweepObserver<'_, '_>) -> Result<(), BibFsError> {
 /// found.
 pub(crate) fn run(
     w: &mut Walker<'_>,
-    emit: &mut dyn FnMut(ScanEvent),
+    em: &mut Emitter<'_>,
     stream: &mut Stream,
 ) -> Result<(), BibFsError> {
-    let mut o = FatSweepObserver::new(w, emit, stream);
+    let mut o = FatSweepObserver::new(w, em, stream);
     let r = read_free_space(&mut o);
-    o.flush(true);
-    r
+    let placed = o.flush(true);
+    r.and(placed)
 }
 
 /// Runs the engine's fused sweep shared with the carver, walking and streaming
@@ -676,13 +670,13 @@ pub(crate) fn run(
 /// before reaching the end.
 pub(crate) fn run_with_sweep(
     w: &mut Walker<'_>,
-    emit: &mut dyn FnMut(ScanEvent),
+    em: &mut Emitter<'_>,
     sweep: &mut dyn BlockSweep,
     stream: &mut Stream,
 ) -> Result<bool, BibFsError> {
-    let mut o = FatSweepObserver::new(w, emit, stream);
+    let mut o = FatSweepObserver::new(w, em, stream);
     let report = sweep.run(&mut o);
-    o.flush(true);
+    o.flush(true)?;
     Ok(!report?.complete)
 }
 
@@ -693,7 +687,7 @@ pub(crate) fn run_with_sweep(
 fn rebuild(
     w: &mut Walker<'_>,
     p: &mut Pending,
-    emit: &mut dyn FnMut(ScanEvent),
+    em: &mut Emitter<'_>,
     swept: u64,
     last: bool,
 ) -> Result<(), BibFsError> {
@@ -702,10 +696,10 @@ fn rebuild(
     let found = std::mem::take(&mut p.found);
 
     for v in found.vbrs.iter().skip(p.vbrs_done) {
-        emit(ScanEvent::Warning(format!(
+        em.warn(format!(
             "lost {} boot sector at byte {} (volume start {}, {} byte clusters)",
             v.geometry.kind, v.offset, v.geometry.base, v.geometry.cluster_size
-        )));
+        ));
         if !v.geometry.is_exfat() && !w.geos.iter().any(|g| same_layout(g, &v.geometry)) {
             let mut g = v.geometry.clone();
             g.clamp_to_device(dev_len);
@@ -741,10 +735,10 @@ fn rebuild(
         let Some(g) = infer_geometry(&unmatched, dev_len, active.kind) else {
             break;
         };
-        emit(ScanEvent::Warning(format!(
+        em.warn(format!(
             "inferred an earlier FAT layout from orphaned directories: {} byte clusters, data area at byte {}",
             g.cluster_size, g.data_offset
-        )));
+        ));
         w.geos.push(g);
         w.geo_labels.push("inferred".into());
         let before = unmatched.len();

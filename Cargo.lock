@@ -529,11 +529,10 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 name = "fs-apfs"
 version = "0.0.8"
 dependencies = [
- "aes",
+ "bib-crypto",
  "bib-fs",
  "bib-io",
  "bib-partitions",
- "hmac",
  "miniz_oxide 0.8.9",
  "serde_json",
  "sha2",

@@ -549,22 +549,25 @@ impl VolumeEncryption {
 /// `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`, stripping whitespace and hyphens first.
 fn normalize_recovery_key(raw: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let s = std::str::from_utf8(raw).ok()?;
-    let alnum: String = s
-        .chars()
-        .filter(|c| !matches!(c, '-' | ' ' | '\t' | '\r' | '\n'))
-        .collect();
+    // Every intermediate copy of the key is wiped on drop; the buffers are sized up
+    // front so no reallocation leaves an unwiped copy behind.
+    let mut alnum = Zeroizing::new(String::with_capacity(raw.len()));
+    alnum.extend(
+        s.chars()
+            .filter(|c| !matches!(c, '-' | ' ' | '\t' | '\r' | '\n')),
+    );
     if alnum.len() != 24 || !alnum.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
-    let upper = alnum.to_ascii_uppercase();
-    let mut formatted = Vec::with_capacity(29);
+    let upper = Zeroizing::new(alnum.to_ascii_uppercase());
+    let mut formatted = Zeroizing::new(Vec::with_capacity(29));
     for (i, chunk) in upper.as_bytes().chunks(4).enumerate() {
         if i > 0 {
             formatted.push(b'-');
         }
         formatted.extend_from_slice(chunk);
     }
-    Some(Zeroizing::new(formatted))
+    Some(formatted)
 }
 
 /// Derives the password key and unwraps a KEK; `None` if the password is wrong.
@@ -590,8 +593,11 @@ pub fn unwrap_vek(blob: &KeyBlob, kek: &[u8]) -> Result<Option<Zeroizing<Vec<u8>
         let mut h = Sha256::new();
         h.update(&vek[..]);
         h.update(blob.uuid);
-        let digest = h.finalize();
-        let mut full = Zeroizing::new(vek.to_vec());
+        // The tweak half is key material too: wipe the digest, and build the 32-byte
+        // key in a buffer that never reallocates.
+        let digest: Zeroizing<[u8; 32]> = Zeroizing::new(h.finalize().into());
+        let mut full = Zeroizing::new(Vec::with_capacity(32));
+        full.extend_from_slice(&vek[..]);
         full.extend_from_slice(digest.get(..16).unwrap_or_default());
         return Ok(Some(full));
     }

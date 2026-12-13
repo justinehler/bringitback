@@ -148,7 +148,6 @@ impl Volume {
 
     /// Opens a volume from an already detected boot sector.
     pub fn open_detected(dev: Arc<dyn BlockDevice>, det: Detected) -> Self {
-        let dev: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::new(dev));
         let mut geo = det.flavor.geometry().clone();
         geo.clamp_to_device(dev.len());
         let mut warnings = Vec::new();
@@ -319,11 +318,12 @@ impl Volume {
 
     fn fat_bitmap(&self) -> Option<BlockBitmap> {
         let fat = self.fat.as_ref()?;
-        let mut bm = BlockBitmap::new(
+        let mut bm = BlockBitmap::new_bounded(
             self.geo.data_offset,
             self.geo.cluster_size,
             u64::from(self.geo.cluster_count),
             false,
+            self.dev.len(),
         )
         .ok()?;
         let mut run_start: Option<u32> = None;

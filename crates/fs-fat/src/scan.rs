@@ -92,6 +92,9 @@ pub(crate) struct Walker<'a> {
     pub entries: Vec<FsEntry>,
     ids: HashSet<u64>,
     live_paths: HashSet<String>,
+    /// Next ` (n)` suffix to try for each clashing live path, so a directory holding
+    /// many copies of one name is renamed in linear, not quadratic, time.
+    next_suffix: HashMap<String, u32>,
     /// Device offsets of every directory cluster (or raw region) already read.
     pub seen: HashSet<u64>,
     live_owned: Option<BlockBitmap>,
@@ -180,11 +183,12 @@ fn set_meta(e: &mut FsEntry, key: &str, v: Value) {
 impl<'a> Walker<'a> {
     pub fn new(vol: &'a Volume, opts: &'a ScanOptions) -> Self {
         let geo = vol.geometry().clone();
-        let live_owned = BlockBitmap::new(
+        let live_owned = BlockBitmap::new_bounded(
             geo.data_offset,
             geo.cluster_size,
             u64::from(geo.cluster_count),
             false,
+            vol.device().len(),
         )
         .ok();
         Self {
@@ -195,6 +199,7 @@ impl<'a> Walker<'a> {
             entries: Vec::new(),
             ids: HashSet::new(),
             live_paths: HashSet::new(),
+            next_suffix: HashMap::new(),
             seen: HashSet::new(),
             live_owned,
             deferred: Vec::new(),
@@ -260,8 +265,10 @@ impl<'a> Walker<'a> {
             if self.live_paths.contains(&e.path) {
                 let base = e.name.clone();
                 let parent = e.path.strip_suffix(&base).unwrap_or_default().to_string();
-                let mut n = 2;
+                let next = self.next_suffix.entry(e.path.clone()).or_insert(2);
                 loop {
+                    let n = *next;
+                    *next = next.saturating_add(1);
                     let name = format!("{base} ({n})");
                     let path = format!("{parent}{name}");
                     if !self.live_paths.contains(&path) {
@@ -269,7 +276,6 @@ impl<'a> Walker<'a> {
                         e.path = path;
                         break;
                     }
-                    n += 1;
                 }
             }
             self.live_paths.insert(e.path.clone());

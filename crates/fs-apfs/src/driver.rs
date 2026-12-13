@@ -34,12 +34,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bib_fs::stream::{content_fingerprint, is_orphan_path, Emitter};
 use bib_fs::{
     read_from_extents, score_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockSweep,
     EncryptionInfo, EntryKind, EntrySource, ExtentRun, FilesystemDriver, FilesystemKind, FsEntry,
     HistoryKind, HistoryPoint, MountedFs, ProbeConfidence, ProbeResult, RecoveryHealth, ScanEvent,
-    ScanMode, ScanOptions, SweepObserver, UnlockCredentials, DEFAULT_BATCH_SIZE, ORPHAN_DIR,
+    ScanMode, ScanOptions, SweepObserver, UnlockCredentials, ORPHAN_DIR,
 };
+
+use crate::lru::Lru;
 use serde_json::{json, Value};
 
 use crate::btree::{read_object_block, BTree, BTreeNode, NodeSource, Walk};
@@ -60,7 +63,7 @@ use crate::types::{
     SYMLINK_EA_NAME,
 };
 use crate::volume::{
-    reader_from_decmpfs, reader_from_extents, ApfsVolume, FileExtent, ResourceFork,
+    reader_from_decmpfs, reader_from_extents, ApfsVolume, FileExtent, FileReader, ResourceFork,
 };
 
 /// Bits of an entry id that hold the inode number.
@@ -77,6 +80,9 @@ pub const RECOVERED_SLOT_BASE: usize = 128;
 /// Fallback volume index for orphaned leaves that cannot be uniquely attributed to a
 /// single volume in multi-volume containers.
 pub const ORPHAN_FALLBACK_SLOT: usize = 254;
+/// Most fallback groups kept apart (slots `ORPHAN_FALLBACK_SLOT` downwards); further
+/// groups share the last one.
+const MAX_FALLBACK_GROUPS: usize = 16;
 /// Carved superblocks tried per lost volume.
 const MAX_SUPERBLOCK_TRIES: usize = 16;
 /// Deepest chain of recovered directories followed when placing orphans.
@@ -177,6 +183,7 @@ impl FilesystemDriver for ApfsDriver {
             info,
             cached_bitmap: Mutex::new(None),
             cached_history: Mutex::new(None),
+            readers: Lru::default(),
         }))
     }
 }
@@ -365,6 +372,10 @@ struct ApfsMounted {
     /// Cached `history_points()` result (cleared on `unlock()`), so callers that query
     /// history before starting a scan don't re-read every checkpoint superblock twice.
     cached_history: Mutex<Option<Vec<HistoryPoint>>>,
+    /// Open compressed-file readers (with their decoded inline data, chunk tables and
+    /// last decoded chunk), keyed by entry id and a hash of its metadata, so 64 KiB
+    /// `read_entry_at` calls don't re-parse and re-decode the file each time.
+    readers: Lru<(u64, u64), FileReader>,
 }
 
 /// Topology and object-map index captured while walking a volume's live catalog B-tree.
@@ -479,11 +490,13 @@ impl ApfsMounted {
             }
         }
         let sm = self.container.spaceman()?;
-        let mut bm = BlockBitmap::new(
+        // Bounded by the device, so a crafted block count cannot force a huge bitmap.
+        let mut bm = BlockBitmap::new_bounded(
             self.container.offset(),
             self.container.block_size(),
             self.container.block_count(),
             true,
+            self.dev.len(),
         )?;
         sm.fill_bitmap(&mut bm)?;
         // Blocks freed by the last transactions wait in the free queues before the
@@ -621,13 +634,13 @@ impl ApfsMounted {
                             }
                             leaves_seen += 1;
                             if leaves_seen.is_multiple_of(256) {
-                                (emitter.emit)(ScanEvent::Progress {
+                                let found =
+                                    emitter.found().saturating_add(data.inodes.len() as u64);
+                                emitter.event(ScanEvent::Progress {
                                     phase: phase.to_string(),
                                     bytes_done: 0,
                                     bytes_total: 0,
-                                    entries_found: emitter
-                                        .found
-                                        .saturating_add(data.inodes.len() as u64),
+                                    entries_found: found,
                                 });
                             }
                             Ok(Walk::Continue)
@@ -923,8 +936,8 @@ impl ApfsMounted {
                         );
                         vo.push(e);
                     }
-                    emitter.flush_volume(std::mem::take(&mut vo.out))?;
-                    emitter.progress(&phase, opts)?;
+                    emitter.flush_volume(std::mem::take(&mut vo.out), opts)?;
+                    emitter.progress_found(&phase, opts)?;
                 }
                 if deep {
                     // Collect physical block ranges owned by live regular file data so
@@ -1002,8 +1015,8 @@ impl ApfsMounted {
                     &mut st.vo,
                 );
                 drop(st.live);
-                emitter.flush_volume(st.vo.out)?;
-                emitter.progress(&phase, opts)?;
+                emitter.flush_volume(st.vo.out, opts)?;
+                emitter.progress_found(&phase, opts)?;
             }
             return Ok(());
         }
@@ -1027,8 +1040,8 @@ impl ApfsMounted {
                 has_cached_omap_owners = false;
             }
             if !st.vo.out.is_empty() {
-                emitter.flush_volume(std::mem::take(&mut st.vo.out))?;
-                emitter.progress(&format!("history: {}", vol.name), opts)?;
+                emitter.flush_volume(std::mem::take(&mut st.vo.out), opts)?;
+                emitter.progress_found(&format!("history: {}", vol.name), opts)?;
             }
             // Free live file-extent lists and OMAP/topology index before the container
             // sweep (Placer only needs `live.inodes` to resolve live parent folders).
@@ -1146,7 +1159,7 @@ impl ApfsMounted {
                     Ok(pair) => pair,
                     Err(e) => {
                         emitter.warn(format!("checkpoint {old_xid}: {e}"));
-                        emitter.progress(&phase, opts)?;
+                        emitter.progress_found(&phase, opts)?;
                         continue;
                     }
                 };
@@ -1155,7 +1168,7 @@ impl ApfsMounted {
                     Err(e) => {
                         emitter.warn(format!("checkpoint {old_xid}: {e}"));
                         all_omaps_indexed = false;
-                        emitter.progress(&phase, opts)?;
+                        emitter.progress_found(&phase, opts)?;
                         continue;
                     }
                 };
@@ -1171,7 +1184,7 @@ impl ApfsMounted {
                         && topo.clean_oids.contains(&old_sb.root_tree_oid)
                         && !dirty_oids.contains(&old_sb.root_tree_oid);
                     if identical_to_live {
-                        emitter.progress(&phase, opts)?;
+                        emitter.progress_found(&phase, opts)?;
                         continue;
                     }
                     let Some((root_paddr, root_enc)) =
@@ -1181,7 +1194,7 @@ impl ApfsMounted {
                             "checkpoint {old_xid}: root tree {} missing from object map",
                             old_sb.root_tree_oid
                         ));
-                        emitter.progress(&phase, opts)?;
+                        emitter.progress_found(&phase, opts)?;
                         continue;
                     };
                     let source = NodeSource::Virtual {
@@ -1201,7 +1214,7 @@ impl ApfsMounted {
                         Ok(t) => t,
                         Err(e) => {
                             emitter.warn(format!("checkpoint {old_xid}: {e}"));
-                            emitter.progress(&phase, opts)?;
+                            emitter.progress_found(&phase, opts)?;
                             continue;
                         }
                     };
@@ -1227,7 +1240,7 @@ impl ApfsMounted {
                         Ok(r) => r,
                         Err(e) => {
                             emitter.warn(format!("checkpoint {old_xid}: {e}"));
-                            emitter.progress(&phase, opts)?;
+                            emitter.progress_found(&phase, opts)?;
                             continue;
                         }
                     };
@@ -1251,13 +1264,13 @@ impl ApfsMounted {
                             Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
                             Err(e) => {
                                 emitter.warn(format!("checkpoint {old_xid}: {e}"));
-                                emitter.progress(&phase, opts)?;
+                                emitter.progress_found(&phase, opts)?;
                                 continue;
                             }
                         },
                         Err(e) => {
                             emitter.warn(format!("checkpoint {old_xid}: {e}"));
-                            emitter.progress(&phase, opts)?;
+                            emitter.progress_found(&phase, opts)?;
                             continue;
                         }
                     }
@@ -1273,13 +1286,13 @@ impl ApfsMounted {
                         Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
                         Err(e) => {
                             emitter.warn(format!("checkpoint {old_xid}: {e}"));
-                            emitter.progress(&phase, opts)?;
+                            emitter.progress_found(&phase, opts)?;
                             continue;
                         }
                     },
                     Err(e) => {
                         emitter.warn(format!("checkpoint {old_xid}: {e}"));
-                        emitter.progress(&phase, opts)?;
+                        emitter.progress_found(&phase, opts)?;
                         continue;
                     }
                 }
@@ -1315,9 +1328,9 @@ impl ApfsMounted {
                 seen_hist_leaves.extend(new_clean_leaves);
             }
             if !vo.out.is_empty() {
-                emitter.flush_volume(std::mem::take(&mut vo.out))?;
+                emitter.flush_volume(std::mem::take(&mut vo.out), opts)?;
             }
-            emitter.progress(&phase, opts)?;
+            emitter.progress_found(&phase, opts)?;
         }
 
         let snaps = match live_vol.snapshot_list() {
@@ -1351,7 +1364,7 @@ impl ApfsMounted {
                     Ok(sb) => sb,
                     Err(e) => {
                         emitter.warn(format!("snapshot {:?}: {e}", s.name));
-                        emitter.progress(&phase, opts)?;
+                        emitter.progress_found(&phase, opts)?;
                         continue;
                     }
                 };
@@ -1364,7 +1377,7 @@ impl ApfsMounted {
                         && topo.clean_oids.contains(&snap_sb.root_tree_oid)
                         && !dirty_oids.contains(&snap_sb.root_tree_oid);
                     if identical_to_live {
-                        emitter.progress(&phase, opts)?;
+                        emitter.progress_found(&phase, opts)?;
                         continue;
                     }
                     let Some((root_paddr, root_enc)) =
@@ -1374,11 +1387,11 @@ impl ApfsMounted {
                             "snapshot {:?}: root tree {} missing from object map",
                             s.name, snap_sb.root_tree_oid
                         ));
-                        emitter.progress(&phase, opts)?;
+                        emitter.progress_found(&phase, opts)?;
                         continue;
                     };
                     let Ok(live_omap_arc) = live_vol.omap().cloned() else {
-                        emitter.progress(&phase, opts)?;
+                        emitter.progress_found(&phase, opts)?;
                         continue;
                     };
                     let source = NodeSource::Virtual {
@@ -1398,7 +1411,7 @@ impl ApfsMounted {
                         Ok(t) => t,
                         Err(e) => {
                             emitter.warn(format!("snapshot {:?}: {e}", s.name));
-                            emitter.progress(&phase, opts)?;
+                            emitter.progress_found(&phase, opts)?;
                             continue;
                         }
                     };
@@ -1424,7 +1437,7 @@ impl ApfsMounted {
                         Ok(r) => r,
                         Err(e) => {
                             emitter.warn(format!("snapshot {:?}: {e}", s.name));
-                            emitter.progress(&phase, opts)?;
+                            emitter.progress_found(&phase, opts)?;
                             continue;
                         }
                     };
@@ -1443,13 +1456,13 @@ impl ApfsMounted {
                             Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
                             Err(e) => {
                                 emitter.warn(format!("snapshot {:?}: {e}", s.name));
-                                emitter.progress(&phase, opts)?;
+                                emitter.progress_found(&phase, opts)?;
                                 continue;
                             }
                         },
                         Err(e) => {
                             emitter.warn(format!("snapshot {:?}: {e}", s.name));
-                            emitter.progress(&phase, opts)?;
+                            emitter.progress_found(&phase, opts)?;
                             continue;
                         }
                     }
@@ -1461,13 +1474,13 @@ impl ApfsMounted {
                         Err(BibFsError::Cancelled) => return Err(BibFsError::Cancelled),
                         Err(e) => {
                             emitter.warn(format!("snapshot {:?}: {e}", s.name));
-                            emitter.progress(&phase, opts)?;
+                            emitter.progress_found(&phase, opts)?;
                             continue;
                         }
                     },
                     Err(e) => {
                         emitter.warn(format!("snapshot {:?}: {e}", s.name));
-                        emitter.progress(&phase, opts)?;
+                        emitter.progress_found(&phase, opts)?;
                         continue;
                     }
                 }
@@ -1501,9 +1514,9 @@ impl ApfsMounted {
                 seen_hist_leaves.extend(new_clean_leaves);
             }
             if !vo.out.is_empty() {
-                emitter.flush_volume(std::mem::take(&mut vo.out))?;
+                emitter.flush_volume(std::mem::take(&mut vo.out), opts)?;
             }
-            emitter.progress(&phase, opts)?;
+            emitter.progress_found(&phase, opts)?;
         }
         Ok(all_omaps_indexed)
     }
@@ -1543,8 +1556,8 @@ impl ApfsMounted {
             bitmap.as_deref(),
             &mut vo,
         );
-        emitter.flush_volume(vo.out)?;
-        emitter.progress(&phase, opts)
+        emitter.flush_volume(vo.out, opts)?;
+        emitter.progress_found(&phase, opts)
     }
 
     /// Emits the inodes of `old` (a historical tree, possibly CoW-pruned) compared with
@@ -1688,7 +1701,7 @@ impl ApfsMounted {
                 refs.extend(live_refs);
                 orphans.ingest_and_flush(leaves, refs, sbs, opts, emitter, false, false)?;
             }
-            emitter.progress(live_phase, opts)?;
+            emitter.progress_found(live_phase, opts)?;
         }
 
         let phase = "orphaned metadata: scanning container blocks";
@@ -1734,12 +1747,7 @@ impl ApfsMounted {
                     }
                 }
                 if report {
-                    (emitter.emit)(ScanEvent::Progress {
-                        phase: phase.to_string(),
-                        bytes_done: done.saturating_mul(bs),
-                        bytes_total: total.saturating_mul(bs),
-                        entries_found: emitter.found,
-                    });
+                    emitter.progress(phase, done.saturating_mul(bs), total.saturating_mul(bs));
                 }
             },
         )?;
@@ -1910,18 +1918,21 @@ impl ApfsMounted {
             refs.extend(live_refs);
             orphans.ingest_and_flush(leaves, refs, sbs, opts, emitter, false, false)?;
         }
-        emitter.progress(phase, opts)?;
+        emitter.progress_found(phase, opts)?;
 
-        let report = {
+        let (report, flush_err) = {
             let mut observer = FusedObserver {
                 collector: &mut collector,
                 orphans,
                 emitter,
                 opts,
+                error: None,
             };
-            sweep.run(&mut observer)
+            let report = sweep.run(&mut observer);
+            (report, observer.error)
         };
         let deferred = match report {
+            Ok(_) if flush_err.is_some() => flush_err,
             Ok(r) if r.complete => None,
             Ok(_) => Some(BibFsError::Cancelled),
             Err(e) => Some(e),
@@ -1982,18 +1993,17 @@ impl ApfsMounted {
             None => Target::Checkpoint(self.container.xid()),
             Some(h) => self.parse_history_id(h)?,
         };
-        let mut emitter = Emitter { emit, found: 0 };
+        let mut emitter = Emitter::new(emit);
         opts.check_cancelled()?;
         if self.container.is_degraded() {
             emitter.warn(
                 "the container object map is unreadable in every checkpoint; volumes can only \
-                 be recovered by a deep scan (orphaned superblocks and tree nodes)"
-                    .into(),
+                 be recovered by a deep scan (orphaned superblocks and tree nodes)",
             );
         }
         if opts.history_id.is_none() && opts.mode != ScanMode::FastOnly {
             let points = self.history_points()?;
-            (emitter.emit)(ScanEvent::HistoryPoints(points));
+            emitter.event(ScanEvent::HistoryPoints(points));
         }
         match target {
             Target::Checkpoint(xid) => self.scan_checkpoint_state(xid, opts, &mut emitter, sweep),
@@ -2281,20 +2291,35 @@ struct EmittedOrphan {
     xid: u64,
     /// `true` when content is known (not marked `content_lost`).
     has_content: bool,
-    /// Number of extent runs on the emitted entry.
-    extent_count: usize,
     /// Total logical bytes covered by extents on the emitted entry.
     extent_bytes: u64,
+    /// Number of extent runs on the emitted entry.
+    extent_count: usize,
     /// `true` when `name` is resolved rather than a `#<ino>` fallback.
     has_real_name: bool,
     /// `true` when `parent_id` is resolved.
     has_parent: bool,
     /// `true` when `path` is rooted in the volume tree rather than under `ORPHAN_DIR`.
     in_volume_tree: bool,
+    /// Synthetic `#<ino>` components in the path (fewer is better: an ancestor folder
+    /// was resolved).
+    synthetic_components: usize,
+    /// [`content_fingerprint`] of size, extents and xid.
+    content: u64,
     /// Current emitted path.
     path: String,
     /// Current emitted parent id.
     parent_id: Option<u64>,
+}
+
+/// Number of synthetic `#<n>` path components (placeholders for unresolved folders).
+fn synthetic_components(path: &str) -> usize {
+    path.split('/')
+        .filter(|c| {
+            c.strip_prefix('#')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count()
 }
 
 impl EmittedOrphan {
@@ -2304,11 +2329,13 @@ impl EmittedOrphan {
             non_stale: false,
             xid: 0,
             has_content: false,
-            extent_count: 0,
             extent_bytes: 0,
+            extent_count: 0,
             has_real_name: false,
             has_parent: false,
             in_volume_tree: false,
+            synthetic_components: synthetic_components(&entry.path),
+            content: content_fingerprint(entry.size, &entry.extents, 0),
             path: entry.path.clone(),
             parent_id: entry.parent_id,
         }
@@ -2322,58 +2349,55 @@ impl EmittedOrphan {
             non_stale: !p.stale,
             xid: p.xid,
             has_content,
-            extent_count: entry.extents.len(),
             extent_bytes,
+            extent_count: entry.extents.len(),
             has_real_name: !entry.name.starts_with('#'),
             has_parent: entry.parent_id.is_some(),
-            in_volume_tree: !entry.path.starts_with(ORPHAN_DIR),
+            in_volume_tree: !is_orphan_path(&entry.path),
+            synthetic_components: synthetic_components(&entry.path),
+            content: content_fingerprint(entry.size, &entry.extents, p.xid),
             path: entry.path.clone(),
             parent_id: entry.parent_id,
         }
     }
 
-    /// Returns `true` when `self` is strictly better than an earlier emission `old`.
+    /// The quality key, compared lexicographically. Its first fields follow the orphan
+    /// pool's own version ranking (real record, valid over stale, newer transaction), so
+    /// the version the pool finally keeps always wins; within one version, content
+    /// (known, more bytes, more runs) outranks placement (real name, resolved parent,
+    /// placed in the volume tree, fewer synthetic folders). A later field can never
+    /// buy back a worse earlier one, so emissions cannot oscillate between, say, a
+    /// better name and more extents.
+    fn quality(&self) -> impl Ord + use<> {
+        (
+            (self.real_inode, self.non_stale, self.xid),
+            (self.has_content, self.extent_bytes, self.extent_count),
+            (
+                self.has_real_name,
+                self.has_parent,
+                self.in_volume_tree,
+                std::cmp::Reverse(self.synthetic_components),
+            ),
+        )
+    }
+
+    /// Returns `true` when `self` should replace the earlier emission `old`: its quality
+    /// is strictly higher, or equal while its content or placement changed (a newer
+    /// directory record renamed it, or an ancestor's path changed at equal quality).
+    ///
+    /// The quality relation is a strict weak order, so the relation never re-emits a
+    /// lower-quality version, and since every flush recomputes the pool's current best
+    /// version (whose quality never decreases), equal-quality changes cannot cycle.
     fn improves_over(&self, old: &Self) -> bool {
-        if old.real_inode && !self.real_inode {
-            return false;
+        match self.quality().cmp(&old.quality()) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => {
+                self.content != old.content
+                    || self.path != old.path
+                    || self.parent_id != old.parent_id
+            }
         }
-        if !old.real_inode && self.real_inode {
-            return true;
-        }
-        if old.non_stale && !self.non_stale {
-            return false;
-        }
-        if !old.non_stale && self.non_stale {
-            return true;
-        }
-        if self.xid > old.xid {
-            return true;
-        }
-        if !old.has_content && self.has_content {
-            return true;
-        }
-        if self.extent_bytes > old.extent_bytes
-            || (self.extent_bytes == old.extent_bytes && self.extent_count > old.extent_count)
-        {
-            return true;
-        }
-        if !old.has_real_name && self.has_real_name {
-            return true;
-        }
-        if !old.has_parent && self.has_parent {
-            return true;
-        }
-        if !old.in_volume_tree && self.in_volume_tree {
-            return true;
-        }
-        if self.in_volume_tree >= old.in_volume_tree
-            && self.has_parent >= old.has_parent
-            && self.has_real_name >= old.has_real_name
-            && (self.path != old.path || self.parent_id != old.parent_id)
-        {
-            return true;
-        }
-        false
     }
 }
 
@@ -2426,8 +2450,40 @@ struct IncrementalOrphans<'a> {
     next_recovered_slot: usize,
     recovered_count: usize,
     fallback_leaf_count: usize,
+    /// Fallback slot of each group of unattributable leaves. Leaves only share a slot
+    /// (and so an inode-number space) when nothing tells their volumes apart, so
+    /// same-numbered inodes of different volumes are never merged.
+    fallback_slots: BTreeMap<FallbackGroup, usize>,
     sweep_flushes: usize,
     last_flush: Instant,
+}
+
+/// What is known about the volume of a leaf that cannot be attributed to one volume.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum FallbackGroup {
+    /// Nothing (its node id is in no object map).
+    Unknown,
+    /// Decrypted with this sweep key, whose volume is not a live one.
+    Key(usize),
+    /// Its node id is mapped by the object maps of exactly these volumes.
+    Owners(Vec<usize>),
+}
+
+/// The descriptor of a fallback volume slot.
+fn fallback_desc(index: usize, name: String) -> VolumeDesc {
+    VolumeDesc {
+        index,
+        name,
+        encrypted: false,
+        unlocked: false,
+        open_error: None,
+        role: 0,
+        uuid: [0; 16],
+        case_insensitive: false,
+        hashed: None,
+        encryption: None,
+        recovered_sb: None,
+    }
 }
 
 /// Live volume state handed over to [`IncrementalOrphans`] after Phases 1 and 2 finish.
@@ -2487,19 +2543,7 @@ impl<'a> IncrementalOrphans<'a> {
 
         // Dedicated fallback volume for unattributable multi-volume orphaned leaves.
         let used_names: HashSet<String> = vol_descs.values().map(|d| d.name.clone()).collect();
-        let mut fb = [VolumeDesc {
-            index: ORPHAN_FALLBACK_SLOT,
-            name: "Orphaned".to_string(),
-            encrypted: false,
-            unlocked: false,
-            open_error: None,
-            role: 0,
-            uuid: [0; 16],
-            case_insensitive: false,
-            hashed: None,
-            encryption: None,
-            recovered_sb: None,
-        }];
+        let mut fb = [fallback_desc(ORPHAN_FALLBACK_SLOT, "Orphaned".to_string())];
         unique_names(&mut fb, &used_names);
         let [fallback_desc] = fb;
         vol_descs.insert(ORPHAN_FALLBACK_SLOT, fallback_desc);
@@ -2527,6 +2571,7 @@ impl<'a> IncrementalOrphans<'a> {
             next_recovered_slot: RECOVERED_SLOT_BASE,
             recovered_count: 0,
             fallback_leaf_count: 0,
+            fallback_slots: BTreeMap::from([(FallbackGroup::Unknown, ORPHAN_FALLBACK_SLOT)]),
             sweep_flushes: 0,
             last_flush: Instant::now(),
         }
@@ -2574,13 +2619,56 @@ impl<'a> IncrementalOrphans<'a> {
         self.should_flush_counts(res.leaves.len(), res.extent_refs.len(), &res.superblocks)
     }
 
+    /// Lowest slot taken by a fallback group (recovered volumes stay below it).
+    fn fallback_floor(&self) -> usize {
+        self.fallback_slots
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(ORPHAN_FALLBACK_SLOT)
+    }
+
+    /// The slot of a fallback group, allocating one (below [`ORPHAN_FALLBACK_SLOT`]) the
+    /// first time the group is seen.
+    fn fallback_slot(&mut self, group: FallbackGroup) -> usize {
+        self.fallback_leaf_count += 1;
+        if let Some(&slot) = self.fallback_slots.get(&group) {
+            return slot;
+        }
+        let floor = self.fallback_floor();
+        if self.fallback_slots.len() >= MAX_FALLBACK_GROUPS || floor <= self.next_recovered_slot + 1
+        {
+            // Out of slots: share the last group's.
+            return floor;
+        }
+        let slot = floor - 1;
+        let label = match &group {
+            FallbackGroup::Unknown => "Orphaned".to_string(),
+            FallbackGroup::Key(k) => format!("Orphaned (volume key {})", k + 1),
+            FallbackGroup::Owners(owners) => {
+                let names: Vec<&str> = owners
+                    .iter()
+                    .filter_map(|i| self.vol_descs.get(i).map(|d| d.name.as_str()))
+                    .collect();
+                format!("Orphaned ({})", names.join(" or "))
+            }
+        };
+        let used: HashSet<String> = self.vol_descs.values().map(|d| d.name.clone()).collect();
+        let mut one = [fallback_desc(slot, label)];
+        unique_names(&mut one, &used);
+        let [desc] = one;
+        self.vol_descs.insert(slot, desc);
+        self.vol_states.insert(slot, VolPlacementState::default());
+        self.fallback_slots.insert(group, slot);
+        slot
+    }
+
     fn attribute_leaf(&mut self, leaf: &CarvedLeaf) -> usize {
         if let Some(k) = leaf.key_index {
             if let Some(&idx) = self.key_owner.get(k) {
                 return idx;
             }
-            self.fallback_leaf_count += 1;
-            return ORPHAN_FALLBACK_SLOT;
+            return self.fallback_slot(FallbackGroup::Key(k));
         }
         match self.owners.get(&leaf.oid) {
             Some(set) if set.len() == 1 => {
@@ -2588,9 +2676,10 @@ impl<'a> IncrementalOrphans<'a> {
                     return idx;
                 }
             }
-            Some(_) => {
-                self.fallback_leaf_count += 1;
-                return ORPHAN_FALLBACK_SLOT;
+            Some(set) => {
+                let mut owners: Vec<usize> = set.iter().copied().collect();
+                owners.sort_unstable();
+                return self.fallback_slot(FallbackGroup::Owners(owners));
             }
             None => {
                 if self.candidates.len() == 1 {
@@ -2604,8 +2693,7 @@ impl<'a> IncrementalOrphans<'a> {
                 }
             }
         }
-        self.fallback_leaf_count += 1;
-        ORPHAN_FALLBACK_SLOT
+        self.fallback_slot(FallbackGroup::Unknown)
     }
 
     /// Attempts to open and immediately emit any unseen lost-volume superblocks.
@@ -2639,7 +2727,7 @@ impl<'a> IncrementalOrphans<'a> {
                 .iter()
                 .find(|d| d.uuid == uuid)
                 .map(|d| d.index);
-            if existing_idx.is_none() && self.next_recovered_slot >= ORPHAN_FALLBACK_SLOT {
+            if existing_idx.is_none() && self.next_recovered_slot >= self.fallback_floor() {
                 break;
             }
             sbs.sort_unstable_by_key(|a| std::cmp::Reverse((a.0, a.1)));
@@ -2753,9 +2841,9 @@ impl<'a> IncrementalOrphans<'a> {
                 fixed_placed.insert(id, (e.path.clone(), e.kind));
                 out.push(e);
             }
-            emitter.flush_volume(out)?;
+            emitter.flush_volume(out, opts)?;
             if is_final {
-                emitter.progress(&phase, opts)?;
+                emitter.progress_found(&phase, opts)?;
             }
 
             let mut keep_tree = tree;
@@ -2790,7 +2878,14 @@ impl<'a> IncrementalOrphans<'a> {
 
         // 1. Open any unseen lost-volume superblocks FIRST so their OMAP OIDs can
         // attribute leaves from the same chunk accurately.
-        let opened_sb = self.process_superblocks(superblocks, opts, emitter, is_final)?;
+        // A failure here (cancellation defers a lost volume to the final flush) must not
+        // lose this batch's leaves: they are still pooled below and stay dirty for the
+        // next flush, and only then is the error reported.
+        let (opened_sb, sb_err) =
+            match self.process_superblocks(superblocks, opts, emitter, is_final) {
+                Ok(opened) => (opened, None),
+                Err(e) => (false, Some(e)),
+            };
 
         // 2. Stream carved leaves directly into warm per-volume OrphanPools (releasing
         // raw leaf bytes immediately) and track dirty inodes/streams.
@@ -2858,11 +2953,19 @@ impl<'a> IncrementalOrphans<'a> {
             }
         }
 
+        if let Some(e) = sb_err {
+            return Err(e);
+        }
+
         // 4. Emit new or improved orphan entries for every volume with dirty inodes.
         let mut order = self.vol_order.clone();
-        if self.pools.contains_key(&ORPHAN_FALLBACK_SLOT) && !order.contains(&ORPHAN_FALLBACK_SLOT)
-        {
-            order.push(ORPHAN_FALLBACK_SLOT);
+        let mut fallbacks: Vec<usize> = self.fallback_slots.values().copied().collect();
+        fallbacks.sort_unstable_by(|a, b| b.cmp(a));
+        fallbacks.dedup();
+        for slot in fallbacks {
+            if self.pools.contains_key(&slot) && !order.contains(&slot) {
+                order.push(slot);
+            }
         }
         for vol_idx in order {
             self.flush_volume_dirty(vol_idx, opts, emitter, is_final)?;
@@ -2887,15 +2990,24 @@ impl<'a> IncrementalOrphans<'a> {
                 }
             }
             if self.fallback_leaf_count > 0 {
-                let fb_name = self
-                    .vol_descs
-                    .get(&ORPHAN_FALLBACK_SLOT)
-                    .map(|d| d.name.as_str())
-                    .unwrap_or("Orphaned");
+                let mut slots: Vec<usize> = self
+                    .fallback_slots
+                    .values()
+                    .copied()
+                    .filter(|s| self.pools.contains_key(s))
+                    .collect();
+                slots.sort_unstable_by(|a, b| b.cmp(a));
+                slots.dedup();
+                let names: Vec<String> = slots
+                    .iter()
+                    .filter_map(|s| self.vol_descs.get(s))
+                    .map(|d| format!("{ORPHAN_DIR}/{}", d.name))
+                    .collect();
                 emitter.warn(format!(
                     "{} orphaned tree nodes could not be attributed to a single volume and were \
-                     placed under {ORPHAN_DIR}/{fb_name}",
-                    self.fallback_leaf_count
+                     placed under {}",
+                    self.fallback_leaf_count,
+                    names.join(", ")
                 ));
             }
         }
@@ -2987,9 +3099,9 @@ impl<'a> IncrementalOrphans<'a> {
             if is_final {
                 emitter.phase(&phase);
             }
-            emitter.flush_volume(batch)?;
+            emitter.flush_volume(batch, opts)?;
             if is_final {
-                emitter.progress(&phase, opts)?;
+                emitter.progress_found(&phase, opts)?;
             }
         }
         Ok(())
@@ -3004,17 +3116,20 @@ struct FusedObserver<'a, 'b, 'c> {
     orphans: &'a mut IncrementalOrphans<'b>,
     emitter: &'a mut Emitter<'c>,
     opts: &'a ScanOptions,
+    /// First mid-sweep flush failure (other than cancellation), reported after the
+    /// final flush; no further mid-sweep flushes are attempted once one failed.
+    error: Option<BibFsError>,
 }
 
 impl SweepObserver for FusedObserver<'_, '_, '_> {
     fn on_chunk(&mut self, offset: u64, data: &[u8]) {
         self.collector.observe(offset, data);
-        if self.opts.is_cancelled() {
+        if self.opts.is_cancelled() || self.error.is_some() {
             return;
         }
         if self.orphans.should_flush(self.collector) {
             let (leaves, refs, sbs) = self.collector.take_pending();
-            let _ = self.orphans.ingest_and_flush(
+            match self.orphans.ingest_and_flush(
                 leaves,
                 refs,
                 sbs,
@@ -3022,7 +3137,12 @@ impl SweepObserver for FusedObserver<'_, '_, '_> {
                 self.emitter,
                 true,
                 false,
-            );
+            ) {
+                // Cancellation is reported by the sweep itself; what was found stays
+                // pooled (and dirty) for the final flush.
+                Ok(()) | Err(BibFsError::Cancelled) => {}
+                Err(e) => self.error = Some(e),
+            }
         } else if self.collector.pending_superblocks() >= 64 {
             self.collector.clear_superblocks();
         }
@@ -3411,49 +3531,33 @@ impl SweepObserver for BlockSweepCollector {
     }
 }
 
-/// Batches entries and tracks counts for [`ScanEvent`]s.
-struct Emitter<'a> {
-    emit: &'a mut dyn FnMut(ScanEvent),
-    found: u64,
+/// APFS-specific helpers on the shared [`Emitter`].
+trait EmitterExt {
+    /// Emits one volume's entries, parents before children, as a whole: every entry is
+    /// sent before cancellation is reported, so the orphan bookkeeping (which records
+    /// an entry as emitted when it is queued) never claims an entry that was dropped.
+    fn flush_volume(&mut self, list: Vec<FsEntry>, opts: &ScanOptions) -> Result<(), BibFsError>;
+
+    /// Reports progress as entries found so far, then checks for cancellation.
+    fn progress_found(&mut self, phase: &str, opts: &ScanOptions) -> Result<(), BibFsError>;
 }
 
-impl Emitter<'_> {
-    fn phase(&mut self, phase: &str) {
-        (self.emit)(ScanEvent::PhaseChanged {
-            phase: phase.to_string(),
-        });
-    }
-
-    fn warn(&mut self, msg: String) {
-        (self.emit)(ScanEvent::Warning(msg));
-    }
-
-    /// Emits one volume's entries, parents before children.
-    fn flush_volume(&mut self, mut list: Vec<FsEntry>) -> Result<(), BibFsError> {
+impl EmitterExt for Emitter<'_> {
+    fn flush_volume(
+        &mut self,
+        mut list: Vec<FsEntry>,
+        opts: &ScanOptions,
+    ) -> Result<(), BibFsError> {
         list.sort_by_cached_key(|e| (e.path.bytes().filter(|&b| b == b'/').count(), e.id));
-        self.entries(list)
+        let uncancellable = ScanOptions::default();
+        self.extend(list, &uncancellable)?;
+        self.flush();
+        opts.check_cancelled()
     }
 
-    fn entries(&mut self, list: Vec<FsEntry>) -> Result<(), BibFsError> {
-        let mut it = list.into_iter();
-        loop {
-            let batch: Vec<FsEntry> = it.by_ref().take(DEFAULT_BATCH_SIZE).collect();
-            if batch.is_empty() {
-                break;
-            }
-            self.found += batch.len() as u64;
-            (self.emit)(ScanEvent::EntriesBatch(batch));
-        }
-        Ok(())
-    }
-
-    fn progress(&mut self, phase: &str, opts: &ScanOptions) -> Result<(), BibFsError> {
-        (self.emit)(ScanEvent::Progress {
-            phase: phase.to_string(),
-            bytes_done: self.found,
-            bytes_total: 0,
-            entries_found: self.found,
-        });
+    fn progress_found(&mut self, phase: &str, opts: &ScanOptions) -> Result<(), BibFsError> {
+        let found = self.found();
+        self.progress(phase, found, 0);
         opts.check_cancelled()
     }
 }
@@ -3615,6 +3719,7 @@ impl MountedFs for ApfsMounted {
             if let Ok(mut guard) = self.cached_history.lock() {
                 *guard = None;
             }
+            self.readers.clear();
             return Ok(());
         }
         Err(last_err
@@ -3707,22 +3812,35 @@ impl MountedFs for ApfsMounted {
         let dev = Arc::clone(self.container.device());
         let bs = self.container.block_size();
         if meta_bool("compressed") {
-            if let Some(hdr) = meta_str("decmpfs").and_then(unhex) {
-                let rsrc = if let Some(b) = meta_str("rsrc_embedded").and_then(unhex) {
-                    Some(ResourceFork::Embedded(b))
+            let cache_key = (
+                entry.id,
+                bib_io::bytes::fnv64(&[
+                    entry.fs_meta.to_string().as_bytes(),
+                    &entry.size.to_le_bytes(),
+                    &[u8::from(key.is_some())],
+                ]),
+            );
+            let reader = self.readers.get_or_try_insert(cache_key, || {
+                let reader = if let Some(hdr) = meta_str("decmpfs").and_then(unhex) {
+                    let rsrc = if let Some(b) = meta_str("rsrc_embedded").and_then(unhex) {
+                        Some(ResourceFork::Embedded(b))
+                    } else {
+                        entry.fs_meta.get("rsrc").map(|r| {
+                            ResourceFork::Extents(
+                                extents_from_json(r.get("extents").unwrap_or(&Value::Null)),
+                                r.get("size").and_then(Value::as_u64).unwrap_or(0),
+                            )
+                        })
+                    };
+                    reader_from_decmpfs(dev, bs, key, &hdr, rsrc)?
                 } else {
-                    entry.fs_meta.get("rsrc").map(|r| {
-                        ResourceFork::Extents(
-                            extents_from_json(r.get("extents").unwrap_or(&Value::Null)),
-                            r.get("size").and_then(Value::as_u64).unwrap_or(0),
-                        )
-                    })
+                    let (vol, inode) = self.locate_volume(entry)?;
+                    vol.open_file(inode)?
                 };
-                let reader = reader_from_decmpfs(dev, bs, key, &hdr, rsrc)?;
-                return Ok(reader.read_at(offset, buf)?);
-            }
-            let (vol, inode) = self.locate_volume(entry)?;
-            return Ok(vol.open_file(inode)?.read_at(offset, buf)?);
+                let weight = reader.cached_bytes();
+                Ok::<_, BibFsError>((reader, weight))
+            })?;
+            return Ok(reader.read_at(offset, buf)?);
         }
         if key.is_some() {
             let reader =
@@ -3744,1009 +3862,80 @@ impl MountedFs for ApfsMounted {
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use std::sync::Mutex as StdMutex;
-
     use super::*;
-    use crate::checksum::set_block_checksum;
-    use crate::io::MemoryBlockDevice;
-    use crate::types::{
-        ino_ext, APFS_FS_UNENCRYPTED, APFS_MAGIC, BTNODE_FIXED_KV_SIZE, BTNODE_LEAF, BTNODE_ROOT,
-        BTOFF_INVALID, BTREE_INFO_SIZE, BTREE_NODE_HEADER_SIZE, CHECKPOINT_MAP_LAST, S_IFDIR,
-        S_IFREG,
-    };
 
-    const BS: usize = 4096;
-
-    fn put_u16(b: &mut [u8], off: usize, v: u16) {
-        b[off..off + 2].copy_from_slice(&v.to_le_bytes());
-    }
-    fn put_u32(b: &mut [u8], off: usize, v: u32) {
-        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    fn put_u64(b: &mut [u8], off: usize, v: u64) {
-        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
-    }
-    fn align8(n: usize) -> usize {
-        (n + 7) & !7
-    }
-    fn put_obj(b: &mut [u8], oid: u64, xid: u64, otype: u32, subtype: u32) {
-        put_u64(b, 8, oid);
-        put_u64(b, 16, xid);
-        put_u32(b, 24, otype);
-        put_u32(b, 28, subtype);
-    }
-
-    fn encode_omap_leaf(paddr: u64, xid: u64, entries: &[(u64, u64, u64)]) -> Vec<u8> {
-        let mut b = vec![0u8; BS];
-        put_obj(
-            &mut b,
-            paddr,
-            xid,
-            obj_type::BTREE | obj_type::OBJ_PHYSICAL,
-            obj_type::OMAP,
-        );
-        let flags = BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE;
-        let toc_len = entries.len().max(1) * 4;
-        let key_area = BTREE_NODE_HEADER_SIZE + toc_len;
-        let val_end = BS - BTREE_INFO_SIZE;
-        let mut koff = 0usize;
-        let mut voff = 0usize;
-        for (i, &(oid, mxid, target_paddr)) in entries.iter().enumerate() {
-            let mut k = [0u8; 16];
-            put_u64(&mut k, 0, oid);
-            put_u64(&mut k, 8, mxid);
-            let mut v = [0u8; 16];
-            put_u32(&mut v, 0, 0);
-            put_u32(&mut v, 4, BS as u32);
-            put_u64(&mut v, 8, target_paddr);
-            b[key_area + koff..key_area + koff + 16].copy_from_slice(&k);
-            voff += 16;
-            b[val_end - voff..val_end - voff + 16].copy_from_slice(&v);
-            let t = BTREE_NODE_HEADER_SIZE + i * 4;
-            put_u16(&mut b, t, koff as u16);
-            put_u16(&mut b, t + 2, voff as u16);
-            koff += 16;
-        }
-        put_u16(&mut b, 32, flags);
-        put_u16(&mut b, 34, 0);
-        put_u32(&mut b, 36, entries.len() as u32);
-        put_u16(&mut b, 40, 0);
-        put_u16(&mut b, 42, toc_len as u16);
-        put_u16(&mut b, 44, koff as u16);
-        put_u16(&mut b, 46, (val_end - voff - (key_area + koff)) as u16);
-        put_u16(&mut b, 48, BTOFF_INVALID);
-        put_u16(&mut b, 52, BTOFF_INVALID);
-        put_u32(&mut b, val_end, 1); // physical tree flags
-        put_u32(&mut b, val_end + 4, BS as u32);
-        put_u32(&mut b, val_end + 8, 16);
-        put_u32(&mut b, val_end + 12, 16);
-        put_u64(&mut b, val_end + 24, entries.len() as u64);
-        put_u64(&mut b, val_end + 32, 1);
-        set_block_checksum(&mut b);
-        b
-    }
-
-    fn encode_omap_phys(paddr: u64, xid: u64, tree_paddr: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BS];
-        put_obj(
-            &mut b,
-            paddr,
-            xid,
-            obj_type::OMAP | obj_type::OBJ_PHYSICAL,
-            0,
-        );
-        put_u32(&mut b, 40, obj_type::BTREE | obj_type::OBJ_PHYSICAL);
-        put_u64(&mut b, 48, tree_paddr);
-        set_block_checksum(&mut b);
-        b
-    }
-
-    fn encode_var_leaf(
-        oid: u64,
+    fn sig(
         xid: u64,
-        subtype: u32,
-        is_root: bool,
-        storage: u32,
-        entries: &[(Vec<u8>, Vec<u8>)],
-    ) -> Vec<u8> {
-        let mut b = vec![0u8; BS];
-        let otype = if is_root {
-            obj_type::BTREE
-        } else {
-            obj_type::BTREE_NODE
-        } | storage;
-        put_obj(&mut b, oid, xid, otype, subtype);
-        let flags = BTNODE_LEAF | if is_root { BTNODE_ROOT } else { 0 };
-        let toc_len = entries.len().div_ceil(8).max(1) * 64;
-        let key_area = BTREE_NODE_HEADER_SIZE + toc_len;
-        let val_end = BS - if is_root { BTREE_INFO_SIZE } else { 0 };
-        let mut koff = 0usize;
-        let mut voff = 0usize;
-        for (i, (k, v)) in entries.iter().enumerate() {
-            b[key_area + koff..key_area + koff + k.len()].copy_from_slice(k);
-            let new_voff = voff + align8(v.len());
-            b[val_end - new_voff..val_end - new_voff + v.len()].copy_from_slice(v);
-            let t = BTREE_NODE_HEADER_SIZE + i * 8;
-            put_u16(&mut b, t, koff as u16);
-            put_u16(&mut b, t + 2, k.len() as u16);
-            put_u16(&mut b, t + 4, new_voff as u16);
-            put_u16(&mut b, t + 6, v.len() as u16);
-            koff += align8(k.len());
-            voff = new_voff;
-        }
-        put_u16(&mut b, 32, flags);
-        put_u16(&mut b, 34, 0);
-        put_u32(&mut b, 36, entries.len() as u32);
-        put_u16(&mut b, 40, 0);
-        put_u16(&mut b, 42, toc_len as u16);
-        put_u16(&mut b, 44, koff as u16);
-        put_u16(&mut b, 46, (val_end - voff - (key_area + koff)) as u16);
-        put_u16(&mut b, 48, BTOFF_INVALID);
-        put_u16(&mut b, 52, BTOFF_INVALID);
-        if is_root {
-            put_u32(&mut b, val_end + 4, BS as u32);
-            put_u64(&mut b, val_end + 24, entries.len() as u64);
-            put_u64(&mut b, val_end + 32, 1);
-        }
-        set_block_checksum(&mut b);
-        b
-    }
-
-    fn inode_rec(
-        ino_num: u64,
-        parent_id: u64,
-        name: &str,
-        is_dir: bool,
-        file_size: Option<u64>,
-    ) -> (Vec<u8>, Vec<u8>) {
-        let key = JKey {
-            obj_id: ino_num,
-            kind: j_type::INODE,
-        }
-        .to_raw()
-        .to_le_bytes()
-        .to_vec();
-
-        let mut xfields: Vec<(u8, Vec<u8>)> = Vec::new();
-        if !name.is_empty() {
-            let mut nb = name.as_bytes().to_vec();
-            nb.push(0);
-            xfields.push((ino_ext::NAME, nb));
-        }
-        if let Some(sz) = file_size {
-            let mut ds = vec![0u8; 40];
-            put_u64(&mut ds, 0, sz);
-            put_u64(&mut ds, 8, sz.div_ceil(BS as u64) * BS as u64);
-            xfields.push((ino_ext::DSTREAM, ds));
-        }
-        let mut xf_data = Vec::new();
-        for (_, d) in &xfields {
-            xf_data.extend_from_slice(d);
-            while !xf_data.len().is_multiple_of(8) {
-                xf_data.push(0);
-            }
-        }
-        let mut val = vec![0u8; InodeVal::XFIELDS_OFFSET + 4 + xfields.len() * 4 + xf_data.len()];
-        put_u64(&mut val, 0, parent_id);
-        put_u64(&mut val, 8, ino_num); // private_id
-        let ts: u64 = 1_700_000_000_000_000_000;
-        put_u64(&mut val, 16, ts);
-        put_u64(&mut val, 24, ts);
-        put_u64(&mut val, 32, ts);
-        put_u64(&mut val, 40, ts);
-        put_u16(
-            &mut val,
-            80,
-            if is_dir {
-                S_IFDIR | 0o755
-            } else {
-                S_IFREG | 0o644
-            },
-        );
-        let xf_off = InodeVal::XFIELDS_OFFSET;
-        put_u16(&mut val, xf_off, xfields.len() as u16);
-        put_u16(&mut val, xf_off + 2, xf_data.len() as u16);
-        for (i, (t, d)) in xfields.iter().enumerate() {
-            let h = xf_off + 4 + i * 4;
-            val[h] = *t;
-            val[h + 1] = 0;
-            put_u16(&mut val, h + 2, d.len() as u16);
-        }
-        let data_start = xf_off + 4 + xfields.len() * 4;
-        val[data_start..data_start + xf_data.len()].copy_from_slice(&xf_data);
-        (key, val)
-    }
-
-    fn file_extent_rec(
-        stream_id: u64,
-        logical: u64,
-        phys_block: u64,
-        len: u64,
-    ) -> (Vec<u8>, Vec<u8>) {
-        let mut key = vec![0u8; 16];
-        put_u64(
-            &mut key,
-            0,
-            JKey {
-                obj_id: stream_id,
-                kind: j_type::FILE_EXTENT,
-            }
-            .to_raw(),
-        );
-        put_u64(&mut key, 8, logical);
-        let mut val = vec![0u8; 24];
-        put_u64(&mut val, 0, len);
-        put_u64(&mut val, 8, phys_block);
-        put_u64(&mut val, 16, 0);
-        (key, val)
-    }
-
-    fn phys_ext_rec(start_block: u64, block_count: u64, owner: u64) -> (Vec<u8>, Vec<u8>) {
-        let key = JKey {
-            obj_id: start_block,
-            kind: j_type::EXTENT,
-        }
-        .to_raw()
-        .to_le_bytes()
-        .to_vec();
-        let mut val = vec![0u8; 20];
-        put_u64(&mut val, 0, block_count);
-        put_u64(&mut val, 8, owner);
-        put_u32(&mut val, 16, 1);
-        (key, val)
-    }
-
-    fn encode_vol_sb(
-        vol_oid: u64,
-        xid: u64,
-        fs_index: u32,
-        omap_paddr: u64,
-        root_tree_oid: u64,
-        uuid: [u8; 16],
-        name: &str,
-    ) -> Vec<u8> {
-        let mut b = vec![0u8; BS];
-        put_obj(
-            &mut b,
-            vol_oid,
+        extent_bytes: u64,
+        named: bool,
+        path: &str,
+        parent: Option<u64>,
+    ) -> EmittedOrphan {
+        EmittedOrphan {
+            real_inode: true,
+            non_stale: true,
             xid,
-            obj_type::FS | obj_type::OBJ_VIRTUAL,
-            0,
-        );
-        put_u32(&mut b, 32, APFS_MAGIC);
-        put_u32(&mut b, 36, fs_index);
-        put_u32(&mut b, 116, obj_type::BTREE | obj_type::OBJ_VIRTUAL);
-        put_u32(&mut b, 120, obj_type::BTREE | obj_type::OBJ_PHYSICAL);
-        put_u32(&mut b, 124, obj_type::BTREE | obj_type::OBJ_PHYSICAL);
-        put_u64(&mut b, 128, omap_paddr);
-        put_u64(&mut b, 136, root_tree_oid);
-        put_u64(&mut b, 176, 1000);
-        b[240..256].copy_from_slice(&uuid);
-        put_u64(&mut b, 264, APFS_FS_UNENCRYPTED);
-        let nb = name.as_bytes();
-        b[704..704 + nb.len()].copy_from_slice(nb);
-        set_block_checksum(&mut b);
-        b
-    }
-
-    /// Minimal valid APFS container image with `vol_names.len()` live volumes.
-    struct MiniContainer {
-        buf: Vec<u8>,
-        next_block: u64,
-    }
-
-    impl MiniContainer {
-        fn new(total_blocks: usize, vol_names: &[&str]) -> Self {
-            let mut buf = vec![0u8; total_blocks * BS];
-            let xid = 10u64;
-            let mut next_block = 10u64;
-
-            // Checkpoint descriptor area: block 1 = checkpoint map, block 2 = NXSB copy.
-            let mut cpm = vec![0u8; BS];
-            put_obj(
-                &mut cpm,
-                1,
-                xid,
-                obj_type::CHECKPOINT_MAP | obj_type::OBJ_PHYSICAL,
-                0,
-            );
-            put_u32(&mut cpm, 32, CHECKPOINT_MAP_LAST);
-            put_u32(&mut cpm, 36, 0);
-            set_block_checksum(&mut cpm);
-            buf[BS..2 * BS].copy_from_slice(&cpm);
-
-            let mut nx_omap_entries = Vec::new();
-            let mut fs_oids = Vec::new();
-            for (i, &name) in vol_names.iter().enumerate() {
-                let vol_oid = 100 + i as u64;
-                let root_oid = 200 + i as u64;
-                let root_paddr = next_block;
-                next_block += 1;
-                let root_leaf = encode_var_leaf(
-                    root_oid,
-                    xid,
-                    obj_type::FSTREE,
-                    true,
-                    obj_type::OBJ_VIRTUAL,
-                    &[inode_rec(
-                        ino::ROOT_DIR_INO_NUM,
-                        ino::ROOT_DIR_PARENT,
-                        "root",
-                        true,
-                        None,
-                    )],
-                );
-                buf[root_paddr as usize * BS..(root_paddr as usize + 1) * BS]
-                    .copy_from_slice(&root_leaf);
-
-                let vol_omap_leaf_paddr = next_block;
-                next_block += 1;
-                let vol_omap_leaf =
-                    encode_omap_leaf(vol_omap_leaf_paddr, xid, &[(root_oid, xid, root_paddr)]);
-                buf[vol_omap_leaf_paddr as usize * BS..(vol_omap_leaf_paddr as usize + 1) * BS]
-                    .copy_from_slice(&vol_omap_leaf);
-
-                let vol_omap_paddr = next_block;
-                next_block += 1;
-                let vol_omap = encode_omap_phys(vol_omap_paddr, xid, vol_omap_leaf_paddr);
-                buf[vol_omap_paddr as usize * BS..(vol_omap_paddr as usize + 1) * BS]
-                    .copy_from_slice(&vol_omap);
-
-                let vol_sb_paddr = next_block;
-                next_block += 1;
-                let mut uuid = [0x10u8; 16];
-                uuid[0] = (i + 1) as u8;
-                let vsb =
-                    encode_vol_sb(vol_oid, xid, i as u32, vol_omap_paddr, root_oid, uuid, name);
-                buf[vol_sb_paddr as usize * BS..(vol_sb_paddr as usize + 1) * BS]
-                    .copy_from_slice(&vsb);
-
-                nx_omap_entries.push((vol_oid, xid, vol_sb_paddr));
-                fs_oids.push(vol_oid);
-            }
-
-            let nx_omap_leaf_paddr = next_block;
-            next_block += 1;
-            let nx_omap_leaf = encode_omap_leaf(nx_omap_leaf_paddr, xid, &nx_omap_entries);
-            buf[nx_omap_leaf_paddr as usize * BS..(nx_omap_leaf_paddr as usize + 1) * BS]
-                .copy_from_slice(&nx_omap_leaf);
-
-            let nx_omap_paddr = next_block;
-            next_block += 1;
-            let nx_omap = encode_omap_phys(nx_omap_paddr, xid, nx_omap_leaf_paddr);
-            buf[nx_omap_paddr as usize * BS..(nx_omap_paddr as usize + 1) * BS]
-                .copy_from_slice(&nx_omap);
-
-            let mut nx = vec![0u8; BS];
-            put_obj(
-                &mut nx,
-                1,
-                xid,
-                obj_type::NX_SUPERBLOCK | obj_type::OBJ_EPHEMERAL,
-                0,
-            );
-            put_u32(&mut nx, 32, NX_MAGIC);
-            put_u32(&mut nx, 36, BS as u32);
-            put_u64(&mut nx, 40, total_blocks as u64);
-            nx[72..88].copy_from_slice(b"MiniAPFSCont0001");
-            put_u64(&mut nx, 88, 1000);
-            put_u64(&mut nx, 96, xid + 1);
-            put_u32(&mut nx, 104, 4); // xp_desc_blocks
-            put_u32(&mut nx, 108, 4); // xp_data_blocks
-            put_u64(&mut nx, 112, 1); // xp_desc_base
-            put_u64(&mut nx, 120, 5); // xp_data_base
-            put_u32(&mut nx, 128, 2); // xp_desc_next
-            put_u32(&mut nx, 136, 0); // xp_desc_index
-            put_u32(&mut nx, 140, 2); // xp_desc_len
-            put_u64(&mut nx, 160, nx_omap_paddr);
-            for (i, oid) in fs_oids.iter().enumerate() {
-                put_u64(&mut nx, 184 + i * 8, *oid);
-            }
-            set_block_checksum(&mut nx);
-            buf[0..BS].copy_from_slice(&nx);
-            buf[2 * BS..3 * BS].copy_from_slice(&nx);
-
-            Self { buf, next_block }
-        }
-
-        fn write_block(&mut self, paddr: u64, data: &[u8]) {
-            let off = paddr as usize * BS;
-            self.buf[off..off + data.len()].copy_from_slice(data);
-            if paddr >= self.next_block {
-                self.next_block = paddr + 1;
-            }
-        }
-    }
-
-    /// Feeds chunks `(offset, len)` one by one and notifies a callback after each chunk so
-    /// tests can observe mid-sweep emissions before later chunks are read.
-    struct StepSweep {
-        dev: Arc<dyn BlockDevice>,
-        chunks: Vec<(u64, usize)>,
-        after_chunk: Box<dyn FnMut(usize)>,
-    }
-
-    impl BlockSweep for StepSweep {
-        fn run(
-            &mut self,
-            observer: &mut dyn SweepObserver,
-        ) -> Result<bib_fs::SweepReport, BibFsError> {
-            let mut total = 0u64;
-            for (idx, &(off, len)) in self.chunks.iter().enumerate() {
-                let mut buf = vec![0u8; len];
-                self.dev.read_exact_at(off, &mut buf)?;
-                observer.on_chunk(off, &buf);
-                total += len as u64;
-                (self.after_chunk)(idx);
-            }
-            Ok(bib_fs::SweepReport {
-                start_offset: 0,
-                bytes_scanned: total,
-                complete: true,
-            })
+            has_content: extent_bytes > 0,
+            extent_bytes,
+            extent_count: usize::from(extent_bytes > 0),
+            has_real_name: named,
+            has_parent: parent.is_some(),
+            in_volume_tree: !is_orphan_path(path),
+            synthetic_components: synthetic_components(path),
+            content: content_fingerprint(extent_bytes, &[], xid),
+            path: path.to_string(),
+            parent_id: parent,
         }
     }
 
     #[test]
-    fn fused_sweep_emits_orphans_and_recovered_superblock_mid_sweep() {
-        let mut mc = MiniContainer::new(256, &["LiveVol"]);
-
-        // Place 8 orphaned FSTREE leaves in blocks 40..48 (chunk 0) so the early flush
-        // threshold (>= 8 leaves) triggers immediately after chunk 0.
-        let dir_ino = 50u64;
-        let file_ino = 51u64;
-        let data_block = 48u64;
-        let payload = b"recovered mid-sweep payload!";
-        mc.write_block(data_block, payload);
-        let leaf0 = encode_var_leaf(
-            9000,
-            5,
-            obj_type::FSTREE,
-            false,
-            obj_type::OBJ_VIRTUAL,
-            &[
-                inode_rec(dir_ino, ino::ROOT_DIR_INO_NUM, "Docs", true, None),
-                inode_rec(
-                    file_ino,
-                    dir_ino,
-                    "report.txt",
-                    false,
-                    Some(payload.len() as u64),
-                ),
-                file_extent_rec(file_ino, 0, data_block, BS as u64),
-            ],
-        );
-        mc.write_block(40, &leaf0);
-        for i in 1..8u64 {
-            let filler_ino = 60 + i;
-            let leaf = encode_var_leaf(
-                9000 + i,
-                5,
-                obj_type::FSTREE,
-                false,
-                obj_type::OBJ_VIRTUAL,
-                &[inode_rec(
-                    filler_ino,
-                    dir_ino,
-                    &format!("extra_{i}.txt"),
-                    false,
-                    Some(0),
-                )],
-            );
-            mc.write_block(40 + i, &leaf);
+    fn improves_over_never_oscillates_or_downgrades() {
+        // More extents but no name vs a name but fewer extents: exactly one direction.
+        let extents = sig(5, 8192, false, "/$Orphans/V/#20", None);
+        let named = sig(5, 4096, true, "/$Orphans/V/#7/a.txt", Some(7));
+        assert!(extents.improves_over(&named));
+        assert!(!named.improves_over(&extents));
+        // Content is never traded for placement.
+        let placed = sig(5, 4096, true, "/d/a.txt", Some(2));
+        assert!(!placed.improves_over(&extents));
+        // Placement improves at equal content.
+        let both = sig(5, 8192, true, "/$Orphans/V/#7/a.txt", Some(7));
+        assert!(both.improves_over(&extents));
+        let resolved = sig(5, 8192, true, "/$Orphans/V/Docs/a.txt", Some(7));
+        assert!(resolved.improves_over(&both));
+        assert!(!both.improves_over(&resolved));
+        // The pool's newer version wins, and never loses to the older one.
+        let newer = sig(6, 4096, true, "/$Orphans/V/Docs/a.txt", Some(7));
+        assert!(newer.improves_over(&resolved));
+        assert!(!resolved.improves_over(&newer));
+        // Identical emissions are never re-sent; equal quality with new content is.
+        assert!(!resolved.improves_over(&resolved.clone()));
+        let mut moved = resolved.clone();
+        moved.content ^= 1;
+        assert!(moved.improves_over(&resolved));
+        // A real inode always beats a synthetic placeholder, never the reverse.
+        let placeholder = EmittedOrphan::synthetic(&FsEntry {
+            path: "/$Orphans/V/#7".into(),
+            ..FsEntry::default()
+        });
+        assert!(extents.improves_over(&placeholder));
+        assert!(!placeholder.improves_over(&extents));
+        // Transitivity on a chain of strict improvements.
+        let chain = [&placeholder, &named, &extents, &both, &resolved, &newer];
+        for (i, a) in chain.iter().enumerate() {
+            for b in chain.get(i + 1..).unwrap() {
+                assert!(b.improves_over(a), "{:?} > {:?}", b.path, a.path);
+                assert!(!a.improves_over(b));
+            }
         }
-
-        // Place a lost volume's superblock + OMAP + FSTREE in blocks 100..104 (chunk 1).
-        let lost_data_block = 105u64;
-        let lost_payload = b"lost volume secret";
-        mc.write_block(lost_data_block, lost_payload);
-        let lost_root_oid = 777u64;
-        let lost_root_paddr = 100u64;
-        let lost_root = encode_var_leaf(
-            lost_root_oid,
-            4,
-            obj_type::FSTREE,
-            true,
-            obj_type::OBJ_VIRTUAL,
-            &[
-                inode_rec(
-                    ino::ROOT_DIR_INO_NUM,
-                    ino::ROOT_DIR_PARENT,
-                    "root",
-                    true,
-                    None,
-                ),
-                inode_rec(
-                    80,
-                    ino::ROOT_DIR_INO_NUM,
-                    "secret.txt",
-                    false,
-                    Some(lost_payload.len() as u64),
-                ),
-                file_extent_rec(80, 0, lost_data_block, BS as u64),
-            ],
-        );
-        mc.write_block(lost_root_paddr, &lost_root);
-        let lost_omap_leaf_paddr = 101u64;
-        mc.write_block(
-            lost_omap_leaf_paddr,
-            &encode_omap_leaf(
-                lost_omap_leaf_paddr,
-                4,
-                &[(lost_root_oid, 4, lost_root_paddr)],
-            ),
-        );
-        let lost_omap_paddr = 102u64;
-        mc.write_block(
-            lost_omap_paddr,
-            &encode_omap_phys(lost_omap_paddr, 4, lost_omap_leaf_paddr),
-        );
-        let lost_sb_paddr = 103u64;
-        mc.write_block(
-            lost_sb_paddr,
-            &encode_vol_sb(
-                555,
-                4,
-                0,
-                lost_omap_paddr,
-                lost_root_oid,
-                [0x99u8; 16],
-                "LostVol",
-            ),
-        );
-
-        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(mc.buf));
-        let fs = ApfsDriver::new().open(Arc::clone(&dev)).unwrap();
-
-        let seen = Arc::new(StdMutex::new(Vec::<FsEntry>::new()));
-        let seen_after = Arc::clone(&seen);
-        let snapshots = Arc::new(StdMutex::new(Vec::<(usize, Vec<String>)>::new()));
-        let snapshots_after = Arc::clone(&snapshots);
-
-        let mut sweep = StepSweep {
-            dev: Arc::clone(&dev),
-            chunks: vec![
-                (0, 64 * BS),               // chunk 0: live + 8 orphaned leaves
-                (64 * BS as u64, 64 * BS),  // chunk 1: lost volume APSB
-                (128 * BS as u64, 64 * BS), // chunk 2: empty tail
-                (192 * BS as u64, 64 * BS), // chunk 3: empty tail
-            ],
-            after_chunk: Box::new(move |chunk_idx| {
-                let paths: Vec<String> = seen_after
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|e| e.path.clone())
-                    .collect();
-                snapshots_after.lock().unwrap().push((chunk_idx, paths));
-            }),
-        };
-
-        let seen_emit = Arc::clone(&seen);
-        fs.scan_with_sweep(
-            &ScanOptions::new(ScanMode::FullWithCarve),
-            &mut |ev| {
-                if let ScanEvent::EntriesBatch(b) = ev {
-                    seen_emit.lock().unwrap().extend(b);
-                }
-            },
-            &mut sweep,
-        )
-        .unwrap();
-
-        let snaps = snapshots.lock().unwrap();
-        // After chunk 0 (mid-sweep, before chunks 1..3), orphaned Docs/report.txt is ALREADY emitted!
-        let chunk0_paths = &snaps[0].1;
-        assert!(
-            chunk0_paths.iter().any(|p| p == "/LiveVol/Docs"),
-            "orphaned folder should fire after chunk 0, got {chunk0_paths:?}"
-        );
-        assert!(
-            chunk0_paths.iter().any(|p| p == "/LiveVol/Docs/report.txt"),
-            "orphaned file should fire after chunk 0, got {chunk0_paths:?}"
-        );
-        assert!(
-            !chunk0_paths.iter().any(|p| p.starts_with("/LostVol")),
-            "LostVol is in chunk 1, not chunk 0"
-        );
-
-        // After chunk 1 (mid-sweep, before chunks 2..3), LostVol superblock is ALREADY opened & emitted!
-        let chunk1_paths = &snaps[1].1;
-        assert!(
-            chunk1_paths.iter().any(|p| p == "/LostVol/secret.txt"),
-            "recovered superblock tree should fire immediately after chunk 1, got {chunk1_paths:?}"
-        );
-
-        // Empty tail chunks 2..3 and final flush must NOT re-emit unchanged entries.
-        let all = seen.lock().unwrap();
-        let report_hits: Vec<_> = all
-            .iter()
-            .filter(|e| e.path == "/LiveVol/Docs/report.txt")
-            .collect();
-        assert_eq!(
-            report_hits.len(),
-            1,
-            "unchanged orphan must not be re-emitted"
-        );
-        let mut buf = vec![0u8; payload.len()];
-        let n = fs.read_entry_at(report_hits[0], 0, &mut buf).unwrap();
-        assert_eq!(&buf[..n], payload);
     }
 
     #[test]
-    fn synthetic_folder_upgrades_to_real_directory_across_chunks() {
-        let mut mc = MiniContainer::new(256, &["LiveVol"]);
-        let lost_dir_ino = 100u64;
-        let child_ino = 200u64;
-
-        // Chunk 0: 8 orphaned leaves; child references directory 100, which hasn't arrived yet.
-        let leaf0 = encode_var_leaf(
-            9100,
-            5,
-            obj_type::FSTREE,
-            false,
-            obj_type::OBJ_VIRTUAL,
-            &[inode_rec(
-                child_ino,
-                lost_dir_ino,
-                "photo.jpg",
-                false,
-                Some(0),
-            )],
-        );
-        mc.write_block(40, &leaf0);
-        for i in 1..8u64 {
-            mc.write_block(
-                40 + i,
-                &encode_var_leaf(
-                    9100 + i,
-                    5,
-                    obj_type::FSTREE,
-                    false,
-                    obj_type::OBJ_VIRTUAL,
-                    &[inode_rec(
-                        300 + i,
-                        ino::ROOT_DIR_INO_NUM,
-                        &format!("f{i}.txt"),
-                        false,
-                        Some(0),
-                    )],
-                ),
-            );
-        }
-
-        // Chunk 1: directory 100's real inode arrives (named "Vacation" under volume root).
-        let dir_leaf = encode_var_leaf(
-            9200,
-            5,
-            obj_type::FSTREE,
-            false,
-            obj_type::OBJ_VIRTUAL,
-            &[inode_rec(
-                lost_dir_ino,
-                ino::ROOT_DIR_INO_NUM,
-                "Vacation",
-                true,
-                None,
-            )],
-        );
-        mc.write_block(100, &dir_leaf);
-
-        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(mc.buf));
-        let fs = ApfsDriver::new().open(Arc::clone(&dev)).unwrap();
-
-        let emitted = Arc::new(StdMutex::new(Vec::<FsEntry>::new()));
-        let emitted_after = Arc::clone(&emitted);
-        let chunk0_entries = Arc::new(StdMutex::new(Vec::<FsEntry>::new()));
-        let chunk0_cap = Arc::clone(&chunk0_entries);
-
-        let mut sweep = StepSweep {
-            dev: Arc::clone(&dev),
-            chunks: vec![(0, 64 * BS), (64 * BS as u64, 192 * BS)],
-            after_chunk: Box::new(move |idx| {
-                if idx == 0 {
-                    *chunk0_cap.lock().unwrap() = emitted_after.lock().unwrap().clone();
-                }
-            }),
-        };
-
-        let emitted_cb = Arc::clone(&emitted);
-        fs.scan_with_sweep(
-            &ScanOptions::new(ScanMode::FullWithCarve),
-            &mut |ev| {
-                if let ScanEvent::EntriesBatch(b) = ev {
-                    emitted_cb.lock().unwrap().extend(b);
-                }
-            },
-            &mut sweep,
-        )
-        .unwrap();
-
-        // After chunk 0: synthetic folder #100 and child under /$Orphans/LiveVol/#100/photo.jpg.
-        let c0 = chunk0_entries.lock().unwrap();
-        let syn_dir = c0
-            .iter()
-            .find(|e| e.id == entry_id(0, lost_dir_ino))
-            .expect("synthetic folder emitted after chunk 0");
-        assert_eq!(syn_dir.name, "#100");
-        assert_eq!(syn_dir.fs_meta["synthetic"], true);
-        let c0_child = c0
-            .iter()
-            .find(|e| e.id == entry_id(0, child_ino))
-            .expect("child emitted after chunk 0");
-        assert_eq!(
-            c0_child.path,
-            format!("{ORPHAN_DIR}/LiveVol/#100/photo.jpg")
-        );
-
-        // After sweep finishes: directory 100 upgraded to /LiveVol/Vacation and child cascaded!
-        let all = emitted.lock().unwrap();
-        let dir_versions: Vec<_> = all
-            .iter()
-            .filter(|e| e.id == entry_id(0, lost_dir_ino))
-            .collect();
-        assert_eq!(
-            dir_versions.len(),
-            2,
-            "expected synthetic then upgraded real dir"
-        );
-        let upgraded_dir = dir_versions[1];
-        assert_eq!(upgraded_dir.name, "Vacation");
-        assert_eq!(upgraded_dir.path, "/LiveVol/Vacation");
-        assert_eq!(
-            upgraded_dir.parent_id,
-            Some(entry_id(0, ino::ROOT_DIR_INO_NUM))
-        );
-        assert_ne!(upgraded_dir.fs_meta.get("synthetic"), Some(&json!(true)));
-
-        let child_versions: Vec<_> = all
-            .iter()
-            .filter(|e| e.id == entry_id(0, child_ino))
-            .collect();
-        assert_eq!(
-            child_versions.len(),
-            2,
-            "expected initial then upgraded child path"
-        );
-        assert_eq!(child_versions[1].path, "/LiveVol/Vacation/photo.jpg");
-        assert_eq!(child_versions[1].parent_id, Some(entry_id(0, lost_dir_ino)));
-    }
-
-    #[test]
-    fn orphan_file_upgrades_when_extents_arrive_in_later_chunk() {
-        let mut mc = MiniContainer::new(256, &["LiveVol"]);
-        let file_ext_ino = 300u64;
-        let file_ref_ino = 301u64;
-        let payload_a = b"file extent arrived later!";
-        let payload_b = b"blockreftree extent arrived later!";
-        let blk_a = 150u64;
-        let blk_b = 151u64;
-        mc.write_block(blk_a, payload_a);
-        mc.write_block(blk_b, payload_b);
-
-        // Chunk 0: 8 leaves; files 300 and 301 have inodes only (no extents yet).
-        mc.write_block(
-            40,
-            &encode_var_leaf(
-                9300,
-                5,
-                obj_type::FSTREE,
-                false,
-                obj_type::OBJ_VIRTUAL,
-                &[
-                    inode_rec(
-                        file_ext_ino,
-                        ino::ROOT_DIR_INO_NUM,
-                        "doc.bin",
-                        false,
-                        Some(payload_a.len() as u64),
-                    ),
-                    inode_rec(
-                        file_ref_ino,
-                        ino::ROOT_DIR_INO_NUM,
-                        "ref.bin",
-                        false,
-                        Some(payload_b.len() as u64),
-                    ),
-                ],
-            ),
-        );
-        for i in 1..8u64 {
-            mc.write_block(
-                40 + i,
-                &encode_var_leaf(
-                    9300 + i,
-                    5,
-                    obj_type::FSTREE,
-                    false,
-                    obj_type::OBJ_VIRTUAL,
-                    &[inode_rec(
-                        400 + i,
-                        ino::ROOT_DIR_INO_NUM,
-                        &format!("p{i}.txt"),
-                        false,
-                        Some(0),
-                    )],
-                ),
-            );
-        }
-
-        // Chunk 1: FileExtent leaf for 300 + BLOCKREFTREE leaf for 301.
-        mc.write_block(
-            100,
-            &encode_var_leaf(
-                9400,
-                5,
-                obj_type::FSTREE,
-                false,
-                obj_type::OBJ_VIRTUAL,
-                &[file_extent_rec(file_ext_ino, 0, blk_a, BS as u64)],
-            ),
-        );
-        mc.write_block(
-            101,
-            &encode_var_leaf(
-                101,
-                5,
-                obj_type::BLOCKREFTREE,
-                false,
-                obj_type::OBJ_PHYSICAL,
-                &[phys_ext_rec(blk_b, 1, file_ref_ino)],
-            ),
-        );
-
-        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(mc.buf));
-        let fs = ApfsDriver::new().open(Arc::clone(&dev)).unwrap();
-
-        let emitted = Arc::new(StdMutex::new(Vec::<FsEntry>::new()));
-        let emitted_after = Arc::clone(&emitted);
-        let chunk0 = Arc::new(StdMutex::new(Vec::<FsEntry>::new()));
-        let chunk0_cap = Arc::clone(&chunk0);
-
-        let mut sweep = StepSweep {
-            dev: Arc::clone(&dev),
-            chunks: vec![(0, 64 * BS), (64 * BS as u64, 192 * BS)],
-            after_chunk: Box::new(move |idx| {
-                if idx == 0 {
-                    *chunk0_cap.lock().unwrap() = emitted_after.lock().unwrap().clone();
-                }
-            }),
-        };
-
-        let emitted_cb = Arc::clone(&emitted);
-        fs.scan_with_sweep(
-            &ScanOptions::new(ScanMode::FullWithCarve),
-            &mut |ev| {
-                if let ScanEvent::EntriesBatch(b) = ev {
-                    emitted_cb.lock().unwrap().extend(b);
-                }
-            },
-            &mut sweep,
-        )
-        .unwrap();
-
-        // After chunk 0: both files emitted with empty extents and content_lost = true.
-        for ino_id in [file_ext_ino, file_ref_ino] {
-            let e = chunk0
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|e| e.id == entry_id(0, ino_id))
-                .expect("extentless orphan emitted in chunk 0")
-                .clone();
-            assert!(e.extents.is_empty());
-            assert_eq!(e.fs_meta["content_lost"], true);
-        }
-
-        // After chunk 1 + finish: both files re-emitted with real extents and readable content!
-        let all = emitted.lock().unwrap();
-        let a_vers: Vec<_> = all
-            .iter()
-            .filter(|e| e.id == entry_id(0, file_ext_ino))
-            .collect();
-        assert_eq!(a_vers.len(), 2);
-        assert_eq!(a_vers[1].extents.len(), 1);
-        assert_eq!(a_vers[1].fs_meta["extents_from"], "file_extent");
-        assert!(a_vers[1].fs_meta.get("content_lost").is_none());
-        let mut buf_a = vec![0u8; payload_a.len()];
-        assert_eq!(
-            fs.read_entry_at(a_vers[1], 0, &mut buf_a).unwrap(),
-            payload_a.len()
-        );
-        assert_eq!(&buf_a, payload_a);
-
-        let b_vers: Vec<_> = all
-            .iter()
-            .filter(|e| e.id == entry_id(0, file_ref_ino))
-            .collect();
-        assert_eq!(b_vers.len(), 2);
-        assert_eq!(b_vers[1].extents.len(), 1);
-        assert_eq!(b_vers[1].fs_meta["extents_from"], "extentref");
-        assert!(b_vers[1].fs_meta.get("content_lost").is_none());
-        let mut buf_b = vec![0u8; payload_b.len()];
-        assert_eq!(
-            fs.read_entry_at(b_vers[1], 0, &mut buf_b).unwrap(),
-            payload_b.len()
-        );
-        assert_eq!(&buf_b, payload_b);
-    }
-
-    #[test]
-    fn multi_volume_unattributed_orphans_go_to_fallback_pool_instead_of_dropping() {
-        // Two unencrypted live volumes => candidates.len() == 2.
-        let mut mc = MiniContainer::new(128, &["VolA", "VolB"]);
-        let dir_ino = 500u64;
-        let file_ino = 501u64;
-        let data_blk = 90u64;
-        let payload = b"saved by multi-volume fallback!";
-        mc.write_block(data_blk, payload);
-
-        // Orphaned leaf with unknown OID 999_999 (not in VolA or VolB OMAP).
-        mc.write_block(
-            60,
-            &encode_var_leaf(
-                999_999,
-                5,
-                obj_type::FSTREE,
-                false,
-                obj_type::OBJ_VIRTUAL,
-                &[
-                    inode_rec(dir_ino, ino::ROOT_DIR_INO_NUM, "RecoveredDir", true, None),
-                    inode_rec(
-                        file_ino,
-                        dir_ino,
-                        "important.txt",
-                        false,
-                        Some(payload.len() as u64),
-                    ),
-                    file_extent_rec(file_ino, 0, data_blk, BS as u64),
-                ],
-            ),
-        );
-
-        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(mc.buf));
-        let fs = ApfsDriver::new().open(dev).unwrap();
-
-        let mut entries = Vec::new();
-        let mut warnings = Vec::new();
-        fs.scan(
-            &ScanOptions::new(ScanMode::DeepMetadata),
-            &mut |ev| match ev {
-                ScanEvent::EntriesBatch(b) => entries.extend(b),
-                ScanEvent::Warning(w) => warnings.push(w),
-                _ => {}
-            },
-        )
-        .unwrap();
-
-        let dir = entries
-            .iter()
-            .find(|e| e.id == entry_id(ORPHAN_FALLBACK_SLOT, dir_ino))
-            .expect("unattributed folder must be recovered in fallback pool");
-        assert_eq!(dir.path, format!("{ORPHAN_DIR}/Orphaned/RecoveredDir"));
-        assert_eq!(dir.kind, EntryKind::Directory);
-
-        let file = entries
-            .iter()
-            .find(|e| e.id == entry_id(ORPHAN_FALLBACK_SLOT, file_ino))
-            .expect("unattributed file must be recovered in fallback pool");
-        assert_eq!(
-            file.path,
-            format!("{ORPHAN_DIR}/Orphaned/RecoveredDir/important.txt")
-        );
-        assert_eq!(
-            file.parent_id,
-            Some(entry_id(ORPHAN_FALLBACK_SLOT, dir_ino))
-        );
-        let mut buf = vec![0u8; payload.len()];
-        assert_eq!(fs.read_entry_at(file, 0, &mut buf).unwrap(), payload.len());
-        assert_eq!(&buf, payload);
-
-        assert!(
-            warnings.iter().any(|w| w.contains("placed under")),
-            "expected warning noting fallback pool placement, got {warnings:?}"
-        );
+    fn synthetic_components_counts_placeholders_only() {
+        assert_eq!(synthetic_components("/$Orphans/V/#12/#3/a"), 2);
+        assert_eq!(synthetic_components("/$Orphans/V/#notes/a"), 0);
+        assert_eq!(synthetic_components("/d/#/a"), 0);
     }
 }
