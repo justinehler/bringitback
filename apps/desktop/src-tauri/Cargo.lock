@@ -1326,11 +1326,10 @@ dependencies = [
 name = "fs-apfs"
 version = "0.0.8"
 dependencies = [
- "aes",
+ "bib-crypto",
  "bib-fs",
  "bib-io",
  "bib-partitions",
- "hmac",
  "miniz_oxide 0.8.9",
  "serde_json",
  "sha2 0.10.9",
@@ -1346,7 +1345,6 @@ dependencies = [
  "bib-fs",
  "bib-io",
  "miniz_oxide 0.8.9",
- "ruzstd",
  "serde_json",
 ]
 
@@ -1357,7 +1355,6 @@ dependencies = [
  "bib-fs",
  "bib-io",
  "miniz_oxide 0.8.9",
- "ruzstd",
  "serde_json",
  "sha2 0.10.9",
 ]
@@ -1471,7 +1468,6 @@ dependencies = [
  "bib-fs",
  "bib-io",
  "miniz_oxide 0.8.9",
- "ruzstd",
  "serde_json",
  "sha2 0.10.9",
 ]
