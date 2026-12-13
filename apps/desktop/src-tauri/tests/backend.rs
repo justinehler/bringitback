@@ -700,6 +700,22 @@ fn checkpoints_switch_the_visible_tree() {
     assert_eq!(back.active_checkpoint, None);
     assert_eq!(b.get_entries(&session.id).unwrap().len(), latest.len());
     assert!(b.set_checkpoint(&session.id, Some(999_999)).is_err());
+
+    // Checkpoint databases are scratch files of this run: closing the scan removes them.
+    let scratch = |id: &str| -> Vec<PathBuf> {
+        std::fs::read_dir(s.root.join("work"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&format!("{id}-x")))
+            })
+            .collect()
+    };
+    assert!(!scratch(&session.id).is_empty());
+    b.close_session(&session.id).unwrap();
+    assert_eq!(scratch(&session.id), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -880,4 +896,23 @@ fn pull_mode_pages_entries_without_push_flood_and_dedups_active_scans() {
     let all = b.get_entries(&s1.id).unwrap();
     assert_eq!(pulled.len(), all.len());
     assert!(!pulled.is_empty());
+}
+
+#[test]
+fn quitting_stops_a_running_scan_within_the_grace_period() {
+    let s = setup();
+    let b = &s.backend;
+    let dev = b.open_disk_image(s.img.to_str().unwrap()).unwrap();
+    let started = b
+        .start_scan(StartScanRequest {
+            device_id: dev.id.clone(),
+            partition_id: Some(dev.partitions[0].id.clone()),
+            mode: ScanMode::Deep,
+        })
+        .unwrap();
+    assert!(b.shutdown_and_wait(Duration::from_secs(20)));
+    let after = b.session(&started.id).unwrap();
+    assert_ne!(after.state, ScanState::Running, "{after:?}");
+    // Idempotent: nothing left to wait for.
+    assert!(b.shutdown_and_wait(Duration::from_millis(10)));
 }

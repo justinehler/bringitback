@@ -97,11 +97,20 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building BringItBack")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
+        .run(|app, event| match event {
+            // Quitting (last window closed, Cmd+Q, or the OS ending the session): stop
+            // scans, jobs, mounts and the helper, and give them a moment to leave their
+            // databases, rescue maps and manifests consistent.
+            tauri::RunEvent::ExitRequested { .. } => {
+                if let Some(b) = app.try_state::<backend::Backend>() {
+                    b.shutdown_and_wait(std::time::Duration::from_secs(3));
+                }
+            }
+            tauri::RunEvent::Exit => {
                 if let Some(b) = app.try_state::<backend::Backend>() {
                     b.shutdown();
                 }
             }
+            _ => {}
         });
 }

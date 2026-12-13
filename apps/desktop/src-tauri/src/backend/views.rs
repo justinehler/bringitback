@@ -356,11 +356,10 @@ impl Backend {
                 "Wait for the scan to finish (or pause it) before opening a checkpoint.".into(),
             ));
         }
-        let existing = lock(&h.views).get(&x).cloned();
-        let view = match existing {
-            Some(v) => v,
-            None => self.scan_history_point(&h, x)?,
-        };
+        let view = self.history_view(&h, x)?;
+        if h.closed.load(Ordering::Acquire) {
+            return Err(BridgeError::NotFound("This scan was closed.".into()));
+        }
         *lock(&h.active) = Some(x);
         let entries = if self.inner.pull_mode {
             Vec::new()
@@ -377,10 +376,34 @@ impl Backend {
         Ok(h.snapshot())
     }
 
-    pub(super) fn scan_history_point(
+    /// The view of history point `xid`, scanned on first use. Requests for the same
+    /// point wait for one scan instead of each scanning it.
+    fn history_view(&self, h: &Arc<ScanHandle>, xid: u64) -> BridgeResult<Arc<View>> {
+        if let Some(v) = lock(&h.views).get(&xid).cloned() {
+            return Ok(v);
+        }
+        let gate = Arc::clone(lock(&h.history_scans).entry(xid).or_default());
+        let _one = lock(&gate);
+        if let Some(v) = lock(&h.views).get(&xid).cloned() {
+            return Ok(v);
+        }
+        let path = self
+            .inner
+            .work_dir
+            .join(format!("{}-x{xid}-{}.bibscan", h.id, now_ms()));
+        let res = self.scan_history_point(h, xid, &path);
+        if res.is_err() || h.closed.load(Ordering::Acquire) {
+            // A failed, stopped or orphaned history scan leaves no file behind.
+            remove_session_files(&path);
+        }
+        res
+    }
+
+    fn scan_history_point(
         &self,
         h: &Arc<ScanHandle>,
         xid: u64,
+        path: &Path,
     ) -> BridgeResult<Arc<View>> {
         let point = lock(&h.live)
             .history
@@ -388,29 +411,30 @@ impl Backend {
             .find(|p| p.sequence == xid)
             .cloned()
             .ok_or_else(|| BridgeError::NotFound(format!("This scan has no checkpoint {xid}.")))?;
-        let path = self
-            .inner
-            .work_dir
-            .join(format!("{}-x{xid}-{}.bibscan", h.id, now_ms()));
         let source = self.open_source(&h.source_path)?;
-        let mut session = EngineSession::create(&path)?;
+        let mut session = EngineSession::create(path)?;
         let config = ScanConfig {
             target: h.target,
             mode: bib_engine::ScanMode::FastOnly,
             credentials: h.creds(),
             history_id: Some(point.id.clone()),
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_flag: Arc::clone(&h.history_stop),
             carve_text: false,
             ..ScanConfig::default()
         };
-        Scanner::new(self.inner.registry.clone()).run(
+        let summary = Scanner::new(self.inner.registry.clone()).run(
             &source,
             &config,
             &mut session,
             &mut |_| {},
         )?;
         drop(session);
-        let view = Arc::new(View::new(Some(xid), path));
+        if h.history_stop.load(Ordering::Acquire) || summary.status == ScanStatus::Cancelled {
+            return Err(BridgeError::Engine(
+                "Opening this checkpoint was stopped.".into(),
+            ));
+        }
+        let view = Arc::new(View::new(Some(xid), path.to_path_buf()));
         // Files visible at this point that the merged view doesn't show as live, streamed
         // in pages to avoid doubling memory on large drives.
         let creds = h.creds();
@@ -451,5 +475,16 @@ impl Backend {
         lock(&h.live).view_recoverable.insert(xid, recoverable);
         lock(&h.views).insert(xid, Arc::clone(&view));
         Ok(view)
+    }
+}
+
+/// Deletes a session database and its SQLite sidecar files (best effort: a file still
+/// open elsewhere on Windows stays until the next cleanup).
+pub(super) fn remove_session_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for ext in ["-wal", "-shm", "-journal"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(ext);
+        let _ = std::fs::remove_file(PathBuf::from(side));
     }
 }

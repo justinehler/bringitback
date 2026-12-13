@@ -32,6 +32,11 @@ pub(super) struct Live {
     pub(super) hits: Vec<u32>,
     pub(super) damaged: Vec<u32>,
     pub(super) seen: HashSet<i64>,
+    /// Counted entries counted as deleted (an orphan later found live is uncounted).
+    pub(super) deleted_seen: HashSet<i64>,
+    /// Highest entry id streamed so far: a batch row at or below it is an update of a
+    /// row the UI may already have pulled.
+    pub(super) max_streamed_id: i64,
     pub(super) inode_of: HashMap<i64, u64>,
     pub(super) warnings: Vec<String>,
     pub(super) error: Option<String>,
@@ -62,6 +67,8 @@ impl Live {
             hits: vec![0; MAP_BUCKETS as usize],
             damaged: vec![0; MAP_BUCKETS as usize],
             seen: HashSet::new(),
+            deleted_seen: HashSet::new(),
+            max_streamed_id: 0,
             inode_of: HashMap::new(),
             warnings: Vec::new(),
             error: None,
@@ -147,6 +154,7 @@ impl Live {
             None => {
                 if e.deleted {
                     self.counts.deleted += 1;
+                    self.deleted_seen.insert(e.id);
                 }
                 d.extents.iter().find_map(|x| x.phys_offset)
             }
@@ -158,6 +166,42 @@ impl Live {
         }
     }
 
+    /// Takes back a counted carved hit that turned out to repeat a file found by
+    /// metadata (now a hidden duplicate).
+    pub(super) fn uncount_carved(&mut self, e: &SessionEntry) {
+        let Some(c) = &e.carved else {
+            return;
+        };
+        if e.kind == EntryKind::Directory || !self.seen.remove(&e.id) {
+            return;
+        }
+        self.counts.found = self.counts.found.saturating_sub(1);
+        self.counts.carved = self.counts.carved.saturating_sub(1);
+        self.carved.bytes = self.carved.bytes.saturating_sub(e.size);
+        let n = match convert::file_category(e) {
+            FileCategory::Photo => &mut self.carved.photo,
+            FileCategory::Video => &mut self.carved.video,
+            FileCategory::Document => &mut self.carved.document,
+            FileCategory::Archive => &mut self.carved.archive,
+            FileCategory::Audio => &mut self.carved.audio,
+            _ => &mut self.carved.other,
+        };
+        *n = n.saturating_sub(1);
+        if let Some(h) = self.bucket(c.offset).and_then(|i| self.hits.get_mut(i)) {
+            *h = h.saturating_sub(1);
+        }
+    }
+
+    /// An entry streamed again with new state: a deleted (orphan) entry now found in
+    /// the live tree stops counting as deleted.
+    pub(super) fn recount_update(&mut self, e: &SessionEntry) {
+        if !e.deleted && self.deleted_seen.remove(&e.id) {
+            self.counts.deleted = self.counts.deleted.saturating_sub(1);
+        } else if e.deleted && e.carved.is_none() && self.deleted_seen.insert(e.id) {
+            self.counts.deleted += 1;
+        }
+    }
+
     pub(super) fn reset_counts(&mut self) {
         self.counts = ScanCounts {
             checkpoints: self.history.len() as u64,
@@ -166,6 +210,7 @@ impl Live {
         self.carved = CarvedSummary::default();
         self.hits = vec![0; MAP_BUCKETS as usize];
         self.seen.clear();
+        self.deleted_seen.clear();
     }
 }
 
@@ -224,6 +269,11 @@ pub(super) struct ScanHandle {
     pub(super) closed: AtomicBool,
     pub(super) live: Mutex<Live>,
     pub(super) worker: Mutex<Option<JoinHandle<()>>>,
+    /// Stops history-point scans (`set_checkpoint`) when the scan is closed or the app
+    /// quits (the main scan's flag can already be set by an earlier cancel).
+    pub(super) history_stop: Arc<AtomicBool>,
+    /// One lock per history point, so two requests never scan the same point twice.
+    pub(super) history_scans: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
 }
 
 impl ScanHandle {
@@ -392,6 +442,8 @@ impl Backend {
             closed: AtomicBool::new(false),
             live: Mutex::new(Live::new(fs, target_len)),
             worker: Mutex::new(None),
+            history_stop: Arc::new(AtomicBool::new(false)),
+            history_scans: Mutex::new(HashMap::new()),
         });
         drop(source);
         // Re-check under the sessions lock so two concurrent `start_scan` calls for the
@@ -540,69 +592,6 @@ impl Backend {
         if stop.load(Ordering::Acquire) {
             return Ok(ScanStatus::Cancelled);
         }
-        // Discover history points (checkpoints/snapshots/journal) in the background so
-        // clicking Scan returns immediately without blocking the UI thread.
-        if lock(&h.live).history.is_empty() {
-            let target = match h.target {
-                TargetChoice::Partition(n) => source.target(Some(n)).ok(),
-                TargetChoice::WholeDevice => source.target(None).ok(),
-                TargetChoice::Auto => source
-                    .auto_target(&self.inner.registry)
-                    .ok()
-                    .map(|(t, _)| t),
-            };
-            if let Some(target) = target {
-                struct StoppableDevice {
-                    inner: Arc<dyn BlockDevice>,
-                    stop: Arc<AtomicBool>,
-                }
-                impl BlockDevice for StoppableDevice {
-                    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-                        if self.stop.load(Ordering::Relaxed) {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::Interrupted,
-                                "scan stopped",
-                            ));
-                        }
-                        self.inner.read_at(offset, buf)
-                    }
-                    fn len(&self) -> u64 {
-                        self.inner.len()
-                    }
-                    fn block_size(&self) -> u32 {
-                        self.inner.block_size()
-                    }
-                }
-                let stoppable: Arc<dyn BlockDevice> = Arc::new(StoppableDevice {
-                    inner: Arc::clone(&target.device),
-                    stop: Arc::clone(stop),
-                });
-                let history: Vec<EngineHistory> = self
-                    .inner
-                    .registry
-                    .best_match(stoppable.as_ref())
-                    .and_then(|m| m.driver.open(Arc::clone(&stoppable)).ok())
-                    .and_then(|fs| {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            fs.history_points()
-                        }))
-                        .ok()
-                        .and_then(Result::ok)
-                    })
-                    .unwrap_or_default();
-                if !history.is_empty() && !stop.load(Ordering::Acquire) {
-                    {
-                        let mut live = lock(&h.live);
-                        live.counts.checkpoints = history.len() as u64;
-                        live.history = history;
-                    }
-                    self.emit_progress(h, true);
-                }
-            }
-        }
-        if stop.load(Ordering::Acquire) {
-            return Ok(ScanStatus::Cancelled);
-        }
         let mut session = EngineSession::open_or_create(&h.main.path)?;
         let reader = EngineSession::open(&h.main.path)?;
         let config = ScanConfig {
@@ -619,6 +608,9 @@ impl Backend {
         let summary = scanner.run(&source, &config, &mut session, &mut |ev| {
             self.on_engine_event(h, &reader, ev)
         })?;
+        if matches!(summary.status, ScanStatus::Completed | ScanStatus::Running) {
+            self.discover_history(h, &source, stop);
+        }
         let bad = source.unreadable_sectors();
         if !bad.is_empty() {
             let mut live = lock(&h.live);
@@ -635,6 +627,74 @@ impl Backend {
             lock(&h.live).error = Some(e.clone());
         }
         Ok(summary.status)
+    }
+
+    /// History points (checkpoints, snapshots, journal transactions) the scan itself
+    /// didn't report (quick scans, and drivers that never stream them): read after the
+    /// pass, so starting a scan never mounts the file system twice first.
+    fn discover_history(&self, h: &ScanHandle, source: &Source, stop: &Arc<AtomicBool>) {
+        {
+            let live = lock(&h.live);
+            // Raw (carving-only) scans have no file system to ask.
+            let raw = live.vol.is_none_or(|v| v.fs == EngineFs::Raw);
+            if stop.load(Ordering::Acquire) || !live.history.is_empty() || raw {
+                return;
+            }
+        }
+        let target = match h.target {
+            TargetChoice::Partition(n) => source.target(Some(n)).ok(),
+            TargetChoice::WholeDevice => source.target(None).ok(),
+            TargetChoice::Auto => source
+                .auto_target(&self.inner.registry)
+                .ok()
+                .map(|(t, _)| t),
+        };
+        if let Some(target) = target {
+            struct StoppableDevice {
+                inner: Arc<dyn BlockDevice>,
+                stop: Arc<AtomicBool>,
+            }
+            impl BlockDevice for StoppableDevice {
+                fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "scan stopped",
+                        ));
+                    }
+                    self.inner.read_at(offset, buf)
+                }
+                fn len(&self) -> u64 {
+                    self.inner.len()
+                }
+                fn block_size(&self) -> u32 {
+                    self.inner.block_size()
+                }
+            }
+            let stoppable: Arc<dyn BlockDevice> = Arc::new(StoppableDevice {
+                inner: Arc::clone(&target.device),
+                stop: Arc::clone(stop),
+            });
+            let history: Vec<EngineHistory> = self
+                .inner
+                .registry
+                .best_match(stoppable.as_ref())
+                .and_then(|m| m.driver.open(Arc::clone(&stoppable)).ok())
+                .and_then(|fs| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fs.history_points()))
+                        .ok()
+                        .and_then(Result::ok)
+                })
+                .unwrap_or_default();
+            if !history.is_empty() && !stop.load(Ordering::Acquire) {
+                {
+                    let mut live = lock(&h.live);
+                    live.counts.checkpoints = history.len() as u64;
+                    live.history = history;
+                }
+                self.emit_progress(h, true);
+            }
+        }
     }
 
     /// Refreshes the recent-sessions record every few seconds while a scan runs, so a
@@ -730,19 +790,57 @@ impl Backend {
                     // `EntriesBatch` are in-place orphan upgrades or newly resolved parent
                     // links whose row id <= pullCursor, so push targeted `ScanEvent::Entries`
                     // upserts for them.
-                    let updated_ids: Vec<i64> = {
+                    let (updated_ids, new_dirs): (Vec<i64>, Vec<i64>) = {
                         let mut live = lock(&h.live);
                         let empty = EntryDetails::default();
                         let mut updated = Vec::new();
+                        let mut new_dirs = Vec::new();
+                        let streamed_before = live.max_streamed_id;
                         for e in &batch {
-                            if e.carved.is_none() && live.seen.contains(&e.id) {
+                            let hidden = e.carved.as_ref().is_some_and(|c| c.overlaps_known_extent);
+                            let was = live.seen.contains(&e.id);
+                            if e.carved.is_some() {
+                                // Carved hits come back when the metadata pass changes how
+                                // much of them repeats a known file.
+                                if hidden {
+                                    live.uncount_carved(e);
+                                } else {
+                                    if !was {
+                                        live.count(e, &empty);
+                                    }
+                                    if e.id <= streamed_before {
+                                        updated.push(e.id);
+                                    }
+                                }
+                            } else if was {
+                                // In-place orphan upgrades or newly resolved parent links.
+                                live.recount_update(e);
                                 updated.push(e.id);
                             } else {
                                 live.count(e, &empty);
+                                if e.kind == EntryKind::Directory {
+                                    new_dirs.push(e.id);
+                                }
+                            }
+                            live.max_streamed_id = live.max_streamed_id.max(e.id);
+                        }
+                        (updated, new_dirs)
+                    };
+                    // Folders' inode numbers (only in their details), so entries pushed
+                    // before the UI pulls their folder still get their parent inode.
+                    for chunk in new_dirs.chunks(1024) {
+                        let Ok(rows) = reader.entries_by_ids(chunk) else {
+                            break;
+                        };
+                        let mut live = lock(&h.live);
+                        for (e, d) in &rows {
+                            if let Some(i) =
+                                d.fs_meta.get("inode").and_then(serde_json::Value::as_u64)
+                            {
+                                live.inode_of.insert(e.id, i);
                             }
                         }
-                        updated
-                    };
+                    }
                     if !updated_ids.is_empty() {
                         const UPSERT_CHUNK: usize = 1024;
                         for chunk in updated_ids.chunks(UPSERT_CHUNK) {
@@ -800,9 +898,14 @@ impl Backend {
                     let mut out = Vec::with_capacity(rows.len());
                     for (e, d) in &rows {
                         if convert::is_hidden_duplicate(e, d) {
+                            live.uncount_carved(e);
                             continue;
                         }
-                        live.count(e, d);
+                        if live.seen.contains(&e.id) {
+                            live.recount_update(e);
+                        } else {
+                            live.count(e, d);
+                        }
                         let parent = e
                             .parent_id
                             .and_then(|p| live.inode_of.get(&p).copied())
@@ -858,6 +961,9 @@ impl Backend {
         }
         self.emit_progress(h, true);
         let cancelled = state == ScanState::Cancelled || h.cancel_requested.load(Ordering::Acquire);
+        // Content verification (TRIM) of deleted files runs after the scan reports
+        // done, so the results are browsable without waiting for it.
+        let mut verify_ctx = None;
         if cancelled {
             // Cancelled scans must stop promptly without reopening a slow drive or
             // running disk-reading deduplication/verification passes.
@@ -874,12 +980,8 @@ impl Backend {
             {
                 Ok(ctx) => {
                     let _ = deduplicate(&ctx);
-                    let cancel = || {
-                        h.cancel_requested.load(Ordering::Acquire)
-                            || h.closed.load(Ordering::Acquire)
-                    };
-                    let _ = bib_engine::verify::verify_deleted(&ctx, VERIFY_LIMIT, &cancel);
                     ctx.session().checkpoint_wal();
+                    verify_ctx = Some(ctx);
                 }
                 Err(_) => {
                     if let Ok(s) = EngineSession::open(&h.main.path) {
@@ -923,6 +1025,9 @@ impl Backend {
             live.finished_ms = Some(now_ms());
         }
         self.emit_progress(h, true);
+        if let Some(ctx) = verify_ctx.filter(|_| state == ScanState::Done) {
+            self.verify_after_scan(h, &ctx);
+        }
         // A very short scan can finish before the UI subscribed: say it once more.
         let me = self.clone();
         let late = Arc::clone(h);
@@ -934,6 +1039,36 @@ impl Backend {
                     me.emit_progress(&late, true);
                 }
             });
+    }
+
+    /// Probes the content of deleted files (zeroed by TRIM, or overwritten by other
+    /// data) on the scan's worker after it reported done, then refreshes the counters
+    /// and the listing once. Stops when the scan is cancelled or closed.
+    fn verify_after_scan(&self, h: &Arc<ScanHandle>, ctx: &RecoveryContext) {
+        let stopped =
+            || h.cancel_requested.load(Ordering::Acquire) || h.closed.load(Ordering::Acquire);
+        let report = bib_engine::verify::verify_deleted(ctx, VERIFY_LIMIT, &stopped);
+        ctx.session().checkpoint_wal();
+        if stopped() || report.map_or(true, |r| r.checked == 0) {
+            return;
+        }
+        self.refresh_from_db(h);
+        if lock(&h.active).is_none() {
+            let entries = if self.inner.pull_mode {
+                Vec::new()
+            } else {
+                self.view_entries(h, &h.main).unwrap_or_default()
+            };
+            self.inner.sink.scan_event(
+                &h.id,
+                &ScanEvent::Reset {
+                    session_id: h.id.clone(),
+                    entries,
+                },
+            );
+        }
+        self.checkpoint_recent(&h.main.path);
+        self.emit_progress(h, true);
     }
 
     /// Recomputes counters, the carved summary, history and the sector map from the
@@ -1292,6 +1427,8 @@ impl Backend {
             closed: AtomicBool::new(false),
             live: Mutex::new(live),
             worker: Mutex::new(None),
+            history_stop: Arc::new(AtomicBool::new(false)),
+            history_scans: Mutex::new(HashMap::new()),
         });
         self.refresh_from_db(&h);
         lock(&self.inner.sessions).insert(id, Arc::clone(&h));
@@ -1326,6 +1463,71 @@ pub(crate) fn is_network_source_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(id: i64, deleted: bool, carved: Option<bool>) -> SessionEntry {
+        SessionEntry {
+            id,
+            parent_id: None,
+            name: format!("f{id}.jpg"),
+            path: format!("/f{id}.jpg"),
+            kind: EntryKind::File,
+            category: bib_engine::EntryCategory::default(),
+            extension: Some("jpg".into()),
+            size: 100,
+            created: None,
+            modified: None,
+            accessed: None,
+            deleted,
+            source: if carved.is_some() {
+                bib_fs::EntrySource::RawCarved
+            } else {
+                bib_fs::EntrySource::Live
+            },
+            health: bib_fs::RecoveryHealth::default(),
+            carved: carved.map(|overlaps| bib_engine::session::CarvedInfo {
+                offset: 4096,
+                signature: "jpeg".into(),
+                mime_type: "image/jpeg".into(),
+                confidence: "high".into(),
+                size_validated: true,
+                overlap_bytes: if overlaps { 100 } else { 0 },
+                overlaps_known_extent: overlaps,
+            }),
+        }
+    }
+
+    #[test]
+    fn streamed_updates_keep_the_counters_exact() {
+        let mut live = Live::new(FilesystemKind::Apfs, 1 << 20);
+        let none = EntryDetails::default();
+        // An orphan counted as deleted, then found in the live tree.
+        let orphan = entry(1, true, None);
+        live.count(&orphan, &none);
+        assert_eq!((live.counts.found, live.counts.deleted), (1, 1));
+        live.recount_update(&entry(1, false, None));
+        assert_eq!((live.counts.found, live.counts.deleted), (1, 0));
+        live.recount_update(&entry(1, false, None));
+        assert_eq!(live.counts.deleted, 0, "idempotent");
+
+        // A carved hit counted, then found to repeat a file from metadata.
+        live.count(&entry(2, true, Some(false)), &none);
+        assert_eq!(
+            (live.counts.found, live.counts.carved, live.carved.bytes),
+            (2, 1, 100)
+        );
+        assert_eq!(live.hits.iter().map(|&h| u64::from(h)).sum::<u64>(), 1);
+        live.uncount_carved(&entry(2, true, Some(true)));
+        assert_eq!(
+            (live.counts.found, live.counts.carved, live.carved.bytes),
+            (1, 0, 0)
+        );
+        assert_eq!(live.hits.iter().map(|&h| u64::from(h)).sum::<u64>(), 0);
+        live.uncount_carved(&entry(2, true, Some(true)));
+        assert_eq!(live.counts.found, 1, "a hit is taken back once");
+        // Counted again if it turns visible.
+        live.count(&entry(2, true, Some(false)), &none);
+        assert_eq!(live.counts.carved, 1);
+    }
 
     #[test]
     fn network_source_paths_are_told_apart_from_local_ones() {

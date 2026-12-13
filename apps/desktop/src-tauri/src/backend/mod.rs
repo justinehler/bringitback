@@ -374,6 +374,7 @@ impl Backend {
         let sessions: Vec<Arc<ScanHandle>> = lock(&self.inner.sessions).values().cloned().collect();
         for h in sessions {
             h.cancel_requested.store(true, Ordering::Relaxed);
+            h.history_stop.store(true, Ordering::Relaxed);
             lock(&h.stop).store(true, Ordering::Relaxed);
         }
         for j in lock(&self.inner.jobs).values() {
@@ -381,6 +382,33 @@ impl Backend {
         }
         self.inner.io_priority.wake_all();
         self.inner.helper.shutdown();
+    }
+
+    /// Stops everything like [`Self::shutdown`], then waits up to `timeout` for scan
+    /// workers and background jobs to wind down, so session databases, rescue maps and
+    /// recovery manifests are left consistent when the app quits. Returns `false` when
+    /// some were still running at the deadline (they are left to the OS).
+    pub fn shutdown_and_wait(&self, timeout: Duration) -> bool {
+        self.shutdown();
+        let deadline = Instant::now() + timeout;
+        let workers: Vec<JoinHandle<()>> = lock(&self.inner.sessions)
+            .values()
+            .filter_map(|h| lock(&h.worker).take())
+            .collect();
+        loop {
+            let idle =
+                lock(&self.inner.jobs).is_empty() && workers.iter().all(JoinHandle::is_finished);
+            if idle {
+                for w in workers {
+                    let _ = w.join();
+                }
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Closes a scan session in the backend (cancelling if still running) so SQLite
@@ -399,10 +427,16 @@ impl Backend {
                 h.cancel_requested.store(true, Ordering::Release);
                 h.pause_requested.store(false, Ordering::Release);
                 lock(&h.stop).store(true, Ordering::Release);
+                h.history_stop.store(true, Ordering::Release);
             }
             self.inner.io_priority.wake_all();
             Self::reset_views(&h);
             self.purge_preview_caches(session_id);
+            // History-point scans are scratch databases of this run only.
+            let history: Vec<Arc<View>> = lock(&h.views).values().cloned().collect();
+            for v in history {
+                remove_session_files(&v.path);
+            }
         }
         Ok(())
     }
