@@ -492,6 +492,19 @@ fn ext4_bigalloc_opens_with_cluster_bitmap() {
     let bm = fs.allocation_bitmap().unwrap().unwrap();
     assert_eq!(bm.block_size(), 65_536);
     assert_eq!(bm.is_range_allocated(0, 4096), RecoveryHealth::Overwritten);
+    // The orphan sweep reads the cluster bitmap: a deep scan keeps every result and
+    // the fused sweep agrees with the driver's own however it is chunked (see
+    // tests/bigalloc.rs for orphaned metadata on a synthetic bigalloc volume).
+    let deep = scan(fs.as_ref(), ScanMode::DeepMetadata);
+    check_live(fs.as_ref(), &deep.entries, "ext4-bigalloc");
+    check_deleted(fs.as_ref(), &deep.entries, "ext4-bigalloc", &[]);
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(image("ext4-bigalloc")));
+    let mounted = ExtDriver.open(Arc::clone(&dev)).unwrap();
+    let check = SweepCheck {
+        rounds: 1,
+        ..SweepCheck::default()
+    };
+    conformance::assert_sweep_chunk_invariance(mounted.as_ref(), dev.as_ref(), &check);
 }
 
 #[test]

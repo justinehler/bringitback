@@ -72,7 +72,7 @@
 #![warn(missing_docs)]
 
 pub mod archive_peek;
-mod bmff;
+pub mod bmff;
 pub mod camera_video;
 mod config;
 mod crc;

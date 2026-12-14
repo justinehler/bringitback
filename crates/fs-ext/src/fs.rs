@@ -189,6 +189,31 @@ impl ExtFs {
         u64::from(self.sb.block_size())
     }
 
+    /// The allocation-bitmap units covering the `count` blocks from block `start`, as
+    /// `(first unit, units)`: blocks without bigalloc, clusters with it (one bitmap bit
+    /// per `2^(s_log_cluster_size - s_log_block_size)` blocks). `None` for a block before
+    /// `s_first_data_block`. Converts block numbers for [`ExtFs::allocation_bitmap`].
+    pub fn bitmap_units(&self, start: u64, count: u64) -> Option<(u64, u64)> {
+        let rel = start.checked_sub(u64::from(self.sb.first_data_block))?;
+        // A ratio of 0 (inconsistent geometry) never reaches a bitmap: reading one fails.
+        let ratio = u64::from(self.sb.cluster_ratio()).max(1);
+        let first = rel / ratio;
+        if count == 0 {
+            return Some((first, 0));
+        }
+        let end = rel.saturating_add(count).div_ceil(ratio);
+        Some((first, end - first))
+    }
+
+    /// Whether block `blk` is in use according to `bitmap` (read from
+    /// [`ExtFs::allocation_bitmap`]): with bigalloc, whether its whole cluster is
+    /// allocated. Blocks before `s_first_data_block` or outside the bitmap count as
+    /// allocated.
+    pub fn block_allocated(&self, bitmap: &BlockBitmap, blk: u64) -> bool {
+        self.bitmap_units(blk, 1)
+            .is_none_or(|(unit, _)| bitmap.is_allocated(unit))
+    }
+
     /// Blocks per inode table.
     pub fn itable_blocks(&self) -> u64 {
         (u64::from(self.sb.inodes_per_group) * u64::from(self.sb.inode_size()))

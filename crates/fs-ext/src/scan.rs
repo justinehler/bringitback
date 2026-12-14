@@ -911,9 +911,11 @@ impl<'a> Recovery<'a> {
         let fs = self.fs;
         let total = fs.superblock().blocks_count;
         let fdb = u64::from(fs.superblock().first_data_block);
+        // With bigalloc the bitmap has one bit per cluster: a block is free only when
+        // its whole cluster is.
         if b < fdb
             || b >= total
-            || bitmap.is_some_and(|bm| bm.is_allocated(b - fdb))
+            || bitmap.is_some_and(|bm| fs.block_allocated(bm, b))
             || self.walk.dir_blocks.contains_key(&b)
             || self.cand_dir_blocks.contains_key(&b)
             || self.known_meta.contains(&b)
@@ -1496,8 +1498,9 @@ impl ExtHunt<'_, '_, '_> {
                 self.opts.check_cancelled()?;
                 self.em.progress("orphan sweep", blk * bs, total * bs);
             }
-            if let Some(bm) = self.ctx.bitmap {
-                if bm.count_allocated(blk - fdb, n) == n {
+            // Skip chunks whose allocation units (clusters with bigalloc) are all in use.
+            if let (Some(bm), Some((unit, units))) = (self.ctx.bitmap, fs.bitmap_units(blk, n)) {
+                if bm.count_allocated(unit, units) == units {
                     blk += n;
                     continue;
                 }

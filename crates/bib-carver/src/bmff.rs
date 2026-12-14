@@ -1,11 +1,17 @@
 //! Minimal, bounds-checked ISO base media file format (MP4/MOV/CR3) parsing
 //! over in-memory box payloads: box iteration and `moov` sample tables.
+//!
+//! The read-only box helpers ([`header_at`], [`boxes`], [`walk_strict`],
+//! [`child`], [`path`] and the type checks) are public; they only slice the
+//! buffer they are given and never read past it. Sample-table parsing and box
+//! serialisation stay internal to the carver.
 
 use crate::util::{be16_at, be32_at, be64_at};
 
 /// One box inside a parent payload.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct BoxRef<'a> {
+pub struct BoxRef<'a> {
+    /// Four-character box type.
     pub typ: [u8; 4],
     /// Payload (after the size/type/largesize header).
     pub payload: &'a [u8],
@@ -13,7 +19,8 @@ pub(crate) struct BoxRef<'a> {
 
 /// Why a box header at some position cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HeaderError {
+#[non_exhaustive]
+pub enum HeaderError {
     /// Fewer than 8 bytes (16 with a `largesize`) remain before `end`.
     Short,
     /// `size == 1` but the 64-bit `largesize` does not fit before `end`.
@@ -26,11 +33,7 @@ pub(crate) enum HeaderError {
 
 /// Decodes the box header at `pos` of a parent spanning `d[..end]`:
 /// `(type, header_len, box_size)`. A size of 0 extends the box to `end`.
-pub(crate) fn header_at(
-    d: &[u8],
-    pos: usize,
-    end: usize,
-) -> Result<([u8; 4], usize, u64), HeaderError> {
+pub fn header_at(d: &[u8], pos: usize, end: usize) -> Result<([u8; 4], usize, u64), HeaderError> {
     let end = end.min(d.len());
     if pos.checked_add(8).is_none_or(|h| h > end) {
         return Err(HeaderError::Short);
@@ -57,7 +60,7 @@ pub(crate) fn header_at(
 }
 
 /// Iterates the boxes of `data`; stops at the first malformed header.
-pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = BoxRef<'_>> {
+pub fn boxes(data: &[u8]) -> impl Iterator<Item = BoxRef<'_>> {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
         let (typ, hdr, size) = header_at(data, pos, data.len()).ok()?;
@@ -73,7 +76,8 @@ pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = BoxRef<'_>> {
 
 /// A box located by [`walk_strict`], as offsets into the walked buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BoxSpan {
+pub struct BoxSpan {
+    /// Four-character box type.
     pub typ: [u8; 4],
     /// First byte of the box header.
     pub start: usize,
@@ -85,29 +89,51 @@ pub(crate) struct BoxSpan {
 
 /// Why [`walk_strict`] stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WalkError {
+#[non_exhaustive]
+pub enum WalkError {
     /// More than the allowed number of boxes.
     TooMany,
-    /// A box header at `at` is cut short by the end of the parent.
-    ShortHeader { at: usize },
-    /// A box type at `at` is not printable.
-    BadType { at: usize },
-    /// A `largesize` header at `at` is cut short.
-    ShortLarge { at: usize },
-    /// The box at `at` declares a size smaller than its header.
-    BadSize { at: usize, typ: [u8; 4], size: u64 },
-    /// The box at `at` runs past the end of its parent.
-    Overrun { at: usize, typ: [u8; 4] },
+    /// A box header is cut short by the end of the parent.
+    ShortHeader {
+        /// Offset of the box.
+        at: usize,
+    },
+    /// A box type is not printable.
+    BadType {
+        /// Offset of the box.
+        at: usize,
+    },
+    /// A `largesize` header is cut short.
+    ShortLarge {
+        /// Offset of the box.
+        at: usize,
+    },
+    /// A box declares a size smaller than its header.
+    BadSize {
+        /// Offset of the box.
+        at: usize,
+        /// Its type.
+        typ: [u8; 4],
+        /// The declared size.
+        size: u64,
+    },
+    /// A box runs past the end of its parent.
+    Overrun {
+        /// Offset of the box.
+        at: usize,
+        /// Its type.
+        typ: [u8; 4],
+    },
 }
 
 /// Whether `t` is a box type a validator accepts (printable ASCII or `©`).
-pub(crate) fn printable_type(t: &[u8; 4]) -> bool {
+pub fn printable_type(t: &[u8; 4]) -> bool {
     t.iter().all(|b| (0x20..0x7F).contains(b) || *b == 0xA9)
 }
 
 /// Strictly walks the boxes tiling `d[start..end]`, rejecting anything that
 /// does not tile the range exactly (used by deep payload validation).
-pub(crate) fn walk_strict(
+pub fn walk_strict(
     d: &[u8],
     start: usize,
     end: usize,
@@ -150,13 +176,13 @@ pub(crate) fn walk_strict(
 }
 
 /// Payload of the first child box of type `typ`.
-pub(crate) fn child<'a>(data: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
+pub fn child<'a>(data: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(data).find(|b| &b.typ == typ).map(|b| b.payload)
 }
 
 /// Payload of the box reached by following `typs` (first match at each
 /// level) from the children of `data`.
-pub(crate) fn path<'a>(data: &'a [u8], typs: &[&[u8; 4]]) -> Option<&'a [u8]> {
+pub fn path<'a>(data: &'a [u8], typs: &[&[u8; 4]]) -> Option<&'a [u8]> {
     let mut cur = data;
     for t in typs {
         cur = child(cur, t)?;
@@ -192,7 +218,7 @@ pub(crate) fn full(typ: &[u8; 4], version_flags: u32, body: &[u8]) -> Vec<u8> {
 }
 
 /// Whether a four-character code looks like a real box type.
-pub(crate) fn plausible_fourcc(t: &[u8]) -> bool {
+pub fn plausible_fourcc(t: &[u8]) -> bool {
     t.len() == 4
         && t.iter()
             .all(|&c| c.is_ascii_alphanumeric() || c == b' ' || c == b'-' || c == b'_' || c == 0xA9)

@@ -104,7 +104,9 @@ pub struct ArchiveSummary {
     pub entries: Vec<ArchiveEntry>,
     /// Entries seen in total (may exceed `entries.len()` when truncated).
     pub total_entries: u64,
-    /// The listing was cut off at `max_entries`, or the data ended early.
+    /// The listing may be incomplete: it was cut off at `max_entries`, or the data
+    /// ended early or is damaged (a TAR header, a gzip stream or its trailer), in
+    /// which case `warnings` says why.
     pub truncated: bool,
     /// The ZIP listing was rebuilt from local file headers because the
     /// central directory is missing or damaged.
@@ -202,7 +204,9 @@ pub fn peek_archive_named(
     }
     if head.len() == 512 && tar_header_valid(&head) {
         let mut src = PlainSource { reader, pos: 0 };
-        return peek_tar(&mut src, max_entries);
+        let (mut summary, end) = peek_tar(&mut src, max_entries)?;
+        push_tar_end_warning(&mut summary.warnings, &end);
+        return Ok(summary);
     }
     Err(PeekError::NotAnArchive)
 }
@@ -1355,8 +1359,13 @@ impl SeqSource for PlainSource<'_> {
 /// Cap on total decompressed bytes streamed when peeking a `.tar.gz` archive,
 /// preventing gzip bombs from stalling preview generation.
 const MAX_GZIP_DECOMPRESSED: u64 = 32 << 20;
+/// Most gzip members followed in one file (`gzip` and `bgzip` can concatenate
+/// members), bounding the per-member work hostile input can cause.
+const MAX_GZIP_MEMBERS: u64 = 4096;
 
-/// Streaming gzip decoder over a [`ReadAt`].
+/// Streaming gzip decoder over a [`ReadAt`]. Members concatenated after the first
+/// are decoded as one stream (as `gunzip` does), and every member's trailer
+/// (CRC-32 and `ISIZE`) is checked.
 struct GzSource<'a> {
     reader: &'a dyn ReadAt,
     in_pos: u64,
@@ -1369,8 +1378,18 @@ struct GzSource<'a> {
     out_end: usize,
     total_out: u64,
     done: bool,
-    /// The deflate stream reached its end marker.
+    /// The last member's deflate stream reached its end marker.
     ended: bool,
+    /// Inflating failed: the deflate data is corrupt (reported by the failed read).
+    failed: bool,
+    /// Running CRC-32 register of the current member's output.
+    crc: u32,
+    /// Bytes output by the current member.
+    member_out: u64,
+    /// Members whose deflate stream ended.
+    members: u64,
+    /// Damaged member trailers or headers.
+    damage: Vec<String>,
 }
 
 /// The parsed header of a gzip member.
@@ -1383,11 +1402,33 @@ struct GzHeader {
     mtime: Option<i64>,
 }
 
-fn gzip_header(reader: &dyn ReadAt) -> Result<GzHeader, PeekError> {
-    let h = read_exact_vec(reader, 0, 10).ok_or(PeekError::Corrupt("truncated gzip header"))?;
+/// Offset of the first NUL byte at or after `from`, looking at most `max` bytes
+/// ahead. Reads start small and grow, so a short field costs a short read.
+fn find_nul(reader: &dyn ReadAt, from: u64, max: u64) -> Option<u64> {
+    let limit = reader.len().min(from.saturating_add(max));
+    let mut pos = from;
+    let mut step = 256usize;
+    while pos < limit {
+        let want = usize::try_from(limit - pos).unwrap_or(usize::MAX).min(step);
+        let buf = read_upto_vec(reader, pos, want);
+        if buf.is_empty() {
+            return None;
+        }
+        if let Some(i) = memchr::memchr(0, &buf) {
+            return Some(pos + i as u64);
+        }
+        pos += buf.len() as u64;
+        step = step.saturating_mul(2).min(1 << 20);
+    }
+    None
+}
+
+/// Parses the header of the gzip member at `start` (whose magic the caller checked).
+fn gzip_header_at(reader: &dyn ReadAt, start: u64) -> Result<GzHeader, PeekError> {
+    let h = read_exact_vec(reader, start, 10).ok_or(PeekError::Corrupt("truncated gzip header"))?;
     let flags = h[3];
     let mtime = le32_at(&h, 4).filter(|&t| t != 0).map(i64::from);
-    let mut pos = 10u64;
+    let mut pos = start + 10;
     if flags & 0x04 != 0 {
         let x = read_exact_vec(reader, pos, 2).ok_or(PeekError::Corrupt("truncated gzip"))?;
         pos += 2 + u64::from(le16_at(&x, 0).unwrap_or(0));
@@ -1395,7 +1436,7 @@ fn gzip_header(reader: &dyn ReadAt) -> Result<GzHeader, PeekError> {
     let mut name = None;
     for bit in [0x08u8, 0x10] {
         if flags & bit != 0 {
-            let z = find_forward(reader, pos, &[0]).ok_or(PeekError::Corrupt("truncated gzip"))?;
+            let z = find_nul(reader, pos, 16 << 20).ok_or(PeekError::Corrupt("truncated gzip"))?;
             if bit == 0x08 {
                 let raw = read_upto_vec(reader, pos, (z - pos).min(4096) as usize);
                 name = Some(match String::from_utf8(raw) {
@@ -1441,22 +1482,13 @@ fn peek_gzip(
     max_entries: usize,
     archive_name: &str,
 ) -> Result<ArchiveSummary, PeekError> {
-    let header = gzip_header(reader)?;
+    let header = gzip_header_at(reader, 0)?;
     let mut first = [0u8; 512];
     let n = GzSource::new(reader, header.data_start)
         .read_full(&mut first)
         .unwrap_or(0);
     if n == 512 && tar_header_valid(&first) {
-        let mut gz = GzSource::new(reader, header.data_start);
-        let mut summary = peek_tar(&mut gz, max_entries)?;
-        summary.kind = ArchiveKind::TarGz;
-        if gz.capped() && !summary.truncated {
-            summary.truncated = true;
-            summary.warnings.push(format!(
-                "only the first {MAX_GZIP_DECOMPRESSED} decompressed bytes were read"
-            ));
-        }
-        return Ok(summary);
+        return peek_tar_gz(reader, header.data_start, max_entries);
     }
     let mut gz = GzSource::new(reader, header.data_start);
     let skipped = gz.skip(u64::MAX);
@@ -1479,15 +1511,9 @@ fn peek_gzip(
             .and_then(|t| le32_at(&t, 0))
             .map(u64::from)
             .unwrap_or(0);
-        if gz.capped() {
-            warnings.push(format!(
-                "only the first {MAX_GZIP_DECOMPRESSED} decompressed bytes were read"
-            ));
-        } else if skipped.is_ok() {
-            warnings.push("the gzip stream is cut short".into());
-        }
         counted.max(isize)
     };
+    warnings.extend(gz.problems());
     let entry = ArchiveEntry {
         name: header
             .name
@@ -1505,7 +1531,7 @@ fn peek_gzip(
     };
     Ok(ArchiveSummary {
         kind: ArchiveKind::Gzip,
-        truncated: !gz.ended,
+        truncated: !gz.ended || !gz.damage.is_empty(),
         entries: if max_entries > 0 {
             vec![entry]
         } else {
@@ -1515,6 +1541,43 @@ fn peek_gzip(
         recovered_from_local_headers: false,
         warnings,
     })
+}
+
+/// Lists the TAR inside a `.tar.gz` whose deflate data starts at `data_start`. The
+/// members read before any damage are kept; a gzip stream that is cut short,
+/// corrupt, capped, or has a missing or mismatched trailer marks the listing
+/// truncated, as does a damaged or cut-short TAR inside it.
+fn peek_tar_gz(
+    reader: &dyn ReadAt,
+    data_start: u64,
+    max_entries: usize,
+) -> Result<ArchiveSummary, PeekError> {
+    let mut gz = GzSource::new(reader, data_start);
+    let (mut summary, end) = peek_tar(&mut gz, max_entries)?;
+    summary.kind = ArchiveKind::TarGz;
+    if end == TarEnd::Marker {
+        // Inflate what follows the end-of-archive block (the second zero block and
+        // the record padding) to reach and check the gzip trailer.
+        if let Err(e) = gz.skip(u64::MAX) {
+            summary.truncated = true;
+            summary.warnings.push(format!(
+                "the gzip stream is damaged after the TAR end-of-archive marker ({e})"
+            ));
+        }
+    }
+    let problems = gz.problems();
+    match &end {
+        // The TAR stops where decompression stopped at the cap: reported once below.
+        TarEnd::Cut(_) if gz.capped() => {}
+        // Without its marker, the TAR ends where the damaged gzip data ends.
+        TarEnd::Eof if !problems.is_empty() => {}
+        end => push_tar_end_warning(&mut summary.warnings, end),
+    }
+    if !problems.is_empty() {
+        summary.truncated = true;
+        summary.warnings.extend(problems);
+    }
+    Ok(summary)
 }
 
 impl<'a> GzSource<'a> {
@@ -1532,12 +1595,84 @@ impl<'a> GzSource<'a> {
             total_out: 0,
             done: false,
             ended: false,
+            failed: false,
+            crc: 0xFFFF_FFFF,
+            member_out: 0,
+            members: 0,
+            damage: Vec::new(),
         }
     }
 
     /// Decompression stopped at [`MAX_GZIP_DECOMPRESSED`] before the end.
     fn capped(&self) -> bool {
         !self.ended && self.total_out >= MAX_GZIP_DECOMPRESSED
+    }
+
+    /// Why the stream read so far is not a complete, intact gzip file: damaged
+    /// member trailers or headers and, once decompression has stopped, the
+    /// decompression cap or a stream cut short. Empty when nothing is wrong (a
+    /// corrupt deflate stream is reported by the read that failed).
+    fn problems(&self) -> Vec<String> {
+        let mut out = self.damage.clone();
+        if self.done && !self.ended && !self.failed {
+            out.push(if self.capped() {
+                format!("only the first {MAX_GZIP_DECOMPRESSED} decompressed bytes were read")
+            } else {
+                "the gzip stream is cut short".into()
+            });
+        }
+        out
+    }
+
+    /// Called when a member's deflate stream ends: checks the member's trailer,
+    /// then moves on to a member concatenated after it, if there is one.
+    fn end_member(&mut self) {
+        self.ended = true;
+        self.members += 1;
+        // The trailer follows the last byte the inflater consumed.
+        let at = self.in_pos - (self.in_end - self.in_start) as u64;
+        let Some(trailer) = read_exact_vec(self.reader, at, 8) else {
+            self.damage.push("the gzip trailer is missing".into());
+            self.done = true;
+            return;
+        };
+        let crc = self.crc ^ 0xFFFF_FFFF;
+        // ISIZE is the member's size modulo 2^32.
+        if le32_at(&trailer, 0) != Some(crc) || le32_at(&trailer, 4) != Some(self.member_out as u32)
+        {
+            self.damage.push(format!(
+                "the gzip trailer at byte {at} does not match the data (CRC-32 or size)"
+            ));
+        }
+        let next = at + 8;
+        // Anything else after the trailer (often zero padding) is ignored, as by gunzip.
+        if read_upto_vec(self.reader, next, 3) != [0x1f, 0x8b, 0x08] {
+            self.done = true;
+            return;
+        }
+        if self.members >= MAX_GZIP_MEMBERS {
+            self.damage.push(format!(
+                "the gzip file has more than {MAX_GZIP_MEMBERS} members: the rest was not read"
+            ));
+            self.done = true;
+            return;
+        }
+        match gzip_header_at(self.reader, next) {
+            Ok(h) => {
+                self.state.reset(DataFormat::Raw);
+                self.in_pos = h.data_start;
+                self.in_start = 0;
+                self.in_end = 0;
+                self.crc = 0xFFFF_FFFF;
+                self.member_out = 0;
+                self.ended = false;
+            }
+            Err(_) => {
+                self.damage
+                    .push(format!("the gzip member header at byte {next} is damaged"));
+                self.done = true;
+            }
+        }
     }
 
     /// Makes decompressed bytes available; returns false at the end.
@@ -1564,16 +1699,21 @@ impl<'a> GzSource<'a> {
             self.in_start += r.bytes_consumed;
             self.out_start = 0;
             self.out_end = r.bytes_written;
+            self.crc = crc32_update(self.crc, &self.out[..r.bytes_written]);
+            self.member_out = self.member_out.wrapping_add(r.bytes_written as u64);
             self.total_out = self.total_out.saturating_add(r.bytes_written as u64);
             match r.status {
                 Ok(MZStatus::StreamEnd) => {
-                    self.done = true;
-                    self.ended = true;
+                    self.end_member();
+                    continue;
                 }
                 Ok(_) => {}
                 Err(MZError::Buf) if r.bytes_written == 0 && eof => self.done = true,
                 Err(MZError::Buf) => {}
                 Err(_) => {
+                    self.out_end = 0;
+                    self.done = true;
+                    self.failed = true;
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "corrupt gzip stream",
@@ -1712,130 +1852,267 @@ fn pax_records(data: &[u8]) -> Vec<(String, String)> {
     out
 }
 
-fn peek_tar(src: &mut dyn SeqSource, max_entries: usize) -> Result<ArchiveSummary, PeekError> {
-    const MAX_META: u64 = 1 << 20;
+/// Most bytes of a GNU long name (`L`) or long link target (`K`) kept; the rest of
+/// a longer payload is skipped (Linux paths are at most 4 KiB).
+const MAX_GNU_LONG_NAME: u64 = 4096;
+/// Largest PAX extended header parsed; bigger ones are skipped unread.
+const MAX_PAX_HEADER: u64 = 1 << 20;
+
+/// How a TAR walk ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TarEnd {
+    /// At an end-of-archive (all-zero) block.
+    Marker,
+    /// The data ended right after a complete member, without an end-of-archive
+    /// marker: complete as far as it goes (carved archives often stop there).
+    Eof,
+    /// At `max_entries`.
+    Limit,
+    /// The data ended inside a header, an extended header or a member's data.
+    Cut(String),
+    /// A header after the first is damaged, or the data could not be read.
+    Damaged(String),
+}
+
+/// Records why a TAR walk stopped short (nothing at the end marker or entry limit).
+fn push_tar_end_warning(warnings: &mut Vec<String>, end: &TarEnd) {
+    match end {
+        TarEnd::Cut(why) | TarEnd::Damaged(why) => {
+            warnings.push(format!("{why}: the listing stops there"));
+        }
+        TarEnd::Eof => warnings.push(
+            "the TAR end-of-archive marker is missing: the archive may continue past the data"
+                .into(),
+        ),
+        TarEnd::Marker | TarEnd::Limit => {}
+    }
+}
+
+/// GNU long-name and PAX extended-header values waiting for the member they
+/// describe (the next header that is not itself an extended header).
+#[derive(Default)]
+struct PendingMeta {
+    long_name: Option<String>,
+    path: Option<String>,
+    size: Option<u64>,
+    mtime: Option<i64>,
+    /// An extended header was read since the last member.
+    any: bool,
+}
+
+impl PendingMeta {
+    /// Takes in the records of a PAX extended header (`x`).
+    fn apply_pax(&mut self, data: &[u8]) {
+        for (k, v) in pax_records(data) {
+            match k.as_str() {
+                "path" if !v.is_empty() && !v.contains('\0') => self.path = Some(v),
+                "size" => self.size = v.parse().ok(),
+                "mtime" => self.mtime = v.split('.').next().and_then(|t| t.parse().ok()),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Reads `n` bytes from `src`, returning the first `keep` of them; `None` when the
+/// data ends first.
+fn read_payload(src: &mut dyn SeqSource, n: u64, keep: u64) -> io::Result<Option<Vec<u8>>> {
+    let keep = keep.min(n).min(MAX_PAX_HEADER);
+    let mut data = vec![0u8; keep as usize];
+    if src.read_full(&mut data)? < data.len() {
+        return Ok(None);
+    }
+    let rest = n - keep;
+    if src.skip(rest)? < rest {
+        return Ok(None);
+    }
+    Ok(Some(data))
+}
+
+/// Walks the TAR headers of `src`, listing at most `max_entries` members. GNU
+/// long-name (`L`), long-link (`K`) and PAX (`x`, `g`) headers describe the member
+/// after them and are not listed themselves.
+///
+/// Damage before the first member is an error (the data is not a TAR); after it,
+/// the members listed so far are returned, marked truncated, with the reason in
+/// the returned [`TarEnd`] (callers turn it into a warning).
+fn peek_tar(
+    src: &mut dyn SeqSource,
+    max_entries: usize,
+) -> Result<(ArchiveSummary, TarEnd), PeekError> {
     let mut entries = Vec::new();
+    let mut warnings = Vec::new();
     let mut total = 0u64;
     let mut pos = 0u64;
-    let mut long_name: Option<String> = None;
-    let mut pax_path: Option<String> = None;
-    let mut pax_size: Option<u64> = None;
-    let mut pax_mtime: Option<i64> = None;
-    let mut truncated = false;
+    let mut meta = PendingMeta::default();
     let mut header = [0u8; 512];
-    loop {
-        let n = src.read_full(&mut header)?;
-        if n < 512 {
-            break;
-        }
+    let end = loop {
         let here = pos;
-        pos += 512;
+        let n = match src.read_full(&mut header) {
+            Ok(n) => n,
+            Err(e) if total == 0 => return Err(e.into()),
+            Err(e) => {
+                break TarEnd::Damaged(format!("the TAR data cannot be read at byte {here} ({e})"));
+            }
+        };
+        pos += n as u64;
+        if n == 0 && !meta.any {
+            break TarEnd::Eof;
+        }
+        if n < 512 {
+            break TarEnd::Cut(if n == 0 {
+                format!("the TAR data ends at byte {here}, after an extended header")
+            } else {
+                format!("the TAR data ends inside the header at byte {here}")
+            });
+        }
         if header.iter().all(|b| *b == 0) {
-            break;
+            break TarEnd::Marker;
         }
         if !tar_header_valid(&header) {
             if total == 0 {
                 return Err(PeekError::NotAnArchive);
             }
-            break;
+            break TarEnd::Damaged(format!(
+                "the TAR header at byte {here} is damaged (bad checksum)"
+            ));
         }
-        let size = parse_octal(&header[124..136]).ok_or(PeekError::Corrupt("bad TAR size"))?;
-        let padded = size
-            .div_ceil(512)
-            .checked_mul(512)
-            .ok_or(PeekError::Corrupt("TAR size overflow"))?;
-        let typeflag = header[156];
-        match typeflag {
-            b'L' | b'x' | b'g' if size <= MAX_META => {
-                let mut data = vec![0u8; padded as usize];
-                let got = src.read_full(&mut data)?;
-                pos += got as u64;
-                if (got as u64) < padded {
-                    break;
-                }
-                data.truncate(size as usize);
-                if typeflag == b'L' {
-                    long_name = Some(String::from_utf8_lossy(cstr(&data)).into_owned());
-                } else if typeflag == b'x' {
-                    for (k, v) in pax_records(&data) {
-                        match k.as_str() {
-                            "path" => pax_path = Some(v),
-                            "size" => pax_size = v.parse().ok(),
-                            "mtime" => {
-                                pax_mtime = v.split('.').next().and_then(|t| t.parse().ok());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                continue;
+        let size = parse_octal(&header[124..136]);
+        let padded = size.and_then(|s| s.div_ceil(512).checked_mul(512));
+        let (Some(size), Some(padded)) = (size, padded) else {
+            if total == 0 {
+                return Err(PeekError::Corrupt(if size.is_none() {
+                    "bad TAR size"
+                } else {
+                    "TAR size overflow"
+                }));
             }
-            _ => {}
+            break TarEnd::Damaged(format!(
+                "the TAR header at byte {here} has a corrupt size field"
+            ));
+        };
+        let typeflag = header[156];
+        if matches!(typeflag, b'L' | b'K' | b'x' | b'X' | b'g') {
+            let pax = matches!(typeflag, b'x' | b'X');
+            let keep = match typeflag {
+                b'L' | b'K' => MAX_GNU_LONG_NAME,
+                _ if pax && size <= MAX_PAX_HEADER => size,
+                _ => 0,
+            };
+            let data = match read_payload(src, padded, keep.min(size)) {
+                Ok(Some(data)) => data,
+                Ok(None) => {
+                    break TarEnd::Cut(format!(
+                        "the TAR data ends inside the extended header at byte {here}"
+                    ));
+                }
+                Err(e) if total == 0 => return Err(e.into()),
+                Err(e) => {
+                    break TarEnd::Damaged(format!(
+                        "the TAR data cannot be read after byte {here} ({e})"
+                    ));
+                }
+            };
+            pos += padded;
+            meta.any = true;
+            match typeflag {
+                b'L' => {
+                    let name = String::from_utf8_lossy(cstr(&data)).into_owned();
+                    meta.long_name = (!name.is_empty()).then_some(name);
+                }
+                _ if pax && size <= MAX_PAX_HEADER => meta.apply_pax(&data),
+                _ if pax => warnings.push(format!(
+                    "the {size}-byte PAX header at byte {here} was skipped"
+                )),
+                // `K` names a link target and `g` holds global defaults: neither is
+                // a member.
+                _ => {}
+            }
+            continue;
         }
-        let ustar = &header[257..262] == b"ustar";
         let mut name = String::from_utf8_lossy(cstr(&header[..100])).into_owned();
-        if ustar {
+        // POSIX ustar splits long paths into a prefix; old GNU headers ("ustar  ")
+        // keep access and change times in those bytes instead.
+        if &header[257..263] == b"ustar\0" {
             let prefix = cstr(&header[345..500]);
             if !prefix.is_empty() {
                 name = format!("{}/{}", String::from_utf8_lossy(prefix), name);
             }
         }
-        if let Some(n) = long_name.take() {
+        let PendingMeta {
+            long_name,
+            path,
+            size: pax_size,
+            mtime: pax_mtime,
+            ..
+        } = std::mem::take(&mut meta);
+        if let Some(n) = path.or(long_name) {
             name = n;
         }
-        if let Some(p) = pax_path.take() {
-            name = p;
-        }
-        let real_size = pax_size.take().unwrap_or(size);
+        let real_size = pax_size.unwrap_or(size);
         let modified = pax_mtime
-            .take()
             .or_else(|| parse_octal(&header[136..148]).and_then(|t| i64::try_from(t).ok()));
-        let data_len = if real_size != size {
-            real_size
-                .div_ceil(512)
-                .checked_mul(512)
-                .ok_or(PeekError::Corrupt("TAR PAX size overflow"))?
+        let data_len = if real_size == size {
+            Some(padded)
         } else {
-            padded
+            real_size.div_ceil(512).checked_mul(512)
+        };
+        let Some(data_len) = data_len else {
+            if total == 0 {
+                return Err(PeekError::Corrupt("TAR PAX size overflow"));
+            }
+            break TarEnd::Damaged(format!(
+                "the PAX size of the member at byte {here} is out of range"
+            ));
         };
         let is_dir = typeflag == b'5' || (typeflag == 0 || typeflag == b'0') && name.ends_with('/');
         let content_size = match typeflag {
-            b'1' | b'2' | b'3' | b'4' | b'5' | b'6' => 0,
+            b'1'..=b'6' => 0,
             _ => real_size,
         };
         total += 1;
-        if entries.len() < max_entries {
-            entries.push(ArchiveEntry {
-                name,
-                uncompressed_size: content_size,
-                compressed_size: content_size,
-                is_dir,
-                header_offset: here,
-                compression_method: None,
-                modified,
-                encrypted: false,
-            });
-        } else {
-            truncated = true;
-            break;
+        if entries.len() >= max_entries {
+            break TarEnd::Limit;
         }
-        let skipped = src.skip(data_len)?;
-        pos += skipped;
-        if skipped < data_len {
-            break;
+        entries.push(ArchiveEntry {
+            name,
+            uncompressed_size: content_size,
+            compressed_size: content_size,
+            is_dir,
+            header_offset: here,
+            compression_method: None,
+            modified,
+            encrypted: false,
+        });
+        match src.skip(data_len) {
+            Ok(k) if k == data_len => pos += k,
+            Ok(_) => {
+                break TarEnd::Cut(format!(
+                    "the TAR data ends inside the member whose header is at byte {here}"
+                ));
+            }
+            Err(e) => {
+                break TarEnd::Damaged(format!(
+                    "the TAR data cannot be read after byte {here} ({e})"
+                ));
+            }
         }
-    }
+    };
     if total == 0 {
         return Err(PeekError::NotAnArchive);
     }
-    Ok(ArchiveSummary {
-        kind: ArchiveKind::Tar,
-        entries,
-        total_entries: total,
-        truncated,
-        recovered_from_local_headers: false,
-        warnings: Vec::new(),
-    })
+    let truncated = matches!(end, TarEnd::Limit | TarEnd::Cut(_) | TarEnd::Damaged(_));
+    Ok((
+        ArchiveSummary {
+            kind: ArchiveKind::Tar,
+            entries,
+            total_entries: total,
+            truncated,
+            recovered_from_local_headers: false,
+            warnings,
+        },
+        end,
+    ))
 }
 
 #[cfg(test)]
@@ -2346,5 +2623,381 @@ pub(crate) mod tests {
             err.to_string(),
             "local header of a.txt is missing (overwritten)"
         );
+    }
+
+    /// Recomputes a TAR header's checksum after an edit.
+    fn seal(h: &mut [u8]) {
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h[..512].iter().map(|b| u32::from(*b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    }
+
+    /// One TAR header and its payload, padded to whole blocks.
+    fn record(name: &str, typeflag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = tar_header(name, payload.len() as u64, typeflag).to_vec();
+        out.extend_from_slice(payload);
+        out.resize(out.len().next_multiple_of(512), 0);
+        out
+    }
+
+    /// PAX extended header records (`"<len> key=value\n"`, the length counting
+    /// itself).
+    fn pax(records: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (k, v) in records {
+            let body = format!(" {k}={v}\n");
+            let mut len = body.len();
+            while len != body.len() + len.to_string().len() {
+                len = body.len() + len.to_string().len();
+            }
+            out.extend_from_slice(format!("{len}{body}").as_bytes());
+        }
+        out
+    }
+
+    fn names(s: &ArchiveSummary) -> Vec<&str> {
+        s.entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// Peeks the first `n` bytes of `data`.
+    fn peek_prefix(data: &[u8], n: usize) -> Result<ArchiveSummary, PeekError> {
+        let cut = &data[..n];
+        peek_archive(&cut, 100)
+    }
+
+    fn warned(s: &ArchiveSummary, needle: &str) -> bool {
+        s.warnings.iter().any(|w| w.contains(needle))
+    }
+
+    #[test]
+    fn truncated_tar_is_flagged_and_keeps_complete_members() {
+        // Headers at 0, 1536 and 2560; data ends at 3584, then the end marker.
+        let tar = build_tar(&[
+            ("a.txt", &[b'a'; 700]),
+            ("b.txt", b"bee"),
+            ("c.txt", b"sea"),
+        ]);
+        let s = peek_archive(&tar, 100).unwrap();
+        assert_eq!(names(&s), ["a.txt", "b.txt", "c.txt"]);
+        assert!(!s.truncated && s.warnings.is_empty(), "{:?}", s.warnings);
+
+        // Cut inside a header.
+        let s = peek_prefix(&tar, 2560 + 100).unwrap();
+        assert_eq!(names(&s), ["a.txt", "b.txt"]);
+        assert!(s.truncated);
+        assert!(
+            warned(&s, "inside the header at byte 2560"),
+            "{:?}",
+            s.warnings
+        );
+        // Cut inside a member's data: the member is listed, the archive flagged.
+        let s = peek_prefix(&tar, 1000).unwrap();
+        assert_eq!(names(&s), ["a.txt"]);
+        assert!(s.truncated);
+        assert!(warned(&s, "inside the member whose header is at byte 0"));
+        // Cut inside the padding of the last member.
+        let s = peek_prefix(&tar, 3072 + 3).unwrap();
+        assert_eq!(s.entries.len(), 3);
+        assert!(s.truncated);
+
+        // Ending on a member boundary without the end marker is complete as far as it
+        // goes (carved TARs often end there): not truncated, but noted.
+        let s = peek_prefix(&tar, 3584).unwrap();
+        assert_eq!(s.entries.len(), 3);
+        assert!(!s.truncated);
+        assert!(warned(&s, "end-of-archive marker is missing"));
+        // One zero block ends the archive, as for GNU tar.
+        let s = peek_prefix(&tar, 3584 + 512).unwrap();
+        assert!(!s.truncated && s.warnings.is_empty());
+        // The entry limit truncates without a warning.
+        let s = peek_archive(&tar, 2).unwrap();
+        assert!(s.truncated && s.warnings.is_empty());
+        assert_eq!((s.entries.len(), s.total_entries), (2, 3));
+    }
+
+    #[test]
+    fn damaged_later_headers_keep_earlier_members() {
+        // Headers at 0, 1024 and 2048.
+        let tar = build_tar(&[
+            ("a.txt", b"first"),
+            ("b.txt", b"second"),
+            ("c.txt", b"third"),
+        ]);
+        // A bad checksum.
+        let mut t = tar.clone();
+        t[1024 + 5] ^= 0x20;
+        let s = peek_archive(&t, 100).unwrap();
+        assert_eq!(names(&s), ["a.txt"]);
+        assert!(s.truncated);
+        assert!(
+            warned(&s, "header at byte 1024 is damaged"),
+            "{:?}",
+            s.warnings
+        );
+        // An octal size field that does not parse, under a valid checksum.
+        let mut t = tar.clone();
+        t[1024 + 124..1024 + 136].copy_from_slice(b"zzzzzzzzzzz\0");
+        seal(&mut t[1024..1536]);
+        let s = peek_archive(&t, 100).unwrap();
+        assert_eq!(names(&s), ["a.txt"]);
+        assert!(s.truncated);
+        assert!(warned(&s, "corrupt size field"), "{:?}", s.warnings);
+        // A base-256 size too large for 64 bits.
+        let mut t = tar.clone();
+        t[2048 + 124..2048 + 136].fill(0xFF);
+        seal(&mut t[2048..2560]);
+        let s = peek_archive(&t, 100).unwrap();
+        assert_eq!(names(&s), ["a.txt", "b.txt"]);
+        assert!(s.truncated);
+        // The same damage in the first header is an error.
+        let mut t = tar.clone();
+        t[124..136].copy_from_slice(b"zzzzzzzzzzz\0");
+        seal(&mut t[..512]);
+        assert!(matches!(
+            peek_archive(&t, 100),
+            Err(PeekError::Corrupt("bad TAR size"))
+        ));
+        let mut t = tar.clone();
+        t[5] ^= 0x20;
+        assert!(matches!(
+            peek_archive(&t, 100),
+            Err(PeekError::NotAnArchive)
+        ));
+        // Through gzip, a damaged later header also keeps the earlier members.
+        let mut t = tar.clone();
+        t[1024 + 5] ^= 0x20;
+        let s = peek_archive(&gzip(&t), 100).unwrap();
+        assert_eq!((s.kind, names(&s)), (ArchiveKind::TarGz, vec!["a.txt"]));
+        assert!(s.truncated);
+    }
+
+    #[test]
+    fn truncated_or_damaged_tar_gz_keeps_members() {
+        let bodies: Vec<Vec<u8>> = (0..8)
+            .map(|i| {
+                (0..150)
+                    .flat_map(|j| format!("line {j} of member {i}\n").into_bytes())
+                    .collect()
+            })
+            .collect();
+        let names_owned: Vec<String> = (0..8).map(|i| format!("dir/f{i}.txt")).collect();
+        let members: Vec<(&str, &[u8])> = names_owned
+            .iter()
+            .zip(&bodies)
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let tar = build_tar(&members);
+        let tgz = gzip(&tar);
+        let s = peek_archive(&tgz, 100).unwrap();
+        assert_eq!(s.entries.len(), 8);
+        assert!(!s.truncated && s.warnings.is_empty(), "{:?}", s.warnings);
+        let n = tgz.len();
+
+        // A stream cut short keeps the members inflated before the cut.
+        let s = peek_prefix(&tgz, n / 2).unwrap();
+        assert_eq!(s.kind, ArchiveKind::TarGz);
+        assert!(s.truncated);
+        assert!((1..8).contains(&s.entries.len()), "{}", s.entries.len());
+        assert_eq!(s.entries[0].name, "dir/f0.txt");
+        assert!(warned(&s, "gzip stream is cut short"), "{:?}", s.warnings);
+
+        // A missing or mismatched trailer: every member is listed, the archive flagged.
+        let s = peek_prefix(&tgz, n - 8).unwrap();
+        assert_eq!(s.entries.len(), 8);
+        assert!(
+            s.truncated && warned(&s, "trailer is missing"),
+            "{:?}",
+            s.warnings
+        );
+        for at in [n - 8, n - 1] {
+            let mut bad = tgz.clone();
+            bad[at] ^= 1;
+            let s = peek_archive(&bad, 100).unwrap();
+            assert_eq!(s.entries.len(), 8);
+            assert!(
+                s.truncated && warned(&s, "does not match"),
+                "{:?}",
+                s.warnings
+            );
+        }
+
+        // Corrupt deflate data past the first members.
+        let mut bad = tgz.clone();
+        let at = 22 + (n - 30) * 3 / 4;
+        for b in &mut bad[at..at + 16] {
+            *b ^= 0x5A;
+        }
+        let s = peek_archive(&bad, 100).unwrap();
+        assert!(s.truncated && !s.warnings.is_empty());
+        assert_eq!(s.entries[0].name, "dir/f0.txt");
+
+        // A TAR cut short inside an intact gzip stream.
+        let s = peek_archive(&gzip(&tar[..5000]), 100).unwrap();
+        assert!(s.truncated && !s.entries.is_empty());
+        assert!(warned(&s, "inside the member"), "{:?}", s.warnings);
+        assert!(!warned(&s, "gzip"), "{:?}", s.warnings);
+
+        // Concatenated gzip members are one stream, split anywhere; padding after the
+        // last member is ignored.
+        let mut multi = gzip_member(&tar[..700], Some("part1"), 0);
+        multi.extend(gzip_member(&tar[700..], None, 0));
+        multi.extend([0u8; 100]);
+        let s = peek_archive(&multi, 100).unwrap();
+        assert_eq!(s.entries.len(), 8);
+        assert!(!s.truncated && s.warnings.is_empty(), "{:?}", s.warnings);
+        // A later member cut short is flagged.
+        let s = peek_prefix(&multi, multi.len() - 100 - 30).unwrap();
+        assert!(s.truncated && warned(&s, "cut short"), "{:?}", s.warnings);
+        // A damaged header of a later member is flagged.
+        let second = gzip_member(&tar[..700], Some("part1"), 0).len();
+        let mut bad = multi.clone();
+        bad.truncate(second + 5);
+        let s = peek_archive(&bad, 100).unwrap();
+        assert!(
+            s.truncated && warned(&s, "member header"),
+            "{:?}",
+            s.warnings
+        );
+    }
+
+    #[test]
+    fn plain_gzip_members_and_trailers() {
+        let mut two = gzip_member(b"hello ", Some("greeting.txt"), 0);
+        two.extend(gzip_member(b"world\n", None, 0));
+        let s = peek_archive(&two, 10).unwrap();
+        assert_eq!(s.kind, ArchiveKind::Gzip);
+        assert_eq!(s.entries[0].name, "greeting.txt");
+        assert_eq!(s.entries[0].uncompressed_size, 12);
+        assert!(!s.truncated && s.warnings.is_empty(), "{:?}", s.warnings);
+        let one = gzip_member(b"hello world\n", None, 0);
+        let s = peek_prefix(&one, one.len() - 8).unwrap();
+        assert_eq!(s.entries[0].uncompressed_size, 12);
+        assert!(
+            s.truncated && warned(&s, "trailer is missing"),
+            "{:?}",
+            s.warnings
+        );
+        let mut bad = one.clone();
+        let n = bad.len();
+        bad[n - 5] ^= 1;
+        let s = peek_archive(&bad, 10).unwrap();
+        assert!(
+            s.truncated && warned(&s, "does not match"),
+            "{:?}",
+            s.warnings
+        );
+    }
+
+    #[test]
+    fn gnu_long_names_and_links_are_metadata() {
+        let long = format!("{}/name.txt", "long-directory".repeat(12));
+        let target = format!("{}/target", "t".repeat(150));
+        let huge = format!("{}/huge.bin", "h".repeat(5000));
+        let mut tar = Vec::new();
+        tar.extend(record(
+            "././@LongLink",
+            b'L',
+            format!("{long}\0").as_bytes(),
+        ));
+        tar.extend(record(&long[..99], b'0', b"content"));
+        // A symlink with a long target (`K`) and a long name (`L`).
+        tar.extend(record(
+            "././@LongLink",
+            b'K',
+            format!("{target}\0").as_bytes(),
+        ));
+        tar.extend(record("././@LongLink", b'L', b"link-with-long-target\0"));
+        tar.extend(record("short-link", b'2', b""));
+        // A name past the 4 KiB cap keeps its first 4 KiB.
+        tar.extend(record("././@LongLink", b'L', huge.as_bytes()));
+        tar.extend(record("huge-short", b'0', b"x"));
+        tar.extend(record("plain.txt", b'0', b"plain"));
+        tar.extend([0u8; 1024]);
+        let want = [
+            long.as_str(),
+            "link-with-long-target",
+            &huge[..4096],
+            "plain.txt",
+        ];
+        let s = peek_archive(&tar, 100).unwrap();
+        assert_eq!(names(&s), want);
+        assert_eq!(s.total_entries, 4);
+        assert!(!s.truncated && s.warnings.is_empty(), "{:?}", s.warnings);
+        assert_eq!(s.entries[0].uncompressed_size, 7);
+        assert_eq!(s.entries[0].header_offset, 1024);
+        assert_eq!(s.entries[1].uncompressed_size, 0);
+        let s = peek_archive(&gzip(&tar), 100).unwrap();
+        assert_eq!(s.kind, ArchiveKind::TarGz);
+        assert_eq!(names(&s), want);
+
+        // A long name the data ends after is not listed.
+        let mut cut = record("a.txt", b'0', b"a");
+        cut.extend(record("././@LongLink", b'L', b"orphan-name\0"));
+        let s = peek_archive(&cut, 100).unwrap();
+        assert_eq!(names(&s), ["a.txt"]);
+        assert!(s.truncated && warned(&s, "after an extended header"));
+
+        // Old GNU headers keep times where ustar keeps its path prefix.
+        let mut h = tar_header("gnu.txt", 1, b'0');
+        h[257..265].copy_from_slice(b"ustar  \0");
+        h[345..356].copy_from_slice(b"14707135260");
+        seal(&mut h);
+        let mut t = h.to_vec();
+        t.extend([b'g'; 512]);
+        t.extend([0u8; 1024]);
+        assert_eq!(names(&peek_archive(&t, 10).unwrap()), ["gnu.txt"]);
+        h[257..265].copy_from_slice(b"ustar\x0000");
+        h[345..356].fill(0);
+        h[345..348].copy_from_slice(b"pre");
+        seal(&mut h);
+        t[..512].copy_from_slice(&h);
+        assert_eq!(names(&peek_archive(&t, 10).unwrap()), ["pre/gnu.txt"]);
+    }
+
+    #[test]
+    fn pax_headers_are_applied_not_listed() {
+        let long = format!("{}/pax-file.bin", "p".repeat(200));
+        let mut tar = Vec::new();
+        // A global header is not a member, and its path names no member.
+        let global = pax(&[("path", "global-name"), ("comment", "defaults")]);
+        tar.extend(record("pax_global_header", b'g', &global));
+        // The PAX size stands in for the header's (here zero).
+        let one = pax(&[("path", &long), ("mtime", "1600000000.75"), ("size", "12")]);
+        tar.extend(record("PaxHeader/one", b'x', &one));
+        let mut r = record("short-one", b'0', b"twelve bytes");
+        r[124..136].copy_from_slice(b"00000000000\0");
+        seal(&mut r[..512]);
+        tar.extend(r);
+        // An empty path is ignored: the header's name stands.
+        let two = pax(&[("path", ""), ("mtime", "1500000000")]);
+        tar.extend(record("PaxHeader/two", b'x', &two));
+        tar.extend(record("two.txt", b'0', b"2"));
+        // An oversized PAX header is skipped with a warning.
+        let big = pax(&[("comment", &"c".repeat(MAX_PAX_HEADER as usize + 10))]);
+        tar.extend(record("PaxHeader/three", b'x', &big));
+        tar.extend(record("three.txt", b'0', b"3"));
+        tar.extend([0u8; 1024]);
+        let want = [long.as_str(), "two.txt", "three.txt"];
+        for data in [tar.clone(), gzip(&tar)] {
+            let s = peek_archive(&data, 100).unwrap();
+            assert_eq!(names(&s), want);
+            assert_eq!(s.total_entries, 3);
+            assert_eq!(s.entries[0].uncompressed_size, 12);
+            assert_eq!(s.entries[0].modified, Some(1_600_000_000));
+            assert_eq!(s.entries[1].modified, Some(1_500_000_000));
+            assert!(!s.truncated);
+            assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
+            assert!(warned(&s, "PAX header"));
+        }
+    }
+
+    #[test]
+    fn find_nul_scans_in_growing_reads() {
+        let mut data = vec![b'n'; 5000];
+        data.push(0);
+        assert_eq!(find_nul(&data, 0, 1 << 20), Some(5000));
+        assert_eq!(find_nul(&data, 4999, 1 << 20), Some(5000));
+        assert_eq!(find_nul(&data, 0, 100), None);
+        assert_eq!(find_nul(&data, 5001, 100), None);
     }
 }
