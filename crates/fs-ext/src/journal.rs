@@ -54,6 +54,9 @@ const TAG_LAST: u32 = 0x8;
 
 /// Largest journal (in blocks) that will be mined.
 pub const MAX_JOURNAL_BLOCKS: u64 = 1 << 24;
+/// Fast-commit area size the kernel assumes when `s_num_fc_blks` is 0
+/// (`JBD2_DEFAULT_FAST_COMMIT_BLOCKS`).
+pub const DEFAULT_FAST_COMMIT_BLOCKS: u32 = 256;
 /// Blocks read per chunk while scanning.
 const CHUNK_BLOCKS: u64 = 256;
 
@@ -78,6 +81,9 @@ pub struct JournalSuperblock {
     pub feature_incompat: u32,
     /// Journal UUID.
     pub uuid: [u8; 16],
+    /// `s_num_fc_blks`: blocks reserved for fast commits at the end of the journal
+    /// (0 means the kernel default when fast commits are enabled).
+    pub num_fc_blks: u32,
 }
 
 impl JournalSuperblock {
@@ -101,6 +107,7 @@ impl JournalSuperblock {
             feature_compat: if v2 { be32(b, 0x24) } else { 0 },
             feature_incompat: if v2 { be32(b, 0x28) } else { 0 },
             uuid: array(b, 0x30).unwrap_or_default(),
+            num_fc_blks: if v2 { be32(b, 0x54) } else { 0 },
         };
         if !(1024..=65536).contains(&sb.block_size)
             || !sb.block_size.is_power_of_two()
@@ -115,6 +122,24 @@ impl JournalSuperblock {
     /// `true` if every bit of `f` is an enabled incompatible feature.
     pub fn has(&self, f: u32) -> bool {
         self.feature_incompat & f == f
+    }
+
+    /// One past the last block of the regular (JBD2) log ring. With fast commits the
+    /// last `s_num_fc_blks` blocks (256 when unset) hold fast-commit records, and the
+    /// ring wraps before them. Clamped so the ring keeps at least one block.
+    pub fn log_end(&self) -> u32 {
+        let fc = if self.has(features::FAST_COMMIT) {
+            if self.num_fc_blks == 0 {
+                DEFAULT_FAST_COMMIT_BLOCKS
+            } else {
+                self.num_fc_blks
+            }
+        } else {
+            0
+        };
+        self.maxlen
+            .saturating_sub(fc)
+            .max(self.first.saturating_add(1))
     }
 
     /// Bytes per descriptor tag.
@@ -186,8 +211,9 @@ pub struct Transaction {
     pub committed: bool,
     /// Block copies that survive in the log.
     pub blocks: usize,
-    /// Blocks revoked by this transaction.
-    pub revoked: Vec<u64>,
+    /// Revoke records found for this transaction (counted, not stored, so a hostile
+    /// journal cannot make the miner hold an unbounded list).
+    pub revoked: u64,
 }
 
 /// Everything mined from one journal.
@@ -227,12 +253,28 @@ impl Journal {
     }
 }
 
-/// A descriptor block: transaction id, journal position and its tags
-/// `(filesystem block, escaped)`.
-type Descriptor = (u32, u64, Vec<(u64, bool)>);
+/// How often (in loop iterations) the slower passes poll for cancellation.
+const CANCEL_EVERY: usize = 4096;
+
+/// Orders transaction ids with JBD2 wraparound: `a` is newer than `b` when it lies
+/// ahead of `b` on the 32-bit sequence circle, measured from the superblock's
+/// `s_sequence` so the order is total and deterministic.
+fn tid_newer(a: u32, b: u32, sequence: u32) -> bool {
+    tid_key(a, sequence) > tid_key(b, sequence)
+}
+
+/// Signed distance of `tid` from `sequence`.
+fn tid_key(tid: u32, sequence: u32) -> i32 {
+    i32::from_be_bytes(tid.wrapping_sub(sequence).to_be_bytes())
+}
 
 /// Mines the journal whose blocks are `map` (journal block index → device byte offset).
 /// `cancelled` is polled between chunks.
+///
+/// Memory stays proportional to the journal length even for hostile images (e.g. a
+/// journal inode mapping the same physical descriptor block at every position): pass
+/// 1 keeps only `(tid, position)` per descriptor, and pass 2 re-reads each descriptor
+/// and stops its tag walk at the next JBD2 header, so the walks cover disjoint ranges.
 pub fn mine(
     dev: &dyn BlockDevice,
     map: &[u64],
@@ -251,32 +293,37 @@ pub fn mine(
         return Ok(j);
     };
     let bs = u64::from(jsb.block_size);
-    let maxlen = u64::from(jsb.maxlen).min(map.len() as u64);
-    if maxlen > MAX_JOURNAL_BLOCKS {
+    let total = u64::from(jsb.maxlen).min(map.len() as u64);
+    if total > MAX_JOURNAL_BLOCKS {
         return Err(BibFsError::LimitExceeded(format!(
-            "journal of {maxlen} blocks"
+            "journal of {total} blocks"
         )));
     }
+    // The regular log ring is [first, log_end): with fast commits the tail of the
+    // journal belongs to the fast-commit area and the ring wraps before it.
+    let log_end = u64::from(jsb.log_end()).min(map.len() as u64);
     let first = u64::from(jsb.first);
+    let sequence = jsb.sequence;
     let tag_size = jsb.tag_size();
     let bit64 = jsb.has(features::BIT64);
     let tail = if jsb.has_csum_tail() { 4 } else { 0 };
     let next = |p: u64| -> u64 {
-        if p + 1 >= maxlen {
+        if p + 1 >= log_end {
             first
         } else {
             p + 1
         }
     };
 
-    // Pass 1: headers of every block, parsing descriptor / commit / revoke blocks.
+    // Pass 1: headers of every block; commit / revoke blocks are accounted for here,
+    // descriptor blocks only remembered by position.
     // Position → transaction id of every block that starts with the JBD2 magic.
     let mut headers: HashMap<u64, u32> = HashMap::new();
-    // (tid, descriptor position, tags: (fs block, escaped))
-    let mut descriptors: Vec<Descriptor> = Vec::new();
+    // (tid, descriptor position). Positions are < MAX_JOURNAL_BLOCKS, so u32 fits.
+    let mut descriptors: Vec<(u32, u32)> = Vec::new();
     let mut pos = first;
     let mut buf = Vec::new();
-    while pos < maxlen {
+    while pos < log_end {
         if cancelled() {
             return Err(BibFsError::Cancelled);
         }
@@ -284,7 +331,7 @@ pub fn mine(
         let start_off = map.get(pos as usize).copied().unwrap_or(0);
         let mut n = 1u64;
         while n < CHUNK_BLOCKS
-            && pos + n < maxlen
+            && pos + n < log_end
             && map.get((pos + n) as usize).copied() == start_off.checked_add(n * bs)
         {
             n += 1;
@@ -307,8 +354,9 @@ pub fn mine(
             headers.insert(p, tid);
             match kind {
                 BT_DESCRIPTOR => {
-                    let tags = parse_tags(blk, tag_size, bit64, tail);
-                    descriptors.push((tid, p, tags));
+                    if let Ok(p32) = u32::try_from(p) {
+                        descriptors.push((tid, p32));
+                    }
                 }
                 BT_COMMIT => {
                     let t = j.transactions.entry(tid).or_insert_with(|| Transaction {
@@ -331,16 +379,8 @@ pub fn mine(
                     });
                     let count = (be32(blk, 12) as usize).min(blk.len().saturating_sub(tail));
                     let rsz = if bit64 { 8 } else { 4 };
-                    let mut o = 16;
-                    while o + rsz <= count {
-                        let b = if bit64 {
-                            be64(blk, o)
-                        } else {
-                            u64::from(be32(blk, o))
-                        };
-                        t.revoked.push(b);
-                        o += rsz;
-                    }
+                    let records = count.saturating_sub(16) / rsz;
+                    t.revoked = t.revoked.saturating_add(records as u64);
                 }
                 _ => {}
             }
@@ -352,30 +392,68 @@ pub fn mine(
     let mut claims: HashMap<u64, u32> = HashMap::new();
     let mut claim = |p: u64, tid: u32| {
         let e = claims.entry(p).or_insert(tid);
-        if tid > *e {
+        if tid_newer(tid, *e, sequence) {
             *e = tid;
         }
     };
     for (&p, &tid) in &headers {
         claim(p, tid);
     }
+    // Each descriptor's walk stops at the next header, so the walks are disjoint and
+    // cover at most `log_end` positions; the cap is a backstop.
+    let planned_cap = usize::try_from(log_end.saturating_mul(2)).unwrap_or(usize::MAX);
     let mut planned: Vec<(u32, u64, u64, bool)> = Vec::new();
-    for (tid, dpos, tags) in &descriptors {
-        let mut p = *dpos;
-        for &(fs_block, escaped) in tags {
-            p = next(p);
-            claim(p, *tid);
-            planned.push((*tid, p, fs_block, escaped));
+    let mut desc_buf = vec![0u8; bs as usize];
+    let mut desc_off: Option<u64> = None;
+    'desc: for (i, &(tid, dpos)) in descriptors.iter().enumerate() {
+        if i % CANCEL_EVERY == 0 && cancelled() {
+            return Err(BibFsError::Cancelled);
         }
-    }
-
-    // Pass 3: copies whose position still belongs to their transaction.
-    for (tid, p, fs_block, escaped) in planned {
-        if claims.get(&p) != Some(&tid) {
+        let dpos = u64::from(dpos);
+        // Nothing to do when the descriptor is immediately followed by a header.
+        if headers.contains_key(&next(dpos)) {
             continue;
         }
-        // A data block never starts with the magic (it would have been escaped).
-        if headers.contains_key(&p) {
+        let Some(&off) = map.get(dpos as usize) else {
+            continue;
+        };
+        if desc_off != Some(off) {
+            desc_off = None;
+            if dev.read_exact_at(off, &mut desc_buf).is_err() {
+                j.warnings
+                    .push(format!("journal descriptor at {dpos} unreadable"));
+                continue;
+            }
+            // The block may have changed under us (or never was a descriptor).
+            if be32(&desc_buf, 0) != JBD2_MAGIC || be32(&desc_buf, 4) != BT_DESCRIPTOR {
+                continue;
+            }
+            desc_off = Some(off);
+        }
+        let mut p = dpos;
+        for (fs_block, escaped) in parse_tags(&desc_buf, tag_size, bit64, tail) {
+            p = next(p);
+            if headers.contains_key(&p) {
+                break;
+            }
+            if planned.len() >= planned_cap {
+                j.warnings.push(format!(
+                    "journal descriptors claim more than {planned_cap} blocks; the rest are ignored"
+                ));
+                break 'desc;
+            }
+            claim(p, tid);
+            planned.push((tid, p, fs_block, escaped));
+        }
+    }
+    drop(descriptors);
+
+    // Pass 3: copies whose position still belongs to their transaction.
+    for (i, (tid, p, fs_block, escaped)) in planned.into_iter().enumerate() {
+        if i % CANCEL_EVERY == 0 && cancelled() {
+            return Err(BibFsError::Cancelled);
+        }
+        if claims.get(&p) != Some(&tid) {
             continue;
         }
         let Some(&dev_offset) = map.get(p as usize) else {
@@ -538,5 +616,137 @@ mod tests {
         let empty = MemoryBlockDevice::new(vec![0u8; 4096]);
         let j = mine(&empty, &[0], &|| false).unwrap();
         assert!(j.superblock.is_none() && !j.warnings.is_empty());
+    }
+
+    /// Writes a v2 journal superblock into `b`.
+    fn superblock(b: &mut [u8], maxlen: u32, incompat: u32, num_fc: u32, sequence: u32) {
+        hdr(b, BT_SUPERBLOCK_V2, 0);
+        b[0xC..0x10].copy_from_slice(&(BS as u32).to_be_bytes());
+        b[0x10..0x14].copy_from_slice(&maxlen.to_be_bytes());
+        b[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
+        b[0x18..0x1C].copy_from_slice(&sequence.to_be_bytes());
+        b[0x28..0x2C].copy_from_slice(&incompat.to_be_bytes());
+        b[0x54..0x58].copy_from_slice(&num_fc.to_be_bytes());
+    }
+
+    /// A v3 descriptor block with `tags` (fs block numbers).
+    fn descriptor(b: &mut [u8], tid: u32, tags: &[u32]) {
+        hdr(b, BT_DESCRIPTOR, tid);
+        let mut o = 12;
+        for (i, &blk) in tags.iter().enumerate() {
+            let mut flags = TAG_SAME_UUID;
+            if i + 1 == tags.len() {
+                flags |= TAG_LAST;
+            }
+            b[o..o + 4].copy_from_slice(&blk.to_be_bytes());
+            b[o + 4..o + 8].copy_from_slice(&flags.to_be_bytes());
+            o += 16;
+        }
+    }
+
+    /// Regression (Audit R1 H2): a journal inode that maps the same physical
+    /// descriptor and revoke blocks over and over must not multiply the descriptor's
+    /// tags by the number of positions (formerly ~63 planned copies per position,
+    /// and every revoke record stored).
+    #[test]
+    fn hostile_repeated_blocks_stay_bounded() {
+        const N: u64 = 1 << 18;
+        let feats = features::CSUM_V3 | features::BIT64 | features::REVOKE;
+        let mut d = vec![0u8; 4 * BS];
+        superblock(&mut d[..BS], N as u32, feats, 0, 1);
+        // A descriptor with as many tags as fit.
+        let tags: Vec<u32> = (1000..1000 + ((BS - 12 - 4) / 16) as u32).collect();
+        descriptor(&mut d[BS..2 * BS], 1, &tags);
+        // A revoke block full of records.
+        let r = &mut d[2 * BS..3 * BS];
+        hdr(r, BT_REVOKE, 1);
+        r[12..16].copy_from_slice(&((BS - 4) as u32).to_be_bytes());
+        let dev = MemoryBlockDevice::new(d);
+
+        // Pattern descriptor, data, revoke, data, ...
+        let map: Vec<u64> = (0..N)
+            .map(|p| match p {
+                0 => 0,
+                p if p % 4 == 1 => BS as u64,
+                p if p % 4 == 3 => 2 * BS as u64,
+                _ => 3 * BS as u64,
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let j = mine(&dev, &map, &|| false).unwrap();
+        // Each descriptor owns only the data block before the next header.
+        let descs = (1..N).filter(|p| p % 4 == 1).count();
+        assert_eq!(j.copies.len(), descs);
+        assert!(j.copies.iter().all(|c| c.fs_block == 1000));
+        let records = ((BS - 4 - 16) / 8) as u64;
+        let revokes = (1..N).filter(|p| p % 4 == 3).count() as u64;
+        assert_eq!(j.transactions[&1].revoked, revokes * records);
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+
+        // Every position is the same descriptor: nothing is a data block.
+        let map: Vec<u64> = (0..N).map(|p| if p == 0 { 0 } else { BS as u64 }).collect();
+        let j = mine(&dev, &map, &|| false).unwrap();
+        assert!(j.copies.is_empty());
+
+        // Cancellation is honoured.
+        let calls = std::cell::Cell::new(0u32);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 3
+        };
+        assert!(matches!(
+            mine(&dev, &map, &cancel),
+            Err(BibFsError::Cancelled)
+        ));
+    }
+
+    /// Regression (Audit R1 M2): with FAST_COMMIT the log ring ends `s_num_fc_blks`
+    /// before `s_maxlen`, so a transaction crossing that point continues at `s_first`.
+    #[test]
+    fn fast_commit_journal_wraps_before_fc_area() {
+        const MAXLEN: usize = 32;
+        const FC: u32 = 8;
+        let feats = features::CSUM_V3 | features::BIT64 | features::FAST_COMMIT;
+        let mut d = vec![0u8; MAXLEN * BS];
+        superblock(&mut d[..BS], MAXLEN as u32, feats, FC, 10);
+        // log_end = 24: descriptor at 22, data at 23, 1, 2; commit at 3.
+        descriptor(&mut d[22 * BS..23 * BS], 10, &[200, 201, 202]);
+        d[23 * BS..24 * BS].fill(0xA0);
+        d[BS..2 * BS].fill(0xA1);
+        d[2 * BS..3 * BS].fill(0xA2);
+        hdr(&mut d[3 * BS..4 * BS], BT_COMMIT, 10);
+        // The fast-commit area holds unrelated bytes.
+        d[24 * BS..].fill(0xFC);
+        let dev = MemoryBlockDevice::new(d.clone());
+        let map: Vec<u64> = (0..MAXLEN as u64).map(|i| i * BS as u64).collect();
+        let j = mine(&dev, &map, &|| false).unwrap();
+        assert_eq!(j.superblock.as_ref().unwrap().log_end(), 24);
+        let got: Vec<(u64, u32)> = j.copies.iter().map(|c| (c.fs_block, c.position)).collect();
+        assert_eq!(got, vec![(201, 1), (202, 2), (200, 23)]);
+        assert!(j.copies.iter().all(|c| c.committed));
+        for c in &j.copies {
+            let b = read_copy(&dev, c, BS as u64).unwrap();
+            assert_eq!(b[0], 0xA0 + (c.fs_block - 200) as u8);
+        }
+
+        // s_num_fc_blks == 0 means the kernel default of 256 blocks.
+        let mut sb = vec![0u8; BS];
+        superblock(&mut sb, 256 + 16, features::FAST_COMMIT, 0, 0);
+        assert_eq!(JournalSuperblock::parse(&sb).unwrap().log_end(), 16);
+        // ... clamped so the ring keeps at least one block.
+        superblock(&mut sb, 100, features::FAST_COMMIT, 0, 0);
+        assert_eq!(JournalSuperblock::parse(&sb).unwrap().log_end(), 2);
+        // Without FAST_COMMIT, s_num_fc_blks is ignored.
+        superblock(&mut sb, 100, 0, 8, 0);
+        assert_eq!(JournalSuperblock::parse(&sb).unwrap().log_end(), 100);
+    }
+
+    #[test]
+    fn tid_order_wraps_around_sequence() {
+        // Across the 2^32 wrap, tid 2 is newer than 0xFFFF_FFF0.
+        assert!(tid_newer(2, 0xFFFF_FFF0, 0xFFFF_FF00));
+        assert!(!tid_newer(0xFFFF_FFF0, 2, 0xFFFF_FF00));
+        assert!(tid_newer(6, 5, 0));
+        assert!(!tid_newer(5, 5, 0));
     }
 }
