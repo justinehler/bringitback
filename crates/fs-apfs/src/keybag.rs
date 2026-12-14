@@ -510,6 +510,10 @@ impl VolumeEncryption {
         })?;
         let normalized_prk = normalize_recovery_key(secret);
         let mut tried = false;
+        // A damaged record (say, an impossible PBKDF2 iteration count) must not stop the
+        // others from being tried: remember its error and move on.
+        let mut rejected = false;
+        let mut first_error: Option<Error> = None;
         // Prefer records of the requested kind, then try the others.
         let mut order: Vec<&UnlockRecord> = self.records.iter().collect();
         order.sort_by_key(|r| r.is_recovery_key != recovery_key);
@@ -527,11 +531,23 @@ impl VolumeEncryption {
                 }
             }
             for cand in candidates {
-                let Some(kek) = unwrap_kek(&rec.kek, cand)? else {
-                    continue;
+                let kek = match unwrap_kek(&rec.kek, cand) {
+                    Ok(Some(kek)) => kek,
+                    Ok(None) => {
+                        rejected = true;
+                        continue;
+                    }
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                        continue;
+                    }
                 };
-                if let Some(vek) = unwrap_vek(vek_blob, &kek)? {
-                    return VolumeKey::new(&vek[..]);
+                match unwrap_vek(vek_blob, &kek) {
+                    Ok(Some(vek)) => return VolumeKey::new(&vek[..]),
+                    Ok(None) => rejected = true,
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
                 }
             }
         }
@@ -541,7 +557,10 @@ impl VolumeEncryption {
                     .unwrap_or_else(|| "no software-unwrappable key records".into()),
             ));
         }
-        Err(Error::BadCredentials)
+        match first_error {
+            Some(e) if !rejected => Err(e),
+            _ => Err(Error::BadCredentials),
+        }
     }
 }
 

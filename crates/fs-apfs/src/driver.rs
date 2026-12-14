@@ -656,11 +656,15 @@ impl ApfsMounted {
 
                     // Exclude any damaged node and its ancestors from `clean_oids` so an
                     // older checkpoint with an intact copy of that subtree is never pruned.
+                    // `parent_of` comes from on-disk child pointers and may contain cycles
+                    // (a node listing itself or an ancestor as a child), so each ancestor
+                    // chain stops at the first node it has already visited.
                     damaged_oids.extend(damaged_leaf_oids);
                     let mut clean_oids = all_oids;
+                    let mut tainted: HashSet<u64> = HashSet::new();
                     for bad in damaged_oids {
                         let mut cur = bad;
-                        loop {
+                        while tainted.insert(cur) {
                             clean_oids.remove(&cur);
                             match parent_of.get(&cur) {
                                 Some(&parent) => cur = parent,
@@ -743,8 +747,19 @@ impl ApfsMounted {
                 paths,
             )
         };
+        // The volume root's path is always known, but its inode record can be lost to a
+        // damaged leaf; its children then keep their path without naming a parent entry
+        // that is never emitted.
+        let parent_known = parent_ino != ino::ROOT_DIR_INO_NUM
+            || [Some(tree), hist_fallback, live_fallback]
+                .into_iter()
+                .flatten()
+                .any(|t| t.inodes.contains_key(&ino::ROOT_DIR_INO_NUM));
         let (path, parent_id) = match parent_path {
-            Some(p) if !is_root => (format!("{p}/{name}"), Some(entry_id(vol.index, parent_ino))),
+            Some(p) if !is_root => (
+                format!("{p}/{name}"),
+                parent_known.then(|| entry_id(vol.index, parent_ino)),
+            ),
             Some(_) => (format!("/{name}"), None),
             None => (format!("{ORPHAN_DIR}/{}/{name}", vol.name), None),
         };
@@ -2381,6 +2396,31 @@ impl EmittedOrphan {
         )
     }
 
+    /// [`quality`](Self::quality) without the synthetic-component count: what this
+    /// entry's own version, content and placement are worth, independent of how its
+    /// ancestors happen to be named.
+    fn core_quality(&self) -> impl Ord + use<> {
+        (
+            (self.real_inode, self.non_stale, self.xid),
+            (self.has_content, self.extent_bytes, self.extent_count),
+            (self.has_real_name, self.has_parent, self.in_volume_tree),
+        )
+    }
+
+    /// Returns `true` when `self` should be sent in place of the earlier emission `old`:
+    /// it [improves](Self::improves_over) on it, or it only follows its parent to a
+    /// new path. A parent re-emitted under a newer version can gain a `#<ino>` name (an
+    /// unnamed record), which counts as a synthetic component in its children's paths;
+    /// a child whose own quality is unchanged must still move with it, or its path would
+    /// no longer lie under its parent's.
+    fn should_replace(&self, old: &Self) -> bool {
+        self.improves_over(old)
+            || (self.parent_id.is_some()
+                && self.parent_id == old.parent_id
+                && self.path != old.path
+                && self.core_quality().cmp(&old.core_quality()) == std::cmp::Ordering::Equal)
+    }
+
     /// Returns `true` when `self` should replace the earlier emission `old`: its quality
     /// is strictly higher, or equal while its content or placement changed (a newer
     /// directory record renamed it, or an ancestor's path changed at equal quality).
@@ -2400,6 +2440,9 @@ impl EmittedOrphan {
         }
     }
 }
+
+/// How often one flush may re-place an orphan its moved parent left behind.
+const MAX_REPLACEMENTS_PER_FLUSH: u8 = 4;
 
 /// Incremental orphan placement state for one volume slot.
 #[derive(Default)]
@@ -3073,6 +3116,7 @@ impl<'a> IncrementalOrphans<'a> {
         }
         // Cascade path updates to children of any directory whose path or synthetic status
         // changed in this flush.
+        let mut replaced_this_flush: HashMap<u64, u8> = HashMap::new();
         while let Some(dir) = placer.upgraded_dirs.pop() {
             let mut next_children: Vec<u64> = Vec::new();
             if let Some(ch) = placer.state.children_of.get(&dir) {
@@ -3084,12 +3128,22 @@ impl<'a> IncrementalOrphans<'a> {
             next_children.sort_unstable();
             next_children.dedup();
             for child in next_children {
-                if !placer.resolved_this_flush.contains(&child)
-                    && placer.pool.inodes.contains_key(&child)
-                {
-                    placer.dirty_this_flush.insert(child);
-                    placer.place(child, 0);
+                if !placer.pool.inodes.contains_key(&child) {
+                    continue;
                 }
+                if placer.resolved_this_flush.contains(&child) {
+                    // Placed earlier in this flush inside `dir`'s old path (`dir` then
+                    // moved to break a parent cycle): place it again, a bounded number of
+                    // times, so it follows.
+                    let replaced = replaced_this_flush.entry(child).or_insert(0u8);
+                    if *replaced >= MAX_REPLACEMENTS_PER_FLUSH || !placer.left_behind(child, dir) {
+                        continue;
+                    }
+                    *replaced += 1;
+                    placer.resolved_this_flush.remove(&child);
+                }
+                placer.dirty_this_flush.insert(child);
+                placer.place(child, 0);
             }
         }
 
@@ -3238,6 +3292,45 @@ impl Placer<'_> {
         None
     }
 
+    /// `true` if directory `dir` is currently placed at or below inode `id`, so placing
+    /// `id` inside it would close a cycle. Chains too deep to follow count as cycles.
+    fn placed_under(&self, dir: u64, id: u64) -> bool {
+        let mut cur = dir;
+        for _ in 0..MAX_PATH_DEPTH {
+            if cur == id {
+                return true;
+            }
+            match self
+                .emitted
+                .get(&(self.vol.index, cur))
+                .and_then(|e| e.parent_id)
+                .and_then(split_entry_id)
+            {
+                Some((_, parent)) => cur = parent,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// `true` if orphan `child` was emitted inside directory `dir` but its path no
+    /// longer lies under `dir`'s (because `dir` moved after `child` was placed).
+    fn left_behind(&self, child: u64, dir: u64) -> bool {
+        let Some(e) = self.emitted.get(&(self.vol.index, child)) else {
+            return false;
+        };
+        if e.parent_id != Some(entry_id(self.vol.index, dir)) {
+            return false;
+        }
+        let dir_path = self
+            .state
+            .orphan_placed
+            .get(&dir)
+            .or_else(|| self.state.fixed_placed.get(&dir))
+            .map(|(p, _)| p.as_str());
+        dir_path.is_some_and(|d| !e.path.starts_with(&format!("{d}/")))
+    }
+
     /// A stand-in for a lost directory that recovered entries name as their parent.
     fn synthetic_dir(&mut self, dir: u64) -> String {
         let name = format!("#{dir}");
@@ -3297,8 +3390,49 @@ impl Placer<'_> {
         let mut parent_path = None;
         let mut parent_id = None;
         let mut parent_ino_placed = None;
-        if let Some(par) = parent {
-            if let Some(path) = self.dir_path(par, depth + 1) {
+        // A parent currently placed below this inode would close a cycle (versions from
+        // different transactions can disagree about which folder contains which).
+        let primary_path = match parent {
+            Some(par) => self
+                .dir_path(par, depth + 1)
+                .filter(|_| !self.placed_under(effective_parent(par), id)),
+            None => None,
+        };
+        // Prefer a place in the volume tree: if the best version's parent is lost or is
+        // itself an orphan, use the newest other directory a version of this inode was
+        // recorded in that is in the tree. Placement then depends only on what was
+        // found, not on the order it was found in, and an entry once placed in the tree
+        // never has to move back under the orphan folder.
+        let in_tree_alternate = if primary_path.as_deref().is_none_or(is_orphan_path) {
+            self.pool
+                .parent_candidates(id)
+                .into_iter()
+                .filter(|&alt| Some(alt) != parent && alt != id)
+                .find_map(|alt| {
+                    self.dir_path(alt, depth + 1)
+                        .filter(|path| {
+                            !is_orphan_path(path) && !self.placed_under(effective_parent(alt), id)
+                        })
+                        .map(|path| (alt, path))
+                })
+        } else {
+            None
+        };
+        if let Some((alt, path)) = in_tree_alternate {
+            let eff = effective_parent(alt);
+            parent_path = Some(path);
+            parent_id = Some(entry_id(self.vol.index, eff));
+            parent_ino_placed = Some(eff);
+            // Move under the best version's parent if it is placed in the tree later.
+            if let Some(par) = parent.filter(|&par| par >= ino::MIN_USER_INO_NUM) {
+                self.state
+                    .waiting_for_parent
+                    .entry(par)
+                    .or_default()
+                    .insert(id);
+            }
+        } else if let Some(par) = parent {
+            if let Some(path) = primary_path {
                 let eff = effective_parent(par);
                 parent_path = Some(path);
                 parent_id = Some(entry_id(self.vol.index, eff));
@@ -3355,7 +3489,7 @@ impl Placer<'_> {
         let key = (self.vol.index, id);
         let should_emit = match self.emitted.get(&key) {
             None => true,
-            Some(old) => new_sig.improves_over(old),
+            Some(old) => new_sig.should_replace(old),
         };
         self.resolved_this_flush.insert(id);
         if should_emit {
@@ -3930,6 +4064,24 @@ mod tests {
                 assert!(!a.improves_over(b));
             }
         }
+    }
+
+    #[test]
+    fn children_follow_a_parent_that_lost_its_name() {
+        // The parent's newer version has no name: it moves from `/V/Docs` to `/V/#7`, and
+        // its unchanged child must follow even though its path gains a `#` component.
+        let before = sig(5, 4096, true, "/V/Docs/a.txt", Some(7));
+        let after = sig(5, 4096, true, "/V/#7/a.txt", Some(7));
+        assert!(!after.improves_over(&before));
+        assert!(after.should_replace(&before));
+        // Never at the cost of the child's own quality, its parent or the tree.
+        let older = sig(4, 4096, true, "/V/#7/a.txt", Some(7));
+        assert!(!older.should_replace(&before));
+        let reparented = sig(5, 4096, true, "/V/#8/a.txt", Some(8));
+        assert!(!reparented.should_replace(&before));
+        let orphaned = sig(5, 4096, true, "/$Orphans/V/#7/a.txt", Some(7));
+        assert!(!orphaned.should_replace(&before));
+        assert!(!before.should_replace(&before.clone()));
     }
 
     #[test]

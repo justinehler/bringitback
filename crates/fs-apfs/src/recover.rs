@@ -66,7 +66,15 @@ pub struct OrphanPool {
     pub xattrs: HashMap<(u64, String), (XattrData, u64)>,
     /// Extent-reference records by owning stream: `start -> (blocks, xid)`.
     pub extent_refs: HashMap<u64, BTreeMap<u64, (u64, u64)>>,
+    /// Every parent directory an inode was recorded in (by any version of its inode
+    /// record with a trustworthy parent, or by a directory record), each with the
+    /// newest transaction that named it: `inode -> [(xid, parent)]`, at most
+    /// [`MAX_PARENT_CANDIDATES`] (the newest).
+    pub parent_versions: HashMap<u64, Vec<(u64, u64)>>,
 }
+
+/// Parent directories remembered per inode in [`OrphanPool::parent_versions`].
+pub const MAX_PARENT_CANDIDATES: usize = 16;
 
 /// Summary of inodes and data streams updated when ingesting carved leaves into an
 /// [`OrphanPool`], used for incremental O(delta) orphan placement.
@@ -128,13 +136,17 @@ impl OrphanPool {
                         name: key.name().to_owned(),
                         xid: leaf.xid,
                     };
-                    match self.drecs.get(&val.file_id) {
-                        Some(old) if old.xid >= d.xid => {}
+                    let new_parent = self.note_parent(val.file_id, d.xid, d.parent);
+                    let upgraded = match self.drecs.get(&val.file_id) {
+                        Some(old) if old.xid >= d.xid => false,
                         _ => {
                             self.drecs.insert(val.file_id, d);
-                            if let Some(dt) = delta.as_deref_mut() {
-                                dt.inodes.push(val.file_id);
-                            }
+                            true
+                        }
+                    };
+                    if upgraded || new_parent {
+                        if let Some(dt) = delta.as_deref_mut() {
+                            dt.inodes.push(val.file_id);
                         }
                     }
                 }
@@ -201,14 +213,54 @@ impl OrphanPool {
         }
     }
 
+    /// Keeps the best version of inode `id` (see [`PoolInode::rank`]) and remembers the
+    /// parent every version names. Returns `true` if either changed.
     fn add_inode(&mut self, id: u64, p: PoolInode) -> bool {
-        match self.inodes.get(&id) {
+        let new_parent = p.parent_reliable && self.note_parent(id, p.xid, p.val.parent_id);
+        let upgraded = match self.inodes.get(&id) {
             Some(old) if old.rank() >= p.rank() => false,
             _ => {
                 self.inodes.insert(id, p);
                 true
             }
+        };
+        upgraded || new_parent
+    }
+
+    /// Records that `xid` placed inode `id` in directory `parent`. Returns `true` if
+    /// that added a parent or made one newer.
+    fn note_parent(&mut self, id: u64, xid: u64, parent: u64) -> bool {
+        if parent == id {
+            return false;
         }
+        let list = self.parent_versions.entry(id).or_default();
+        if let Some(slot) = list.iter_mut().find(|(_, p)| *p == parent) {
+            if xid > slot.0 {
+                slot.0 = xid;
+                return true;
+            }
+            return false;
+        }
+        if list.len() < MAX_PARENT_CANDIDATES {
+            list.push((xid, parent));
+            return true;
+        }
+        // Keep the newest candidates (ties by parent number, so the set does not depend
+        // on the order records were found in).
+        match list.iter_mut().min() {
+            Some(oldest) if *oldest < (xid, parent) => {
+                *oldest = (xid, parent);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The directories inode `id` was recorded in, newest first.
+    pub fn parent_candidates(&self, id: u64) -> Vec<u64> {
+        let mut list = self.parent_versions.get(&id).cloned().unwrap_or_default();
+        list.sort_unstable_by(|a, b| b.cmp(a));
+        list.into_iter().map(|(_, p)| p).collect()
     }
 
     /// Adds extent-reference records.
