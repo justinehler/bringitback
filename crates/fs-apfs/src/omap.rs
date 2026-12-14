@@ -254,7 +254,9 @@ impl OmapIndex {
         let mut all_oids: HashSet<u64> = HashSet::new();
         let mut internal_children: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut leaf_oids: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut parent_of: HashMap<u64, u64> = HashMap::new();
+        // Every node that lists a child (a damaged tree may list one child from several
+        // parents, or a node from itself or its descendants).
+        let mut parents_of: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut visited_nodes: HashSet<u64> = HashSet::new();
         let mut bad_nodes: Vec<u64> = Vec::new();
 
@@ -306,7 +308,7 @@ impl OmapIndex {
                         match node.child_oid(i) {
                             Ok(child_p) => {
                                 children.push(child_p);
-                                parent_of.insert(child_p, node.paddr);
+                                parents_of.entry(child_p).or_default().push(node.paddr);
                             }
                             Err(_) => bad_nodes.push(node.paddr),
                         }
@@ -320,25 +322,22 @@ impl OmapIndex {
         for &(paddr, _) in &errors {
             bad_nodes.push(paddr);
         }
-        for p in bad_nodes {
-            let mut cur = p;
-            while visited_nodes.remove(&cur) {
-                match parent_of.get(&cur) {
-                    Some(&parent) => cur = parent,
-                    None => break,
-                }
+        // A damaged node and every ancestor of it (through every parent that lists it) is
+        // never clean. A node listed twice (shared subtree, self- or back-reference) is
+        // reported as damaged by the walk, so its listers and their ancestors are tainted
+        // as well, and no clean node can reach a cycle or a shared subtree.
+        let mut tainted: HashSet<u64> = HashSet::new();
+        let mut work: Vec<u64> = bad_nodes;
+        while let Some(cur) = work.pop() {
+            if !tainted.insert(cur) {
+                continue;
             }
-            // If `p` itself was never inserted (e.g. unreadable child), still taint its parent.
-            if let Some(&parent) = parent_of.get(&p) {
-                let mut cur = parent;
-                while visited_nodes.remove(&cur) {
-                    match parent_of.get(&cur) {
-                        Some(&up) => cur = up,
-                        None => break,
-                    }
-                }
+            visited_nodes.remove(&cur);
+            if let Some(parents) = parents_of.get(&cur) {
+                work.extend(parents.iter().copied().filter(|p| !tainted.contains(p)));
             }
         }
+        drop(parents_of);
 
         for list in versions.values_mut() {
             list.sort_unstable_by_key(|(m, _)| m.xid);
@@ -400,17 +399,19 @@ impl OmapIndex {
     }
 
     /// Marks every live OMAP leaf `paddr` under physical node `paddr` as preserved.
-    fn mark_leaves_under(&self, paddr: u64, out: &mut HashSet<u64>) {
-        if self.leaf_oids.contains_key(&paddr) {
-            out.insert(paddr);
-            return;
-        }
+    ///
+    /// `visited` is shared across calls of one diff: each live node is expanded at most
+    /// once, so cycles terminate and shared subtrees (DAGs) cost linear time.
+    fn mark_leaves_under(&self, paddr: u64, out: &mut HashSet<u64>, visited: &mut HashSet<u64>) {
         let mut stack = vec![paddr];
         while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
             if self.leaf_oids.contains_key(&cur) {
                 out.insert(cur);
             } else if let Some(children) = self.internal_children.get(&cur) {
-                stack.extend_from_slice(children);
+                stack.extend(children.iter().copied().filter(|c| !visited.contains(c)));
             }
         }
     }
@@ -434,6 +435,7 @@ impl OmapIndex {
         let mut preserved_live_leaves: HashSet<u64> = HashSet::new();
         let mut overlay_best: HashMap<u64, OmapMapping> = HashMap::new();
         let mut new_oids_seen: Vec<u64> = Vec::new();
+        let mut marked: HashSet<u64> = HashSet::new();
 
         if old_omap.tree.root().paddr == self.tree_root_paddr
             && self.clean_nodes.contains(&self.tree_root_paddr)
@@ -444,7 +446,7 @@ impl OmapIndex {
             let _ = old_omap.tree.walk_physical_fast(
                 |paddr| {
                     if self.clean_nodes.contains(&paddr) {
-                        self.mark_leaves_under(paddr, &mut preserved_live_leaves);
+                        self.mark_leaves_under(paddr, &mut preserved_live_leaves, &mut marked);
                         true
                     } else {
                         false
@@ -504,5 +506,287 @@ impl OmapIndex {
         }
 
         Ok(diff)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic
+)]
+mod tests {
+    use super::*;
+    use crate::checksum::set_block_checksum;
+    use crate::io::MemoryBlockDevice;
+    use crate::types::{
+        BTNODE_FIXED_KV_SIZE, BTNODE_LEAF, BTNODE_ROOT, BTOFF_INVALID, BTREE_INFO_SIZE,
+        BTREE_NODE_HEADER_SIZE,
+    };
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const BS: usize = 4096;
+
+    fn put_u16(b: &mut [u8], off: usize, v: u16) {
+        b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put_u32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put_u64(b: &mut [u8], off: usize, v: u64) {
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A physical object-map B-tree node. Leaves map `(oid, xid)` to `paddr`; index
+    /// nodes list child node addresses (keys are synthetic).
+    fn node(paddr: u64, is_root: bool, level: u16, targets: &[u64]) -> Vec<u8> {
+        let mut b = vec![0u8; BS];
+        let otype = if is_root {
+            obj_type::BTREE
+        } else {
+            obj_type::BTREE_NODE
+        } | obj_type::OBJ_PHYSICAL;
+        put_u64(&mut b, 8, paddr);
+        put_u64(&mut b, 16, 1);
+        put_u32(&mut b, 24, otype);
+        put_u32(&mut b, 28, obj_type::OMAP);
+        let flags = BTNODE_FIXED_KV_SIZE
+            | if level == 0 { BTNODE_LEAF } else { 0 }
+            | if is_root { BTNODE_ROOT } else { 0 };
+        let toc_len = targets.len().max(1) * 4;
+        let key_area = BTREE_NODE_HEADER_SIZE + toc_len;
+        let val_end = BS - if is_root { BTREE_INFO_SIZE } else { 0 };
+        for (i, &target) in targets.iter().enumerate() {
+            put_u64(&mut b, key_area + i * 16, 100 + i as u64);
+            put_u64(&mut b, key_area + i * 16 + 8, 1);
+            let voff = (i + 1) * 16;
+            if level == 0 {
+                put_u32(&mut b, val_end - voff, 0);
+                put_u32(&mut b, val_end - voff + 4, BS as u32);
+                put_u64(&mut b, val_end - voff + 8, target);
+            } else {
+                put_u64(&mut b, val_end - voff, target);
+            }
+            let t = BTREE_NODE_HEADER_SIZE + i * 4;
+            put_u16(&mut b, t, (i * 16) as u16);
+            put_u16(&mut b, t + 2, voff as u16);
+        }
+        let used = targets.len() * 16;
+        put_u16(&mut b, 32, flags);
+        put_u16(&mut b, 34, level);
+        put_u32(&mut b, 36, targets.len() as u32);
+        put_u16(&mut b, 42, toc_len as u16);
+        put_u16(&mut b, 44, used as u16);
+        put_u16(&mut b, 46, (val_end - used - (key_area + used)) as u16);
+        put_u16(&mut b, 48, BTOFF_INVALID);
+        put_u16(&mut b, 52, BTOFF_INVALID);
+        if is_root {
+            put_u32(&mut b, val_end, 1);
+            put_u32(&mut b, val_end + 4, BS as u32);
+            put_u32(&mut b, val_end + 8, 16);
+            put_u32(&mut b, val_end + 12, 16);
+            put_u64(&mut b, val_end + 24, targets.len() as u64);
+            put_u64(&mut b, val_end + 32, 1);
+        }
+        set_block_checksum(&mut b);
+        b
+    }
+
+    fn omap_phys(paddr: u64, tree: u64) -> Vec<u8> {
+        let mut b = vec![0u8; BS];
+        put_u64(&mut b, 8, paddr);
+        put_u64(&mut b, 16, 1);
+        put_u32(&mut b, 24, obj_type::OMAP | obj_type::OBJ_PHYSICAL);
+        put_u32(&mut b, 40, obj_type::BTREE | obj_type::OBJ_PHYSICAL);
+        put_u64(&mut b, 48, tree);
+        set_block_checksum(&mut b);
+        b
+    }
+
+    struct Image(Vec<u8>);
+
+    impl Image {
+        fn new(blocks: usize) -> Self {
+            Self(vec![0u8; blocks * BS])
+        }
+        fn put(&mut self, paddr: u64, data: &[u8]) {
+            let off = paddr as usize * BS;
+            self.0[off..off + BS].copy_from_slice(data);
+        }
+        fn device(self) -> Arc<dyn BlockDevice> {
+            Arc::new(MemoryBlockDevice::with_block_size(self.0, BS as u32))
+        }
+    }
+
+    /// Runs `f` on its own thread, failing (instead of hanging) if it takes over `limit`.
+    fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(limit)
+            .expect("object-map diff did not finish (hang or runaway work)")
+    }
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    /// A live object map whose level-1 node `U` lists itself as a child, diffed against
+    /// an older checkpoint whose object map shares the live root: the diff used to treat
+    /// the root as clean and expand `U` forever (unbounded stack growth, then OOM).
+    #[test]
+    fn cyclic_node_shared_across_checkpoints_terminates() {
+        const LEAF: u64 = 10;
+        const U: u64 = 11;
+        const ROOT: u64 = 12;
+        const LIVE: u64 = 13;
+        const OLD_ROOT: u64 = 20;
+        const OLD: u64 = 21;
+        let mut img = Image::new(32);
+        img.put(LEAF, &node(LEAF, false, 0, &[500]));
+        img.put(U, &node(U, false, 1, &[LEAF, U]));
+        img.put(ROOT, &node(ROOT, true, 2, &[U]));
+        img.put(LIVE, &omap_phys(LIVE, ROOT));
+        img.put(OLD_ROOT, &node(OLD_ROOT, true, 3, &[ROOT]));
+        img.put(OLD, &omap_phys(OLD, OLD_ROOT));
+        let dev = img.device();
+
+        let (clean, changed) = within(LIMIT, move || {
+            let live = Omap::open(Arc::clone(&dev), BS as u32, LIVE, true).unwrap();
+            let (index, errors) = live.build_index(10).unwrap();
+            assert!(!errors.is_empty(), "the self-reference must be reported");
+            let old = Omap::open(dev, BS as u32, OLD, true).unwrap();
+            let diff = index.diff_against(&old, 5).unwrap();
+            (index.clean_nodes.clone(), diff.changed_oids)
+        });
+        assert!(
+            !clean.contains(&U),
+            "a self-referencing node is never clean"
+        );
+        assert!(!clean.contains(&ROOT), "nor is any ancestor of it");
+        assert!(clean.contains(&LEAF));
+        // The leaf is re-read through the old tree, so its mapping is unchanged.
+        assert!(!changed.contains(&100), "{changed:?}");
+    }
+
+    /// A node that lists one of its own ancestors (a back-pointer two levels up).
+    #[test]
+    fn back_pointer_to_ancestor_taints_the_whole_chain() {
+        const LEAF: u64 = 10;
+        const V: u64 = 11;
+        const W: u64 = 12;
+        const ROOT: u64 = 13;
+        const LIVE: u64 = 14;
+        const OLD_ROOT: u64 = 20;
+        const OLD: u64 = 21;
+        let mut img = Image::new(32);
+        img.put(LEAF, &node(LEAF, false, 0, &[500]));
+        img.put(V, &node(V, false, 1, &[LEAF, W]));
+        img.put(W, &node(W, false, 2, &[V]));
+        img.put(ROOT, &node(ROOT, true, 3, &[W]));
+        img.put(LIVE, &omap_phys(LIVE, ROOT));
+        img.put(OLD_ROOT, &node(OLD_ROOT, true, 4, &[ROOT]));
+        img.put(OLD, &omap_phys(OLD, OLD_ROOT));
+        let dev = img.device();
+
+        let clean = within(LIMIT, move || {
+            let live = Omap::open(Arc::clone(&dev), BS as u32, LIVE, true).unwrap();
+            let (index, _) = live.build_index(10).unwrap();
+            let old = Omap::open(dev, BS as u32, OLD, true).unwrap();
+            index.diff_against(&old, 5).unwrap();
+            index.clean_nodes
+        });
+        for p in [V, W, ROOT] {
+            assert!(!clean.contains(&p), "node {p} must not be clean");
+        }
+    }
+
+    /// Every level of the live object map is two nodes that both list both nodes of the
+    /// level below (2^depth root-to-leaf paths over 2*depth nodes). Building the index
+    /// and diffing an older checkpoint that shares a subtree must stay linear.
+    #[test]
+    fn diamond_shared_subtrees_diff_in_linear_time() {
+        const DEPTH: u64 = 28;
+        let mut img = Image::new(128);
+        let a = |level: u64| 10 + 2 * level;
+        let b = |level: u64| 11 + 2 * level;
+        img.put(a(0), &node(a(0), false, 0, &[500]));
+        img.put(b(0), &node(b(0), false, 0, &[501]));
+        for level in 1..=DEPTH {
+            let kids = [a(level - 1), b(level - 1)];
+            img.put(a(level), &node(a(level), false, level as u16, &kids));
+            img.put(b(level), &node(b(level), false, level as u16, &kids));
+        }
+        let root = a(DEPTH + 1);
+        let live = root + 1;
+        let old_root = root + 2;
+        let old = root + 3;
+        img.put(
+            root,
+            &node(root, true, DEPTH as u16 + 1, &[a(DEPTH), b(DEPTH)]),
+        );
+        img.put(live, &omap_phys(live, root));
+        // The old checkpoint shares only `A_top`, which has a single parent: keeping just
+        // the last parent of each shared node used to leave it clean, and expanding it
+        // walked all 2^DEPTH paths.
+        img.put(
+            old_root,
+            &node(old_root, true, DEPTH as u16 + 1, &[a(DEPTH)]),
+        );
+        img.put(old, &omap_phys(old, old_root));
+        let dev = img.device();
+
+        let clean = within(LIMIT, move || {
+            let live = Omap::open(Arc::clone(&dev), BS as u32, live, true).unwrap();
+            let (index, _) = live.build_index(10).unwrap();
+            let old = Omap::open(dev, BS as u32, old, true).unwrap();
+            index.diff_against(&old, 5).unwrap();
+            index.clean_nodes
+        });
+        // Every shared node (and so every ancestor) is reported and tainted.
+        assert!(!clean.contains(&root));
+        assert!(!clean.contains(&a(DEPTH)) && !clean.contains(&b(DEPTH)));
+        for level in 0..DEPTH {
+            assert!(!clean.contains(&a(level)) && !clean.contains(&b(level)));
+        }
+    }
+
+    /// `mark_leaves_under` on a clean-looking DAG and cycle expands each node once.
+    #[test]
+    fn mark_leaves_under_visits_each_node_once() {
+        const DEPTH: u64 = 64;
+        let mut internal_children: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut leaf_oids: HashMap<u64, Vec<u64>> = HashMap::new();
+        leaf_oids.insert(0, vec![1]);
+        leaf_oids.insert(1, vec![2]);
+        for level in 1..=DEPTH {
+            let kids = vec![2 * (level - 1), 2 * (level - 1) + 1];
+            internal_children.insert(2 * level, kids.clone());
+            // The second node of each level also points back at the top.
+            let mut kids = kids;
+            kids.push(2 * DEPTH);
+            internal_children.insert(2 * level + 1, kids);
+        }
+        let index = OmapIndex {
+            live_xid: 1,
+            tree_root_paddr: 2 * DEPTH,
+            active: HashMap::new(),
+            versions: HashMap::new(),
+            all_oids: HashSet::new(),
+            active_by_xid: Vec::new(),
+            internal_children,
+            leaf_oids,
+            clean_nodes: HashSet::new(),
+        };
+        let out = within(LIMIT, move || {
+            let mut out = HashSet::new();
+            let mut visited = HashSet::new();
+            index.mark_leaves_under(2 * DEPTH, &mut out, &mut visited);
+            index.mark_leaves_under(2 * DEPTH + 1, &mut out, &mut visited);
+            assert!(visited.len() <= 2 * DEPTH as usize + 2);
+            out
+        });
+        assert_eq!(out, HashSet::from([0, 1]));
     }
 }
