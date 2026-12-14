@@ -38,6 +38,9 @@ const JHDR_CKSUM_SIZE: usize = 44;
 const BLHDR_CKSUM_SIZE: usize = 32;
 /// Largest journaled block accepted.
 const MAX_JOURNAL_BLOCK: u32 = 8 << 20;
+/// Bytes of the sequential scan window of [`Journal::mine`]: at least twice the
+/// largest accepted `blhdr_size` (1 MiB), so a candidate header never forces a re-read.
+const MINE_WINDOW: u64 = 2 << 20;
 
 /// xnu's journal checksum.
 pub fn calc_checksum(b: &[u8]) -> u32 {
@@ -309,11 +312,19 @@ impl Journal {
         })
     }
 
-    /// Parses the block list header whose first bytes are `quick` at `pos`.
-    fn parse_block_list(&self, dev: &dyn BlockDevice, pos: u64, quick: &[u8]) -> Option<BlockList> {
+    /// Parses the block list header at journal offset `pos`.
+    ///
+    /// `avail` holds the journal bytes from `pos` up to the end of the current scan
+    /// window (at least the 32 checksummed header bytes, and the whole `blhdr_size`
+    /// unless the header wraps past the end of the buffer); `head` holds the first
+    /// bytes of the buffer after the journal header, for headers that wrap. Nothing is
+    /// read from the device here: a run of candidate slots with bad checksums costs no
+    /// I/O beyond the sequential window.
+    fn parse_block_list(&self, pos: u64, avail: &[u8], head: &[u8]) -> Option<BlockList> {
         let h = &self.header;
         let blhdr = h.blhdr_size as usize;
         let max_expected = u16::try_from(blhdr / 16 - 1).unwrap_or(u16::MAX);
+        let quick = avail.get(..BLHDR_CKSUM_SIZE)?;
         let max_blocks = self.r16(quick, 0)?;
         let num_blocks = self.r16(quick, 2)?;
         let bytes_used = u64::from(self.r32(quick, 4)?);
@@ -327,25 +338,44 @@ impl Journal {
         {
             return None;
         }
-        let mut full = vec![0u8; blhdr];
-        self.read_circular(dev, pos, &mut full).ok()?;
+        // The checksum covers only the first 32 bytes: verify it before touching the
+        // (up to 1 MiB) block list.
         let checksummed = flags & BLHDR_CHECK_CHECKSUMS != 0;
         if checksummed {
-            let stored = self.r32(&full, 8)?;
-            let mut c = full.get(..BLHDR_CKSUM_SIZE)?.to_vec();
+            let stored = self.r32(quick, 8)?;
+            let mut c = [0u8; BLHDR_CKSUM_SIZE];
+            c.copy_from_slice(quick);
             c.get_mut(8..12)?.fill(0);
             if calc_checksum(&c) != stored {
                 return None;
             }
         }
-        let raw_seq = self.r32(&full, 16 + 12)?;
+        // Only the used entries are needed, not the whole `blhdr_size`.
+        let need = 16 + 16 * usize::from(num_blocks);
+        let wrapped;
+        let full: &[u8] = match avail.get(..need) {
+            Some(f) => f,
+            None => {
+                // The header wraps past the end of the buffer.
+                let tail = usize::try_from(h.size.checked_sub(pos)?).ok()?;
+                if tail >= need || avail.len() < tail {
+                    return None;
+                }
+                let mut v = Vec::with_capacity(need);
+                v.extend_from_slice(avail.get(..tail)?);
+                v.extend_from_slice(head.get(..need - tail)?);
+                wrapped = v;
+                &wrapped
+            }
+        };
+        let raw_seq = self.r32(full, 16 + 12)?;
         let js = u64::from(h.jhdr_size);
         let mut data = pos + u64::from(h.blhdr_size);
         let mut sum = u64::from(h.blhdr_size);
-        let mut blocks = Vec::with_capacity(usize::from(num_blocks));
+        let mut blocks = Vec::new();
         for i in 1..usize::from(num_blocks) {
-            let bnum = self.r64(&full, 16 + 16 * i)?;
-            let bsize = self.r32(&full, 16 + 16 * i + 8)?;
+            let bnum = self.r64(full, 16 + 16 * i)?;
+            let bsize = self.r32(full, 16 + 16 * i + 8)?;
             if bsize == 0 || bsize > MAX_JOURNAL_BLOCK || bsize % 512 != 0 {
                 return None;
             }
@@ -380,6 +410,12 @@ impl Journal {
     }
 
     /// Sweeps the whole buffer for block list headers and groups them.
+    ///
+    /// The buffer is read sequentially through a [`MINE_WINDOW`]-byte window that is
+    /// refilled only once a candidate's `blhdr_size` bytes no longer fit in it; as the
+    /// window is at least twice the largest `blhdr_size`, every refill advances at
+    /// least half a window, so the sweep reads at most about twice the buffer however
+    /// many candidate headers it holds.
     fn mine(
         &mut self,
         dev: &dyn BlockDevice,
@@ -387,19 +423,30 @@ impl Journal {
     ) -> Result<(), BibFsError> {
         let h = self.header;
         let js = u64::from(h.jhdr_size);
+        let blhdr = u64::from(h.blhdr_size);
         let mut lists = Vec::new();
+        // The start of the data area, for block list headers that wrap around.
+        let mut head = vec![0u8; usize::try_from(blhdr.min(h.size - js)).unwrap_or(0)];
+        if self.read_circular(dev, js, &mut head).is_err() {
+            head.clear();
+        }
         let mut window: Vec<u8> = Vec::new();
         let mut window_start = 0u64;
         let mut pos = js;
         let mut steps = 0u64;
         while pos + 16 <= h.size {
             steps += 1;
-            if steps.is_multiple_of(4096) && cancelled() {
+            if steps.is_multiple_of(256) && cancelled() {
                 return Err(BibFsError::Cancelled);
             }
-            if pos < window_start || pos + 16 > window_start + window.len() as u64 {
-                let n = (h.size - pos).min(1 << 20);
-                window = vec![0u8; usize::try_from(n).unwrap_or(0)];
+            let want_end = (pos + blhdr).min(h.size);
+            if pos < window_start || want_end > window_start + window.len() as u64 {
+                if cancelled() {
+                    return Err(BibFsError::Cancelled);
+                }
+                let n = (h.size - pos).min(MINE_WINDOW);
+                window.clear();
+                window.resize(usize::try_from(n).unwrap_or(0), 0);
                 if dev
                     .read_exact_at(self.dev_offset.saturating_add(pos), &mut window)
                     .is_err()
@@ -414,8 +461,8 @@ impl Journal {
                 window_start = pos;
             }
             let rel = usize::try_from(pos - window_start).unwrap_or(usize::MAX);
-            let quick = window.get(rel..rel + 16).unwrap_or_default();
-            match self.parse_block_list(dev, pos, quick) {
+            let avail = window.get(rel..).unwrap_or_default();
+            match self.parse_block_list(pos, avail, &head) {
                 Some(bl) => {
                     let next = pos + bl.bytes_used.div_ceil(js) * js;
                     lists.push(bl);

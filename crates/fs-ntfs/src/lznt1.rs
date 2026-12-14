@@ -214,6 +214,10 @@ fn read_cu(
     .map_err(|_| corrupt("compression unit too large"))?;
     let mut raw = Vec::new();
     let mut allocated = 0u64;
+    // Clusters of the unit an explicit sparse run covers. A VCN no run maps at all
+    // (e.g. a lost attribute-list extent) is not sparse: treating it as such would feed
+    // a raw unit missing a run to the decompressor and return shifted data plus zeros.
+    let mut sparse = 0u64;
     // Runs are sorted by VCN: skip straight to the first one ending after `vcn`
     // instead of rescanning from the start for every compression unit.
     let first = runs.partition_point(|r| r.end_vcn() <= vcn);
@@ -227,6 +231,7 @@ fn read_cu(
             continue;
         }
         let Some(lcn) = r.lcn else {
+            sparse = sparse.saturating_add(stop - start);
             continue;
         };
         let n = (stop - start).min(clusters.saturating_sub(allocated));
@@ -250,6 +255,12 @@ fn read_cu(
             dev.read_exact_at(phys, dst)?;
         }
         allocated += n;
+    }
+    if allocated.saturating_add(sparse) < clusters {
+        return Err(corrupt(format!(
+            "compression unit at VCN {vcn}: {} of {clusters} clusters unmapped",
+            clusters - allocated.saturating_add(sparse)
+        )));
     }
     if allocated == 0 {
         Ok(vec![0u8; cu_bytes])
@@ -411,5 +422,93 @@ mod tests {
         assert_eq!(&out[..4096], &[5u8; 4096][..]);
         assert_eq!(&out[4096..4196], &[9u8; 100][..]);
         assert!(out[4196..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn missing_runs_are_corrupt_not_sparse() {
+        // 512-byte clusters, 16-cluster (8 KiB) units. Unit 0 is LZNT1-compressed into
+        // one cluster followed by an explicit 15-cluster sparse run; unit 1 is stored
+        // raw (fully allocated).
+        let cs = 512u32;
+        let mut img = vec![0u8; 64 * 512];
+        // Two compressed 4 KiB chunks of 'z' (a literal, then a back-reference) fit in
+        // one cluster.
+        let mut c = Vec::new();
+        for _ in 0..2 {
+            // flags: literal, then a 4095-byte back-reference (offset 1).
+            let token: u16 = 4095 - 3; // offset 1 (bits 0 at pos 1), max length 4095
+            let mut payload = vec![0b0000_0010u8, b'z'];
+            payload.extend_from_slice(&token.to_le_bytes());
+            let header: u16 = 0xB000 | (payload.len() as u16 - 1);
+            c.extend_from_slice(&header.to_le_bytes());
+            c.extend_from_slice(&payload);
+        }
+        assert_eq!(decompress(&c, 8192).unwrap(), vec![b'z'; 8192]);
+        img[..c.len()].copy_from_slice(&c);
+        img[512..512 + 8192].fill(b'r'); // raw unit 1 at LCN 1..17
+        let dev = bib_io::MemoryBlockDevice::new(img);
+        let size = 2 * 8192;
+        let good = vec![
+            DataRun {
+                vcn: 0,
+                clusters: 1,
+                lcn: Some(0),
+            },
+            DataRun {
+                vcn: 1,
+                clusters: 15,
+                lcn: None,
+            },
+            DataRun {
+                vcn: 16,
+                clusters: 16,
+                lcn: Some(1),
+            },
+        ];
+        let mut buf = vec![0u8; size as usize];
+        read_compressed(&dev, &good, cs, 4, size, size, 0, &mut buf).unwrap();
+        assert!(buf[..8192].iter().all(|&b| b == b'z'));
+        assert!(buf[8192..].iter().all(|&b| b == b'r'));
+
+        // The compressed unit's sparse run is missing (a lost attribute-list extent):
+        // the gap must not pass for sparse.
+        let gap = vec![good[0], good[2]];
+        assert!(matches!(
+            read_compressed(&dev, &gap, cs, 4, size, size, 0, &mut buf[..8192]),
+            Err(bib_fs::BibFsError::Corrupt(_))
+        ));
+        // A raw unit missing its second half must not be fed to the decompressor
+        // (it used to come back as shifted plaintext and zeros, without an error).
+        let half = vec![
+            good[0],
+            good[1],
+            DataRun {
+                vcn: 16,
+                clusters: 8,
+                lcn: Some(1),
+            },
+        ];
+        assert!(matches!(
+            read_compressed(&dev, &half, cs, 4, size, size, 8192, &mut buf[8192..]),
+            Err(bib_fs::BibFsError::Corrupt(_))
+        ));
+        // A unit with no runs at all is missing, not a hole; an explicit sparse unit
+        // still reads as zeros.
+        assert!(matches!(
+            read_compressed(&dev, &good[..2], cs, 4, size, size, 8192, &mut buf[8192..]),
+            Err(bib_fs::BibFsError::Corrupt(_))
+        ));
+        let hole = vec![
+            good[0],
+            good[1],
+            DataRun {
+                vcn: 16,
+                clusters: 16,
+                lcn: None,
+            },
+        ];
+        buf.fill(0xFF);
+        read_compressed(&dev, &hole, cs, 4, size, size, 0, &mut buf).unwrap();
+        assert!(buf[8192..].iter().all(|&b| b == 0));
     }
 }

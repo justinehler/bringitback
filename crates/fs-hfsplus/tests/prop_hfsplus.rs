@@ -1977,3 +1977,72 @@ fn bogus_decmpfs_sizes_fail_fast() {
     // A checksum helper sanity check keeps the builder's journal in step with xnu's.
     assert_ne!(checksum(b"abc"), checksum(b"abd"));
 }
+
+#[test]
+fn journal_candidate_headers_do_not_amplify_reads() {
+    // A journal buffer packed with 512-byte slots that pass every quick block list
+    // header check (max_blocks, flags, bytes_used) but carry a wrong checksum, with a
+    // 1 MiB `blhdr_size`. Each slot used to cost a full 1 MiB read (~2048x the
+    // buffer); the sweep must stay linear in the journal size.
+    const MIB: u64 = 1 << 20;
+    const TOTAL: u32 = 2048; // 8 MiB volume
+    let mut v = Vol::new(TOTAL, "Amp");
+    v.journal = true;
+    let mut img = v.finish();
+    let jib =
+        u32::from_be_bytes(img[1024 + 12..1024 + 16].try_into().unwrap()) as usize * BS as usize;
+    let joff = 4 * MIB as usize;
+    let jsize = 3 * MIB;
+    img[jib + 36..jib + 44].copy_from_slice(&(joff as u64).to_be_bytes());
+    img[jib + 44..jib + 52].copy_from_slice(&jsize.to_be_bytes());
+    let mut hdr = [0u8; 512];
+    hdr[0..4].copy_from_slice(&0x4A4E_4C78u32.to_be_bytes());
+    hdr[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    hdr[8..16].copy_from_slice(&512u64.to_be_bytes());
+    hdr[16..24].copy_from_slice(&512u64.to_be_bytes());
+    hdr[24..32].copy_from_slice(&jsize.to_be_bytes());
+    hdr[32..36].copy_from_slice(&(MIB as u32).to_be_bytes());
+    hdr[40..44].copy_from_slice(&512u32.to_be_bytes());
+    let ck = checksum(&hdr[..44]);
+    hdr[36..40].copy_from_slice(&ck.to_be_bytes());
+    img[joff..joff + 512].copy_from_slice(&hdr);
+    let mut slots = 0u64;
+    for slot in (joff + 512..joff + jsize as usize).step_by(512) {
+        let s = &mut img[slot..slot + 512];
+        s.fill(0);
+        s[0..2].copy_from_slice(&0xFFFFu16.to_be_bytes()); // MiB / 16 - 1
+        s[2..4].copy_from_slice(&0xFFFEu16.to_be_bytes()); // claims a full list
+        s[4..8].copy_from_slice(&(MIB as u32).to_be_bytes());
+        s[12..16].copy_from_slice(&1u32.to_be_bytes()); // BLHDR_CHECK_CHECKSUMS
+        let good = checksum(&s[..32]);
+        s[8..12].copy_from_slice(&(good ^ 0x5A5A_5A5A).to_be_bytes());
+        slots += 1;
+    }
+    assert!(slots > 6000, "{slots} candidate slots");
+    let dev = Arc::new(CountingBlockDevice::new(img, u64::MAX));
+    let dyn_dev: Arc<dyn BlockDevice> = dev.clone();
+    let vol = fs_hfsplus::HfsVolume::open(Arc::clone(&dyn_dev)).expect("volume opens");
+    let before = dev.bytes_read();
+    let started = std::time::Instant::now();
+    let j = fs_hfsplus::journal::Journal::open(&vol, &|| false)
+        .expect("journal mines")
+        .expect("journaled");
+    let read = dev.bytes_read() - before;
+    assert!(j.transactions.is_empty(), "no candidate verifies");
+    assert!(
+        read <= 4 * jsize,
+        "journal sweep read {read} bytes for a {jsize}-byte journal"
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    // Cancellation is honoured promptly, not only after thousands of slots.
+    let calls = std::cell::Cell::new(0u32);
+    let cancel = || {
+        calls.set(calls.get() + 1);
+        calls.get() > 1
+    };
+    assert!(matches!(
+        fs_hfsplus::journal::Journal::open(&vol, &cancel),
+        Err(bib_fs::BibFsError::Cancelled)
+    ));
+}

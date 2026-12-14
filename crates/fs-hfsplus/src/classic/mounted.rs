@@ -53,6 +53,11 @@ pub const CLASSIC_KIND: FilesystemKind = FilesystemKind::Hfs;
 
 /// Longest parent chain followed.
 const MAX_CHAIN: usize = 4096;
+/// Deepest live folder placed under its real parent; deeper ones hang from
+/// `/$Orphans` (the same depth limit recovered folders get).
+const MAX_DEPTH: usize = 256;
+/// Longest folder path built before re-rooting under `/$Orphans`.
+const MAX_PATH_BYTES: usize = 4096;
 /// Most lost volume headers reported.
 const MAX_LOST_HEADERS: usize = 64;
 
@@ -335,8 +340,8 @@ impl LiveIndex {
 /// Paths of live folders.
 #[derive(Debug, Default)]
 struct LivePaths {
-    /// CNID → (path, id of the entry it hangs from).
-    memo: HashMap<u32, (String, u64)>,
+    /// CNID → (path, id of the entry it hangs from, depth below `/`).
+    memo: HashMap<u32, (String, u64, usize)>,
     /// CNID → the name it is emitted under (`name~id` on a collision).
     names: HashMap<u32, String>,
     live: LiveNames,
@@ -345,43 +350,55 @@ struct LivePaths {
 
 impl LivePaths {
     /// `(path, parent id)` of live folder `cnid` (`None` if unknown or the root).
+    ///
+    /// A folder deeper than [`MAX_DEPTH`] or whose path would exceed
+    /// [`MAX_PATH_BYTES`] is re-rooted under `/$Orphans` (as recovered folders are),
+    /// so a crafted chain of nested folders cannot grow path strings, and the memory
+    /// they hold, quadratically.
     fn place(&mut self, ix: &LiveIndex, cnid: u32) -> Option<(String, u64)> {
         if cnid == CNID_ROOT || !ix.folders.contains_key(&cnid) {
             return None;
         }
         if let Some(p) = self.memo.get(&cnid) {
-            return Some(p.clone());
+            return Some((p.0.clone(), p.1));
         }
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         let mut cur = cnid;
-        let (mut base, mut base_id) = loop {
+        let (mut base, mut base_id, mut base_depth) = loop {
             if cur == CNID_ROOT {
-                break ("/".to_string(), u64::from(CNID_ROOT));
+                break ("/".to_string(), u64::from(CNID_ROOT), 0);
             }
             if let Some(p) = self.memo.get(&cur) {
-                break (p.0.clone(), u64::from(cur));
+                break (p.0.clone(), u64::from(cur), p.2);
             }
             let Some(f) = ix.folders.get(&cur) else {
                 self.orphan_used = true;
-                break (ORPHAN_DIR.to_string(), ORPHAN_ID);
+                break (ORPHAN_DIR.to_string(), ORPHAN_ID, 1);
             };
             if !seen.insert(cur) || chain.len() > MAX_CHAIN {
                 self.orphan_used = true;
-                break (ORPHAN_DIR.to_string(), ORPHAN_ID);
+                break (ORPHAN_DIR.to_string(), ORPHAN_ID, 1);
             }
             chain.push(cur);
             cur = f.parent;
         };
         for c in chain.into_iter().rev() {
             let Some(f) = ix.folders.get(&c) else { break };
+            if base_depth >= MAX_DEPTH || base.len() + 1 + f.name.len() > MAX_PATH_BYTES {
+                self.orphan_used = true;
+                base = ORPHAN_DIR.to_string();
+                base_id = ORPHAN_ID;
+                base_depth = 1;
+            }
             let (name, path) = self.live.claim(&base, &f.name, u64::from(c));
             self.names.insert(c, name);
-            self.memo.insert(c, (path.clone(), base_id));
+            self.memo.insert(c, (path.clone(), base_id, base_depth + 1));
             base = path;
             base_id = u64::from(c);
+            base_depth += 1;
         }
-        self.memo.get(&cnid).cloned()
+        self.memo.get(&cnid).map(|p| (p.0.clone(), p.1))
     }
 
     /// Path of live folder `cnid` (the root is `/`).
@@ -839,7 +856,7 @@ impl DelPlacer<'_> {
         if p == CNID_ROOT {
             return ("/".into(), u64::from(CNID_ROOT));
         }
-        if depth > 256 {
+        if depth > MAX_DEPTH {
             self.orphan = true;
             return (ORPHAN_DIR.into(), ORPHAN_ID);
         }
@@ -1520,5 +1537,66 @@ mod tests {
         b[0..2].copy_from_slice(&SIG_HFS.to_be_bytes());
         assert!(lost_header(4096, &b).is_none());
         assert!(lost_header(512, &b).is_none());
+    }
+
+    /// A chain of `n` nested live folders (CNIDs 16.., the first under the root).
+    fn chain(n: u32, name: &str) -> LiveIndex {
+        let mut ix = LiveIndex::default();
+        for i in 0..n {
+            let c = 16 + i;
+            ix.folders.insert(
+                c,
+                LiveFolder {
+                    parent: if i == 0 { CNID_ROOT } else { c - 1 },
+                    name: name.to_string(),
+                    rec: ClassicFolder {
+                        folder_id: c,
+                        ..ClassicFolder::default()
+                    },
+                    synthesized: false,
+                },
+            );
+        }
+        ix
+    }
+
+    #[test]
+    fn deep_live_chain_paths_stay_bounded() {
+        // Short names: the depth limit re-roots under /$Orphans.
+        let ix = chain(300, "d");
+        let mut paths = LivePaths::default();
+        for i in 0..300u32 {
+            let (p, pid) = paths.place(&ix, 16 + i).unwrap();
+            let depth = p.matches('/').count();
+            assert!(depth <= MAX_DEPTH + 1, "{depth}");
+            if i < MAX_DEPTH as u32 {
+                assert!(!p.starts_with(ORPHAN_DIR), "{i}: {p}");
+                assert_eq!(depth, i as usize + 1);
+            }
+            if i == MAX_DEPTH as u32 {
+                assert_eq!(p, format!("{ORPHAN_DIR}/d"));
+                assert_eq!(pid, ORPHAN_ID);
+            }
+        }
+        assert!(paths.orphan_used);
+
+        // Long names, placed deepest first (a chain longer than MAX_CHAIN): every path
+        // stays under MAX_PATH_BYTES, so the memo grows linearly, not quadratically.
+        let n = 6000u32;
+        let name = "x".repeat(31);
+        let ix = chain(n, &name);
+        let mut paths = LivePaths::default();
+        let started = std::time::Instant::now();
+        let mut total = 0usize;
+        for c in (16..16 + n).rev().chain(16..16 + n) {
+            let (p, _) = paths.place(&ix, c).unwrap();
+            assert!(p.len() <= MAX_PATH_BYTES, "{} bytes", p.len());
+        }
+        for (p, _, d) in paths.memo.values() {
+            assert!(p.len() <= MAX_PATH_BYTES && *d <= MAX_DEPTH);
+            total += p.len();
+        }
+        assert!(total <= n as usize * MAX_PATH_BYTES);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 }
