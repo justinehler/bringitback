@@ -305,6 +305,16 @@ impl BTree {
         }
         let header = HeaderRec::parse(rec).ok_or_else(|| corrupt("B-tree header record"))?;
         header.validate().map_err(corrupt)?;
+        // Nothing past the last mapped byte of the file can hold a node: a fork size
+        // (and header node count) claiming far more than the extents map does not make
+        // node sweeps walk billions of empty slots.
+        let mapped_end = extents
+            .iter()
+            .filter(|e| e.phys_offset.is_some())
+            .map(ExtentRun::logical_end)
+            .max()
+            .unwrap_or(0);
+        let size = size.min(mapped_end);
         Ok(Self {
             dev,
             extents,
@@ -348,6 +358,34 @@ impl BTree {
         u32::try_from(by_size)
             .unwrap_or(u32::MAX)
             .min(self.header.total_nodes)
+    }
+
+    /// First node at or after `n` (below [`node_slots`](Self::node_slots)) that the
+    /// tree file maps to the device or the overlay replaces; `None` past the last one.
+    /// Nodes in holes of the file read as zeros and hold nothing.
+    pub fn next_mapped_node(&self, n: u32) -> Option<u32> {
+        let slots = self.node_slots();
+        let ns = self.node_size() as u64;
+        if n >= slots || ns == 0 {
+            return None;
+        }
+        let off = u64::from(n) * ns;
+        let mapped = self
+            .extents
+            .iter()
+            .filter(|e| e.phys_offset.is_some() && e.logical_end() > off && e.len > 0)
+            .map(|e| e.logical_offset.max(off) / ns)
+            .min()
+            .and_then(|m| u32::try_from(m).ok());
+        let replaced = self
+            .overlay
+            .as_ref()
+            .and_then(|o| o.keys().copied().filter(|&k| k >= n).min());
+        [mapped, replaced]
+            .into_iter()
+            .flatten()
+            .min()
+            .filter(|&m| m < slots)
     }
 
     /// The device holding the tree.
@@ -483,6 +521,11 @@ impl BTree {
         let mut buf = vec![0u8; per as usize * ns];
         let mut n = range.start;
         while n < end {
+            // Holes in the tree file hold no nodes.
+            match self.next_mapped_node(n) {
+                Some(m) if m < end => n = m,
+                _ => break,
+            }
             let count = per.min(end - n);
             let len = count as usize * ns;
             let chunk = buf.get_mut(..len).unwrap_or_default();

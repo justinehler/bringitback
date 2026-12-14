@@ -37,7 +37,7 @@ use super::{
     ATTR_SOFTWARE_LOCK, ATTR_UNMOUNTED, NODE_SIZE,
 };
 use crate::btree::{BTree, Node, KIND_LEAF};
-use crate::bytes::join;
+use crate::bytes::{join, LiveNames};
 use crate::catalog::{CNID_ROOT, CNID_ROOT_PARENT};
 use crate::fs::{FORK_DATA, FORK_RSRC};
 use crate::recover::{header_signature, looks_like_leaf, read_free_space, NodeHunter};
@@ -337,6 +337,9 @@ impl LiveIndex {
 struct LivePaths {
     /// CNID → (path, id of the entry it hangs from).
     memo: HashMap<u32, (String, u64)>,
+    /// CNID → the name it is emitted under (`name~id` on a collision).
+    names: HashMap<u32, String>,
+    live: LiveNames,
     orphan_used: bool,
 }
 
@@ -372,7 +375,8 @@ impl LivePaths {
         };
         for c in chain.into_iter().rev() {
             let Some(f) = ix.folders.get(&c) else { break };
-            let path = join(&base, &f.name);
+            let (name, path) = self.live.claim(&base, &f.name, u64::from(c));
+            self.names.insert(c, name);
             self.memo.insert(c, (path.clone(), base_id));
             base = path;
             base_id = u64::from(c);
@@ -386,6 +390,14 @@ impl LivePaths {
             return Some("/".into());
         }
         self.place(ix, cnid).map(|p| p.0)
+    }
+
+    /// The name placed folder `cnid` is emitted under.
+    fn name<'a>(&'a self, ix: &'a LiveIndex, cnid: u32) -> Option<&'a str> {
+        self.names
+            .get(&cnid)
+            .or_else(|| ix.folders.get(&cnid).map(|f| &f.name))
+            .map(String::as_str)
     }
 
     /// `(path, id)` of a child's parent folder.
@@ -548,8 +560,16 @@ fn emit_live(
 ) -> Result<(), BibFsError> {
     let ix = ctx.ix;
     em.push(root_entry(ix, label), opts)?;
+    // Real folder records before ones rebuilt from thread records, then by CNID: when
+    // two folders collide on one path, the plain name goes to the same one every scan.
+    let mut order: Vec<(bool, u32)> = ix
+        .folders
+        .iter()
+        .map(|(c, f)| (f.synthesized, *c))
+        .collect();
+    order.sort_unstable();
     let mut placed: Vec<(usize, String, u32, u64)> = Vec::new();
-    for &c in ix.folders.keys() {
+    for (_, c) in order {
         if c == CNID_ROOT {
             continue;
         }
@@ -576,7 +596,7 @@ fn emit_live(
                     id: u64::from(c),
                     parent_id: Some(parent_id),
                     parent_cnid: f.parent,
-                    name: f.name.clone(),
+                    name: paths.name(ix, c).unwrap_or(&f.name).to_string(),
                     path,
                     deleted: false,
                     source: EntrySource::Live,
@@ -593,14 +613,16 @@ fn emit_live(
             em.progress("files", i as u64, total);
         }
         let (pp, pid) = paths.parent(ix, f.parent);
+        let id = u64::from(f.rec.file_id);
+        let (name, path) = paths.live.claim(&pp, &f.name, id);
         let e = file_entry(
             ctx,
             Args {
-                id: u64::from(f.rec.file_id),
+                id,
                 parent_id: Some(pid),
                 parent_cnid: f.parent,
-                name: f.name.clone(),
-                path: join(&pp, &f.name),
+                name,
+                path,
                 deleted: false,
                 source: EntrySource::Live,
                 extra: Vec::new(),
@@ -1009,7 +1031,7 @@ fn emit_recovered(
                     id: u64::from(c),
                     parent_id: Some(parent_id),
                     parent_cnid: f.parent,
-                    name: f.name.clone(),
+                    name: paths.name(ix, c).unwrap_or(&f.name).to_string(),
                     path,
                     deleted: false,
                     source: EntrySource::Live,
@@ -1279,7 +1301,10 @@ impl ClassicMounted {
         };
         let p = self.vol.plausibility();
         let slots = tree.node_slots();
-        for n in 1..slots {
+        let mut next = 1u32;
+        // Holes in the tree file hold no nodes.
+        while let Some(n) = tree.next_mapped_node(next) {
+            next = n.saturating_add(1);
             if n % 256 == 0 {
                 opts.check_cancelled()?;
                 em.progress("free b-tree nodes", u64::from(n), u64::from(slots));

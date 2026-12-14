@@ -17,24 +17,31 @@ const CHUNK: usize = 4096;
 pub const MAX_CU_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Decompresses LZNT1 `input`, producing at most `limit` bytes. The data ends at an
-/// end marker (a zero chunk header) or where `input` ends between chunks.
+/// end marker (a zero chunk header) or where `input` ends between chunks (a single
+/// zero byte left over is slack, not a chunk).
 ///
 /// # Errors
 ///
 /// [`BibFsError::Corrupt`](bib_fs::BibFsError::Corrupt) when a chunk is damaged (its
-/// payload runs past the end of `input`, or a back-reference points before the start
-/// of the chunk): its bytes are not known, so they are not returned as zeros.
+/// header or payload runs past the end of `input`, a back-reference points before the
+/// start of the chunk, or an uncompressed chunk other than the last holds fewer than
+/// 4096 bytes): its bytes are not known, so they are not returned as zeros.
 pub fn decompress(input: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::with_capacity(limit.min(1 << 20));
     let mut pos = 0usize;
     while out.len() < limit {
-        let Some(h) = input.get(pos..pos + 2) else {
-            break;
+        let header = match input.get(pos..pos + 2) {
+            Some(h) => u16::from_le_bytes([
+                h.first().copied().unwrap_or(0),
+                h.get(1).copied().unwrap_or(0),
+            ]),
+            None if input.get(pos).is_some_and(|&b| b != 0) => {
+                return Err(corrupt(format!(
+                    "LZNT1 data ends inside the chunk header at byte {pos}"
+                )));
+            }
+            None => break,
         };
-        let header = u16::from_le_bytes([
-            h.first().copied().unwrap_or(0),
-            h.get(1).copied().unwrap_or(0),
-        ]);
         if header == 0 {
             break;
         }
@@ -46,6 +53,18 @@ pub fn decompress(input: &[u8], limit: usize) -> Result<Vec<u8>> {
         };
         let chunk_start = out.len();
         if header & 0x8000 == 0 {
+            // An uncompressed chunk stores all 4096 bytes; only the last one of the
+            // data may be shorter. A short one with more chunks after it is damage (a
+            // compressed chunk whose flag was lost), not data to pad with zeros.
+            let next = input.get(pos + 2 + size..pos + 4 + size);
+            if size < CHUNK
+                && chunk_start + size < limit
+                && next.is_some_and(|h| h.iter().any(|&b| b != 0))
+            {
+                return Err(corrupt(format!(
+                    "short uncompressed LZNT1 chunk at byte {pos} is followed by more chunks"
+                )));
+            }
             out.extend_from_slice(payload);
         } else if !decompress_chunk(payload, &mut out, chunk_start) {
             return Err(corrupt(format!("damaged LZNT1 chunk at byte {pos}")));
@@ -355,5 +374,42 @@ mod tests {
         let mut ok = (0x3000u16 | 3).to_le_bytes().to_vec();
         ok.extend_from_slice(b"abcd");
         assert_eq!(&decompress(&ok, 4).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn cut_headers_and_short_raw_chunks_are_damage() {
+        let corrupt = |input: &[u8], limit: usize| {
+            matches!(
+                decompress(input, limit),
+                Err(bib_fs::BibFsError::Corrupt(_))
+            )
+        };
+        let mut full = (0x3000u16 | 4095).to_le_bytes().to_vec();
+        full.extend(std::iter::repeat_n(5u8, 4096));
+        // One byte of the next chunk's header left: the stream was cut, not ended.
+        let mut cut = full.clone();
+        cut.push(0x01);
+        assert!(corrupt(&cut, 8192));
+        assert!(corrupt(&[0x01], 4096));
+        // A single zero byte is slack.
+        let mut slack = full.clone();
+        slack.push(0);
+        assert_eq!(decompress(&slack, 8192).unwrap(), vec![5u8; 4096]);
+        // A short uncompressed chunk (a compressed one whose flag was lost) with more
+        // chunks after it would shift everything after it: damage, not zero padding.
+        let mut short = (0x3000u16 | 99).to_le_bytes().to_vec();
+        short.extend(std::iter::repeat_n(9u8, 100));
+        let mut shifted = short.clone();
+        shifted.extend_from_slice(&full);
+        assert!(corrupt(&shifted, 8192));
+        // ...unless the output ends inside it, or it is the last chunk.
+        assert_eq!(decompress(&shifted, 100).unwrap(), vec![9u8; 100]);
+        let mut last = full.clone();
+        last.extend_from_slice(&short);
+        last.extend_from_slice(&[0, 0, 0xAB]);
+        let out = decompress(&last, 8192).unwrap();
+        assert_eq!(&out[..4096], &[5u8; 4096][..]);
+        assert_eq!(&out[4096..4196], &[9u8; 100][..]);
+        assert!(out[4196..].iter().all(|&b| b == 0));
     }
 }

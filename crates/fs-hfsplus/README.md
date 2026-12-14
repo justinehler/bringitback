@@ -22,7 +22,8 @@ Read-only, corruption-tolerant HFS+ / HFSX recovery driver for BringItBack (`Hfs
     a different item get distinct ids and `earlier_generation` in `fs_meta`.
   - Recovered items keep the last location they had outside the private folder (macOS moves a busy directory there
     as `temp<cnid>` before deleting it). Lost parent chains end up under `/$Orphans`; thread records rebuild missing
-    folders.
+    folders. When damage leaves two live items on one path (e.g. a folder record with an overwritten CNID next to the
+    folder rebuilt from its thread record), the later one is listed as `name~<cnid>`.
 - **History:** every journal transaction that touches the catalog is a `journal:<sequence>` history point, scanned
   through an overlay of the journaled catalog nodes up to that transaction.
 
@@ -36,6 +37,14 @@ cargo run -p fs-hfsplus --example hfs-inspect -- disk.img deep
 multi-level catalogs, overflow extents (data and resource forks), every decmpfs type, hard links, journals in both
 byte orders, node slack, freed nodes, a quick format, the alternate header, an HFS wrapper, HFSX, and a corruption
 fuzz loop.
+
+`tests/prop_hfsplus.rs` is a deterministic property / structured-fuzz suite (no extra dependencies): HFS+, HFSX,
+wrapped and classic HFS volumes with mutated volume headers / MDBs, B-tree header nodes, node descriptors, offset
+tables, sibling and child cycles, folder parent loops, oversized forks and damaged journals, each mounted on a
+read-counting device under a watchdog (no panics, no hangs, bounded reads, intact parts still read back), plus
+decmpfs round trips for every compression type and damaged / truncated / bogus-size streams that must fail rather
+than read as zeros. A failure prints its seed; `BIB_PROP_SEED=<n>` varies the seeds and `BIB_PROP_SCALE=<k>` runs
+`k` times as many cases.
 
 `tests/real_macos.rs` checks a genuine Journaled HFS+ image written by macOS. Generate it on a Mac with
 `bash tests/fixtures/generate-macos.sh /tmp/bib-hfs-real` and copy `hfs-real.img` and `hfs-real.manifest` to

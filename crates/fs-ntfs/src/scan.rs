@@ -173,6 +173,11 @@ fn catalog_mft(fs: &NtfsMounted, opts: &ScanOptions, em: &mut Emitter<'_>) -> Re
     let mut first = 0u64;
     while first < count {
         opts.check_cancelled()?;
+        // Holes in the map hold no records.
+        let Some(next) = fs.mft.next_mapped_record(first) else {
+            break;
+        };
+        first = next;
         let n = (count - first).min(chunk_records);
         let Some(chunk) = buf.get_mut(..n as usize * rs) else {
             break;
@@ -290,10 +295,16 @@ fn node_content(f: &FileInfo) -> u64 {
 /// copy of the same record found elsewhere on the device replaces the entry instead
 /// of adding a second one), or its device offset when the header carries no record
 /// number (bit 47 tells the two apart).
+///
+/// Bits 32..47 hold the low 15 bits of the sequence number and bit 31 its top bit, so
+/// every sequence number of a record (below 2^31: an MFT of more records would be
+/// 2 TiB) gets its own key; two incarnations whose sequence numbers differ only in the
+/// top bit used to share one id.
 fn sweep_key(f: &FileInfo, phys: u64) -> u64 {
     const BY_OFFSET: u64 = 1 << 47;
-    if f.record != NO_RECORD && f.record <= u64::from(u32::MAX) {
-        (u64::from(f.sequence & 0x7FFF) << 32) | f.record
+    if f.record != NO_RECORD && f.record < 1 << 31 {
+        let seq = u64::from(f.sequence);
+        ((seq & 0x7FFF) << 32) | ((seq >> 15) << 31) | f.record
     } else {
         BY_OFFSET | ((phys / 512) & (BY_OFFSET - 1))
     }
@@ -432,7 +443,11 @@ impl<'a, 'e> RecordHunt<'a, 'e> {
         match self.newest.get(&(num, seq, ext)).copied() {
             Some(i) => {
                 if let Some(slot) = self.found.get_mut(i) {
-                    if r.header.lsn > slot.1.header.lsn {
+                    // Newest copy wins; equal LSNs go to the lowest device offset, so
+                    // the choice does not depend on the order chunks arrive in.
+                    if (r.header.lsn, std::cmp::Reverse(phys))
+                        > (slot.1.header.lsn, std::cmp::Reverse(slot.0))
+                    {
                         *slot = (phys, r);
                         self.policy.add(1);
                     }
@@ -565,7 +580,7 @@ fn merge_records(
 ) -> (Vec<FileInfo>, HashSet<u64>) {
     let mut best: HashMap<(u64, u16), usize> = HashMap::new();
     let mut keep = vec![true; found.len()];
-    for (i, (_, r)) in found.iter().enumerate() {
+    for (i, (phys, r)) in found.iter().enumerate() {
         let Some(num) = r.header.record_number.map(u64::from) else {
             continue;
         };
@@ -583,9 +598,11 @@ fn merge_records(
         }
         match best.get(&(num, seq)).copied() {
             Some(j) => {
-                let newer = found
-                    .get(j)
-                    .is_none_or(|(_, o)| r.header.lsn > o.header.lsn);
+                // Newest copy wins; equal LSNs go to the lowest device offset.
+                let newer = found.get(j).is_none_or(|(o_phys, o)| {
+                    (r.header.lsn, std::cmp::Reverse(*phys))
+                        > (o.header.lsn, std::cmp::Reverse(*o_phys))
+                });
                 let drop = if newer { j } else { i };
                 if newer {
                     best.insert((num, seq), i);

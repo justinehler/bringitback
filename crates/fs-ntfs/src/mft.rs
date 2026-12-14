@@ -68,6 +68,21 @@ impl Mft {
         self.size / u64::from(self.record_size.max(1))
     }
 
+    /// First record slot at or after `index` that the map places on the device (`None`
+    /// past the last one): slots in holes of the map hold nothing to read.
+    pub fn next_mapped_record(&self, index: u64) -> Option<u64> {
+        let rs = u64::from(self.record_size.max(1));
+        let off = index.checked_mul(rs).filter(|&o| o < self.size)?;
+        let i = self.extents.partition_point(|e| e.logical_end() <= off);
+        let e = self
+            .extents
+            .get(i..)?
+            .iter()
+            .find(|e| e.phys_offset.is_some())?;
+        let start = e.logical_offset.max(off);
+        (start < self.size).then_some(start / rs)
+    }
+
     /// Reads the raw (not fixed-up) bytes of record `index`.
     pub fn read_raw(&self, dev: &dyn BlockDevice, index: u64) -> Result<Vec<u8>> {
         let rs = u64::from(self.record_size);
@@ -230,12 +245,23 @@ impl Mft {
             }
             warnings.push("$MFTMirr's record 0 disagrees with the boot sector".into());
         }
-        if map.extents.iter().all(|e| e.phys_offset.is_none()) {
-            return Err(corrupt("record 0 maps no clusters"));
+        let mut extents = map.extents;
+        let readable_end = clip_to_device(&mut extents, dev.len());
+        if extents.is_empty() {
+            return Err(corrupt("record 0 maps no clusters on the device"));
         }
+        // Nothing past the last mapped byte can hold a record: a `$DATA` size (and a
+        // boot sector) claiming far more than the device holds does not make the scan
+        // walk billions of empty slots.
+        if readable_end < size {
+            warnings.push(format!(
+                "$MFT claims {size} bytes but maps only {readable_end} on the device"
+            ));
+        }
+        let size = size.min(readable_end);
         Ok(Self {
             record_size: rs,
-            extents: map.extents,
+            extents,
             size,
             source,
             warnings,
@@ -292,6 +318,22 @@ impl Mft {
             warnings: Vec::new(),
         }
     }
+}
+
+/// Keeps only the device-backed parts of `extents` (holes read as zeros anyway, and a
+/// boot sector claiming more clusters than the device holds lets runs map clusters that
+/// do not exist). Returns the logical end of the last byte left on the device.
+fn clip_to_device(extents: &mut Vec<ExtentRun>, dev_len: u64) -> u64 {
+    let mut end = 0u64;
+    extents.retain_mut(|e| match e.phys_offset {
+        Some(p) if p < dev_len => {
+            e.len = e.len.min(dev_len - p);
+            end = end.max(e.logical_end());
+            e.len > 0
+        }
+        _ => false,
+    });
+    end
 }
 
 /// The unnamed `$DATA` pieces of a record.

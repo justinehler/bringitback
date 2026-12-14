@@ -11,7 +11,7 @@ use bib_fs::{
 use serde_json::{json, Map, Value};
 
 use crate::btree::{BTree, Node, KIND_LEAF};
-use crate::bytes::{join, to_hex};
+use crate::bytes::{join, to_hex, LiveNames};
 use crate::catalog::{
     encode_name, parse_record_at, CatalogRecord, FileRec, FolderRec, Plausibility, ThreadRec,
     CNID_ROOT, CNID_ROOT_PARENT, PRIVATE_DIR_NAME,
@@ -409,12 +409,16 @@ impl Index {
 pub(crate) struct Placed {
     pub path: String,
     pub parent_id: Option<u64>,
+    /// The name it is emitted under (`name~id` when another live item got there
+    /// first, see [`LiveNames`]).
+    pub name: String,
 }
 
 /// Path resolution over one [`Index`].
 #[derive(Debug, Default)]
 pub(crate) struct Paths {
     memo: HashMap<u32, Placed>,
+    live: LiveNames,
     pub orphan_used: bool,
 }
 
@@ -425,6 +429,7 @@ impl Paths {
             return Some(Placed {
                 path: "/".into(),
                 parent_id: None,
+                name: String::new(),
             });
         }
         if ix.hidden.contains(&cnid) || !ix.folders.contains_key(&cnid) {
@@ -460,12 +465,17 @@ impl Paths {
         };
         for c in chain.into_iter().rev() {
             let Some(f) = ix.folders.get(&c) else { break };
-            let path = join(&base_path, &f.name);
+            let (name, path) = if f.deleted {
+                (f.name.clone(), join(&base_path, &f.name))
+            } else {
+                self.live.claim(&base_path, &f.name, f.id)
+            };
             self.memo.insert(
                 c,
                 Placed {
                     path: path.clone(),
                     parent_id: base_id,
+                    name,
                 },
             );
             base_path = path;
@@ -486,6 +496,11 @@ impl Paths {
                 (ORPHAN_DIR.into(), ORPHAN_ID)
             }
         }
+    }
+
+    /// `(name, path)` of live file `id` in folder `parent` (see [`LiveNames`]).
+    pub(crate) fn claim_file(&mut self, parent: &str, name: &str, id: u64) -> (String, String) {
+        self.live.claim(parent, name, id)
     }
 }
 
@@ -775,8 +790,13 @@ pub(crate) fn emit_view(
             }
         }
     }
+    // Real folder records before ones rebuilt from thread records, then by CNID: when
+    // two live folders collide on one path, the plain name goes to the same one on
+    // every scan.
+    let mut wanted: Vec<u32> = wanted.into_iter().collect();
+    wanted.sort_by_key(|c| (ix.folders.get(c).is_none_or(|f| f.synthesized), *c));
     let mut placed: Vec<(usize, String, u32, Placed)> = Vec::new();
-    for &c in &wanted {
+    for c in wanted {
         if c == CNID_ROOT {
             continue;
         }
@@ -808,7 +828,7 @@ pub(crate) fn emit_view(
                     id: f.id,
                     parent_id: p.parent_id,
                     parent_cnid: f.parent,
-                    name: f.name.clone(),
+                    name: p.name,
                     path,
                     deleted,
                     source: if deleted {
@@ -855,7 +875,12 @@ pub(crate) fn emit_view(
             }
             let (ppath, pid) = paths.place_parent(ix, key.parent_id);
             let name = key.display_name();
-            let path = join(&ppath, &name);
+            let (name, path) = if deleted {
+                let path = join(&ppath, &name);
+                (name, path)
+            } else {
+                paths.claim_file(&ppath, &name, id)
+            };
             let e = file_entry(
                 ctx,
                 Args {
@@ -1092,7 +1117,7 @@ pub(crate) fn emit_recovered(
                     id: f.id,
                     parent_id: p.parent_id,
                     parent_cnid: f.parent,
-                    name: f.name.clone(),
+                    name: p.name,
                     path,
                     deleted: false,
                     source: EntrySource::Live,

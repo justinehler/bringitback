@@ -4,9 +4,9 @@
 //!
 //! * MFT records: the record number (low 48 bits).
 //! * Records found by the orphaned-record sweep: [`SWEEP_FLAG`] | (sequence & 0x7FFF)
-//!   << 32 | record number, so the newest copy of a record replaces older ones under
-//!   one id; [`SWEEP_FLAG`] | 1 << 47 | device offset / 512 when the record header
-//!   carries no record number.
+//!   << 32 | (sequence >> 15) << 31 | record number (records below 2^31), so the newest
+//!   copy of a record replaces older ones under one id; [`SWEEP_FLAG`] | 1 << 47 |
+//!   device offset / 512 when the record header carries no record number.
 //! * Named streams (alternate data streams): the owning file's id | stream index << 48.
 //!
 //! The root directory (record 5) has path `/` and an empty name. NTFS metadata files

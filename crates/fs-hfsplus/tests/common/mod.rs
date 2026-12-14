@@ -15,6 +15,8 @@
     clippy::type_complexity
 )]
 
+pub mod classic;
+
 pub const BS: u32 = 4096;
 pub const NODE: usize = 4096;
 /// 2001-01-01 in HFS seconds.
