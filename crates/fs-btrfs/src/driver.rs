@@ -1720,7 +1720,9 @@ impl BtrfsMounted {
             .max()
     }
 
-    /// Decoded content of one compressed extent, cached for sequential reads.
+    /// Decoded content of one compressed extent, cached for sequential reads. A
+    /// damaged stream is `Corrupt` and is never cached, so a later read retries the
+    /// (possibly mirrored) copy instead of serving a stale prefix.
     fn extent_bytes(
         &self,
         disk_bytenr: u64,
@@ -1749,6 +1751,11 @@ impl BtrfsMounted {
             usize::try_from(ram).unwrap_or(usize::MAX),
             self.fs.superblock().sectorsize,
         );
+        if !decoded.complete {
+            return Err(BibFsError::Corrupt(format!(
+                "compressed extent at logical {disk_bytenr} ({disk_len} bytes) does not decode"
+            )));
+        }
         let data = Arc::new(decoded.data);
         if let Ok(mut guard) = self.cache.lock() {
             *guard = Some((disk_bytenr, disk_len, Arc::clone(&data)));
@@ -1798,13 +1805,21 @@ impl BtrfsMounted {
                     let data = if comp == 0 {
                         raw
                     } else {
-                        decompress(
+                        let decoded = decompress(
                             Compression::from_raw(comp as u8),
                             &raw,
                             usize::try_from(ram).unwrap_or(0),
                             sector,
-                        )
-                        .data
+                        );
+                        // Bytes past `ram_bytes` are an implicit hole; anything the
+                        // window needs below it must come out of the decoder.
+                        let need = covered_len(fo, fo.saturating_add(ram), 0, offset, end);
+                        if !decoded.complete || (decoded.data.len() as u64) < need {
+                            return Err(BibFsError::Corrupt(format!(
+                                "compressed inline extent at file offset {fo} does not decode"
+                            )));
+                        }
+                        decoded.data
                     };
                     copy_part(&data, 0, fo, offset, end, buf);
                 }
@@ -1836,6 +1851,15 @@ impl BtrfsMounted {
                         }
                     } else {
                         let data = self.extent_bytes(db, dnb, ram, comp as u8)?;
+                        // The decoded extent must cover every byte of the window it
+                        // backs; a short stream is damage, not a run of zeros.
+                        if (data.len() as u64) < covered_len(fo, ext_end, off, offset, end) {
+                            return Err(BibFsError::Corrupt(format!(
+                                "compressed extent at logical {db} decodes to {} bytes, \
+                                 short of the file range it backs",
+                                data.len()
+                            )));
+                        }
                         let visible = data
                             .get(usize::try_from(off).unwrap_or(usize::MAX)..)
                             .unwrap_or_default();
@@ -1897,6 +1921,17 @@ fn decode_window_start(decode: &[Value], offset: u64) -> usize {
                 .is_some_and(|fo| fo <= offset)
         })
         .saturating_sub(1)
+}
+
+/// Decoded bytes an extent at file offset `fo`, ending at `ext_end` and starting
+/// `skip` bytes into its decoded data, must supply for the read window
+/// `[offset, end)`: `0` when they do not overlap, `u64::MAX` on overflow.
+fn covered_len(fo: u64, ext_end: u64, skip: u64, offset: u64, end: u64) -> u64 {
+    let e = ext_end.min(end);
+    if fo.max(offset) >= e {
+        return 0;
+    }
+    skip.saturating_add(e - fo)
 }
 
 /// Copies the part of `data` (file bytes starting at `fo + skip`) that overlaps the

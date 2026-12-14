@@ -17,6 +17,14 @@ pub const OBJECT_DIRECTORY: u64 = 1;
 pub const CRYPTO_KEY_OBJ: &str = "com.datto:crypto_key_obj";
 const MAX_DATASETS: usize = 100_000;
 const MAX_DEPTH: usize = 64;
+/// DSL directories queued in one MOS walk (datasets plus dataset-less directories).
+const MAX_DIRS: usize = 2 * MAX_DATASETS;
+/// Child-directory ZAP entries examined in one MOS walk.
+const MAX_CHILD_ENTRIES: usize = 1_000_000;
+/// Snapshots collected for the whole pool.
+const MAX_SNAPSHOTS: usize = 250_000;
+/// Longest dataset name (`ZFS_MAX_DATASET_NAME_LEN`); longer ones are damage.
+const MAX_NAME_LEN: usize = 256;
 
 /// `dsl_dataset_phys_t`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,26 +216,84 @@ pub fn load(pool: &Pool, rootbp: &BlkPtr, pool_name: &str) -> Result<Mos, BibFsE
         .objdir
         .get("root_dataset")
         .ok_or_else(|| corrupt("object directory has no root_dataset"))?;
+    // Every bound is checked before a directory is queued, and each directory is
+    // queued at most once: shared child or snapshot ZAPs (OpenZFS never shares them)
+    // cannot multiply the work, and the queue only ever holds distinct directories
+    // with bounded names.
     let mut stack: Vec<(u64, Option<u64>, String, usize)> =
         vec![(root, None, pool_name.to_string(), 0)];
-    let mut seen = std::collections::HashSet::new();
+    let mut queued = std::collections::HashSet::from([root]);
+    let mut walk = Walk::default();
     while let Some((dir_obj, parent, name, depth)) = stack.pop() {
-        if !seen.insert(dir_obj) || depth > MAX_DEPTH || mos.datasets.len() >= MAX_DATASETS {
-            continue;
+        if mos.datasets.len() >= MAX_DATASETS {
+            walk.warn(format!(
+                "more than {MAX_DATASETS} datasets; the rest are not listed"
+            ));
+            break;
         }
-        match load_dir(pool, &meta, dir_obj, parent, &name) {
+        match load_dir(pool, &meta, dir_obj, parent, &name, &mut walk) {
             Ok((ds, children)) => {
                 if let Some(ds) = ds {
                     mos.datasets.push(ds);
                 }
+                if !children.is_empty() && depth >= MAX_DEPTH {
+                    walk.warn(format!(
+                        "datasets nested deeper than {MAX_DEPTH} levels are not listed"
+                    ));
+                    continue;
+                }
                 for (cname, cobj) in children.into_iter().rev() {
-                    stack.push((cobj, Some(dir_obj), format!("{name}/{cname}"), depth + 1));
+                    if name.len() + 1 + cname.len() > MAX_NAME_LEN {
+                        walk.warn(format!(
+                            "dataset names longer than {MAX_NAME_LEN} bytes are not listed"
+                        ));
+                        continue;
+                    }
+                    if queued.len() >= MAX_DIRS {
+                        walk.warn(format!(
+                            "more than {MAX_DIRS} DSL directories; the rest are not listed"
+                        ));
+                        break;
+                    }
+                    if queued.insert(cobj) {
+                        stack.push((cobj, Some(dir_obj), format!("{name}/{cname}"), depth + 1));
+                    }
                 }
             }
             Err(e) => mos.warnings.push(format!("dataset {name}: {e}")),
         }
     }
+    mos.warnings.extend(walk.warnings);
     Ok(mos)
+}
+
+/// Pool-wide state of one MOS walk: ZAP objects already listed and running totals.
+#[derive(Default)]
+struct Walk {
+    zaps: std::collections::HashSet<u64>,
+    child_entries: usize,
+    snapshots: usize,
+    warnings: Vec<String>,
+}
+
+impl Walk {
+    /// Records `w` once.
+    fn warn(&mut self, w: String) {
+        if !self.warnings.contains(&w) {
+            self.warnings.push(w);
+        }
+    }
+
+    /// `true` the first time ZAP object `obj` is listed; a repeat is reported.
+    fn first_listing(&mut self, obj: u64, what: &str) -> bool {
+        if self.zaps.insert(obj) {
+            return true;
+        }
+        self.warn(format!(
+            "{what} ZAP objects shared between DSL objects are listed once"
+        ));
+        false
+    }
 }
 
 type Children = Vec<(String, u64)>;
@@ -238,14 +304,23 @@ fn load_dir(
     dir_obj: u64,
     parent: Option<u64>,
     name: &str,
+    walk: &mut Walk,
 ) -> Result<(Option<Dataset>, Children), BibFsError> {
     let ddn = dnode(pool, meta, dir_obj, "DSL directory")?;
     let dd =
         DslDir::parse(&ddn.bonus, ddn.endian).ok_or_else(|| corrupt("malformed DSL directory"))?;
     let mut children = Vec::new();
-    if dd.child_dir_zapobj != 0 {
+    if dd.child_dir_zapobj != 0 && walk.first_listing(dd.child_dir_zapobj, "child directory") {
         if let Some(c) = pool.dnode(meta, dd.child_dir_zapobj)? {
             for e in zap::read(pool, &c)?.entries {
+                if walk.child_entries >= MAX_CHILD_ENTRIES {
+                    walk.warn(format!(
+                        "more than {MAX_CHILD_ENTRIES} child dataset entries; the rest are \
+                         not listed"
+                    ));
+                    break;
+                }
+                walk.child_entries += 1;
                 let n = e.name_str();
                 // `$MOS`, `$FREE`, `$ORIGIN` are internal.
                 if n.starts_with('$') {
@@ -291,14 +366,22 @@ fn load_dir(
         crypto = Some(CryptoInfo::default());
     }
     let mut snapshots = Vec::new();
-    if head.snapnames_zapobj != 0 {
+    if head.snapnames_zapobj != 0 && walk.first_listing(head.snapnames_zapobj, "snapshot name") {
         if let Some(s) = pool.dnode(meta, head.snapnames_zapobj)? {
             for e in zap::read(pool, &s)?.entries {
+                if walk.snapshots >= MAX_SNAPSHOTS {
+                    walk.warn(format!(
+                        "more than {MAX_SNAPSHOTS} snapshots in the pool; the rest are not \
+                         listed"
+                    ));
+                    break;
+                }
                 let Some(obj) = e.value() else { continue };
                 let Ok(Some(sdn)) = pool.dnode(meta, obj) else {
                     continue;
                 };
                 if let Some(ds) = DslDataset::parse(obj, &sdn.bonus, sdn.endian) {
+                    walk.snapshots += 1;
                     snapshots.push(Snapshot {
                         name: e.name_str(),
                         ds,

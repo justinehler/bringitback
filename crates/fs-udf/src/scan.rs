@@ -26,8 +26,8 @@ use bib_fs::tree::{
     emit_nodes, fnv64, push_run, Emitter, Node, OrphanStream, TreeStream, MAX_DEPTH,
 };
 use bib_fs::{
-    AllocationBitmap, BibFsError, BlockDevice, BlockSweep, EntryKind, EntrySource, RecoveryHealth,
-    ScanMode, ScanOptions, SweepObserver,
+    AllocationBitmap, BibFsError, BlockDevice, BlockSweep, EntryKind, EntrySource, ExtentRun,
+    RecoveryHealth, ScanMode, ScanOptions, SweepObserver,
 };
 use bib_io::bytes::display_bytes;
 use serde_json::{json, Map};
@@ -47,6 +47,9 @@ pub const MAX_DIR_BYTES: u64 = 64 << 20;
 pub const MAX_SYMLINK: u64 = 64 << 10;
 /// Most entries collected.
 pub const MAX_ENTRIES: usize = 1 << 22;
+/// Most deleted FIDs queued by one scan (`<= MAX_ENTRIES`): directories full of
+/// deleted FIDs, however hostile, cannot grow the pending queue without bound.
+pub const MAX_DELETED: usize = 1 << 20;
 /// Most bytes swept in [`ScanMode::DeepMetadata`] (unlimited in
 /// [`ScanMode::FullWithCarve`]).
 pub const DEEP_SWEEP_LIMIT: u64 = 8 << 30;
@@ -152,6 +155,92 @@ struct PendingFid {
     depth: usize,
 }
 
+/// Reads the content of directory `fe` (at most `max` bytes) for FID parsing. Blocks
+/// an earlier directory read of this scan already covered (`parsed`) are left out, so
+/// repeated or shared allocation descriptors are parsed at most once per scan; a
+/// directory without such repeats reads exactly as [`UdfVolume::read_content`].
+fn read_dir_content(
+    vol: &UdfVolume<'_>,
+    fe: &FileEntry,
+    max: u64,
+    parsed: &mut HashSet<u64>,
+) -> Vec<u8> {
+    if fe.is_embedded() {
+        return vol.read_content(fe, max);
+    }
+    let bs = vol.block_size().max(1);
+    let len = fe.info_len.min(max);
+    let (ext, _) = vol.extents(fe);
+    let mut fresh: Vec<ExtentRun> = Vec::new();
+    let mut repeated = false;
+    for e in &ext {
+        if e.logical_offset >= len {
+            break;
+        }
+        let Some(phys) = e.phys_offset else {
+            continue;
+        };
+        let n = e.len.min(len - e.logical_offset);
+        let mut off = 0u64;
+        while off < n {
+            let at = phys.saturating_add(off);
+            let take = (bs - at % bs).min(n - off);
+            if parsed.insert(at / bs) {
+                match fresh.last_mut() {
+                    Some(r)
+                        if r.logical_end() == e.logical_offset + off
+                            && r.phys_offset.map(|p| p + r.len) == Some(at) =>
+                    {
+                        r.len += take;
+                    }
+                    _ => fresh.push(ExtentRun {
+                        logical_offset: e.logical_offset + off,
+                        phys_offset: Some(at),
+                        len: take,
+                    }),
+                }
+            } else {
+                repeated = true;
+            }
+            off += take;
+        }
+    }
+    let size = if repeated {
+        // Close the gaps the repeats leave, so the stream holds each block once.
+        let mut logical = 0u64;
+        for r in &mut fresh {
+            r.logical_offset = logical;
+            logical += r.len;
+        }
+        logical
+    } else {
+        len
+    };
+    let mut buf = vec![0u8; usize::try_from(size).unwrap_or(0)];
+    let n = bib_fs::read_from_extents(vol.dev(), &fresh, size, 0, &mut buf).unwrap_or(0);
+    buf.truncate(n);
+    buf
+}
+
+/// Queues deleted FID `p` unless the scan's [`MAX_DELETED`] budget is spent (warning
+/// once when it runs out).
+fn queue_deleted(
+    pending: &mut VecDeque<PendingFid>,
+    queued: &mut usize,
+    p: PendingFid,
+    em: &mut Emitter<'_>,
+) {
+    if *queued < MAX_DELETED {
+        *queued += 1;
+        pending.push_back(p);
+    } else if *queued == MAX_DELETED {
+        *queued += 1;
+        em.warn(format!(
+            "more than {MAX_DELETED} deleted names; the rest are skipped"
+        ));
+    }
+}
+
 fn fid_kind(f: &Fid) -> EntryKind {
     if f.is_dir() {
         EntryKind::Directory
@@ -203,6 +292,9 @@ pub fn scan_udf(
     let mut nodes: Vec<Node> = Vec::new();
     let mut known = Known::default();
     let mut pending: VecDeque<PendingFid> = VecDeque::new();
+    // Deleted FIDs queued so far, and directory blocks already parsed (both per scan).
+    let mut queued = 0usize;
+    let mut parsed: HashSet<u64> = HashSet::new();
 
     em.phase("live tree");
     match vol
@@ -220,18 +312,19 @@ pub fn scan_udf(
                 if steps & 0xFF == 0 {
                     opts.check_cancelled()?;
                 }
-                let content = vol.read_content(&dir, MAX_DIR_BYTES);
+                let content = read_dir_content(vol, &dir, MAX_DIR_BYTES, &mut parsed);
                 for fid in parse_fids(&content) {
                     if fid.is_parent() {
                         continue;
                     }
                     if fid.is_deleted() {
-                        pending.push_back(PendingFid {
+                        let p = PendingFid {
                             fid,
                             dir: dir.addr,
                             parent_id: dir_id,
                             depth: 0,
-                        });
+                        };
+                        queue_deleted(&mut pending, &mut queued, p, em);
                         continue;
                     }
                     let a = fid.icb.loc;
@@ -322,15 +415,16 @@ pub fn scan_udf(
                 );
                 n.meta.insert("fid_offset".into(), json!(f.offset));
                 if fe.is_dir() && p.depth < MAX_DEPTH {
-                    let content = vol.read_content(&fe, MAX_DIR_BYTES);
+                    let content = read_dir_content(vol, &fe, MAX_DIR_BYTES, &mut parsed);
                     for c in parse_fids(&content) {
                         if !c.is_parent() {
-                            pending.push_back(PendingFid {
+                            let child = PendingFid {
                                 fid: c,
                                 dir: a,
                                 parent_id: Some(id),
                                 depth: p.depth + 1,
-                            });
+                            };
+                            queue_deleted(&mut pending, &mut queued, child, em);
                         }
                     }
                 }
@@ -793,4 +887,47 @@ pub fn scan_iso(
     }
     em.phase("emit");
     emit_nodes(nodes, None, opts, em).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desc::LongAd;
+    use bib_fs::ScanEvent;
+
+    #[test]
+    fn deleted_fid_queue_is_capped_and_warns_once() {
+        let mut warnings = Vec::new();
+        let mut cb = |ev: ScanEvent| {
+            if let ScanEvent::Warning(w) = ev {
+                warnings.push(w);
+            }
+        };
+        let mut em = Emitter::new(&mut cb);
+        let mut pending = VecDeque::new();
+        // Two slots left in the scan's budget.
+        let mut queued = MAX_DELETED - 2;
+        for i in 0..1000u64 {
+            let p = PendingFid {
+                fid: Fid {
+                    chars: 0x04,
+                    name: format!("x{i}"),
+                    icb: LongAd::default(),
+                    offset: i * 40,
+                    version: 1,
+                },
+                dir: LbAddr::default(),
+                parent_id: None,
+                depth: 0,
+            };
+            queue_deleted(&mut pending, &mut queued, p, &mut em);
+        }
+        drop(em);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings
+            .first()
+            .is_some_and(|w| w.contains("deleted names")));
+        const _: () = assert!(MAX_DELETED <= MAX_ENTRIES);
+    }
 }

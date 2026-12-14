@@ -178,6 +178,91 @@ fn live_tree_with_nested_dirs_inline_extents_and_compression() {
     assert!(fs.read_entry_at(m["/docs"], 0, &mut buf).is_err());
 }
 
+fn is_corrupt<T: std::fmt::Debug>(r: Result<T, BibFsError>) -> bool {
+    matches!(r, Err(BibFsError::Corrupt(_)))
+}
+
+/// Damaged compressed extents are `Corrupt` read errors, never runs of zeros returned
+/// as `Ok`, and an undecodable extent is never cached.
+#[test]
+fn corrupt_compressed_extents_are_errors_not_zeros() {
+    let f = fixture();
+    let fs = open(f.image.clone());
+    let s = scan(fs.as_ref(), &ScanOptions::new(ScanMode::FastOnly)).unwrap();
+    let m = by_path(&s.entries);
+    let mut buf = vec![0u8; 100];
+    for path in ["/docs/zlib.txt", "/docs/zstd.txt", "/docs/lzo.txt"] {
+        let e = m[path];
+        let first = &e.fs_meta["decode"][0];
+        assert_eq!(first[0], "r", "{path}");
+        let db = first[2].as_u64().unwrap();
+        let dnb = first[3].as_u64().unwrap() as usize;
+        let phys = Image::phys_of(db)[0] as usize;
+
+        // The whole extent wiped on disk (TRIM, overwritten, bad copy).
+        let mut img = f.image.clone();
+        img[phys..phys + dnb].fill(0);
+        let bad = open(img);
+        let bs = scan(bad.as_ref(), &ScanOptions::new(ScanMode::FastOnly)).unwrap();
+        let bm = by_path(&bs.entries);
+        assert!(
+            is_corrupt(bad.read_entry_at(bm[path], 0, &mut buf)),
+            "{path}: zeroed extent"
+        );
+        // Other files on the same volume still read.
+        assert_eq!(
+            read_all(bad.as_ref(), bm["/docs/big.bin"]),
+            f.live["/docs/big.bin"]
+        );
+
+        // A stream cut short (disk length shorter than the compressed data).
+        let mut cut = e.clone();
+        cut.fs_meta["decode"][0][3] = serde_json::json!(64);
+        assert!(
+            is_corrupt(fs.read_entry_at(&cut, 0, &mut buf)),
+            "{path}: truncated stream"
+        );
+
+        // A visible window reaching past what the extent decodes to.
+        let mut short = e.clone();
+        let ram = first[6].as_u64().unwrap();
+        short.fs_meta["decode"][0][4] = serde_json::json!(ram - 10);
+        assert!(
+            is_corrupt(fs.read_entry_at(&short, 0, &mut buf)),
+            "{path}: window past decoded data"
+        );
+        // The intact extent still decodes on the same mount.
+        assert_eq!(read_all(fs.as_ref(), e), f.live[path]);
+    }
+
+    // LZO: the rest of the extent zeroed after the first segment. The first sector
+    // still decodes, but the extent is damaged: a window inside the salvageable
+    // prefix fails too, on every attempt (the partial decode is not cached).
+    let e = m["/docs/lzo.txt"];
+    let first = &e.fs_meta["decode"][0];
+    let db = first[2].as_u64().unwrap();
+    let dnb = first[3].as_u64().unwrap() as usize;
+    let phys = Image::phys_of(db)[0] as usize;
+    let mut img = f.image.clone();
+    let seg = u32::from_le_bytes(img[phys + 4..phys + 8].try_into().unwrap()) as usize;
+    img[phys + 8 + seg..phys + dnb].fill(0);
+    let bad = open(img);
+    let bs = scan(bad.as_ref(), &ScanOptions::new(ScanMode::FastOnly)).unwrap();
+    let le = by_path(&bs.entries)["/docs/lzo.txt"].clone();
+    for _ in 0..2 {
+        assert!(is_corrupt(bad.read_entry_at(&le, 0, &mut buf)));
+    }
+
+    // Inline compressed extent with a damaged payload.
+    let mut inline = m["/docs/inline-zlib.txt"].clone();
+    let hex = inline.fs_meta["decode"][0][4].as_str().unwrap().to_string();
+    inline.fs_meta["decode"][0][4] = serde_json::json!(hex[..hex.len() / 4 * 2]);
+    assert!(is_corrupt(fs.read_entry_at(&inline, 0, &mut buf)));
+    let mut zeroed = m["/docs/inline-zlib.txt"].clone();
+    zeroed.fs_meta["decode"][0][4] = serde_json::json!("00".repeat(hex.len() / 2));
+    assert!(is_corrupt(fs.read_entry_at(&zeroed, 0, &mut buf)));
+}
+
 #[test]
 fn deep_scan_recovers_deleted_files_from_all_tiers() {
     let f = fixture();

@@ -16,7 +16,9 @@ use bib_fs::{
     HistoryKind, MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode, ScanOptions,
 };
 use bib_io::MemoryBlockDevice;
-use common::{pattern, standard, Fixture, BS};
+use common::{
+    d, dead, pattern, standard, Builder, Commit, Fixture, InodeSpec, BS, ROOT, S_IFDIR, T0,
+};
 use fs_f2fs::F2fsDriver;
 
 fn fixture() -> &'static Fixture {
@@ -293,4 +295,59 @@ fn compressed_and_encrypted_inodes_are_not_intact_raw_bytes() {
     // Unflagged files are unaffected.
     let hello = find(&entries, "/hello.txt", false);
     assert_eq!(hello.health, RecoveryHealth::Intact);
+}
+
+/// A directory whose every address slot points at the same dentry block of dead
+/// dentries, and a second directory sharing that block: the block is parsed once per
+/// scan, so the deleted names appear once instead of once per pointer.
+#[test]
+fn repeated_dentry_block_pointers_are_parsed_once() {
+    const DEAD: u32 = 200;
+    const FLOOD: u32 = 4;
+    const TWIN: u32 = 5;
+    let mut b = Builder::new();
+    let names: Vec<common::D> = (0..DEAD)
+        .map(|i| dead(Box::leak(format!("x{i}").into_boxed_str()), 1000 + i, 1))
+        .collect();
+    let blk = b.dentry_block(FLOOD, ROOT, &names);
+    let spec = |name, pino| InodeSpec {
+        mode: S_IFDIR,
+        size: 923 * BS as u64,
+        name,
+        pino,
+        links: 2,
+        generation: 1,
+        mtime: T0,
+        addrs: (0..923).map(|i| (i, blk)).collect(),
+        ..InodeSpec::default()
+    };
+    b.inode(FLOOD, &spec("flood", ROOT));
+    b.inode(TWIN, &spec("twin", ROOT));
+    let r = b.dentry_block(ROOT, ROOT, &[d("flood", FLOOD, 2), d("twin", TWIN, 2)]);
+    b.inode(
+        ROOT,
+        &InodeSpec {
+            mode: S_IFDIR,
+            size: BS as u64,
+            links: 2,
+            generation: 1,
+            mtime: T0,
+            addrs: vec![(0, r)],
+            ..InodeSpec::default()
+        },
+    );
+    b.commit(&Commit::default());
+    let fs = open(b.finish());
+    let t = std::time::Instant::now();
+    let (entries, _) = scan_opts(fs.as_ref(), &ScanOptions::new(ScanMode::FastOnly));
+    assert!(t.elapsed() < std::time::Duration::from_secs(20));
+    let dead: Vec<&FsEntry> = entries.iter().filter(|e| e.deleted).collect();
+    assert_eq!(dead.len() as u32, DEAD, "one entry per dead dentry");
+    let paths: std::collections::HashSet<&str> = dead.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths.len(), dead.len());
+    assert!(dead.iter().all(|e| e.path.starts_with("/flood/x")));
+    // Both directories are still listed.
+    for p in ["/flood", "/twin"] {
+        assert!(entries.iter().any(|e| e.path == p && !e.deleted), "{p}");
+    }
 }

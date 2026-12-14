@@ -339,11 +339,26 @@ impl Pool {
     /// directory `dir`) is loaded, verifies its MACs. A portable MAC mismatch is an
     /// error; a local MAC mismatch (it covers only the user accounting objects, and
     /// OpenZFS has written wrong ones) is returned as a warning.
+    ///
+    /// `encrypted` says whether the MOS names the dataset as encrypted (its DSL
+    /// directory has a crypto key object). Every object set of such a dataset is
+    /// authenticated, so a block pointer with the crypt bit clear is a downgrade to an
+    /// unauthenticated (attacker-writable) object set and is refused as `Corrupt`,
+    /// before the block is even read.
     pub fn read_objset_verified(
         &self,
         bp: &BlkPtr,
         dir: u64,
+        encrypted: bool,
     ) -> Result<(ObjsetPhys, Option<String>), BibFsError> {
+        if encrypted && !bp.uses_crypt() {
+            return Err(corrupt(format!(
+                "object set at {:#x} (txg {}) of an encrypted dataset is not authenticated \
+                 (crypt bit clear)",
+                bp.dva(0).offset,
+                bp.phys_birth()
+            )));
+        }
         let b = self.read_bp(bp)?;
         let os =
             ObjsetPhys::parse(&b.data, b.endian).ok_or_else(|| corrupt("malformed object set"))?;
@@ -356,6 +371,13 @@ impl Pool {
             .ok()
             .and_then(|k| k.iter().find(|k| k.dir_obj == dir).cloned());
         let Some(key) = key else {
+            if encrypted {
+                // Never hand out an encrypted dataset's object set unverified.
+                return Err(BibFsError::Unsupported(format!(
+                    "object set at {:#x}: the dataset's encryption key is not loaded",
+                    bp.dva(0).offset
+                )));
+            }
             return Ok((os, None));
         };
         match key.objset_macs_ok(&b.data, b.endian) {

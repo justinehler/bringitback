@@ -100,9 +100,12 @@ fn lzo_btrfs(src: &[u8], max_out: usize, sectorsize: usize) -> Decoded {
             complete: false,
         };
     };
-    let total = (total as usize).min(src.len());
+    let declared = total as usize;
+    // The kernel rejects a header shorter than itself or longer than the extent
+    // (`-EUCLEAN`): a zeroed or truncated extent must not look like a finished one.
+    let mut complete = declared >= 4 && declared <= src.len();
+    let total = declared.min(src.len());
     let mut pos = 4usize;
-    let mut complete = true;
     while pos < total && out.len() < max_out {
         let room = sector - pos % sector;
         if room < 4 {
@@ -116,6 +119,9 @@ fn lzo_btrfs(src: &[u8], max_out: usize, sectorsize: usize) -> Decoded {
         pos += 4;
         let seg_len = seg_len as usize;
         if seg_len == 0 {
+            // A zero-length segment before the expected output length is reached
+            // (the loop guard) means the rest of the extent was zeroed or truncated.
+            complete = false;
             break;
         }
         let Some(seg) = src.get(pos..pos.saturating_add(seg_len)) else {
@@ -372,6 +378,89 @@ mod tests {
         let d = decompress(Compression::Lzo, &framed, data.len(), 4096);
         assert!(d.complete);
         assert_eq!(d.data, data);
+    }
+
+    /// Frames `data` the way Btrfs LZO does (4 KiB sectors).
+    fn lzo_frame(data: &[u8]) -> Vec<u8> {
+        let mut framed = vec![0u8; 4];
+        for seg in data.chunks(4096) {
+            let s = lzo_literal_stream(seg);
+            let room = 4096 - framed.len() % 4096;
+            if room < 4 {
+                framed.extend(std::iter::repeat_n(0u8, room));
+            }
+            framed.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            framed.extend_from_slice(&s);
+        }
+        let total = framed.len() as u32;
+        framed[..4].copy_from_slice(&total.to_le_bytes());
+        framed
+    }
+
+    #[test]
+    fn damaged_lzo_framing_is_incomplete() {
+        let data: Vec<u8> = (0..12_288u32).map(|i| (i % 13) as u8).collect();
+        let framed = lzo_frame(&data);
+        assert!(decompress(Compression::Lzo, &framed, data.len(), 4096).complete);
+
+        // A zero-length segment header (the rest of the extent zeroed) before the
+        // expected output length is reached: a prefix, never a finished extent.
+        let first = u32::from_le_bytes(framed[4..8].try_into().unwrap()) as usize;
+        let mut zeroed = framed.clone();
+        zeroed[8 + first..].fill(0);
+        let d = decompress(Compression::Lzo, &zeroed, data.len(), 4096);
+        assert!(!d.complete);
+        assert_eq!(d.data, data[..4096]);
+
+        // A fully zeroed extent (total length 0) and headers shorter than themselves.
+        for total in [0u32, 1, 3] {
+            let mut z = vec![0u8; framed.len()];
+            z[..4].copy_from_slice(&total.to_le_bytes());
+            let d = decompress(Compression::Lzo, &z, data.len(), 4096);
+            assert!(!d.complete, "total={total}");
+            assert!(d.data.is_empty());
+        }
+
+        // A declared length beyond the extent (truncated on disk) is incomplete even
+        // when the cut lands exactly on a segment boundary.
+        let cut = 8 + first;
+        let d = decompress(Compression::Lzo, &framed[..cut], data.len(), 4096);
+        assert!(!d.complete);
+
+        // A legitimately short final extent (Btrfs compresses up to i_size, so the
+        // stream may end before `ram_bytes`) still counts as complete.
+        let short = &data[..5000];
+        let d = decompress(Compression::Lzo, &lzo_frame(short), 8192, 4096);
+        assert!(d.complete);
+        assert_eq!(d.data, short);
+    }
+
+    #[test]
+    fn damaged_zlib_and_zstd_are_incomplete() {
+        let data: Vec<u8> = b"hello btrfs "
+            .iter()
+            .cycle()
+            .take(50_000)
+            .copied()
+            .collect();
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        let zs = ruzstd::encoding::compress_to_vec(
+            &data[..],
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        for (c, enc) in [(Compression::Zlib, &z), (Compression::Zstd, &zs)] {
+            // Truncated stream.
+            let d = decompress(c, &enc[..enc.len() / 2], data.len(), 4096);
+            assert!(!d.complete, "{c:?} truncated");
+            // Zeroed extent.
+            let d = decompress(c, &vec![0u8; enc.len()], data.len(), 4096);
+            assert!(!d.complete, "{c:?} zeroed");
+        }
+        // zlib's Adler-32 trailer catches damage the deflate stream itself tolerates.
+        let mut bad = z.clone();
+        let n = bad.len();
+        bad[n - 1] ^= 0xFF;
+        assert!(!decompress(Compression::Zlib, &bad, data.len(), 4096).complete);
     }
 
     #[test]

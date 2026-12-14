@@ -1385,15 +1385,19 @@ impl ZfsMounted {
                 ds.name
             )));
         }
-        let (os, mac_warning) = match self.pool.read_objset_verified(bp, ds.dir_obj) {
-            Ok(v) => v,
-            Err(e) => {
-                return Ok(Err(format!(
-                    "dataset {}: object set unreadable ({e})",
-                    ds.name
-                )))
-            }
-        };
+        let (os, mac_warning) =
+            match self
+                .pool
+                .read_objset_verified(bp, ds.dir_obj, ds.crypto.is_some())
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(Err(format!(
+                        "dataset {}: object set unreadable ({e})",
+                        ds.name
+                    )))
+                }
+            };
         if os.os_type != ost::ZFS {
             return Ok(Err(format!(
                 "dataset {} is not a filesystem (type {}); skipped",

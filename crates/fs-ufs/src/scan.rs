@@ -25,8 +25,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use bib_fs::stream::FlushPolicy;
 use bib_fs::tree::{fnv64, Emitter, Node, OrphanStream, TreeStream, MAX_DEPTH};
 use bib_fs::{
-    AllocationBitmap, BibFsError, BlockSweep, EntryKind, EntrySource, RecoveryHealth, ScanMode,
-    ScanOptions, SweepObserver,
+    AllocationBitmap, BibFsError, BlockSweep, EntryKind, EntrySource, ExtentRun, RecoveryHealth,
+    ScanMode, ScanOptions, SweepObserver,
 };
 use bib_io::bytes::display_bytes;
 use serde_json::{json, Map};
@@ -43,6 +43,9 @@ pub const TAG_INODE: u64 = 1 << 62;
 const PAYLOAD: u64 = (1 << 62) - 1;
 /// Most entries collected.
 pub const MAX_ENTRIES: usize = 1 << 22;
+/// Most deleted directory records queued by one scan (`<= MAX_ENTRIES`): directories
+/// full of deleted records, however hostile, cannot grow the queue without bound.
+pub const MAX_DELETED: usize = 1 << 20;
 /// Most bytes of inode table read at once.
 const TABLE_WINDOW: u64 = 1 << 20;
 /// Name-hint priorities: an orphaned directory's `..` pointing at another swept inode
@@ -78,21 +81,103 @@ fn dtype_matches(t: u8, d: &Dinode) -> bool {
     t == dtype::UNKNOWN || u16::from(t) == d.fmt() >> 12
 }
 
-/// Lists directory `d`: every record (live, deleted, `.` and `..`).
-fn list_dir(fs: &UfsFs, d: &Dinode, deleted: bool) -> Vec<Direct> {
-    list_dir_max(fs, d, deleted, MAX_DIR_BYTES)
+/// Lists directory `d`: every record (live, deleted, `.` and `..`). Fragments an
+/// earlier directory read of this scan already covered (`parsed`) are left out, so
+/// repeated or shared block pointers are parsed at most once per scan.
+fn list_dir(fs: &UfsFs, d: &Dinode, deleted: bool, parsed: &mut HashSet<u64>) -> Vec<Direct> {
+    parse_dir(fs, &read_dir_content(fs, d, MAX_DIR_BYTES, parsed), deleted)
+}
+
+fn parse_dir(fs: &UfsFs, data: &[u8], deleted: bool) -> Vec<Direct> {
+    let e = fs.sb().endian;
+    data.chunks(DIRBLKSIZ)
+        .enumerate()
+        .flat_map(|(i, c)| parse_chunk(c, e, (i * DIRBLKSIZ) as u64, deleted))
+        .collect()
+}
+
+/// Reads up to `max` bytes of directory `d` without the fragments already in `parsed`
+/// (adding the rest). A directory without such repeats reads exactly as
+/// [`UfsFs::read_content`]; otherwise the gaps are closed so each fragment's records
+/// appear once.
+fn read_dir_content(fs: &UfsFs, d: &Dinode, max: u64, parsed: &mut HashSet<u64>) -> Vec<u8> {
+    let unit = u64::from(fs.sb().fsize).max(DIRBLKSIZ as u64);
+    let len = d.size.min(max);
+    let ext = fs.extents(d, &fs.map(d));
+    let mut fresh: Vec<ExtentRun> = Vec::new();
+    let mut repeated = false;
+    for e in &ext {
+        if e.logical_offset >= len {
+            break;
+        }
+        let Some(phys) = e.phys_offset else {
+            continue;
+        };
+        let n = e.len.min(len - e.logical_offset);
+        let mut off = 0u64;
+        while off < n {
+            let at = phys.saturating_add(off);
+            let take = (unit - at % unit).min(n - off);
+            if parsed.insert(at / unit) {
+                match fresh.last_mut() {
+                    Some(r)
+                        if r.logical_end() == e.logical_offset + off
+                            && r.phys_offset.map(|p| p + r.len) == Some(at) =>
+                    {
+                        r.len += take;
+                    }
+                    _ => fresh.push(ExtentRun {
+                        logical_offset: e.logical_offset + off,
+                        phys_offset: Some(at),
+                        len: take,
+                    }),
+                }
+            } else {
+                repeated = true;
+            }
+            off += take;
+        }
+    }
+    let size = if repeated {
+        let mut logical = 0u64;
+        for r in &mut fresh {
+            r.logical_offset = logical;
+            logical += r.len;
+        }
+        logical
+    } else {
+        len
+    };
+    let mut buf = vec![0u8; usize::try_from(size).unwrap_or(0)];
+    let n = bib_fs::read_from_extents(fs.dev(), &fresh, size, 0, &mut buf).unwrap_or(0);
+    buf.truncate(n);
+    buf
+}
+
+/// Queues deleted record `p` unless the scan's [`MAX_DELETED`] budget is spent
+/// (warning once when it runs out).
+fn queue_deleted(
+    pending: &mut VecDeque<Pending>,
+    queued: &mut usize,
+    p: Pending,
+    em: &mut Emitter<'_>,
+) {
+    if *queued < MAX_DELETED {
+        *queued += 1;
+        pending.push_back(p);
+    } else if *queued == MAX_DELETED {
+        *queued += 1;
+        em.warn(format!(
+            "more than {MAX_DELETED} deleted names; the rest are skipped"
+        ));
+    }
 }
 
 /// Most bytes read from an orphaned directory found by the inode sweep.
 const MAX_ORPHAN_DIR_BYTES: u64 = 1 << 20;
 
 fn list_dir_max(fs: &UfsFs, d: &Dinode, deleted: bool, max: u64) -> Vec<Direct> {
-    let data = fs.read_content(d, max);
-    let e = fs.sb().endian;
-    data.chunks(DIRBLKSIZ)
-        .enumerate()
-        .flat_map(|(i, c)| parse_chunk(c, e, (i * DIRBLKSIZ) as u64, deleted))
-        .collect()
+    parse_dir(fs, &fs.read_content(d, max), deleted)
 }
 
 fn is_dot(name: &[u8]) -> bool {
@@ -260,6 +345,10 @@ pub fn scan(
         claimed: HashMap::new(),
     };
     let mut pending: VecDeque<Pending> = VecDeque::new();
+    // Deleted records queued so far, and directory fragments already parsed (both per
+    // scan).
+    let mut queued = 0usize;
+    let mut parsed: HashSet<u64> = HashSet::new();
     match fs.read_inode(ROOT_INO).filter(Dinode::is_dir) {
         None => em.warn("root inode 2 is not a readable directory"),
         Some(root) => {
@@ -271,17 +360,18 @@ pub fn scan(
                     opts.check_cancelled()?;
                 }
                 let parent_id = (dir.ino != ROOT_INO).then_some(dir.ino);
-                for rec in list_dir(fs, &dir, true) {
+                for rec in list_dir(fs, &dir, true, &mut parsed) {
                     if is_dot(&rec.name) {
                         continue;
                     }
                     if !rec.live {
-                        pending.push_back(Pending {
+                        let p = Pending {
                             rec,
                             parent_ino: dir.ino,
                             parent_id,
                             depth: 0,
-                        });
+                        };
+                        queue_deleted(&mut pending, &mut queued, p, em);
                         continue;
                     }
                     let ino = u64::from(rec.ino);
@@ -358,14 +448,15 @@ pub fn scan(
                 );
                 n.meta.insert("dirent_offset".into(), json!(rec.offset));
                 if d.is_dir() && p.depth < MAX_DEPTH {
-                    for c in list_dir(fs, &d, true) {
+                    for c in list_dir(fs, &d, true, &mut parsed) {
                         if !is_dot(&c.name) {
-                            pending.push_back(Pending {
+                            let child = Pending {
                                 rec: c,
                                 parent_ino: ino,
                                 parent_id: Some(id),
                                 depth: p.depth + 1,
-                            });
+                            };
+                            queue_deleted(&mut pending, &mut queued, child, em);
                         }
                     }
                 }
@@ -788,5 +879,47 @@ impl SweepObserver for InodeSweep<'_, '_> {
         self.catch_up(offset);
         self.consume(offset, data);
         self.maybe_flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bib_fs::ScanEvent;
+
+    #[test]
+    fn deleted_record_queue_is_capped_and_warns_once() {
+        let mut warnings = Vec::new();
+        let mut cb = |ev: ScanEvent| {
+            if let ScanEvent::Warning(w) = ev {
+                warnings.push(w);
+            }
+        };
+        let mut em = Emitter::new(&mut cb);
+        let mut pending = VecDeque::new();
+        // Two slots left in the scan's budget.
+        let mut queued = MAX_DELETED - 2;
+        for i in 0..1000u64 {
+            let p = Pending {
+                rec: Direct {
+                    ino: 100,
+                    dtype: dtype::REG,
+                    name: format!("x{i}").into_bytes(),
+                    offset: i * 16,
+                    live: false,
+                },
+                parent_ino: ROOT_INO,
+                parent_id: None,
+                depth: 0,
+            };
+            queue_deleted(&mut pending, &mut queued, p, &mut em);
+        }
+        drop(em);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings
+            .first()
+            .is_some_and(|w| w.contains("deleted names")));
+        const _: () = assert!(MAX_DELETED <= MAX_ENTRIES);
     }
 }

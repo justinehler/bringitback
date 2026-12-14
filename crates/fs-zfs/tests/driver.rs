@@ -20,7 +20,8 @@ use bib_fs::{
 };
 use bib_io::MemoryBlockDevice;
 use common::{
-    build, phys, Fixture, Options, BASE_TIME, FINAL_TXG, SECRET_PASSPHRASE, VAULT_KEY_HEX,
+    build, phys, Fixture, Options, BASE_TIME, FINAL_TXG, SECRET_PASSPHRASE, SHARED_DSL_DIRS,
+    SHARED_DSL_SNAPS, VAULT_KEY_HEX,
 };
 use fs_zfs::bytes::Endian;
 use fs_zfs::label::LABEL_SIZE;
@@ -684,6 +685,126 @@ fn native_encryption_locks_until_unlocked() {
         "{:?}",
         s.warnings
     );
+}
+
+/// Clearing `BP_USES_CRYPT` on an encrypted dataset's object set block pointer (the
+/// MOS still names its crypto key object) must not turn it into an unauthenticated
+/// cleartext object set: the object set is refused as `Corrupt`.
+#[test]
+fn encrypted_objset_crypt_bit_downgrade_is_refused() {
+    let f = build(Options {
+        encrypted_dataset: true,
+        strip_objset_crypt: true,
+        ..Options::default()
+    });
+    let dev = device(f.image.clone());
+
+    // Pool level: the MOS still says tank/secret is encrypted.
+    let pool = fs_zfs::pool::Pool::open(Arc::clone(&dev)).unwrap();
+    let rootbp = f.roots[&FINAL_TXG];
+    let mos = fs_zfs::dsl::load(&pool, &rootbp, "tank").unwrap();
+    let secret = mos
+        .datasets
+        .iter()
+        .find(|d| d.name == "tank/secret")
+        .unwrap();
+    assert!(secret.crypto.is_some());
+    assert!(!secret.head.bp.uses_crypt(), "fixture clears the crypt bit");
+    assert!(matches!(
+        pool.read_objset_verified(&secret.head.bp, secret.dir_obj, true),
+        Err(BibFsError::Corrupt(m)) if m.contains("crypt bit clear")
+    ));
+    // The same block pointer of an unencrypted dataset is an ordinary object set.
+    assert!(pool
+        .read_objset_verified(&secret.head.bp, secret.dir_obj, false)
+        .is_ok());
+
+    // Driver level: unlocking succeeds (the key object is intact), but the dataset's
+    // files are not listed from the downgraded object set.
+    let mut fs = ZfsDriver.open(Arc::clone(&dev)).unwrap();
+    fs.unlock(&password(SECRET_PASSPHRASE)).unwrap();
+    assert_eq!(unlocked(fs.as_ref()), vec!["tank/secret"]);
+    let s = scan(fs.as_ref(), &mode(ScanMode::FastOnly)).unwrap();
+    assert!(
+        s.warnings
+            .iter()
+            .any(|w| w.contains("tank/secret") && w.contains("crypt bit clear")),
+        "{:?}",
+        s.warnings
+    );
+    assert!(!s
+        .entries
+        .iter()
+        .any(|e| e.path.starts_with("/tank/secret/")));
+    // Unencrypted datasets are unaffected.
+    let m = by_path(&s.entries);
+    assert_eq!(
+        &read_all(fs.as_ref(), m["/tank/docs/readme.txt"]),
+        &f.live["/tank/docs/readme.txt"]
+    );
+
+    // The intact fixture still verifies: the crypt bit is set and, without the key,
+    // an encrypted object set is never handed out unverified.
+    let ok = encrypted_fixture(Endian::Little);
+    let pool = fs_zfs::pool::Pool::open(device(ok.image.clone())).unwrap();
+    let mos = fs_zfs::dsl::load(&pool, &ok.roots[&FINAL_TXG], "tank").unwrap();
+    let secret = mos
+        .datasets
+        .iter()
+        .find(|d| d.name == "tank/secret")
+        .unwrap();
+    assert!(secret.head.bp.uses_crypt());
+    assert!(matches!(
+        pool.read_objset_verified(&secret.head.bp, secret.dir_obj, true),
+        Err(BibFsError::Unsupported(_))
+    ));
+}
+
+/// DSL directories sharing one child-directory ZAP (each listing all the others) and
+/// one snapshot-name ZAP: every directory is queued once, the shared ZAPs are listed
+/// once, and the walk neither explodes quadratically nor duplicates snapshots.
+#[test]
+fn shared_dsl_zaps_are_walked_once() {
+    let f = build(Options {
+        shared_dsl_zaps: true,
+        ..Options::default()
+    });
+    let dev = device(f.image.clone());
+    let pool = fs_zfs::pool::Pool::open(Arc::clone(&dev)).unwrap();
+    let t = std::time::Instant::now();
+    let mos = fs_zfs::dsl::load(&pool, &f.roots[&FINAL_TXG], "tank").unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(20));
+    let evil: Vec<&fs_zfs::dsl::Dataset> = mos
+        .datasets
+        .iter()
+        .filter(|d| d.name == "tank/evil" || d.name.starts_with("tank/evil/"))
+        .collect();
+    // tank/evil plus each child directory exactly once, never re-entered through the
+    // shared child ZAP (no tank/evil/cN/cM).
+    assert_eq!(evil.len() as u64, SHARED_DSL_DIRS + 1);
+    let names: HashSet<&str> = evil.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names.len(), evil.len());
+    assert!(evil.iter().all(|d| d.name.matches('/').count() <= 2));
+    // The shared snapshot ZAP contributes its snapshots once for the whole pool.
+    let snaps: u64 = evil.iter().map(|d| d.snapshots.len() as u64).sum();
+    assert_eq!(snaps, SHARED_DSL_SNAPS);
+    assert!(
+        mos.warnings.iter().any(|w| w.contains("shared")),
+        "{:?}",
+        mos.warnings
+    );
+    // Warnings are reported once, not per repeat.
+    let unique: HashSet<&String> = mos.warnings.iter().collect();
+    assert_eq!(unique.len(), mos.warnings.len());
+    // The real datasets are still all there.
+    for name in ["tank", "tank/home"] {
+        assert!(mos.datasets.iter().any(|d| d.name == name), "{name}");
+    }
+
+    // The driver opens the pool and reports the damage.
+    let fs = ZfsDriver.open(dev).unwrap();
+    let warnings = fs.info().details["warnings"].to_string();
+    assert!(warnings.contains("shared"), "{warnings}");
 }
 
 #[test]

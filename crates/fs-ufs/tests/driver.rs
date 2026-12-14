@@ -19,7 +19,7 @@ use bib_fs::{
     SweepReport,
 };
 use bib_io::MemoryBlockDevice;
-use common::{pattern, standard, Fixture, Flavor};
+use common::{merged, pattern, r, standard, Fixture, Flavor, Ino, B};
 use fs_ufs::UfsDriver;
 
 const FLAVORS: [Flavor; 2] = [Flavor::Ufs1Be, Flavor::Ufs2Le];
@@ -332,4 +332,69 @@ fn falls_back_to_alternate_superblock_location() {
     let fs = open(img);
     let entries = scan(fs.as_ref(), ScanMode::FastOnly);
     find(&entries, "/docs/notes.txt", false);
+}
+
+/// A directory whose direct and indirect pointers all repeat one block of deleted
+/// records, and a second directory sharing that block: the block is parsed once per
+/// scan, so each deleted record is queued and reported once instead of once per
+/// pointer.
+#[test]
+fn repeated_directory_block_pointers_are_parsed_once() {
+    const DEAD: u32 = 30;
+    const FLOOD: u64 = 3;
+    const TWIN: u64 = 4;
+    for f in FLAVORS {
+        let mut b = B::new(f);
+        let bsize = u64::from(b.g.bsize);
+        let mut chunk = vec![r(".", FLOOD as u32, 4), r("..", 2, 4)];
+        for i in 0..DEAD {
+            chunk.push(merged(
+                Box::leak(format!("x{i}").into_boxed_str()),
+                100 + i,
+                8,
+            ));
+        }
+        let content = b.dir_content(&[chunk]);
+        let blk = b.file(&content)[0].1;
+        let ind = b.indirect(&(0..100).map(|k| (k, blk)).collect::<Vec<_>>());
+        let dir = |db: Vec<(usize, u64)>, ib: u64, size: u64| Ino {
+            mode: 0o040_755,
+            size,
+            db,
+            ib: [ib, 0, 0],
+            nlink: 2,
+            ..Ino::default()
+        };
+        b.inode(
+            FLOOD,
+            &dir((0..12).map(|k| (k, blk)).collect(), ind, 112 * bsize),
+        );
+        b.inode(TWIN, &dir(vec![(0, blk)], 0, bsize));
+        b.dir(
+            2,
+            &[vec![
+                r(".", 2, 4),
+                r("..", 2, 4),
+                r("flood", FLOOD as u32, 4),
+                r("twin", TWIN as u32, 4),
+            ]],
+            false,
+        );
+        let fs = open(b.finish());
+        let t = std::time::Instant::now();
+        let entries = scan(fs.as_ref(), ScanMode::FastOnly);
+        assert!(t.elapsed() < std::time::Duration::from_secs(20));
+        let dead: Vec<&FsEntry> = entries.iter().filter(|e| e.deleted).collect();
+        assert_eq!(
+            dead.len() as u32,
+            DEAD,
+            "{f:?}: one entry per deleted record"
+        );
+        let paths: std::collections::HashSet<&str> = dead.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths.len(), dead.len(), "{f:?}");
+        assert!(dead.iter().all(|e| e.path.starts_with("/flood/x")), "{f:?}");
+        for p in ["/flood", "/twin"] {
+            find(&entries, p, false);
+        }
+    }
 }

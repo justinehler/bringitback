@@ -56,6 +56,9 @@ const PAYLOAD: u64 = (1 << 61) - 1;
 pub const MAX_ENTRIES: usize = 1 << 22;
 /// Largest directory read (blocks).
 pub const MAX_DIR_BLOCKS: usize = 1 << 16;
+/// Most deleted names queued by one scan (`<= MAX_ENTRIES`): a directory full of dead
+/// dentries, however hostile, cannot grow the deleted-name queues without bound.
+pub const MAX_DELETED: usize = 1 << 20;
 /// Most bytes of node segments the driver's own sweep reads in
 /// [`ScanMode::DeepMetadata`] (unlimited in [`ScanMode::FullWithCarve`] and when the
 /// engine's sweep is shared).
@@ -117,6 +120,48 @@ struct Walk {
     by_ino: HashMap<u32, usize>,
     deleted: Vec<DelDentry>,
     problems: Vec<String>,
+    /// Dentry blocks already parsed (each at most once per scan).
+    parsed: HashSet<u32>,
+    /// Room left for deleted names.
+    budget: DeletedBudget,
+}
+
+/// Room left for deleted names in one scan ([`MAX_DELETED`]), reported once when
+/// exhausted.
+#[derive(Debug)]
+struct DeletedBudget {
+    left: usize,
+    exhausted: bool,
+}
+
+impl Default for DeletedBudget {
+    fn default() -> Self {
+        Self::new(MAX_DELETED)
+    }
+}
+
+impl DeletedBudget {
+    fn new(cap: usize) -> Self {
+        Self {
+            left: cap,
+            exhausted: false,
+        }
+    }
+
+    /// Takes room for one more deleted name. `Err(Some(warning))` the first time the
+    /// budget runs out, `Err(None)` afterwards.
+    fn take(&mut self) -> Result<(), Option<String>> {
+        if let Some(l) = self.left.checked_sub(1) {
+            self.left = l;
+            return Ok(());
+        }
+        if std::mem::replace(&mut self.exhausted, true) {
+            return Err(None);
+        }
+        Err(Some(format!(
+            "more than {MAX_DELETED} deleted names; the rest are skipped"
+        )))
+    }
 }
 
 impl Walk {
@@ -134,7 +179,9 @@ impl Walk {
     }
 }
 
-/// Lists a directory: `(dentry, block address)` pairs.
+/// Lists a directory: `(dentry, block address)` pairs. Dentry blocks already in
+/// `parsed` (repeated block pointers, or blocks another directory of this scan owns)
+/// are skipped, so each is parsed at most once per scan.
 fn list_dir(
     fs: &F2fsFs,
     src: &dyn NodeSource,
@@ -142,6 +189,7 @@ fn list_dir(
     addr: u32,
     inode: &Inode,
     deleted: bool,
+    parsed: &mut HashSet<u32>,
 ) -> (Vec<(Dentry, u32)>, u32) {
     if inode.has_inline_dentry() {
         let l = Layout::inline(inode.inline_area.len());
@@ -151,7 +199,7 @@ fn list_dir(
     let map = map_blocks(src, ino, inode);
     let mut out = Vec::new();
     for (_, blk) in map.iter().take(MAX_DIR_BLOCKS) {
-        if !fs.sb().is_main_block(blk) {
+        if !fs.sb().is_main_block(blk) || !parsed.insert(blk) {
             continue;
         }
         let Some(b) = fs.read_block(u64::from(blk)) else {
@@ -190,7 +238,7 @@ fn walk(view: &View<'_>, deleted: bool, opts: &ScanOptions) -> Result<Walk, BibF
         if steps & 0xFF == 0 {
             opts.check_cancelled()?;
         }
-        let (entries, damaged) = list_dir(fs, view, dino, daddr, &dinode, deleted);
+        let (entries, damaged) = list_dir(fs, view, dino, daddr, &dinode, deleted, &mut w.parsed);
         if damaged > 0 {
             w.problems.push(format!(
                 "directory {dino}: {damaged} unreadable node block(s)"
@@ -198,6 +246,13 @@ fn walk(view: &View<'_>, deleted: bool, opts: &ScanOptions) -> Result<Walk, BibF
         }
         for (d, blk) in entries {
             if !d.live {
+                if let Err(warning) = w.budget.take() {
+                    if let Some(m) = warning {
+                        // First, so the capped list of reported problems keeps it.
+                        w.problems.insert(0, m);
+                    }
+                    continue;
+                }
                 w.deleted.push(DelDentry {
                     parent_ino: dino,
                     parent_id: (dino != root).then_some(u64::from(dino)),
@@ -639,6 +694,10 @@ struct Out<'a> {
     listed_dirs: HashSet<(u32, u32)>,
     /// Deleted names whose inode only the node sweep may supply.
     held: VecDeque<DelDentry>,
+    /// Dentry blocks already parsed by this scan (the live walk's included).
+    parsed: HashSet<u32>,
+    /// Room left for the children of deleted directories.
+    deleted_budget: DeletedBudget,
 }
 
 impl Out<'_> {
@@ -733,8 +792,17 @@ fn resolve_deleted(
                     && dd.depth < MAX_DEPTH
                     && out.listed_dirs.insert((d.ino, inode.generation))
                 {
-                    let (children, _) = list_dir(cx.fs, &chain, d.ino, addr, &inode, true);
+                    let (children, _) =
+                        list_dir(cx.fs, &chain, d.ino, addr, &inode, true, &mut out.parsed);
                     for (c, blk) in children {
+                        match out.deleted_budget.take() {
+                            Ok(()) => {}
+                            Err(Some(w)) => {
+                                em.warn(w);
+                                break;
+                            }
+                            Err(None) => break,
+                        }
                         queue.push_back(DelDentry {
                             parent_ino: d.ino,
                             parent_id: Some(id),
@@ -928,7 +996,7 @@ pub fn scan_current(
     let cur = fs.view(fs.current());
 
     em.phase("live tree");
-    let w = walk(&cur, true, opts)?;
+    let mut w = walk(&cur, true, opts)?;
     for p in w.problems.iter().take(64) {
         em.warn(p.clone());
     }
@@ -941,6 +1009,9 @@ pub fn scan_current(
         used_sweep: HashSet::new(),
         listed_dirs: HashSet::new(),
         held: VecDeque::new(),
+        parsed: std::mem::take(&mut w.parsed),
+        // The live walk's deleted names already used part of the budget.
+        deleted_budget: std::mem::take(&mut w.budget),
     };
     for f in &w.found {
         let parent = (f.parent != root).then_some(u64::from(f.parent));
@@ -1102,4 +1173,28 @@ pub fn scan_checkpoint(
         nodes.push(n);
     }
     emit_nodes(nodes, bitmap, opts, em).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleted_budget_warns_once_and_stays_shut() {
+        let mut b = DeletedBudget::new(3);
+        for _ in 0..3 {
+            assert_eq!(b.take(), Ok(()));
+        }
+        let first = b.take();
+        assert!(matches!(&first, Err(Some(w)) if w.contains("deleted names")));
+        for _ in 0..1000 {
+            assert_eq!(b.take(), Err(None));
+        }
+        // A budget handed on keeps its state: no second warning.
+        let mut moved = std::mem::take(&mut b);
+        assert_eq!(moved.take(), Err(None));
+        // The default is the scan-wide cap, below the entry limit.
+        assert_eq!(DeletedBudget::default().left, MAX_DELETED);
+        const _: () = assert!(MAX_DELETED <= MAX_ENTRIES);
+    }
 }

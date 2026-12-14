@@ -952,7 +952,25 @@ pub struct Options {
     /// No block (data included) carries a checksum: only the MACs of the encrypted
     /// datasets protect their blocks, so mutations reach the MAC checks.
     pub no_checksums: bool,
+    /// Clears `BP_USES_CRYPT` on the encrypted datasets' object set block pointers
+    /// (their checksums stay valid): a cleartext downgrade of an encrypted dataset.
+    pub strip_objset_crypt: bool,
+    /// Hostile space maps: every one claims a 1 GiB `smp_length`, metaslab 1 shares
+    /// metaslab 0's space map object, and metaslab 2's space map claims 2^40 blocks
+    /// (all holes past its first).
+    pub hostile_space_maps: bool,
+    /// Hostile DSL graph in the final txg: `tank/evil` and [`SHARED_DSL_DIRS`] child
+    /// directories all share one child-directory ZAP (listing those children) and one
+    /// head dataset whose snapshot-name ZAP lists [`SHARED_DSL_SNAPS`] snapshots.
+    pub shared_dsl_zaps: bool,
 }
+
+/// Child directories of `tank/evil` with [`Options::shared_dsl_zaps`].
+pub const SHARED_DSL_DIRS: u64 = 300;
+/// Snapshots in the shared snapshot-name ZAP with [`Options::shared_dsl_zaps`].
+pub const SHARED_DSL_SNAPS: u64 = 1500;
+/// First MOS object of the [`Options::shared_dsl_zaps`] graph.
+const SHARED_DSL_BASE: u64 = 1000;
 
 impl Default for Options {
     fn default() -> Self {
@@ -961,6 +979,9 @@ impl Default for Options {
             encrypted_dataset: false,
             fuzzable: false,
             no_checksums: false,
+            strip_objset_crypt: false,
+            hostile_space_maps: false,
+            shared_dsl_zaps: false,
         }
     }
 }
@@ -1227,9 +1248,12 @@ fn write_txg(
     for ds in &st.encrypted {
         w.tag = Tag::Meta(ds.dir, txg);
         w.crypt = Some(Arc::clone(&ds.key));
-        let bp = write_fs(w, ds.dir, &ds.fs);
+        let mut bp = write_fs(w, ds.dir, &ds.fs);
         w.crypt = None;
         assert!(bp.uses_crypt());
+        if o.strip_objset_crypt {
+            bp.words[6] &= !(1 << 61);
+        }
         encrypted_bps.push(bp);
     }
     w.tag = Tag::Meta(0, txg);
@@ -1270,6 +1294,31 @@ fn write_txg(
     }
     for ds in &st.encrypted {
         kids.push((ds.name.as_bytes().to_vec(), 8, vec![ds.dir]));
+    }
+    if o.shared_dsl_zaps && final_alloc.is_some() {
+        let base = SHARED_DSL_BASE;
+        let (zap_obj, snaps_obj) = (base + SHARED_DSL_DIRS + 1, base + SHARED_DSL_DIRS + 2);
+        let (head_obj, snap_obj) = (base + SHARED_DSL_DIRS + 3, base + SHARED_DSL_DIRS + 4);
+        kids.push((b"evil".to_vec(), 8, vec![base]));
+        for i in 0..=SHARED_DSL_DIRS {
+            d.insert(base + i, dsl_dir(w, head_obj, mos::ROOT_DIR, zap_obj));
+        }
+        let children: Vec<(Vec<u8>, u8, Vec<u64>)> = (1..=SHARED_DSL_DIRS)
+            .map(|i| (format!("c{i}").into_bytes(), 8, vec![base + i]))
+            .collect();
+        d.insert(zap_obj, w.zap(ot::DSL_DIR_CHILD_MAP, &children, false));
+        let snaps: Vec<(Vec<u8>, u8, Vec<u64>)> = (0..SHARED_DSL_SNAPS)
+            .map(|i| (format!("s{i}").into_bytes(), 8, vec![snap_obj]))
+            .collect();
+        d.insert(snaps_obj, w.zap(ot::DSL_DS_SNAP_MAP, &snaps, false));
+        d.insert(
+            head_obj,
+            dsl_dataset(w, base, snaps_obj, 0, BASE_TIME, 3, 0xE111, &tank_bp),
+        );
+        d.insert(
+            snap_obj,
+            dsl_dataset(w, base, 0, 0, BASE_TIME, 3, 0xE112, &tank_bp),
+        );
     }
     d.insert(
         mos::ROOT_DIR,
@@ -1398,7 +1447,12 @@ fn write_txg(
     let mut ms_arr = vec![0u8; 512];
     for (i, ents) in sm_entries.iter().enumerate() {
         let obj = mos::SM0 + i as u64;
-        put(&mut ms_arr, i * 8, &e.put_u64(obj));
+        let listed = if o.hostile_space_maps && i == 1 {
+            mos::SM0
+        } else {
+            obj
+        };
+        put(&mut ms_arr, i * 8, &e.put_u64(listed));
         let words = encode_one_word(ents);
         let mut bytes: Vec<u8> = words.iter().flat_map(|x| e.put_u64(*x)).collect();
         let len = bytes.len() as u64;
@@ -1412,6 +1466,12 @@ fn write_txg(
         let mut bonus = vec![0u8; 24];
         put(&mut bonus, 0, &e.put_u64(obj));
         put(&mut bonus, 8, &e.put_u64(len));
+        if o.hostile_space_maps {
+            put(&mut bonus, 8, &e.put_u64(1 << 30));
+            if i == 2 {
+                sm.maxblkid = 1 << 40;
+            }
+        }
         sm.bonus = bonus;
         sm.bonuslen = 24;
         d.insert(obj, sm);

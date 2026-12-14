@@ -18,8 +18,8 @@ use bib_fs::{
 };
 use bib_io::MemoryBlockDevice;
 use common::{
-    iso_joliet, iso_rock_ridge, lbn, pattern, udf_standard, UdfFixture, ISO_MS, PART_START, SS,
-    T_MS,
+    cs0_8, dstring, fid, file_fe, iso_joliet, iso_rock_ridge, lbn, long_ad, pattern, short_ad, tag,
+    ts, udf_standard, Udf, UdfFixture, ISO_MS, PART_START, SS, T_MS,
 };
 use fs_udf::UdfDriver;
 
@@ -284,4 +284,81 @@ fn iso_rock_ridge_attributes() {
     let link = find(&entries, "/link", false);
     assert_eq!(link.kind, EntryKind::Symlink);
     assert_eq!(read_all(fs.as_ref(), link), b"../docs/x");
+}
+
+/// A directory whose allocation descriptors all repeat one block of deleted FIDs, and
+/// a second directory sharing that block: the block is parsed once per scan, so each
+/// deleted FID is queued and reported once instead of once per descriptor.
+#[test]
+fn repeated_directory_extents_are_parsed_once() {
+    const DEAD: u32 = 40;
+    const FLOOD: u32 = 50;
+    const TWIN: u32 = 51;
+    const DIRBLK: u32 = 52;
+    let mut u = Udf::new("NSR03");
+    let mut fsd = vec![0u8; SS];
+    fsd[16..28].copy_from_slice(&ts());
+    fsd[112..240].copy_from_slice(&dstring("BIB Logical", 128));
+    fsd[304..336].copy_from_slice(&dstring("BIB FileSet", 32));
+    fsd[400..416].copy_from_slice(&long_ad(SS as u32, 0, lbn::ROOT, 0));
+    tag(&mut fsd, 256, 3, lbn::FSD, 512);
+    u.write_block(lbn::FSD, &fsd, true);
+
+    // The shared block: parent FID plus deleted FIDs naming never-written ICBs.
+    let mut dir = fid(None, 0x0A, lbn::ROOT, SS as u32, DIRBLK);
+    for i in 0..DEAD {
+        let name = cs0_8(&format!("x{i}"));
+        dir.extend(fid(Some(name), 0x04, 300 + i, SS as u32, DIRBLK));
+    }
+    assert!(dir.len() <= SS);
+    u.write_block(DIRBLK, &dir, true);
+    let dir_fe = |repeats: u32| {
+        let ads: Vec<u8> = (0..repeats)
+            .flat_map(|_| short_ad(SS as u32, 0, DIRBLK))
+            .collect();
+        let mut fe = file_fe(ads, 0, u64::from(repeats) * SS as u64);
+        fe.file_type = 4;
+        fe
+    };
+    // As many short_ads as fit in the File Entry.
+    let repeats = ((SS - 176) / 8) as u32;
+    u.fe(FLOOD, &dir_fe(repeats), true);
+    u.fe(TWIN, &dir_fe(1), true);
+
+    let mut root = fid(None, 0x0A, lbn::ROOT, SS as u32, lbn::ROOT_DIR);
+    root.extend(fid(
+        Some(cs0_8("flood")),
+        0x02,
+        FLOOD,
+        SS as u32,
+        lbn::ROOT_DIR,
+    ));
+    root.extend(fid(
+        Some(cs0_8("twin")),
+        0x02,
+        TWIN,
+        SS as u32,
+        lbn::ROOT_DIR,
+    ));
+    u.write_block(lbn::ROOT_DIR, &root, true);
+    let mut rfe = file_fe(
+        short_ad(root.len() as u32, 0, lbn::ROOT_DIR),
+        0,
+        root.len() as u64,
+    );
+    rfe.file_type = 4;
+    u.fe(lbn::ROOT, &rfe, true);
+
+    let fs = open(u.finish(0x0201));
+    let t = std::time::Instant::now();
+    let entries = scan(fs.as_ref(), ScanMode::FastOnly);
+    assert!(t.elapsed() < std::time::Duration::from_secs(20));
+    let dead: Vec<&FsEntry> = entries.iter().filter(|e| e.deleted).collect();
+    assert_eq!(dead.len() as u32, DEAD, "one entry per deleted FID");
+    let paths: std::collections::HashSet<&str> = dead.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths.len(), dead.len());
+    assert!(dead.iter().all(|e| e.path.starts_with("/flood/x")));
+    for p in ["/flood", "/twin"] {
+        find(&entries, p, false);
+    }
 }
