@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -262,12 +262,161 @@ pub const APP_SECRET_LEN: usize = 32;
 /// and the app then proves it is the process that launched the helper by revealing a
 /// secret whose SHA-256 (`app_commit`) was handed to the helper at launch. The secret
 /// itself never touches the disk or the command line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelperMutualAuth {
     /// SHA-256 of the app's in-memory secret ([`app_commit_for`]).
     pub app_commit: [u8; 32],
     /// When known, the user id that must own the token file (Unix).
     pub token_owner_uid: Option<u32>,
+    /// When set (reverse-connected Unix helpers), the session directory in which the
+    /// helper proves it runs as root before the app reveals its secret: it creates
+    /// [`ROOT_PROOF_SUBDIR`]`/`[`ROOT_PROOF_FILE`] holding [`helper_nonce_commit`] of a
+    /// fresh nonce, and sends that nonce after the token. See [`RootProof`].
+    pub root_proof_dir: Option<PathBuf>,
+}
+
+/// Bytes of the helper's per-session nonce (see [`HelperMutualAuth::root_proof_dir`]).
+pub const HELPER_NONCE_LEN: usize = 32;
+/// Root-owned (`0755`) subdirectory of the session directory holding the commitment.
+pub const ROOT_PROOF_SUBDIR: &str = "root";
+/// Root-owned (`0644`) commitment file inside [`ROOT_PROOF_SUBDIR`].
+pub const ROOT_PROOF_FILE: &str = "helper.commit";
+
+/// The commitment a helper writes for its nonce (SHA-256, domain separated).
+pub fn helper_nonce_commit(nonce: &[u8; HELPER_NONCE_LEN]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"bib-helper-root-nonce-v1");
+    h.update(nonce);
+    h.finalize().into()
+}
+
+/// What the app checks before revealing its secret to a reverse-connected helper.
+///
+/// A same-user process can read the one-time token and race the real helper to the
+/// socket, but it cannot create a file owned by root, cannot replace one inside a
+/// root-owned `0755` directory, and cannot invert the SHA-256 commitment. So the app
+/// requires the connecting peer to send a nonce whose commitment sits in a root-owned
+/// file in the session directory before `app_secret` ever leaves the process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootProof {
+    /// The session directory passed to the helper as its proof directory.
+    pub dir: PathBuf,
+    /// Require the proof directory and file to be owned by uid 0 (always on in the
+    /// app; unit tests that run unprivileged turn it off).
+    pub require_root_owner: bool,
+}
+
+/// Creates the root proof in `dir` for a fresh nonce (helper side) and returns the
+/// nonce. The directory is created with `mkdir` (never reused) and the file with
+/// `O_CREAT|O_EXCL|O_NOFOLLOW`, so nothing planted beforehand is followed or trusted.
+#[cfg(unix)]
+fn create_root_proof(dir: &Path) -> std::io::Result<[u8; HELPER_NONCE_LEN]> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let nonce = crate::util::random_bytes::<HELPER_NONCE_LEN>();
+    use std::os::unix::fs::PermissionsExt;
+    let sub = dir.join(ROOT_PROOF_SUBDIR);
+    std::fs::DirBuilder::new().mode(0o755).create(&sub)?;
+    // The app must be able to read the proof whatever the helper's umask: set the
+    // modes through the opened handles (fchmod), never by path, so nothing swapped in
+    // meanwhile is changed.
+    let d = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY)
+        .open(&sub)?;
+    d.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(sub.join(ROOT_PROOF_FILE))?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    f.write_all(&helper_nonce_commit(&nonce))?;
+    f.flush()?;
+    Ok(nonce)
+}
+
+/// Removes what [`create_root_proof`] created (so the unprivileged app can delete the
+/// session directory afterwards).
+#[cfg(unix)]
+fn remove_root_proof(dir: &Path) {
+    let sub = dir.join(ROOT_PROOF_SUBDIR);
+    let _ = std::fs::remove_file(sub.join(ROOT_PROOF_FILE));
+    let _ = std::fs::remove_dir(&sub);
+}
+
+/// Verifies (app side) that `nonce` matches a commitment in a root proof under
+/// `proof.dir`. Symbolic links, group/world-writable entries, the wrong owner and a
+/// non-matching digest are all rejected.
+fn verify_root_proof(proof: &RootProof, nonce: &[u8; HELPER_NONCE_LEN]) -> std::io::Result<()> {
+    let denied = |why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("helper root proof rejected: {why}"),
+        )
+    };
+    let sub = proof.dir.join(ROOT_PROOF_SUBDIR);
+    let file = sub.join(ROOT_PROOF_FILE);
+    let check = |path: &Path, want_dir: bool| -> std::io::Result<std::fs::Metadata> {
+        let m = std::fs::symlink_metadata(path).map_err(|_| denied("missing"))?;
+        if m.file_type().is_symlink() {
+            return Err(denied("symbolic link"));
+        }
+        let right_type = if want_dir { m.is_dir() } else { m.is_file() };
+        if !right_type {
+            return Err(denied("wrong file type"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if m.mode() & 0o022 != 0 {
+                return Err(denied("writable by other users"));
+            }
+            if proof.require_root_owner && m.uid() != 0 {
+                return Err(denied("not owned by root"));
+            }
+        }
+        #[cfg(not(unix))]
+        if proof.require_root_owner {
+            return Err(denied("ownership cannot be verified on this platform"));
+        }
+        Ok(m)
+    };
+    check(&sub, true)?;
+    let meta = check(&file, false)?;
+    if meta.len() != 32 {
+        return Err(denied("wrong size"));
+    }
+    let mut oo = std::fs::OpenOptions::new();
+    oo.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let mut f = oo.open(&file).map_err(|_| denied("unreadable"))?;
+    // The file must still be the one checked above.
+    let opened = f.metadata()?;
+    if !opened.is_file() {
+        return Err(denied("wrong file type"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.ino() != meta.ino() || opened.dev() != meta.dev() {
+            return Err(denied("replaced while checking"));
+        }
+        if proof.require_root_owner && opened.uid() != 0 {
+            return Err(denied("not owned by root"));
+        }
+    }
+    let mut digest = [0u8; 32];
+    f.read_exact(&mut digest)?;
+    if !constant_time_eq(&digest, &helper_nonce_commit(nonce)) {
+        return Err(denied("nonce does not match the commitment"));
+    }
+    Ok(())
 }
 
 /// A fresh random app secret for [`HelperMutualAuth`] (keep it in memory only).
@@ -360,9 +509,15 @@ fn helper_handshake(
     stream: &mut (impl Read + Write),
     token: &str,
     auth: Option<&HelperMutualAuth>,
+    nonce: Option<&[u8; HELPER_NONCE_LEN]>,
 ) -> std::io::Result<()> {
-    stream.write_all(token.as_bytes())?;
-    stream.write_all(b"\n")?;
+    let mut first = token.as_bytes().to_vec();
+    first.push(b'\n');
+    if let Some(nonce) = nonce {
+        first.extend_from_slice(bib_io::bytes::to_hex(nonce).as_bytes());
+        first.push(b'\n');
+    }
+    stream.write_all(&first)?;
     stream.flush()?;
     let Some(auth) = auth else {
         return Ok(());
@@ -424,8 +579,26 @@ fn connect_unix(
 ) -> std::io::Result<()> {
     use std::os::unix::net::UnixStream;
     let token = read_and_unlink_token(token_file, auth.and_then(|a| a.token_owner_uid))?;
-    let mut stream = UnixStream::connect(socket_path)?;
-    helper_handshake(&mut stream, &token, auth)?;
+    let proof_dir = auth.and_then(|a| a.root_proof_dir.as_deref());
+    let nonce = match proof_dir {
+        Some(dir) => match create_root_proof(dir) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                remove_root_proof(dir);
+                return Err(e);
+            }
+        },
+        None => None,
+    };
+    let handshake = UnixStream::connect(socket_path).and_then(|mut stream| {
+        helper_handshake(&mut stream, &token, auth, nonce.as_ref()).map(|()| stream)
+    });
+    // The proof has served its purpose once the app answered (or failed to): remove
+    // it so the unprivileged app can delete its session directory.
+    if let Some(dir) = proof_dir {
+        remove_root_proof(dir);
+    }
+    let mut stream = handshake?;
     let mut reader = stream.try_clone()?;
     serve(&mut reader, &mut stream, policy)
 }
@@ -470,7 +643,7 @@ fn connect_tcp(
     let token = read_and_unlink_token(token_file, auth.and_then(|a| a.token_owner_uid))?;
     let mut stream = TcpStream::connect(parsed)?;
     let _ = stream.set_nodelay(true);
-    helper_handshake(&mut stream, &token, auth)?;
+    helper_handshake(&mut stream, &token, auth, None)?;
     let mut reader = stream.try_clone()?;
     serve(&mut reader, &mut stream, policy)
 }
@@ -486,7 +659,7 @@ where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
-    accept_inner(reader, writer, expected_token, None)
+    accept_inner(reader, writer, expected_token, None, None)
 }
 
 /// Like [`accept_authenticated`], then proves the app's identity to a helper started
@@ -502,7 +675,31 @@ where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
-    accept_inner(reader, writer, expected_token, Some(app_secret))
+    accept_inner(reader, writer, expected_token, Some(app_secret), None)
+}
+
+/// Like [`accept_authenticated_mutual`], but before revealing `app_secret` also reads
+/// the helper's nonce (sent after the token) and requires it to match the root-owned
+/// commitment described by `proof` ([`RootProof`]). A peer that only stole the token
+/// never receives the secret.
+pub fn accept_authenticated_mutual_root<R, W>(
+    reader: R,
+    writer: W,
+    expected_token: &str,
+    app_secret: &[u8; APP_SECRET_LEN],
+    proof: &RootProof,
+) -> Result<HelperClient>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    accept_inner(
+        reader,
+        writer,
+        expected_token,
+        Some(app_secret),
+        Some(proof),
+    )
 }
 
 fn accept_inner<R, W>(
@@ -510,6 +707,7 @@ fn accept_inner<R, W>(
     mut writer: W,
     expected_token: &str,
     app_secret: Option<&[u8; APP_SECRET_LEN]>,
+    proof: Option<&RootProof>,
 ) -> Result<HelperClient>
 where
     R: Read + Send + 'static,
@@ -527,6 +725,23 @@ where
             std::io::ErrorKind::PermissionDenied,
             "helper authentication failed",
         )));
+    }
+    if let Some(proof) = proof {
+        // `<64 hex digits>\n`: the helper's nonce.
+        let mut line = [0u8; HELPER_NONCE_LEN * 2 + 1];
+        reader.read_exact(&mut line)?;
+        let nonce = line
+            .split_last()
+            .filter(|(nl, _)| **nl == b'\n')
+            .and_then(|(_, hex)| std::str::from_utf8(hex).ok())
+            .and_then(parse_app_commit);
+        let Some(nonce) = nonce else {
+            return Err(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "helper root proof rejected: malformed nonce",
+            )));
+        };
+        verify_root_proof(proof, &nonce)?;
     }
     if let Some(secret) = app_secret {
         let mut line = bib_io::bytes::to_hex(secret).into_bytes();
@@ -1358,6 +1573,7 @@ mod tests {
         let auth = HelperMutualAuth {
             app_commit: app_commit_for(&secret),
             token_owner_uid: None,
+            root_proof_dir: None,
         };
         let commit_hex = bib_io::bytes::to_hex(&auth.app_commit);
         assert_eq!(parse_app_commit(&commit_hex), Some(auth.app_commit));
@@ -1369,6 +1585,7 @@ mod tests {
             std::fs::write(&tok_file, token).unwrap();
             let listener = UnixListener::bind(&sock).unwrap();
             let (sock_bg, tok_bg) = (sock.clone(), tok_file.clone());
+            let auth_bg = auth.clone();
             let server = std::thread::spawn(move || {
                 connect_and_serve_unix_mutual(
                     &sock_bg,
@@ -1376,7 +1593,7 @@ mod tests {
                     &HelperPolicy {
                         allow_regular_files: true,
                     },
-                    &auth,
+                    &auth_bg,
                 )
             });
             let (stream, _) = listener.accept().unwrap();
@@ -1405,6 +1622,240 @@ mod tests {
             }
             assert!(!tok_file.exists());
         }
+    }
+
+    /// A writer whose bytes the test can inspect after handing it to the client.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_proof_handshake_serves_and_cleans_up() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("disk.img");
+        let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&img, &data).unwrap();
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let secret = generate_app_secret();
+        let auth = HelperMutualAuth {
+            app_commit: app_commit_for(&secret),
+            token_owner_uid: None,
+            root_proof_dir: Some(dir.path().to_path_buf()),
+        };
+        let sock = dir.path().join("h.sock");
+        let tok_file = dir.path().join("tok");
+        std::fs::write(&tok_file, token).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (sock_bg, tok_bg) = (sock.clone(), tok_file.clone());
+        let server = std::thread::spawn(move || {
+            connect_and_serve_unix_mutual(
+                &sock_bg,
+                &tok_bg,
+                &HelperPolicy {
+                    allow_regular_files: true,
+                },
+                &auth,
+            )
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let reader = stream.try_clone().unwrap();
+        // Tests run unprivileged, so the owner check is off; everything else applies.
+        let proof = RootProof {
+            dir: dir.path().to_path_buf(),
+            require_root_owner: false,
+        };
+        let client = Arc::new(
+            accept_authenticated_mutual_root(reader, stream, token, &secret, &proof).unwrap(),
+        );
+        let dev = client.open_device(&img.to_string_lossy()).unwrap();
+        let mut buf = vec![0u8; 4096];
+        dev.read_exact_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..], &data[..4096]);
+        // The helper removed its proof once the app answered.
+        assert!(!dir.path().join(ROOT_PROOF_SUBDIR).exists());
+        drop(dev);
+        drop(client);
+        server.join().unwrap().unwrap();
+    }
+
+    /// Plants a proof directory/file for `nonce` and returns the session dir.
+    fn plant_proof(nonce: &[u8; HELPER_NONCE_LEN]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join(ROOT_PROOF_SUBDIR);
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join(ROOT_PROOF_FILE), helper_nonce_commit(nonce)).unwrap();
+        #[cfg(unix)]
+        {
+            // Independent of the test runner's umask: what a root helper creates.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(
+                sub.join(ROOT_PROOF_FILE),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    /// Runs the app side against a peer that sends `token` and `nonce_line`; returns
+    /// whether it succeeded and everything the app wrote to the peer.
+    fn app_side(
+        proof: &RootProof,
+        nonce_line: &[u8],
+        secret: &[u8; APP_SECRET_LEN],
+    ) -> (bool, Vec<u8>) {
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut incoming = format!("{token}\n").into_bytes();
+        incoming.extend_from_slice(nonce_line);
+        let sink = Sink::default();
+        let r = accept_authenticated_mutual_root(
+            std::io::Cursor::new(incoming),
+            sink.clone(),
+            token,
+            secret,
+            proof,
+        );
+        let written = sink.0.lock().unwrap().clone();
+        (r.is_ok(), written)
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn token_thief_without_root_proof_never_gets_the_app_secret() {
+        let secret = generate_app_secret();
+        let secret_hex = bib_io::bytes::to_hex(&secret).into_bytes();
+        let real_nonce = [0x5au8; HELPER_NONCE_LEN];
+        let dir = plant_proof(&real_nonce);
+        let proof = RootProof {
+            dir: dir.path().to_path_buf(),
+            require_root_owner: false,
+        };
+        let line = |n: &[u8; HELPER_NONCE_LEN]| {
+            let mut l = bib_io::bytes::to_hex(n).into_bytes();
+            l.push(b'\n');
+            l
+        };
+
+        // The matching nonce gets the secret (the fake stream then ends, so the hello
+        // that follows fails, which is fine: only what was written matters here).
+        let (_, written) = app_side(&proof, &line(&real_nonce), &secret);
+        assert!(contains(&written, &secret_hex));
+
+        // A wrong nonce, a malformed one, or none at all: the secret is never written.
+        for bad in [
+            line(&[0x11u8; HELPER_NONCE_LEN]),
+            b"not-hex\n".to_vec(),
+            Vec::new(),
+        ] {
+            let (ok, written) = app_side(&proof, &bad, &secret);
+            assert!(!ok);
+            assert!(!contains(&written, &secret_hex), "secret leaked");
+            assert!(written.is_empty());
+        }
+
+        // Missing commitment.
+        let empty = tempfile::tempdir().unwrap();
+        let missing = RootProof {
+            dir: empty.path().to_path_buf(),
+            require_root_owner: false,
+        };
+        let (ok, written) = app_side(&missing, &line(&real_nonce), &secret);
+        assert!(!ok && written.is_empty());
+
+        // A commitment for a different nonce.
+        let other = plant_proof(&[0x22u8; HELPER_NONCE_LEN]);
+        let mismatch = RootProof {
+            dir: other.path().to_path_buf(),
+            require_root_owner: false,
+        };
+        let (ok, written) = app_side(&mismatch, &line(&real_nonce), &secret);
+        assert!(!ok && written.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_proof_rejects_links_loose_modes_and_non_root_owners() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let nonce = [0x33u8; HELPER_NONCE_LEN];
+        let secret = generate_app_secret();
+        let mut nl = bib_io::bytes::to_hex(&nonce).into_bytes();
+        nl.push(b'\n');
+        let proof_for = |d: &Path, root: bool| RootProof {
+            dir: d.to_path_buf(),
+            require_root_owner: root,
+        };
+
+        // A symbolic link in place of the commitment file (pointing at a valid one).
+        let real = plant_proof(&nonce);
+        let linked = tempfile::tempdir().unwrap();
+        let sub = linked.path().join(ROOT_PROOF_SUBDIR);
+        std::fs::create_dir(&sub).unwrap();
+        std::os::unix::fs::symlink(
+            real.path().join(ROOT_PROOF_SUBDIR).join(ROOT_PROOF_FILE),
+            sub.join(ROOT_PROOF_FILE),
+        )
+        .unwrap();
+        assert!(!app_side(&proof_for(linked.path(), false), &nl, &secret).0);
+
+        // A symbolic link in place of the proof directory.
+        let dlink = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            real.path().join(ROOT_PROOF_SUBDIR),
+            dlink.path().join(ROOT_PROOF_SUBDIR),
+        )
+        .unwrap();
+        assert!(!app_side(&proof_for(dlink.path(), false), &nl, &secret).0);
+
+        // A group/world-writable proof directory.
+        let loose = plant_proof(&nonce);
+        std::fs::set_permissions(
+            loose.path().join(ROOT_PROOF_SUBDIR),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(!app_side(&proof_for(loose.path(), false), &nl, &secret).0);
+
+        // Owned by this (non-root) user: refused when root ownership is required.
+        let mine = plant_proof(&nonce);
+        assert!(!app_side(&proof_for(mine.path(), false), &nl, &secret)
+            .1
+            .is_empty());
+        let uid = std::fs::metadata(mine.path()).unwrap().uid();
+        if uid != 0 {
+            let (ok, written) = app_side(&proof_for(mine.path(), true), &nl, &secret);
+            assert!(!ok && written.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_refuses_a_pre_existing_proof_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(ROOT_PROOF_SUBDIR)).unwrap();
+        assert!(create_root_proof(dir.path()).is_err());
+        let fresh = tempfile::tempdir().unwrap();
+        let nonce = create_root_proof(fresh.path()).unwrap();
+        let proof = RootProof {
+            dir: fresh.path().to_path_buf(),
+            require_root_owner: false,
+        };
+        verify_root_proof(&proof, &nonce).unwrap();
+        remove_root_proof(fresh.path());
+        assert!(!fresh.path().join(ROOT_PROOF_SUBDIR).exists());
     }
 
     #[cfg(unix)]

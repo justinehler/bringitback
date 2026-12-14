@@ -1850,6 +1850,7 @@ fn suite5_concurrent_recovery_dedup_checkpoints_and_multisession() {
         let manifest = std::fs::read_to_string(dest.join("recovery-manifest.sha256")).unwrap();
         let hashes: BTreeMap<&str, &str> = manifest
             .lines()
+            .filter(|l| !l.starts_with('#'))
             .map(|l| {
                 let (h, p) = l.split_once("  ").unwrap();
                 (p, h)

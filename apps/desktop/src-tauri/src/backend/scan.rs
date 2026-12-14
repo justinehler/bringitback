@@ -1459,27 +1459,99 @@ impl Backend {
     }
 }
 
-/// `true` for a source path on another machine: a UNC path (`\\server\share`,
-/// `\\?\UNC\...`, `//server/share`) or a network URL (`smb://`, `nfs://`, ...). Local
-/// device and verbatim paths (`\\.\PhysicalDrive0`, `\\?\C:\...`) are not.
+/// `true` for a source path on another machine (or one that may reach it): a UNC path
+/// (`\\server\share`, `//server/share`), any path naming `\UNC\`, `GLOBALROOT` or
+/// `\Device\Mup` (`\\.\UNC\...`, `\\?\GLOBALROOT\Device\Mup\...`), an NT object path
+/// (`\??\...`), an unrecognised `\\.\` / `\\?\` device path, or a network URL (`smb://`,
+/// `nfs://`, ...). Opening any of them could send the user's credentials to another
+/// machine (SMB/NTLM). On Windows only drive-letter paths (`C:\...`), extended
+/// drive-letter paths (`\\?\C:\...`) and local raw devices (`\\.\PhysicalDriveN`,
+/// `\\.\HarddiskVolumeN`, `\\.\C:`, `\\?\Volume{...}`) count as local.
 pub(crate) fn is_network_source_path(path: &str) -> bool {
+    is_network_source_path_for(path, cfg!(windows))
+}
+
+fn is_network_source_path_for(path: &str, windows: bool) -> bool {
     let s = path.trim();
     let lower = s.to_ascii_lowercase().replace('/', "\\");
-    if lower.starts_with(r"\\?\unc\") {
+    if lower.contains(r"\unc\")
+        || lower.ends_with(r"\unc")
+        || lower.contains("globalroot")
+        || lower.contains(r"\device\mup")
+        || lower.starts_with(r"\??\")
+    {
         return true;
-    }
-    if lower.starts_with(r"\\?\") || lower.starts_with(r"\\.\") {
-        return false;
     }
     if lower.starts_with(r"\\") {
-        return true;
+        return !is_local_device_path(&lower);
     }
     let scheme = s.to_ascii_lowercase();
-    [
+    if [
         "smb:", "cifs:", "nfs:", "afp:", "webdav:", "davs:", "ftp:", "sftp:", "http:", "https:",
     ]
     .iter()
     .any(|p| scheme.starts_with(p))
+    {
+        return true;
+    }
+    windows && !is_local_windows_path(s)
+}
+
+/// `\\?\C:`, `\\?\C:\...`, `\\?\Volume{...}[\...]`, `\\.\PhysicalDriveN`,
+/// `\\.\HarddiskVolumeN` or `\\.\C:` (`lower` is lowercase with `\` separators).
+fn is_local_device_path(lower: &str) -> bool {
+    let drive = |r: &str| {
+        let b = r.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    };
+    let numbered = |r: &str, prefix: &str| {
+        r.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    };
+    if let Some(rest) = lower.strip_prefix(r"\\?\") {
+        if drive(rest) {
+            return rest.len() == 2 || rest.as_bytes()[2] == b'\\';
+        }
+        if let Some(guid) = rest.strip_prefix("volume{") {
+            return match guid.split_once('}') {
+                Some((id, tail)) => {
+                    !id.is_empty()
+                        && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+                        && (tail.is_empty() || tail.starts_with('\\'))
+                }
+                None => false,
+            };
+        }
+        return false;
+    }
+    if let Some(rest) = lower.strip_prefix(r"\\.\") {
+        return (drive(rest) && rest.len() == 2)
+            || numbered(rest, "physicaldrive")
+            || numbered(rest, "harddiskvolume");
+    }
+    false
+}
+
+/// Windows: a drive-letter path, an extended or raw local device path, an unlocked
+/// virtual device, or a slice of one of those.
+fn is_local_windows_path(s: &str) -> bool {
+    if s.starts_with(super::virtual_dev::VIRTUAL_PREFIX) {
+        return true;
+    }
+    if let Some((_, _, parent)) = super::virtual_dev::parse_slice_path(s) {
+        return is_local_windows_path(parent);
+    }
+    if let Some((outer, tag)) = s.rsplit_once("::") {
+        if tag.contains('@') {
+            return is_local_windows_path(outer);
+        }
+    }
+    let lower = s.to_ascii_lowercase().replace('/', "\\");
+    if lower.starts_with(r"\\") {
+        return is_local_device_path(&lower);
+    }
+    let b = lower.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 #[cfg(test)]
@@ -1571,7 +1643,66 @@ mod tests {
             r"C:\images\disk.img",
             "bib-virtual:cont-1234",
         ] {
-            assert!(!is_network_source_path(p), "{p} is local");
+            assert!(!is_network_source_path_for(p, false), "{p} is local");
         }
+    }
+
+    /// Audit R2 M6: device-namespace spellings of network paths are remote too.
+    #[test]
+    fn windows_device_namespace_network_paths_are_remote() {
+        for windows in [false, true] {
+            for p in [
+                r"\\.\UNC\evil\s\x.img",
+                r"\\?\GLOBALROOT\Device\Mup\evil\s\x.img",
+                r"\??\UNC\evil\s\x.img",
+                r"\\evil\share\x.img",
+                r"//./UNC/evil/s/x.img",
+                r"\\?\unc\evil\s\x.img",
+                r"\\.\GLOBALROOT\Device\Mup\evil\x.img",
+                r"\\?\C:\..\UNC\evil\x.img",
+                r"\??\C:\x.img",
+                r"\\.\pipe\evil",
+                r"\\.\C:\x.img",
+                r"\\?\Volume{zz}\x.img",
+                r"\\.\PhysicalDrive",
+            ] {
+                assert!(
+                    is_network_source_path_for(p, windows),
+                    "{p} must be refused (windows={windows})"
+                );
+            }
+            for p in [
+                r"C:\foo\bar.img",
+                r"\\?\C:\foo\bar.img",
+                r"\\.\PhysicalDrive0",
+                r"\\.\PhysicalDrive12",
+                r"\\.\HarddiskVolume3",
+                r"\\.\C:",
+                r"\\?\Volume{0b1c2d3e-0000-1111-2222-333344445555}",
+                r"\\?\Volume{0b1c2d3e-0000-1111-2222-333344445555}\disk.img",
+                "bib-virtual:cont-1234",
+            ] {
+                assert!(
+                    !is_network_source_path_for(p, windows),
+                    "{p} is local (windows={windows})"
+                );
+            }
+        }
+        // On Windows, anything that is not one of the local forms is refused.
+        for p in [r"relative\x.img", r"\rooted\x.img", "x.img"] {
+            assert!(is_network_source_path_for(p, true), "{p}");
+            assert!(!is_network_source_path_for(p, false), "{p}");
+        }
+        assert!(!is_network_source_path_for(
+            r"bib-slice:0:100:C:\x.img",
+            true
+        ));
+        assert!(is_network_source_path_for(
+            r"bib-slice:0:100:\\evil\s\x.img",
+            true
+        ));
+        assert!(!is_network_source_path_for(r"C:\x.img::apfs@1", true));
+        // POSIX paths stay local off Windows.
+        assert!(!is_network_source_path_for("/dev/sdb", false));
     }
 }

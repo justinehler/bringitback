@@ -123,6 +123,20 @@ fn manual_command(handle: &MountHandle, mountpoint: &Path, create_dir: bool) -> 
     })
 }
 
+/// Server options: a private mount (`owner` set) gets a per-mount secret export path,
+/// so other local users can neither list nor mount it with a guessed path.
+fn mount_options(owner: Option<(u32, u32)>) -> MountOptions {
+    MountOptions {
+        export_path: if owner.is_some() {
+            bib_engine::mount::random_export_path()
+        } else {
+            "/".into()
+        },
+        owner,
+        ..MountOptions::default()
+    }
+}
+
 /// Checks (or creates) the folder to mount at: it must be an empty folder so mounting
 /// never hides files.
 fn prepare_mountpoint(mp: &Path) -> BridgeResult<()> {
@@ -178,6 +192,9 @@ impl Backend {
             self.stop_mount(session_id, true)?;
         }
         if let Some(mp) = &mp {
+            // Never create (or mount onto) a folder on the drive being recovered: check
+            // the destination before `prepare_mountpoint` may create it.
+            self.guard_destination(&h.source_path, mp)?;
             prepare_mountpoint(mp)?;
         }
 
@@ -197,14 +214,11 @@ impl Backend {
             RecoveryContext::with_source(&self.inner.registry, session, source, creds.as_ref())?;
         let handle = MountServer::start(
             ctx,
-            MountOptions {
-                owner: if allow_other {
-                    None
-                } else {
-                    current_owner(&self.inner.work_dir)
-                },
-                ..MountOptions::default()
-            },
+            mount_options(if allow_other {
+                None
+            } else {
+                current_owner(&self.inner.work_dir)
+            }),
         )?;
 
         let mut status = MountStatus {
@@ -357,5 +371,22 @@ mod tests {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("BringItBack-Samsung-T7"));
         assert!(!name.contains('/') && !name.contains(' '));
+    }
+}
+
+#[cfg(test)]
+mod export_path_tests {
+    use super::*;
+
+    #[test]
+    fn private_mounts_use_a_secret_export_path() {
+        let private = mount_options(Some((501, 20)));
+        assert!(private.export_path.starts_with("/bib-"));
+        assert_eq!(private.export_path.len(), 5 + 32);
+        assert_ne!(
+            private.export_path,
+            mount_options(Some((501, 20))).export_path
+        );
+        assert_eq!(mount_options(None).export_path, "/");
     }
 }

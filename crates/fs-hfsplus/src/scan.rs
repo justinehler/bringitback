@@ -21,6 +21,10 @@ use crate::fs::{HfsVolume, DECMPFS_ATTR, FORK_DATA, FORK_RSRC};
 use crate::recover::{Found, Recovered};
 use crate::volume::Extent;
 
+/// Folders nested deeper than this below `/` are re-rooted under `/$Orphans`.
+const MAX_DEPTH: usize = 256;
+/// Longest folder path built before re-rooting under `/$Orphans`.
+const MAX_PATH_BYTES: usize = 4096;
 /// Id of the synthetic `/$Orphans` directory.
 pub(crate) const ORPHAN_ID: u64 = 1 << 62;
 /// Directory hard link file type (`'fdrp'`) and creator (`'MACS'`).
@@ -418,12 +422,18 @@ pub(crate) struct Placed {
 #[derive(Debug, Default)]
 pub(crate) struct Paths {
     memo: HashMap<u32, Placed>,
+    /// Depth below `/` of each placed folder (`/$Orphans` is depth 1).
+    depth: HashMap<u32, usize>,
     live: LiveNames,
     pub orphan_used: bool,
 }
 
 impl Paths {
     /// Places folder `cnid` (root: `/`); `None` if it is unknown or hidden.
+    ///
+    /// A folder deeper than [`MAX_DEPTH`] or whose path would exceed
+    /// [`MAX_PATH_BYTES`] is re-rooted under `/$Orphans`, so a crafted chain of nested
+    /// folders cannot grow path strings, and the memory they hold, quadratically.
     pub(crate) fn place_folder(&mut self, ix: &Index, cnid: u32) -> Option<Placed> {
         if cnid == CNID_ROOT {
             return Some(Placed {
@@ -441,30 +451,37 @@ impl Paths {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         let mut cur = cnid;
-        let (mut base_path, mut base_id) = loop {
+        let (mut base_path, mut base_id, mut base_depth) = loop {
             if cur == CNID_ROOT {
-                break ("/".to_string(), Some(u64::from(CNID_ROOT)));
+                break ("/".to_string(), Some(u64::from(CNID_ROOT)), 0);
             }
             if let Some(p) = self.memo.get(&cur) {
                 let id = ix.folders.get(&cur).map(|f| f.id);
-                break (p.path.clone(), id);
+                let depth = self.depth.get(&cur).copied().unwrap_or(MAX_DEPTH);
+                break (p.path.clone(), id, depth);
             }
             let f = match ix.folders.get(&cur) {
                 Some(f) if !ix.hidden.contains(&cur) => f,
                 _ => {
                     self.orphan_used = true;
-                    break (ORPHAN_DIR.to_string(), Some(ORPHAN_ID));
+                    break (ORPHAN_DIR.to_string(), Some(ORPHAN_ID), 1);
                 }
             };
             if !seen.insert(cur) || chain.len() > MAX_CHAIN {
                 self.orphan_used = true;
-                break (ORPHAN_DIR.to_string(), Some(ORPHAN_ID));
+                break (ORPHAN_DIR.to_string(), Some(ORPHAN_ID), 1);
             }
             chain.push(cur);
             cur = f.parent;
         };
         for c in chain.into_iter().rev() {
             let Some(f) = ix.folders.get(&c) else { break };
+            if base_depth >= MAX_DEPTH || base_path.len() + 1 + f.name.len() > MAX_PATH_BYTES {
+                self.orphan_used = true;
+                base_path = ORPHAN_DIR.to_string();
+                base_id = Some(ORPHAN_ID);
+                base_depth = 1;
+            }
             let (name, path) = if f.deleted {
                 (f.name.clone(), join(&base_path, &f.name))
             } else {
@@ -478,8 +495,10 @@ impl Paths {
                     name,
                 },
             );
+            self.depth.insert(c, base_depth + 1);
             base_path = path;
             base_id = Some(f.id);
+            base_depth += 1;
         }
         self.memo.get(&cnid).cloned()
     }
@@ -1284,5 +1303,66 @@ impl DelPlacer<'_> {
         }
         self.orphan = true;
         (ORPHAN_DIR.into(), ORPHAN_ID)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    /// A live chain `/name/name/...` of `n` folders, CNIDs 16.., each inside the last.
+    fn chain(n: u32, name: &str) -> Index {
+        let mut ix = Index::default();
+        for i in 0..n {
+            let c = 16 + i;
+            ix.folders.insert(
+                c,
+                FolderInfo {
+                    parent: if i == 0 { CNID_ROOT } else { c - 1 },
+                    name: name.to_string(),
+                    rec: FolderRec::default(),
+                    synthesized: false,
+                    id: u64::from(c),
+                    deleted: false,
+                },
+            );
+        }
+        ix
+    }
+
+    #[test]
+    fn deep_folder_chains_are_re_rooted_and_bounded() {
+        // Short names: the depth limit re-roots under /$Orphans.
+        let ix = chain(300, "d");
+        let mut paths = Paths::default();
+        for i in 0..300u32 {
+            let p = paths.place_folder(&ix, 16 + i).unwrap();
+            let depth = p.path.matches('/').count();
+            assert!(depth <= MAX_DEPTH + 1, "{depth}");
+            if i < MAX_DEPTH as u32 {
+                assert!(!p.path.starts_with(ORPHAN_DIR), "{i}: {}", p.path);
+                assert_eq!(depth, i as usize + 1);
+            }
+            if i == MAX_DEPTH as u32 {
+                assert_eq!(p.path, format!("{ORPHAN_DIR}/d"));
+                assert_eq!(p.parent_id, Some(ORPHAN_ID));
+            }
+        }
+        assert!(paths.orphan_used);
+
+        // Long names, placed deepest first: every path stays under MAX_PATH_BYTES, so
+        // the memo grows linearly, not quadratically.
+        let n = 6000u32;
+        let name = "x".repeat(31);
+        let ix = chain(n, &name);
+        let mut paths = Paths::default();
+        for c in (16..16 + n).rev().chain(16..16 + n) {
+            let p = paths.place_folder(&ix, c).unwrap();
+            assert!(p.path.len() <= MAX_PATH_BYTES, "{} bytes", p.path.len());
+        }
+        let total: usize = paths.memo.values().map(|p| p.path.len()).sum();
+        assert!(paths.depth.values().all(|d| *d <= MAX_DEPTH));
+        assert!(total <= n as usize * MAX_PATH_BYTES);
     }
 }

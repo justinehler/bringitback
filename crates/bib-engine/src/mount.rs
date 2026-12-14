@@ -110,6 +110,7 @@ const NFS3ERR_SERVERFAULT: u32 = 10006;
 // MOUNTv3 status codes.
 const MNT3_OK: u32 = 0;
 const MNT3ERR_NOENT: u32 = 2;
+const MNT3ERR_ACCES: u32 = 13;
 
 // ACCESS bits.
 const ACCESS3_READ: u32 = 0x0001;
@@ -122,7 +123,10 @@ pub struct MountOptions {
     /// Address to listen on. Must be a loopback address; the default is
     /// `127.0.0.1:0` (an ephemeral port).
     pub bind: SocketAddr,
-    /// Path of the single export (also accepted: `/`).
+    /// Path of the single export (the default is `/`). Any other path is a secret
+    /// capability (see [`random_export_path`]):
+    /// only that exact path mounts, `/` and other guesses are refused with
+    /// `MNT3ERR_ACCES`, and `EXPORT` lists nothing so the path is never advertised.
     pub export_path: String,
     /// Owner reported for every file and folder, and the only non-root user allowed
     /// to read them (`(uid, gid)`). `None`: everything is world-readable and reported
@@ -337,6 +341,16 @@ fn root_alias(ctx: &RecoveryContext) -> Result<Option<u64>> {
         .filter(|e| e.name.is_empty() || e.name.chars().all(|c| c == '/'))
         .and_then(|e| u64::try_from(e.id).ok())
         .filter(|&id| id > 0))
+}
+
+/// A fresh unguessable export path (`/bib-<32 hex digits>`) for
+/// [`MountOptions::export_path`], so only the process that started the server (and
+/// hands the path to `mount`) can mount it.
+pub fn random_export_path() -> String {
+    format!(
+        "/bib-{}",
+        bib_io::bytes::to_hex(&crate::util::random_bytes::<16>())
+    )
 }
 
 fn normalize_export(p: &str) -> String {
@@ -1117,11 +1131,13 @@ fn mount_proc(shared: &Shared, proc_: u32, args: &[u8], _caller: Caller) -> Opti
         1 => {
             let path = String::from_utf8_lossy(r.string(1024)?).into_owned();
             let p = normalize_export(&path);
-            if p == "/" || p == shared.export_path {
+            if crate::helper::constant_time_eq(p.as_bytes(), shared.export_path.as_bytes()) {
                 w.u32(MNT3_OK);
                 w.opaque(&shared.handle(0));
                 w.u32(1); // one flavor
                 w.u32(1); // AUTH_SYS
+            } else if p == "/" {
+                w.u32(MNT3ERR_ACCES);
             } else {
                 w.u32(MNT3ERR_NOENT);
             }
@@ -1131,9 +1147,12 @@ fn mount_proc(shared: &Shared, proc_: u32, args: &[u8], _caller: Caller) -> Opti
             r.string(1024)?;
         }
         5 => {
-            w.bool(true);
-            w.opaque(shared.export_path.as_bytes());
-            w.bool(false); // no group restrictions
+            // A secret export path is never advertised.
+            if shared.export_path == "/" {
+                w.bool(true);
+                w.opaque(shared.export_path.as_bytes());
+                w.bool(false); // no group restrictions
+            }
             w.bool(false);
         }
         _ => return None,
@@ -2202,6 +2221,68 @@ mod tests {
             assert!(matches!(s.read(&mut b), Ok(0) | Err(_)));
             // The server still answers others.
             assert_eq!(c.call(NFS_PROGRAM, 3, 0, &[]).0, 0);
+            h.shutdown();
+        }
+
+        /// MOUNT `path`: (status, root handle on success).
+        fn mnt_path(c: &mut Client, path: &str) -> (u32, Option<Vec<u8>>) {
+            let mut a = XdrWriter::default();
+            a.opaque(path.as_bytes());
+            let (stat, body) = c.call(MOUNT_PROGRAM, 3, 1, &a.buf);
+            assert_eq!(stat, 0);
+            let mut r = XdrReader::new(&body);
+            let status = r.u32().unwrap();
+            let fh = (status == MNT3_OK).then(|| r.opaque(64).unwrap().to_vec());
+            (status, fh)
+        }
+
+        #[test]
+        fn secret_export_paths_are_neither_advertised_nor_guessable() {
+            let secret = random_export_path();
+            assert!(secret.starts_with("/bib-") && secret.len() == 5 + 32);
+            assert_ne!(secret, random_export_path());
+            let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
+            let h = MountServer::start(
+                ctx,
+                MountOptions {
+                    export_path: secret.clone(),
+                    ..MountOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(h.export_path(), secret);
+            let mut c = Client::connect(&h);
+            // EXPORT: an empty list (no entry follows), never the secret path.
+            let (stat, body) = c.call(MOUNT_PROGRAM, 3, 5, &[]);
+            assert_eq!(stat, 0);
+            assert_eq!(body, 0u32.to_be_bytes());
+            assert!(!body.windows(5).any(|w| w == b"/bib-"));
+            // `/` and wrong guesses are refused.
+            assert_eq!(mnt_path(&mut c, "/"), (MNT3ERR_ACCES, None));
+            assert_eq!(mnt_path(&mut c, "").0, MNT3ERR_ACCES);
+            assert_eq!(mnt_path(&mut c, "/bib-0000").0, MNT3ERR_NOENT);
+            let mut wrong = secret.clone();
+            wrong.pop();
+            wrong.push(if secret.ends_with('0') { '1' } else { '0' });
+            assert_eq!(mnt_path(&mut c, &wrong).0, MNT3ERR_NOENT);
+            // The exact secret mounts (a trailing slash is tolerated).
+            let (status, fh) = mnt_path(&mut c, &secret);
+            assert_eq!(status, MNT3_OK);
+            assert!(fh.is_some());
+            assert_eq!(mnt_path(&mut c, &format!("{secret}/")).0, MNT3_OK);
+            drop(c);
+            h.shutdown();
+
+            // The default open export still mounts `/` and lists it.
+            let ctx = carved_ctx(&[(0, 10, "a.jpg")], vec![1u8; 4096]);
+            let h = MountServer::start(ctx, MountOptions::default()).unwrap();
+            let mut c = Client::connect(&h);
+            assert_eq!(mnt_path(&mut c, "/").0, MNT3_OK);
+            let (_, body) = c.call(MOUNT_PROGRAM, 3, 5, &[]);
+            let mut r = XdrReader::new(&body);
+            assert_eq!(r.u32(), Some(1));
+            assert_eq!(r.opaque(64), Some(&b"/"[..]));
+            drop(c);
             h.shutdown();
         }
 

@@ -6,7 +6,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use bib_engine::mount::{mount, mount_command, unmount, MountOptions, MountServer};
+use bib_engine::mount::{
+    mount, mount_command, random_export_path, unmount, MountOptions, MountServer,
+};
 use bib_engine::{default_registry, EngineError, RecoveryContext, ScanSession, ScanStatus, Source};
 use clap::Args;
 use serde::Serialize;
@@ -83,6 +85,21 @@ fn open(a: &MountArgs) -> CliResult<RecoveryContext> {
 
 /// Owner of the mount folder, who alone may read the files (Unix).
 #[cfg(unix)]
+/// Server options: a private mount (`owner` set) gets a per-mount secret export path,
+/// so other local users can neither list nor mount it with a guessed path.
+fn mount_options(port: u16, owner: Option<(u32, u32)>) -> MountOptions {
+    MountOptions {
+        bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        export_path: if owner.is_some() {
+            random_export_path()
+        } else {
+            "/".into()
+        },
+        owner,
+        ..MountOptions::default()
+    }
+}
+
 fn folder_owner(p: &std::path::Path) -> Option<(u32, u32)> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(p).ok().map(|m| (m.uid(), m.gid()))
@@ -125,15 +142,12 @@ pub fn mount_cmd(a: MountArgs) -> CliResult {
             mountpoint.display()
         )));
     }
-    let opts = MountOptions {
-        bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), a.port),
-        owner: if a.allow_other {
-            None
-        } else {
-            folder_owner(&mountpoint)
-        },
-        ..MountOptions::default()
+    let owner = if a.allow_other {
+        None
+    } else {
+        folder_owner(&mountpoint)
     };
+    let opts = mount_options(a.port, owner);
     let handle = MountServer::start(ctx, opts)?;
     let command = mount_command(handle.local_addr(), handle.export_path(), &mountpoint).ok();
     let (mounted, mount_error) = if a.no_mount {
@@ -210,4 +224,24 @@ pub fn mount_cmd(a: MountArgs) -> CliResult {
         println!("Stopped after {calls} requests.");
     }
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_mounts_use_a_secret_export_path() {
+        let private = mount_options(0, Some((501, 20)));
+        assert!(private.export_path.starts_with("/bib-"));
+        assert_eq!(private.export_path.len(), 5 + 32);
+        assert_ne!(
+            private.export_path,
+            mount_options(0, Some((501, 20))).export_path
+        );
+        assert_eq!(private.owner, Some((501, 20)));
+        let shared = mount_options(2049, None);
+        assert_eq!(shared.export_path, "/");
+        assert_eq!(shared.bind.port(), 2049);
+    }
 }

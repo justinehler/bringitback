@@ -26,8 +26,6 @@ pub const MAX_ENTRIES: usize = 1_000;
 pub const MAX_INFLATED: usize = 64 << 20;
 /// Longest entry path kept (longer ones are cut, on a character boundary).
 const MAX_PATH: usize = 4096;
-/// Name the carver gives a GNU long-name or long-link pseudo-entry it does not fold.
-const GNU_LONGLINK: &str = "././@LongLink";
 
 /// Archive container format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +156,6 @@ fn from_summary(format: ArchiveFormat, s: ArchiveSummary) -> ArchivePreview {
     let entries: Vec<ArchiveEntry> = s
         .entries
         .into_iter()
-        .filter(|e| e.name != GNU_LONGLINK)
         .map(|e| {
             let path = clean_name(&e.name);
             let is_dir = e.is_dir || path.ends_with('/');

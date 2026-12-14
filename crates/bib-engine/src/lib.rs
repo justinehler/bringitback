@@ -84,7 +84,7 @@ pub use export::{
     check_destination, check_destination_for_source_path, export_entries, guard_output_file,
     guard_output_file_for_source_path, open_output_file, ConflictPolicy, ExportIssue,
     ExportOptions, ExportProgress, ExportReport, OutputMode, RecoveredFile, MANIFEST_NAME,
-    REPORT_NAME,
+    PROVENANCE_PREFIX, REPORT_NAME,
 };
 pub use preview::{
     extract_document_preview, DocumentPreview, EntryReader, RecoveryContext, RecoveryTarget,

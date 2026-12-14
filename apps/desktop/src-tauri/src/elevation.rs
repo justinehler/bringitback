@@ -19,6 +19,13 @@
 //! as `--app-commit`. The helper serves nothing until that commitment matches (compared
 //! in constant time), so another local process that wins the race to the socket or reads
 //! the token can't drive the elevated helper.
+//!
+//! On macOS the app also refuses to reveal that secret until the connecting peer proves
+//! it runs as root: the helper writes the SHA-256 of a fresh nonce into a root-owned
+//! `root/helper.commit` inside the session directory (`--root-proof-dir`) and sends the
+//! nonce after the token. A same-user process that stole the token can neither create a
+//! root-owned file nor invert the commitment, so it never sees `app_secret`. The helper
+//! removes the proof once the app has answered, so the session directory can be deleted.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +54,7 @@ pub fn maybe_run_helper() -> bool {
     let mut token_file: Option<PathBuf> = None;
     let mut app_commit: Option<String> = None;
     let mut token_owner_uid: Option<u32> = None;
+    let mut root_proof_dir: Option<PathBuf> = None;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -72,6 +80,10 @@ pub fn maybe_run_helper() -> bool {
                 i += 1;
                 token_owner_uid = args.get(i).and_then(|u| u.parse().ok());
             }
+            "--root-proof-dir" => {
+                i += 1;
+                root_proof_dir = args.get(i).map(PathBuf::from);
+            }
             _ => {}
         }
         i += 1;
@@ -93,6 +105,7 @@ pub fn maybe_run_helper() -> bool {
         Some(Some(commit)) => Some(helper::HelperMutualAuth {
             app_commit: commit,
             token_owner_uid,
+            root_proof_dir,
         }),
         Some(None) => {
             eprintln!("bib-helper: invalid --app-commit");
@@ -382,11 +395,16 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
     let owner = std::fs::metadata(&tok_path).map_err(BridgeError::Io)?.uid();
     let shell_cmd = format!(
         "{} --bib-helper --read-only --connect {} --token-file {} --token-owner {owner} \
-         --app-commit {app_commit} </dev/null >/dev/null 2>&1 &",
+         --app-commit {app_commit} --root-proof-dir {} </dev/null >/dev/null 2>&1 &",
         shell_quote(&exe.to_string_lossy()),
         shell_quote(&sock_path.to_string_lossy()),
         shell_quote(&tok_path.to_string_lossy()),
+        shell_quote(&dir.to_string_lossy()),
     );
+    let root_proof = helper::RootProof {
+        dir: dir.clone(),
+        require_root_owner: true,
+    };
     let script = format!(
         "do shell script \"{}\" with administrator privileges with prompt \"BringItBack needs read-only access to scan raw drives.\"",
         applescript_escape(&shell_cmd),
@@ -417,11 +435,12 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let reader = stream.try_clone().map_err(BridgeError::Io)?;
-                match helper::accept_authenticated_mutual(
+                match helper::accept_authenticated_mutual_root(
                     reader,
                     stream.try_clone().map_err(BridgeError::Io)?,
                     &token,
                     &app_secret,
+                    &root_proof,
                 ) {
                     Ok(client) => {
                         let _ = stream.set_read_timeout(None);

@@ -307,6 +307,7 @@ fn export_writes_a_verifiable_manifest_and_report() {
     let manifest = std::fs::read_to_string(out.join(MANIFEST_NAME)).unwrap();
     let lines: BTreeMap<String, String> = manifest
         .lines()
+        .filter(|l| !l.starts_with('#'))
         .map(|l| {
             let (h, p) = l.split_once("  ").unwrap();
             (p.to_string(), h.to_string())

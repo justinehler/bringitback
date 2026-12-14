@@ -575,6 +575,7 @@ fn open_scan_preview_hex_recover_save_and_reload() {
     let manifest = std::fs::read_to_string(out.join("recovery-manifest.sha256")).unwrap();
     let lines: BTreeMap<&str, &str> = manifest
         .lines()
+        .filter(|l| !l.starts_with('#'))
         .map(|l| {
             let (h, p) = l.split_once("  ").unwrap();
             (p, h)

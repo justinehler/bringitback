@@ -350,6 +350,17 @@ fn mount_session_serves_on_loopback_and_stops_cleanly() {
         Err(BridgeError::InvalidInput(_))
     ));
 
+    // A folder beside the source image (on the drive being recovered) is refused before
+    // anything is created there.
+    let beside = s.img.parent().unwrap().join("mnt").join("deeper");
+    assert!(matches!(
+        s.backend
+            .mount_session(id, Some(beside.to_str().unwrap()), false),
+        Err(BridgeError::SameDevice(_))
+    ));
+    assert!(!beside.exists());
+    assert!(!s.img.parent().unwrap().join("mnt").exists());
+
     s.backend.unmount_session(id).unwrap();
     assert!(s.backend.get_mount_status(id).is_none());
     // Unmounting twice is harmless.

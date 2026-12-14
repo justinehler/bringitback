@@ -45,6 +45,13 @@
 //! matches is rewritten (atomically); any other existing file, whether empty, a prefix
 //! of the content or something else of the user's, is never replaced because of
 //! `resume`: the conflict policy applies to it as usual.
+//!
+//! The manifest (`# bib-provenance: <hex>` header line, a comment to `sha256sum -c`) and
+//! the report (`provenance`) record a fingerprint of the source they were recovered
+//! from ([`provenance_of`]). `resume` only trusts what an earlier run recorded when that
+//! fingerprint matches the current source, so resuming a different drive into a folder
+//! holding another drive's recovery never treats that recovery's files as stale (and
+//! never rewrites them): they are left alone like any other existing file.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -224,6 +231,7 @@ struct ReportDoc<'a> {
     generated_at_ms: i64,
     source: String,
     session: Option<String>,
+    provenance: &'a str,
     out_dir: &'a str,
     files_recovered: u64,
     resumed: u64,
@@ -264,8 +272,9 @@ fn write_manifest_files(
     report: &mut ExportReport,
     names: &mut DestNames,
     policy: ConflictPolicy,
+    provenance: &str,
 ) -> std::io::Result<()> {
-    let mut text = String::new();
+    let mut text = format!("{PROVENANCE_PREFIX}{provenance}\n");
     for r in &report.files {
         text.push_str(&r.sha256);
         text.push_str("  ");
@@ -289,6 +298,7 @@ fn write_manifest_files(
             .session()
             .path()
             .map(|p| p.to_string_lossy().into_owned()),
+        provenance,
         out_dir: &report.out_dir,
         files_recovered: report.files_recovered,
         resumed: report.resumed,
@@ -1384,10 +1394,61 @@ const MAX_PRIOR_FILE: u64 = 1 << 30;
 /// Numbered variants (`name (n)`) of a destination name looked at when resuming.
 const MAX_RESUME_VARIANTS: u32 = 10_000;
 
+/// Header line of the manifest naming the source it was recovered from.
+pub const PROVENANCE_PREFIX: &str = "# bib-provenance: ";
+/// Bytes sampled from each end of the target for [`provenance_of`].
+const PROVENANCE_SAMPLE: u64 = 64 << 10;
+
+/// A fingerprint of the source `ctx` recovers from: its size, the partition (offset and
+/// length) and the content of the first and last 64 KiB of that partition, where
+/// filesystems keep their identity (boot sector, superblock, volume serial/UUID, backup
+/// headers). Two different cards of the same size at the same device path get different
+/// fingerprints; the same card scanned again (or reopened from a saved session at a
+/// different path) gets the same one. Lowercase hex SHA-256.
+pub fn provenance_of(ctx: &RecoveryContext) -> String {
+    let target = ctx.target();
+    let mut h = Sha256::new();
+    h.update(b"bib-provenance-v1");
+    h.update(ctx.source().len().to_le_bytes());
+    h.update(target.spec.partition.unwrap_or(0).to_le_bytes());
+    h.update(target.spec.offset_bytes.to_le_bytes());
+    h.update(target.spec.len_bytes.to_le_bytes());
+    let len = target.device.len();
+    let head = PROVENANCE_SAMPLE.min(len);
+    let tail_start = len.saturating_sub(PROVENANCE_SAMPLE).max(head);
+    let mut buf = vec![0u8; PROVENANCE_SAMPLE as usize];
+    for (start, end) in [(0, head), (tail_start, len)] {
+        let n = usize::try_from(end - start).unwrap_or(0).min(buf.len());
+        let Some(dst) = buf.get_mut(..n) else {
+            continue;
+        };
+        let mut done = 0usize;
+        while done < n {
+            let Some(rest) = dst.get_mut(done..) else {
+                break;
+            };
+            match target.device.read_at(start + done as u64, rest) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => done += k,
+            }
+        }
+        // Unreadable bytes stay zero; the count read is part of the fingerprint.
+        if let Some(rest) = dst.get_mut(done..) {
+            rest.fill(0);
+        }
+        h.update((done as u64).to_le_bytes());
+        h.update(&*dst);
+    }
+    hex(&h.finalize())
+}
+
 /// What an earlier export into the same folder recorded (only BringItBack's own
-/// [`MANIFEST_NAME`] and [`REPORT_NAME`] are trusted, never other checksum lists).
+/// [`MANIFEST_NAME`] and [`REPORT_NAME`] are trusted, never other checksum lists, and
+/// only when their provenance matches the current source).
 #[derive(Debug, Default)]
 struct PriorExport {
+    /// The manifest or the report was written for this very source.
+    trusted: bool,
     /// Relative path → lowercase SHA-256 (from the manifest).
     hashes: HashMap<String, String>,
     /// Entry id → (relative path, original path, lowercase SHA-256) from the report.
@@ -1398,6 +1459,8 @@ struct PriorExport {
 struct PriorReportDoc {
     #[serde(default)]
     tool: String,
+    #[serde(default)]
+    provenance: String,
     #[serde(default)]
     files: Vec<RecoveredFile>,
 }
@@ -1416,10 +1479,23 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn load_prior(root: &Path) -> PriorExport {
+/// Reads what an earlier run recorded in `root`, trusting a manifest or report only
+/// when it names `provenance` (the current source); anything else counts as absent.
+fn load_prior(root: &Path, provenance: &str) -> PriorExport {
     let mut prior = PriorExport::default();
+    let matches = |p: &str| !provenance.is_empty() && constant_eq_str(p.trim(), provenance);
     if let Some(text) = read_prior(root, MANIFEST_NAME) {
-        for line in String::from_utf8_lossy(&text).lines() {
+        let text = String::from_utf8_lossy(&text);
+        let header = text
+            .lines()
+            .find_map(|l| l.strip_prefix(PROVENANCE_PREFIX))
+            .unwrap_or("");
+        let same_source = matches(header);
+        prior.trusted |= same_source;
+        for line in text.lines().filter(|_| same_source) {
+            if line.starts_with('#') {
+                continue;
+            }
             // `<hash>  <path>` (text mode) or `<hash> *<path>` (binary mode).
             let Some((hash, rest)) = line.split_once(' ') else {
                 continue;
@@ -1438,7 +1514,8 @@ fn load_prior(root: &Path) -> PriorExport {
     }
     if let Some(json) = read_prior(root, REPORT_NAME) {
         if let Ok(doc) = serde_json::from_slice::<PriorReportDoc>(&json) {
-            if doc.tool == "BringItBack" {
+            if doc.tool == "BringItBack" && matches(&doc.provenance) {
+                prior.trusted = true;
                 for f in doc.files {
                     if is_sha256_hex(&f.sha256) {
                         prior.by_entry.insert(
@@ -1451,6 +1528,10 @@ fn load_prior(root: &Path) -> PriorExport {
         }
     }
     prior
+}
+
+fn constant_eq_str(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
 /// SHA-256 and length of a destination file (`None` when it is not a regular file).
@@ -2183,7 +2264,14 @@ pub fn export_entries(
     progress(&prog);
     let mut verified_dirs = HashSet::new();
     verified_dirs.insert(root.clone());
-    let prior = opts.resume.then(|| load_prior(&root));
+    let provenance = if opts.resume || opts.write_manifest {
+        provenance_of(ctx)
+    } else {
+        String::new()
+    };
+    let prior = opts.resume.then(|| load_prior(&root, &provenance));
+    // Only a manifest and report this source wrote are replaced by a resumed run.
+    let replace_manifest = prior.as_ref().is_some_and(|p| p.trusted);
     let reader = ctx.content_reader();
     let abandon = AtomicU64::new(0);
     let (job_tx, job_rx) = mpsc::channel::<ReadJob>();
@@ -2234,14 +2322,17 @@ pub fn export_entries(
     });
     report.dirs_created = created.len() as u64;
     if opts.write_manifest {
-        // A resumed export replaces the earlier run's manifest and report (they now
-        // list every file); a fresh one never replaces an existing file.
-        let policy = if opts.resume {
+        // A resumed export replaces the earlier run's manifest and report of the same
+        // source (they now list every file); otherwise an existing file is never
+        // replaced (another drive's recovery keeps its own manifest).
+        let policy = if replace_manifest {
             ConflictPolicy::Overwrite
         } else {
             ConflictPolicy::KeepBoth
         };
-        if let Err(err) = write_manifest_files(ctx, &root, &mut report, &mut names, policy) {
+        if let Err(err) =
+            write_manifest_files(ctx, &root, &mut report, &mut names, policy, &provenance)
+        {
             report.errors.push(ExportIssue {
                 entry_id: 0,
                 path: MANIFEST_NAME.into(),
@@ -2568,7 +2659,11 @@ mod tests {
     /// Every listed file exists, hashes to its manifest entry and equals the source.
     fn assert_parity(out: &Path, report: &ExportReport, img: &[u8], hits: &[(u64, u64, &str)]) {
         let manifest = std::fs::read_to_string(out.join(MANIFEST_NAME)).unwrap();
-        assert_eq!(manifest.lines().count(), report.files.len());
+        assert!(manifest.starts_with(PROVENANCE_PREFIX));
+        assert_eq!(
+            manifest.lines().filter(|l| !l.starts_with('#')).count(),
+            report.files.len()
+        );
         for f in &report.files {
             let data = std::fs::read(out.join(&f.path)).unwrap();
             assert_eq!(sha_hex(&data), f.sha256, "{}", f.path);
@@ -2707,14 +2802,16 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("SHA256SUMS"), format!("{h}  c.jpg\n")).unwrap();
-        assert!(load_prior(dir.path()).hashes.is_empty());
+        let prov = "cd".repeat(32);
+        assert!(load_prior(dir.path(), &prov).hashes.is_empty());
         // Our own manifest is read (both text and binary forms).
         std::fs::write(
             dir.path().join(MANIFEST_NAME),
-            format!("{h}  ./x/a.jpg\n{h} *b.jpg\nnot-a-hash  c.jpg\n"),
+            format!("{PROVENANCE_PREFIX}{prov}\n{h}  ./x/a.jpg\n{h} *b.jpg\nnot-a-hash  c.jpg\n"),
         )
         .unwrap();
-        let p = load_prior(dir.path());
+        let p = load_prior(dir.path(), &prov);
+        assert!(p.trusted);
         assert_eq!(p.hashes.get("x/a.jpg"), Some(&h));
         assert_eq!(p.hashes.get("b.jpg"), Some(&h));
         assert_eq!(p.hashes.len(), 2);
@@ -2724,7 +2821,105 @@ mod tests {
             format!(r#"{{"tool":"other","files":[{{"path":"z","sha256":"{h}","size":1,"entry_id":7,"original_path":"/z","source":"live","health":"intact"}}]}}"#),
         )
         .unwrap();
-        assert!(load_prior(dir.path()).by_entry.is_empty());
+        assert!(load_prior(dir.path(), &prov).by_entry.is_empty());
+        // Our own report is read only for the same source.
+        let doc = |p: &str| {
+            format!(
+                r#"{{"tool":"BringItBack","provenance":"{p}","files":[{{"path":"z","sha256":"{h}","size":1,"entry_id":7,"original_path":"/z","source":"live","health":"intact"}}]}}"#
+            )
+        };
+        std::fs::write(dir.path().join(REPORT_NAME), doc(&prov)).unwrap();
+        assert_eq!(load_prior(dir.path(), &prov).by_entry.len(), 1);
+        std::fs::write(dir.path().join(REPORT_NAME), doc("")).unwrap();
+        assert!(load_prior(dir.path(), &prov).by_entry.is_empty());
+        // Another source's (or an unlabelled) manifest and report are not trusted.
+        let other = "ef".repeat(32);
+        std::fs::write(dir.path().join(REPORT_NAME), doc(&other)).unwrap();
+        let p = load_prior(dir.path(), &other.replace('e', "0"));
+        assert!(!p.trusted && p.hashes.is_empty() && p.by_entry.is_empty());
+        std::fs::write(dir.path().join(MANIFEST_NAME), format!("{h}  b.jpg\n")).unwrap();
+        let p = load_prior(dir.path(), &prov);
+        assert!(p.hashes.is_empty() && !p.trusted);
+        // An empty current provenance never matches.
+        assert!(!load_prior(dir.path(), "").trusted);
+    }
+
+    /// Audit R2 H3: resuming drive B into a folder holding drive A's recovery must never
+    /// treat A's files as stale and overwrite them.
+    #[test]
+    fn resume_never_overwrites_another_drives_recovery() {
+        let img_a: Vec<u8> = (0..256usize << 10).map(|i| (i * 7 % 251) as u8).collect();
+        let img_b: Vec<u8> = (0..256usize << 10).map(|i| (i * 13 % 241) as u8).collect();
+        // Same device name and size; same planned names; different file sizes.
+        let hits_a = [(4096u64, 20_000u64, "DCIM/IMG_0001.JPG")];
+        let hits_b = [(8192u64, 30_000u64, "DCIM/IMG_0001.JPG")];
+        let (ctx_a, ids_a) = carved_ctx(img_a.clone(), &hits_a);
+        let (ctx_b, ids_b) = carved_ctx(img_b.clone(), &hits_b);
+        assert_ne!(provenance_of(&ctx_a), provenance_of(&ctx_b));
+        assert_eq!(provenance_of(&ctx_a), provenance_of(&ctx_a));
+        let out = tempfile::tempdir().unwrap();
+        let opts = ExportOptions {
+            allow_same_device: true,
+            set_times: false,
+            write_manifest: true,
+            ..ExportOptions::default()
+        };
+        let a = export_entries(&ctx_a, &ids_a, out.path(), &opts, &mut |_| {}).unwrap();
+        assert_eq!(a.files_recovered, 1);
+        let a_path = out.path().join(&a.files[0].path);
+        let a_bytes = std::fs::read(&a_path).unwrap();
+        assert_eq!(a_bytes, &img_a[4096..24_096]);
+        let a_manifest = std::fs::read(out.path().join(MANIFEST_NAME)).unwrap();
+        let a_report = std::fs::read(out.path().join(REPORT_NAME)).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&a_report).unwrap();
+        assert_eq!(json["provenance"], provenance_of(&ctx_a));
+
+        for policy in [ConflictPolicy::KeepBoth, ConflictPolicy::Skip] {
+            let resume = ExportOptions {
+                resume: true,
+                conflict: policy,
+                ..opts.clone()
+            };
+            let b = export_entries(&ctx_b, &ids_b, out.path(), &resume, &mut |_| {}).unwrap();
+            assert!(b.errors.is_empty(), "{:?}", b.errors);
+            // Nothing of drive A's is ever taken as already recovered.
+            assert!(b.files.iter().all(|f| f.path != a.files[0].path));
+            assert_eq!(std::fs::read(&a_path).unwrap(), a_bytes, "{policy:?}");
+            // Drive A's manifest and report are kept too.
+            assert_eq!(
+                std::fs::read(out.path().join(MANIFEST_NAME)).unwrap(),
+                a_manifest
+            );
+            assert_eq!(
+                std::fs::read(out.path().join(REPORT_NAME)).unwrap(),
+                a_report
+            );
+            match policy {
+                ConflictPolicy::KeepBoth => {
+                    assert_eq!(b.resumed, 0);
+                    assert_eq!(b.files_recovered, 1);
+                    assert_ne!(b.files[0].path, a.files[0].path);
+                    let got = std::fs::read(out.path().join(&b.files[0].path)).unwrap();
+                    assert_eq!(got, &img_b[8192..38_192]);
+                }
+                _ => {
+                    // The KeepBoth run's own copy of B's file is verified by content.
+                    assert_eq!(b.files_recovered, 0);
+                    assert_eq!(b.resumed, 1);
+                    let got = std::fs::read(out.path().join(&b.files[0].path)).unwrap();
+                    assert_eq!(got, &img_b[8192..38_192]);
+                }
+            }
+        }
+        // Drive A itself still resumes against its own records.
+        let resume = ExportOptions {
+            resume: true,
+            ..opts.clone()
+        };
+        let again = export_entries(&ctx_a, &ids_a, out.path(), &resume, &mut |_| {}).unwrap();
+        assert_eq!(again.resumed, 1);
+        assert_eq!(again.files_recovered, 0);
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_bytes);
     }
 
     /// A middle-corrupted file of the right size is not taken as already recovered.
