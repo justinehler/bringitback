@@ -97,7 +97,8 @@ pub use scanner::{
 pub use session::{
     scan_lock_path, EntryDetails, FolderNode, HealthState, ScanLock, ScanMeta, ScanSession,
     SessionEntry, SessionFilter, SessionPage, SessionStats, SortKey, TimelineBucket,
-    ViewCategoryCount, ViewScope, ViewSortKey, ViewSummaryCounts, ViewportPage, ViewportQuery,
+    ViewCategoryCount, ViewDateBasis, ViewGroupCount, ViewScope, ViewSortKey, ViewSummaryCounts,
+    ViewportKey, ViewportPage, ViewportQuery, ViewportTimeline, MAX_ID_PAGE,
 };
 pub use verify::{verify_entry_content, ContentStatus, VerifyReport};
 

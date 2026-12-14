@@ -759,31 +759,14 @@ pub fn image_device(
 
 /* --------------------------------- entries -------------------------------- */
 
+/// Extensions of text files the UI calls `code`.
+pub const CODE_EXTENSIONS: [&str; 22] = [
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "py", "c", "h", "cpp", "hpp", "java", "kt", "swift",
+    "go", "rb", "php", "sh", "css", "html", "htm", "sql",
+];
+
 fn is_code_extension(ext: &str) -> bool {
-    matches!(
-        ext,
-        "rs" | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "mjs"
-            | "py"
-            | "c"
-            | "h"
-            | "cpp"
-            | "hpp"
-            | "java"
-            | "kt"
-            | "swift"
-            | "go"
-            | "rb"
-            | "php"
-            | "sh"
-            | "css"
-            | "html"
-            | "htm"
-            | "sql"
-    )
+    CODE_EXTENSIONS.contains(&ext)
 }
 
 /// The engine category a UI category filters on (`code` is stored as text).

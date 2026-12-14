@@ -43,8 +43,13 @@ import type {
   UpdateCheckResult,
   VideoReassemblyRequest,
   VideoRebuildProgress,
+  ViewportGroup,
+  ViewportGroupBy,
+  ViewportIdsResult,
   ViewportRequest,
   ViewportResult,
+  ViewportTimelineRequest,
+  ViewportTimelineResult,
   ViewSummary,
 } from "./types";
 import { BridgeError } from "./types";
@@ -89,6 +94,12 @@ export interface BibBridge {
   getEntriesPage(sessionId: string, afterId: number, limit: number): Promise<EntriesPage>;
   /** One sorted, filtered page of the active view straight from the session database (for very large scans). */
   queryViewport(sessionId: string, req: ViewportRequest): Promise<ViewportResult>;
+  /** Every row of a viewport query from `req.offset` (at most 100,000 per call; limit 0 = as many), as columns. */
+  queryViewportIds(sessionId: string, req: ViewportRequest): Promise<ViewportIdsResult>;
+  /** Files and bytes of a viewport query per parent folder or per extension. */
+  queryViewportGroups(sessionId: string, req: ViewportRequest, by: ViewportGroupBy): Promise<ViewportGroup[]>;
+  /** A date histogram of the files of a viewport query. */
+  queryViewportTimeline(sessionId: string, req: ViewportTimelineRequest): Promise<ViewportTimelineResult>;
   /** Counts of the active view by category, health and month, without loading its entries. */
   getViewSummary(sessionId: string): Promise<ViewSummary>;
   /** Switches the visible tree to an older APFS checkpoint / snapshot (null = latest). */
@@ -317,6 +328,9 @@ async function createTauriBridge(): Promise<BibBridge> {
     getEntries: (sessionId) => call("get_entries", { sessionId }),
     getEntriesPage: (sessionId, afterId, limit) => call("get_entries_page", { sessionId, afterId, limit }),
     queryViewport: (sessionId, req) => call("query_viewport", { sessionId, req }),
+    queryViewportIds: (sessionId, req) => call("query_viewport_ids", { sessionId, req }),
+    queryViewportGroups: (sessionId, req, by) => call("query_viewport_groups", { sessionId, req, by }),
+    queryViewportTimeline: (sessionId, req) => call("query_viewport_timeline", { sessionId, req }),
     getViewSummary: (sessionId) => call("get_view_summary", { sessionId }),
     setCheckpoint: (sessionId, xid) => call("set_checkpoint", { sessionId, xid }),
     async onScanEvent(sessionId, cb) {

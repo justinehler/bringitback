@@ -374,8 +374,20 @@ fn string_enums_match_the_typescript_unions() {
         alias("FileCategory")
     );
     assert_eq!(
-        literals_of!(ViewportSort: Name, Size, Modified, Health, Category),
+        literals_of!(ViewportSort: Name, Size, Modified, Health, Category, Source),
         alias("ViewportSort")
+    );
+    assert_eq!(
+        literals_of!(SourceTier: Live, DeletedRecord, Checkpoint, Snapshot, Orphan, Carved),
+        alias("SourceTier")
+    );
+    assert_eq!(
+        literals_of!(ViewportDateBasis: Modified, Deleted),
+        alias("ViewportDateBasis")
+    );
+    assert_eq!(
+        literals_of!(ViewportGroupBy: Parent, Extension),
+        alias("ViewportGroupBy")
     );
     assert_eq!(
         literals_of!(
@@ -440,15 +452,31 @@ fn typescript_viewport_requests_deserialize_with_their_defaults() {
     assert!(matches!(r.scope, ViewportScope::Folder { parent_id: None }));
     assert!(r.hide_duplicates, "duplicates are hidden unless asked");
     assert!(!r.descending && r.offset == 0 && r.limit == 0 && r.search.is_none());
-    assert!(r.categories.is_empty() && r.health.is_empty());
+    assert!(r.categories.is_empty() && r.health.is_empty() && r.sources.is_empty());
+    assert!(r.min_size.is_none() && r.max_size.is_none() && r.extensions.is_empty());
+    assert!(r.date_basis == ViewportDateBasis::Modified && r.date_from.is_none());
+    assert!(r.date_to.is_none() && r.only_ids.is_none());
+    assert!(!r.hide_system && !r.only_verified && !r.only_deleted && !r.fold_duplicates);
     // Every declared field, spelled as TypeScript spells it.
     let full = serde_json::json!({
         "scope": {"kind": "folder", "parentId": "e7"},
         "search": "IMG",
         "categories": ["photo", "video"],
         "health": ["partial"],
+        "sources": ["deletedRecord", "carved"],
+        "minSize": 10,
+        "maxSize": 2_000_000,
+        "dateBasis": "deleted",
+        "dateFrom": -86_400_000,
+        "dateTo": 1_700_000_000_000i64,
+        "extensions": [".JPG", "png"],
+        "hideSystem": true,
+        "onlyVerified": true,
+        "onlyDeleted": true,
+        "onlyIds": ["e7", "x3-9"],
         "hideDuplicates": false,
-        "sort": "modified",
+        "foldDuplicates": true,
+        "sort": "source",
         "descending": true,
         "offset": 20,
         "limit": 5,
@@ -462,12 +490,72 @@ fn typescript_viewport_requests_deserialize_with_their_defaults() {
     assert!(matches!(&r.scope, ViewportScope::Folder { parent_id: Some(p) } if p == "e7"));
     assert_eq!(r.categories, [FileCategory::Photo, FileCategory::Video]);
     assert_eq!(r.health, [RecoveryHealth::Partial]);
-    assert!(!r.hide_duplicates && r.descending);
+    assert!(!r.hide_duplicates && r.descending && r.fold_duplicates);
     assert_eq!(
         (r.offset, r.limit, r.search.as_deref()),
         (20, 5, Some("IMG"))
     );
-    for kind in ["all", "deleted", "carved"] {
+    assert_eq!(r.sources, [SourceTier::DeletedRecord, SourceTier::Carved]);
+    assert_eq!((r.min_size, r.max_size), (Some(10), Some(2_000_000)));
+    assert_eq!(r.date_basis, ViewportDateBasis::Deleted);
+    assert_eq!(
+        (r.date_from, r.date_to),
+        (Some(-86_400_000), Some(1_700_000_000_000))
+    );
+    assert_eq!(r.extensions, [".JPG", "png"]);
+    assert!(r.hide_system && r.only_verified && r.only_deleted);
+    assert_eq!(
+        r.only_ids.as_deref(),
+        Some(&["e7".to_string(), "x3-9".into()][..])
+    );
+    assert_eq!(r.sort, ViewportSort::Source);
+    let r: ViewportRequest = serde_json::from_value(serde_json::json!({
+        "scope": {"kind": "subtree", "rootId": "x2-5"},
+        "sort": "name",
+    }))
+    .unwrap();
+    assert!(matches!(&r.scope, ViewportScope::Subtree { root_id } if root_id == "x2-5"));
+    // Every scope kind types.ts declares deserializes.
+    let scopes = ts.union("ViewportScope", "kind");
+    assert_eq!(scopes.len(), 6, "{:?}", scopes.keys());
+    for kind in scopes.keys() {
+        let mut scope = serde_json::json!({ "kind": kind });
+        for field in scopes[kind].keys() {
+            if field != "kind" {
+                scope[field] = Value::from("7");
+            }
+        }
+        let r: ViewportRequest =
+            serde_json::from_value(serde_json::json!({"scope": scope, "sort": "name"}))
+                .unwrap_or_else(|e| panic!("scope {kind}: {e}"));
+        assert_eq!(
+            serde_json::to_value(&r.scope).unwrap()["kind"],
+            Value::from(kind.as_str())
+        );
+    }
+    let tl: ViewportTimelineRequest = serde_json::from_value(serde_json::json!({
+        "query": {"scope": {"kind": "all"}, "sort": "name"},
+        "validFromMs": 0,
+        "validToMs": 10,
+        "edges": [0, 5],
+    }))
+    .unwrap();
+    let declared: BTreeSet<String> = ts
+        .interface("ViewportTimelineRequest")
+        .into_keys()
+        .collect();
+    assert_eq!(
+        declared,
+        ["query", "validFromMs", "validToMs", "edges"]
+            .map(String::from)
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(
+        (tl.valid_from_ms, tl.valid_to_ms, tl.edges),
+        (0, 10, vec![0, 5])
+    );
+    for kind in ["all", "deleted", "carved", "folders"] {
         let r: ViewportRequest =
             serde_json::from_value(serde_json::json!({"scope": {"kind": kind}, "sort": "size"}))
                 .unwrap();
@@ -639,6 +727,51 @@ fn scanned_values_serialize_to_exactly_the_declared_typescript_fields() {
     for e in vv["entries"].as_array().unwrap() {
         same_shape(e, &fs_entry, "ViewportResult.entries");
     }
+
+    let all_files: ViewportRequest =
+        serde_json::from_str(r#"{"scope":{"kind":"all"},"sort":"name"}"#).unwrap();
+    let ids = serde_json::to_value(
+        b.query_viewport_ids(&session.id, all_files.clone())
+            .unwrap(),
+    )
+    .unwrap();
+    same_shape(
+        &ids,
+        &ts.interface("ViewportIdsResult"),
+        "ViewportIdsResult",
+    );
+    assert!(!ids["ids"].as_array().unwrap().is_empty());
+    let kinds = ids["kinds"].as_array().unwrap();
+    assert!(kinds.iter().all(|k| k == "file" || k == "folder"));
+    for by in [ViewportGroupBy::Parent, ViewportGroupBy::Extension] {
+        let groups = b
+            .query_viewport_groups(&session.id, all_files.clone(), by)
+            .unwrap();
+        assert!(!groups.is_empty());
+        for g in groups {
+            same_shape(
+                &serde_json::to_value(&g).unwrap(),
+                &ts.interface("ViewportGroup"),
+                "ViewportGroup",
+            );
+        }
+    }
+    let tl = b
+        .query_viewport_timeline(
+            &session.id,
+            ViewportTimelineRequest {
+                query: all_files,
+                valid_from_ms: 0,
+                valid_to_ms: i64::MAX,
+                edges: vec![0],
+            },
+        )
+        .unwrap();
+    same_shape(
+        &serde_json::to_value(&tl).unwrap(),
+        &ts.interface("ViewportTimelineResult"),
+        "ViewportTimelineResult",
+    );
 
     let summary = serde_json::to_value(b.get_view_summary(&session.id).unwrap()).unwrap();
     let declared = ts.interface("ViewSummary");

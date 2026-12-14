@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowDown, ArrowUp, CalendarRange, Check, ChevronDown, ChevronRight, Copy, DatabaseBackup, EyeOff, FilterX, Pause, Play, RefreshCw, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
-import { bridge, type EntrySource, type FsEntry } from "@/api/bridge";
-import { Button, Checkbox, HealthBadge, ProgressBar, Spinner, Switch, cx, hasOpenModal } from "@/components/ui";
-import { EntryIcon, Thumb } from "@/components/common";
-import i18n from "@/i18n";
-import { formatBytes, formatClock, formatCount, formatDate } from "@/lib/format";
+import { bridge, type FsEntry } from "@/api/bridge";
+import { Button, Checkbox, ProgressBar, Spinner, Switch, cx, hasOpenModal } from "@/components/ui";
+import { formatBytes, formatCount } from "@/lib/format";
 import { modKey } from "@/lib/platform";
 import {
   AUTO_FREEZE_SCROLL_PX,
@@ -28,29 +26,17 @@ import {
   useFolderSelection,
   useFrozenListing,
   useSelectionSummary,
+  useTimeline,
   viewKeyOf,
   type ListingResult,
 } from "@/state/derived";
 import { BUILTIN_PRESETS, DEFAULT_FILTERS, presetMatches, useApp, type DateRangeFilter, type FilterPreset, type Filters, type SizeFilter, type SortKey, type TypeFilter } from "@/state/store";
+import { COLS, GRID_GAP, GridTile, ListRow, ROW_H, computeGridMetrics, sourceLabel, useProgrammaticScrollGuard } from "./BrowserRows";
 import { CheckpointBar } from "./CheckpointBar";
+import { PagedGridView, PagedListView, usePagedListing, usePagedTimeline } from "./PagedBrowser";
 import { TimelineScrubber, dateRangeLabel } from "./TimelineScrubber";
 
-export function sourceLabel(s: EntrySource): string {
-  switch (s.tier) {
-    case "live":
-      return i18n.t("source.live");
-    case "deletedRecord":
-      return i18n.t("source.deletedRecord");
-    case "checkpoint":
-      return i18n.t("source.checkpoint", { xid: formatCount(s.xid) });
-    case "snapshot":
-      return i18n.t("source.snapshot");
-    case "orphan":
-      return i18n.t("source.orphan");
-    case "carved":
-      return i18n.t("source.carved", { confidence: s.confidence });
-  }
-}
+export { sourceLabel };
 
 const VIEW_TITLE_KEY: Record<string, string> = {
   all: "browser.viewAll",
@@ -105,31 +91,77 @@ const BUILTIN_PRESET_I18N: Record<string, { name: string; desc: string }> = {
   "builtin:docs-archives": { name: "browser.presetDocsArchives", desc: "browser.presetDocsArchivesDesc" },
 };
 
+/**
+ * The center browser. Scans held in memory list, filter and sort their entries in the webview
+ * (with live streaming and mid-scan freezing); finished scans too large for that are browsed
+ * page by page from the session database (`paged`).
+ */
 export function FileBrowser() {
+  const paged = useApp((s) => s.paged);
+  // Collapsed by default so the list keeps its space; the range itself is an ordinary filter.
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const toggleTimeline = useCallback(() => setTimelineOpen((v) => !v), []);
+  const closeTimeline = useCallback(() => setTimelineOpen(false), []);
+  return paged ? (
+    <PagedFileBrowser timelineOpen={timelineOpen} onToggleTimeline={toggleTimeline} onCloseTimeline={closeTimeline} />
+  ) : (
+    <MemoryFileBrowser timelineOpen={timelineOpen} onToggleTimeline={toggleTimeline} onCloseTimeline={closeTimeline} />
+  );
+}
+
+interface BrowserChromeProps {
+  timelineOpen: boolean;
+  onToggleTimeline: () => void;
+  onCloseTimeline: () => void;
+}
+
+function useShowCheckpointBar() {
+  const view = useApp((s) => s.view);
+  const session = useApp((s) => s.session)!;
+  return session.checkpoints.length > 0 && (view?.kind === "checkpoints" || session.activeCheckpoint !== null);
+}
+
+function MemoryFileBrowser({ timelineOpen, onToggleTimeline, onCloseTimeline }: BrowserChromeProps) {
   const { t } = useTranslation();
   const { listing, frozen, pendingNewCount } = useFrozenListing();
   const indexById = useMemo(() => buildItemIndex(listing.items), [listing.items]);
   const layout = useApp((s) => s.layout);
-  const view = useApp((s) => s.view);
-  const session = useApp((s) => s.session)!;
-  const showCheckpointBar = session.checkpoints.length > 0 && (view?.kind === "checkpoints" || session.activeCheckpoint !== null);
-  // Collapsed by default so the list keeps its space; the range itself is an ordinary filter.
-  const [timelineOpen, setTimelineOpen] = useState(false);
+  const showCheckpointBar = useShowCheckpointBar();
+  const timeline = useTimeline(listing, timelineOpen);
 
   return (
     <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label={t("sidebar.files")}>
-      <UnifiedBrowserBar frozen={frozen} pendingNewCount={pendingNewCount} timelineOpen={timelineOpen} onToggleTimeline={() => setTimelineOpen((v) => !v)} />
-      {timelineOpen && <TimelineScrubber listing={listing} onClose={() => setTimelineOpen(false)} />}
+      <UnifiedBrowserBar frozen={frozen} pendingNewCount={pendingNewCount} timelineOpen={timelineOpen} onToggleTimeline={onToggleTimeline} />
+      {timelineOpen && <TimelineScrubber data={timeline} onClose={onCloseTimeline} />}
       <DuplicateBanner />
       {showCheckpointBar && <CheckpointBar />}
       {listing.items.length === 0 ? (
-        <EmptyState listing={listing} />
+        <EmptyState />
       ) : layout === "list" ? (
         <ListView listing={listing} indexById={indexById} />
       ) : (
         <GridView listing={listing} indexById={indexById} />
       )}
-      <StatusBar listing={listing} />
+      <StatusBar fileCount={listing.fileCount} folderCount={listing.items.length - listing.fileCount} />
+    </section>
+  );
+}
+
+function PagedFileBrowser({ timelineOpen, onToggleTimeline, onCloseTimeline }: BrowserChromeProps) {
+  const { t } = useTranslation();
+  const pl = usePagedListing();
+  const layout = useApp((s) => s.layout);
+  const showCheckpointBar = useShowCheckpointBar();
+  const timeline = usePagedTimeline(pl.req, timelineOpen);
+
+  return (
+    <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label={t("sidebar.files")}>
+      <UnifiedBrowserBar frozen={false} pendingNewCount={0} timelineOpen={timelineOpen} onToggleTimeline={onToggleTimeline} />
+      {timelineOpen && <TimelineScrubber data={timeline} onClose={onCloseTimeline} />}
+      <DuplicateBanner />
+      {showCheckpointBar && <CheckpointBar />}
+      {pl.total === 0 ? <EmptyState /> : layout === "list" ? <PagedListView pl={pl} /> : <PagedGridView pl={pl} />}
+      <StatusBar fileCount={pl.fileCount} folderCount={pl.folderCount} />
     </section>
   );
 }
@@ -725,36 +757,6 @@ function DuplicateBanner() {
   );
 }
 
-function CopiesPill({ count }: { count: number }) {
-  const { t } = useTranslation();
-  return (
-    <span
-      title={t("browser.identicalCopiesTooltip", { count })}
-      dir="ltr"
-      className="tnum inline-flex h-[17px] shrink-0 items-center rounded-full bg-hover px-1.5 font-mono text-[10.5px] font-medium text-muted"
-    >
-      ×{count}
-    </span>
-  );
-}
-
-function RecoveredBadge({ compact }: { compact?: boolean }) {
-  const { t } = useTranslation();
-  return (
-    <span
-      title={t("browser.alreadyRecoveredTooltip")}
-      aria-label={t("browser.recoveredBadge")}
-      className={cx(
-        "inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded-full bg-intact-soft text-[10.5px] font-medium text-intact",
-        compact ? "w-[17px] justify-center" : "px-1.5",
-      )}
-    >
-      <Check size={10} strokeWidth={3} />
-      {!compact && <span className="hidden @[640px]:inline">{t("browser.recoveredBadge")}</span>}
-    </span>
-  );
-}
-
 /* ------------------------------ interactions ----------------------------- */
 
 function useRowInteractions(items: FsEntry[], indexById: ReadonlyMap<string, number>) {
@@ -846,11 +848,6 @@ function useRowInteractions(items: FsEntry[], indexById: ReadonlyMap<string, num
 
 /* -------------------------------- list view ------------------------------ */
 
-const ROW_H = 31;
-// Show Modified early (@[580px]) and Found via on wider panes (@[840px])
-const COLS =
-  "grid-cols-[28px_minmax(0,1fr)_96px_78px] @[580px]:grid-cols-[28px_minmax(180px,1fr)_96px_80px_106px] @[840px]:grid-cols-[28px_minmax(200px,1fr)_102px_84px_112px_138px]";
-
 interface ListingQuery {
   viewKey: string;
   folderId: string | null;
@@ -867,38 +864,6 @@ function sameListingQuery(a: ListingQuery, b: ListingQuery): boolean {
     a.sortKey === b.sortKey &&
     a.sortDir === b.sortDir
   );
-}
-
-/** Tracks programmatic `scrollTop` assignments so they are never mistaken for user scrolls. */
-function useProgrammaticScrollGuard() {
-  const targetRef = useRef<number | null>(null);
-  const untilRef = useRef(0);
-
-  const setScrollTop = useCallback((el: HTMLDivElement, nextTop: number) => {
-    const before = el.scrollTop;
-    if (Math.abs(before - nextTop) < 0.5) return;
-    el.scrollTop = nextTop;
-    const after = el.scrollTop;
-    if (Math.abs(after - before) < 0.5) return;
-    targetRef.current = after;
-    untilRef.current = performance.now() + 100;
-  }, []);
-
-  const isProgrammatic = useCallback((curTop: number) => {
-    const target = targetRef.current;
-    if (target === null) return false;
-    if (Math.abs(curTop - target) <= 2) {
-      targetRef.current = null;
-      return true;
-    }
-    if (performance.now() > untilRef.current) {
-      targetRef.current = null;
-      return false;
-    }
-    return false;
-  }, []);
-
-  return { setScrollTop, isProgrammatic };
 }
 
 /**
@@ -944,6 +909,7 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
   const filters = useApp((s) => s.filters);
   const autoFreezeListing = useApp((s) => s.autoFreezeListing);
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items, indexById);
+  const onCheck = useCallback((e: FsEntry, v: boolean) => toggleSelect(filesOf(e), v), [toggleSelect, filesOf]);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const entries = useApp((s) => s.entries);
   const recoveredIds = useApp((s) => s.recoveredIds);
@@ -1130,51 +1096,24 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
             const idx = range.start + i;
             const isFolder = e.kind === "folder";
             const total = isFolder ? (totals.get(e.id) ?? 0) : 1;
-            const sel = isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0;
-            const focused = focusedId === e.id;
             return (
-              <div
+              <ListRow
                 key={e.id}
-                role="row"
-                aria-selected={sel > 0 && sel === total}
-                onClick={(ev) => onClick(e, ev)}
-                onDoubleClick={() => onOpen(e)}
-                className={cx(
-                  "absolute inset-x-0 grid items-center pe-3 ps-2 text-[13px]",
-                  COLS,
-                  focused ? "bg-accent-soft" : sel > 0 && sel === total ? "bg-selection" : idx % 2 === 1 ? "bg-hover/35" : "",
-                  !focused && "hover:bg-hover",
-                )}
-                style={{ top: idx * ROW_H + range.offset, height: ROW_H }}
-              >
-                <div className="flex justify-center">
-                  <Checkbox label={t("browser.selectEntry", { name: e.name })} checked={total > 0 && sel === total} indeterminate={sel > 0 && sel < total} disabled={total === 0} onChange={(v) => toggleSelect(filesOf(e), v)} />
-                </div>
-                <div className="flex min-w-0 items-center gap-2 px-2">
-                  <EntryIcon entry={e} size={15} />
-                  <span className={cx("max-w-full flex-none truncate", isFolder && "font-medium", showPath && "max-w-[65%]")} title={e.name} dir="ltr">
-                    {e.name}
-                  </span>
-                  {e.deleted && <Trash2 size={11} className="shrink-0 text-subtle" aria-label={t("browser.deletedChip")} />}
-                  {copiesOf?.has(e.id) && <CopiesPill count={copiesOf.get(e.id)!} />}
-                  {!isFolder && recoveredIds.has(e.id) && <RecoveredBadge />}
-                  {showPath && (
-                    <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-subtle @[520px]:inline" dir="ltr">
-                      {displayPath(entries, e)}
-                    </span>
-                  )}
-                </div>
-                <div className="px-2">{isFolder ? <span className="font-mono text-[11.5px] text-subtle">{t("common.fileCount", { count: total })}</span> : <HealthBadge health={e.health} contentStatus={e.contentStatus} />}</div>
-                <div className="tnum px-2 text-end font-mono text-[12px] text-muted" dir="ltr">
-                  {isFolder ? (
-                    total > 0 ? <span className="text-subtle">{formatBytes(folderBytes.get(e.id) ?? 0)}</span> : ""
-                  ) : (
-                    formatBytes(e.size)
-                  )}
-                </div>
-                <div className="tnum hidden truncate px-2 text-[12px] text-muted @[580px]:block">{formatDate(e.modified)}</div>
-                <div className="hidden truncate px-2 text-[12px] text-subtle @[840px]:block">{sourceLabel(e.source)}</div>
-              </div>
+                e={e}
+                idx={idx}
+                top={idx * ROW_H + range.offset}
+                focused={focusedId === e.id}
+                total={total}
+                sel={isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0}
+                bytes={isFolder ? (folderBytes.get(e.id) ?? 0) : 0}
+                showPath={showPath}
+                path={showPath ? displayPath(entries, e) : null}
+                copies={copiesOf?.get(e.id)}
+                recovered={recoveredIds.has(e.id)}
+                onClick={onClick}
+                onOpen={onOpen}
+                onCheck={onCheck}
+              />
             );
           })}
         </div>
@@ -1184,22 +1123,6 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
 }
 
 /* -------------------------------- grid view ------------------------------ */
-
-const GRID_GAP = 12;
-const GRID_PAD = 12;
-const GRID_FOOTER_H = 44;
-
-function computeGridMetrics(clientWidth: number, itemCount: number) {
-  const innerW = Math.max(152, clientWidth - GRID_PAD * 2);
-  const cols = Math.max(1, Math.floor((innerW + GRID_GAP) / (152 + GRID_GAP)));
-  const tileW = (innerW - GRID_GAP * (cols - 1)) / cols;
-  const rowH = Math.round(tileW * 0.75 + GRID_FOOTER_H);
-  const rowStep = rowH + GRID_GAP;
-  const rows = Math.ceil(itemCount / cols);
-  const virtualH = rows > 0 ? rows * rowStep - GRID_GAP : 0;
-  const canvasH = Math.min(virtualH, MAX_SCROLL_H);
-  return { cols, rowH, rowStep, rows, virtualH, canvasH };
-}
 
 function GridView({ listing, indexById }: { listing: ListingResult; indexById: ReadonlyMap<string, number> }) {
   const { t } = useTranslation();
@@ -1211,6 +1134,7 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
   const sort = useApp((s) => s.sort);
   const autoFreezeListing = useApp((s) => s.autoFreezeListing);
   const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items, indexById);
+  const onCheck = useCallback((e: FsEntry, v: boolean) => toggleSelect(filesOf(e), v), [toggleSelect, filesOf]);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const recoveredIds = useApp((s) => s.recoveredIds);
   const fold = useApp((s) => s.foldDuplicates);
@@ -1360,63 +1284,24 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
                 gridTemplateColumns: `repeat(${layout.cols}, minmax(0, 1fr))`,
               }}
             >
-              {slice.map((e) => {
+              {slice.map((e, i) => {
                 const isFolder = e.kind === "folder";
-                const total = isFolder ? (totals.get(e.id) ?? 0) : 1;
-                const sel = isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0;
-                const checked = total > 0 && sel === total;
-                const focused = focusedId === e.id;
                 return (
-                  <div
+                  <GridTile
                     key={e.id}
-                    role="gridcell"
-                    aria-selected={checked}
-                    onClick={(ev) => onClick(e, ev)}
-                    onDoubleClick={() => onOpen(e)}
-                    className={cx("group relative flex flex-col overflow-hidden rounded-[9px] border transition-colors", focused ? "border-accent ring-2 ring-accent/30" : checked ? "border-accent/60" : "border-line hover:border-line-strong")}
-                  >
-                    <div className="relative aspect-[4/3] overflow-hidden bg-sunken">
-                      {isFolder ? (
-                        <div className="flex size-full items-center justify-center">
-                          <EntryIcon entry={e} size={40} />
-                        </div>
-                      ) : (
-                        <Thumb sessionId={session.id} entry={e} size={300} className="absolute inset-0" />
-                      )}
-                      <div className={cx("absolute top-1.5 start-1.5 transition-opacity", checked || sel > 0 ? "opacity-100" : "opacity-0 group-hover:opacity-100")}>
-                        <Checkbox label={t("browser.selectEntry", { name: e.name })} checked={checked} indeterminate={sel > 0 && sel < total} onChange={(v) => toggleSelect(filesOf(e), v)} className="shadow-sm" />
-                      </div>
-                      {!isFolder && (
-                        <div className="absolute top-1.5 end-1.5 rounded-full bg-black/45 p-[3px] backdrop-blur-sm">
-                          <HealthBadge health={e.health} contentStatus={e.contentStatus} compact />
-                        </div>
-                      )}
-                      {!isFolder && (recoveredIds.has(e.id) || copiesOf?.has(e.id)) && (
-                        <div className="absolute bottom-1.5 start-1.5 flex items-center gap-1">
-                          {recoveredIds.has(e.id) && <RecoveredBadge compact />}
-                          {copiesOf?.has(e.id) && <CopiesPill count={copiesOf.get(e.id)!} />}
-                        </div>
-                      )}
-                      {e.preview === "video" && e.durationSec !== undefined && (
-                        <div className="absolute end-1.5 bottom-1.5 flex items-center gap-1 rounded-[4px] bg-black/65 px-1.5 py-0.5 font-mono text-[10.5px] text-white backdrop-blur-[2px]" dir="ltr">
-                          <Play size={9} fill="currentColor" />
-                          {formatClock(e.durationSec)}
-                        </div>
-                      )}
-                    </div>
-                    <div className="border-t border-line px-2 py-1.5">
-                      <div className="truncate text-[12px] font-medium" title={e.name} dir="ltr">
-                        {e.name}
-                      </div>
-                      <div className="truncate font-mono text-[10.5px] text-subtle">
-                        {isFolder
-                          ? total > 0
-                            ? `${t("common.fileCount", { count: total })} · ${formatBytes(folderBytes.get(e.id) ?? 0)}`
-                            : t("common.fileCount", { count: 0 })
-                          : formatBytes(e.size)}
-                      </div>
-                    </div>
-                  </div>
+                    e={e}
+                    idx={start + i}
+                    sessionId={session.id}
+                    focused={focusedId === e.id}
+                    total={isFolder ? (totals.get(e.id) ?? 0) : 1}
+                    sel={isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0}
+                    bytes={isFolder ? (folderBytes.get(e.id) ?? 0) : 0}
+                    copies={isFolder ? undefined : copiesOf?.get(e.id)}
+                    recovered={!isFolder && recoveredIds.has(e.id)}
+                    onClick={onClick}
+                    onOpen={onOpen}
+                    onCheck={onCheck}
+                  />
                 );
               })}
             </div>
@@ -1429,7 +1314,7 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
 
 /* ------------------------------ empty / status ----------------------------- */
 
-function EmptyState({ listing }: { listing: ListingResult }) {
+function EmptyState() {
   const { t } = useTranslation();
   const session = useApp((s) => s.session)!;
   const filters = useApp((s) => s.filters);
@@ -1437,7 +1322,6 @@ function EmptyState({ listing }: { listing: ListingResult }) {
   const view = useApp((s) => s.view);
   const startScan = useApp((s) => s.startScan);
   const scanning = session.state === "running";
-  void listing;
 
   let title = t("browser.emptyNoFiles");
   let body: React.ReactNode = null;
@@ -1479,15 +1363,17 @@ function EmptyState({ listing }: { listing: ListingResult }) {
   );
 }
 
-function StatusBar({ listing }: { listing: ListingResult }) {
+function StatusBar({ fileCount, folderCount }: { fileCount: number; folderCount: number }) {
   const { t } = useTranslation();
   const sel = useSelectionSummary();
   const clear = useApp((s) => s.clearSelection);
-  const folders = listing.items.length - listing.fileCount;
+  const selecting = useApp((s) => s.selecting);
+  const folders = folderCount;
   return (
     <div className="flex h-8 shrink-0 items-center gap-3 border-t border-line bg-canvas/60 px-3 text-[12px] text-muted">
+      {selecting && <Spinner size={12} />}
       <span className="tnum">
-        {t("common.fileCount", { count: listing.fileCount })}
+        {t("common.fileCount", { count: fileCount })}
         {folders > 0 && ` · ${t("common.folderCount", { count: folders })}`}
       </span>
       {sel.count > 0 && (

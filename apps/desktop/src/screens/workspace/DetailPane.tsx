@@ -40,7 +40,8 @@ export function DetailPane() {
   const { t } = useTranslation();
   const session = useApp((s) => s.session);
   const focusedId = useApp((s) => s.focusedId);
-  const entry = useApp((s) => (s.focusedId ? s.entries.get(s.focusedId) : undefined));
+  // Paged mode keeps files out of `entries`: the focused row is kept as shown.
+  const entry = useApp((s) => (s.focusedId ? (s.entries.get(s.focusedId) ?? (s.focusedEntry?.id === s.focusedId ? s.focusedEntry : undefined)) : undefined));
   const tab = useApp((s) => s.detailTab);
   const setTab = useApp((s) => s.setDetailTab);
   const setDetailOpen = useApp((s) => s.setDetailOpen);
@@ -192,9 +193,15 @@ function FolderSummary({ entry }: { entry: FsEntry }) {
   const rev = useApp((s) => s.rev);
   const toggleSelect = useApp((s) => s.toggleSelect);
   const openFolder = useApp((s) => s.openFolder);
-  const { totals, selected } = useFolderSelection();
+  const paged = useApp((s) => s.paged);
+  const pagedSeq = useApp((s) => s.pagedSeq);
+  const sessionId = useApp((s) => s.session?.id ?? null);
+  const selectFolders = useApp((s) => s.selectFolders);
+  const { totals, bytes: folderBytes, selected } = useFolderSelection();
+  const [pagedDeleted, setPagedDeleted] = useState<{ id: string; count: number } | null>(null);
   const { files, bytes, deleted } = useMemo(() => {
     void rev;
+    if (paged) return { files: [] as string[], bytes: 0, deleted: 0 };
     const list = descendantFiles(children, entries, entry.id);
     let b = 0;
     let d = 0;
@@ -205,7 +212,25 @@ function FolderSummary({ entry }: { entry: FsEntry }) {
       if (f.deleted) d++;
     }
     return { files: list, bytes: b, deleted: d };
-  }, [children, entries, entry.id, rev]);
+  }, [children, entries, entry.id, rev, paged]);
+  // Paged mode: the files below the folder aren't held, so the database counts the deleted ones.
+  useEffect(() => {
+    if (!paged || !sessionId) return;
+    let live = true;
+    void bridge()
+      .queryViewport(sessionId, { scope: { kind: "subtree", rootId: entry.id }, sort: "name", onlyDeleted: true, limit: 1 })
+      .then((r) => {
+        if (live) setPagedDeleted({ id: entry.id, count: r.total });
+      })
+      .catch(() => {
+        /* the count is informational */
+      });
+    return () => {
+      live = false;
+    };
+  }, [paged, sessionId, entry.id, pagedSeq]);
+  const shownBytes = paged ? (folderBytes.get(entry.id) ?? 0) : bytes;
+  const shownDeleted = paged ? (pagedDeleted?.id === entry.id ? pagedDeleted.count : 0) : deleted;
   const total = totals.get(entry.id) ?? 0;
   const sel = selected.get(entry.id) ?? 0;
   return (
@@ -213,15 +238,15 @@ function FolderSummary({ entry }: { entry: FsEntry }) {
       <Facts
         rows={[
           [t("detail.contains"), t("common.fileCount", { count: total })],
-          [t("detail.totalSize"), formatBytes(bytes)],
-          [t("detail.deletedFiles"), formatCount(deleted)],
+          [t("detail.totalSize"), formatBytes(shownBytes)],
+          [t("detail.deletedFiles"), formatCount(shownDeleted)],
           [t("detail.modified"), formatDateTime(entry.modified)],
           [t("detail.foundVia"), sourceLabel(entry.source)],
         ]}
       />
       <div className="flex gap-2">
         <Button onClick={() => openFolder(entry.id)}>{t("detail.openFolder")}</Button>
-        <Button variant={sel === total ? "secondary" : "primary"} disabled={total === 0} onClick={() => toggleSelect(files, sel !== total)}>
+        <Button variant={sel === total ? "secondary" : "primary"} disabled={total === 0} onClick={() => (paged ? void selectFolders([entry.id], sel !== total, null) : toggleSelect(files, sel !== total))}>
           {sel === total && total > 0 ? t("detail.deselectAll") : t("detail.selectAllCount", { count: formatCount(total) })}
         </Button>
       </div>

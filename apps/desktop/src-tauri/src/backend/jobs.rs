@@ -921,6 +921,18 @@ impl Backend {
                 })();
                 match result {
                     Ok(groups) => {
+                        let mut folded: Vec<i64> = groups
+                            .iter()
+                            .flat_map(|g| {
+                                g.duplicate_ids
+                                    .iter()
+                                    .copied()
+                                    .filter(move |&i| i != g.canonical_id)
+                            })
+                            .collect();
+                        folded.sort_unstable();
+                        folded.dedup();
+                        *lock(&h.folded_duplicates) = Arc::new(folded);
                         p.groups = groups
                             .iter()
                             .map(|g| DuplicateGroupInfo {

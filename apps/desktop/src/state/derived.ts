@@ -2,6 +2,7 @@ import { useMemo, useRef } from "react";
 import type { DuplicateGroupInfo, FsEntry, ScanSession } from "@/api/bridge";
 import i18n from "@/i18n";
 import { getNameCollator, isolateLtr } from "@/lib/format";
+import { cutoffFor, parseDateBound, TIMELINE_MIN_MS, timelineBucketStarts, timelineUnitFor, type TimelineUnit } from "@/lib/timeBounds";
 import { useApp, type EntryMeta, type Filters, type ListingFreezeMode, type SmartView, type SortKey, type ViewCounts } from "./store";
 
 export type { ViewCounts };
@@ -171,17 +172,7 @@ interface MatchCtx {
   isSystem: ((e: FsEntry) => boolean) | null;
 }
 
-/** Date-only bounds ("2024-05-01") cover the whole local day; timestamps are used as given. */
-export function parseDateBound(value: string | null, end: boolean): number | null {
-  if (!value) return null;
-  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.exec(value);
-  if (dateOnly) {
-    const [y, m, d] = value.split("-").map(Number) as [number, number, number];
-    return end ? new Date(y, m - 1, d + 1).getTime() - 1 : new Date(y, m - 1, d).getTime();
-  }
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? ms : null;
-}
+export { parseDateBound };
 
 /** The timestamp the date filters and the timeline use: deletion time on the "deleted" basis, else last modified. */
 export function entryTimestamp(e: FsEntry, meta: EntryMeta | undefined, basis: Filters["dateBasis"]): number {
@@ -198,21 +189,6 @@ function onlySetOf(ids: string[] | null): Set<string> | null {
     onlySetCache.set(ids, set);
   }
   return set;
-}
-
-function cutoffFor(range: Filters["dateRange"], nowMs: number): number {
-  switch (range) {
-    case "all":
-      return 0;
-    case "24h":
-      return nowMs - DAY_MS;
-    case "7d":
-      return nowMs - 7 * DAY_MS;
-    case "30d":
-      return nowMs - 30 * DAY_MS;
-    case "1y":
-      return nowMs - 365 * DAY_MS;
-  }
 }
 
 function makeMatchCtx(filters: Filters, entries: Entries, entryMeta: Map<string, EntryMeta>): MatchCtx {
@@ -584,7 +560,7 @@ export function computeListing(input: ComputeListingInput, opts?: { skipSort?: b
 
 /* -------------------------------- timeline ------------------------------- */
 
-export type TimelineUnit = "day" | "week" | "month" | "year";
+export type { TimelineUnit };
 
 export interface TimelineBucket {
   /** Inclusive start, ms. */
@@ -601,41 +577,6 @@ export interface TimelineData {
   undated: number;
   /** Files in the histogram. */
   dated: number;
-}
-
-/** Earliest date treated as real: older timestamps are almost always zeroed or corrupt metadata. */
-const TIMELINE_MIN_MS = Date.UTC(1980, 0, 1);
-
-function floorUnit(ms: number, unit: TimelineUnit): number {
-  const d = new Date(ms);
-  switch (unit) {
-    case "day":
-      return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-    case "week": {
-      const day = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-      // Weeks start on Monday.
-      day.setDate(day.getDate() - ((day.getDay() + 6) % 7));
-      return day.getTime();
-    }
-    case "month":
-      return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
-    case "year":
-      return new Date(d.getFullYear(), 0, 1).getTime();
-  }
-}
-
-function addUnit(ms: number, unit: TimelineUnit): number {
-  const d = new Date(ms);
-  switch (unit) {
-    case "day":
-      return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
-    case "week":
-      return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 7).getTime();
-    case "month":
-      return new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
-    case "year":
-      return new Date(d.getFullYear() + 1, 0, 1).getTime();
-  }
 }
 
 /** Calendar-aligned histogram of file dates, at most ~100 buckets. */
@@ -657,14 +598,8 @@ export function buildTimeline(files: FsEntry[], entryMeta: Map<string, EntryMeta
     if (ts > hi) hi = ts;
   }
   if (stamps.length === 0) return { unit: "month", buckets: [], undated, dated: 0 };
-  const days = (hi - lo) / DAY_MS;
-  const unit: TimelineUnit = days <= 90 ? "day" : days <= 730 ? "week" : days <= 365 * 8 ? "month" : "year";
-  const buckets: TimelineBucket[] = [];
-  for (let start = floorUnit(lo, unit); start <= hi && buckets.length < 400; ) {
-    const end = addUnit(start, unit);
-    buckets.push({ start, end, count: 0 });
-    start = end;
-  }
+  const unit = timelineUnitFor(lo, hi);
+  const buckets: TimelineBucket[] = timelineBucketStarts(lo, hi, unit).map((b) => ({ ...b, count: 0 }));
   for (const ts of stamps) {
     // Binary search: buckets are sorted and contiguous.
     let a = 0;
@@ -963,6 +898,8 @@ export function useFolderSelection() {
   const folderTotals = useApp((s) => s.folderTotals);
   const folderBytes = useApp((s) => s.folderBytes);
   const selection = useApp((s) => s.selection);
+  // Paged mode keeps selected files out of `entries`; their metadata says where they live.
+  const fileMeta = useApp((s) => s.fileMeta);
   // Only re-walk selected ancestors when existing entries are mutated/reparented or indexes swap,
   // never on pure-append 900 ms live-scan `rev` bumps or when nothing is selected.
   const mutationRev = useApp((s) => (s.selection.size > 0 ? s.entryMutationRev : 0));
@@ -972,7 +909,7 @@ export function useFolderSelection() {
     if (selection.size === 0) return EMPTY_SELECTION_MAP;
     const s = new Map<string, number>();
     for (const id of selection) {
-      let p = entries.get(id)?.parentId ?? null;
+      let p = (entries.get(id) ?? fileMeta.get(id))?.parentId ?? null;
       let guard = 0;
       while (p && guard < 128) {
         s.set(p, (s.get(p) ?? 0) + 1);
@@ -981,7 +918,7 @@ export function useFolderSelection() {
       }
     }
     return s;
-  }, [selection, entries, mutationRev]);
+  }, [selection, entries, fileMeta, mutationRev]);
 
   return { totals: folderTotals, bytes: folderBytes, selected };
 }
@@ -989,6 +926,7 @@ export function useFolderSelection() {
 export function useSelectionSummary() {
   const selection = useApp((s) => s.selection);
   const entries = useApp((s) => s.entries);
+  const fileMeta = useApp((s) => s.fileMeta);
   const mutationRev = useApp((s) => (s.selection.size > 0 ? s.entryMutationRev : 0));
   return useMemo(() => {
     void mutationRev;
@@ -997,12 +935,12 @@ export function useSelectionSummary() {
     let partial = 0;
     let overwritten = 0;
     for (const id of selection) {
-      const e = entries.get(id);
+      const e = entries.get(id) ?? fileMeta.get(id);
       if (!e) continue;
       bytes += e.size;
       if (e.health === "partial") partial++;
       if (e.health === "overwritten") overwritten++;
     }
     return { count: selection.size, bytes, partial, overwritten };
-  }, [selection, entries, mutationRev]);
+  }, [selection, entries, fileMeta, mutationRev]);
 }

@@ -929,6 +929,11 @@ pub enum ViewportScope {
     Carved,
     /// Direct children of one folder (`None`: the top level), folders first.
     Folder { parent_id: Option<String> },
+    /// Every file below one folder, at any depth (system folders skipped when
+    /// `hideSystem` is set).
+    Subtree { root_id: String },
+    /// Every folder (the folder tree), filters ignored.
+    Folders,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,6 +944,31 @@ pub enum ViewportSort {
     Modified,
     Health,
     Category,
+    /// Live, deleted record, checkpoint, snapshot, orphan, carved.
+    Source,
+}
+
+/// The tier of [`EntrySource`] (its `tier` tag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceTier {
+    Live,
+    DeletedRecord,
+    Checkpoint,
+    Snapshot,
+    Orphan,
+    Carved,
+}
+
+/// Which time a viewport date filter compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewportDateBasis {
+    /// Last modified.
+    #[default]
+    Modified,
+    /// When the file system recorded the deletion (last modified without one).
+    Deleted,
 }
 
 fn yes() -> bool {
@@ -947,6 +977,8 @@ fn yes() -> bool {
 
 /// One page of the active view, filtered and sorted by the session database
 /// (`query_viewport`): only `limit` rows cross IPC, `total` sizes the scrollbar.
+/// Every filter narrows files only; in a folder listing a folder is shown when a
+/// matching file lies below it (any folder when no filter is set).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewportRequest {
@@ -960,29 +992,156 @@ pub struct ViewportRequest {
     /// Only these health states (empty: all).
     #[serde(default)]
     pub health: Vec<RecoveryHealth>,
+    /// Only these tiers (empty: all).
+    #[serde(default)]
+    pub sources: Vec<SourceTier>,
+    /// Smallest size in bytes (inclusive).
+    #[serde(default)]
+    pub min_size: Option<u64>,
+    /// Largest size in bytes (inclusive).
+    #[serde(default)]
+    pub max_size: Option<u64>,
+    #[serde(default)]
+    pub date_basis: ViewportDateBasis,
+    /// Earliest time (ms since the epoch, inclusive); undated files never match.
+    #[serde(default)]
+    pub date_from: Option<i64>,
+    /// Latest time (ms since the epoch, inclusive).
+    #[serde(default)]
+    pub date_to: Option<i64>,
+    /// Only these extensions (case-insensitive, leading dot optional; blanks are
+    /// ignored, and an empty list matches every file).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Leave out OS and cache files (`.DS_Store`, `node_modules`, …).
+    #[serde(default)]
+    pub hide_system: bool,
+    /// Only files whose content was checked and verified.
+    #[serde(default)]
+    pub only_verified: bool,
+    /// Only deleted files.
+    #[serde(default)]
+    pub only_deleted: bool,
+    /// Only these entries (`None`: no restriction).
+    #[serde(default)]
+    pub only_ids: Option<Vec<String>>,
     /// Leave out carved copies of named files and folded duplicates, like every other
     /// listing (default `true`).
     #[serde(default = "yes")]
     pub hide_duplicates: bool,
+    /// Also leave out the extra copies the last content duplicate scan found.
+    #[serde(default)]
+    pub fold_duplicates: bool,
     pub sort: ViewportSort,
     #[serde(default)]
     pub descending: bool,
     #[serde(default)]
     pub offset: u64,
-    /// Rows (0 = 500, at most 10,000).
+    /// Rows (0 = 500, at most 10,000; `query_viewport_ids`: 0 = 100,000, at most
+    /// 100,000).
     #[serde(default)]
     pub limit: u64,
+}
+
+impl ViewportRequest {
+    /// `scope` sorted by `sort` (ascending), every filter off, duplicates hidden.
+    pub fn new(scope: ViewportScope, sort: ViewportSort) -> Self {
+        Self {
+            scope,
+            search: None,
+            categories: Vec::new(),
+            health: Vec::new(),
+            sources: Vec::new(),
+            min_size: None,
+            max_size: None,
+            date_basis: ViewportDateBasis::Modified,
+            date_from: None,
+            date_to: None,
+            extensions: Vec::new(),
+            hide_system: false,
+            only_verified: false,
+            only_deleted: false,
+            only_ids: None,
+            hide_duplicates: true,
+            fold_duplicates: false,
+            sort,
+            descending: false,
+            offset: 0,
+            limit: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewportResult {
     pub total: u64,
+    /// Folders among `total` (folder listings).
+    pub folder_total: u64,
     pub offset: u64,
     pub limit: u64,
     pub entries: Vec<FsEntry>,
     /// The name search used the full-text index (else a slower scan).
     pub search_indexed: bool,
+}
+
+/// The rows of a viewport query in order, as columns (`query_viewport_ids`): enough
+/// to select, count and recover them without loading whole entries.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewportIdsResult {
+    pub total: u64,
+    pub offset: u64,
+    pub ids: Vec<String>,
+    pub parent_ids: Vec<Option<String>>,
+    pub names: Vec<String>,
+    pub kinds: Vec<EntryKind>,
+    pub sizes: Vec<u64>,
+    pub health: Vec<RecoveryHealth>,
+}
+
+/// What [`ViewportGroup`]s group the files of a viewport query by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewportGroupBy {
+    /// The parent folder (direct children only).
+    Parent,
+    /// The lowercase extension (`None`: no extension).
+    Extension,
+}
+
+/// Files and bytes of one group (`query_viewport_groups`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewportGroup {
+    pub key: Option<String>,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// A date histogram of the files of a viewport query (`query_viewport_timeline`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewportTimelineRequest {
+    pub query: ViewportRequest,
+    /// Times outside `[validFromMs, validToMs]` (or zero) count as undated.
+    pub valid_from_ms: i64,
+    pub valid_to_ms: i64,
+    /// Ascending bucket starts (at most 10,000); a time belongs to the last start at
+    /// or before it, times before the first to the first bucket.
+    #[serde(default)]
+    pub edges: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewportTimelineResult {
+    pub dated: u64,
+    pub undated: u64,
+    pub min_ms: Option<i64>,
+    pub max_ms: Option<i64>,
+    /// Files per bucket, one per edge.
+    pub counts: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

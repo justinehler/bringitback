@@ -617,14 +617,27 @@ pub enum ViewScope {
     Deleted,
     /// Raw carved hits.
     Carved,
-    /// Direct children of one folder (`None`: the top level), folders first.
+    /// Direct children of one folder (`None`: the top level), folders first. File
+    /// filters select the files; while any is active, a folder is listed only when a
+    /// file below it (at any depth) passes them, and `hide_system` leaves out system
+    /// folders.
     Folder {
         /// Session id of the folder.
         parent_id: Option<i64>,
     },
+    /// Every file below one folder, at any depth (folders left out): what selecting
+    /// the folder selects. With `hide_system`, system folders are not entered.
+    Subtree {
+        /// Session id of the folder.
+        root_id: i64,
+    },
+    /// Every folder, for building the folder tree (filters are ignored).
+    Folders,
 }
 
-/// Sort order of a [`ViewportQuery`]; ties are broken by name, then id.
+/// Sort order of a [`ViewportQuery`]; ties are broken by name (in the same direction),
+/// then id. In a [`ViewScope::Folder`] listing, folders come first, sorted by name
+/// (ascending unless sorting by name descending).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewSortKey {
@@ -633,15 +646,34 @@ pub enum ViewSortKey {
     Name,
     /// By size.
     Size,
-    /// By modification time.
+    /// By modification time (none counts as `0`).
     Modified,
-    /// By health: intact, partial, unknown, overwritten.
+    /// By health as presented ([`ViewportQuery::health`]): intact, partial, unknown,
+    /// overwritten.
     Health,
     /// By category.
     Category,
+    /// By how the entry was found: live, deleted record (fast or journal), checkpoint,
+    /// snapshot, orphan, carved.
+    Source,
+}
+
+/// Which time [`ViewportQuery`] date bounds and [`ScanSession::viewport_timeline`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewDateBasis {
+    /// The modification time.
+    #[default]
+    Modified,
+    /// The deletion time of deleted files that record one (`fs_meta.dtime`, seconds),
+    /// the modification time otherwise.
+    Deleted,
 }
 
 /// A page request of [`ScanSession::query_viewport`].
+///
+/// The filters select files (folders are never filtered out by them, see
+/// [`ViewScope::Folder`]); every filter that is set must pass.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewportQuery {
@@ -651,9 +683,48 @@ pub struct ViewportQuery {
     pub search: Option<String>,
     /// Only these categories (empty: all).
     pub categories: Vec<EntryCategory>,
-    /// Only these health states (empty: all).
+    /// Text files whose extension is one of these are left out (plain text without
+    /// source code).
+    pub exclude_text_extensions: Vec<String>,
+    /// When not empty, text files are kept only when their extension is one of these
+    /// (source code without plain text).
+    pub only_text_extensions: Vec<String>,
+    /// Only these health states (empty: all), as presented: a content check that found
+    /// TRIM-zeroed content counts as overwritten, and a live entry of unknown health as
+    /// intact.
     pub health: Vec<HealthState>,
-    /// Hide carved copies of named files and folded content duplicates.
+    /// Only entries found these ways (empty: all).
+    pub sources: Vec<EntrySource>,
+    /// Smallest size, inclusive.
+    pub min_size: Option<u64>,
+    /// Largest size, inclusive.
+    pub max_size: Option<u64>,
+    /// The time `date_from` and `date_to` compare.
+    pub date_basis: ViewDateBasis,
+    /// Earliest time (ms since the Unix epoch), inclusive. While either bound is set,
+    /// entries without a usable time (none, `0`, or outside years 0000-9999) are left
+    /// out.
+    pub date_from: Option<i64>,
+    /// Latest time (ms since the Unix epoch), inclusive.
+    pub date_to: Option<i64>,
+    /// Only these extensions (case-insensitive, leading dot optional; empty: all).
+    pub extensions: Vec<String>,
+    /// Leave out operating-system and cache files: `.DS_Store`, `Thumbs.db`,
+    /// `desktop.ini`, `.localized`, AppleDouble `._*` files, and everything inside
+    /// `.Spotlight-V100`, `.fseventsd`, `.Trashes`, `.TemporaryItems`, `$RECYCLE.BIN`,
+    /// `System Volume Information`, `node_modules` or `Caches` folders. Carved hits are
+    /// never system files.
+    pub hide_system: bool,
+    /// Only files whose content check verified their content.
+    pub only_verified: bool,
+    /// Only deleted files.
+    pub only_deleted: bool,
+    /// Only these entries (`None`: no restriction).
+    pub only_ids: Option<Vec<i64>>,
+    /// Leave these files out (folded content duplicates). Unlike the filters, this
+    /// never hides a folder.
+    pub exclude_ids: Vec<i64>,
+    /// Hide carved copies of named files and cross-tier duplicates.
     pub hide_duplicates: bool,
     /// Sort key.
     pub sort: ViewSortKey,
@@ -670,6 +741,9 @@ pub struct ViewportQuery {
 pub struct ViewportPage {
     /// Matching rows in total.
     pub total: u64,
+    /// Folders among them (only [`ViewScope::Folder`] and [`ViewScope::Folders`] list
+    /// folders).
+    pub folder_total: u64,
     /// Offset of this page.
     pub offset: u64,
     /// Page size used.
@@ -679,6 +753,53 @@ pub struct ViewportPage {
     /// `true` when the search used the trigram index (`false`: no search, a query
     /// shorter than three characters, or the index is not built yet).
     pub search_indexed: bool,
+}
+
+/// The compact form of one row of [`ScanSession::query_viewport_keys`], enough to
+/// select it and total a selection without loading the entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewportKey {
+    /// Session id.
+    pub id: i64,
+    /// Session id of the containing folder.
+    pub parent_id: Option<i64>,
+    /// File name.
+    pub name: String,
+    /// A folder.
+    pub is_dir: bool,
+    /// Size in bytes.
+    pub size: u64,
+    /// Health as presented (see [`ViewportQuery::health`]).
+    pub health: HealthState,
+}
+
+/// Files of one group of [`ScanSession::viewport_parent_counts`] or
+/// [`ScanSession::viewport_extension_counts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewGroupCount<K> {
+    /// The parent folder id or the extension (`None`: none).
+    pub key: K,
+    /// Files.
+    pub files: u64,
+    /// Bytes in those files.
+    pub bytes: u64,
+}
+
+/// Histogram of [`ScanSession::viewport_timeline`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ViewportTimeline {
+    /// Files whose time is usable and inside the requested window.
+    pub dated: u64,
+    /// Other files.
+    pub undated: u64,
+    /// Earliest dated time (ms since the Unix epoch).
+    pub min: Option<i64>,
+    /// Latest dated time.
+    pub max: Option<i64>,
+    /// Dated files per bucket: bucket `i` holds times from `edges[i]` up to (not
+    /// including) `edges[i + 1]`; the last bucket is open-ended and times before
+    /// `edges[0]` count in the first.
+    pub counts: Vec<u64>,
 }
 
 /// Files of one category in [`ViewSummaryCounts`].
@@ -1159,6 +1280,124 @@ fn mark_fts_dirty(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// `None` when `q` is too short for trigrams (fewer than 3 characters).
 fn fts_phrase(q: &str) -> Option<String> {
     (q.chars().count() >= 3).then(|| format!("\"{}\"", q.replace('"', "\"\"")))
+}
+
+/// Most rows one [`ScanSession::query_viewport_ids`] or
+/// [`ScanSession::query_viewport_keys`] call returns.
+pub const MAX_ID_PAGE: u64 = 100_000;
+
+/// Folder names (ASCII lowercase) whose whole subtree [`ViewportQuery::hide_system`]
+/// leaves out.
+pub const SYSTEM_FOLDER_NAMES: [&str; 8] = [
+    ".spotlight-v100",
+    ".fseventsd",
+    ".trashes",
+    ".temporaryitems",
+    "$recycle.bin",
+    "system volume information",
+    "node_modules",
+    "caches",
+];
+
+/// File names (ASCII lowercase) [`ViewportQuery::hide_system`] leaves out (AppleDouble
+/// `._*` files too).
+pub const SYSTEM_FILE_NAMES: [&str; 4] = [".ds_store", "thumbs.db", "desktop.ini", ".localized"];
+
+/// Earliest usable entry time (0000-01-01T00:00:00Z, ms since the Unix epoch).
+pub const VIEW_TIME_MIN: i64 = -62_167_219_200_000;
+/// Latest usable entry time (9999-12-31T23:59:59.999Z, ms since the Unix epoch).
+pub const VIEW_TIME_MAX: i64 = 253_402_300_799_999;
+
+/// Most bucket edges [`ScanSession::viewport_timeline`] accepts.
+pub const MAX_TIMELINE_EDGES: usize = 10_000;
+
+/// Alias placeholder of the viewport SQL templates (`""` or `"f."`).
+const A: &str = "{a}";
+
+/// Recovery health as presented (see [`ViewportQuery::health`]), over alias `{a}`.
+const EFFECTIVE_HEALTH: &str = "(CASE WHEN {a}id IN (SELECT entry_id FROM content_checks \
+    WHERE status = 'zeroed_trim') THEN 'overwritten' WHEN {a}health = 'unknown' AND \
+    {a}deleted = 0 THEN 'intact' ELSE {a}health END)";
+
+/// Deletion time in ms of deleted entries that record one, else the modification time.
+const DELETED_TIME: &str = "(CASE WHEN {a}deleted = 1 AND json_valid({a}fs_meta) THEN \
+    (CASE WHEN json_type({a}fs_meta, '$.dtime') = 'integer' AND json_extract({a}fs_meta, \
+    '$.dtime') > 0 THEN json_extract({a}fs_meta, '$.dtime') * 1000 ELSE {a}modified END) \
+    ELSE {a}modified END)";
+
+/// Rank of [`ViewSortKey::Source`].
+const SOURCE_RANK: &str = "(CASE {a}source WHEN 'live' THEN 0 WHEN 'deleted_fast' THEN 1 \
+    WHEN 'deleted_journal' THEN 1 WHEN 'deleted_checkpoint' THEN 2 WHEN 'deleted_snapshot' \
+    THEN 3 WHEN 'deleted_orphan' THEN 4 WHEN 'raw_carved' THEN (CASE WHEN {a}carved_offset \
+    IS NULL THEN 4 ELSE 5 END) ELSE 0 END)";
+
+/// `template` over table alias `alias`.
+fn at(template: &str, alias: &str) -> String {
+    template.replace(A, alias)
+}
+
+/// `('a', 'b')` of constant names (none contains a quote).
+fn sql_list(names: &[&str]) -> String {
+    let quoted: Vec<String> = names
+        .iter()
+        .map(|n| format!("'{}'", n.replace('\'', "''")))
+        .collect();
+    format!("({})", quoted.join(", "))
+}
+
+/// Extensions lowercased, without a leading dot, empty ones dropped.
+fn normalize_extensions(list: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = list
+        .iter()
+        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The SQL of one [`ViewportQuery`]: common table expressions, the condition over
+/// `entries`, the order and the values bound so far.
+struct ViewSql {
+    args: Vec<Box<dyn ToSql>>,
+    with: String,
+    cond: String,
+    order: String,
+    search_indexed: bool,
+}
+
+impl ViewSql {
+    /// Binds `value` and returns its placeholder.
+    fn bind(&mut self, value: impl ToSql + 'static) -> String {
+        self.args.push(Box::new(value));
+        format!("?{}", self.args.len())
+    }
+
+    fn params(&self) -> rusqlite::ParamsFromIter<impl Iterator<Item = &dyn ToSql>> {
+        rusqlite::params_from_iter(self.args.iter().map(|a| a.as_ref()))
+    }
+}
+
+/// Every template of `parts` over `alias`, joined with `AND` (`1` when empty).
+fn all_of(parts: &[&String], alias: &str) -> String {
+    if parts.is_empty() {
+        "1".into()
+    } else {
+        parts
+            .iter()
+            .map(|p| at(p, alias))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    }
+}
+
+/// An entry time as stored or computed by SQLite (`None`: none or not an integer).
+fn time_value(v: rusqlite::types::ValueRef<'_>) -> Option<i64> {
+    match v {
+        rusqlite::types::ValueRef::Integer(i) => Some(i),
+        _ => None,
+    }
 }
 
 /// Folder levels walked at most when checking a new parent link for a cycle.
@@ -2999,122 +3238,464 @@ impl ScanSession {
 
     // ------------------------------------------------------------------ viewport
 
-    /// One page of a browsing view: a flat list (every file, deleted files, carved
-    /// hits) or one folder's children (folders first), optionally narrowed by a name
-    /// search (trigram index when built, `LIKE` otherwise), categories and health
-    /// states. Built for virtualized lists: `total` sizes the scrollbar and only
-    /// `limit` rows are read.
-    pub fn query_viewport(&self, q: &ViewportQuery) -> Result<ViewportPage> {
-        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
-        let mut clauses: Vec<String> = Vec::new();
-        let folder = match q.scope {
-            ViewScope::All => {
-                clauses.push("kind != 'directory'".into());
-                false
-            }
-            ViewScope::Deleted => {
-                clauses.push("kind != 'directory' AND deleted = 1".into());
-                false
-            }
-            ViewScope::Carved => {
-                clauses.push("carved_offset IS NOT NULL".into());
-                false
-            }
-            ViewScope::Folder { parent_id: Some(p) } => {
-                args.push(Box::new(p));
-                clauses.push(format!("parent_id = ?{}", args.len()));
-                true
-            }
-            ViewScope::Folder { parent_id: None } => {
-                clauses.push("parent_id IS NULL".into());
-                true
-            }
+    /// The SQL of `q` (offset and limit left out).
+    fn view_sql(&self, q: &ViewportQuery) -> Result<ViewSql> {
+        // Every folder: no file filter applies (nor binds a parameter).
+        let bare;
+        let q = if matches!(q.scope, ViewScope::Folders) {
+            bare = ViewportQuery {
+                scope: ViewScope::Folders,
+                sort: q.sort,
+                descending: q.descending,
+                ..ViewportQuery::default()
+            };
+            &bare
+        } else {
+            q
         };
-        let mut search_indexed = false;
+        let mut v = ViewSql {
+            args: Vec::new(),
+            with: String::new(),
+            cond: String::new(),
+            order: String::new(),
+            search_indexed: false,
+        };
+        let folders_scope = matches!(q.scope, ViewScope::Folders);
+        let hide_system = q.hide_system && !folders_scope;
+        let mut ctes: Vec<String> = Vec::new();
+        if hide_system {
+            ctes.push(format!(
+                "sys(id) AS (SELECT id FROM entries WHERE kind = 'directory' AND \
+                 name COLLATE NOCASE IN {} UNION SELECT e.id FROM entries e JOIN sys ON \
+                 e.parent_id = sys.id WHERE e.kind = 'directory')",
+                sql_list(&SYSTEM_FOLDER_NAMES)
+            ));
+        }
+
+        // File filters (templates over alias `{a}`); any of them makes the query
+        // "filtered" (folders then need a matching file below them).
+        let mut filters: Vec<String> = Vec::new();
         if let Some(text) = q.search.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             let phrase = (!text.contains('/'))
                 .then(|| fts_phrase(text))
                 .flatten()
                 .filter(|_| self.fts_ready().unwrap_or(false));
             if let Some(phrase) = phrase {
-                args.push(Box::new(phrase));
-                clauses.push(format!(
-                    "id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?{})",
-                    args.len()
+                let p = v.bind(phrase);
+                filters.push(format!(
+                    "{A}id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH {p})"
                 ));
-                search_indexed = true;
+                v.search_indexed = true;
             } else {
                 let col = if text.contains('/') { "path" } else { "name" };
-                args.push(Box::new(escape_like(text)));
-                clauses.push(format!("{col} LIKE ?{} ESCAPE '\\'", args.len()));
+                let p = v.bind(escape_like(text));
+                filters.push(format!("{A}{col} LIKE {p} ESCAPE '\\'"));
             }
         }
         if !q.categories.is_empty() {
             let list: Vec<&str> = q.categories.iter().map(|c| c.as_str()).collect();
-            args.push(Box::new(serde_json::to_string(&list)?));
-            clauses.push(format!(
-                "category IN (SELECT value FROM json_each(?{}))",
-                args.len()
+            let p = v.bind(serde_json::to_string(&list)?);
+            filters.push(format!("{A}category IN (SELECT value FROM json_each({p}))"));
+        }
+        let except = normalize_extensions(&q.exclude_text_extensions);
+        if !except.is_empty() {
+            let p = v.bind(serde_json::to_string(&except)?);
+            filters.push(format!(
+                "NOT ({A}category = 'text' AND COALESCE({A}extension, '') IN \
+                 (SELECT value FROM json_each({p})))"
+            ));
+        }
+        let only_text = normalize_extensions(&q.only_text_extensions);
+        if !only_text.is_empty() {
+            let p = v.bind(serde_json::to_string(&only_text)?);
+            filters.push(format!(
+                "({A}category != 'text' OR COALESCE({A}extension, '') IN \
+                 (SELECT value FROM json_each({p})))"
             ));
         }
         if !q.health.is_empty() {
             let list: Vec<&str> = q.health.iter().map(|h| health_state_str(*h)).collect();
-            args.push(Box::new(serde_json::to_string(&list)?));
-            clauses.push(format!(
-                "health IN (SELECT value FROM json_each(?{}))",
-                args.len()
+            let p = v.bind(serde_json::to_string(&list)?);
+            filters.push(format!(
+                "{EFFECTIVE_HEALTH} IN (SELECT value FROM json_each({p}))"
             ));
         }
-        if q.hide_duplicates {
-            clauses.push("NOT (carved_offset IS NOT NULL AND overlap_bytes > 0)".into());
-            clauses.push("id NOT IN (SELECT entry_id FROM duplicates)".into());
+        if !q.sources.is_empty() {
+            let list: Vec<&str> = q.sources.iter().map(|s| source_str(*s)).collect();
+            let p = v.bind(serde_json::to_string(&list)?);
+            filters.push(format!("{A}source IN (SELECT value FROM json_each({p}))"));
         }
-        let where_sql = format!(" WHERE {}", clauses.join(" AND "));
-        let total: i64 = self.conn.query_row(
-            &format!("SELECT COUNT(*) FROM entries{where_sql}"),
-            rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
-            |r| r.get(0),
-        )?;
+        if let Some(min) = q.min_size {
+            let p = v.bind(size_to_db(min));
+            filters.push(format!("{A}size >= {p}"));
+        }
+        if let Some(max) = q.max_size {
+            let p = v.bind(size_to_db(max));
+            filters.push(format!("{A}size <= {p}"));
+        }
+        if q.date_from.is_some() || q.date_to.is_some() {
+            let ts = match q.date_basis {
+                ViewDateBasis::Modified => format!("{A}modified"),
+                ViewDateBasis::Deleted => DELETED_TIME.to_string(),
+            };
+            let mut c = format!("{ts} != 0 AND {ts} BETWEEN {VIEW_TIME_MIN} AND {VIEW_TIME_MAX}");
+            if let Some(from) = q.date_from {
+                let p = v.bind(from);
+                c.push_str(&format!(" AND {ts} >= {p}"));
+            }
+            if let Some(to) = q.date_to {
+                let p = v.bind(to);
+                c.push_str(&format!(" AND {ts} <= {p}"));
+            }
+            filters.push(format!("({c})"));
+        }
+        let exts = normalize_extensions(&q.extensions);
+        if !exts.is_empty() {
+            let p = v.bind(serde_json::to_string(&exts)?);
+            filters.push(format!(
+                "COALESCE({A}extension, '') IN (SELECT value FROM json_each({p}))"
+            ));
+        }
+        if q.only_verified {
+            filters.push(format!(
+                "{A}id IN (SELECT entry_id FROM content_checks WHERE status = 'verified')"
+            ));
+        }
+        if q.only_deleted {
+            filters.push(format!("{A}deleted = 1"));
+        }
+        if let Some(ids) = &q.only_ids {
+            let p = v.bind(serde_json::to_string(ids)?);
+            filters.push(format!("{A}id IN (SELECT value FROM json_each({p}))"));
+        }
+        if hide_system {
+            filters.push(format!(
+                "NOT ({A}carved_offset IS NULL AND ({A}name COLLATE NOCASE IN {} OR \
+                 substr({A}name, 1, 2) = '._' OR ({A}parent_id IS NOT NULL AND \
+                 {A}parent_id IN (SELECT id FROM sys))))",
+                sql_list(&SYSTEM_FILE_NAMES)
+            ));
+        }
+        let filtered = !filters.is_empty();
+
+        // Always applied to files, never a reason to hide a folder.
+        let mut hidden: Vec<String> = Vec::new();
+        if q.hide_duplicates {
+            hidden.push(format!(
+                "NOT ({A}carved_offset IS NOT NULL AND {A}overlap_bytes > 0)"
+            ));
+            hidden.push(format!("{A}id NOT IN (SELECT entry_id FROM duplicates)"));
+        }
+        let mut excluded: Vec<String> = Vec::new();
+        if !q.exclude_ids.is_empty() {
+            let p = v.bind(serde_json::to_string(&q.exclude_ids)?);
+            excluded.push(format!("{A}id NOT IN (SELECT value FROM json_each({p}))"));
+        }
+        let file_parts: Vec<&String> = filters.iter().chain(&hidden).chain(&excluded).collect();
+        let file_cond = all_of(&file_parts, "");
+
+        let mut folder_listing = false;
+        v.cond = match q.scope {
+            ViewScope::All => format!("kind != 'directory' AND {file_cond}"),
+            ViewScope::Deleted => format!("kind != 'directory' AND deleted = 1 AND {file_cond}"),
+            ViewScope::Carved => format!("carved_offset IS NOT NULL AND {file_cond}"),
+            ViewScope::Folders => "kind = 'directory'".into(),
+            ViewScope::Subtree { root_id } => {
+                let r = v.bind(root_id);
+                let skip = if hide_system {
+                    " AND e.id NOT IN (SELECT id FROM sys)"
+                } else {
+                    ""
+                };
+                ctes.push(format!(
+                    "tree(id) AS (SELECT {r} UNION SELECT e.id FROM entries e JOIN tree ON \
+                     e.parent_id = tree.id WHERE e.kind = 'directory'{skip})"
+                ));
+                format!(
+                    "kind != 'directory' AND parent_id IN (SELECT id FROM tree) AND {file_cond}"
+                )
+            }
+            ViewScope::Folder { parent_id } => {
+                folder_listing = true;
+                let parent = match parent_id {
+                    Some(p) => format!("parent_id = {}", v.bind(p)),
+                    None => "parent_id IS NULL".into(),
+                };
+                let mut folder_parts: Vec<String> = Vec::new();
+                if hide_system {
+                    folder_parts.push("id NOT IN (SELECT id FROM sys)".into());
+                }
+                if filtered {
+                    let (skip_base, skip_rec) = if hide_system {
+                        (
+                            " AND id NOT IN (SELECT id FROM sys)",
+                            " AND e.id NOT IN (SELECT id FROM sys)",
+                        )
+                    } else {
+                        ("", "")
+                    };
+                    ctes.push(format!(
+                        "sub(top, id) AS (SELECT id, id FROM entries WHERE {parent} AND \
+                         kind = 'directory'{skip_base} UNION SELECT sub.top, e.id FROM entries e \
+                         JOIN sub ON e.parent_id = sub.id WHERE e.kind = 'directory'{skip_rec})"
+                    ));
+                    let below: Vec<&String> = filters.iter().chain(&hidden).collect();
+                    folder_parts.push(format!(
+                        "id IN (SELECT sub.top FROM sub JOIN entries f ON f.parent_id = sub.id \
+                         WHERE f.kind != 'directory' AND {})",
+                        all_of(&below, "f.")
+                    ));
+                }
+                let folder_refs: Vec<&String> = folder_parts.iter().collect();
+                format!(
+                    "{parent} AND ((kind = 'directory' AND {}) OR (kind != 'directory' AND {file_cond}))",
+                    all_of(&folder_refs, "")
+                )
+            }
+        };
+        if !ctes.is_empty() {
+            v.with = format!("WITH RECURSIVE {} ", ctes.join(", "));
+        }
+
         let dir = if q.descending { "DESC" } else { "ASC" };
         let key = match q.sort {
-            ViewSortKey::Name => format!("name COLLATE NOCASE {dir}"),
-            ViewSortKey::Size => format!("size {dir}, name COLLATE NOCASE ASC"),
-            ViewSortKey::Modified => format!("modified {dir}, name COLLATE NOCASE ASC"),
-            ViewSortKey::Health => format!(
-                "CASE health WHEN 'intact' THEN 0 WHEN 'partial' THEN 1 WHEN 'unknown' THEN 2 \
-                 ELSE 3 END {dir}, name COLLATE NOCASE ASC"
+            ViewSortKey::Name => None,
+            ViewSortKey::Size => Some("size".to_string()),
+            ViewSortKey::Modified => Some("COALESCE(modified, 0)".to_string()),
+            ViewSortKey::Health => Some(format!(
+                "(CASE {} WHEN 'intact' THEN 0 WHEN 'partial' THEN 1 WHEN 'unknown' THEN 2 \
+                 ELSE 3 END)",
+                at(EFFECTIVE_HEALTH, "")
+            )),
+            ViewSortKey::Category => Some("category".to_string()),
+            ViewSortKey::Source => Some(at(SOURCE_RANK, "")),
+        };
+        v.order = match (folder_listing, key) {
+            (true, None) => {
+                format!("(kind = 'directory') DESC, name COLLATE NOCASE {dir}, id ASC")
+            }
+            (false, None) => format!("name COLLATE NOCASE {dir}, id ASC"),
+            (false, Some(k)) => format!("{k} {dir}, name COLLATE NOCASE {dir}, id ASC"),
+            (true, Some(k)) => format!(
+                "(kind = 'directory') DESC, (CASE WHEN kind = 'directory' THEN name END) \
+                 COLLATE NOCASE ASC, (CASE WHEN kind != 'directory' THEN {k} END) {dir}, \
+                 (CASE WHEN kind != 'directory' THEN name END) COLLATE NOCASE {dir}, id ASC"
             ),
-            ViewSortKey::Category => format!("category {dir}, name COLLATE NOCASE ASC"),
         };
-        let folders_first = if folder {
-            "(kind = 'directory') DESC, "
-        } else {
-            ""
-        };
+        Ok(v)
+    }
+
+    /// One page of a browsing view: a flat list (every file, deleted files, carved
+    /// hits, the files below a folder, every folder) or one folder's children (folders
+    /// first), narrowed by the filters of `q` (name search by trigram index when built,
+    /// `LIKE` otherwise). Built for virtualized lists: `total` sizes the scrollbar and
+    /// only `limit` rows are read.
+    pub fn query_viewport(&self, q: &ViewportQuery) -> Result<ViewportPage> {
+        let mut v = self.view_sql(q)?;
+        let (total, folders): (i64, f64) = self.conn.query_row(
+            &format!(
+                "{}SELECT COUNT(*), TOTAL(kind = 'directory') FROM entries WHERE {}",
+                v.with, v.cond
+            ),
+            v.params(),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let limit = match q.limit {
             0 => DEFAULT_PAGE,
             n => n.min(MAX_PAGE),
         };
-        args.push(Box::new(size_to_db(limit)));
-        let li = args.len();
-        args.push(Box::new(size_to_db(q.offset)));
-        let oi = args.len();
+        let li = v.bind(size_to_db(limit));
+        let oi = v.bind(size_to_db(q.offset));
         let sql = format!(
-            "SELECT {ENTRY_COLS} FROM entries{where_sql} \
-             ORDER BY {folders_first}{key}, id ASC LIMIT ?{li} OFFSET ?{oi}"
+            "{}SELECT {ENTRY_COLS} FROM entries WHERE {} ORDER BY {} LIMIT {li} OFFSET {oi}",
+            v.with, v.cond, v.order
         );
         let mut st = self.conn.prepare(&sql)?;
-        let rows = st.query_map(
-            rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
-            row_to_entry,
-        )?;
+        let rows = st.query_map(v.params(), row_to_entry)?;
         Ok(ViewportPage {
             total: db_to_size(total),
+            folder_total: if folders.is_finite() && folders > 0.0 {
+                folders as u64
+            } else {
+                0
+            },
             offset: q.offset,
             limit,
             entries: rows.collect::<rusqlite::Result<_>>()?,
-            search_indexed,
+            search_indexed: v.search_indexed,
         })
+    }
+
+    /// Rows matching `q` in total (its offset and limit are ignored).
+    pub fn count_viewport(&self, q: &ViewportQuery) -> Result<u64> {
+        let v = self.view_sql(q)?;
+        let n: i64 = self.conn.query_row(
+            &format!("{}SELECT COUNT(*) FROM entries WHERE {}", v.with, v.cond),
+            v.params(),
+            |r| r.get(0),
+        )?;
+        Ok(db_to_size(n))
+    }
+
+    /// Session ids of rows `offset..offset + limit` of `q` in its order (`q.offset` and
+    /// `q.limit` are ignored; `limit` 0 means [`MAX_ID_PAGE`], larger values are capped
+    /// to it): Select All and range selection without loading the entries. Call again
+    /// with the next offset while a full page comes back.
+    pub fn query_viewport_ids(
+        &self,
+        q: &ViewportQuery,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<i64>> {
+        let mut v = self.view_sql(q)?;
+        let li = v.bind(size_to_db(Self::id_page(limit)));
+        let oi = v.bind(size_to_db(offset));
+        let sql = format!(
+            "{}SELECT id FROM entries WHERE {} ORDER BY {} LIMIT {li} OFFSET {oi}",
+            v.with, v.cond, v.order
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(v.params(), |r| r.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Like [`Self::query_viewport_ids`], with what a selection needs of each row
+    /// (parent, name, kind, size and health as presented).
+    pub fn query_viewport_keys(
+        &self,
+        q: &ViewportQuery,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<ViewportKey>> {
+        let mut v = self.view_sql(q)?;
+        let li = v.bind(size_to_db(Self::id_page(limit)));
+        let oi = v.bind(size_to_db(offset));
+        let sql = format!(
+            "{}SELECT id, parent_id, name, kind = 'directory', size, {} FROM entries WHERE {} \
+             ORDER BY {} LIMIT {li} OFFSET {oi}",
+            v.with,
+            at(EFFECTIVE_HEALTH, ""),
+            v.cond,
+            v.order
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(v.params(), |r| {
+            Ok(ViewportKey {
+                id: r.get(0)?,
+                parent_id: r.get(1)?,
+                name: r.get(2)?,
+                is_dir: r.get(3)?,
+                size: db_to_size(r.get(4)?),
+                health: parse_enum(r.get_ref(5)?.as_str()?).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn id_page(limit: u64) -> u64 {
+        match limit {
+            0 => MAX_ID_PAGE,
+            n => n.min(MAX_ID_PAGE),
+        }
+    }
+
+    /// Files of `q` (folders left out) and their bytes per parent folder, by parent id
+    /// (`None`, the top level, first): folder totals without loading the files.
+    pub fn viewport_parent_counts(
+        &self,
+        q: &ViewportQuery,
+    ) -> Result<Vec<ViewGroupCount<Option<i64>>>> {
+        self.viewport_groups(q, "parent_id", |r| r.get(0))
+    }
+
+    /// Files of `q` (folders left out) and their bytes per lowercase extension (`None`,
+    /// no extension, first).
+    pub fn viewport_extension_counts(
+        &self,
+        q: &ViewportQuery,
+    ) -> Result<Vec<ViewGroupCount<Option<String>>>> {
+        self.viewport_groups(q, "extension", |r| r.get(0))
+    }
+
+    fn viewport_groups<K>(
+        &self,
+        q: &ViewportQuery,
+        column: &str,
+        key: impl Fn(&Row<'_>) -> rusqlite::Result<K>,
+    ) -> Result<Vec<ViewGroupCount<K>>> {
+        let v = self.view_sql(q)?;
+        let sql = format!(
+            "{}SELECT {column}, COUNT(*), TOTAL(size) FROM entries WHERE {} AND \
+             kind != 'directory' GROUP BY {column} ORDER BY {column}",
+            v.with, v.cond
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(v.params(), |r| {
+            let bytes: f64 = r.get(2)?;
+            Ok(ViewGroupCount {
+                key: key(r)?,
+                files: db_to_size(r.get(1)?),
+                bytes: if bytes.is_finite() && bytes > 0.0 {
+                    bytes as u64
+                } else {
+                    0
+                },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Histogram of the times (by `q.date_basis`) of the files of `q` (folders left
+    /// out): a file is dated when its time is usable and within `valid_from..=valid_to`
+    /// (ms since the Unix epoch), and counted in the bucket of ascending `edges` it
+    /// falls in (see [`ViewportTimeline::counts`]; no edges, no buckets). The date
+    /// bounds of `q` apply; leave them out to see the whole distribution.
+    pub fn viewport_timeline(
+        &self,
+        q: &ViewportQuery,
+        valid_from: i64,
+        valid_to: i64,
+        edges: &[i64],
+    ) -> Result<ViewportTimeline> {
+        if edges.len() > MAX_TIMELINE_EDGES || edges.windows(2).any(|w| w.first() > w.last()) {
+            return Err(EngineError::InvalidArgument(format!(
+                "timeline edges must be ascending and at most {MAX_TIMELINE_EDGES}"
+            )));
+        }
+        let v = self.view_sql(q)?;
+        let ts = match q.date_basis {
+            ViewDateBasis::Modified => "modified".to_string(),
+            ViewDateBasis::Deleted => at(DELETED_TIME, ""),
+        };
+        let sql = format!(
+            "{}SELECT {ts} FROM entries WHERE {} AND kind != 'directory'",
+            v.with, v.cond
+        );
+        let mut out = ViewportTimeline {
+            counts: vec![0; edges.len()],
+            ..ViewportTimeline::default()
+        };
+        let mut st = self.conn.prepare(&sql)?;
+        let mut rows = st.query(v.params())?;
+        while let Some(r) = rows.next()? {
+            let dated = time_value(r.get_ref(0)?).filter(|&t| {
+                t != 0
+                    && (VIEW_TIME_MIN..=VIEW_TIME_MAX).contains(&t)
+                    && (valid_from..=valid_to).contains(&t)
+            });
+            let Some(t) = dated else {
+                out.undated += 1;
+                continue;
+            };
+            out.dated += 1;
+            out.min = Some(out.min.map_or(t, |m| m.min(t)));
+            out.max = Some(out.max.map_or(t, |m| m.max(t)));
+            let bucket = edges.partition_point(|&e| e <= t).saturating_sub(1);
+            if let Some(c) = out.counts.get_mut(bucket) {
+                *c += 1;
+            }
+        }
+        Ok(out)
     }
 
     /// Counts for the browsing sidebar and timeline, in two passes over the entries:
@@ -3677,6 +4258,988 @@ mod tests {
         let ids: Vec<i64> = children.entries.iter().map(|e| e.id).collect();
         let phys = s.first_phys_offsets(&ids).unwrap();
         assert_eq!(phys.len(), ids.len());
+    }
+
+    // ------------------------------------------------------------ viewport parity
+
+    const DAY_MS: i64 = 86_400_000;
+    /// 2024-01-15 (ms since the epoch).
+    const JAN_2024: i64 = 1_705_276_800_000;
+
+    fn month(k: i64) -> Option<i64> {
+        Some(JAN_2024 + k * 30 * DAY_MS)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vp_file(
+        id: u64,
+        parent: u64,
+        name: &str,
+        path: &str,
+        source: EntrySource,
+        size: u64,
+        modified: Option<i64>,
+        health: RecoveryHealth,
+        dtime: Option<i64>,
+    ) -> FsEntry {
+        let mut e = make_fs_entry(id, Some(parent), name, path, EntryKind::File, source);
+        e.size = size;
+        e.modified = modified;
+        e.health = health;
+        if let Some(t) = dtime {
+            e.fs_meta = serde_json::json!({ "dtime": t, "inode": id });
+        }
+        e
+    }
+
+    fn vp_dir(
+        id: u64,
+        parent: Option<u64>,
+        name: &str,
+        path: &str,
+        source: EntrySource,
+    ) -> FsEntry {
+        make_fs_entry(id, parent, name, path, EntryKind::Directory, source)
+    }
+
+    fn carved_hit(
+        i: u64,
+        category: bib_carver::FileCategory,
+        ext: &'static str,
+        size: u64,
+    ) -> CarvedFile {
+        CarvedFile {
+            id: i,
+            kind: bib_carver::SignatureKind::Jpeg,
+            category,
+            extension: ext,
+            mime_type: "application/octet-stream",
+            offset: i << 20,
+            size,
+            confidence: Confidence::High,
+            size_validated: true,
+            suggested_name: format!("hit{i}.{ext}"),
+            overlaps_known_extent: false,
+            known_extent_overlap_bytes: 0,
+        }
+    }
+
+    /// A session exercising every viewport filter: system folders and files, every
+    /// tier, live entries of unknown health, deletion times, unusable times, code and
+    /// plain text, an extensionless file, carved hits (one hidden), a cross-tier
+    /// duplicate and content checks.
+    fn viewport_fixture() -> (ScanSession, HashMap<&'static str, i64>) {
+        use EntrySource::*;
+        let mut s = ScanSession::in_memory().unwrap();
+        let p = |n: u32| RecoveryHealth::Partial {
+            intact_ratio: n as f32 / 10.0,
+        };
+        let dt = Some(1_720_000_000i64);
+        let mut old = vp_dir(7, Some(5), "Old", "/Vol/Docs/Old", DeletedFast);
+        old.deleted = true;
+        let entries = vec![
+            vp_dir(1, None, "Vol", "/Vol", Live),
+            vp_dir(2, Some(1), "Photos", "/Vol/Photos", Live),
+            vp_dir(3, Some(1), "node_modules", "/Vol/node_modules", Live),
+            vp_dir(4, Some(3), "lodash", "/Vol/node_modules/lodash", Live),
+            vp_dir(5, Some(1), "Docs", "/Vol/Docs", Live),
+            vp_dir(6, Some(5), "Caches", "/Vol/Docs/Caches", Live),
+            old,
+            vp_dir(8, Some(1), "Empty", "/Vol/Empty", Live),
+            vp_dir(9, None, "Lost", "/Lost", DeletedOrphan),
+            vp_file(
+                20,
+                2,
+                "IMG_0001.JPG",
+                "/Vol/Photos/IMG_0001.JPG",
+                Live,
+                2_000_000,
+                month(0),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                21,
+                2,
+                "img_0002.jpg",
+                "/Vol/Photos/img_0002.jpg",
+                DeletedFast,
+                500_000,
+                month(1),
+                p(4),
+                dt,
+            ),
+            vp_file(
+                22,
+                2,
+                "holiday.png",
+                "/Vol/Photos/holiday.png",
+                Live,
+                12_000_000,
+                month(2),
+                RecoveryHealth::Unknown,
+                None,
+            ),
+            vp_file(
+                23,
+                2,
+                "._holiday.png",
+                "/Vol/Photos/._holiday.png",
+                Live,
+                4096,
+                month(2),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                24,
+                2,
+                ".DS_Store",
+                "/Vol/Photos/.DS_Store",
+                Live,
+                6148,
+                month(2),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                46,
+                2,
+                "IMG_0003.jpg",
+                "/Vol/Photos/IMG_0003.jpg",
+                Live,
+                0,
+                month(9),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                25,
+                4,
+                "index.js",
+                "/Vol/node_modules/lodash/index.js",
+                Live,
+                1000,
+                month(0),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                26,
+                4,
+                "README.md",
+                "/Vol/node_modules/lodash/README.md",
+                Live,
+                2000,
+                None,
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                27,
+                5,
+                "report.pdf",
+                "/Vol/Docs/report.pdf",
+                DeletedJournal,
+                300_000,
+                month(3),
+                RecoveryHealth::Unknown,
+                Some(1_700_000_000),
+            ),
+            vp_file(
+                28,
+                5,
+                "notes.txt",
+                "/Vol/Docs/notes.txt",
+                Live,
+                100,
+                Some(0),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                29,
+                5,
+                "main.rs",
+                "/Vol/Docs/main.rs",
+                Live,
+                5000,
+                month(4),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                30,
+                5,
+                "script.py",
+                "/Vol/Docs/script.py",
+                DeletedFast,
+                7000,
+                month(4),
+                RecoveryHealth::Overwritten,
+                None,
+            ),
+            vp_file(
+                31,
+                5,
+                "data.csv",
+                "/Vol/Docs/data.csv",
+                Live,
+                70_000_000,
+                month(5),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                32,
+                5,
+                "archive.zip",
+                "/Vol/Docs/archive.zip",
+                DeletedCheckpoint,
+                1_500_000_000,
+                month(6),
+                p(7),
+                dt,
+            ),
+            vp_file(
+                33,
+                5,
+                "Thumbs.db",
+                "/Vol/Docs/Thumbs.db",
+                Live,
+                3000,
+                month(6),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                44,
+                5,
+                "page.html",
+                "/Vol/Docs/page.html",
+                Live,
+                800,
+                month(5),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                45,
+                5,
+                "noext",
+                "/Vol/Docs/noext",
+                Live,
+                50,
+                month(5),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                34,
+                6,
+                "cache.bin",
+                "/Vol/Docs/Caches/cache.bin",
+                Live,
+                9000,
+                month(7),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                35,
+                7,
+                "letter.docx",
+                "/Vol/Docs/Old/letter.docx",
+                DeletedFast,
+                40_000,
+                month(7),
+                RecoveryHealth::Unknown,
+                Some(1_710_000_000),
+            ),
+            vp_file(
+                36,
+                7,
+                "draft.txt",
+                "/Vol/Docs/Old/draft.txt",
+                DeletedJournal,
+                300,
+                month(8),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                37,
+                1,
+                "video.mp4",
+                "/Vol/video.mp4",
+                Live,
+                200_000_000,
+                month(8),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                38,
+                1,
+                "song.mp3",
+                "/Vol/song.mp3",
+                DeletedCheckpoint,
+                4_000_000,
+                month(9),
+                RecoveryHealth::Overwritten,
+                None,
+            ),
+            vp_file(
+                39,
+                1,
+                "snap.jpg",
+                "/Vol/snap.jpg",
+                DeletedSnapshot,
+                800_000,
+                Some(-DAY_MS),
+                p(2),
+                None,
+            ),
+            vp_file(
+                42,
+                1,
+                "Holiday-copy.png",
+                "/Vol/Holiday-copy.png",
+                Live,
+                12_000_000,
+                month(2),
+                RecoveryHealth::Intact,
+                None,
+            ),
+            vp_file(
+                40,
+                9,
+                "orphan1.jpg",
+                "/Lost/orphan1.jpg",
+                DeletedOrphan,
+                650_000,
+                month(10),
+                RecoveryHealth::Unknown,
+                None,
+            ),
+            vp_file(
+                41,
+                9,
+                "orphan2.txt",
+                "/Lost/orphan2.txt",
+                DeletedOrphan,
+                10,
+                Some(VIEW_TIME_MAX + 1),
+                RecoveryHealth::Unknown,
+                None,
+            ),
+        ];
+        s.insert_fs_entries(&entries).unwrap();
+        use bib_carver::FileCategory as C;
+        s.insert_carved(&[
+            (carved_hit(1, C::Photo, "jpg", 4096), 4096),
+            (carved_hit(2, C::Photo, "jpg", 8192), 0),
+            (carved_hit(3, C::Text, "html", 500), 0),
+            (carved_hit(4, C::Document, "pdf", 12_000), 0),
+        ])
+        .unwrap();
+        let mut ids: HashMap<&'static str, i64> = HashMap::new();
+        for (key, path) in [
+            ("vol", "/Vol"),
+            ("photos", "/Vol/Photos"),
+            ("node_modules", "/Vol/node_modules"),
+            ("docs", "/Vol/Docs"),
+            ("caches", "/Vol/Docs/Caches"),
+            ("old", "/Vol/Docs/Old"),
+            ("empty", "/Vol/Empty"),
+            ("lost", "/Lost"),
+            ("img1", "/Vol/Photos/IMG_0001.JPG"),
+            ("img2", "/Vol/Photos/img_0002.jpg"),
+            ("holiday", "/Vol/Photos/holiday.png"),
+            ("copy", "/Vol/Holiday-copy.png"),
+            ("main", "/Vol/Docs/main.rs"),
+            ("video", "/Vol/video.mp4"),
+            ("report", "/Vol/Docs/report.pdf"),
+            ("ds_store", "/Vol/Photos/.DS_Store"),
+            ("appledouble", "/Vol/Photos/._holiday.png"),
+            ("cache", "/Vol/Docs/Caches/cache.bin"),
+            ("letter", "/Vol/Docs/Old/letter.docx"),
+        ] {
+            ids.insert(key, s.find_by_path(path).unwrap()[0].id);
+        }
+        ids.insert("carved_dir", s.find_by_path(CARVED_DIR).unwrap()[0].id);
+        s.replace_duplicates(&[(ids["copy"], ids["holiday"], "k".into())])
+            .unwrap();
+        s.set_content_statuses(&[
+            (ids["img1"], ContentStatus::Verified),
+            (ids["main"], ContentStatus::Verified),
+            (ids["video"], ContentStatus::ZeroedTrim),
+            (ids["img2"], ContentStatus::ZeroedTrim),
+        ])
+        .unwrap();
+        (s, ids)
+    }
+
+    /// Deterministic SplitMix64.
+    struct Mix(u64);
+
+    impl Mix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn chance(&mut self, one_in: u64) -> bool {
+            self.below(one_in) == 0
+        }
+        fn pick<T: Clone>(&mut self, items: &[T]) -> T {
+            items[self.below(items.len() as u64) as usize].clone()
+        }
+    }
+
+    const CODE: [&str; 4] = ["rs", "py", "html", "js"];
+
+    fn scopes(ids: &HashMap<&'static str, i64>) -> Vec<ViewScope> {
+        vec![
+            ViewScope::All,
+            ViewScope::Deleted,
+            ViewScope::Carved,
+            ViewScope::Folders,
+            ViewScope::Folder { parent_id: None },
+            ViewScope::Folder {
+                parent_id: Some(ids["vol"]),
+            },
+            ViewScope::Folder {
+                parent_id: Some(ids["docs"]),
+            },
+            ViewScope::Folder {
+                parent_id: Some(ids["node_modules"]),
+            },
+            ViewScope::Folder {
+                parent_id: Some(ids["empty"]),
+            },
+            ViewScope::Subtree {
+                root_id: ids["vol"],
+            },
+            ViewScope::Subtree {
+                root_id: ids["docs"],
+            },
+            ViewScope::Subtree {
+                root_id: ids["node_modules"],
+            },
+        ]
+    }
+
+    /// One filter (or none) of every kind the desktop sends.
+    fn single_filters(ids: &HashMap<&'static str, i64>) -> Vec<ViewportQuery> {
+        let base = ViewportQuery::default;
+        let ext = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut out = vec![
+            base(),
+            ViewportQuery {
+                hide_duplicates: true,
+                ..base()
+            },
+        ];
+        for text in [
+            "img", "IMG_000", "da", "/docs/", "%", "_", "holiday", "zzz", "  .JPG ",
+        ] {
+            out.push(ViewportQuery {
+                search: Some(text.into()),
+                ..base()
+            });
+        }
+        out.extend([
+            ViewportQuery {
+                categories: vec![EntryCategory::Photo],
+                ..base()
+            },
+            ViewportQuery {
+                categories: vec![EntryCategory::Document, EntryCategory::Text],
+                exclude_text_extensions: ext(&CODE),
+                ..base()
+            },
+            ViewportQuery {
+                categories: vec![EntryCategory::Text],
+                only_text_extensions: ext(&[".RS", "py", "html", "js"]),
+                ..base()
+            },
+            ViewportQuery {
+                health: vec![
+                    HealthState::Intact,
+                    HealthState::Partial,
+                    HealthState::Unknown,
+                ],
+                ..base()
+            },
+            ViewportQuery {
+                health: vec![HealthState::Overwritten],
+                ..base()
+            },
+            ViewportQuery {
+                sources: vec![EntrySource::DeletedCheckpoint, EntrySource::DeletedSnapshot],
+                ..base()
+            },
+            ViewportQuery {
+                sources: vec![EntrySource::DeletedOrphan],
+                ..base()
+            },
+            ViewportQuery {
+                min_size: Some(1_000_000),
+                ..base()
+            },
+            ViewportQuery {
+                max_size: Some(999_999),
+                ..base()
+            },
+            ViewportQuery {
+                min_size: Some(100),
+                max_size: Some(100),
+                ..base()
+            },
+            ViewportQuery {
+                date_from: month(2),
+                ..base()
+            },
+            ViewportQuery {
+                date_from: month(1),
+                date_to: month(6),
+                ..base()
+            },
+            ViewportQuery {
+                date_to: Some(JAN_2024),
+                ..base()
+            },
+            ViewportQuery {
+                date_basis: ViewDateBasis::Deleted,
+                date_from: Some(1_715_000_000_000),
+                ..base()
+            },
+            ViewportQuery {
+                extensions: ext(&["JPG"]),
+                ..base()
+            },
+            ViewportQuery {
+                extensions: ext(&[".txt", "csv", ""]),
+                ..base()
+            },
+            ViewportQuery {
+                hide_system: true,
+                ..base()
+            },
+            ViewportQuery {
+                only_verified: true,
+                ..base()
+            },
+            ViewportQuery {
+                only_deleted: true,
+                ..base()
+            },
+            ViewportQuery {
+                only_ids: Some(vec![ids["img1"], ids["letter"], ids["cache"]]),
+                ..base()
+            },
+            ViewportQuery {
+                only_ids: Some(Vec::new()),
+                ..base()
+            },
+            ViewportQuery {
+                exclude_ids: vec![ids["img1"], ids["holiday"], ids["letter"]],
+                ..base()
+            },
+        ]);
+        out
+    }
+
+    /// A random mix of filters.
+    fn random_filters(rng: &mut Mix, ids: &HashMap<&'static str, i64>) -> ViewportQuery {
+        let singles = single_filters(ids);
+        let mut q = ViewportQuery::default();
+        for _ in 0..1 + rng.below(4) {
+            let f = rng.pick(&singles);
+            q.search = f.search.or(q.search);
+            q.categories.extend(f.categories);
+            q.exclude_text_extensions.extend(f.exclude_text_extensions);
+            q.only_text_extensions.extend(f.only_text_extensions);
+            q.health.extend(f.health);
+            q.sources.extend(f.sources);
+            q.min_size = f.min_size.or(q.min_size);
+            q.max_size = f.max_size.or(q.max_size);
+            if f.date_from.is_some() || f.date_to.is_some() {
+                q.date_basis = f.date_basis;
+                q.date_from = f.date_from;
+                q.date_to = f.date_to;
+            }
+            q.extensions.extend(f.extensions);
+            q.hide_system |= f.hide_system;
+            q.only_verified |= f.only_verified;
+            q.only_deleted |= f.only_deleted;
+            q.only_ids = f.only_ids.or(q.only_ids);
+            q.exclude_ids.extend(f.exclude_ids);
+        }
+        q.hide_duplicates = rng.chance(2);
+        if rng.chance(3) {
+            q.date_basis = ViewDateBasis::Deleted;
+        }
+        q
+    }
+
+    const SORTS: [ViewSortKey; 6] = [
+        ViewSortKey::Name,
+        ViewSortKey::Size,
+        ViewSortKey::Modified,
+        ViewSortKey::Health,
+        ViewSortKey::Category,
+        ViewSortKey::Source,
+    ];
+
+    /// Every row of `q` through `query_viewport_ids` in chunks of `chunk`.
+    fn ids_in_chunks(s: &ScanSession, q: &ViewportQuery, chunk: u64) -> Vec<i64> {
+        let mut out = Vec::new();
+        loop {
+            let got = s.query_viewport_ids(q, out.len() as u64, chunk).unwrap();
+            let n = got.len() as u64;
+            out.extend(got);
+            if n < chunk {
+                return out;
+            }
+        }
+    }
+
+    /// Compares every viewport entry point with the oracle for `q`.
+    /// With `boundaries`, also every pagination boundary and chunked id reads.
+    fn assert_parity(
+        s: &ScanSession,
+        o: &crate::testing::ViewportOracle,
+        q: &ViewportQuery,
+        boundaries: bool,
+    ) {
+        let want = o.ids(q);
+        let total = want.len() as u64;
+        let page = s.query_viewport(q).unwrap();
+        let (t, folders, ids) = o.page(q);
+        assert_eq!(
+            (
+                page.total,
+                page.folder_total,
+                page.entries.iter().map(|e| e.id).collect::<Vec<_>>()
+            ),
+            (t, folders, ids),
+            "{q:?}"
+        );
+        assert_eq!(s.count_viewport(q).unwrap(), total, "{q:?}");
+        assert_eq!(s.query_viewport_ids(q, 0, 0).unwrap(), want, "ids: {q:?}");
+        assert_eq!(
+            s.query_viewport_keys(q, 1, 4).unwrap(),
+            o.keys(q, 1, 4),
+            "keys: {q:?}"
+        );
+        if !boundaries {
+            return;
+        }
+        assert_eq!(ids_in_chunks(s, q, 3), want, "ids by 3: {q:?}");
+        // Pagination boundaries.
+        for offset in [1, total / 2, total.saturating_sub(1), total, total + 3] {
+            for limit in [1, 2, 5] {
+                let q2 = ViewportQuery {
+                    offset,
+                    limit,
+                    ..q.clone()
+                };
+                let got: Vec<i64> = s
+                    .query_viewport(&q2)
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .map(|e| e.id)
+                    .collect();
+                assert_eq!(got, o.page(&q2).2, "{q2:?}");
+                assert_eq!(
+                    s.query_viewport_ids(q, offset, limit).unwrap(),
+                    got,
+                    "{q2:?}"
+                );
+            }
+        }
+        let tail = total.saturating_sub(2);
+        assert_eq!(
+            s.query_viewport_keys(q, tail, 4).unwrap(),
+            o.keys(q, tail, 4),
+            "keys: {q:?}"
+        );
+    }
+
+    #[test]
+    fn viewport_matches_the_in_memory_model_for_every_filter_scope_and_sort() {
+        let (s, ids) = viewport_fixture();
+        let oracle = crate::testing::ViewportOracle::load(&s).unwrap();
+        let singles = single_filters(&ids);
+        for indexed in [false, true] {
+            if indexed {
+                s.ensure_query_indexes().unwrap();
+                assert!(s.search_index_ready());
+            }
+            for scope in scopes(&ids) {
+                for f in &singles {
+                    for sort in SORTS {
+                        for descending in [false, true] {
+                            let q = ViewportQuery {
+                                scope,
+                                sort,
+                                descending,
+                                ..f.clone()
+                            };
+                            let boundaries = sort == ViewSortKey::Modified && descending;
+                            assert_parity(&s, &oracle, &q, boundaries);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_matches_the_in_memory_model_for_random_filter_combinations() {
+        let (s, ids) = viewport_fixture();
+        let oracle = crate::testing::ViewportOracle::load(&s).unwrap();
+        let mut rng = Mix(0x5EED_0FB1);
+        let edges: Vec<i64> = (0..8).map(|k| JAN_2024 + k * 45 * DAY_MS).collect();
+        for indexed in [false, true] {
+            if indexed {
+                s.ensure_query_indexes().unwrap();
+            }
+            for scope in scopes(&ids) {
+                for _ in 0..16 {
+                    let q = ViewportQuery {
+                        scope,
+                        sort: rng.pick(&SORTS),
+                        descending: rng.chance(2),
+                        ..random_filters(&mut rng, &ids)
+                    };
+                    assert_parity(&s, &oracle, &q, true);
+                    assert_eq!(
+                        s.viewport_parent_counts(&q).unwrap(),
+                        oracle.parent_counts(&q),
+                        "{q:?}"
+                    );
+                    assert_eq!(
+                        s.viewport_extension_counts(&q).unwrap(),
+                        oracle.extension_counts(&q),
+                        "{q:?}"
+                    );
+                    for (from, to, e) in [
+                        (VIEW_TIME_MIN, VIEW_TIME_MAX, &edges[..]),
+                        (JAN_2024, JAN_2024 + 200 * DAY_MS, &edges[2..]),
+                        (0, 1, &[][..]),
+                    ] {
+                        assert_eq!(
+                            s.viewport_timeline(&q, from, to, e).unwrap(),
+                            oracle.timeline(&q, from, to, e),
+                            "{q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_filters_follow_the_desktop_semantics() {
+        let (s, ids) = viewport_fixture();
+        s.ensure_query_indexes().unwrap();
+        let names = |q: &ViewportQuery| -> Vec<String> {
+            s.query_viewport(&ViewportQuery {
+                limit: MAX_PAGE,
+                ..q.clone()
+            })
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
+        };
+        let all_names = names(&ViewportQuery::default());
+        assert!(all_names.contains(&".DS_Store".to_string()));
+
+        // System files: names, AppleDouble files and whole system subtrees, never carved
+        // hits.
+        let shown = names(&ViewportQuery {
+            hide_system: true,
+            ..ViewportQuery::default()
+        });
+        for hidden in [
+            ".DS_Store",
+            "._holiday.png",
+            "Thumbs.db",
+            "index.js",
+            "README.md",
+            "cache.bin",
+        ] {
+            assert!(!shown.contains(&hidden.to_string()), "{hidden} shown");
+        }
+        assert!(shown.contains(&"hit1.jpg".to_string()));
+        assert_eq!(shown.len() + 6, all_names.len());
+        let top = names(&ViewportQuery {
+            scope: ViewScope::Folder {
+                parent_id: Some(ids["vol"]),
+            },
+            hide_system: true,
+            ..ViewportQuery::default()
+        });
+        assert!(!top.contains(&"node_modules".to_string()));
+        assert!(
+            !top.contains(&"Empty".to_string()),
+            "an empty folder has no match"
+        );
+
+        // Health as presented: a live file of unknown health is intact; TRIM-zeroed
+        // content is overwritten.
+        let overwritten = names(&ViewportQuery {
+            health: vec![HealthState::Overwritten],
+            ..ViewportQuery::default()
+        });
+        assert!(overwritten.contains(&"video.mp4".to_string()));
+        assert!(overwritten.contains(&"img_0002.jpg".to_string()));
+        let intact = names(&ViewportQuery {
+            health: vec![HealthState::Intact],
+            ..ViewportQuery::default()
+        });
+        assert!(intact.contains(&"holiday.png".to_string()));
+        assert!(!intact.contains(&"report.pdf".to_string()));
+
+        // Folders: without a filter every child folder is listed, folders first; with
+        // one, only folders holding a match below them.
+        let docs = names(&ViewportQuery {
+            scope: ViewScope::Folder {
+                parent_id: Some(ids["docs"]),
+            },
+            sort: ViewSortKey::Size,
+            descending: true,
+            ..ViewportQuery::default()
+        });
+        assert_eq!(&docs[..2], ["Caches", "Old"]);
+        assert_eq!(docs[2], "archive.zip");
+        let deleted_docs = names(&ViewportQuery {
+            scope: ViewScope::Folder {
+                parent_id: Some(ids["docs"]),
+            },
+            only_deleted: true,
+            ..ViewportQuery::default()
+        });
+        assert_eq!(
+            deleted_docs,
+            ["Old", "archive.zip", "report.pdf", "script.py"]
+        );
+        let page = s
+            .query_viewport(&ViewportQuery {
+                scope: ViewScope::Folder {
+                    parent_id: Some(ids["docs"]),
+                },
+                only_deleted: true,
+                ..ViewportQuery::default()
+            })
+            .unwrap();
+        assert_eq!((page.total, page.folder_total), (4, 1));
+
+        // Deletion times on the deleted basis; modification times otherwise.
+        let after = |basis| {
+            names(&ViewportQuery {
+                date_basis: basis,
+                date_from: Some(1_715_000_000_000),
+                ..ViewportQuery::default()
+            })
+        };
+        assert!(after(ViewDateBasis::Deleted).contains(&"img_0002.jpg".to_string()));
+        assert!(!after(ViewDateBasis::Modified).contains(&"img_0002.jpg".to_string()));
+        assert!(!after(ViewDateBasis::Deleted).contains(&"letter.docx".to_string()));
+
+        // Code versus plain text; extensions are case- and dot-insensitive.
+        let plain = names(&ViewportQuery {
+            categories: vec![EntryCategory::Text],
+            exclude_text_extensions: CODE.iter().map(|s| s.to_string()).collect(),
+            ..ViewportQuery::default()
+        });
+        assert!(
+            plain.contains(&"notes.txt".to_string()) && !plain.contains(&"main.rs".to_string())
+        );
+        assert!(!plain.contains(&"hit3.html".to_string()));
+        let jpg = names(&ViewportQuery {
+            extensions: vec![".JPG".into()],
+            ..ViewportQuery::default()
+        });
+        assert_eq!(jpg.len(), 7, "{jpg:?}");
+
+        // Selecting a folder selects every file below it, system folders skipped on
+        // request.
+        let below = s
+            .query_viewport_ids(
+                &ViewportQuery {
+                    scope: ViewScope::Subtree {
+                        root_id: ids["docs"],
+                    },
+                    hide_system: true,
+                    ..ViewportQuery::default()
+                },
+                0,
+                0,
+            )
+            .unwrap();
+        assert!(!below.contains(&ids["cache"]) && below.contains(&ids["letter"]));
+        assert!(!below.contains(&ids["docs"]) && !below.contains(&ids["old"]));
+
+        // Folded duplicates and hidden carved copies.
+        let folded = names(&ViewportQuery {
+            hide_duplicates: true,
+            exclude_ids: vec![ids["img1"]],
+            ..ViewportQuery::default()
+        });
+        assert!(!folded.contains(&"Holiday-copy.png".to_string()));
+        assert!(!folded.contains(&"hit1.jpg".to_string()));
+        assert!(!folded.contains(&"IMG_0001.JPG".to_string()));
+
+        // Every folder, for the tree.
+        let folders = s
+            .query_viewport(&ViewportQuery {
+                scope: ViewScope::Folders,
+                hide_system: true,
+                search: Some("zzz".into()),
+                limit: MAX_PAGE,
+                ..ViewportQuery::default()
+            })
+            .unwrap();
+        assert_eq!(folders.total, folders.folder_total);
+        assert!(folders.entries.iter().any(|e| e.id == ids["node_modules"]));
+        assert!(folders.entries.iter().any(|e| e.id == ids["carved_dir"]));
+    }
+
+    #[test]
+    fn viewport_ids_are_capped_and_timelines_validate_their_edges() {
+        let (s, _) = viewport_fixture();
+        let q = ViewportQuery::default();
+        let all = s.query_viewport_ids(&q, 0, u64::MAX).unwrap();
+        assert_eq!(all.len() as u64, s.count_viewport(&q).unwrap());
+        assert_eq!(ScanSession::id_page(u64::MAX), MAX_ID_PAGE);
+        assert_eq!(ScanSession::id_page(0), MAX_ID_PAGE);
+        assert_eq!(ScanSession::id_page(7), 7);
+        assert!(s.viewport_timeline(&q, 0, 1, &[3, 2]).is_err());
+        let too_many = vec![0i64; MAX_TIMELINE_EDGES + 1];
+        assert!(s.viewport_timeline(&q, 0, 1, &too_many).is_err());
+        let t = s
+            .viewport_timeline(
+                &q,
+                JAN_2024,
+                JAN_2024 + 400 * DAY_MS,
+                &[JAN_2024, JAN_2024 + 100 * DAY_MS],
+            )
+            .unwrap();
+        assert_eq!(t.dated + t.undated, all.len() as u64);
+        assert_eq!(t.counts.iter().sum::<u64>(), t.dated);
+        assert_eq!(t.min, Some(JAN_2024));
     }
 
     #[test]

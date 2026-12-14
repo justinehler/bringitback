@@ -454,37 +454,121 @@ export interface EntriesPage {
   hasMore: boolean;
 }
 
-/** What a viewport query lists: every file, deleted files, carved hits, or one folder's children (folders first). */
-export type ViewportScope = { kind: "all" } | { kind: "deleted" } | { kind: "carved" } | { kind: "folder"; parentId: string | null };
+/**
+ * What a viewport query lists: every file, deleted files, carved hits, one folder's children (folders first),
+ * every file below a folder at any depth, or every folder (filters ignored).
+ */
+export type ViewportScope =
+  | { kind: "all" }
+  | { kind: "deleted" }
+  | { kind: "carved" }
+  | { kind: "folder"; parentId: string | null }
+  | { kind: "subtree"; rootId: string }
+  | { kind: "folders" };
 
-export type ViewportSort = "name" | "size" | "modified" | "health" | "category";
+export type ViewportSort = "name" | "size" | "modified" | "health" | "category" | "source";
 
-/** One page of the active view, filtered and sorted by the session database. */
+/** The `tier` of an {@link EntrySource}. */
+export type SourceTier = "live" | "deletedRecord" | "checkpoint" | "snapshot" | "orphan" | "carved";
+
+/** Which time a viewport date filter compares: last modified, or the recorded deletion time (last modified without one). */
+export type ViewportDateBasis = "modified" | "deleted";
+
+/**
+ * One page of the active view, filtered and sorted by the session database. Filters narrow files only;
+ * in a folder listing a folder is shown when a matching file lies below it (every folder when no filter is set).
+ */
 export interface ViewportRequest {
   scope: ViewportScope;
   /** Case-insensitive part of the name (of the path when it contains `/`). */
   search?: string | null;
-  /** Only these categories (empty: all). `code` matches every text file. */
+  /** Only these categories (empty: all). `text` and `code` are told apart by extension. */
   categories?: FileCategory[];
   /** Only these health states (empty: all). */
   health?: RecoveryHealth[];
+  /** Only these tiers (empty: all). */
+  sources?: SourceTier[];
+  /** Smallest size in bytes (inclusive). */
+  minSize?: number | null;
+  /** Largest size in bytes (inclusive). */
+  maxSize?: number | null;
+  dateBasis?: ViewportDateBasis;
+  /** Earliest time, ms since the epoch (inclusive); undated files never match a date bound. */
+  dateFrom?: number | null;
+  /** Latest time, ms since the epoch (inclusive). */
+  dateTo?: number | null;
+  /** Only these extensions (case-insensitive, leading dot optional; blanks ignored; empty: all). */
+  extensions?: string[];
+  /** Leave out OS and cache files (.DS_Store, node_modules, Caches…). */
+  hideSystem?: boolean;
+  /** Only files whose content was checked and verified. */
+  onlyVerified?: boolean;
+  /** Only deleted files. */
+  onlyDeleted?: boolean;
+  /** Only these entries (null: no restriction). */
+  onlyIds?: string[] | null;
   /** Leave out carved copies of named files and folded duplicates (default true, like every listing). */
   hideDuplicates?: boolean;
+  /** Also leave out the extra copies the last content duplicate scan found. */
+  foldDuplicates?: boolean;
   sort: ViewportSort;
   descending?: boolean;
   offset?: number;
-  /** Rows (0 = 500, at most 10,000). */
+  /** Rows (0 = 500, at most 10,000; `queryViewportIds`: 0 = 100,000, at most 100,000). */
   limit?: number;
 }
 
 export interface ViewportResult {
   /** Matching rows in total (sizes the scrollbar). */
   total: number;
+  /** Folders among `total` (folder listings). */
+  folderTotal: number;
   offset: number;
   limit: number;
   entries: FsEntry[];
   /** The name search used the full-text index. */
   searchIndexed: boolean;
+}
+
+/** The rows of a viewport query in order, as columns: enough to select, count and recover them. */
+export interface ViewportIdsResult {
+  total: number;
+  offset: number;
+  ids: string[];
+  parentIds: Array<string | null>;
+  names: string[];
+  kinds: Array<"file" | "folder">;
+  sizes: number[];
+  health: RecoveryHealth[];
+}
+
+/** What viewport groups group files by: the parent folder (direct children) or the lowercase extension. */
+export type ViewportGroupBy = "parent" | "extension";
+
+/** Files and bytes of one group (key null: top level, or no extension). */
+export interface ViewportGroup {
+  key: string | null;
+  files: number;
+  bytes: number;
+}
+
+/** A date histogram of the files of a viewport query. */
+export interface ViewportTimelineRequest {
+  query: ViewportRequest;
+  /** Times outside [validFromMs, validToMs] (or zero) count as undated. */
+  validFromMs: number;
+  validToMs: number;
+  /** Ascending bucket starts (at most 10,000); a time belongs to the last start at or before it. */
+  edges: number[];
+}
+
+export interface ViewportTimelineResult {
+  dated: number;
+  undated: number;
+  minMs: number | null;
+  maxMs: number | null;
+  /** Files per bucket, one per edge. */
+  counts: number[];
 }
 
 /** Counts of the active view from the session database; every file included (hidden duplicates too), folders apart. */

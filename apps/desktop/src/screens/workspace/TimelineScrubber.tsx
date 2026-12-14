@@ -4,7 +4,7 @@ import { CalendarRange, X } from "lucide-react";
 import { IconButton, cx } from "@/components/ui";
 import i18n from "@/i18n";
 import { formatCount, formatDate } from "@/lib/format";
-import { parseDateBound, useTimeline, type ListingResult, type TimelineBucket, type TimelineUnit } from "@/state/derived";
+import { parseDateBound, type TimelineData, type TimelineBucket, type TimelineUnit } from "@/state/derived";
 import { useApp, type Filters } from "@/state/store";
 
 const LABEL_OPTS: Record<TimelineUnit, Intl.DateTimeFormatOptions> = {
@@ -59,11 +59,10 @@ export function dateRangeLabel(f: Filters): string | null {
  * Compact histogram of file dates in the current listing. Click a bar, or drag across bars,
  * to narrow the listing to that span; the range is an ordinary filter (off by default).
  */
-export function TimelineScrubber({ listing, onClose }: { listing: ListingResult; onClose: () => void }) {
+export function TimelineScrubber({ data, onClose }: { data: TimelineData | null; onClose: () => void }) {
   const { t } = useTranslation();
   const filters = useApp((s) => s.filters);
   const setFilters = useApp((s) => s.setFilters);
-  const data = useTimeline(listing, true);
   const barsRef = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<{ anchor: number; current: number } | null>(null);
   const [hover, setHover] = useState<number | null>(null);

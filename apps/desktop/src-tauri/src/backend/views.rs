@@ -326,35 +326,50 @@ impl Backend {
         })
     }
 
-    /// One page of the active view, filtered and sorted by the session database, for
-    /// lists too large to hold in the webview.
-    pub fn query_viewport(
-        &self,
-        session_id: &str,
-        req: ViewportRequest,
-    ) -> BridgeResult<ViewportResult> {
-        use bib_engine::{HealthState, ViewScope, ViewSortKey};
-        let h = self.handle(session_id)?;
-        let view = h.active_view();
-        let scope = match req.scope {
+    /// The engine query of `req` on `view` (wire ids of another view never match).
+    fn engine_viewport_query(
+        h: &ScanHandle,
+        view: &View,
+        req: &ViewportRequest,
+    ) -> BridgeResult<bib_engine::ViewportQuery> {
+        use bib_engine::{EntryCategory, HealthState, ViewDateBasis, ViewScope, ViewSortKey};
+        use bib_fs::EntrySource;
+        let local = |wire: &str| match parse_entry_id(wire) {
+            Some((xid, id)) if xid == view.xid => Some(id),
+            _ => None,
+        };
+        let scope = match &req.scope {
             ViewportScope::All => ViewScope::All,
             ViewportScope::Deleted => ViewScope::Deleted,
             ViewportScope::Carved => ViewScope::Carved,
+            ViewportScope::Folders => ViewScope::Folders,
             ViewportScope::Folder { parent_id: None } => ViewScope::Folder { parent_id: None },
-            ViewportScope::Folder { parent_id: Some(p) } => match parse_entry_id(&p) {
-                Some((xid, id)) if xid == view.xid => ViewScope::Folder {
-                    parent_id: Some(id),
-                },
-                _ => return Err(BridgeError::InvalidInput("Unknown folder.".into())),
+            ViewportScope::Folder { parent_id: Some(p) } => ViewScope::Folder {
+                parent_id: Some(
+                    local(p).ok_or_else(|| BridgeError::InvalidInput("Unknown folder.".into()))?,
+                ),
+            },
+            ViewportScope::Subtree { root_id } => ViewScope::Subtree {
+                root_id: local(root_id)
+                    .ok_or_else(|| BridgeError::InvalidInput("Unknown folder.".into()))?,
             },
         };
-        let mut categories: Vec<bib_engine::EntryCategory> = req
+        let mut categories: Vec<EntryCategory> = req
             .categories
             .iter()
             .map(|c| convert::engine_category(*c))
             .collect();
         categories.sort_by_key(|c| c.as_str());
         categories.dedup();
+        // `text` and `code` are both stored as text, told apart by extension.
+        let text = req.categories.contains(&FileCategory::Text);
+        let code = req.categories.contains(&FileCategory::Code);
+        let code_exts = || {
+            convert::CODE_EXTENSIONS
+                .iter()
+                .map(|x| (*x).to_string())
+                .collect::<Vec<_>>()
+        };
         let health = req
             .health
             .iter()
@@ -365,11 +380,57 @@ impl Backend {
                 RecoveryHealth::Unknown => HealthState::Unknown,
             })
             .collect();
-        let q = bib_engine::ViewportQuery {
+        let mut sources: Vec<EntrySource> = Vec::new();
+        for tier in &req.sources {
+            sources.extend_from_slice(match tier {
+                SourceTier::Live => &[EntrySource::Live][..],
+                SourceTier::DeletedRecord => {
+                    &[EntrySource::DeletedFast, EntrySource::DeletedJournal][..]
+                }
+                SourceTier::Checkpoint => &[EntrySource::DeletedCheckpoint][..],
+                SourceTier::Snapshot => &[EntrySource::DeletedSnapshot][..],
+                SourceTier::Orphan => &[EntrySource::DeletedOrphan][..],
+                SourceTier::Carved => &[EntrySource::RawCarved][..],
+            });
+        }
+        let exclude_ids = if req.fold_duplicates && view.xid.is_none() {
+            lock(&h.folded_duplicates).as_ref().clone()
+        } else {
+            Vec::new()
+        };
+        Ok(bib_engine::ViewportQuery {
             scope,
-            search: req.search.filter(|s| !s.trim().is_empty()),
+            search: req.search.clone().filter(|s| !s.trim().is_empty()),
             categories,
+            exclude_text_extensions: if text && !code {
+                code_exts()
+            } else {
+                Vec::new()
+            },
+            only_text_extensions: if code && !text {
+                code_exts()
+            } else {
+                Vec::new()
+            },
             health,
+            sources,
+            min_size: req.min_size,
+            max_size: req.max_size,
+            date_basis: match req.date_basis {
+                ViewportDateBasis::Modified => ViewDateBasis::Modified,
+                ViewportDateBasis::Deleted => ViewDateBasis::Deleted,
+            },
+            date_from: req.date_from,
+            date_to: req.date_to,
+            extensions: req.extensions.clone(),
+            hide_system: req.hide_system,
+            only_verified: req.only_verified,
+            only_deleted: req.only_deleted,
+            only_ids: req
+                .only_ids
+                .as_ref()
+                .map(|ids| ids.iter().filter_map(|i| local(i)).collect()),
+            exclude_ids,
             hide_duplicates: req.hide_duplicates,
             sort: match req.sort {
                 ViewportSort::Name => ViewSortKey::Name,
@@ -377,11 +438,24 @@ impl Backend {
                 ViewportSort::Modified => ViewSortKey::Modified,
                 ViewportSort::Health => ViewSortKey::Health,
                 ViewportSort::Category => ViewSortKey::Category,
+                ViewportSort::Source => ViewSortKey::Source,
             },
             descending: req.descending,
             offset: req.offset,
             limit: req.limit,
-        };
+        })
+    }
+
+    /// One page of the active view, filtered and sorted by the session database, for
+    /// lists too large to hold in the webview.
+    pub fn query_viewport(
+        &self,
+        session_id: &str,
+        req: ViewportRequest,
+    ) -> BridgeResult<ViewportResult> {
+        let h = self.handle(session_id)?;
+        let view = h.active_view();
+        let q = Self::engine_viewport_query(&h, &view, &req)?;
         let creds = h.creds();
         let (page, rows) = view.with_session(&self.inner, creds.as_ref(), |s| {
             let page = s.query_viewport(&q)?;
@@ -408,10 +482,112 @@ impl Backend {
         }
         Ok(ViewportResult {
             total: page.total,
+            folder_total: page.folder_total,
             offset: page.offset,
             limit: page.limit,
             entries,
             search_indexed: page.search_indexed,
+        })
+    }
+
+    /// The rows of a viewport query from `req.offset` on (at most 100,000; `limit` 0
+    /// means as many), as columns, for selecting whole views and ranges.
+    pub fn query_viewport_ids(
+        &self,
+        session_id: &str,
+        req: ViewportRequest,
+    ) -> BridgeResult<ViewportIdsResult> {
+        use bib_engine::HealthState;
+        let h = self.handle(session_id)?;
+        let view = h.active_view();
+        let q = Self::engine_viewport_query(&h, &view, &req)?;
+        let creds = h.creds();
+        let (total, keys) = view.with_session(&self.inner, creds.as_ref(), |s| {
+            Ok((
+                s.count_viewport(&q)?,
+                s.query_viewport_keys(&q, req.offset, req.limit)?,
+            ))
+        })?;
+        let mut out = ViewportIdsResult {
+            total,
+            offset: req.offset,
+            ..ViewportIdsResult::default()
+        };
+        for k in keys {
+            out.ids.push(convert::entry_wire_id(view.xid, k.id));
+            out.parent_ids
+                .push(k.parent_id.map(|p| convert::entry_wire_id(view.xid, p)));
+            out.names.push(k.name);
+            out.kinds.push(if k.is_dir {
+                crate::models::EntryKind::Folder
+            } else {
+                crate::models::EntryKind::File
+            });
+            out.sizes.push(k.size);
+            out.health.push(match k.health {
+                HealthState::Intact => RecoveryHealth::Intact,
+                HealthState::Partial => RecoveryHealth::Partial,
+                HealthState::Overwritten => RecoveryHealth::Overwritten,
+                HealthState::Unknown => RecoveryHealth::Unknown,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Files and bytes of a viewport query per parent folder or per extension.
+    pub fn query_viewport_groups(
+        &self,
+        session_id: &str,
+        req: ViewportRequest,
+        by: ViewportGroupBy,
+    ) -> BridgeResult<Vec<ViewportGroup>> {
+        let h = self.handle(session_id)?;
+        let view = h.active_view();
+        let q = Self::engine_viewport_query(&h, &view, &req)?;
+        let creds = h.creds();
+        view.with_session(&self.inner, creds.as_ref(), |s| {
+            Ok(match by {
+                ViewportGroupBy::Parent => s
+                    .viewport_parent_counts(&q)?
+                    .into_iter()
+                    .map(|g| ViewportGroup {
+                        key: g.key.map(|p| convert::entry_wire_id(view.xid, p)),
+                        files: g.files,
+                        bytes: g.bytes,
+                    })
+                    .collect(),
+                ViewportGroupBy::Extension => s
+                    .viewport_extension_counts(&q)?
+                    .into_iter()
+                    .map(|g| ViewportGroup {
+                        key: g.key,
+                        files: g.files,
+                        bytes: g.bytes,
+                    })
+                    .collect(),
+            })
+        })
+    }
+
+    /// A date histogram of the files of a viewport query.
+    pub fn query_viewport_timeline(
+        &self,
+        session_id: &str,
+        req: ViewportTimelineRequest,
+    ) -> BridgeResult<ViewportTimelineResult> {
+        let h = self.handle(session_id)?;
+        let view = h.active_view();
+        let q = Self::engine_viewport_query(&h, &view, &req.query)?;
+        let creds = h.creds();
+        let t = view.with_session(&self.inner, creds.as_ref(), |s| {
+            Ok(s.viewport_timeline(&q, req.valid_from_ms, req.valid_to_ms, &req.edges)?)
+        })?;
+        Ok(ViewportTimelineResult {
+            dated: t.dated,
+            undated: t.undated,
+            min_ms: t.min,
+            max_ms: t.max,
+            counts: t.counts,
         })
     }
 

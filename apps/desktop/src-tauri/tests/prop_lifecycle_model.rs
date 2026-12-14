@@ -106,17 +106,7 @@ fn live(state: ScanState) -> bool {
 }
 
 fn all_files() -> ViewportRequest {
-    ViewportRequest {
-        scope: ViewportScope::All,
-        search: None,
-        categories: Vec::new(),
-        health: Vec::new(),
-        hide_duplicates: true,
-        sort: ViewportSort::Name,
-        descending: false,
-        offset: 0,
-        limit: 0,
-    }
+    ViewportRequest::new(ViewportScope::All, ViewportSort::Name)
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CheckCircle2, Film, FolderOpen, Minimize2, OctagonAlert, ShieldAlert, AlertTriangle, X } from "lucide-react";
-import { bridge, type ConflictStrategy, type DestinationCheck, type DestinationInfo, type RecoveryProgress } from "@/api/bridge";
+import { bridge, type ConflictStrategy, type DestinationCheck, type DestinationInfo, type FsEntry, type RecoveryProgress } from "@/api/bridge";
 import { cancelRecoveryJob, enqueueRecoveryJob, minimizeRecoveryJob, releaseRecoveryJob, takePendingModalJob, useRecoveryJobs } from "@/components/RecoveryTray";
 import { Button, Callout, IconButton, Modal, ProgressBar, Segmented, Spinner, Switch, Tag, cx } from "@/components/ui";
 import { formatBytes, formatCount, isolateLtr } from "@/lib/format";
@@ -49,6 +49,8 @@ function RecoveryModalInner() {
   const entries = useApp((s) => s.entries);
   const children = useApp((s) => s.children);
   const rev = useApp((s) => s.rev);
+  // Paged mode keeps files out of `entries`: what is known of them lives in `fileMeta`.
+  const fileMeta = useApp((s) => s.fileMeta);
   const session = useApp((s) => s.session);
   const devices = useApp((s) => s.devices);
   const toast = useApp((s) => s.toast);
@@ -80,9 +82,9 @@ function RecoveryModalInner() {
     void rev;
     const list = ids ?? [...selection];
     const seen = new Set<string>();
-    const out: NonNullable<ReturnType<typeof entries.get>>[] = [];
+    const out: Array<Pick<FsEntry, "id" | "name" | "size" | "health">> = [];
     for (const id of list) {
-      const e = entries.get(id);
+      const e = entries.get(id) ?? fileMeta.get(id);
       if (!e) continue;
       if (e.kind === "folder") {
         for (const fid of descendantFiles(children, entries, e.id)) {
@@ -99,7 +101,7 @@ function RecoveryModalInner() {
       }
     }
     return out;
-  }, [ids, selection, entries, children, rev]);
+  }, [ids, selection, entries, children, rev, fileMeta]);
 
   const stats = useMemo(() => {
     let bytes = 0;

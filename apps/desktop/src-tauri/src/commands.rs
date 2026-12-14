@@ -246,6 +246,45 @@ pub async fn query_viewport(
     blocking(&state, move |b| b.query_viewport(&session_id, req)).await
 }
 
+/// Every row of a viewport query (ids and the little needed to select and recover
+/// them), for Select All and range selection over lists too large for the webview.
+#[tauri::command]
+pub async fn query_viewport_ids(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+    req: ViewportRequest,
+) -> BridgeResult<ViewportIdsResult> {
+    require_main(&window)?;
+    blocking(&state, move |b| b.query_viewport_ids(&session_id, req)).await
+}
+
+#[tauri::command]
+pub async fn query_viewport_groups(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+    req: ViewportRequest,
+    by: ViewportGroupBy,
+) -> BridgeResult<Vec<ViewportGroup>> {
+    require_main(&window)?;
+    blocking(&state, move |b| {
+        b.query_viewport_groups(&session_id, req, by)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn query_viewport_timeline(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+    req: ViewportTimelineRequest,
+) -> BridgeResult<ViewportTimelineResult> {
+    require_main(&window)?;
+    blocking(&state, move |b| b.query_viewport_timeline(&session_id, req)).await
+}
+
 #[tauri::command]
 pub async fn get_view_summary(
     state: State<'_, Backend>,

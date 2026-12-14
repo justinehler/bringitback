@@ -12,9 +12,24 @@ import {
   type ScanSession,
   type Unsubscribe,
   type UpdateCheckResult,
+  type ViewportRequest,
 } from "@/api/bridge";
 import { applyLanguagePref, readLanguagePref, type LanguagePref } from "@/i18n";
 import { clearVideoThumbCache } from "@/lib/videoThumb";
+import {
+  collectViewportRows,
+  filesOfRows,
+  listingFiles,
+  loadExtCounts,
+  loadFolders,
+  loadFolderTotals,
+  loadViewCounts,
+  rangeFiles,
+  requestKey,
+  viewportRequestFor,
+  wantsPaging,
+  type FileMeta,
+} from "./viewport";
 
 export type ThemePref = "system" | "light" | "dark";
 export type ListingFreezeMode = "live" | "auto" | "manual";
@@ -230,6 +245,22 @@ interface State {
   backupDiff: BackupDiffProgress | null;
   /** A comparison is being started (before its first progress event). */
   backupDiffStarting: boolean;
+
+  /**
+   * The open scan is browsed page by page from its database (finished and too large to hold in
+   * memory): `entries` then holds only its folders, and counts come from the database.
+   */
+  paged: boolean;
+  /** Bumped whenever paged data reloads (checkpoint switch, updated entries): cached pages are dropped. */
+  pagedSeq: number;
+  /** Paged mode: what is known of selected (or about-to-be-recovered) files, which `entries` doesn't hold. Mutable, like `entries`. */
+  fileMeta: Map<string, FileMeta>;
+  /** The focused row as last shown (paged mode keeps files out of `entries`). */
+  focusedEntry: FsEntry | null;
+  /** The selection Select All produced, and for which listing (paged mode). */
+  selectAll: { key: string; selection: Set<string> } | null;
+  /** Paged mode: a selection is being gathered from the database. */
+  selecting: boolean;
 }
 
 interface Actions {
@@ -254,8 +285,17 @@ interface Actions {
   setFilters(f: Partial<Filters>): void;
   setSort(k: SortKey): void;
   setLayout(l: "list" | "grid"): void;
-  focus(id: string | null): void;
+  /** Focuses a row; `entry` is the row as shown (paged mode). */
+  focus(id: string | null, entry?: FsEntry): void;
   toggleSelect(ids: string[], on: boolean): void;
+  /** Selects or deselects files known by their metadata (paged mode). */
+  selectFiles(files: FileMeta[], on: boolean): void;
+  /** Paged mode: (de)selects every file below these folders that `base` keeps (null: every file). */
+  selectFolders(folderIds: string[], on: boolean, base: ViewportRequest | null): Promise<void>;
+  /** Paged mode: (de)selects every file the listing of `req` stands for (Select All). */
+  selectListing(req: ViewportRequest, on: boolean): Promise<void>;
+  /** Paged mode: selects the files rows `from`…`to` of the listing of `req` stand for (Shift-click). */
+  selectListingRange(req: ViewportRequest, from: number, to: number): Promise<void>;
   clearSelection(): void;
   setDetailOpen(v: boolean): void;
   setDetailTab(t: DetailTab): void;
@@ -322,6 +362,31 @@ function hasActiveFilters(f: Filters): boolean {
     f.ext !== "all" ||
     f.text.trim() !== ""
   );
+}
+
+/** The top-level orphan folder ("Lost folders"), like `roots(entries, children).lost`. */
+export function lostFolderId(entries: Map<string, FsEntry>, children: Map<string | null, string[]>): string | null {
+  for (const id of children.get(null) ?? []) {
+    const e = entries.get(id);
+    if (e && e.kind === "folder" && e.source.tier === "orphan") return id;
+  }
+  return null;
+}
+
+/** The database query of the current listing (paged mode). */
+export function pagedRequestOf(
+  s: Pick<State, "view" | "folderId" | "filters" | "sort" | "foldDuplicates" | "duplicateGroups" | "entries" | "children">,
+  nowMs = Date.now(),
+): ViewportRequest | null {
+  return viewportRequestFor({
+    view: s.view,
+    folderId: s.folderId,
+    filters: s.filters,
+    sort: s.sort,
+    foldDuplicates: s.foldDuplicates && s.duplicateGroups.length > 0,
+    lostId: lostFolderId(s.entries, s.children),
+    nowMs,
+  });
 }
 
 /** One-click presets. None is applied automatically. */
@@ -585,7 +650,15 @@ let dupEpoch = 0;
 let diffJobId: string | null = null;
 let diffUnsub: Unsubscribe | null = null;
 let diffEpoch = 0;
+let pagedReloadTimer: ReturnType<typeof setTimeout> | null = null;
+/** Paged selections: applied one after another, in the order they were asked for. */
+let selectQueue: Promise<void> = Promise.resolve();
+let selectPending = 0;
+/** Bumped by Clear Selection: selections still being gathered are dropped. */
+let selectCancel = 0;
 const smartAcknowledged = new Set<string>();
+/** Ids per `onlyIds` lookup when resolving files to recover (paged mode). */
+const RESOLVE_CHUNK = 20_000;
 
 export const useApp = create<State & Actions>((set, get) => {
   const clearTimers = () => {
@@ -798,6 +871,103 @@ export const useApp = create<State & Actions>((set, get) => {
     }
   };
 
+  /** Paged mode: loads the folder tree and every count from the database, then drops cached pages. */
+  const loadPaged = async (sessionId: string, epoch: number) => {
+    const token = ++pullToken;
+    pulling = false;
+    pullAgain = false;
+    const api = bridge();
+    try {
+      const folders = await loadFolders(api, sessionId);
+      if (epoch !== sessionEpoch || token !== pullToken) return;
+      const staged = createEmptyIndexBundle();
+      indexBatchInto(staged, folders);
+      const parentOf = (id: string) => staged.entries.get(id)?.parentId;
+      const [counts, exts, totals] = await Promise.all([loadViewCounts(api, sessionId), loadExtCounts(api, sessionId), loadFolderTotals(api, sessionId, parentOf)]);
+      if (epoch !== sessionEpoch || token !== pullToken) return;
+      staged.viewCounts = counts;
+      staged.extCounts = exts;
+      staged.folderTotals = totals.totals;
+      staged.folderBytes = totals.bytes;
+      commitStagedBundle(staged);
+      set((s) => ({ pagedSeq: s.pagedSeq + 1 }));
+    } catch (err) {
+      if (epoch === sessionEpoch && token === pullToken) handleActionError(err);
+    }
+  };
+
+  const schedulePagedReload = (sessionId: string) => {
+    if (pagedReloadTimer !== null) clearTimeout(pagedReloadTimer);
+    const epoch = sessionEpoch;
+    pagedReloadTimer = setTimeout(() => {
+      pagedReloadTimer = null;
+      if (epoch === sessionEpoch && get().paged) void loadPaged(sessionId, epoch);
+    }, 1200);
+  };
+
+  /**
+   * Runs a paged selection query. Queries run at once, but their answers apply in the order the
+   * user asked (checking two folders quickly selects both; Select All then Deselect All ends
+   * deselected). Another session or Clear Selection drops answers still on their way.
+   */
+  const runSelection = (work: (sessionId: string) => Promise<FileMeta[]>, apply: (files: FileMeta[]) => void): Promise<void> => {
+    const sid = get().session?.id;
+    if (!sid) return Promise.resolve();
+    const epoch = sessionEpoch;
+    const cancel = selectCancel;
+    selectPending++;
+    set({ selecting: true });
+    const answer = work(sid).then(
+      (files) => ({ files, err: null as unknown }),
+      (err: unknown) => ({ files: null, err }),
+    );
+    const run = selectQueue.then(async () => {
+      const { files, err } = await answer;
+      try {
+        if (epoch !== sessionEpoch || cancel !== selectCancel) return;
+        if (files) apply(files);
+        else handleActionError(err);
+      } finally {
+        selectPending--;
+        if (selectPending === 0) set({ selecting: false });
+      }
+    });
+    // The queue itself never rejects, so one failure can't stall later selections.
+    selectQueue = run.catch(() => {});
+    return run;
+  };
+
+  /** Paged mode: the file ids to recover for `ids`, with what is known of each kept in `fileMeta`. */
+  const resolveRecoveryIds = async (sessionId: string, ids: string[]): Promise<string[]> => {
+    const s = get();
+    const api = bridge();
+    const out: string[] = [];
+    const unknown: string[] = [];
+    for (const id of ids) {
+      const e = s.entries.get(id);
+      if (e && e.kind === "folder") {
+        const below = await collectViewportRows(api, sessionId, { scope: { kind: "subtree", rootId: id }, sort: "name" });
+        for (const f of below.files) {
+          s.fileMeta.set(f.id, f);
+          out.push(f.id);
+        }
+      } else if (s.fileMeta.has(id) || (s.focusedEntry?.id === id && s.focusedEntry.kind === "file")) {
+        if (!s.fileMeta.has(id) && s.focusedEntry) s.fileMeta.set(id, { id, parentId: s.focusedEntry.parentId, name: s.focusedEntry.name, kind: "file", size: s.focusedEntry.size, health: s.focusedEntry.health });
+        out.push(id);
+      } else {
+        unknown.push(id);
+      }
+    }
+    for (let i = 0; i < unknown.length; i += RESOLVE_CHUNK) {
+      const rows = await collectViewportRows(api, sessionId, { scope: { kind: "all" }, sort: "name", onlyIds: unknown.slice(i, i + RESOLVE_CHUNK) });
+      for (const f of rows.files) {
+        s.fileMeta.set(f.id, f);
+        out.push(f.id);
+      }
+    }
+    return out;
+  };
+
   const onEvent = (ev: ScanEvent) => {
     const cur = get().session;
     if (!cur) return;
@@ -807,7 +977,7 @@ export const useApp = create<State & Actions>((set, get) => {
         session: ev.session,
         listingFreeze: ev.session.state !== "running" ? "live" : s.listingFreeze,
       }));
-      if (get().mode === "tauri") {
+      if (get().mode === "tauri" && !get().paged) {
         const expected = ev.session.counts.found + ev.session.counts.folders;
         const settled = ev.session.state !== "running" && cur.state === "running";
         if (expected !== lastExpectedPulled || settled) {
@@ -818,6 +988,11 @@ export const useApp = create<State & Actions>((set, get) => {
       return;
     }
     if (ev.sessionId !== cur.id) return;
+    if (get().paged) {
+      // The database is the source of truth: reload the tree and counts once updates settle.
+      if (!get().switchingCheckpoint) schedulePagedReload(ev.sessionId);
+      return;
+    }
     if (ev.type === "reset") {
       // `setCheckpoint` performs its own reset-and-pull once resolved; avoid doubling it.
       if (get().switchingCheckpoint) return;
@@ -974,6 +1149,12 @@ export const useApp = create<State & Actions>((set, get) => {
     mountOpen: false,
     backupDiff: null,
     backupDiffStarting: false,
+    paged: false,
+    pagedSeq: 0,
+    fileMeta: new Map(),
+    focusedEntry: null,
+    selectAll: null,
+    selecting: false,
 
     init(mode) {
       set({ mode });
@@ -1078,7 +1259,13 @@ export const useApp = create<State & Actions>((set, get) => {
       pullAgain = false;
       clearIndexes();
       clearVideoThumbCache();
+      const paged = wantsPaging(s.state, s.counts.found + s.counts.folders, get().mode);
+      get().fileMeta.clear();
       set({
+        paged,
+        focusedEntry: null,
+        selectAll: null,
+        selecting: false,
         session: s,
         screen: "workspace",
         rev: 0,
@@ -1107,7 +1294,9 @@ export const useApp = create<State & Actions>((set, get) => {
           return;
         }
         unsubscribeScan = unsub;
-        if (get().mode === "tauri") {
+        if (paged) {
+          await loadPaged(s.id, epoch);
+        } else if (get().mode === "tauri") {
           void pullEntries(s.id, token);
         } else {
           const all = await bridge().getEntries(s.id);
@@ -1130,7 +1319,12 @@ export const useApp = create<State & Actions>((set, get) => {
       unsubscribeScan = null;
       clearIndexes();
       clearVideoThumbCache(s?.id);
+      get().fileMeta.clear();
       set({
+        paged: false,
+        focusedEntry: null,
+        selectAll: null,
+        selecting: false,
         session: null,
         screen: "home",
         selection: new Set(),
@@ -1167,7 +1361,11 @@ export const useApp = create<State & Actions>((set, get) => {
       try {
         const next = await bridge().setCheckpoint(s.id, xid);
         if (epoch !== sessionEpoch) return;
-        if (get().mode === "tauri") {
+        get().fileMeta.clear();
+        if (get().paged) {
+          set({ focusedEntry: null, selectAll: null });
+          void loadPaged(s.id, epoch);
+        } else if (get().mode === "tauri") {
           resetAndPull(s.id);
         } else {
           const all = await bridge().getEntries(s.id);
@@ -1234,11 +1432,13 @@ export const useApp = create<State & Actions>((set, get) => {
     setLayout(layout) {
       set({ layout });
     },
-    focus(id) {
+    focus(id, entry) {
       set((s) => {
         const shouldAutoFreeze = id !== null && s.session?.state === "running" && s.listingFreeze === "live";
+        const focusedEntry = id === null ? null : (entry ?? s.entries.get(id) ?? (s.focusedEntry?.id === id ? s.focusedEntry : null));
         return {
           focusedId: id,
+          focusedEntry,
           detailOpen: id !== null ? true : s.detailOpen,
           ...(shouldAutoFreeze ? { listingFreeze: "auto" as const } : {}),
         };
@@ -1251,11 +1451,52 @@ export const useApp = create<State & Actions>((set, get) => {
           if (on) next.add(id);
           else next.delete(id);
         }
+        if (s.paged) {
+          const f = s.focusedEntry;
+          for (const id of ids) {
+            if (!on) {
+              if (!s.recoveryOpen) s.fileMeta.delete(id);
+            } else if (!s.fileMeta.has(id) && f && f.id === id && f.kind === "file") {
+              s.fileMeta.set(id, { id, parentId: f.parentId, name: f.name, kind: "file", size: f.size, health: f.health });
+            }
+          }
+        }
         const shouldAutoFreeze = ids.length > 0 && s.session?.state === "running" && s.listingFreeze === "live";
         return shouldAutoFreeze ? { selection: next, listingFreeze: "auto" } : { selection: next };
       });
     },
+    selectFiles(files, on) {
+      const s = get();
+      if (on) for (const f of files) if (!s.entries.has(f.id)) s.fileMeta.set(f.id, f);
+      s.toggleSelect(
+        files.map((f) => f.id),
+        on,
+      );
+    },
+    async selectFolders(folderIds, on, base) {
+      await runSelection(
+        (sid) => filesOfRows(bridge(), sid, base, { total: 0, files: [], folders: folderIds }),
+        (files) => get().selectFiles(files, on),
+      );
+    },
+    async selectListing(req, on) {
+      await runSelection(
+        (sid) => listingFiles(bridge(), sid, req),
+        (files) => {
+          get().selectFiles(files, on);
+          set({ selectAll: on ? { key: requestKey(req), selection: get().selection } : null });
+        },
+      );
+    },
+    async selectListingRange(req, from, to) {
+      await runSelection(
+        (sid) => rangeFiles(bridge(), sid, req, from, to),
+        (files) => get().selectFiles(files, true),
+      );
+    },
     clearSelection() {
+      selectCancel++;
+      if (get().paged && !get().recoveryOpen) get().fileMeta.clear();
       set({ selection: new Set() });
     },
     setDetailOpen(detailOpen) {
@@ -1275,6 +1516,20 @@ export const useApp = create<State & Actions>((set, get) => {
       set({ unlockPartitionId: pid });
     },
     setRecoveryOpen(v, ids) {
+      const s = get();
+      if (v && ids && s.paged && s.session) {
+        // Paged mode: look up the files (and the files below folders) the dialog doesn't hold yet.
+        const sid = s.session.id;
+        const epoch = sessionEpoch;
+        void resolveRecoveryIds(sid, ids)
+          .then((fileIds) => {
+            if (epoch === sessionEpoch) set({ recoveryOpen: true, recoveryIds: fileIds });
+          })
+          .catch((err: unknown) => {
+            if (epoch === sessionEpoch) handleActionError(err);
+          });
+        return;
+      }
       set({ recoveryOpen: v, recoveryIds: v ? (ids ?? null) : null });
     },
     setImagerOpen(v, deviceId) {

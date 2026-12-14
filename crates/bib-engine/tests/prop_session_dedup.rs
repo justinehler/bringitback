@@ -12,15 +12,14 @@
 
 mod prop_support;
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 
 use bib_engine::dedup::{group_content_duplicates, ContentCandidate};
-use bib_engine::session::{DEFAULT_PAGE, MAX_PAGE};
+use bib_engine::session::MAX_PAGE;
 use bib_engine::{
     deduplicate_session, testing, EntryCategory, HealthState, ScanSession, SessionEntry,
-    SessionFilter, ViewScope, ViewSortKey, ViewportQuery,
+    SessionFilter, ViewDateBasis, ViewScope, ViewSortKey, ViewportQuery,
 };
 use bib_fs::{EntryKind, EntrySource, ExtentRun, FsEntry, RecoveryHealth, ORPHAN_DIR};
 use prop_support::{carved_file, Rng};
@@ -703,81 +702,12 @@ fn viewport_session(rng: &mut Rng) -> ScanSession {
     s
 }
 
-fn health_order(e: &SessionEntry) -> u8 {
-    match HealthState::of(&e.health) {
-        HealthState::Intact => 0,
-        HealthState::Partial => 1,
-        HealthState::Unknown => 2,
-        HealthState::Overwritten => 3,
-    }
-}
-
-fn nocase(s: &str) -> Vec<u8> {
-    s.to_ascii_lowercase().into_bytes()
-}
-
-/// The page [`ScanSession::query_viewport`] must return, by brute force.
-fn model(all: &[SessionEntry], dups: &HashSet<i64>, q: &ViewportQuery) -> (u64, Vec<i64>) {
-    let text = q.search.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    let mut rows: Vec<&SessionEntry> = all
-        .iter()
-        .filter(|e| match q.scope {
-            ViewScope::All => e.kind != EntryKind::Directory,
-            ViewScope::Deleted => e.kind != EntryKind::Directory && e.deleted,
-            ViewScope::Carved => e.carved.is_some(),
-            ViewScope::Folder { parent_id } => e.parent_id == parent_id,
-        })
-        .filter(|e| {
-            text.is_none_or(|t| {
-                let hay = if t.contains('/') { &e.path } else { &e.name };
-                hay.to_ascii_lowercase().contains(&t.to_ascii_lowercase())
-            })
-        })
-        .filter(|e| q.categories.is_empty() || q.categories.contains(&e.category))
-        .filter(|e| q.health.is_empty() || q.health.contains(&HealthState::of(&e.health)))
-        .filter(|e| {
-            !q.hide_duplicates
-                || !(e.carved.as_ref().is_some_and(|c| c.overlap_bytes > 0) || dups.contains(&e.id))
-        })
-        .collect();
-    let folder = matches!(q.scope, ViewScope::Folder { .. });
-    rows.sort_by(|a, b| {
-        let dirs_first = if folder {
-            (b.kind == EntryKind::Directory).cmp(&(a.kind == EntryKind::Directory))
-        } else {
-            Ordering::Equal
-        };
-        let primary = match q.sort {
-            ViewSortKey::Name => nocase(&a.name).cmp(&nocase(&b.name)),
-            ViewSortKey::Size => a.size.cmp(&b.size),
-            ViewSortKey::Modified => a.modified.cmp(&b.modified),
-            ViewSortKey::Health => health_order(a).cmp(&health_order(b)),
-            ViewSortKey::Category => a.category.as_str().cmp(b.category.as_str()),
-        };
-        let primary = if q.descending {
-            primary.reverse()
-        } else {
-            primary
-        };
-        let by_name = if q.sort == ViewSortKey::Name {
-            Ordering::Equal
-        } else {
-            nocase(&a.name).cmp(&nocase(&b.name))
-        };
-        dirs_first.then(primary).then(by_name).then(a.id.cmp(&b.id))
-    });
-    let limit = match q.limit {
-        0 => DEFAULT_PAGE,
-        n => n.min(MAX_PAGE),
-    } as usize;
-    let total = rows.len() as u64;
-    let page = rows
-        .into_iter()
-        .skip(q.offset as usize)
-        .take(limit)
-        .map(|e| e.id)
-        .collect();
-    (total, page)
+/// The page [`ScanSession::query_viewport`] must return, by the in-memory model
+/// ([`testing::ViewportOracle`], itself checked against the desktop's filters in
+/// the engine's unit tests).
+fn model(oracle: &testing::ViewportOracle, q: &ViewportQuery) -> (u64, Vec<i64>) {
+    let (total, _, ids) = oracle.page(q);
+    (total, ids)
 }
 
 fn random_search(rng: &mut Rng, all: &[SessionEntry]) -> Option<String> {
@@ -819,11 +749,15 @@ fn random_query(rng: &mut Rng, all: &[SessionEntry]) -> ViewportQuery {
         .filter(|e| e.kind == EntryKind::Directory)
         .map(|e| e.id)
         .collect();
-    let scope = match rng.below(5) {
+    let scope = match rng.below(7) {
         0 => ViewScope::All,
         1 => ViewScope::Deleted,
         2 => ViewScope::Carved,
         3 => ViewScope::Folder { parent_id: None },
+        4 => ViewScope::Folders,
+        5 => ViewScope::Subtree {
+            root_id: *rng.pick(&folders),
+        },
         _ => ViewScope::Folder {
             parent_id: Some(*rng.pick(&folders)),
         },
@@ -835,6 +769,12 @@ fn random_query(rng: &mut Rng, all: &[SessionEntry]) -> ViewportQuery {
         EntryCategory::Archive,
         EntryCategory::Other,
         EntryCategory::Folder,
+    ];
+    let sources = [
+        EntrySource::Live,
+        EntrySource::DeletedFast,
+        EntrySource::DeletedOrphan,
+        EntrySource::RawCarved,
     ];
     let healths = [
         HealthState::Intact,
@@ -851,6 +791,34 @@ fn random_query(rng: &mut Rng, all: &[SessionEntry]) -> ViewportQuery {
             .copied()
             .filter(|_| rng.chance(1, 4))
             .collect(),
+        sources: sources
+            .iter()
+            .copied()
+            .filter(|_| rng.chance(1, 6))
+            .collect(),
+        min_size: rng
+            .chance(1, 5)
+            .then(|| *rng.pick(&[0u64, 100, 4096, 1 << 20])),
+        max_size: rng.chance(1, 5).then(|| *rng.pick(&[0u64, 4096, 1 << 20])),
+        date_basis: if rng.chance(1, 3) {
+            ViewDateBasis::Deleted
+        } else {
+            ViewDateBasis::Modified
+        },
+        date_from: rng
+            .chance(1, 5)
+            .then(|| *rng.pick(&[0i64, 1_600_000_000_000, 1_700_000_000_000])),
+        date_to: rng
+            .chance(1, 6)
+            .then(|| *rng.pick(&[1_650_000_000_000i64, 1_800_000_000_000])),
+        extensions: if rng.chance(1, 5) {
+            vec![rng.pick_str(&["jpg", ".TXT", "pdf", ""]).to_string()]
+        } else {
+            Vec::new()
+        },
+        hide_system: rng.chance(1, 5),
+        only_deleted: rng.chance(1, 6),
+        only_verified: rng.chance(1, 10),
         hide_duplicates: rng.chance(1, 2),
         sort: *rng.pick(&[
             ViewSortKey::Name,
@@ -858,10 +826,12 @@ fn random_query(rng: &mut Rng, all: &[SessionEntry]) -> ViewportQuery {
             ViewSortKey::Modified,
             ViewSortKey::Health,
             ViewSortKey::Category,
+            ViewSortKey::Source,
         ]),
         descending: rng.chance(1, 2),
         offset: *rng.pick(&[0u64, 0, 1, 3, 10, 1000]),
         limit: *rng.pick(&[0u64, 1, 3, 7, 50]),
+        ..ViewportQuery::default()
     }
 }
 
@@ -877,7 +847,7 @@ fn viewport_pages_and_counts_match_a_brute_force_model() {
             })
             .unwrap()
             .entries;
-        let dups: HashSet<i64> = s.duplicate_links().unwrap().into_keys().collect();
+        let oracle = testing::ViewportOracle::load(&s).unwrap();
         for indexed in [false, true] {
             if indexed {
                 s.ensure_query_indexes().unwrap();
@@ -886,7 +856,7 @@ fn viewport_pages_and_counts_match_a_brute_force_model() {
             for _ in 0..150 {
                 let q = random_query(&mut rng, &all);
                 let page = s.query_viewport(&q).unwrap();
-                let (total, ids) = model(&all, &dups, &q);
+                let (total, ids) = model(&oracle, &q);
                 let got: Vec<i64> = page.entries.iter().map(|e| e.id).collect();
                 assert_eq!(
                     (page.total, &got),
@@ -895,7 +865,13 @@ fn viewport_pages_and_counts_match_a_brute_force_model() {
                 );
                 let text = q.search.as_deref().map(str::trim).unwrap_or("");
                 let fts = indexed && !text.contains('/') && text.chars().count() >= 3;
+                let fts = fts && !matches!(q.scope, ViewScope::Folders);
                 assert_eq!(page.search_indexed, fts, "{q:?}");
+                assert_eq!(
+                    s.query_viewport_ids(&q, 0, 0).unwrap(),
+                    oracle.ids(&q),
+                    "{q:?}"
+                );
             }
         }
         // Sidebar counts.

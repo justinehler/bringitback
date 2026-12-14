@@ -927,17 +927,7 @@ fn viewport_pages_match_the_listing_and_the_summary_counts_it() {
         .iter()
         .filter(|e| e.kind == EntryKind::File)
         .collect();
-    let req = |scope: ViewportScope| ViewportRequest {
-        scope,
-        search: None,
-        categories: Vec::new(),
-        health: Vec::new(),
-        hide_duplicates: true,
-        sort: ViewportSort::Name,
-        descending: false,
-        offset: 0,
-        limit: 0,
-    };
+    let req = |scope: ViewportScope| ViewportRequest::new(scope, ViewportSort::Name);
 
     // Every listed file, in name order, with the same wire ids and fields.
     let all = b
@@ -1013,6 +1003,233 @@ fn viewport_pages_match_the_listing_and_the_summary_counts_it() {
             req(ViewportScope::Folder {
                 parent_id: Some("x999-1".into())
             })
+        )
+        .is_err());
+
+    // Every filter the paged browser sends narrows exactly like the in-memory listing.
+    let ids_of = |r: &ViewportRequest| -> Vec<String> {
+        let page = b
+            .query_viewport(
+                &session.id,
+                ViewportRequest {
+                    limit: 10_000,
+                    ..r.clone()
+                },
+            )
+            .unwrap();
+        let ids = b.query_viewport_ids(&session.id, r.clone()).unwrap();
+        let got: Vec<String> = page.entries.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(ids.ids, got, "{r:?}");
+        assert_eq!(ids.total, page.total, "{r:?}");
+        assert_eq!(ids.names.len(), ids.ids.len());
+        for (i, e) in page.entries.iter().enumerate() {
+            assert_eq!(
+                (
+                    &ids.names[i],
+                    ids.sizes[i],
+                    ids.health[i],
+                    ids.parent_ids[i].as_ref()
+                ),
+                (&e.name, e.size, e.health, e.parent_id.as_ref()),
+                "{r:?}"
+            );
+        }
+        let mut sorted = got;
+        sorted.sort();
+        sorted
+    };
+    let model = |keep: &dyn Fn(&FsEntry) -> bool| -> Vec<String> {
+        let mut v: Vec<String> = files
+            .iter()
+            .filter(|e| keep(e))
+            .map(|e| e.id.clone())
+            .collect();
+        v.sort();
+        v
+    };
+    let ext = |e: &FsEntry| {
+        e.name
+            .rsplit_once('.')
+            .filter(|(stem, x)| !stem.is_empty() && !x.is_empty())
+            .map(|(_, x)| x.to_lowercase())
+            .unwrap_or_default()
+    };
+    let tier = |e: &FsEntry| match e.source {
+        EntrySource::Live => SourceTier::Live,
+        EntrySource::DeletedRecord { .. } => SourceTier::DeletedRecord,
+        EntrySource::Checkpoint { .. } => SourceTier::Checkpoint,
+        EntrySource::Snapshot { .. } => SourceTier::Snapshot,
+        EntrySource::Orphan { .. } => SourceTier::Orphan,
+        EntrySource::Carved { .. } => SourceTier::Carved,
+    };
+    let base = req(ViewportScope::All);
+    type Keep<'a> = Box<dyn Fn(&FsEntry) -> bool + 'a>;
+    let checks: Vec<(ViewportRequest, Keep<'_>)> = vec![
+        (
+            ViewportRequest {
+                only_deleted: true,
+                ..base.clone()
+            },
+            Box::new(|e: &FsEntry| e.deleted),
+        ),
+        (
+            ViewportRequest {
+                min_size: Some(10),
+                max_size: Some(1_000_000),
+                ..base.clone()
+            },
+            Box::new(|e: &FsEntry| (10..=1_000_000).contains(&e.size)),
+        ),
+        (
+            ViewportRequest {
+                extensions: vec![".PNG".into(), "md".into()],
+                ..base.clone()
+            },
+            Box::new(move |e: &FsEntry| ext(e) == "png" || ext(e) == "md"),
+        ),
+        (
+            ViewportRequest {
+                sources: vec![SourceTier::Carved, SourceTier::DeletedRecord],
+                ..base.clone()
+            },
+            Box::new(move |e: &FsEntry| {
+                matches!(tier(e), SourceTier::Carved | SourceTier::DeletedRecord)
+            }),
+        ),
+        (
+            ViewportRequest {
+                categories: vec![FileCategory::Code],
+                ..base.clone()
+            },
+            Box::new(|e: &FsEntry| e.category == FileCategory::Code),
+        ),
+        (
+            ViewportRequest {
+                categories: vec![FileCategory::Text],
+                ..base.clone()
+            },
+            Box::new(|e: &FsEntry| e.category == FileCategory::Text),
+        ),
+        (
+            ViewportRequest {
+                health: vec![RecoveryHealth::Intact],
+                ..base.clone()
+            },
+            Box::new(|e: &FsEntry| e.health == RecoveryHealth::Intact),
+        ),
+        (
+            ViewportRequest {
+                only_ids: Some(vec![all.entries[0].id.clone(), "x999-1".into()]),
+                ..base.clone()
+            },
+            Box::new(|e: &FsEntry| e.id == all.entries[0].id),
+        ),
+        (
+            ViewportRequest {
+                fold_duplicates: true,
+                ..base.clone()
+            },
+            Box::new(|_: &FsEntry| true),
+        ),
+    ];
+    for (r, keep) in &checks {
+        assert_eq!(ids_of(r), model(keep.as_ref()), "{r:?}");
+    }
+    let mut rev = ViewportRequest {
+        sort: ViewportSort::Source,
+        descending: true,
+        ..base.clone()
+    };
+    assert_eq!(ids_of(&rev), model(&|_| true));
+    rev.offset = 1;
+    rev.limit = 1;
+    let one_id = b.query_viewport_ids(&session.id, rev).unwrap();
+    assert_eq!((one_id.offset, one_id.ids.len()), (1, 1));
+
+    // A folder's files at any depth, and the folder tree.
+    let root = listed
+        .iter()
+        .find(|e| e.parent_id.is_none() && e.kind == EntryKind::Folder)
+        .unwrap();
+    let under = ids_of(&req(ViewportScope::Subtree {
+        root_id: root.id.clone(),
+    }));
+    let below = |e: &FsEntry| {
+        let mut p = e.parent_id.clone();
+        while let Some(id) = p {
+            if id == root.id {
+                return true;
+            }
+            p = listed
+                .iter()
+                .find(|l| l.id == id)
+                .and_then(|l| l.parent_id.clone());
+        }
+        false
+    };
+    assert_eq!(under, model(&below));
+    let folders = b
+        .query_viewport(
+            &session.id,
+            ViewportRequest {
+                limit: 10_000,
+                search: Some("no such name".into()),
+                ..req(ViewportScope::Folders)
+            },
+        )
+        .unwrap();
+    assert_eq!(folders.total, folders.folder_total);
+    assert_eq!(
+        folders.total as usize,
+        listed
+            .iter()
+            .filter(|e| e.kind == EntryKind::Folder)
+            .count()
+    );
+
+    // Per-folder and per-extension totals, and the date histogram.
+    let by_parent = b
+        .query_viewport_groups(&session.id, base.clone(), ViewportGroupBy::Parent)
+        .unwrap();
+    for g in &by_parent {
+        let kids: Vec<&&FsEntry> = files.iter().filter(|e| e.parent_id == g.key).collect();
+        assert_eq!(g.files as usize, kids.len(), "{g:?}");
+        assert_eq!(g.bytes, kids.iter().map(|e| e.size).sum::<u64>(), "{g:?}");
+    }
+    assert_eq!(
+        by_parent.iter().map(|g| g.files).sum::<u64>(),
+        files.len() as u64
+    );
+    let by_ext = b
+        .query_viewport_groups(&session.id, base.clone(), ViewportGroupBy::Extension)
+        .unwrap();
+    assert_eq!(
+        by_ext.iter().map(|g| g.files).sum::<u64>(),
+        files.len() as u64
+    );
+    assert!(by_ext.iter().any(|g| g.key.as_deref() == Some("png")));
+    let tl = b
+        .query_viewport_timeline(
+            &session.id,
+            ViewportTimelineRequest {
+                query: base.clone(),
+                valid_from_ms: 0,
+                valid_to_ms: i64::MAX,
+                edges: vec![0],
+            },
+        )
+        .unwrap();
+    assert_eq!(tl.dated + tl.undated, files.len() as u64);
+    assert_eq!(tl.counts, vec![tl.dated]);
+    assert!(b
+        .query_viewport_timeline(
+            &session.id,
+            ViewportTimelineRequest {
+                query: base.clone(),
+                valid_from_ms: 0,
+                valid_to_ms: 1,
+                edges: vec![2, 1],
+            },
         )
         .is_err());
 

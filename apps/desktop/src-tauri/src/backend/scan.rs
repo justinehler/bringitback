@@ -276,6 +276,9 @@ pub(super) struct ScanHandle {
     pub(super) history_stop: Arc<AtomicBool>,
     /// One lock per history point, so two requests never scan the same point twice.
     pub(super) history_scans: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
+    /// Extra copies (main view ids) the last finished content duplicate scan found,
+    /// left out of viewport queries that ask to fold duplicates.
+    pub(super) folded_duplicates: Mutex<Arc<Vec<i64>>>,
 }
 
 impl ScanHandle {
@@ -446,6 +449,7 @@ impl Backend {
             worker: Mutex::new(None),
             history_stop: Arc::new(AtomicBool::new(false)),
             history_scans: Mutex::new(HashMap::new()),
+            folded_duplicates: Mutex::new(Arc::new(Vec::new())),
         });
         drop(source);
         // Re-check under the sessions lock so two concurrent `start_scan` calls for the
@@ -1446,6 +1450,7 @@ impl Backend {
             worker: Mutex::new(None),
             history_stop: Arc::new(AtomicBool::new(false)),
             history_scans: Mutex::new(HashMap::new()),
+            folded_duplicates: Mutex::new(Arc::new(Vec::new())),
         });
         self.refresh_from_db(&h);
         lock(&self.inner.sessions).insert(id, Arc::clone(&h));

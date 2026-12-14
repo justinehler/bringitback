@@ -335,6 +335,8 @@ const TreeNode = memo(function TreeNode({
   const active = useApp((s) => s.folderId === id);
   const openFolder = useApp((s) => s.openFolder);
   const toggleSelect = useApp((s) => s.toggleSelect);
+  const paged = useApp((s) => s.paged);
+  const selectFolders = useApp((s) => s.selectFolders);
   const [open, setOpen] = useState(!!defaultOpen || depth < 1);
   const [visibleLimit, setVisibleLimit] = useState(SUBFOLDER_PAGE_SIZE);
   const isAncestor = activeAncestors.has(id);
@@ -393,7 +395,7 @@ const TreeNode = memo(function TreeNode({
           checked={total > 0 && sel === total}
           indeterminate={sel > 0 && sel < total}
           disabled={total === 0}
-          onChange={(v) => toggleSelect(descendantFiles(children, entries, id), v)}
+          onChange={(v) => (paged ? void selectFolders([id], v, null) : toggleSelect(descendantFiles(children, entries, id), v))}
         />
         <EntryIcon entry={entry} size={14} open={active} />
         <span className={cx("min-w-0 flex-1 truncate", entry.deleted && "text-muted italic")} dir="auto" title={entry.deleted ? t("sidebar.deletedSuffix", { name: entry.name }) : entry.name}>

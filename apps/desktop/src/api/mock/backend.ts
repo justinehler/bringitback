@@ -44,6 +44,7 @@ import {
 } from "../types";
 import { between, intBetween, pick, rng } from "@/lib/seeded";
 import { datasetFor, viewAt, type Dataset, type MockEntry } from "./dataset";
+import { groupsOf, idsOf, pageOf, timelineOf, ViewportIndex, viewportRows } from "./viewport";
 import { imageDevice, initialDevices } from "./devices";
 import { paintToUrl } from "./painter";
 import { audioPeaks, fileBytes, pdfFor, textSampleFor } from "./samples";
@@ -126,6 +127,8 @@ interface SessionRec {
   timer: ReturnType<typeof setInterval> | null;
   listeners: Set<(e: ScanEvent) => void>;
   durationMs: number;
+  /** Extra copies the last finished duplicate scan found (`foldDuplicates` queries leave them out). */
+  folded: Set<string>;
 }
 
 const BUCKETS = 120;
@@ -374,18 +377,6 @@ export function createMockBridge(): BibBridge {
 
   const emit = (r: SessionRec, e: ScanEvent) => r.listeners.forEach((l) => l(e));
 
-  /** `/folder/sub/name` of a mock entry, for path searches. */
-  const displayPathOf = (all: MockEntry[], e: MockEntry): string => {
-    const byId = new Map(all.map((x) => [x.id, x] as const));
-    const parts = [e.name];
-    let p = e.parentId ? byId.get(e.parentId) : undefined;
-    while (p) {
-      parts.unshift(p.name);
-      p = p.parentId ? byId.get(p.parentId) : undefined;
-    }
-    return `/${parts.join("/")}`;
-  };
-
   const visible = (r: SessionRec): MockEntry[] => {
     const view = viewAt(r.ds, r.session.activeCheckpoint, r.deep);
     return view.filter((e) => r.revealed.has(e.id));
@@ -555,6 +546,7 @@ export function createMockBridge(): BibBridge {
       progress: 0,
       timer: null,
       listeners: new Set(),
+      folded: new Set(),
       durationMs: deep ? 48_000 : 14_000,
     };
     sessions.set(id, r);
@@ -838,52 +830,28 @@ export function createMockBridge(): BibBridge {
 
     async queryViewport(sid, req) {
       const r = rec(sid);
-      const all = visible(r);
-      const search = req.search?.trim().toLowerCase() ?? "";
-      const cats = new Set<string>((req.categories ?? []).map((c) => (c === "code" ? "text" : c)));
-      const health = new Set<string>(req.health ?? []);
-      const scope = req.scope;
-      const rows = all.filter((e) => {
-        if (scope.kind === "folder") {
-          if ((e.parentId ?? null) !== scope.parentId) return false;
-        } else {
-          if (e.kind !== "file") return false;
-          if (scope.kind === "deleted" && !e.deleted) return false;
-          if (scope.kind === "carved" && e.source.tier !== "carved") return false;
-        }
-        if (search) {
-          const hay = search.includes("/") ? displayPathOf(all, e) : e.name;
-          if (!hay.toLowerCase().includes(search)) return false;
-        }
-        if (cats.size > 0 && !cats.has(e.category === "code" ? "text" : e.category)) return false;
-        if (health.size > 0 && !health.has(e.health)) return false;
-        return true;
-      });
-      const healthRank: Record<string, number> = { intact: 0, partial: 1, unknown: 2, overwritten: 3 };
-      const byName = (a: MockEntry, b: MockEntry) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-      const key = (a: MockEntry, b: MockEntry): number => {
-        switch (req.sort) {
-          case "size":
-            return a.size - b.size;
-          case "modified":
-            return (Date.parse(a.modified ?? "") || 0) - (Date.parse(b.modified ?? "") || 0);
-          case "health":
-            return (healthRank[a.health] ?? 3) - (healthRank[b.health] ?? 3);
-          case "category":
-            return a.category.localeCompare(b.category);
-          default:
-            return 0;
-        }
-      };
-      const dir = req.descending ? -1 : 1;
-      rows.sort((a, b) => {
-        if (scope.kind === "folder" && a.kind !== b.kind) return a.kind === "folder" ? -1 : 1;
-        const k = req.sort === "name" ? byName(a, b) * dir : key(a, b) * dir || byName(a, b);
-        return k || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-      });
-      const limit = Math.min(req.limit || 500, 10_000);
-      const offset = Math.max(0, req.offset ?? 0);
-      return { total: rows.length, offset, limit, entries: rows.slice(offset, offset + limit).map(strip), searchIndexed: false };
+      const { rows, folderTotal } = viewportRows(new ViewportIndex(visible(r)), req, r.folded);
+      const { offset, limit, page } = pageOf(rows, req);
+      return { total: rows.length, folderTotal, offset, limit, entries: page.map(strip), searchIndexed: false };
+    },
+
+    async queryViewportIds(sid, req) {
+      const r = rec(sid);
+      return idsOf(viewportRows(new ViewportIndex(visible(r)), req, r.folded).rows, req);
+    },
+
+    async queryViewportGroups(sid, req, by) {
+      const r = rec(sid);
+      return groupsOf(viewportRows(new ViewportIndex(visible(r)), req, r.folded).rows, by);
+    },
+
+    async queryViewportTimeline(sid, req) {
+      const r = rec(sid);
+      try {
+        return timelineOf(viewportRows(new ViewportIndex(visible(r)), req.query, r.folded).rows, req);
+      } catch (err) {
+        throw new BridgeError("invalidInput", err instanceof Error ? err.message : String(err));
+      }
     },
 
     async getViewSummary(sid) {
@@ -1670,6 +1638,7 @@ export function createMockBridge(): BibBridge {
         () => {
           p.filesDone = files.length;
           p.groups = groups;
+          r.folded = new Set(groups.flatMap((g) => g.duplicateIds.filter((id) => id !== g.canonicalId)));
           p.redundantBytes = groups.reduce((s, g) => s + g.redundantBytes, 0);
           p.state = "done";
           publish(jobId, p);
