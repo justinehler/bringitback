@@ -83,8 +83,6 @@ fn open(a: &MountArgs) -> CliResult<RecoveryContext> {
     RecoveryContext::with_source(&default_registry(), session, source, creds.as_ref())
 }
 
-/// Owner of the mount folder, who alone may read the files (Unix).
-#[cfg(unix)]
 /// Server options: a private mount (`owner` set) gets a per-mount secret export path,
 /// so other local users can neither list nor mount it with a guessed path.
 fn mount_options(port: u16, owner: Option<(u32, u32)>) -> MountOptions {
@@ -100,6 +98,8 @@ fn mount_options(port: u16, owner: Option<(u32, u32)>) -> MountOptions {
     }
 }
 
+/// Owner of the mount folder, who alone may read the files (Unix).
+#[cfg(unix)]
 fn folder_owner(p: &std::path::Path) -> Option<(u32, u32)> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(p).ok().map(|m| (m.uid(), m.gid()))
