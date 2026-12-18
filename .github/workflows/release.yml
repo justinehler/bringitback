@@ -12,9 +12,11 @@ name: Release
 #              in tauri.conf.json or the TAURI_UPDATER_PUBKEY repository variable). With both,
 #              the desktop build also emits signed updater bundles and the release gets a
 #              latest.json for the in-app updater.
-#   - Windows: AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT,
-#              AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_CERT_PROFILE (Azure Artifact Signing,
-#              formerly Trusted Signing). All six must be set to sign bib.exe and the installers.
+#   - Windows: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_SIGNING_ENDPOINT,
+#              AZURE_SIGNING_ACCOUNT_NAME, AZURE_SIGNING_CERT_PROFILE (repository variables for
+#              Azure Artifact Signing via GitHub OIDC, zero client secrets). All six must be set
+#              along with an Entra ID federated credential for `environment: release` to sign
+#              bib.exe and the Windows installers.
 # See packaging/README.md for how to create each one.
 
 on:
@@ -40,6 +42,10 @@ jobs:
   build:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -83,12 +89,12 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-          AZURE_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
         run: |
           updater=false
           tmp="$RUNNER_TEMP"
@@ -116,8 +122,8 @@ jobs:
           azure=false
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             missing=()
-            for v in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET \
-                     AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_CERT_PROFILE; do
+            for v in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID \
+                     AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT_NAME AZURE_SIGNING_CERT_PROFILE; do
               if [[ -z "${!v:-}" ]]; then missing+=("$v"); fi
             done
             if (( ${#missing[@]} == 0 )); then
@@ -201,22 +207,36 @@ jobs:
         shell: pwsh
         run: cargo build --release --locked -p $env:CLI_PACKAGE --target ${{ matrix.tauri_target }}
 
+      - name: Azure login (OIDC)
+        if: runner.os == 'Windows' && steps.signing.outputs.azure == 'true'
+        uses: Azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
       - name: Sign CLI (Windows, Azure Artifact Signing)
         if: steps.detect.outputs.cli == 'true' && steps.signing.outputs.azure == 'true'
-        uses: azure/trusted-signing-action@v0
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
           files: ${{ github.workspace }}\target\${{ matrix.tauri_target }}\release\${{ env.CLI_BIN }}.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
           description: BringItBack CLI (bib)
           description-url: https://github.com/justinehler/bringitback
+
+      - name: Verify CLI Authenticode signature (Windows)
+        if: steps.detect.outputs.cli == 'true' && steps.signing.outputs.azure == 'true'
+        shell: pwsh
+        run: |
+          $exe = "${{ github.workspace }}\target\${{ matrix.tauri_target }}\release\$env:CLI_BIN.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          Write-Host "$exe : $($sig.Status) ($($sig.SignerCertificate.Subject))"
+          if ($sig.Status -ne 'Valid') { throw "Authenticode signature invalid for $exe : $($sig.Status) - $($sig.StatusMessage)" }
 
       - name: Package CLI (Windows)
         if: steps.detect.outputs.cli == 'true' && runner.os == 'Windows'
@@ -330,14 +350,11 @@ jobs:
       # an earlier signature (see packaging/README.md).
       - name: Sign desktop installers (Windows, Azure Artifact Signing)
         if: steps.detect.outputs.desktop == 'true' && steps.signing.outputs.azure == 'true'
-        uses: azure/trusted-signing-action@v0
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
           files-folder: ${{ github.workspace }}\apps\desktop\src-tauri\target\${{ matrix.tauri_target }}\release\bundle
           files-folder-filter: exe,msi
           files-folder-recurse: true
@@ -346,6 +363,19 @@ jobs:
           timestamp-digest: SHA256
           description: BringItBack
           description-url: https://github.com/justinehler/bringitback
+
+      - name: Verify desktop installer Authenticode signatures (Windows)
+        if: steps.detect.outputs.desktop == 'true' && steps.signing.outputs.azure == 'true'
+        shell: pwsh
+        run: |
+          $bundle = "${{ github.workspace }}\apps\desktop\src-tauri\target\${{ matrix.tauri_target }}\release\bundle"
+          $installers = @(Get-ChildItem -Path $bundle -Recurse -Include *.exe,*.msi)
+          if ($installers.Count -eq 0) { throw "No Windows installers found under $bundle" }
+          foreach ($f in $installers) {
+            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+            Write-Host "$($f.FullName) : $($sig.Status) ($($sig.SignerCertificate.Subject))"
+            if ($sig.Status -ne 'Valid') { throw "Authenticode signature invalid for $($f.FullName) : $($sig.Status) - $($sig.StatusMessage)" }
+          }
 
       - name: Re-sign updater signatures (Windows)
         if: >-

@@ -75,25 +75,29 @@ The first release built with the key is the first one that can update itself. Us
 
 **Hardening, later:** `plugins.updater.requireSignedVersion: true` makes the app reject a `latest.json` that pairs a newer version number with an older signed bundle. Turn it on only after confirming the CLI version in `pnpm-lock.yaml` writes the version into signatures (`tauri signer sign --app-version` exists). Otherwise every update is rejected.
 
-## Azure Artifact Signing (Windows Authenticode)
+## Azure Artifact Signing (Windows Authenticode via OIDC)
 
-Azure Artifact Signing was previously called Trusted Signing. When all six secrets below are set, the Windows job signs `bib.exe` before zipping it, and signs the NSIS `.exe` and the `.msi` after `tauri build`. The job uses `azure/trusted-signing-action@v0` with SHA-256 file digests and RFC 3161 timestamps from `http://timestamp.acs.microsoft.com`. If none of the secrets is set, the Windows build is unchanged. If only some are set, it warns and stays unsigned.
+Azure Artifact Signing was previously called Trusted Signing. When all six repository **variables** below are set (plus a federated credential on the Entra ID app registration for `environment: release`), the Windows job authenticates via `Azure/login@v3` (GitHub OIDC — zero expiring client secrets), signs `bib.exe` before zipping it, signs the NSIS `.exe` and `.msi` installers after `tauri build` using `Azure/artifact-signing-action@v2` with SHA-256 digests and RFC 3161 timestamps from `http://timestamp.acs.microsoft.com`, and verifies each signature with `Get-AuthenticodeSignature`. If none of the variables are set, the Windows build stays unsigned.
 
 ### One-time setup (Azure portal)
 
 1. Create an **Artifact Signing account** (Basic SKU is enough). Note its region endpoint, e.g. `https://eus.codesigning.azure.net/`.
 2. Complete **identity validation** (Public Trust; individual developers are supported in the US and Canada), then create a **Public Trust certificate profile**.
-3. Create an **app registration** (Microsoft Entra ID) with a **client secret**.
-4. On the signing account, grant that app the **Certificate Profile Signer** role (listed as *Artifact Signing Certificate Profile Signer*, or *Trusted Signing Certificate Profile Signer* before the rename).
-5. Add these repository secrets:
+3. Create (or reuse) an **app registration** in Microsoft Entra ID, and on the Artifact Signing account grant it the **Artifact Signing Certificate Profile Signer** role.
+4. Under the app registration's **Certificates & secrets → Federated credentials**, add one GitHub Actions federated credential for the `release` environment:
+   - **Organization:** `justinehler`
+   - **Repository:** `bringitback`
+   - **Entity type:** `Environment`
+   - **GitHub environment name:** `release` (subject: `repo:justinehler/bringitback:environment:release`)
+5. Add these six repository **variables** (Settings → Secrets and variables → Actions → Variables):
 
-   | Secret | Value |
+   | Variable | Value |
    | --- | --- |
-   | `AZURE_TENANT_ID` | Directory (tenant) ID of the app registration |
-   | `AZURE_CLIENT_ID` | Application (client) ID |
-   | `AZURE_CLIENT_SECRET` | The client secret value. It expires, so set a reminder to rotate it. |
+   | `AZURE_CLIENT_ID` | Application (client) ID of the Entra ID app registration |
+   | `AZURE_TENANT_ID` | Directory (tenant) ID |
+   | `AZURE_SUBSCRIPTION_ID` | Azure subscription ID |
    | `AZURE_SIGNING_ENDPOINT` | Account endpoint, e.g. `https://eus.codesigning.azure.net/` |
-   | `AZURE_SIGNING_ACCOUNT` | Artifact Signing account name |
+   | `AZURE_SIGNING_ACCOUNT_NAME` | Artifact Signing account name |
    | `AZURE_SIGNING_CERT_PROFILE` | Certificate profile name |
 
 ### How it fits with the updater
@@ -102,9 +106,7 @@ Authenticode signing changes the installer bytes, which invalidates the minisign
 
 ### Known limit
 
-The app executable **inside** the installers (`bringitback-desktop.exe`) is not signed. The Tauri bundler patches that binary for each installer type while bundling, which would break any signature added before `tauri build` finishes. Users see a signed installer, and SmartScreen checks the downloaded file. If the inner binary also needs a signature, switch the desktop build to Tauri's `bundle.windows.signCommand`, which the bundler calls after patching. Point it at a script that runs `Invoke-TrustedSigning` from the `TrustedSigning` PowerShell module with the same six values.
-
-The action has since been renamed `Azure/artifact-signing-action`. Its `v1`/`v2` releases rename `trusted-signing-account-name` to `signing-account-name`. `@v0` keeps working, so migrate when convenient.
+The app executable **inside** the installers (`bringitback-desktop.exe`) is not signed. The Tauri bundler patches that binary for each installer type while bundling, which would break any signature added before `tauri build` finishes. Users see a signed installer, and SmartScreen checks the downloaded file. If the inner binary also needs a signature, switch the desktop build to Tauri's `bundle.windows.signCommand`, which the bundler calls after patching. Point it at a script that runs `Invoke-TrustedSigning` from the `TrustedSigning` PowerShell module.
 
 ## Publishing to each package manager
 
