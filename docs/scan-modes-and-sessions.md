@@ -35,8 +35,9 @@ Copy-on-write filesystems keep older states of the filesystem tree on disk until
 - **Btrfs:** Subvolumes, snapshots, and backup tree roots.
 - **ZFS:** Named snapshots and older uberblock transaction groups (`txg` time-travel).
 - **ReFS & bcachefs:** Checkpoints and CoW generations.
+- **UDF & ISO 9660 (optical discs):** Earlier burned sessions on multi-session CDs/DVDs, historical UDF Virtual Allocation Table (VAT) revisions (including unfinalized discs), and the alternate ISO 9660 tree on UDF/ISO bridge discs.
 
-In the desktop app, pick a specific checkpoint or snapshot from the history selector. From the CLI, list available history points with `bib inspect` and pass one to `bib scan --history <id>`:
+In the desktop app, pick a specific checkpoint, snapshot, session, or bridge tree from the history bar. From the CLI, list available history points with `bib inspect` and pass one to `bib scan --history-id <id>` (or `--history <id>`):
 
 ```sh
 bib inspect /dev/disk4

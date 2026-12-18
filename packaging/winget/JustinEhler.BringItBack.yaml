@@ -19,9 +19,10 @@ LicenseUrl: https://github.com/justinehler/bringitback/blob/main/LICENSE
 Copyright: Copyright (c) 2026 Justin Ehler. MIT License.
 ShortDescription: Free, open-source file and partition recovery
 Description: >-
-  BringItBack finds deleted files, lost partitions and formatted photos on APFS, HFS+,
-  NTFS, exFAT, FAT, ext2/3/4, Btrfs, XFS and ZFS drives, previews them, and recovers them
-  safely to another drive.
+  BringItBack finds deleted files, lost partitions, encrypted volumes, RAID arrays, and
+  optical disc sessions across APFS, HFS+, Classic HFS, NTFS, ReFS, exFAT, FAT, ext2/3/4,
+  Btrfs, XFS, ZFS, F2FS, bcachefs, ReiserFS, JFS, UFS, UDF, ISO 9660, and Audio CDs,
+  previews them, and recovers them safely to another drive.
 Moniker: bringitback
 Tags:
   - data-recovery

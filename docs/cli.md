@@ -7,7 +7,7 @@ summary: "Complete reference for the bib command-line tool: subcommands, flags, 
 
 # BringItBack CLI (`bib`) Reference
 
-`bib` is BringItBack's strictly read-only command-line tool for recovering deleted files, lost partitions, encrypted volumes, software RAID/LVM arrays, and failing drives — across raw disks and disk image containers (`.img`, `.dd`, `.dmg`, `.sparsebundle`, `.sparseimage`, `.vdi`, `.vmdk`, `.vhd`, `.vhdx`, `.qcow2`, `.E01`, `.aff4`).
+`bib` is BringItBack's strictly read-only command-line tool for recovering deleted files, lost partitions, encrypted volumes, software RAID/LVM arrays, optical discs, and failing drives — across raw disks, optical drives, and disk image containers (`.img`, `.dd`, `.iso`, `.bin`/`.cue`, `.ccd`/`.img`, `.nrg`, `.dmg`, `.sparsebundle`, `.sparseimage`, `.vdi`, `.vmdk`, `.vhd`, `.vhdx`, `.qcow2`, `.E01`, `.aff4`).
 
 - **Strictly read-only on sources:** `bib` never modifies source drives or disk images.
 - **Same-device write guard:** `recover` (`export`), `diff-backup -o`, `report`, `image`, `unlock -o`, and `raid assemble -o` refuse to write onto the same physical disk as the source unless you explicitly pass `--allow-same-device`.
@@ -31,13 +31,13 @@ summary: "Complete reference for the bib command-line tool: subcommands, flags, 
 | `bib inspect <source> [unlock flags] [--json]` | Inspect partition table, filesystems, encrypted containers, and checkpoints/snapshots. |
 | `bib partitions <source> [--deep] [--step N] [--include-live] [--start N] [--end N] [--json]` | Scan a wiped or damaged disk for lost partitions by filesystem signature. |
 | `bib unlock <source> [-p N \| --whole] [unlock flags] [-o out.img]` | Unlock LUKS1/2, BitLocker, or VeraCrypt volumes to inspect or image plaintext. |
-| `bib scan <source> [-p N \| --whole] [-m fast\|deep\|full\|carve] [--history ID] [--verify] [--text] [--rules FILE] [-s file.bibscan] [--new]` | Scan a drive or image into a resumable SQLite `.bibscan` session. |
+| `bib scan <source> [-p N \| --whole] [-m fast\|deep\|full\|carve] [--history-id ID] [--verify] [--text] [--rules FILE] [-s file.bibscan] [--new]` | Scan a drive or image into a resumable SQLite `.bibscan` session. |
 | `bib list <session.bibscan> [--deleted-only] [--raw] [-q TEXT] [--category CAT] [--duplicates] [--sort path\|name\|size\|modified] [--desc] [--folders] [-n N] [--offset N]` | Query and filter entries in a saved session without touching the source drive. |
 | `bib recover <session-or-source> -o <dest> [--id ...] [--path ...] [--full-paths] [--conflict keep-both\|skip\|overwrite] [--manifest] [--resume]` | Export recovered files (alias: `bib export`). Supports resuming interrupted exports and SHA-256 verification manifests. |
 | `bib mount <session-or-source> <mountpoint> [--no-mount] [--allow-other] [--port N]` | Browse a scan as a read-only folder via loopback NFSv3 (no kernel extension or FUSE needed). |
 | `bib diff-backup <session.bibscan> <backup-dir> [--deleted-only] [-o <dest>] [--manifest] [--resume] [-n N]` | Compare a session against an existing backup folder by content and optionally recover only missing files. |
 | `bib report <session.bibscan> [-o out.html] [--title TEXT] [--smart] [--folders N] [--overwrite]` | Generate a self-contained offline HTML health and recoverability report. |
-| `bib image <source> <dest.img> [--mapfile file.map] [--map bad.json] [--retries N] [--skip-size BYTES] [--reverse] [--no-retry]` | Copy a failing drive using a resumable multi-pass `ddrescue`-style rescue strategy. |
+| `bib image <source> <dest.img> [--optical] [--mapfile file.map] [--map bad.json] [--retries N] [--chunk-size BYTES] [--skip-size BYTES] [--reverse] [--no-retry]` | Copy a failing drive or scratched optical disc using a resumable multi-pass `ddrescue`-style rescue strategy. |
 | `bib search <source> <pattern> [--encoding utf8\|utf16le\|utf16be\|hex] [-i] [-n N] [--context N]` | Search raw disk sectors for UTF-8, UTF-16LE/BE, or hex byte patterns. |
 | `bib raid probe <disks...> [--json]` | Auto-detect Linux `mdadm`, LVM2, AppleRAID, Core Storage, Windows LDM, and Storage Spaces. |
 | `bib raid assemble <disks...> [-v VOL] [--level ...] [-o out.img] [--mapfile file.map]` | Assemble a software RAID/LVM array (including degraded RAID 5/6 parity rebuilds or manual geometry). |

@@ -54,14 +54,14 @@ Press `Ctrl+C` (or `Enter` in an interactive terminal) to cleanly unmount and sh
 
 ### Manual mount commands (`--no-mount`)
 
-If you run `bib mount --no-mount session.bibscan ~/Recovered-view` (for example on Linux when you want to run `sudo mount` yourself), `bib` prints the exact command with the active port:
+If you run `bib mount --no-mount session.bibscan ~/Recovered-view` (for example on Linux when you want to run `sudo mount` yourself), `bib` generates a unique per-mount export path (`/bib-<32-hex-token>`) and prints the exact command with the active port and token:
 
 ```sh
 # macOS example
-/sbin/mount_nfs -o rdonly,nolocks,vers=3,tcp,soft,intr,timeo=10,retrans=3,rsize=65536,port=54321,mountport=54321 127.0.0.1:/recovered ~/Recovered-view
+/sbin/mount_nfs -o rdonly,nolocks,vers=3,tcp,soft,intr,timeo=10,retrans=3,rsize=65536,port=54321,mountport=54321 127.0.0.1:/bib-<token> ~/Recovered-view
 
 # Linux example
-sudo mount -t nfs -o ro,nolock,vers=3,proto=tcp,mountproto=tcp,soft,timeo=50,retrans=3,rsize=65536,port=54321,mountport=54321 127.0.0.1:/recovered ~/Recovered-view
+sudo mount -t nfs -o ro,nolock,vers=3,proto=tcp,mountproto=tcp,soft,timeo=50,retrans=3,rsize=65536,port=54321,mountport=54321 127.0.0.1:/bib-<token> ~/Recovered-view
 ```
 
 When finished, unmount with `umount ~/Recovered-view` (or `diskutil unmount ~/Recovered-view` on macOS) before stopping `bib mount`.

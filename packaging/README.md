@@ -27,13 +27,13 @@ The script updates the version, URLs and hashes in every recipe and resets `pkgr
 
 ## Tauri updater (signed in-app updates)
 
-**What is wired:** the Rust side registers `tauri-plugin-updater` and `tauri-plugin-process` (only with the `desktop` feature, so headless `--no-default-features` builds are unaffected). The `capabilities/updater.json` capability lets the main window check, download and install updates and relaunch; preview windows get none of these permissions. `plugins.updater` in `tauri.conf.json` points at:
+**What is wired:** the Rust side registers `tauri-plugin-updater` and `tauri-plugin-process` (only with the `desktop` feature, so headless `--no-default-features` builds are unaffected) and exposes `check_native_update` and `install_native_update` commands (restricted to the main window via `require_main`, never preview windows). The Settings modal automatically checks both GitHub Releases and the signed updater feed, offers a one-click **Download & install** button when a signed update is available, gracefully shuts down active jobs/mounts, and restarts into the new version. `plugins.updater` in `tauri.conf.json` points at:
 
 ```
 https://github.com/justinehler/bringitback/releases/latest/download/latest.json
 ```
 
-`bundle.createUpdaterArtifacts` is `false` in the committed config, so local and unsigned builds never require a key. CI turns it on only when both the private key and a public key are available. The frontend still needs to call it (`@tauri-apps/plugin-updater` `check()` / `downloadAndInstall()`, then `@tauri-apps/plugin-process` `relaunch()`).
+`bundle.createUpdaterArtifacts` is `false` in the committed config, so local and unsigned builds never require a key. CI turns it on automatically when both the private key (`TAURI_SIGNING_PRIVATE_KEY`) and a public key (`plugins.updater.pubkey` or `TAURI_UPDATER_PUBKEY`) are available.
 
 ### One-time setup
 

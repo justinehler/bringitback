@@ -9,19 +9,19 @@ summary: "Complete list of filesystems, disk image containers, encryption scheme
 
 Every parser in BringItBack is written in pure safe Rust (`#![forbid(unsafe_code)]`) and opens sources strictly read-only. Here's the exact list of what the current build supports.
 
-## Filesystems (19)
+## Filesystems (20)
 
 | Family | Filesystems | Key recovery capabilities |
 | --- | --- | --- |
 | **Apple** | APFS, HFS+, HFSX, Classic HFS | APFS checkpoints, snapshots, `decmpfs`, streaming orphan reconstruction, FileVault unlock; HFS+ alternate headers, HFS wrappers, journal mining, `decmpfs`; Classic HFS alternate MDB. |
 | **Windows** | NTFS, ReFS (v1/v3), exFAT, FAT12 / FAT16 / FAT32 | NTFS MFT, resident/non-resident runs, LZNT1, `$UsnJrnl` & `$LogFile` mining, orphan/format sweep; ReFS checkpoints & Object Table; FAT/exFAT LFN, `NoFatChain`, deleted entries, quick-format fallback. |
 | **Linux** | ext2 / ext3 / ext4, Btrfs, XFS (v4/v5), F2FS, bcachefs, ReiserFS (v3.5/v3.6), JFS | Backup superblocks across ext/XFS/JFS/F2FS/bcachefs; `jbd2` & bcachefs journal mining; Btrfs subvolumes, snapshots, zlib/LZO/zstd, multi-device/RAID; XFS `BMA3` & AGI unlinked; ReiserFS S+tree & orphaned leaves. |
-| **BSD / Pools / Optical** | ZFS, UFS1 / UFS2, UDF (1.02–2.60), ISO 9660 (Joliet + Rock Ridge) | ZFS vdev label fallback, multi-vdev/mirror/RAID-Z, uberblock `txg` time-travel, snapshots, LZJB/LZ4/gzip/ZLE/zstd, native encryption; BSD UFS superblock fallback. |
+| **BSD / Pools / Optical** | ZFS, UFS1 / UFS2, UDF (1.02–2.60), ISO 9660 (Joliet + Rock Ridge), Audio CD (CD-DA) | ZFS vdev label fallback, multi-vdev/mirror/RAID-Z, uberblock `txg` time-travel, snapshots, LZJB/LZ4/gzip/ZLE/zstd, native encryption; BSD UFS superblock fallback; UDF Virtual Allocation Tables (VAT 1.50–2.50 with backward unfinalized recovery & revision history), Sparing Tables, multi-session ISO 9660/UDF, UDF/ISO bridge tree switching, and CD-DA `.wav` extraction (standalone & mixed-mode). |
 
 ## Disk image containers & partition tables
 
-- **Partition tables:** GPT (primary + backup), MBR / EBR, Apple Partition Map (APM), plus signature-based lost partition discovery.
-- **Disk images:** Raw (`.img`, `.dd`, `.raw`, `.bin`) and split raw images, Apple `.dmg`, `.sparsebundle`, and `.sparseimage`, VirtualBox `.vdi`, VMware `.vmdk`, Microsoft `.vhd` and `.vhdx`, QEMU `.qcow2`, and forensic `.E01` (Expert Witness) and `.aff4`.
+- **Partition tables:** GPT (primary + backup), MBR / EBR, Apple Partition Map (APM), Optical TOC (multi-session/mixed-mode), plus signature-based lost partition discovery.
+- **Disk images:** Raw (`.img`, `.dd`, `.raw`, `.bin`) and split raw images, Apple `.dmg`, `.sparsebundle`, and `.sparseimage`, VirtualBox `.vdi`, VMware `.vmdk`, Microsoft `.vhd` and `.vhdx`, QEMU `.qcow2`, forensic `.E01` (Expert Witness) and `.aff4`, and optical disc images (`.iso`, `.bin`+`.cue`, `.ccd`+`.img`, Nero `.nrg`, and raw 2352-byte CD-ROM dumps).
 
 ## Encryption & multi-disk / RAID
 
@@ -36,7 +36,7 @@ When filesystem metadata is missing or wiped, BringItBack's single-pass carver s
 | --- | --- |
 | **Photos** | `jpg`, `png`, `gif`, `bmp`, `webp`, `tif`, `heic`, `heif`, `avif`, `psd`, `psb`, `exr`, `procreate` |
 | **Camera RAWs** | `cr2`, `cr3`, `dng`, `nef`, `arw`, `raf`, `orf`, `rw2`, `pef`, `srw`, `3fr`, `erf`, `mef` |
-| **Video** | `mp4`, `mov`, `m4v`, `3gp`, `mkv`, `webm`, `avi`, `ogv` (plus fragmented camera video reassembly) |
+| **Video** | `mp4`, `mov`, `m4v`, `3gp`, `mkv`, `webm`, `avi`, `ogv`, `mpg` / `vob` / `vro` (MPEG-1/2 Program Streams, plus fragmented camera MP4/MOV and unfinalized camcorder `DVD-VR` / `VIDEO_TS` / VCD clip reassembly) |
 | **Audio & DAW** | `mp3`, `wav`, `flac`, `m4a`, `ogg`, `opus`, `oga`, `flp` (FL Studio), `als` (Ableton Live) |
 | **Documents & Creative** | `pdf`, `docx`, `xlsx`, `pptx`, `doc`, `xls`, `ppt`, `rtf`, `odt`, `ods`, `odp`, `odg`, `pages`, `numbers`, `key`, `epub`, `blend` (Blender), `sketch`, `plist` (binary plist), `ole` |
 | **Email & Security** | `eml`, `mbox`, `msg`, `pst`, `ost`, `gpg` / `asc` / `sig` (PGP), `kdbx` (KeePass) |

@@ -14,7 +14,7 @@ Practical guides for recovering deleted files, lost partitions, encrypted volume
 - [Browsing, previews & timeline](browsing-previews-timeline.md) — Smart views, filters, the Timeline scrubber, inline previews (photos, camera RAWs, video thumbnails, archives, Office docs, SQLite deleted rows), and deduplication.
 - [Safe export, resume & Backup Diff](safe-export-and-backup-diff.md) — Same-device guard, conflict policies, SHA-256 verification manifests, resuming interrupted copies, and recovering only what's missing from an existing backup.
 - [Virtual read-only mount](virtual-mount.md) — Browsing recovered files in Finder or your Linux file manager over loopback NFSv3 without copying everything first.
-- [Supported formats & custom carving](supported-formats.md) — All 19 filesystems, disk image containers, encryption schemes, RAID layouts, 60+ built-in carved formats, and custom TOML carving rules.
+- [Supported formats & custom carving](supported-formats.md) — All 20 filesystems (including optical UDF/ISO 9660/Audio CD), disk & optical image containers, encryption schemes, RAID layouts, 60+ built-in carved formats, and custom TOML carving rules.
 
 ## Damaged, encrypted & multi-disk drives
 

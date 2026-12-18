@@ -1206,6 +1206,22 @@ export const useApp = create<State & Actions>((set, get) => {
         }
         if (res.updateAvailable) {
           set({ availableUpdate: res });
+          return;
+        }
+        // If the GitHub REST API failed (e.g. shared-IP rate limit), still try the signed
+        // updater feed hosted on github.com/releases/latest/download/latest.json.
+        if (res.error) {
+          const native = await bridge().checkNativeUpdate().catch(() => null);
+          if (native?.supported && native.available && native.latestVersion) {
+            set({
+              availableUpdate: {
+                currentVersion: native.currentVersion,
+                latestVersion: native.latestVersion,
+                updateAvailable: true,
+                notes: native.notes ?? undefined,
+              },
+            });
+          }
         }
       } catch {
         /* passive check stays silent offline */

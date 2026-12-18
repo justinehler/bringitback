@@ -29,7 +29,7 @@
 
 ---
 
-**BringItBack** recovers deleted files, lost partitions, and data from damaged, encrypted, or multi-disk volumes across **APFS, HFS+/HFSX, Classic HFS, NTFS, exFAT/FAT, ReFS, ext2/3/4, Btrfs, XFS, ZFS, F2FS, bcachefs, ReiserFS, JFS, UDF/ISO 9660, and UFS**, plus raw signature carving when filesystem metadata is gone.
+**BringItBack** recovers deleted files, lost partitions, and data from damaged, encrypted, multi-disk, or optical volumes across **APFS, HFS+/HFSX, Classic HFS, NTFS, exFAT/FAT, ReFS, ext2/3/4, Btrfs, XFS, ZFS, F2FS, bcachefs, ReiserFS, JFS, UFS, UDF/ISO 9660, and Audio CD**, plus raw signature carving when filesystem metadata is gone.
 
 ## Why BringItBack?
 
@@ -46,11 +46,11 @@ The filesystem formats and recovery techniques are public; what was missing was 
 
 | Category | Supported formats |
 | --- | --- |
-| **Filesystems** | APFS (plain + FileVault), HFS+ / HFSX, Classic HFS, NTFS, FAT12 / FAT16 / FAT32, exFAT, ReFS, ext2 / ext3 / ext4, Btrfs, XFS, ZFS, F2FS, bcachefs, ReiserFS, JFS, UFS1 / UFS2, UDF, ISO 9660 (Joliet + Rock Ridge) |
+| **Filesystems** | APFS (plain + FileVault), HFS+ / HFSX, Classic HFS, NTFS, FAT12 / FAT16 / FAT32, exFAT, ReFS, ext2 / ext3 / ext4, Btrfs, XFS, ZFS, F2FS, bcachefs, ReiserFS, JFS, UFS1 / UFS2, UDF (1.02–2.60 incl. VAT & Sparing), ISO 9660 (Joliet, Rock Ridge, multi-session & UDF bridge), Audio CD (CD-DA `.wav`) |
 | **Encryption** | Apple FileVault (APFS), LUKS1 / LUKS2 (PBKDF2 + Argon2id), BitLocker (passphrase + 48-digit recovery key), VeraCrypt / TrueCrypt, native ZFS & bcachefs |
 | **Multi-disk & RAID** | Linux `mdadm` RAID 0 / 1 / 4 / 5 / 6 / 10 (including degraded parity rebuilds), Linux LVM2, Btrfs multi-device & RAID profiles, ZFS multi-vdev/mirror/RAID-Z, AppleRAID / Core Storage, Windows LDM / Storage Spaces |
-| **Disk images & partitions** | Raw / split, GPT (including deleted partition recovery), MBR / EBR, APM, QCOW2, VHD / VHDX, VMDK, Apple `.dmg` / `.sparsebundle` / `.sparseimage`, VirtualBox `.vdi`, forensic `.E01` / `.aff4` |
-| **Raw carving** | 60+ built-in signatures (photos, camera RAWs, video/audio, Office/PDF, archives, creative projects, email, SQLite) + custom TOML rules |
+| **Disk images & partitions** | Raw / split, GPT (including deleted partition recovery), MBR / EBR, APM, Optical TOC, QCOW2, VHD / VHDX, VMDK, Apple `.dmg` / `.sparsebundle` / `.sparseimage`, VirtualBox `.vdi`, forensic `.E01` / `.aff4`, optical `.iso` / `.bin`+`.cue` / `.ccd`+`.img` / `.nrg` |
+| **Raw carving** | 60+ built-in signatures (photos, camera RAWs, video/audio incl. MPEG-1/2 PS `.mpg`/`.vob`/`.vro` camcorder discs, Office/PDF, archives, creative projects, email, SQLite) + custom TOML rules |
 
 ## CLI Quick Start
 

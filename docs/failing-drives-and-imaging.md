@@ -61,6 +61,11 @@ If the drive overheats, disconnects, or you stop the job early, let it cool down
 | `--reverse` | Run the first copying pass backwards from the end of the disk. Helpful if the failing head/platter damage is concentrated near the start of the drive. |
 | `--skip-size 64M` | Control the maximum jump after consecutive errors (`0` disables skipping). |
 | `--map bad-ranges.json` | Write a JSON summary of unreadable byte ranges when done. |
+| `--optical` | Apply optical rescue defaults (2048-byte sectors, 64 KiB chunks, 1 MiB radial-scratch skip-ahead, 2 retries). Enabled automatically when imaging a physical CD/DVD/Blu-ray drive or optical image. |
+
+## Optical discs (CD / DVD / Blu-ray)
+
+Scratched CDs, DVDs, and unfinalized camcorder mini-DVDs benefit from the same image-first workflow. When you pick a physical optical drive in **Create Disk Image** (or run `bib image` against `/dev/sr0`, `\\.\CdRom0`, or a macOS optical `/dev/rdiskN`), BringItBack automatically switches to 2048-byte sector alignment, 64 KiB chunks, 1 MiB skip-ahead, and 2 retry passes, and saves to `.iso` by default. Note that on severe scratches, the operating system's own drive controller may still spend several seconds retrying a bad sector before reporting an I/O error.
 
 ## After imaging
 

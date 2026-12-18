@@ -46,6 +46,16 @@ export function SettingsModal() {
 
   const shownUpdate = update ?? availableUpdate;
 
+  // Prefer full Markdown release notes from GitHub Releases over a bare release URL in latest.json.
+  const pickUpdateNotes = (releaseNotes: string | null | undefined, nativeNotes: string | null | undefined): string | null => {
+    const clean = (s: string | null | undefined) => s?.trim() || null;
+    const r = clean(releaseNotes);
+    const n = clean(nativeNotes);
+    if (r) return r;
+    if (n && !/^https?:\/\/\S+$/i.test(n)) return n;
+    return n;
+  };
+
   const checkUpdates = async () => {
     if (busy.current.checking) return;
     busy.current.checking = true;
@@ -56,7 +66,18 @@ export function SettingsModal() {
       const [res, nativeInfo] = await Promise.all([bridge().checkForUpdates(), bridge().checkNativeUpdate().catch(() => null)]);
       setUpdate(res);
       setNative(nativeInfo);
-      setAvailableUpdate(res.updateAvailable ? res : null);
+      if (res.updateAvailable) {
+        setAvailableUpdate(res);
+      } else if (nativeInfo?.supported && nativeInfo.available && nativeInfo.latestVersion) {
+        setAvailableUpdate({
+          currentVersion: nativeInfo.currentVersion || APP_VERSION,
+          latestVersion: nativeInfo.latestVersion,
+          updateAvailable: true,
+          notes: nativeInfo.notes ?? undefined,
+        });
+      } else {
+        setAvailableUpdate(null);
+      }
     } catch (err) {
       setUpdate({ currentVersion: APP_VERSION, updateAvailable: false, error: errMsg(err) });
     } finally {
@@ -121,6 +142,22 @@ export function SettingsModal() {
     window.addEventListener("bib:open-settings", onOpen);
     return () => window.removeEventListener("bib:open-settings", onOpen);
   }, []);
+
+  // If the passive startup check already spotted a newer release, check the signed native feed
+  // as soon as Settings opens so "Download & install" appears without a second manual click.
+  useEffect(() => {
+    if (!open || !availableUpdate?.updateAvailable || native !== null || checking) return;
+    let alive = true;
+    void bridge()
+      .checkNativeUpdate()
+      .then((info) => {
+        if (alive) setNative(info);
+      })
+      .catch(() => null);
+    return () => {
+      alive = false;
+    };
+  }, [open, availableUpdate?.updateAvailable, native, checking]);
 
   const openCustomRules = () => {
     setOpen(false);
@@ -197,7 +234,7 @@ export function SettingsModal() {
             </div>
           </Row>
           {!checking && native?.supported && native.available ? (
-            <NativeUpdateReady info={native} notes={native.notes ?? shownUpdate?.notes ?? null} installing={installing} error={installError} onInstall={() => void installNative()} />
+            <NativeUpdateReady info={native} notes={pickUpdateNotes(shownUpdate?.notes, native.notes)} installing={installing} error={installError} onInstall={() => void installNative()} />
           ) : (
             shownUpdate && !checking && <UpdateResult result={shownUpdate} onOpenRelease={(u) => void openRelease(u)} onRetry={() => void checkUpdates()} />
           )}
