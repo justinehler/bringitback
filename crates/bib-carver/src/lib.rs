@@ -73,6 +73,7 @@
 #![warn(missing_docs)]
 
 pub mod archive_peek;
+pub mod auto_name;
 pub mod bmff;
 pub mod camera_video;
 mod config;
@@ -81,6 +82,7 @@ pub mod custom_rules;
 mod dedup;
 mod engine;
 pub mod mpeg_video;
+pub mod phash;
 pub mod raster_preview;
 pub mod raw_thumb;
 mod reader;

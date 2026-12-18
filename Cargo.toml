@@ -64,7 +64,7 @@ fs-jfs = { path = "crates/fs-jfs" }
 apfs-testgen = { path = "crates/apfs-testgen" }
 # Pure-Rust raster decoders for cross-platform previews (TIFF, BMP, WebP, HDR, EXR)
 # and the PNG encoder. No C libraries, no default features.
-image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp", "webp", "hdr", "exr"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "bmp", "webp", "hdr", "exr"] }
 memchr = "2.7"
 miniz_oxide = "0.8"
 # Pure-Rust Zstandard decoder (bounded wrappers in `bib_io::codec::zstd`).
