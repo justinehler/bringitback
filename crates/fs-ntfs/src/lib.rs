@@ -16,7 +16,12 @@
 //!   fallback).
 //! - [`catalog`]: merging base and extension records into files with streams.
 //! - [`usn`]: the `$Extend\$UsnJrnl:$J` change journal.
+//! - [`logfile`]: the `$LogFile` (`RSTR` / `RCRD`) transaction journal miner.
 //! - [`lznt1`]: NTFS native (LZNT1) decompression.
+//! - [`wof`]: WOF (CompactOS / System-Compressed) XPRESS Huffman and LZX decompression.
+//! - [`vss`]: offline Windows Volume Shadow Copies (VSS) parser and block-diff overlay.
+//! - [`esd_recovery`]: ESD-USB / Media Creation Tool partial-overwrite NTFS reconstructor.
+//! - [`chk_recovery`]: `chkdsk` `FOUND.000` / `.CHK` splitter and journal correlator.
 //! - [`driver`]: the [`bib_fs`] driver ([`NtfsDriver`]), including deleted-record
 //!   recovery and the orphaned-record sweep of quick-formatted volumes.
 //!
@@ -36,9 +41,12 @@
 pub mod attr;
 pub mod boot;
 pub mod catalog;
+pub mod chk_recovery;
 pub mod driver;
+pub mod esd_recovery;
 pub mod fixup;
 pub mod index;
+pub mod logfile;
 pub mod lznt1;
 pub mod mft;
 pub mod record;
@@ -46,6 +54,8 @@ pub mod runs;
 pub(crate) mod scan;
 pub mod usn;
 pub(crate) mod util;
+pub mod vss;
+pub mod wof;
 
 pub use boot::BootSector;
-pub use driver::NtfsDriver;
+pub use driver::{NtfsDriver, NtfsFs};

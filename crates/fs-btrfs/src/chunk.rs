@@ -8,17 +8,22 @@
 //! * [`ChunkMap::map_all_devices`] returns every copy of a logical address on every
 //!   member device;
 //! * [`ChunkMap::map_all`] / [`ChunkMap::map`] keep only copies on the opened device;
-//! * [`MultiDevice`] is the hook for multi-disk assembly: it holds the member devices
-//!   that are available (matched by `devid`) and reads logical ranges with mirror
-//!   fallback (DUP / RAID1 / RAID10) and single-stripe RAID5 / RAID6 parity
-//!   reconstruction, reporting precisely which member devices are missing otherwise.
+//! * [`MultiDevice`] handles multi-disk assembly: it probes member superblocks
+//!   ([`MultiDevice::open`]), indexes attached devices by `devid`, and reads logical
+//!   ranges with mirror fallback (DUP / RAID1 / RAID1C3 / RAID1C4 / RAID10), full RAID5
+//!   P-parity and RAID6 GF(2^8) Reed-Solomon (1- and 2-disk) reconstruction, and
+//!   checksum-verified failover.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bib_fs::{BibFsError, BlockDevice};
+use bib_io::bytes::format_uuid;
 
-use crate::structs::{chunk_type, key_type, Chunk, Key, DISK_KEY_SIZE};
+use crate::checksum::Verify;
+use crate::raid6;
+use crate::structs::{chunk_type, corrupt, key_type, Chunk, Key, DISK_KEY_SIZE};
+use crate::volume::{read_superblocks, SuperCandidate};
 
 /// Default stripe unit when a chunk carries a nonsensical `stripe_len`.
 const DEFAULT_STRIPE_LEN: u64 = 64 * 1024;
@@ -50,10 +55,18 @@ pub struct DevPhys {
 pub struct ParityRow {
     /// The stripe holding the address itself.
     pub target: DevPhys,
+    /// Logical column index (`0..data_stripes.len()`) of `target` within the row,
+    /// matching the GF(2^8) generator exponent `2^i` for RAID6 `Q` syndrome.
+    pub target_index: usize,
+    /// Every data stripe of the row in ascending logical order (`D_0 .. D_{m-1}`),
+    /// at the same in-stripe offset.
+    pub data_stripes: Vec<DevPhys>,
     /// The other data stripes of the row at the same in-stripe offset.
     pub other_data: Vec<DevPhys>,
     /// The P (XOR) parity stripe at the same in-stripe offset.
     pub parity: DevPhys,
+    /// The Q (GF(2^8) Reed-Solomon) parity stripe for RAID6, or `None` for RAID5.
+    pub parity_q: Option<DevPhys>,
 }
 
 /// Name of a chunk profile (`"SINGLE"`, `"DUP"`, `"RAID1"`, ...).
@@ -210,19 +223,24 @@ impl ChunkMap {
         if profile & chunk_type::RAID0 != 0 {
             let nr = off / stripe_len;
             let row = nr / n;
-            push(
-                nr % n,
-                row * stripe_len + off % stripe_len,
-                stripe_rest.min(chunk_rest),
-            );
+            if let Some(phys_off) = row
+                .checked_mul(stripe_len)
+                .and_then(|x| x.checked_add(off % stripe_len))
+            {
+                push(nr % n, phys_off, stripe_rest.min(chunk_rest));
+            }
         } else if profile & chunk_type::RAID10 != 0 {
             let sub = u64::from(c.sub_stripes.max(1)).min(n);
             let factor = (n / sub).max(1);
             let nr = off / stripe_len;
             let first = (nr % factor) * sub;
-            let phys_off = (nr / factor) * stripe_len + off % stripe_len;
-            for i in first..(first + sub).min(n) {
-                push(i, phys_off, stripe_rest.min(chunk_rest));
+            if let Some(phys_off) = (nr / factor)
+                .checked_mul(stripe_len)
+                .and_then(|x| x.checked_add(off % stripe_len))
+            {
+                for i in first..(first + sub).min(n) {
+                    push(i, phys_off, stripe_rest.min(chunk_rest));
+                }
             }
         } else if profile & (chunk_type::RAID5 | chunk_type::RAID6) != 0 {
             let parity = parity_count(c);
@@ -230,12 +248,14 @@ impl ChunkMap {
                 let data_stripes = n - parity;
                 let nr = off / stripe_len;
                 let row = nr / data_stripes;
-                let idx = (nr % data_stripes + row) % n;
-                push(
-                    idx,
-                    row * stripe_len + off % stripe_len,
-                    stripe_rest.min(chunk_rest),
-                );
+                let rot = row % n;
+                let idx = (rot + nr % data_stripes) % n;
+                if let Some(phys_off) = row
+                    .checked_mul(stripe_len)
+                    .and_then(|x| x.checked_add(off % stripe_len))
+                {
+                    push(idx, phys_off, stripe_rest.min(chunk_rest));
+                }
             }
         } else {
             // SINGLE, DUP, RAID1, RAID1C3, RAID1C4: every stripe is a full mirror.
@@ -246,23 +266,28 @@ impl ChunkMap {
         out
     }
 
-    /// For a RAID5 / RAID6 chunk: the row of stripes needed to rebuild the stripe
-    /// holding `logical` from P parity.
+    /// For a RAID5 / RAID6 chunk: the full-stripe row holding `logical` (all data
+    /// stripes in logical order, P parity, and Q parity for RAID6).
     pub fn parity_row(&self, logical: u64) -> Option<ParityRow> {
         let c = self.find(logical)?;
-        let parity = parity_count(c);
+        let parity_cnt = parity_count(c);
         let n = c.stripes.len() as u64;
-        if parity == 0 || n <= parity {
+        if parity_cnt == 0 || n <= parity_cnt {
+            return None;
+        }
+        let data_stripes_cnt = n - parity_cnt;
+        // Bound stripe count against hostile metadata (GF(2^8) supports <= 255 data stripes).
+        if (parity_cnt == 2 && data_stripes_cnt > raid6::MAX_DATA_STRIPES as u64) || n > 4096 {
             return None;
         }
         let off = logical - c.logical;
         let stripe_len = stripe_unit(c);
-        let data_stripes = n - parity;
         let nr = off / stripe_len;
-        let row = nr / data_stripes;
+        let row = nr / data_stripes_cnt;
+        let rot = row % n;
         let within = off % stripe_len;
         let len = (stripe_len - within).min(c.length - off);
-        let phys_off = row * stripe_len + within;
+        let phys_off = row.checked_mul(stripe_len)?.checked_add(within)?;
         let at = |idx: u64| -> Option<DevPhys> {
             let s = c.stripes.get(idx as usize)?;
             Some(DevPhys {
@@ -271,17 +296,31 @@ impl ChunkMap {
                 len,
             })
         };
-        let k = nr % data_stripes;
-        let target = at((k + row) % n)?;
-        let mut other_data = Vec::new();
-        for j in (0..data_stripes).filter(|&j| j != k) {
-            other_data.push(at((j + row) % n)?);
+        let k = nr % data_stripes_cnt;
+        let mut data_stripes = Vec::with_capacity(data_stripes_cnt as usize);
+        let mut other_data = Vec::with_capacity(data_stripes_cnt.saturating_sub(1) as usize);
+        for j in 0..data_stripes_cnt {
+            let dp = at((rot + j) % n)?;
+            if j != k {
+                other_data.push(dp);
+            }
+            data_stripes.push(dp);
         }
-        let parity = at((data_stripes + row) % n)?;
+        let target_index = k as usize;
+        let target = *data_stripes.get(target_index)?;
+        let parity = at((rot + data_stripes_cnt) % n)?;
+        let parity_q = if parity_cnt == 2 {
+            Some(at((rot + data_stripes_cnt + 1) % n)?)
+        } else {
+            None
+        };
         Some(ParityRow {
             target,
+            target_index,
+            data_stripes,
             other_data,
             parity,
+            parity_q,
         })
     }
 
@@ -325,9 +364,16 @@ impl ChunkMap {
                 .filter(|g| (g * sub..((g + 1) * sub).min(n)).any(here))
                 .count();
             ok as f64 / groups as f64
-        } else if profile & (chunk_type::RAID5 | chunk_type::RAID6) != 0 {
+        } else if profile & chunk_type::RAID6 != 0 {
+            // Up to two missing stripes per row are rebuilt from P and Q parity.
+            if n > 2 && n - local <= 2 {
+                1.0
+            } else {
+                local as f64 / n as f64
+            }
+        } else if profile & chunk_type::RAID5 != 0 {
             // One missing stripe per row is rebuilt from P parity.
-            if n - local <= 1 {
+            if n > 1 && n - local <= 1 {
                 1.0
             } else {
                 local as f64 / n as f64
@@ -407,11 +453,17 @@ impl ChunkMap {
 
     /// Physical ranges of every stripe of chunks whose type matches `mask`.
     pub fn stripe_extents(&self, mask: u64) -> Vec<PhysRange> {
+        self.stripe_extents_for_dev(self.devid, mask)
+    }
+
+    /// Physical ranges of every stripe on `devid` (`0` accepts every device) of chunks
+    /// whose type matches `mask`.
+    pub fn stripe_extents_for_dev(&self, devid: u64, mask: u64) -> Vec<PhysRange> {
         let mut out = Vec::new();
         for c in self.chunks.values().filter(|c| c.ty & mask != 0) {
             let per_stripe = stripe_footprint(c);
             for s in &c.stripes {
-                if self.on_device(s.devid) {
+                if devid == 0 || s.devid == devid {
                     out.push(PhysRange {
                         phys: s.offset,
                         len: per_stripe,
@@ -466,32 +518,233 @@ impl ChunkMap {
     }
 }
 
+/// One superblock copy found on a specific member device during pool assembly.
+#[derive(Clone)]
+pub(crate) struct MemberSuperCandidate {
+    /// Index of this device in the caller's device list.
+    pub dev_index: usize,
+    /// The member block device.
+    pub dev: Arc<dyn BlockDevice>,
+    /// The probed superblock candidate.
+    pub cand: SuperCandidate,
+}
+
+impl std::fmt::Debug for MemberSuperCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemberSuperCandidate")
+            .field("dev_index", &self.dev_index)
+            .field("mirror", &self.cand.mirror)
+            .field("offset", &self.cand.offset)
+            .field("csum", &self.cand.csum)
+            .field("valid", &self.cand.valid)
+            .finish()
+    }
+}
+
+/// Result of probing all superblock copies across a multi-device pool.
+pub(crate) struct ProbedPool {
+    /// Assembled member devices indexed by `devid`.
+    pub devices: MultiDevice,
+    /// Every usable superblock copy belonging to the winning `fsid`, ranked best first.
+    pub candidates: Vec<MemberSuperCandidate>,
+}
+
+/// Sort key for ranking superblock copies across mirrors and member devices.
+type SuperblockRank = (bool, bool, u64, bool);
+
+/// Predicate checking whether a candidate block/sector passes integrity verification.
+pub(crate) type BlockValidator<'a> = &'a dyn Fn(&[u8]) -> bool;
+
+/// Ranking key for selecting the best superblock across all copies and member devices:
+/// trustworthy copies beat bad-checksum copies, verified checksums beat unverified,
+/// higher transaction generation wins, and primary mirror (64 KiB) breaks ties.
+pub(crate) fn superblock_rank(c: &SuperCandidate) -> SuperblockRank {
+    (
+        c.is_good(),
+        c.csum == Verify::Ok,
+        c.sb.as_ref().map_or(0, |s| s.generation),
+        c.mirror == 0,
+    )
+}
+
 /// The member devices of a (possibly multi-device) filesystem that are available,
-/// keyed by `devid`: the hook for multi-disk assembly. Reads go through the chunk map
-/// with mirror fallback and RAID5 / RAID6 single-stripe parity reconstruction.
+/// keyed by `devid`. Reads go through the chunk map with mirror fallback (DUP / RAID1 /
+/// RAID1C3 / RAID1C4 / RAID10), full RAID5 P-parity and RAID6 GF(2^8) Reed-Solomon
+/// (1- and 2-disk) reconstruction, and optional checksum-verified failover.
 #[derive(Clone, Default)]
 pub struct MultiDevice {
     devs: BTreeMap<u64, Arc<dyn BlockDevice>>,
+    dev_uuids: BTreeMap<u64, [u8; 16]>,
+    fsid: Option<[u8; 16]>,
+    warnings: Vec<String>,
 }
 
 impl std::fmt::Debug for MultiDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MultiDevice")
             .field("devids", &self.devs.keys().collect::<Vec<_>>())
+            .field("fsid", &self.fsid.map(|u| format_uuid(&u)))
+            .field("warnings", &self.warnings.len())
             .finish()
     }
 }
 
 /// Largest logical read [`MultiDevice::read_logical`] accepts in one call.
 const MAX_LOGICAL_READ: usize = 256 << 20;
+/// Maximum stripe iterations in [`MultiDevice::can_read_range`] against hostile metadata.
+const MAX_RANGE_STEPS: usize = 1 << 20;
 
 impl MultiDevice {
+    /// Probes all superblock copies (`64 KiB`, `64 MiB`, `256 GiB`) on every device in
+    /// `devs`, selects the highest valid `generation` filesystem as the primary `fsid`,
+    /// indexes all matching members by `dev_item.devid` (recording `dev_item.uuid`), and
+    /// collects warnings for unreadable, mismatched-FSID, duplicate-devid, or stale
+    /// generation members.
+    pub fn open(devs: Vec<Arc<dyn BlockDevice>>) -> Result<Self, BibFsError> {
+        Ok(Self::open_probed(devs)?.devices)
+    }
+
+    /// Probes every member device and returns both the assembled [`MultiDevice`] and the
+    /// ranked superblock candidates across all members of the winning `fsid`.
+    pub(crate) fn open_probed(devs: Vec<Arc<dyn BlockDevice>>) -> Result<ProbedPool, BibFsError> {
+        if devs.is_empty() {
+            return Err(BibFsError::InvalidArgument("no devices provided".into()));
+        }
+        let mut warnings: Vec<String> = Vec::new();
+        let mut per_dev: Vec<(usize, Arc<dyn BlockDevice>, Vec<SuperCandidate>)> =
+            Vec::with_capacity(devs.len());
+        let mut all_usable: Vec<MemberSuperCandidate> = Vec::new();
+
+        for (dev_index, dev) in devs.into_iter().enumerate() {
+            let cands = read_superblocks(dev.as_ref());
+            if cands.is_empty() {
+                warnings.push(format!(
+                    "member device {dev_index}: no Btrfs superblock found; skipping"
+                ));
+                continue;
+            }
+            for cand in &cands {
+                if cand.is_good() || cand.valid {
+                    all_usable.push(MemberSuperCandidate {
+                        dev_index,
+                        dev: Arc::clone(&dev),
+                        cand: cand.clone(),
+                    });
+                }
+            }
+            per_dev.push((dev_index, dev, cands));
+        }
+
+        if all_usable.is_empty() {
+            return Err(corrupt("no usable Btrfs superblock found on any device"));
+        }
+
+        // Pick the highest valid generation superblock across all mirrors and all members.
+        all_usable.sort_by(|a, b| {
+            superblock_rank(&b.cand)
+                .cmp(&superblock_rank(&a.cand))
+                .then_with(|| a.dev_index.cmp(&b.dev_index))
+                .then_with(|| a.cand.mirror.cmp(&b.cand.mirror))
+        });
+
+        let winner = all_usable
+            .first()
+            .ok_or_else(|| corrupt("no usable Btrfs superblock found"))?;
+        let win_sb = winner
+            .cand
+            .sb
+            .as_ref()
+            .ok_or_else(|| corrupt("no usable Btrfs superblock found"))?;
+        let primary_fsid = win_sb.fsid;
+        let win_gen = win_sb.generation;
+
+        let mut pool = Self {
+            devs: BTreeMap::new(),
+            dev_uuids: BTreeMap::new(),
+            fsid: Some(primary_fsid),
+            warnings: Vec::new(),
+        };
+        let mut devid_rank: BTreeMap<u64, (SuperblockRank, usize)> = BTreeMap::new();
+
+        for (dev_index, dev, cands) in per_dev {
+            let matching: Vec<&SuperCandidate> = cands
+                .iter()
+                .filter(|c| {
+                    (c.is_good() || c.valid)
+                        && c.sb.as_ref().is_some_and(|s| s.fsid == primary_fsid)
+                })
+                .collect();
+            let Some(&best) = matching.iter().max_by_key(|c| superblock_rank(c)) else {
+                let other_fsid = cands
+                    .iter()
+                    .find_map(|c| c.sb.as_ref().map(|s| format_uuid(&s.fsid)))
+                    .unwrap_or_else(|| "unknown".into());
+                warnings.push(format!(
+                    "member device {dev_index}: fsid {other_fsid} does not match pool fsid {}; ignoring",
+                    format_uuid(&primary_fsid)
+                ));
+                continue;
+            };
+            let Some(sb) = best.sb.as_ref() else {
+                continue;
+            };
+            let devid = sb.dev_item.devid;
+            let dev_uuid = sb.dev_item.uuid;
+            if sb.dev_item.fsid != [0; 16] && sb.dev_item.fsid != primary_fsid {
+                warnings.push(format!(
+                    "member device {dev_index} (devid {devid}): dev_item.fsid {} differs from superblock fsid {}",
+                    format_uuid(&sb.dev_item.fsid),
+                    format_uuid(&primary_fsid)
+                ));
+            }
+            if sb.generation < win_gen {
+                warnings.push(format!(
+                    "member device {dev_index} (devid {devid}): stale superblock generation {} (pool generation is {win_gen})",
+                    sb.generation
+                ));
+            }
+            let rank = superblock_rank(best);
+            if let Some(&(prev_rank, prev_idx)) = devid_rank.get(&devid) {
+                if rank > prev_rank {
+                    warnings.push(format!(
+                        "member device {dev_index}: duplicate devid {devid} (replacing earlier member {prev_idx} with newer superblock)"
+                    ));
+                    devid_rank.insert(devid, (rank, dev_index));
+                    pool.attach_with_uuid(devid, dev_uuid, dev);
+                } else {
+                    warnings.push(format!(
+                        "member device {dev_index}: duplicate devid {devid} (keeping earlier member {prev_idx})"
+                    ));
+                }
+            } else {
+                devid_rank.insert(devid, (rank, dev_index));
+                pool.attach_with_uuid(devid, dev_uuid, dev);
+            }
+        }
+
+        let candidates: Vec<MemberSuperCandidate> = all_usable
+            .into_iter()
+            .filter(|m| m.cand.sb.as_ref().is_some_and(|s| s.fsid == primary_fsid))
+            .collect();
+
+        pool.warnings = warnings;
+        Ok(ProbedPool {
+            devices: pool,
+            candidates,
+        })
+    }
+
     /// Only the device `devid` (`0` stands for "whatever device the map's stripes
     /// name", used by single-device images whose devid is unknown).
     pub fn single(devid: u64, dev: Arc<dyn BlockDevice>) -> Self {
         let mut devs = BTreeMap::new();
         devs.insert(devid, dev);
-        Self { devs }
+        Self {
+            devs,
+            dev_uuids: BTreeMap::new(),
+            fsid: None,
+            warnings: Vec::new(),
+        }
     }
 
     /// Adds (or replaces) member `devid`.
@@ -499,25 +752,160 @@ impl MultiDevice {
         self.devs.insert(devid, dev);
     }
 
+    /// Adds (or replaces) member `devid` along with its `dev_item.uuid`.
+    pub fn attach_with_uuid(&mut self, devid: u64, uuid: [u8; 16], dev: Arc<dyn BlockDevice>) {
+        self.devs.insert(devid, dev);
+        if uuid != [0; 16] {
+            self.dev_uuids.insert(devid, uuid);
+        }
+    }
+
+    /// Number of attached member devices.
+    pub fn len(&self) -> usize {
+        self.devs.len()
+    }
+
+    /// `true` when no member devices are attached.
+    pub fn is_empty(&self) -> bool {
+        self.devs.is_empty()
+    }
+
     /// Ids of the available members.
     pub fn devids(&self) -> BTreeSet<u64> {
         self.devs.keys().copied().collect()
     }
 
-    fn get(&self, devid: u64) -> Option<&Arc<dyn BlockDevice>> {
+    /// Primary filesystem UUID discovered by [`MultiDevice::open`], if any.
+    pub fn fsid(&self) -> Option<[u8; 16]> {
+        self.fsid
+    }
+
+    /// Recorded `dev_item.uuid` for member `devid`, if known.
+    pub fn dev_uuid(&self, devid: u64) -> Option<[u8; 16]> {
+        self.dev_uuids.get(&devid).copied()
+    }
+
+    /// Warnings collected while probing member superblocks in [`MultiDevice::open`].
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Looks up the attached device for `devid` (falling back to wildcard `0` when only a
+    /// single unknown-devid device is attached).
+    pub fn device(&self, devid: u64) -> Option<&Arc<dyn BlockDevice>> {
         self.devs
             .get(&devid)
             .or_else(|| self.devs.get(&0).filter(|_| self.devs.len() == 1))
     }
 
+    /// Iterates over every attached `(devid, device)` pair in ascending `devid` order.
+    pub fn devices_iter(&self) -> impl Iterator<Item = (u64, &Arc<dyn BlockDevice>)> {
+        self.devs.iter().map(|(&id, d)| (id, d))
+    }
+
+    /// Cross-checks `dev_item.uuid` of attached members against stripe `dev_uuid` values
+    /// in `map`, returning human-readable warnings for any mismatches.
+    pub fn verify_chunk_uuids(&self, map: &ChunkMap) -> Vec<String> {
+        let mut seen: BTreeSet<(u64, [u8; 16])> = BTreeSet::new();
+        let mut out = Vec::new();
+        for c in map.chunks() {
+            for s in &c.stripes {
+                if s.dev_uuid == [0; 16] {
+                    continue;
+                }
+                if let Some(&actual) = self.dev_uuids.get(&s.devid) {
+                    if actual != [0; 16]
+                        && actual != s.dev_uuid
+                        && seen.insert((s.devid, s.dev_uuid))
+                    {
+                        out.push(format!(
+                            "member devid {}: superblock dev_uuid {} does not match chunk stripe dev_uuid {}",
+                            s.devid,
+                            format_uuid(&actual),
+                            format_uuid(&s.dev_uuid)
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `true` when every byte of `[logical, logical + len)` is readable from the
+    /// currently attached devices (counting mirrors and RAID5/RAID6 parity rebuilds).
+    pub fn can_read_range(&self, map: &ChunkMap, logical: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = logical.checked_add(len) else {
+            return false;
+        };
+        let mut pos = logical;
+        let mut steps = 0usize;
+        while pos < end {
+            if steps >= MAX_RANGE_STEPS {
+                return false;
+            }
+            steps += 1;
+            let copies = map.map_all_devices(pos);
+            if copies.is_empty() {
+                return false;
+            }
+            let step = copies
+                .iter()
+                .map(|c| c.len)
+                .min()
+                .unwrap_or(0)
+                .min(end - pos)
+                .max(1);
+            let direct = copies.iter().any(|c| self.device(c.devid).is_some());
+            if !direct {
+                let Some(row) = map.parity_row(pos) else {
+                    return false;
+                };
+                let max_missing = if row.parity_q.is_some() { 2 } else { 1 };
+                let mut missing = 0usize;
+                for d in &row.data_stripes {
+                    if self.device(d.devid).is_none() {
+                        missing += 1;
+                    }
+                }
+                if self.device(row.parity.devid).is_none() {
+                    missing += 1;
+                }
+                if let Some(q) = row.parity_q {
+                    if self.device(q.devid).is_none() {
+                        missing += 1;
+                    }
+                }
+                if missing > max_missing {
+                    return false;
+                }
+            }
+            pos = pos.saturating_add(step);
+        }
+        true
+    }
+
     /// Reads `buf.len()` bytes at logical address `logical`, trying every copy
-    /// (DUP / RAID1 / RAID10 mirrors) and rebuilding a missing or unreadable RAID5 /
-    /// RAID6 stripe from P parity. Fails when some part has no readable copy.
+    /// (DUP / RAID1 / RAID1C3 / RAID1C4 / RAID10 mirrors) and rebuilding missing or
+    /// unreadable RAID5 (1-disk) or RAID6 (1- or 2-disk) stripes from P/Q parity.
+    /// Fails when some part has no readable copy or parity reconstruction.
     pub fn read_logical(
         &self,
         map: &ChunkMap,
         logical: u64,
         buf: &mut [u8],
+    ) -> Result<(), BibFsError> {
+        self.read_logical_with_copy_pref(map, logical, buf, 0)
+    }
+
+    fn read_logical_with_copy_pref(
+        &self,
+        map: &ChunkMap,
+        logical: u64,
+        buf: &mut [u8],
+        start_copy: usize,
     ) -> Result<(), BibFsError> {
         if buf.len() > MAX_LOGICAL_READ {
             return Err(BibFsError::LimitExceeded(format!(
@@ -549,8 +937,13 @@ impl MultiDevice {
             };
             let mut last: Option<BibFsError> = None;
             let mut ok = false;
-            for c in &copies {
-                match self.get(c.devid) {
+            let n_copies = copies.len();
+            for offset in 0..n_copies {
+                let idx = (start_copy + offset) % n_copies;
+                let Some(c) = copies.get(idx) else {
+                    continue;
+                };
+                match self.device(c.devid) {
                     Some(dev) => match dev.read_exact_at(c.phys, dst) {
                         Ok(()) => {
                             ok = true;
@@ -582,9 +975,99 @@ impl MultiDevice {
         Ok(())
     }
 
-    /// Rebuilds `dst` (the bytes at `pos`, within one stripe unit) as P parity XOR the
-    /// other data stripes of its row. `Ok(false)` when the chunk has no parity or a
-    /// needed stripe is unavailable.
+    /// Reads `buf.len()` bytes at logical address `logical` and verifies the result
+    /// with `validate`, automatically failing over across mirror copies (DUP / RAID1 /
+    /// RAID1C3 / RAID1C4 / RAID10) and RAID5 / RAID6 P+Q parity reconstructions when a
+    /// disk is missing, returns an I/O error, or returns corrupt bytes.
+    pub fn read_logical_verified(
+        &self,
+        map: &ChunkMap,
+        logical: u64,
+        buf: &mut [u8],
+        validate: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<(), BibFsError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if buf.len() > MAX_LOGICAL_READ {
+            return Err(BibFsError::LimitExceeded(format!(
+                "logical read of {} bytes",
+                buf.len()
+            )));
+        }
+        let copies = map.map_all_devices(logical);
+        if copies.is_empty() {
+            return Err(BibFsError::Corrupt(format!(
+                "logical address {logical} is not mapped by any chunk"
+            )));
+        }
+        let fits_single_stripe = copies.iter().all(|c| c.len >= buf.len() as u64);
+        if fits_single_stripe {
+            let mut last: Option<BibFsError> = None;
+            let mut had_bad_validation = false;
+            for c in &copies {
+                match self.device(c.devid) {
+                    Some(dev) => match dev.read_exact_at(c.phys, buf) {
+                        Ok(()) => {
+                            if validate(buf) {
+                                return Ok(());
+                            }
+                            had_bad_validation = true;
+                            last = Some(BibFsError::Corrupt(format!(
+                                "logical {logical} failed verification on member device {}",
+                                c.devid
+                            )));
+                        }
+                        Err(e) => last = Some(e.into()),
+                    },
+                    None => {
+                        if !had_bad_validation {
+                            last = Some(BibFsError::NotFound(format!(
+                                "logical {logical} lives on member device {} which is not attached",
+                                c.devid
+                            )));
+                        }
+                    }
+                }
+            }
+            if let Some(row) = map.parity_row(logical) {
+                if self.rebuild_from_parity_verified(&row, buf, Some(validate))? {
+                    return Ok(());
+                }
+            }
+            return Err(last.unwrap_or_else(|| {
+                BibFsError::Corrupt(format!("logical {logical} failed verification"))
+            }));
+        }
+
+        // Range spans multiple stripes: try default copy order, then alternate mirror copies.
+        let mut last_err: Option<BibFsError> = None;
+        let max_copies = copies.len().clamp(1, 4);
+        for copy_pref in 0..max_copies {
+            match self.read_logical_with_copy_pref(map, logical, buf, copy_pref) {
+                Ok(()) => {
+                    if validate(buf) {
+                        return Ok(());
+                    }
+                    last_err = Some(BibFsError::Corrupt(format!(
+                        "logical {logical} ({} bytes) failed verification",
+                        buf.len()
+                    )));
+                }
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            BibFsError::Corrupt(format!("logical {logical} failed verification"))
+        }))
+    }
+
+    /// Rebuilds `dst` (the bytes at `pos`, within one stripe unit) using RAID5 P parity
+    /// or RAID6 P/Q GF(2^8) Reed-Solomon parity.
     fn rebuild_from_parity(
         &self,
         map: &ChunkMap,
@@ -594,28 +1077,167 @@ impl MultiDevice {
         let Some(row) = map.parity_row(pos) else {
             return Ok(false);
         };
-        if (dst.len() as u64) > row.parity.len {
+        self.rebuild_from_parity_verified(&row, dst, None)
+    }
+
+    /// Rebuilds `dst` for `row` using RAID5 P parity or RAID6 P/Q Reed-Solomon parity,
+    /// checking reconstructed candidates against `validate` when provided.
+    ///
+    /// Handles:
+    /// * RAID5: 1 missing / unreadable / corrupt data stripe via P XOR.
+    /// * RAID6:
+    ///   * 1 data stripe missing (or `D + Q` missing) via P XOR;
+    ///   * `D + P` missing (or P corrupt) via Q GF(2^8) inverse;
+    ///   * `D_a + D_b` missing (or 2 corrupt data stripes with validator) via P + Q.
+    pub(crate) fn rebuild_from_parity_verified(
+        &self,
+        row: &ParityRow,
+        dst: &mut [u8],
+        validate: Option<BlockValidator<'_>>,
+    ) -> Result<bool, BibFsError> {
+        let len = dst.len();
+        if (len as u64) > row.parity.len {
             return Ok(false);
         }
-        let Some(pdev) = self.get(row.parity.devid) else {
+        let m = row.data_stripes.len();
+        if m == 0 || row.target_index >= m {
+            return Ok(false);
+        }
+        let is_raid6 = row.parity_q.is_some();
+        if is_raid6 && m > raid6::MAX_DATA_STRIPES {
+            return Ok(false);
+        }
+        let check = |cand: &[u8]| validate.is_none_or(|v| v(cand));
+
+        // Read every OTHER data stripe of the row (i != target_index).
+        let mut data_bufs: Vec<Option<Vec<u8>>> = vec![None; m];
+        let mut other_failed: Vec<usize> = Vec::new();
+        for (i, stripe) in row.data_stripes.iter().enumerate() {
+            if i == row.target_index {
+                continue;
+            }
+            let mut b = vec![0u8; len];
+            let ok = self
+                .device(stripe.devid)
+                .is_some_and(|dev| dev.read_exact_at(stripe.phys, &mut b).is_ok());
+            if ok {
+                if let Some(slot) = data_bufs.get_mut(i) {
+                    *slot = Some(b);
+                }
+            } else {
+                other_failed.push(i);
+                if (!is_raid6 && !other_failed.is_empty()) || other_failed.len() >= 2 {
+                    return Ok(false);
+                }
+            }
+        }
+
+        // Read P parity.
+        let mut p_buf = vec![0u8; len];
+        let p_ok = self
+            .device(row.parity.devid)
+            .is_some_and(|dev| dev.read_exact_at(row.parity.phys, &mut p_buf).is_ok());
+
+        // Case 1: 0 other data stripes failed and P is readable -> rebuild via P XOR.
+        // Covers single data failure (RAID5 & RAID6) and D + Q failure (RAID6).
+        if other_failed.is_empty() && p_ok {
+            let mut cand = vec![0u8; len];
+            let refs: Vec<&[u8]> = data_bufs.iter().filter_map(|o| o.as_deref()).collect();
+            if raid6::recover_from_p(&refs, &p_buf, &mut cand) && check(&cand) {
+                dst.copy_from_slice(&cand);
+                return Ok(true);
+            }
+        }
+
+        // RAID5 has no Q parity.
+        let Some(q_stripe) = row.parity_q else {
             return Ok(false);
         };
-        if pdev.read_exact_at(row.parity.phys, dst).is_err() {
+
+        // Read Q parity.
+        let mut q_buf = vec![0u8; len];
+        let q_ok = self
+            .device(q_stripe.devid)
+            .is_some_and(|dev| dev.read_exact_at(q_stripe.phys, &mut q_buf).is_ok());
+        if !q_ok {
             return Ok(false);
         }
-        let mut tmp = vec![0u8; dst.len()];
-        for d in &row.other_data {
-            let Some(dev) = self.get(d.devid) else {
+
+        // Case 2: 0 other data stripes failed, P unavailable or corrupt, Q readable ->
+        // rebuild via Q (covers D + P failure and silent P corruption).
+        if other_failed.is_empty() {
+            let mut cand = vec![0u8; len];
+            let refs: Vec<Option<&[u8]>> = data_bufs.iter().map(|o| o.as_deref()).collect();
+            if raid6::recover_from_q(&refs, row.target_index, &q_buf, &mut cand) && check(&cand) {
+                dst.copy_from_slice(&cand);
+                return Ok(true);
+            }
+            // Silent dual-data corruption with validator: both target and another data
+            // stripe returned corrupt bytes while P and Q are intact.
+            if validate.is_some() && p_ok {
+                let mut out_a = vec![0u8; len];
+                let mut out_b = vec![0u8; len];
+                for u in 0..m {
+                    if u == row.target_index {
+                        continue;
+                    }
+                    let (fail_a, fail_b) = if row.target_index < u {
+                        (row.target_index, u)
+                    } else {
+                        (u, row.target_index)
+                    };
+                    let mut refs_2: Vec<Option<&[u8]>> =
+                        data_bufs.iter().map(|o| o.as_deref()).collect();
+                    if let Some(slot) = refs_2.get_mut(u) {
+                        *slot = None;
+                    }
+                    if raid6::recover_two_data(
+                        &refs_2, fail_a, fail_b, &p_buf, &q_buf, &mut out_a, &mut out_b,
+                    ) {
+                        let target_cand = if row.target_index == fail_a {
+                            &out_a
+                        } else {
+                            &out_b
+                        };
+                        if check(target_cand) {
+                            dst.copy_from_slice(target_cand);
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            return Ok(false);
+        }
+
+        // Case 3: Exactly 1 other data stripe failed (total 2 data stripes missing:
+        // D_a + D_b), and both P and Q are readable -> GF(2^8) 2-data recovery.
+        if other_failed.len() == 1 && p_ok {
+            let Some(&u) = other_failed.first() else {
                 return Ok(false);
             };
-            if dev.read_exact_at(d.phys, &mut tmp).is_err() {
-                return Ok(false);
-            }
-            for (a, b) in dst.iter_mut().zip(&tmp) {
-                *a ^= *b;
+            let (fail_a, fail_b) = if row.target_index < u {
+                (row.target_index, u)
+            } else {
+                (u, row.target_index)
+            };
+            let refs: Vec<Option<&[u8]>> = data_bufs.iter().map(|o| o.as_deref()).collect();
+            let mut out_a = vec![0u8; len];
+            let mut out_b = vec![0u8; len];
+            if raid6::recover_two_data(
+                &refs, fail_a, fail_b, &p_buf, &q_buf, &mut out_a, &mut out_b,
+            ) {
+                let target_cand = if row.target_index == fail_a {
+                    &out_a
+                } else {
+                    &out_b
+                };
+                if check(target_cand) {
+                    dst.copy_from_slice(target_cand);
+                    return Ok(true);
+                }
             }
         }
-        Ok(true)
+        Ok(false)
     }
 }
 

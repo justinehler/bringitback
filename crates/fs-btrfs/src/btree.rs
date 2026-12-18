@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use bib_fs::{BibFsError, BlockDevice};
 
 use crate::checksum::{verify_block, CsumType, Verify};
-use crate::chunk::ChunkMap;
+use crate::chunk::{ChunkMap, MultiDevice};
 use crate::structs::corrupt;
 use crate::structs::{Header, Key, HEADER_SIZE, ITEM_SIZE, KEY_PTR_SIZE, MAX_LEVEL};
 use bib_io::bytes::{try_le32 as u32_at, try_le64 as u64_at};
@@ -182,11 +182,14 @@ impl WalkStats {
     }
 }
 
-/// Reads tree blocks through the chunk map.
+/// Reads tree blocks through the chunk map (single-device or across a [`MultiDevice`]
+/// pool with mirror failover and RAID5 / RAID6 parity reconstruction).
 #[derive(Clone, Copy)]
 pub struct TreeReader<'a> {
-    /// The device.
+    /// The primary device.
     pub dev: &'a dyn BlockDevice,
+    /// Optional multi-device pool (when `Some`, reads across all attached members).
+    devices: Option<&'a MultiDevice>,
     /// Logical → physical map.
     pub map: &'a ChunkMap,
     /// Block validation rules.
@@ -197,26 +200,48 @@ impl std::fmt::Debug for TreeReader<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TreeReader")
             .field("chunks", &self.map.len())
+            .field("multi_device", &self.devices.is_some())
             .field("check", &self.check)
             .finish()
     }
 }
 
 impl<'a> TreeReader<'a> {
-    /// A reader.
+    /// A single-device reader.
     pub fn new(dev: &'a dyn BlockDevice, map: &'a ChunkMap, check: NodeCheck) -> Self {
-        Self { dev, map, check }
+        Self {
+            dev,
+            devices: None,
+            map,
+            check,
+        }
     }
 
-    /// Validates a block image read for `logical` (see [`read_node`](Self::read_node)).
-    fn accept(
+    /// A multi-device reader that resolves mirrors and RAID5 / RAID6 parity across
+    /// every member device attached in `devices`.
+    pub fn new_multi(
+        dev: &'a dyn BlockDevice,
+        devices: &'a MultiDevice,
+        map: &'a ChunkMap,
+        check: NodeCheck,
+    ) -> Self {
+        Self {
+            dev,
+            devices: Some(devices),
+            map,
+            check,
+        }
+    }
+
+    /// Validates a raw block slice for `logical` without taking ownership.
+    fn accept_slice(
         &self,
-        data: Vec<u8>,
+        data: &[u8],
         logical: u64,
         level: Option<u8>,
         generation: Option<u64>,
-    ) -> Result<Node, String> {
-        let header = self.check.validate(&data)?;
+    ) -> Result<Header, String> {
+        let header = self.check.validate(data)?;
         if header.bytenr != logical {
             return Err(format!(
                 "tree block at {logical} claims address {} (stale)",
@@ -235,23 +260,43 @@ impl<'a> TreeReader<'a> {
                 header.generation
             ));
         }
+        Ok(header)
+    }
+
+    /// Validates a block image read for `logical` (see [`read_node`](Self::read_node)).
+    fn accept(
+        &self,
+        data: Vec<u8>,
+        logical: u64,
+        level: Option<u8>,
+        generation: Option<u64>,
+    ) -> Result<Node, String> {
+        let header = self.accept_slice(&data, logical, level, generation)?;
         Ok(Node::new(header, data))
     }
 
-    /// The device offset of the first copy of the block at `logical` (where a walk
-    /// reads it), when the whole block lies in one stripe.
-    fn first_copy(&self, logical: u64, nodesize: u64) -> Option<u64> {
-        self.map
-            .map_all(logical)
-            .into_iter()
-            .find(|c| c.len >= nodesize)
-            .map(|c| c.phys)
+    /// The `(devid, offset)` of the first readable copy of the block at `logical` (where
+    /// a walk reads it), when the whole block lies in one stripe.
+    fn first_copy(&self, logical: u64, nodesize: u64) -> Option<(u64, u64)> {
+        if let Some(devices) = self.devices {
+            self.map
+                .map_all_devices(logical)
+                .into_iter()
+                .find(|c| c.len >= nodesize && devices.device(c.devid).is_some())
+                .map(|c| (c.devid, c.phys))
+        } else {
+            self.map
+                .map_all(logical)
+                .into_iter()
+                .find(|c| c.len >= nodesize)
+                .map(|c| (0, c.phys))
+        }
     }
 
     /// Reads and validates the block at `logical`, one mirror at a time: copy 0 first,
-    /// the next copy only when a copy cannot be read or fails validation (a DUP or
-    /// RAID1 block costs one read, not one per copy). Copies before `from` are
-    /// skipped (already tried by the caller).
+    /// the next copy (or RAID5/RAID6 parity reconstruction) only when a copy cannot be
+    /// read or fails validation (a DUP or RAID1 block costs one read, not one per copy).
+    /// Copies before `from` are skipped (already tried by the caller).
     fn read_node_from(
         &self,
         logical: u64,
@@ -262,6 +307,60 @@ impl<'a> TreeReader<'a> {
         let nodesize = u64::from(self.check.nodesize);
         let mut last = format!("tree block {logical} unreadable");
         let mut whole = false;
+
+        if let Some(devices) = self.devices {
+            let all_copies = self.map.map_all_devices(logical);
+            let attached_copies: Vec<_> = all_copies
+                .iter()
+                .copied()
+                .filter(|c| c.len >= nodesize && devices.device(c.devid).is_some())
+                .collect();
+            whole |= all_copies.iter().any(|c| c.len >= nodesize);
+            for copy in attached_copies.into_iter().skip(from) {
+                let Some(dev) = devices.device(copy.devid) else {
+                    continue;
+                };
+                let mut buf = vec![0u8; nodesize as usize];
+                if let Err(e) = dev.read_exact_at(copy.phys, &mut buf) {
+                    last = format!("read of tree block {logical} on devid {}: {e}", copy.devid);
+                    continue;
+                }
+                match self.accept(buf, logical, level, generation) {
+                    Ok(n) => return Ok(n),
+                    Err(e) => last = e,
+                }
+            }
+            // Mirror copies exhausted (missing disk, I/O error, or corrupt copy):
+            // attempt RAID5/RAID6 parity reconstruction with full block validation.
+            if let Some(row) = self.map.parity_row(logical) {
+                if row.parity.len >= nodesize {
+                    let mut buf = vec![0u8; nodesize as usize];
+                    let valid =
+                        |cand: &[u8]| self.accept_slice(cand, logical, level, generation).is_ok();
+                    if devices.rebuild_from_parity_verified(&row, &mut buf, Some(&valid))? {
+                        match self.accept(buf, logical, level, generation) {
+                            Ok(n) => return Ok(n),
+                            Err(e) => last = e,
+                        }
+                    }
+                }
+            }
+            if !whole && from == 0 {
+                // Block straddles a stripe boundary (or is unmapped): stitch across pool.
+                let mut buf = vec![0u8; nodesize as usize];
+                let valid =
+                    |cand: &[u8]| self.accept_slice(cand, logical, level, generation).is_ok();
+                match devices.read_logical_verified(self.map, logical, &mut buf, &valid) {
+                    Ok(()) => match self.accept(buf, logical, level, generation) {
+                        Ok(n) => return Ok(n),
+                        Err(e) => last = e,
+                    },
+                    Err(e) => last = format!("read of tree block {logical}: {e}"),
+                }
+            }
+            return Err(corrupt(last));
+        }
+
         let copies: Vec<_> = self
             .map
             .map_all(logical)
@@ -314,17 +413,53 @@ impl<'a> TreeReader<'a> {
         self.read_node_from(logical, level, generation, 0)
     }
 
+    /// Descends `root` to the leaf whose key range can contain `target` (the rightmost
+    /// branch with first key `<= target`). Bounded by [`MAX_LEVEL`] and cycle-safe.
+    pub fn lookup_leaf_floor(
+        &self,
+        root: RootPtr,
+        target: Key,
+    ) -> Result<Option<Node>, BibFsError> {
+        let mut cur_bytenr = root.bytenr;
+        let mut cur_level = Some(root.level);
+        let mut cur_gen = root.generation;
+        let mut seen = HashSet::new();
+        for _ in 0..=usize::from(MAX_LEVEL) {
+            if !seen.insert(cur_bytenr) {
+                return Ok(None);
+            }
+            let node = self.read_node(cur_bytenr, cur_level, cur_gen)?;
+            if node.header.level == 0 {
+                return Ok(Some(node));
+            }
+            let ptrs = node.key_ptrs();
+            if ptrs.is_empty() {
+                return Ok(None);
+            }
+            let idx = ptrs
+                .partition_point(|kp| kp.key <= target)
+                .saturating_sub(1);
+            let Some(kp) = ptrs.get(idx) else {
+                return Ok(None);
+            };
+            cur_bytenr = kp.blockptr;
+            cur_level = Some(node.header.level - 1);
+            cur_gen = Some(kp.generation);
+        }
+        Ok(None)
+    }
+
     /// Reads a window of blocks `(logical, level, generation)`: first copies sorted by
-    /// device offset, physically contiguous ones in one read; a block whose first
-    /// copy fails validation falls back to [`read_node`](Self::read_node) (its other
-    /// mirrors). Results are in the order of `want`.
+    /// `(devid, offset)`, physically contiguous ones on the same device in one read; a
+    /// block whose first copy fails validation falls back to [`read_node_from`] (other
+    /// mirrors or RAID5/RAID6 parity). Results are in the order of `want`.
     fn read_window(&self, want: &[(u64, u8, u64)]) -> Vec<Result<Node, BibFsError>> {
         let nodesize = u64::from(self.check.nodesize);
         let mut out: Vec<Option<Result<Node, BibFsError>>> = want.iter().map(|_| None).collect();
-        let mut placed: Vec<(u64, usize)> = Vec::new();
+        let mut placed: Vec<(u64, u64, usize)> = Vec::new();
         for (i, &(logical, _, _)) in want.iter().enumerate() {
             match self.first_copy(logical, nodesize) {
-                Some(p) => placed.push((p, i)),
+                Some((devid, p)) => placed.push((devid, p, i)),
                 None => {
                     if let Some(slot) = out.get_mut(i) {
                         let &(l, lv, g) = want.get(i).unwrap_or(&(logical, 0, 0));
@@ -335,10 +470,13 @@ impl<'a> TreeReader<'a> {
         }
         placed.sort_unstable();
         let mut k = 0usize;
-        while let Some(&(first, _)) = placed.get(k) {
+        while let Some(&(devid, first, _)) = placed.get(k) {
             let mut j = k + 1;
-            while let (Some(&(prev, _)), Some(&(next, _))) = (placed.get(j - 1), placed.get(j)) {
-                if prev.checked_add(nodesize) != Some(next)
+            while let (Some(&(prev_dev, prev, _)), Some(&(next_dev, next, _))) =
+                (placed.get(j - 1), placed.get(j))
+            {
+                if prev_dev != next_dev
+                    || prev.checked_add(nodesize) != Some(next)
                     || next.saturating_sub(first).saturating_add(nodesize) > MAX_RUN_BYTES
                 {
                     break;
@@ -348,8 +486,13 @@ impl<'a> TreeReader<'a> {
             let run = placed.get(k..j).unwrap_or_default();
             let len = (run.len() as u64).saturating_mul(nodesize);
             let mut buf = vec![0u8; usize::try_from(len).unwrap_or(0)];
-            let read_ok = run.len() > 1 && self.dev.read_exact_at(first, &mut buf).is_ok();
-            for (n, &(_, i)) in run.iter().enumerate() {
+            let run_dev: Option<&dyn BlockDevice> = match self.devices {
+                Some(devs) => devs.device(devid).map(|d| d.as_ref()),
+                None => Some(self.dev),
+            };
+            let read_ok =
+                run.len() > 1 && run_dev.is_some_and(|d| d.read_exact_at(first, &mut buf).is_ok());
+            for (n, &(_, _, i)) in run.iter().enumerate() {
                 let Some(&(logical, level, gen)) = want.get(i) else {
                     continue;
                 };
@@ -361,7 +504,7 @@ impl<'a> TreeReader<'a> {
                         .to_vec();
                     match self.accept(image, logical, Some(level), Some(gen)) {
                         Ok(node) => Ok(node),
-                        // Copy 0 is stale or damaged: try the other mirrors.
+                        // Copy 0 is stale or damaged: try the other mirrors or parity.
                         Err(_) => self.read_node_from(logical, Some(level), Some(gen), 1),
                     }
                 } else {

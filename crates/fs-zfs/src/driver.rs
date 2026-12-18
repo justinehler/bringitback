@@ -108,6 +108,24 @@ impl ZfsDriver {
     pub fn new() -> Self {
         Self
     }
+
+    fn open_pool(&self, pool: Pool) -> Result<Box<dyn MountedFs>, BibFsError> {
+        let name = pool.name().unwrap_or_else(|| "pool".into());
+        let mos = dsl::load(
+            &pool,
+            &pool.active.rootbp,
+            &sanitize_name(name.as_bytes(), "pool"),
+        )?;
+        let mut m = ZfsMounted {
+            pool,
+            name,
+            mos,
+            info: ProbeResult::default(),
+            alloc: OnceLock::new(),
+        };
+        m.info = m.build_info();
+        Ok(Box::new(m))
+    }
 }
 
 const KINDS: &[FilesystemKind] = &[FilesystemKind::Zfs];
@@ -149,6 +167,7 @@ impl FilesystemDriver for ZfsDriver {
         let feats = cfg.map(features).unwrap_or_default();
         let encrypted = feats.iter().any(|f| f == "com.datto:encryption");
         let ashift = cfg.and_then(vdev_ashift).unwrap_or(9);
+        let layout = cfg.map(crate::vdev::VdevLayout::from_config);
         Some(ProbeResult {
             kind: FilesystemKind::Zfs,
             confidence,
@@ -167,27 +186,20 @@ impl FilesystemDriver for ZfsDriver {
                 "version": cfg.and_then(|c| c.u64("version")),
                 "pool_state": cfg.and_then(|c| c.u64("state")),
                 "features_for_read": feats,
+                "vdev": layout.as_ref().map(crate::vdev::VdevLayout::describe),
             }),
         })
     }
 
     fn open(&self, dev: Arc<dyn BlockDevice>) -> Result<Box<dyn MountedFs>, BibFsError> {
-        let pool = Pool::open(dev)?;
-        let name = pool.name().unwrap_or_else(|| "pool".into());
-        let mos = dsl::load(
-            &pool,
-            &pool.active.rootbp,
-            &sanitize_name(name.as_bytes(), "pool"),
-        )?;
-        let mut m = ZfsMounted {
-            pool,
-            name,
-            mos,
-            info: ProbeResult::default(),
-            alloc: OnceLock::new(),
-        };
-        m.info = m.build_info();
-        Ok(Box::new(m))
+        self.open_pool(Pool::open(dev)?)
+    }
+
+    fn open_multi(
+        &self,
+        devs: Vec<Arc<dyn BlockDevice>>,
+    ) -> Result<Box<dyn MountedFs>, BibFsError> {
+        self.open_pool(Pool::open_multi(devs)?)
     }
 }
 
@@ -1214,6 +1226,16 @@ impl ZfsMounted {
             })
             .collect();
         let vdev = p.vdev_tree();
+        let total_bytes = if p.devices().len() > 1 {
+            let usable = p.topology.total_usable_bytes(LABEL_SIZE);
+            if usable > 0 {
+                usable
+            } else {
+                p.dev().len() & !(LABEL_SIZE - 1)
+            }
+        } else {
+            p.dev().len() & !(LABEL_SIZE - 1)
+        };
         ProbeResult {
             kind: FilesystemKind::Zfs,
             confidence: if p.config.as_ref().is_some_and(|c| c.index == 0) {
@@ -1224,7 +1246,7 @@ impl ZfsMounted {
             label: Some(self.name.clone()),
             uuid: p.guid().map(|g| format!("{g:016x}")),
             block_size: 1 << p.ashift(),
-            total_bytes: p.dev().len() & !(LABEL_SIZE - 1),
+            total_bytes,
             encrypted: crypto.is_some(),
             encryption_info: crypto.map(|c| encryption_info(Some(c))),
             details: json!({
@@ -1241,6 +1263,10 @@ impl ZfsMounted {
                 "features_for_read": cfg.map(features).unwrap_or_default(),
                 "vdev_type": vdev.and_then(|v| v.str("type")),
                 "vdev": p.layout.describe(),
+                "topology": p.topology.describe(),
+                "member_devices": p.devices().len(),
+                "degraded": p.topology.is_degraded(),
+                "degraded_members": p.topology.missing_member_count(),
                 "ashift": p.ashift(),
                 "encrypted_datasets": self
                     .mos
@@ -2048,6 +2074,7 @@ impl ZfsMounted {
                 let plain = !bp.is_embedded()
                     && compress::is_uncompressed(bp.compress())
                     && !bp.dva(0).gang
+                    && !self.pool.is_multi_device()
                     && bp.dva(0).vdev == self.pool.layout.top_id
                     && !matches!(self.pool.layout.kind, VdevKind::RaidZ { .. })
                     && !bp.uses_crypt()

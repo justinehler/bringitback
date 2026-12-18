@@ -7,12 +7,12 @@ use std::sync::Arc;
 use bib_fs::{BibFsError, BlockDevice};
 
 use crate::btree::{NodeCheck, RootPtr, TreeReader, WalkStats};
-use crate::checksum::{verify_block, Verify};
-use crate::chunk::{profile_name, ChunkMap, MultiDevice};
+use crate::checksum::{digest_len, verify_block, verify_data_sector, Verify};
+use crate::chunk::{profile_name, ChunkMap, MemberSuperCandidate, MultiDevice};
 use crate::fstree::TreeData;
 use crate::structs::corrupt;
 use crate::structs::{
-    chunk_type, key_type, objectid, parse_dir_items, BackupRoot, Chunk, RootItem, RootRef,
+    chunk_type, key_type, objectid, parse_dir_items, BackupRoot, Chunk, Key, RootItem, RootRef,
     Superblock, SUPER_INFO_SIZE, SUPER_MIRRORS,
 };
 
@@ -260,7 +260,7 @@ impl DeviceReport {
     }
 }
 
-/// An opened Btrfs filesystem (one device).
+/// An opened Btrfs filesystem (single-device or multi-device pool).
 pub struct BtrfsFs {
     dev: Arc<dyn BlockDevice>,
     devices: MultiDevice,
@@ -283,9 +283,13 @@ impl std::fmt::Debug for BtrfsFs {
             .field("generation", &self.sb.generation)
             .field("chunks", &self.map.len())
             .field("trees", &self.roots.items.len())
+            .field("devices", &self.devices.len())
             .finish()
     }
 }
+
+/// Maximum `CSUM_TREE` leaf lookups performed for a single logical read.
+const MAX_CSUM_LOOKUPS: usize = 1024;
 
 impl BtrfsFs {
     /// Opens the filesystem on `dev`.
@@ -312,7 +316,20 @@ impl BtrfsFs {
         let mut first_err = None;
         let mut tried_note: Vec<String> = Vec::new();
         for cand in order {
-            match Self::open_candidate(Arc::clone(&dev), &cands, cand, opts) {
+            let mut devices = MultiDevice::default();
+            if let Some(sb) = cand.sb.as_ref() {
+                devices.attach_with_uuid(sb.dev_item.devid, sb.dev_item.uuid, Arc::clone(&dev));
+            } else {
+                devices = MultiDevice::single(0, Arc::clone(&dev));
+            }
+            match Self::open_candidate_on_pool(
+                Arc::clone(&dev),
+                devices,
+                &cands,
+                cand,
+                opts,
+                Vec::new(),
+            ) {
                 Ok(mut fs) => {
                     if cand.mirror != chosen.mirror {
                         fs.warnings.insert(
@@ -340,17 +357,76 @@ impl BtrfsFs {
         Err(first_err.unwrap_or_else(|| corrupt("no usable Btrfs superblock found")))
     }
 
-    fn open_candidate(
+    /// Opens a multi-device Btrfs filesystem pool spanning `devs`.
+    ///
+    /// Probes all superblock copies (`64 KiB`, `64 MiB`, `256 GiB`) on every member
+    /// device, selects the highest valid generation superblock across the pool, indexes
+    /// all matching members by `dev_item.devid`, and resolves the chunk tree and all
+    /// metadata / data trees across the assembled [`MultiDevice`].
+    pub fn open_multi(
+        devs: Vec<Arc<dyn BlockDevice>>,
+        opts: OpenOptions,
+    ) -> Result<Self, BibFsError> {
+        let probed = MultiDevice::open_probed(devs)?;
+        let pool_warnings = probed.devices.warnings().to_vec();
+        let all_cands: Vec<SuperCandidate> =
+            probed.candidates.iter().map(|m| m.cand.clone()).collect();
+        let first_cand: Option<&MemberSuperCandidate> = probed.candidates.first();
+        let mut first_err = None;
+        let mut tried_note: Vec<String> = Vec::new();
+        for (idx, m) in probed.candidates.iter().enumerate() {
+            match Self::open_candidate_on_pool(
+                Arc::clone(&m.dev),
+                probed.devices.clone(),
+                &all_cands,
+                &m.cand,
+                opts,
+                pool_warnings.clone(),
+            ) {
+                Ok(mut fs) => {
+                    if idx > 0 {
+                        if let Some(first) = first_cand {
+                            fs.warnings.insert(
+                                0,
+                                format!(
+                                    "member {} superblock {} could not be mounted ({}); mounted \
+                                     member {} superblock {} at {:#x}",
+                                    first.dev_index,
+                                    first.cand.mirror,
+                                    tried_note.first().cloned().unwrap_or_default(),
+                                    m.dev_index,
+                                    m.cand.mirror,
+                                    m.cand.offset
+                                ),
+                            );
+                        }
+                    }
+                    return Ok(fs);
+                }
+                Err(e) => {
+                    tried_note.push(e.to_string());
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(first_err.unwrap_or_else(|| corrupt("no usable Btrfs superblock found")))
+    }
+
+    fn open_candidate_on_pool(
         dev: Arc<dyn BlockDevice>,
+        devices: MultiDevice,
         cands: &[SuperCandidate],
         chosen: &SuperCandidate,
         opts: OpenOptions,
+        initial_warnings: Vec<String>,
     ) -> Result<Self, BibFsError> {
         let sb = chosen
             .sb
             .clone()
             .ok_or_else(|| corrupt("no usable Btrfs superblock found"))?;
-        let mut warnings = Vec::new();
+        let mut warnings = initial_warnings;
         if chosen.mirror != 0 {
             warnings.push(format!(
                 "primary superblock is damaged; mounted backup superblock {} at {:#x}",
@@ -396,7 +472,7 @@ impl BtrfsFs {
             );
         let mut chunk_ok = false;
         for (bytenr, level, gen) in chunk_roots {
-            let reader = TreeReader::new(dev.as_ref(), &bootstrap, check);
+            let reader = TreeReader::new_multi(dev.as_ref(), &devices, &bootstrap, check);
             let mut found: Vec<Chunk> = Vec::new();
             let res = reader.walk(
                 RootPtr {
@@ -436,6 +512,7 @@ impl BtrfsFs {
         if !chunk_ok {
             warnings.push("chunk tree unreadable; only system chunks are mapped".into());
         }
+        warnings.extend(devices.verify_chunk_uuids(&map));
         let mut all_backups: Vec<BackupRoot> = cands
             .iter()
             .filter(|c| c.is_good())
@@ -447,7 +524,6 @@ impl BtrfsFs {
             .collect();
         all_backups.sort_by_key(|b| std::cmp::Reverse(b.tree_root_gen));
         all_backups.dedup_by_key(|b| b.tree_root_gen);
-        let devices = MultiDevice::single(devid, Arc::clone(&dev));
         let devices_report = DeviceReport::build(&sb, &map, &devices);
         if let Some(w) = devices_report.warning() {
             warnings.push(w);
@@ -504,9 +580,19 @@ impl BtrfsFs {
         Ok(fs)
     }
 
-    /// The device.
+    /// The primary device (holding the mounted superblock).
     pub fn dev(&self) -> &Arc<dyn BlockDevice> {
         &self.dev
+    }
+
+    /// The assembled member device pool.
+    pub fn devices(&self) -> &MultiDevice {
+        &self.devices
+    }
+
+    /// `true` when a live checksum tree (`CSUM_TREE`) is present.
+    pub fn has_csum_tree(&self) -> bool {
+        self.roots.item(objectid::CSUM_TREE).is_some()
     }
 
     /// The mounted superblock.
@@ -554,9 +640,9 @@ impl BtrfsFs {
         &self.warnings
     }
 
-    /// A tree reader.
+    /// A tree reader spanning all attached member devices.
     pub fn reader(&self) -> TreeReader<'_> {
-        TreeReader::new(self.dev.as_ref(), &self.map, self.check)
+        TreeReader::new_multi(self.dev.as_ref(), &self.devices, &self.map, self.check)
     }
 
     /// Backup roots older than the mounted generation, newest first, one per
@@ -588,7 +674,8 @@ impl BtrfsFs {
             ));
         }
         let devid = sb.dev_item.devid;
-        self.devices.attach(devid, dev);
+        let dev_uuid = sb.dev_item.uuid;
+        self.devices.attach_with_uuid(devid, dev_uuid, dev);
         self.devices_report = DeviceReport::build(&self.sb, &self.map, &self.devices);
         Ok(devid)
     }
@@ -597,6 +684,153 @@ impl BtrfsFs {
     /// devices, with mirror fallback and RAID5 / RAID6 parity reconstruction.
     pub fn read_logical(&self, logical: u64, buf: &mut [u8]) -> Result<(), BibFsError> {
         self.devices.read_logical(&self.map, logical, buf)
+    }
+
+    /// Fetches `EXTENT_CSUM` items from `CSUM_TREE` covering `[start_logical, end_logical)`.
+    fn lookup_csum_spans(&self, start_logical: u64, end_logical: u64) -> BTreeMap<u64, Vec<u8>> {
+        let mut spans = BTreeMap::new();
+        if start_logical >= end_logical
+            || !self.check.verify_csum
+            || !self.sb.csum_type.is_supported()
+        {
+            return spans;
+        }
+        let Some(root) = self.roots.item(objectid::CSUM_TREE) else {
+            return spans;
+        };
+        let csum_len = digest_len(self.sb.csum_type);
+        let sector = u64::from(self.sb.sectorsize.max(512));
+        let root_ptr = RootPtr {
+            bytenr: root.bytenr,
+            level: root.level,
+            generation: Some(root.generation),
+        };
+        let reader = self.reader();
+        let mut cur = start_logical;
+        for _ in 0..MAX_CSUM_LOOKUPS {
+            if cur >= end_logical {
+                break;
+            }
+            let target = Key::new(objectid::EXTENT_CSUM, key_type::EXTENT_CSUM, cur);
+            let Ok(Some(leaf)) = reader.lookup_leaf_floor(root_ptr, target) else {
+                break;
+            };
+            let mut advanced = cur;
+            for (k, data) in leaf.items() {
+                if k.objectid != objectid::EXTENT_CSUM || k.ty != key_type::EXTENT_CSUM {
+                    continue;
+                }
+                let n_sectors = data.len() / csum_len;
+                if n_sectors == 0 {
+                    continue;
+                }
+                let item_end = k
+                    .offset
+                    .saturating_add((n_sectors as u64).saturating_mul(sector));
+                if item_end <= start_logical {
+                    continue;
+                }
+                if k.offset >= end_logical {
+                    break;
+                }
+                let valid_bytes = n_sectors * csum_len;
+                if let Some(slice) = data.get(..valid_bytes) {
+                    spans.entry(k.offset).or_insert_with(|| slice.to_vec());
+                }
+                advanced = advanced.max(item_end);
+            }
+            if advanced <= cur {
+                break;
+            }
+            cur = advanced;
+        }
+        spans
+    }
+
+    /// Reads `buf.len()` bytes at `logical` with `CSUM_TREE`-verified mirror and
+    /// RAID5 / RAID6 parity failover whenever data checksums are available.
+    ///
+    /// When `strict_csum` is `false` (used for deleted files whose freed extents may
+    /// have been partially overwritten), a sector whose copies all fail the live
+    /// checksum falls back to the unverified read instead of failing.
+    pub fn read_logical_checked(
+        &self,
+        logical: u64,
+        buf: &mut [u8],
+        strict_csum: bool,
+    ) -> Result<(), BibFsError> {
+        if buf.is_empty()
+            || !self.check.verify_csum
+            || !self.sb.csum_type.is_supported()
+            || self.roots.item(objectid::CSUM_TREE).is_none()
+        {
+            return self.devices.read_logical(&self.map, logical, buf);
+        }
+        let sector = u64::from(self.sb.sectorsize.max(512));
+        let Some(end) = logical.checked_add(buf.len() as u64) else {
+            return Err(corrupt("logical address overflows"));
+        };
+        let aligned_start = (logical / sector) * sector;
+        let aligned_end = end.div_ceil(sector).saturating_mul(sector);
+        let spans = self.lookup_csum_spans(aligned_start, aligned_end);
+        if spans.is_empty() {
+            return self.devices.read_logical(&self.map, logical, buf);
+        }
+        let csum_type = self.sb.csum_type;
+        let csum_len = digest_len(csum_type);
+        let mut sec_buf = vec![0u8; usize::try_from(sector).unwrap_or(4096)];
+        let mut sec_pos = aligned_start;
+        while sec_pos < aligned_end {
+            let overlap_start = sec_pos.max(logical);
+            let overlap_end = sec_pos.saturating_add(sector).min(end);
+            let dst_off = usize::try_from(overlap_start - logical).unwrap_or(usize::MAX);
+            let copy_len = usize::try_from(overlap_end - overlap_start).unwrap_or(0);
+            let src_off = usize::try_from(overlap_start - sec_pos).unwrap_or(0);
+            let expected: Option<&[u8]> =
+                spans
+                    .range(..=sec_pos)
+                    .next_back()
+                    .and_then(|(&item_start, data)| {
+                        let delta = sec_pos.checked_sub(item_start)?;
+                        if delta % sector != 0 {
+                            return None;
+                        }
+                        let idx = usize::try_from(delta / sector).ok()?;
+                        let at = idx.checked_mul(csum_len)?;
+                        data.get(at..at.checked_add(csum_len)?)
+                    });
+            match expected {
+                Some(exp) => {
+                    let res = self.devices.read_logical_verified(
+                        &self.map,
+                        sec_pos,
+                        &mut sec_buf,
+                        &|cand| verify_data_sector(csum_type, cand, exp) == Verify::Ok,
+                    );
+                    match res {
+                        Ok(()) => {}
+                        Err(BibFsError::Corrupt(_)) if !strict_csum => {
+                            self.devices
+                                .read_logical(&self.map, sec_pos, &mut sec_buf)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    if let (Some(dst), Some(src)) = (
+                        buf.get_mut(dst_off..dst_off.saturating_add(copy_len)),
+                        sec_buf.get(src_off..src_off.saturating_add(copy_len)),
+                    ) {
+                        dst.copy_from_slice(src);
+                    }
+                }
+                None => {
+                    if let Some(dst) = buf.get_mut(dst_off..dst_off.saturating_add(copy_len)) {
+                        self.devices.read_logical(&self.map, overlap_start, dst)?;
+                    }
+                }
+            }
+            sec_pos = sec_pos.saturating_add(sector);
+        }
+        Ok(())
     }
 
     /// Reads a root tree.

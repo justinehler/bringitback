@@ -23,13 +23,14 @@
 //! - [`driver`]: the [`bib_fs`] driver ([`ZfsDriver`]) with `txg` uberblock
 //!   time-travel, snapshot diffs and orphan / dnode sweeps.
 //!
-//! - [`vdev`]: vdev geometry from the label (`disk`, `mirror`, `raidz1-3` column maps,
-//!   multi-vdev pools) with actionable diagnostics when other member disks are needed.
+//! - [`vdev`]: vdev geometry and multi-device pool topology (`disk`, `mirror`, `raidz1-3`
+//!   column maps, GF(2^8) Reed-Solomon parity reconstruction, mirror failover, and
+//!   multi-vdev pools) with actionable diagnostics when member disks are missing.
 //!
-//! A single disk, any side of a mirror, and the blocks a lone RAID-Z member holds whole
-//! (all data columns on it, or single-column blocks whose parity is a copy) are read;
-//! blocks on other top-level vdevs or striped across missing members are reported with
-//! the member disks to attach.
+//! Supports both single-disk ([`Pool::open`]) and multi-device ([`Pool::open_multi`],
+//! [`bib_fs::FilesystemDriver::open_multi`]) pools: multi-vdev striped pools, mirrors
+//! with automatic failover and silent bitrot healing, and RAID-Z1/Z2/Z3 with degraded
+//! parity reconstruction and combinatorial bitrot healing.
 
 #![forbid(unsafe_code)]
 #![deny(

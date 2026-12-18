@@ -75,6 +75,8 @@ pub mod objectid {
     pub const CSUM_TREE: u64 = 7;
     /// Orphan items (deleted subvolumes pending cleanup).
     pub const ORPHAN: u64 = (-5i64) as u64;
+    /// Extent checksum items (`BTRFS_EXTENT_CSUM_OBJECTID`).
+    pub const EXTENT_CSUM: u64 = (-10i64) as u64;
     /// First objectid for user inodes and subvolumes.
     pub const FIRST_FREE: u64 = 256;
     /// Last objectid usable for subvolumes.

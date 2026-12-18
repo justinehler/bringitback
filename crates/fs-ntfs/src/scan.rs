@@ -11,14 +11,20 @@ use bib_fs::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::attr::{FileName, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
+use crate::attr::{
+    cloud_provider_name, is_cloud_only_stub, FileName, IO_REPARSE_TAG_MOUNT_POINT,
+    IO_REPARSE_TAG_SYMLINK,
+};
 use crate::catalog::{merge_file, sequence_matches, FileInfo, RecordLoc, Stream};
 use crate::driver::{
     rec, NtfsMounted, JOURNAL_HISTORY_ID, KEY_MASK, MAX_STREAM_ENTRIES, STREAM_SHIFT, SWEEP_FLAG,
+    VSS_HISTORY_PREFIX,
 };
+use crate::logfile::LogFileAnalysis;
 use crate::record::{flags, ref_record, ref_sequence, MftRecord, ParseOptions, FILE_MAGIC};
 use crate::usn::Journal;
 use crate::util::{filetime_ms, sanitize_name, Result};
+use crate::wof::WOF_STREAM_NAME;
 
 /// Records read per MFT chunk.
 const MFT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -56,6 +62,13 @@ pub(crate) fn scan(
     let journal_view = match opts.history_id.as_deref() {
         None => false,
         Some(JOURNAL_HISTORY_ID) => true,
+        Some(h) if h.starts_with(VSS_HISTORY_PREFIX) => {
+            let idx_str = h.strip_prefix(VSS_HISTORY_PREFIX).unwrap_or("");
+            let snap_idx: usize = idx_str
+                .parse()
+                .map_err(|_| BibFsError::NotFound(format!("history point {h:?}")))?;
+            return scan_vss_snapshot(fs, snap_idx, opts, emit);
+        }
         Some(h) => return Err(BibFsError::NotFound(format!("history point {h:?}"))),
     };
     let mut em = Emitter::new(emit);
@@ -101,9 +114,20 @@ pub(crate) fn scan(
             None
         }
     };
-    if let Some(j) = &journal {
-        if opts.history_id.is_none() {
-            em.event(ScanEvent::HistoryPoints(vec![fs.journal_point(j)]));
+    let logfile = match fs.load_logfile() {
+        Ok(lf) => lf,
+        Err(e) => {
+            em.warn(format!("$LogFile unreadable: {e}"));
+            None
+        }
+    };
+    if opts.history_id.is_none() {
+        let mut points = fs.vss_history_points();
+        if let Some(j) = &journal {
+            points.push(fs.journal_point(j));
+        }
+        if !points.is_empty() {
+            em.event(ScanEvent::HistoryPoints(points));
         }
     }
     if journal_view && journal.is_none() {
@@ -119,11 +143,19 @@ pub(crate) fn scan(
         fs,
         bitmap: bitmap.as_deref(),
         journal: journal.as_ref(),
+        logfile: logfile.as_ref(),
         include_live: opts.include_live,
         journal_view,
     };
     let mut sent = SentTracker::new();
-    let entries = build_tree(&ctx, &cat, &[], Select::All, &mut |_, _| true);
+    let (entries, cloud_stubs) = build_tree(&ctx, &cat, &[], Select::All, &mut |_, _| true);
+    fs.set_cloud_stub_count(cloud_stubs);
+    if cloud_stubs > 0 {
+        em.warn(format!(
+            "detected {cloud_stubs} OneDrive/Cloud Files online-only placeholder stub(s) with no \
+             local data extents (cloud placeholders, not deleted or TRIMmed)"
+        ));
+    }
     for (e, content) in &entries {
         sent.record_sig(e.id, PlaceSig::new(&e.path, e.parent_id, *content));
     }
@@ -154,6 +186,52 @@ pub(crate) fn scan(
     em.progress("tree", found, found);
     em.flush();
     Ok(())
+}
+
+/// Scans an offline Volume Shadow Copy snapshot (`"vss:<snap_idx>"`) through its
+/// [`crate::vss::VssOverlayDevice`], tagging each entry so `read_entry_at` on the parent
+/// [`NtfsMounted`] reads transparently from the snapshot overlay.
+fn scan_vss_snapshot(
+    fs: &NtfsMounted,
+    snap_idx: usize,
+    opts: &ScanOptions,
+    emit: &mut dyn FnMut(ScanEvent),
+) -> Result<()> {
+    let snap_fs = fs.open_vss_snapshot(snap_idx)?;
+    let snap_opts = ScanOptions {
+        mode: ScanMode::FastOnly,
+        include_live: opts.include_live,
+        history_id: None,
+        stop_flag: Arc::clone(&opts.stop_flag),
+    };
+    scan(
+        snap_fs.as_ref(),
+        &snap_opts,
+        &mut |ev| match ev {
+            ScanEvent::EntriesBatch(mut batch) => {
+                for entry in &mut batch {
+                    if let Value::Object(ref mut map) = entry.fs_meta {
+                        map.insert("vss_snapshot".into(), json!(snap_idx));
+                        if !entry.extents.is_empty() {
+                            let encoded: Vec<Value> = entry
+                                .extents
+                                .iter()
+                                .map(|x| json!([x.logical_offset, x.phys_offset, x.len]))
+                                .collect();
+                            map.insert("vss_extents".into(), Value::Array(encoded));
+                            entry.extents.clear();
+                        }
+                    }
+                }
+                emit(ScanEvent::EntriesBatch(batch));
+            }
+            ScanEvent::HistoryPoints(_) => {
+                // Do not re-emit nested history points when scanning inside a snapshot.
+            }
+            other => emit(other),
+        },
+        None,
+    )
 }
 
 /// Reads every MFT record and merges base records with their extensions.
@@ -520,7 +598,7 @@ impl<'a, 'e> RecordHunt<'a, 'e> {
             Select::Swept(&changed)
         };
         let sent = &self.sent;
-        let entries = build_tree(self.ctx, self.cat, &infos, select, &mut |id, sig| {
+        let (entries, _) = build_tree(self.ctx, self.cat, &infos, select, &mut |id, sig| {
             !sent.is_current(id, sig)
         });
         for (e, content) in &entries {
@@ -696,6 +774,7 @@ struct TreeContext<'a> {
     fs: &'a NtfsMounted,
     bitmap: Option<&'a BlockBitmap>,
     journal: Option<&'a Journal>,
+    logfile: Option<&'a LogFileAnalysis>,
     include_live: bool,
     journal_view: bool,
 }
@@ -738,14 +817,15 @@ fn has_content(f: &FileInfo) -> bool {
 
 /// Builds the entries of the tree the MFT and the swept records describe. `want(id,
 /// path, parent id)` selects the nodes whose entries are produced (all of them for a
-/// one-shot scan; new or re-placed ones for an incremental flush).
+/// one-shot scan; new or re-placed ones for an incremental flush). Also returns the number
+/// of OneDrive/Cloud Files online-only stubs detected.
 fn build_tree(
     ctx: &TreeContext<'_>,
     cat: &Catalog,
     sweep: &[FileInfo],
     select: Select<'_>,
     want: &mut dyn FnMut(u64, &PlaceSig) -> bool,
-) -> Vec<(FsEntry, u64)> {
+) -> (Vec<(FsEntry, u64)>, usize) {
     // Node 0 is always the root directory.
     let synthetic_root = FileInfo {
         record: rec::ROOT,
@@ -809,7 +889,7 @@ fn build_tree(
         });
     }
 
-    // Parents.
+    // Parents (consulting $LogFile and $UsnJrnl when $FILE_NAME was wiped or lost).
     let parents: Vec<Option<usize>> = nodes
         .iter()
         .enumerate()
@@ -817,8 +897,23 @@ fn build_tree(
             if i == 0 {
                 return None;
             }
-            let fname = n.info.best_name()?;
-            let pr = ref_record(fname.parent_ref);
+            let parent_ref = if let Some(fname) = n.info.best_name() {
+                fname.parent_ref
+            } else if let Some(lf) = ctx.logfile.and_then(|l| {
+                (n.info.record != NO_RECORD)
+                    .then(|| l.best_name_for_record(n.info.record))
+                    .flatten()
+            }) {
+                lf.file_name.parent_ref
+            } else {
+                let h = ctx.journal.and_then(|j| {
+                    (n.info.record != NO_RECORD)
+                        .then(|| j.lookup(n.info.record, n.info.sequence, n.info.in_use()))
+                        .flatten()
+                })?;
+                h.last_parent_ref
+            };
+            let pr = ref_record(parent_ref);
             if pr == n.info.record && n.swept_at.is_none() {
                 return None;
             }
@@ -828,7 +923,7 @@ fn build_tree(
             let dir_ok = |j: usize| {
                 nodes.get(j).is_some_and(|p| {
                     p.info.is_dir()
-                        && sequence_matches(fname.parent_ref, p.info.sequence, p.info.in_use())
+                        && sequence_matches(parent_ref, p.info.sequence, p.info.in_use())
                 })
             };
             if n.swept_at.is_some() {
@@ -958,12 +1053,13 @@ fn build_tree(
     let mut live_paths: HashSet<String> = HashSet::new();
     for i in 0..nodes.len() {
         if included.get(i).copied().unwrap_or(false) {
-            place(i, &nodes, &parents, &mut placed, &mut live_paths);
+            place(ctx, i, &nodes, &parents, &mut placed, &mut live_paths);
         }
     }
 
     // Entries, parents first, each with its node's content fingerprint.
     let mut out: Vec<(u32, FsEntry, u64)> = Vec::new();
+    let mut cloud_stubs = 0usize;
     for (i, n) in nodes.iter().enumerate() {
         if !included.get(i).copied().unwrap_or(false) {
             continue;
@@ -977,16 +1073,24 @@ fn build_tree(
             continue;
         }
         let streams = i != 0 && selected.get(i).copied().unwrap_or(false);
-        for e in make_entries(ctx, n, p, parent_id, i == 0, streams) {
+        let (node_entries, is_stub) = make_entries(ctx, n, p, parent_id, i == 0, streams);
+        if is_stub {
+            cloud_stubs += 1;
+        }
+        for e in node_entries {
             out.push((p.depth, e, content));
         }
     }
     out.sort_by_key(|(d, e, _)| (*d, e.id));
-    out.into_iter().map(|(_, e, c)| (e, c)).collect()
+    (
+        out.into_iter().map(|(_, e, c)| (e, c)).collect(),
+        cloud_stubs,
+    )
 }
 
 /// Computes the path of node `start` (and of every unplaced ancestor).
 fn place(
+    ctx: &TreeContext<'_>,
     start: usize,
     nodes: &[Node<'_>],
     parents: &[Option<usize>],
@@ -1030,7 +1134,7 @@ fn place(
             Some(pp) => (pp.path.clone(), pp.depth),
             None => (ORPHAN_DIR.to_string(), 0),
         };
-        let base = node_name(node);
+        let base = node_name(ctx, node);
         let mut name = base.clone();
         let mut path = join(&ppath, &name);
         if !node.deleted() && !live_paths.insert(path.clone()) {
@@ -1050,14 +1154,31 @@ fn place(
     }
 }
 
-fn node_name(n: &Node<'_>) -> String {
+fn node_name(ctx: &TreeContext<'_>, n: &Node<'_>) -> String {
     let fallback = match (n.info.record, n.swept_at) {
         (NO_RECORD, Some(o)) => format!("#@{o:x}"),
         (r, _) => format!("#{r}"),
     };
-    n.info
-        .best_name()
-        .map_or(fallback.clone(), |f| sanitize_name(&f.name, &fallback))
+    if let Some(f) = n.info.best_name() {
+        return sanitize_name(&f.name, &fallback);
+    }
+    if n.info.record != NO_RECORD {
+        if let Some(lf) = ctx
+            .logfile
+            .and_then(|l| l.best_name_for_record(n.info.record))
+        {
+            return sanitize_name(&lf.file_name.name, &fallback);
+        }
+        if let Some(h) = ctx
+            .journal
+            .and_then(|j| j.lookup(n.info.record, n.info.sequence, n.info.in_use()))
+        {
+            if !h.last_name.is_empty() {
+                return sanitize_name(&h.last_name, &fallback);
+            }
+        }
+    }
+    fallback
 }
 
 fn times_json(created: u64, modified: u64, mft_modified: u64, accessed: u64) -> Value {
@@ -1155,16 +1276,24 @@ fn make_entries(
     parent_id: Option<u64>,
     is_root: bool,
     with_streams: bool,
-) -> Vec<FsEntry> {
+) -> (Vec<FsEntry>, bool) {
     let f = n.info;
     let deleted = n.deleted();
     let stale_in_use = n.swept_at.is_some() && f.in_use();
     let fname = f.best_name();
+    let lf_name = (f.record != NO_RECORD)
+        .then(|| ctx.logfile.and_then(|l| l.best_name_for_record(f.record)))
+        .flatten();
     let si = f.si;
-    let (created, modified, accessed) = match (si, fname) {
-        (Some(s), _) => (s.created, s.modified, s.accessed),
-        (None, Some(x)) => (x.created, x.modified, x.accessed),
-        (None, None) => (0, 0, 0),
+    let (created, modified, accessed) = match (si, fname, lf_name) {
+        (Some(s), _, _) => (s.created, s.modified, s.accessed),
+        (None, Some(x), _) => (x.created, x.modified, x.accessed),
+        (None, None, Some(lf)) => (
+            lf.file_name.created,
+            lf.file_name.modified,
+            lf.file_name.accessed,
+        ),
+        (None, None, None) => (0, 0, 0),
     };
     let link = f.reparse.as_ref().and_then(|r| {
         matches!(r.tag, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
@@ -1195,6 +1324,8 @@ fn make_entries(
         "recovered_from".into(),
         json!(if n.swept_at.is_some() {
             "mft_sweep"
+        } else if fname.is_none() && lf_name.is_some() {
+            "logfile"
         } else {
             "mft"
         }),
@@ -1246,15 +1377,76 @@ fn make_entries(
     }) {
         meta.insert("usn".into(), h.to_json());
     }
+    if let Some(lf) = lf_name {
+        meta.insert("logfile".into(), lf.to_json());
+    }
+
+    // OneDrive / Cloud Files online-only reparse stub detection.
+    let file_attrs = si.map_or(0, |s| s.file_attributes) | fname.map_or(0, |x| x.flags);
+    let has_local_data = f.default_stream().is_some_and(|s| {
+        if s.resident {
+            s.size > 0
+        } else {
+            s.runs.iter().any(|r| r.lcn.is_some())
+        }
+    });
+    let cloud_stub =
+        !f.is_dir() && is_cloud_only_stub(f.reparse.as_ref(), file_attrs, has_local_data);
+    if cloud_stub {
+        meta.insert("cloud_stub".into(), json!(true));
+        if let Some(prov) = f.reparse.as_ref().and_then(|r| cloud_provider_name(r.tag)) {
+            meta.insert("cloud_provider".into(), json!(prov));
+        }
+    }
+
     let base_meta = meta.clone();
 
-    let (size, extents, scored) = match (kind, f.default_stream()) {
-        (EntryKind::File, Some(s)) => {
+    // WOF (CompactOS / System-Compressed) detection: IO_REPARSE_TAG_WOF + WofCompressedData ADS.
+    let wof_info = f.reparse.as_ref().and_then(|r| r.wof);
+    let wof_stream = wof_info.and_then(|_| {
+        f.streams
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(WOF_STREAM_NAME))
+    });
+
+    let (size, extents, scored) = match (kind, f.default_stream(), wof_info, wof_stream) {
+        (EntryKind::File, Some(def_s), Some(wi), Some(ws)) => {
+            meta.insert("stream".into(), Value::Null);
+            meta.insert("wof_compressed".into(), json!(true));
+            meta.insert("wof_algorithm".into(), json!(wi.algorithm.as_str()));
+            let mut wof_obj = Map::new();
+            wof_obj.insert("algorithm".into(), json!(wi.algorithm as u32));
+            wof_obj.insert("stream_size".into(), json!(ws.size));
+            wof_obj.insert("initialized_size".into(), json!(ws.initialized));
+            wof_obj.insert("resident".into(), json!(ws.resident));
+            wof_obj.insert("attr_id".into(), json!(ws.attr_id));
+            match ws.data_record {
+                RecordLoc::Index(num) => wof_obj.insert("data_record".into(), json!(num)),
+                RecordLoc::Offset(o) => wof_obj.insert("data_record_offset".into(), json!(o)),
+            };
+            let scored = if ws.resident {
+                Vec::new()
+            } else {
+                wof_obj.insert(
+                    "runs".into(),
+                    Value::Array(
+                        ws.runs
+                            .iter()
+                            .map(|r| json!([r.vcn, r.clusters, r.lcn]))
+                            .collect(),
+                    ),
+                );
+                ctx.fs.stream_map(ws).extents
+            };
+            meta.insert("wof".into(), Value::Object(wof_obj));
+            (def_s.size, Vec::new(), scored)
+        }
+        (EntryKind::File, Some(s), _, _) => {
             meta.insert("stream".into(), Value::Null);
             let (ext, scored) = stream_fields(ctx.fs, s, &mut meta);
             (s.size, ext, scored)
         }
-        (EntryKind::Symlink, _) => (
+        (EntryKind::Symlink, _, _, _) => (
             link.as_ref().map_or(0, |t| t.len() as u64),
             Vec::new(),
             Vec::new(),
@@ -1280,7 +1472,7 @@ fn make_entries(
     };
     let mut out = vec![main];
     if !with_streams || is_root {
-        return out;
+        return (out, cloud_stub);
     }
     // Alternate data streams sit next to their file as `name:stream`.
     let dir_path = match p.path.rfind('/') {
@@ -1316,5 +1508,5 @@ fn make_entries(
             fs_meta: Value::Object(m),
         });
     }
-    out
+    (out, cloud_stub)
 }

@@ -39,7 +39,7 @@ pub enum FilesystemKind {
     HfsPlus,
     /// XFS.
     Xfs,
-    /// OpenZFS / ZFS (single-vdev pools).
+    /// OpenZFS / ZFS (single- and multi-vdev pools).
     Zfs,
     /// Microsoft ReFS (Resilient File System).
     ReFS,

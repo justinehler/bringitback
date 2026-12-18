@@ -41,6 +41,20 @@ pub trait FilesystemDriver: Send + Sync {
     /// open (so metadata can be shown) and require [`MountedFs::unlock`] before content
     /// can be read.
     fn open(&self, dev: Arc<dyn BlockDevice>) -> Result<Box<dyn MountedFs>, BibFsError>;
+
+    /// Opens a multi-device filesystem pool (such as multi-vdev ZFS or multi-device Btrfs
+    /// RAID) spanning `devs`. Single-device drivers inherit the default implementation,
+    /// which opens the first device.
+    fn open_multi(
+        &self,
+        devs: Vec<Arc<dyn BlockDevice>>,
+    ) -> Result<Box<dyn MountedFs>, BibFsError> {
+        let first = devs
+            .into_iter()
+            .next()
+            .ok_or_else(|| BibFsError::Other("no devices provided".into()))?;
+        self.open(first)
+    }
 }
 
 /// An opened filesystem.

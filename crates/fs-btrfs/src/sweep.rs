@@ -170,6 +170,12 @@ impl LeafHarvester {
         }
     }
 
+    /// Clears any buffered tail bytes (used when switching to another member device).
+    pub fn reset_carry(&mut self) {
+        self.carry.clear();
+        self.carry_off = 0;
+    }
+
     /// Examines `data`, the device bytes starting at `offset`. Chunks should arrive in
     /// increasing offset order; a block straddling two contiguous chunks is stitched
     /// together. Returns the number of new orphaned leaves.

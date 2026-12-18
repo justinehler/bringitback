@@ -176,6 +176,183 @@ pub fn parse_volume_information(v: &[u8]) -> Option<VolumeInformation> {
 pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// Reparse tag of junctions / mount points.
 pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+/// Reparse tag of Windows Overlay Filter (WOF / CompactOS / WIMBoot).
+pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+/// Reparse tag of legacy OneDrive placeholders.
+pub const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+/// Base reparse tag for Windows Cloud Files placeholders (`0x9000_001A` .. `0x9000_F01A`).
+pub const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+/// Cloud Files placeholder variant 1.
+pub const IO_REPARSE_TAG_CLOUD_1: u32 = 0x9000_101A;
+/// Cloud Files placeholder variant 2.
+pub const IO_REPARSE_TAG_CLOUD_2: u32 = 0x9000_201A;
+/// Cloud Files placeholder variant 3.
+pub const IO_REPARSE_TAG_CLOUD_3: u32 = 0x9000_301A;
+/// Cloud Files placeholder variant 4.
+pub const IO_REPARSE_TAG_CLOUD_4: u32 = 0x9000_401A;
+/// Cloud Files placeholder variant 5.
+pub const IO_REPARSE_TAG_CLOUD_5: u32 = 0x9000_501A;
+/// Cloud Files placeholder variant 6.
+pub const IO_REPARSE_TAG_CLOUD_6: u32 = 0x9000_601A;
+/// Cloud Files placeholder variant 7.
+pub const IO_REPARSE_TAG_CLOUD_7: u32 = 0x9000_701A;
+/// Cloud Files placeholder variant 8.
+pub const IO_REPARSE_TAG_CLOUD_8: u32 = 0x9000_801A;
+/// Cloud Files placeholder variant 9.
+pub const IO_REPARSE_TAG_CLOUD_9: u32 = 0x9000_901A;
+/// Cloud Files placeholder variant A.
+pub const IO_REPARSE_TAG_CLOUD_A: u32 = 0x9000_A01A;
+/// Cloud Files placeholder variant B.
+pub const IO_REPARSE_TAG_CLOUD_B: u32 = 0x9000_B01A;
+/// Cloud Files placeholder variant C.
+pub const IO_REPARSE_TAG_CLOUD_C: u32 = 0x9000_C01A;
+/// Cloud Files placeholder variant D.
+pub const IO_REPARSE_TAG_CLOUD_D: u32 = 0x9000_D01A;
+/// Cloud Files placeholder variant E.
+pub const IO_REPARSE_TAG_CLOUD_E: u32 = 0x9000_E01A;
+/// Cloud Files placeholder variant F.
+pub const IO_REPARSE_TAG_CLOUD_F: u32 = 0x9000_F01A;
+/// Mask matching all `IO_REPARSE_TAG_CLOUD*` tags (`(tag & MASK) == IO_REPARSE_TAG_CLOUD`).
+pub const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
+
+/// DOS file attribute: file data is not immediately available locally (offline).
+pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+/// DOS file attribute: cloud placeholder recalled on open.
+pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+/// DOS file attribute: cloud placeholder recalled on data access (OneDrive Files On-Demand).
+pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// WOF `WOF_CURRENT_VERSION` (`1`).
+pub const WOF_VERSION_1: u32 = 1;
+/// WOF `WOF_PROVIDER_FILE` (`2`, CompactOS / system-compressed file provider).
+pub const WOF_PROVIDER_FILE: u32 = 2;
+/// WOF `FILE_PROVIDER_CURRENT_VERSION` (`1`).
+pub const FILE_PROVIDER_VERSION_1: u32 = 1;
+
+/// Compression algorithm encoded in a WOF file-provider reparse point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WofAlgorithm {
+    /// MS-XCA XPRESS Huffman with 4 KiB chunks (`0`).
+    Xpress4K = 0,
+    /// LZX with 32 KiB chunks (`1`).
+    Lzx = 1,
+    /// MS-XCA XPRESS Huffman with 8 KiB chunks (`2`).
+    Xpress8K = 2,
+    /// MS-XCA XPRESS Huffman with 16 KiB chunks (`3`).
+    Xpress16K = 3,
+}
+
+impl WofAlgorithm {
+    /// Decodes a `FileProviderCompressionAlgorithm` integer.
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Xpress4K),
+            1 => Some(Self::Lzx),
+            2 => Some(Self::Xpress8K),
+            3 => Some(Self::Xpress16K),
+            _ => None,
+        }
+    }
+
+    /// Uncompressed chunk size in bytes.
+    pub fn chunk_size(self) -> usize {
+        match self {
+            Self::Xpress4K => 4 * 1024,
+            Self::Xpress8K => 8 * 1024,
+            Self::Xpress16K => 16 * 1024,
+            Self::Lzx => 32 * 1024,
+        }
+    }
+
+    /// Stable lowercase identifier for metadata reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xpress4K => "xpress4k",
+            Self::Lzx => "lzx",
+            Self::Xpress8K => "xpress8k",
+            Self::Xpress16K => "xpress16k",
+        }
+    }
+}
+
+/// Parsed WOF file-provider reparse payload (`IO_REPARSE_TAG_WOF`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WofInfo {
+    /// `WofVersion` (expected `1`).
+    pub wof_version: u32,
+    /// `WofProvider` (expected `2` = `WOF_PROVIDER_FILE`).
+    pub wof_provider: u32,
+    /// `FileProviderVersion` (expected `1`).
+    pub file_provider_version: u32,
+    /// Compression algorithm.
+    pub algorithm: WofAlgorithm,
+}
+
+/// Parses the WOF file-provider reparse payload from a `$REPARSE_POINT` attribute value.
+pub fn parse_wof_reparse_point(v: &[u8]) -> Option<WofInfo> {
+    let tag = u32_at(v, 0)?;
+    if tag != IO_REPARSE_TAG_WOF {
+        return None;
+    }
+    let data_len = usize::from(u16_at(v, 4)?);
+    if data_len < 16 || v.len() < 8 + 16 {
+        return None;
+    }
+    let wof_version = u32_at(v, 8)?;
+    let wof_provider = u32_at(v, 12)?;
+    let file_provider_version = u32_at(v, 16)?;
+    let algo_raw = u32_at(v, 20)?;
+    if wof_version != WOF_VERSION_1
+        || wof_provider != WOF_PROVIDER_FILE
+        || file_provider_version != FILE_PROVIDER_VERSION_1
+    {
+        return None;
+    }
+    let algorithm = WofAlgorithm::from_u32(algo_raw)?;
+    Some(WofInfo {
+        wof_version,
+        wof_provider,
+        file_provider_version,
+        algorithm,
+    })
+}
+
+/// Returns `true` if `tag` is a Windows Cloud Files or OneDrive reparse tag.
+pub fn is_cloud_reparse_tag(tag: u32) -> bool {
+    (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_ONEDRIVE
+}
+
+/// Returns a short provider label for a cloud reparse tag (`"onedrive"` or `"cloud_files"`).
+pub fn cloud_provider_name(tag: u32) -> Option<&'static str> {
+    if tag == IO_REPARSE_TAG_ONEDRIVE {
+        Some("onedrive")
+    } else if (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD {
+        Some("cloud_files")
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `file_attributes` carries `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` or
+/// `FILE_ATTRIBUTE_OFFLINE`.
+pub fn has_cloud_offline_attrs(file_attributes: u32) -> bool {
+    (file_attributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE)) != 0
+}
+
+/// Returns `true` when an NTFS file looks like an online-only OneDrive / Cloud Files
+/// placeholder stub: it carries a cloud reparse tag (or recall/offline attributes paired
+/// with a cloud reparse tag) AND has no local allocated `$DATA` extents.
+pub fn is_cloud_only_stub(
+    reparse: Option<&ReparsePoint>,
+    file_attributes: u32,
+    has_local_data: bool,
+) -> bool {
+    let has_cloud_tag = reparse.is_some_and(|r| is_cloud_reparse_tag(r.tag));
+    if !has_cloud_tag {
+        return false;
+    }
+    !has_local_data || has_cloud_offline_attrs(file_attributes)
+}
 
 /// A `$REPARSE_POINT` value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -184,6 +361,8 @@ pub struct ReparsePoint {
     pub tag: u32,
     /// Link target for symbolic links and junctions.
     pub target: Option<String>,
+    /// Parsed WOF file-provider metadata when `tag == IO_REPARSE_TAG_WOF`.
+    pub wof: Option<WofInfo>,
 }
 
 /// Parses `$REPARSE_POINT`.
@@ -203,7 +382,8 @@ pub fn parse_reparse_point(v: &[u8]) -> Option<ReparsePoint> {
         // Prefer the print name; fall back to the substitute name.
         name(0x0C, 0x0E).or_else(|| name(0x08, 0x0A))
     });
-    Some(ReparsePoint { tag, target })
+    let wof = parse_wof_reparse_point(v);
+    Some(ReparsePoint { tag, target, wof })
 }
 
 #[cfg(test)]
@@ -236,5 +416,50 @@ mod tests {
         let l = parse_attribute_list(&v);
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].record_ref, 42);
+    }
+
+    #[test]
+    fn parses_wof_reparse_point() {
+        let mut v = vec![0u8; 24];
+        v[0..4].copy_from_slice(&IO_REPARSE_TAG_WOF.to_le_bytes());
+        v[4..6].copy_from_slice(&16u16.to_le_bytes());
+        v[8..12].copy_from_slice(&WOF_VERSION_1.to_le_bytes());
+        v[12..16].copy_from_slice(&WOF_PROVIDER_FILE.to_le_bytes());
+        v[16..20].copy_from_slice(&FILE_PROVIDER_VERSION_1.to_le_bytes());
+        v[20..24].copy_from_slice(&(WofAlgorithm::Lzx as u32).to_le_bytes());
+        let rp = parse_reparse_point(&v).unwrap();
+        assert_eq!(rp.tag, IO_REPARSE_TAG_WOF);
+        let wof = rp.wof.unwrap();
+        assert_eq!(wof.algorithm, WofAlgorithm::Lzx);
+        assert_eq!(wof.algorithm.chunk_size(), 32 * 1024);
+
+        // Unknown provider is rejected.
+        v[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(parse_reparse_point(&v).unwrap().wof.is_none());
+    }
+
+    #[test]
+    fn detects_cloud_and_onedrive_stubs() {
+        assert!(is_cloud_reparse_tag(IO_REPARSE_TAG_CLOUD));
+        assert!(is_cloud_reparse_tag(IO_REPARSE_TAG_CLOUD_1));
+        assert!(is_cloud_reparse_tag(IO_REPARSE_TAG_CLOUD_F));
+        assert!(is_cloud_reparse_tag(IO_REPARSE_TAG_ONEDRIVE));
+        assert!(!is_cloud_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+        assert!(!is_cloud_reparse_tag(IO_REPARSE_TAG_WOF));
+
+        let rp = ReparsePoint {
+            tag: IO_REPARSE_TAG_CLOUD_3,
+            target: None,
+            wof: None,
+        };
+        assert!(is_cloud_only_stub(Some(&rp), 0, false));
+        assert!(is_cloud_only_stub(
+            Some(&rp),
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            true
+        ));
+        assert!(is_cloud_only_stub(Some(&rp), FILE_ATTRIBUTE_OFFLINE, true));
+        assert!(!is_cloud_only_stub(Some(&rp), 0x20, true));
+        assert!(!is_cloud_only_stub(None, FILE_ATTRIBUTE_OFFLINE, false));
     }
 }

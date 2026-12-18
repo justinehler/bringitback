@@ -41,6 +41,7 @@ pub mod chunk;
 pub mod compress;
 pub mod driver;
 pub mod fstree;
+pub(crate) mod raid6;
 pub mod structs;
 pub mod sweep;
 pub mod volume;

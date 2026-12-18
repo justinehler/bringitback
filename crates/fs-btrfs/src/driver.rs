@@ -175,6 +175,20 @@ impl FilesystemDriver for BtrfsDriver {
             cache: Mutex::new(None),
         }))
     }
+
+    fn open_multi(
+        &self,
+        devs: Vec<Arc<dyn BlockDevice>>,
+    ) -> Result<Box<dyn MountedFs>, BibFsError> {
+        let fs = BtrfsFs::open_multi(devs, OpenOptions::default())?;
+        let info = build_info(&fs);
+        Ok(Box::new(BtrfsMounted {
+            fs,
+            info,
+            alloc: Mutex::new(None),
+            cache: Mutex::new(None),
+        }))
+    }
 }
 
 fn build_info(fs: &BtrfsFs) -> ProbeResult {
@@ -720,12 +734,23 @@ impl Ctx<'_> {
                         e.ram_bytes,
                         e.compression.raw()
                     ]));
+                    let devices = self.m.fs.devices();
                     let copies = map.map_all_devices(*disk_bytenr);
-                    if copies.len() > 1 || map.parity_row(*disk_bytenr).is_some() {
+                    if copies.len() > 1
+                        || map.parity_row(*disk_bytenr).is_some()
+                        || devices.len() > 1
+                        || copies.iter().any(|d| d.devid != map.local_devid())
+                        || self.m.fs.has_csum_tree()
+                    {
                         c.mirrored = true;
                     }
-                    if copies.iter().any(|d| d.devid != map.local_devid())
-                        && map.map(*disk_bytenr).is_none()
+                    let (read_start, read_len) = if compressed {
+                        (Some(*disk_bytenr), *disk_num_bytes)
+                    } else {
+                        (disk_bytenr.checked_add(*offset), *num_bytes)
+                    };
+                    if !copies.is_empty()
+                        && !read_start.is_some_and(|l| devices.can_read_range(map, l, read_len))
                     {
                         c.degraded = true;
                     }
@@ -735,10 +760,21 @@ impl Ctx<'_> {
                         let phys = disk_bytenr
                             .checked_add(*offset)
                             .and_then(|l| map.map_range(l, *num_bytes));
-                        if phys.is_none() && !copies.is_empty() {
-                            c.degraded = true;
-                        }
                         match phys {
+                            Some(list) if devices.len() <= 1 => {
+                                let mut lo = fo;
+                                for p in list {
+                                    c.runs.push(ExtentRun {
+                                        logical_offset: lo,
+                                        phys_offset: Some(p.phys),
+                                        len: p.len,
+                                    });
+                                    lo = lo.saturating_add(p.len);
+                                }
+                            }
+                            _ if !c.degraded && devices.len() > 1 => {
+                                c.needs_decode = true;
+                            }
                             Some(list) => {
                                 let mut lo = fo;
                                 for p in list {
@@ -750,11 +786,17 @@ impl Ctx<'_> {
                                     lo = lo.saturating_add(p.len);
                                 }
                             }
-                            None => c.runs.push(ExtentRun {
-                                logical_offset: fo,
-                                phys_offset: None,
-                                len: *num_bytes,
-                            }),
+                            None => {
+                                if c.degraded {
+                                    c.runs.push(ExtentRun {
+                                        logical_offset: fo,
+                                        phys_offset: None,
+                                        len: *num_bytes,
+                                    });
+                                } else {
+                                    c.needs_decode = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1602,58 +1644,80 @@ impl BtrfsMounted {
                 }
             }
             let map = fs.chunk_map();
-            let dev_len = dev.len();
             // DeepMetadata reads only metadata and system chunks; FullWithCarve (and a
-            // failed combined sweep) reads the whole device, including unallocated space
-            // left by deleted (balanced) chunks.
-            let ranges = if opts.mode == ScanMode::FullWithCarve {
-                vec![PhysRange {
-                    phys: 0,
-                    len: dev_len,
-                }]
-            } else {
-                map.stripe_extents(chunk_type::METADATA | chunk_type::SYSTEM)
-            };
-            let ranges = normalize_ranges(ranges, dev_len);
-            let total: u64 = ranges.iter().map(|r| r.len).sum();
+            // failed combined sweep) reads every attached member device, including
+            // unallocated space left by deleted (balanced) chunks.
+            let mut per_dev_ranges: Vec<(Arc<dyn BlockDevice>, Vec<PhysRange>)> = Vec::new();
+            let mut total = 0u64;
+            for (devid, member) in fs.devices().devices_iter() {
+                let dev_len = member.len();
+                let raw_ranges = if opts.mode == ScanMode::FullWithCarve {
+                    vec![PhysRange {
+                        phys: 0,
+                        len: dev_len,
+                    }]
+                } else {
+                    map.stripe_extents_for_dev(devid, chunk_type::METADATA | chunk_type::SYSTEM)
+                };
+                let norm = normalize_ranges(raw_ranges, dev_len);
+                total = total.saturating_add(norm.iter().map(|r| r.len).sum::<u64>());
+                per_dev_ranges.push((Arc::clone(member), norm));
+            }
+            if per_dev_ranges.is_empty() {
+                let dev_len = dev.len();
+                let raw_ranges = if opts.mode == ScanMode::FullWithCarve {
+                    vec![PhysRange {
+                        phys: 0,
+                        len: dev_len,
+                    }]
+                } else {
+                    map.stripe_extents(chunk_type::METADATA | chunk_type::SYSTEM)
+                };
+                let norm = normalize_ranges(raw_ranges, dev_len);
+                total = norm.iter().map(|r| r.len).sum();
+                per_dev_ranges.push((Arc::clone(dev), norm));
+            }
             let mut done = 0u64;
             let mut last_report = 0u64;
             let mut buf = vec![0u8; SWEEP_CHUNK];
-            for r in ranges {
-                let mut pos = r.phys;
-                let end = r.phys.saturating_add(r.len);
-                while pos < end {
-                    if opts.is_cancelled() {
-                        stream.flush(em, &finish_opts(opts), true)?;
-                        return Err(BibFsError::Cancelled);
-                    }
-                    let span = (SWEEP_CHUNK as u64).min(end - pos);
-                    let Some(window) = buf.get_mut(..span as usize) else {
-                        break;
-                    };
-                    match dev.read_exact_at(pos, window) {
-                        Ok(()) => {
-                            stream.harvester.feed(pos, window);
+            for (member, ranges) in per_dev_ranges {
+                stream.harvester.reset_carry();
+                for r in ranges {
+                    let mut pos = r.phys;
+                    let end = r.phys.saturating_add(r.len);
+                    while pos < end {
+                        if opts.is_cancelled() {
+                            stream.flush(em, &finish_opts(opts), true)?;
+                            return Err(BibFsError::Cancelled);
                         }
-                        Err(_) => {
-                            stream.harvester.read_errors += 1;
-                            stream.harvester.bytes_scanned += span;
-                        }
-                    }
-                    pos += span;
-                    done += span;
-                    if stream.should_flush() {
-                        match stream.flush(em, opts, false) {
-                            Err(BibFsError::Cancelled) => {
-                                stream.flush(em, &finish_opts(opts), true)?;
-                                return Err(BibFsError::Cancelled);
+                        let span = (SWEEP_CHUNK as u64).min(end - pos);
+                        let Some(window) = buf.get_mut(..span as usize) else {
+                            break;
+                        };
+                        match member.read_exact_at(pos, window) {
+                            Ok(()) => {
+                                stream.harvester.feed(pos, window);
                             }
-                            r => r?,
+                            Err(_) => {
+                                stream.harvester.read_errors += 1;
+                                stream.harvester.bytes_scanned += span;
+                            }
                         }
-                    }
-                    if done - last_report >= 64 << 20 || done == total {
-                        last_report = done;
-                        em.progress(phase, done, total);
+                        pos += span;
+                        done += span;
+                        if stream.should_flush() {
+                            match stream.flush(em, opts, false) {
+                                Err(BibFsError::Cancelled) => {
+                                    stream.flush(em, &finish_opts(opts), true)?;
+                                    return Err(BibFsError::Cancelled);
+                                }
+                                r => r?,
+                            }
+                        }
+                        if done - last_report >= 64 << 20 || done == total {
+                            last_report = done;
+                            em.progress(phase, done, total);
+                        }
                     }
                 }
             }
@@ -1729,6 +1793,7 @@ impl BtrfsMounted {
         disk_len: u64,
         ram: u64,
         comp: u8,
+        strict_csum: bool,
     ) -> Result<Arc<Vec<u8>>, BibFsError> {
         if let Ok(guard) = self.cache.lock() {
             if let Some((b, l, data)) = guard.as_ref() {
@@ -1742,15 +1807,28 @@ impl BtrfsMounted {
                 "compressed extent of {disk_len} bytes"
             )));
         }
+        let comp_alg = Compression::from_raw(comp);
+        let ram_usize = usize::try_from(ram).unwrap_or(usize::MAX);
+        let sector = self.fs.superblock().sectorsize;
         let mut raw = vec![0u8; disk_len as usize];
-        // Mirror fallback (DUP / RAID1 / RAID10) and RAID5 / RAID6 parity rebuilds.
-        self.fs.read_logical(disk_bytenr, &mut raw)?;
-        let decoded = decompress(
-            Compression::from_raw(comp),
-            &raw,
-            usize::try_from(ram).unwrap_or(usize::MAX),
-            self.fs.superblock().sectorsize,
-        );
+        // Mirror fallback (DUP / RAID1 / RAID1C3 / RAID1C4 / RAID10), RAID5 / RAID6
+        // parity rebuilds, and CSUM_TREE-verified failover.
+        self.fs
+            .read_logical_checked(disk_bytenr, &mut raw, strict_csum)?;
+        let mut decoded = decompress(comp_alg, &raw, ram_usize, sector);
+        if !decoded.complete {
+            // Even without a CSUM_TREE entry, retry alternate mirrors / parity rebuilds
+            // using decompression completeness as the integrity check.
+            let valid = |cand: &[u8]| decompress(comp_alg, cand, ram_usize, sector).complete;
+            if self
+                .fs
+                .devices()
+                .read_logical_verified(self.fs.chunk_map(), disk_bytenr, &mut raw, &valid)
+                .is_ok()
+            {
+                decoded = decompress(comp_alg, &raw, ram_usize, sector);
+            }
+        }
         if !decoded.complete {
             return Err(BibFsError::Corrupt(format!(
                 "compressed extent at logical {disk_bytenr} ({disk_len} bytes) does not decode"
@@ -1847,10 +1925,10 @@ impl BtrfsMounted {
                         let dst = usize::try_from(s - offset).unwrap_or(usize::MAX);
                         let n = usize::try_from(e - s).unwrap_or(0);
                         if let Some(part) = buf.get_mut(dst..dst.saturating_add(n)) {
-                            self.read_logical_lenient(logical, part)?;
+                            self.read_logical_lenient(logical, part, !entry.deleted)?;
                         }
                     } else {
-                        let data = self.extent_bytes(db, dnb, ram, comp as u8)?;
+                        let data = self.extent_bytes(db, dnb, ram, comp as u8, !entry.deleted)?;
                         // The decoded extent must cover every byte of the window it
                         // backs; a short stream is damage, not a run of zeros.
                         if (data.len() as u64) < covered_len(fo, ext_end, off, offset, end) {
@@ -1877,11 +1955,17 @@ impl BtrfsMounted {
 }
 
 impl BtrfsMounted {
-    /// Reads uncompressed file bytes at `logical` with mirror fallback. Parts that
-    /// live only on member devices that are not attached read as zeros (the entry's
-    /// health and `missing_devices` flag already say so); unreadable copies are errors.
-    fn read_logical_lenient(&self, logical: u64, part: &mut [u8]) -> Result<(), BibFsError> {
-        match self.fs.read_logical(logical, part) {
+    /// Reads uncompressed file bytes at `logical` with checksum-verified mirror fallback
+    /// and RAID5 / RAID6 parity reconstruction. Parts that live only on member devices
+    /// that are not attached read as zeros (the entry's health and `missing_devices` flag
+    /// already say so); unreadable or corrupt copies are errors.
+    fn read_logical_lenient(
+        &self,
+        logical: u64,
+        part: &mut [u8],
+        strict_csum: bool,
+    ) -> Result<(), BibFsError> {
+        match self.fs.read_logical_checked(logical, part, strict_csum) {
             Ok(()) => Ok(()),
             Err(BibFsError::NotFound(_)) => {
                 // Retry sector by sector so present stripes still read.
@@ -1893,7 +1977,10 @@ impl BtrfsMounted {
                         .unwrap_or(usize::MAX)
                         .min(part.len() - at);
                     if let Some(piece) = part.get_mut(at..at + n) {
-                        match self.fs.read_logical(logical + at as u64, piece) {
+                        match self
+                            .fs
+                            .read_logical_checked(logical + at as u64, piece, strict_csum)
+                        {
                             Ok(()) => {}
                             Err(BibFsError::NotFound(_)) => piece.fill(0),
                             Err(e) => return Err(e),

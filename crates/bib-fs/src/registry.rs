@@ -92,4 +92,18 @@ impl DriverRegistry {
         let fs = m.driver.open(dev)?;
         Ok((m, fs))
     }
+
+    /// Opens a multi-device pool `devs` with the most confident driver matched on the
+    /// first readable device (using [`FilesystemDriver::open_multi`]).
+    pub fn open_multi_best(
+        &self,
+        devs: Vec<Arc<dyn BlockDevice>>,
+    ) -> Result<(ProbeMatch, Box<dyn MountedFs>), BibFsError> {
+        let m = devs
+            .iter()
+            .find_map(|d| self.best_match(d.as_ref()))
+            .ok_or_else(|| BibFsError::NotFound("no driver recognized any pool member".into()))?;
+        let fs = m.driver.open_multi(devs)?;
+        Ok((m, fs))
+    }
 }

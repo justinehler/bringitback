@@ -27,26 +27,31 @@
 //! * `$UsnJrnl:$J` history: a [`HistoryKind::Journal`] point (scanning it lists the
 //!   files the journal mentions) and per-file `fs_meta.usn` context.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bib_fs::{
-    read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockSweep, EntryKind,
+    read_from_extents, AllocationBitmap, BibFsError, BlockBitmap, BlockSweep, EntryKind, ExtentRun,
     FilesystemDriver, FilesystemKind, FsEntry, HistoryKind, HistoryPoint, MountedFs,
     ProbeConfidence, ProbeResult, ScanEvent, ScanOptions, UnlockCredentials,
 };
 use bib_io::BlockDevice;
 use serde_json::{json, Value};
 
-use crate::attr::{parse_volume_information, VolumeInformation};
+use crate::attr::{parse_volume_information, VolumeInformation, WofAlgorithm};
 use crate::boot::BootSector;
 use crate::catalog::{merge_file, FileInfo, RecordLoc, Stream};
 use crate::index::{parse_index_root, parse_indx_block};
+use crate::logfile::{read_logfile, LogFileAnalysis};
 use crate::lznt1::read_compressed;
 use crate::mft::{read_non_resident, Mft, MftSource, MAX_ATTR_LIST_BYTES};
 use crate::record::{attr_type, ref_record, AttrBody, MftRecord, ParseOptions};
 use crate::runs::{runs_to_extents, DataRun, StreamMap};
 use crate::usn::{parse_usn_records, Journal};
-use crate::util::{copy_from, corrupt, utf16le, Result};
+use crate::util::{copy_from, corrupt, filetime_ms, utf16le, Result};
+use crate::vss::{discover_vss, VssOverlayDevice, VssVolume};
+use crate::wof::{read_wof_at, WOF_STREAM_NAME};
 
 /// Id flag of entries found by the orphaned-record sweep.
 pub const SWEEP_FLAG: u64 = 1 << 60;
@@ -58,8 +63,11 @@ pub const STREAM_SHIFT: u32 = 48;
 pub const MAX_STREAM_ENTRIES: u64 = 4095;
 /// Id of the USN journal history point.
 pub const JOURNAL_HISTORY_ID: &str = "usn-journal";
+/// Prefix of Volume Shadow Copy snapshot history point ids (`"vss:<index>"`).
+pub const VSS_HISTORY_PREFIX: &str = "vss:";
 /// MFT record numbers of metadata files.
 pub(crate) mod rec {
+    pub const LOGFILE: u64 = 2;
     pub const VOLUME: u64 = 3;
     pub const ROOT: u64 = 5;
     pub const BITMAP: u64 = 6;
@@ -128,25 +136,12 @@ impl FilesystemDriver for NtfsDriver {
         &self,
         dev: Arc<dyn BlockDevice>,
     ) -> std::result::Result<Box<dyn MountedFs>, BibFsError> {
-        let boot = BootSector::locate(dev.as_ref())?;
-        let mft = Mft::locate(dev.as_ref(), &boot);
-        let mut fs = NtfsMounted {
-            dev,
-            boot,
-            mft,
-            info: ProbeResult::default(),
-            usn_record: None,
-            bitmap: OnceLock::new(),
-        };
-        let (label, version) = fs.volume_info();
-        fs.usn_record = fs.find_extend_entry("$UsnJrnl");
-        fs.info = fs.build_info(label, version);
-        Ok(Box::new(fs))
+        Ok(Box::new(NtfsFs::open(dev)?))
     }
 }
 
-/// An opened NTFS volume.
-pub(crate) struct NtfsMounted {
+/// An opened NTFS volume implementing [`MountedFs`].
+pub struct NtfsFs {
     pub(crate) dev: Arc<dyn BlockDevice>,
     pub(crate) boot: BootSector,
     pub(crate) mft: Mft,
@@ -156,9 +151,123 @@ pub(crate) struct NtfsMounted {
     /// `$Bitmap`, read once for the scan and [`MountedFs::allocation_bitmap`] (or why
     /// it is unusable). Read errors are not kept, so a later call retries.
     bitmap: OnceLock<std::result::Result<Arc<BlockBitmap>, String>>,
+    /// Lazily discovered offline VSS shadow copy catalog.
+    vss: OnceLock<Option<Arc<VssVolume>>>,
+    /// Cached snapshot mounts keyed by VSS snapshot index.
+    vss_mounts: Mutex<HashMap<usize, Arc<NtfsFs>>>,
+    /// Number of OneDrive / Cloud Files online-only stubs detected during the latest scan.
+    cloud_stubs: AtomicUsize,
 }
 
-impl NtfsMounted {
+/// Internal crate alias kept for clarity across modules.
+pub(crate) type NtfsMounted = NtfsFs;
+
+impl std::fmt::Debug for NtfsFs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NtfsFs")
+            .field("boot", &self.boot)
+            .field("mft_source", &self.mft.source)
+            .field("usn_record", &self.usn_record)
+            .field("cloud_stub_count", &self.cloud_stub_count())
+            .finish()
+    }
+}
+
+impl NtfsFs {
+    /// Opens an NTFS volume directly, returning the concrete [`NtfsFs`] handle.
+    pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self> {
+        let boot = BootSector::locate(dev.as_ref())?;
+        let mft = Mft::locate(dev.as_ref(), &boot);
+        let mut fs = Self {
+            dev,
+            boot,
+            mft,
+            info: ProbeResult::default(),
+            usn_record: None,
+            bitmap: OnceLock::new(),
+            vss: OnceLock::new(),
+            vss_mounts: Mutex::new(HashMap::new()),
+            cloud_stubs: AtomicUsize::new(0),
+        };
+        let (label, version) = fs.volume_info();
+        fs.usn_record = fs.find_extend_entry("$UsnJrnl");
+        fs.info = fs.build_info(label, version);
+        Ok(fs)
+    }
+
+    /// Number of OneDrive / Cloud Files online-only placeholder stubs detected during the
+    /// most recent scan of this volume.
+    pub fn cloud_stub_count(&self) -> usize {
+        self.cloud_stubs.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_cloud_stub_count(&self, count: usize) {
+        self.cloud_stubs.store(count, Ordering::Relaxed);
+    }
+
+    /// Discovers offline Volume Shadow Copies on this volume (cached after first lookup).
+    pub fn vss_volume(&self) -> Option<Arc<VssVolume>> {
+        self.vss
+            .get_or_init(|| {
+                discover_vss(self.dev.as_ref(), Some(&self.boot), Some(&self.mft))
+                    .ok()
+                    .flatten()
+                    .map(Arc::new)
+            })
+            .clone()
+    }
+
+    /// History points for every discovered VSS snapshot (`id = "vss:<index>"`).
+    pub(crate) fn vss_history_points(&self) -> Vec<HistoryPoint> {
+        let Some(vss) = self.vss_volume() else {
+            return Vec::new();
+        };
+        vss.stores
+            .iter()
+            .enumerate()
+            .map(|(index, store)| HistoryPoint {
+                id: format!("{VSS_HISTORY_PREFIX}{index}"),
+                kind: HistoryKind::Snapshot,
+                label: format!(
+                    "Volume Shadow Copy #{} ({})",
+                    index + 1,
+                    store.guid_string()
+                ),
+                sequence: store.sequence,
+                timestamp: filetime_ms(store.creation_time),
+                entry_count: None,
+            })
+            .collect()
+    }
+
+    /// Opens (or retrieves from cache) a read-only [`NtfsFs`] over VSS snapshot `index`.
+    pub(crate) fn open_vss_snapshot(&self, index: usize) -> Result<Arc<NtfsFs>> {
+        if let Ok(guard) = self.vss_mounts.lock() {
+            if let Some(existing) = guard.get(&index) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let vss = self
+            .vss_volume()
+            .ok_or_else(|| BibFsError::NotFound("volume has no VSS shadow copies".into()))?;
+        if index >= vss.stores.len() {
+            return Err(BibFsError::NotFound(format!(
+                "VSS snapshot {VSS_HISTORY_PREFIX}{index} not found"
+            )));
+        }
+        let overlay = VssOverlayDevice::open(Arc::clone(&self.dev), &vss, index)?;
+        let snap_dev: Arc<dyn BlockDevice> = Arc::new(overlay);
+        let snap_fs = Arc::new(NtfsFs::open(snap_dev)?);
+        if let Ok(mut guard) = self.vss_mounts.lock() {
+            guard.insert(index, Arc::clone(&snap_fs));
+        }
+        Ok(snap_fs)
+    }
+
+    /// Reads and mines `$LogFile` (MFT record 2). Returns `Ok(None)` when absent.
+    pub(crate) fn load_logfile(&self) -> Result<Option<LogFileAnalysis>> {
+        read_logfile(self.dev.as_ref(), &self.boot, &self.mft)
+    }
     fn build_info(&self, label: Option<String>, version: Option<VolumeInformation>) -> ProbeResult {
         let b = &self.boot;
         ProbeResult {
@@ -472,6 +581,52 @@ impl NtfsMounted {
 
 /// Reads the content of an entry described by `fs_meta` (see the scan module).
 fn read_entry(fs: &NtfsMounted, entry: &FsEntry, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    if let Some(snap_idx) = entry
+        .fs_meta
+        .get("vss_snapshot")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+    {
+        let snap_fs = fs.open_vss_snapshot(snap_idx)?;
+        return read_entry_direct(&snap_fs, entry, offset, buf);
+    }
+    read_entry_direct(fs, entry, offset, buf)
+}
+
+fn parse_runs_json(val: Option<&Value>) -> Vec<DataRun> {
+    val.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| {
+                    let r = r.as_array()?;
+                    Some(DataRun {
+                        vcn: r.first()?.as_u64()?,
+                        clusters: r.get(1)?.as_u64()?,
+                        lcn: r.get(2)?.as_u64(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_record_loc(meta: &Value) -> Result<RecordLoc> {
+    match (
+        meta.get("data_record").and_then(Value::as_u64),
+        meta.get("data_record_offset").and_then(Value::as_u64),
+    ) {
+        (Some(n), _) => Ok(RecordLoc::Index(n)),
+        (None, Some(o)) => Ok(RecordLoc::Offset(o)),
+        (None, None) => Err(BibFsError::InvalidArgument("entry lacks its record".into())),
+    }
+}
+
+fn read_entry_direct(
+    fs: &NtfsMounted,
+    entry: &FsEntry,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize> {
     let meta = &entry.fs_meta;
     let flag = |k: &str| meta.get(k).and_then(Value::as_bool) == Some(true);
     match entry.kind {
@@ -498,38 +653,55 @@ fn read_entry(fs: &NtfsMounted, entry: &FsEntry, offset: u64, buf: &mut [u8]) ->
             entry.path
         )));
     }
-    if flag("resident") || flag("compressed") {
-        let loc = match (
-            meta.get("data_record").and_then(Value::as_u64),
-            meta.get("data_record_offset").and_then(Value::as_u64),
-        ) {
-            (Some(n), _) => RecordLoc::Index(n),
-            (None, Some(o)) => RecordLoc::Offset(o),
-            (None, None) => {
-                return Err(BibFsError::InvalidArgument("entry lacks its record".into()))
-            }
+    if flag("wof_compressed") {
+        let wof = meta
+            .get("wof")
+            .ok_or_else(|| corrupt("WOF entry missing wof metadata"))?;
+        let algo = wof
+            .get("algorithm")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .and_then(WofAlgorithm::from_u32)
+            .ok_or_else(|| corrupt("WOF entry has invalid compression algorithm"))?;
+        let comp_size = wof
+            .get("stream_size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| corrupt("WOF entry missing stream_size"))?;
+        let resident = wof.get("resident").and_then(Value::as_bool) == Some(true);
+        let loc = parse_record_loc(wof)?;
+        let attr_id = wof
+            .get("attr_id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(0);
+        let comp_stream = Stream {
+            name: WOF_STREAM_NAME.to_string(),
+            resident,
+            size: comp_size,
+            allocated: comp_size,
+            initialized: wof
+                .get("initialized_size")
+                .and_then(Value::as_u64)
+                .map_or(comp_size, |v| v.min(comp_size)),
+            runs: parse_runs_json(wof.get("runs")),
+            flags: 0,
+            compression_unit: 0,
+            data_record: loc,
+            attr_id,
+            runs_error: None,
         };
+        return read_wof_at(algo, entry.size, comp_size, offset, buf, |off, dst| {
+            fs.read_stream_at(&comp_stream, off, dst)
+        });
+    }
+    if flag("resident") || flag("compressed") {
+        let loc = parse_record_loc(meta)?;
         let name = meta.get("stream").and_then(Value::as_str).unwrap_or("");
         let attr_id = meta
             .get("attr_id")
             .and_then(Value::as_u64)
             .and_then(|v| u16::try_from(v).ok());
-        let runs: Vec<DataRun> = meta
-            .get("runs")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|r| {
-                        let r = r.as_array()?;
-                        Some(DataRun {
-                            vcn: r.first()?.as_u64()?,
-                            clusters: r.get(1)?.as_u64()?,
-                            lcn: r.get(2)?.as_u64(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let runs = parse_runs_json(meta.get("runs"));
         let s = Stream {
             name: name.to_string(),
             resident: flag("resident"),
@@ -566,6 +738,26 @@ fn read_entry(fs: &NtfsMounted, entry: &FsEntry, offset: u64, buf: &mut [u8]) ->
         }
         return fs.read_stream_at(&s, offset, buf);
     }
+    if let Some(arr) = meta.get("vss_extents").and_then(Value::as_array) {
+        let extents: Vec<ExtentRun> = arr
+            .iter()
+            .filter_map(|x| {
+                let x = x.as_array()?;
+                Some(ExtentRun {
+                    logical_offset: x.first()?.as_u64()?,
+                    phys_offset: x.get(1)?.as_u64(),
+                    len: x.get(2)?.as_u64()?,
+                })
+            })
+            .collect();
+        return Ok(read_from_extents(
+            fs.dev.as_ref(),
+            &extents,
+            entry.size,
+            offset,
+            buf,
+        )?);
+    }
     Ok(read_from_extents(
         fs.dev.as_ref(),
         &entry.extents,
@@ -585,10 +777,11 @@ impl MountedFs for NtfsMounted {
     }
 
     fn history_points(&self) -> std::result::Result<Vec<HistoryPoint>, BibFsError> {
-        Ok(match self.load_journal(None) {
-            Ok(Some(j)) => vec![self.journal_point(&j)],
-            _ => Vec::new(),
-        })
+        let mut points = self.vss_history_points();
+        if let Ok(Some(j)) = self.load_journal(None) {
+            points.push(self.journal_point(&j));
+        }
+        Ok(points)
     }
 
     fn scan(

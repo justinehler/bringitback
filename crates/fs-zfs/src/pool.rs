@@ -1,7 +1,9 @@
-//! Opening a single-vdev pool: label selection with `L0` → `L1` → `L2` → `L3` fallback,
-//! uberblock verification, and the verified block reader (DVA translation, ditto-copy
-//! fallback, gang blocks, checksums, decompression, caching) with the DMU object layer
-//! on top (dnode lookup, indirect block trees).
+//! Opening single- and multi-vdev ZFS pools: label selection across all four labels
+//! (`L0` → `L1` → `L2` → `L3`) on every member device, uberblock verification and
+//! rollback, and the verified block reader (multi-vdev DVA routing, mirror failover,
+//! RAID-Z1/Z2/Z3 reconstruction + bitrot healing, ditto-copy fallback, gang blocks,
+//! checksums, decompression, caching) with the DMU object layer on top (dnode lookup,
+//! indirect block trees).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
@@ -16,7 +18,7 @@ use crate::crypt::{self, MasterKey};
 use crate::dnode::{ost, Dnode, ObjsetPhys, DNODE_SIZE};
 use crate::label::{label_offsets, read_label_config, read_uberblocks, LabelConfig, Uberblock};
 use crate::nvlist::NvList;
-use crate::vdev::VdevLayout;
+use crate::vdev::{PoolTopology, VdevLayout};
 
 /// Largest logical block accepted (16 MiB `recordsize` + slack).
 pub const MAX_BLOCK: u64 = 32 << 20;
@@ -59,10 +61,11 @@ struct Cache {
     bytes: usize,
 }
 
-/// An opened pool (one vdev).
+/// An opened ZFS pool (single-disk or multi-vdev / multi-disk).
 pub struct Pool {
     dev: Arc<dyn BlockDevice>,
-    /// Status of the four labels.
+    devices: Vec<Arc<dyn BlockDevice>>,
+    /// Status of the four labels on the primary device.
     pub labels: Vec<LabelStatus>,
     /// The configuration that was used.
     pub config: Option<LabelConfig>,
@@ -72,8 +75,11 @@ pub struct Pool {
     pub active: Uberblock,
     /// Non-fatal problems found while opening.
     pub warnings: Vec<String>,
-    /// Where this disk sits in the pool (top-level vdev, mirror / raidz member).
+    /// Where the primary disk sits in the pool (top-level vdev, mirror / raidz member).
     pub layout: VdevLayout,
+    /// Multi-vdev / multi-disk pool topology used for DVA routing, mirror failover, and
+    /// RAID-Z reconstruction.
+    pub topology: PoolTopology,
     cache: Mutex<Cache>,
     /// Unlocked dataset master keys (native encryption).
     keys: RwLock<Vec<Arc<MasterKey>>>,
@@ -84,6 +90,8 @@ impl std::fmt::Debug for Pool {
         f.debug_struct("Pool")
             .field("name", &self.name())
             .field("txg", &self.active.txg)
+            .field("devices", &self.devices.len())
+            .field("degraded", &self.topology.is_degraded())
             .finish()
     }
 }
@@ -93,10 +101,12 @@ impl std::fmt::Debug for Pool {
 pub struct LabelScan {
     /// Status of each label.
     pub labels: Vec<LabelStatus>,
-    /// The first label (in `L0`…`L3` order) whose configuration verified.
+    /// The best valid label configuration (highest config txg, breaking ties by `L0`…`L3`).
     pub config: Option<LabelConfig>,
     /// Every valid uberblock (distinct txgs), newest first.
     pub uberblocks: Vec<Uberblock>,
+    /// All valid uberblocks (including distinct `rootbp` candidates at the same txg).
+    pub all_uberblocks: Vec<Uberblock>,
 }
 
 /// Reads every label. With `quick`, stops at the first label that yields both a
@@ -122,7 +132,13 @@ pub fn scan_labels(dev: &dyn BlockDevice, quick: bool) -> LabelScan {
             Ok(c) => {
                 st.config_ok = true;
                 ashift = vdev_ashift(&c.config);
-                if out.config.is_none() {
+                let replace = match &out.config {
+                    None => true,
+                    Some(prev) => {
+                        c.config.u64("txg").unwrap_or(0) > prev.config.u64("txg").unwrap_or(0)
+                    }
+                };
+                if replace {
                     out.config = Some(c);
                 }
             }
@@ -142,6 +158,7 @@ pub fn scan_labels(dev: &dyn BlockDevice, quick: bool) -> LabelScan {
     }
     // Newest first; among copies of one txg keep the lowest label.
     ubs.sort_by(|a, b| b.txg.cmp(&a.txg).then(a.label.cmp(&b.label)));
+    out.all_uberblocks = ubs.clone();
     ubs.dedup_by(|b, a| a.txg == b.txg);
     out.uberblocks = ubs;
     out
@@ -156,8 +173,196 @@ pub fn vdev_ashift(config: &NvList) -> Option<u64> {
 }
 
 impl Pool {
-    /// Opens the pool on `dev`.
+    /// Opens the pool on a single device `dev`.
     pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self, BibFsError> {
+        Self::open_single(dev)
+    }
+
+    /// Opens a single- or multi-vdev pool spanning `devs`.
+    ///
+    /// Inspects all four vdev labels (`L0`…`L3`) on every provided device, groups members
+    /// by `pool_guid`, maps each leaf disk into its exact vdev slot by leaf `guid`
+    /// (leaving missing/degraded slots as `None`), and selects the highest valid active
+    /// uberblock across all member labels with graceful rollback if newer metadata is
+    /// damaged.
+    pub fn open_multi(devs: Vec<Arc<dyn BlockDevice>>) -> Result<Self, BibFsError> {
+        if devs.is_empty() {
+            return Err(BibFsError::InvalidArgument("no devices provided".into()));
+        }
+        if devs.len() == 1 {
+            let Some(dev) = devs.into_iter().next() else {
+                return Err(BibFsError::InvalidArgument("no devices provided".into()));
+            };
+            return Self::open_single(dev);
+        }
+
+        struct ScannedDev {
+            idx: usize,
+            dev: Arc<dyn BlockDevice>,
+            scan: LabelScan,
+        }
+
+        let scanned: Vec<ScannedDev> = devs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, dev)| {
+                let scan = scan_labels(dev.as_ref(), false);
+                ScannedDev { idx, dev, scan }
+            })
+            .collect();
+
+        let mut warnings = Vec::new();
+        // Group devices that yielded a valid config by pool_guid to choose the primary pool.
+        let mut guid_stats: HashMap<Option<u64>, (usize, u64, usize)> = HashMap::new();
+        for s in &scanned {
+            let Some(cfg) = &s.scan.config else {
+                continue;
+            };
+            let pguid = cfg.config.u64("pool_guid");
+            let max_txg = s.scan.uberblocks.first().map(|u| u.txg).unwrap_or(0);
+            let entry = guid_stats.entry(pguid).or_insert((0, 0, s.idx));
+            entry.0 += 1;
+            entry.1 = entry.1.max(max_txg);
+            entry.2 = entry.2.min(s.idx);
+        }
+
+        // If no device had a valid label config, fall back to the first device that has
+        // valid uberblocks so raw uberblock recovery still works.
+        if guid_stats.is_empty() {
+            let best = scanned
+                .into_iter()
+                .max_by_key(|s| s.scan.uberblocks.first().map(|u| u.txg).unwrap_or(0));
+            return match best {
+                Some(s) if !s.scan.uberblocks.is_empty() => Self::open_single(s.dev),
+                _ => Err(corrupt("no valid uberblock in any vdev label")),
+            };
+        }
+
+        // Choose the primary pool_guid: most members, then highest uberblock txg, then earliest index.
+        let primary_guid = guid_stats
+            .into_iter()
+            .max_by(|(_, a), (_, b)| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)))
+            .map(|(g, _)| g)
+            .unwrap_or(None);
+
+        let mut members: Vec<ScannedDev> = Vec::new();
+        for s in scanned {
+            let Some(cfg) = &s.scan.config else {
+                warnings.push(format!(
+                    "device #{}: no valid vdev label configuration; skipping",
+                    s.idx
+                ));
+                continue;
+            };
+            let pguid = cfg.config.u64("pool_guid");
+            if pguid != primary_guid {
+                warnings.push(format!(
+                    "device #{}: belongs to a different pool (guid {:?}, expected {:?}); ignored",
+                    s.idx,
+                    pguid.map(|g| format!("{g:016x}")),
+                    primary_guid.map(|g| format!("{g:016x}")),
+                ));
+                continue;
+            }
+            members.push(s);
+        }
+
+        if members.is_empty() {
+            return Err(corrupt("no matching pool devices found"));
+        }
+
+        // Assemble multi-vdev topology and collect all candidate uberblocks across all member disks.
+        let mut topology = PoolTopology::default();
+        let mut attached_devs: Vec<Arc<dyn BlockDevice>> = Vec::new();
+        let mut all_ubs: Vec<Uberblock> = Vec::new();
+        let mut primary_pick: Option<(u64, u64, usize, usize)> = None;
+
+        for (pos, m) in members.iter().enumerate() {
+            let Some(cfg) = &m.scan.config else {
+                continue;
+            };
+            let layout = VdevLayout::from_config(&cfg.config);
+            for l in &m.scan.labels {
+                if let Some(e) = &l.error {
+                    warnings.push(format!(
+                        "device #{} (vdev {}): vdev label L{}: {e}",
+                        m.idx, layout.top_id, l.index
+                    ));
+                }
+            }
+            if cfg.index != 0 {
+                warnings.push(format!(
+                    "device #{} (vdev {}): primary vdev label is damaged; using configuration \
+                     from label L{}",
+                    m.idx, layout.top_id, cfg.index
+                ));
+            }
+            match topology.add_member_from_config(&cfg.config, Arc::clone(&m.dev)) {
+                Ok(true) => attached_devs.push(Arc::clone(&m.dev)),
+                Ok(false) => warnings.push(format!(
+                    "device #{} (vdev {}): duplicate member disk ignored",
+                    m.idx, layout.top_id
+                )),
+                Err(e) => warnings.push(format!(
+                    "device #{}: could not match to vdev slot ({e}); skipping",
+                    m.idx
+                )),
+            }
+            for ub in &m.scan.all_uberblocks {
+                if !all_ubs
+                    .iter()
+                    .any(|u| u.txg == ub.txg && u.rootbp == ub.rootbp)
+                {
+                    all_ubs.push(ub.clone());
+                }
+            }
+            let rank = (
+                layout.top_id,
+                layout.member_index.unwrap_or(u64::MAX),
+                m.idx,
+            );
+            let is_better = match primary_pick {
+                None => true,
+                Some((t, mi, di, _)) => rank < (t, mi, di),
+            };
+            if is_better {
+                primary_pick = Some((rank.0, rank.1, rank.2, pos));
+            }
+        }
+
+        if all_ubs.is_empty() {
+            return Err(corrupt("no valid uberblock in any vdev label"));
+        }
+        all_ubs.sort_by(|a, b| b.txg.cmp(&a.txg).then(a.label.cmp(&b.label)));
+
+        let primary_pos = primary_pick.map(|(_, _, _, p)| p).unwrap_or(0);
+        let primary = members
+            .get(primary_pos)
+            .ok_or_else(|| corrupt("no primary pool member"))?;
+        let layout = primary
+            .scan
+            .config
+            .as_ref()
+            .map(|c| VdevLayout::from_config(&c.config))
+            .unwrap_or_default();
+        if attached_devs.is_empty() {
+            attached_devs.push(Arc::clone(&primary.dev));
+        }
+        warnings.extend(topology.warnings());
+
+        Self::finalize_open(
+            Arc::clone(&primary.dev),
+            attached_devs,
+            primary.scan.labels.clone(),
+            primary.scan.config.clone(),
+            all_ubs,
+            warnings,
+            layout,
+            topology,
+        )
+    }
+
+    fn open_single(dev: Arc<dyn BlockDevice>) -> Result<Self, BibFsError> {
         let scan = scan_labels(dev.as_ref(), false);
         let mut warnings = Vec::new();
         for l in &scan.labels {
@@ -173,38 +378,85 @@ impl Pool {
                 ));
             }
         }
-        if scan.uberblocks.is_empty() {
+        if scan.all_uberblocks.is_empty() {
             return Err(corrupt("no valid uberblock in any vdev label"));
         }
-        let newest = scan.uberblocks.first().map(|u| u.txg).unwrap_or(0);
         let layout = scan
             .config
             .as_ref()
             .map(|c| VdevLayout::from_config(&c.config))
             .unwrap_or_default();
         warnings.extend(layout.warnings());
-        let mut pool = Self {
-            dev,
-            labels: scan.labels,
-            config: scan.config,
-            uberblocks: Vec::new(),
-            active: scan
-                .uberblocks
-                .first()
-                .cloned()
-                .ok_or_else(|| corrupt("no uberblock"))?,
+
+        let topology = match &scan.config {
+            Some(c) => {
+                let mut t = PoolTopology::default();
+                if t.add_member_from_config(&c.config, Arc::clone(&dev))
+                    .is_err()
+                {
+                    PoolTopology::single_disk(Arc::clone(&dev))
+                } else {
+                    t
+                }
+            }
+            None => PoolTopology::single_disk(Arc::clone(&dev)),
+        };
+
+        Self::finalize_open(
+            Arc::clone(&dev),
+            vec![dev],
+            scan.labels,
+            scan.config,
+            scan.all_uberblocks,
             warnings,
             layout,
+            topology,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_open(
+        dev: Arc<dyn BlockDevice>,
+        devices: Vec<Arc<dyn BlockDevice>>,
+        labels: Vec<LabelStatus>,
+        config: Option<LabelConfig>,
+        candidates: Vec<Uberblock>,
+        warnings: Vec<String>,
+        layout: VdevLayout,
+        topology: PoolTopology,
+    ) -> Result<Self, BibFsError> {
+        let newest = candidates.first().map(|u| u.txg).unwrap_or(0);
+        let initial_active = candidates
+            .first()
+            .cloned()
+            .ok_or_else(|| corrupt("no uberblock"))?;
+        let mut pool = Self {
+            dev,
+            devices,
+            labels,
+            config,
+            uberblocks: Vec::new(),
+            active: initial_active,
+            warnings,
+            layout,
+            topology,
             cache: Mutex::new(Cache::default()),
             keys: RwLock::new(Vec::new()),
         };
         // Keep only uberblocks whose MOS root verifies; the newest is live. Older
         // uberblocks routinely point at blocks ZFS has since freed and reused.
-        let mut good = Vec::new();
+        let mut good: Vec<Uberblock> = Vec::new();
+        let mut seen_good_txgs: HashSet<u64> = HashSet::new();
         let mut stale: Vec<(u64, String)> = Vec::new();
-        for ub in scan.uberblocks {
+        for ub in candidates {
+            if seen_good_txgs.contains(&ub.txg) {
+                continue;
+            }
             match pool.read_objset(&ub.rootbp) {
-                Ok(os) if os.os_type == ost::META => good.push(ub),
+                Ok(os) if os.os_type == ost::META => {
+                    seen_good_txgs.insert(ub.txg);
+                    good.push(ub);
+                }
                 Ok(_) => stale.push((ub.txg, "root block is not a MOS".into())),
                 Err(e) => stale.push((ub.txg, e.to_string())),
             }
@@ -226,7 +478,7 @@ impl Pool {
         let older: Vec<u64> = stale
             .iter()
             .map(|(t, _)| *t)
-            .filter(|&t| t < first.txg)
+            .filter(|&t| t < first.txg && !seen_good_txgs.contains(&t))
             .collect();
         if let (Some(lo), Some(hi)) = (older.iter().min(), older.iter().max()) {
             pool.warnings.push(format!(
@@ -240,9 +492,20 @@ impl Pool {
         Ok(pool)
     }
 
-    /// The underlying device.
+    /// The primary underlying device.
     pub fn dev(&self) -> &Arc<dyn BlockDevice> {
         &self.dev
+    }
+
+    /// All attached member devices belonging to this pool.
+    pub fn devices(&self) -> &[Arc<dyn BlockDevice>] {
+        &self.devices
+    }
+
+    /// `true` when the pool has more than one attached device or spans multiple top-level
+    /// vdevs.
+    pub fn is_multi_device(&self) -> bool {
+        self.devices.len() > 1 || self.topology.expected_top_vdevs > 1
     }
 
     /// Pool name from the label configuration.
@@ -477,54 +740,59 @@ impl Pool {
     }
 
     /// Reads the physical (still compressed) bytes of `bp`, trying every DVA until one
-    /// passes its checksum.
+    /// passes its checksum (with automatic mirror failover and RAID-Z reconstruction).
     pub fn read_physical(&self, bp: &BlkPtr, depth: u32) -> Result<Vec<u8>, BibFsError> {
         let psize = bp.psize();
         if psize > MAX_BLOCK {
             return Err(BibFsError::LimitExceeded(format!("block of {psize} bytes")));
         }
+        let verify_bp = |raw: &[u8]| -> Verify {
+            // Blocks of encrypted datasets keep a MAC in checksum words 2 and 3 (object
+            // sets carry theirs inside the block).
+            if bp.uses_crypt() && bp.typ() != crate::dnode::ot::OBJSET {
+                crypt::verify_crypt_checksum(bp, raw)
+            } else {
+                checksum::verify(bp.checksum(), raw, bp.byteorder(), &bp.cksum(), false)
+            }
+        };
         let mut last_err = corrupt("block pointer has no DVA");
         for i in 0..crypt::dva_count(bp) {
             let dva = bp.dva(i);
             if dva.is_empty() {
                 continue;
             }
-            let raw = if dva.gang {
+            let res = if dva.gang {
                 self.read_gang(bp, i, depth)
+                    .and_then(|raw| match verify_bp(&raw) {
+                        Verify::Ok | Verify::Unchecked => Ok(raw),
+                        Verify::Mismatch => Err(corrupt(format!(
+                            "{} checksum mismatch at DVA {i} (offset {:#x}, txg {})",
+                            checksum::name(bp.checksum()),
+                            dva.offset,
+                            bp.phys_birth()
+                        ))),
+                    })
             } else {
-                self.read_dva_raw(&dva, psize)
+                self.topology
+                    .read_verified(&dva, psize, &verify_bp)
+                    .map_err(|e| match e {
+                        BibFsError::Corrupt(msg) if msg.contains("checksum mismatch") => {
+                            corrupt(format!(
+                                "{} checksum mismatch at DVA {i} (offset {:#x}, txg {})",
+                                checksum::name(bp.checksum()),
+                                dva.offset,
+                                bp.phys_birth()
+                            ))
+                        }
+                        other => other,
+                    })
             };
-            let raw = match raw {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-            // Blocks of encrypted datasets keep a MAC in checksum words 2 and 3 (object
-            // sets carry theirs inside the block).
-            let v = if bp.uses_crypt() && bp.typ() != crate::dnode::ot::OBJSET {
-                crypt::verify_crypt_checksum(bp, &raw)
-            } else {
-                checksum::verify(bp.checksum(), &raw, bp.byteorder(), &bp.cksum(), false)
-            };
-            match v {
-                Verify::Ok | Verify::Unchecked => return Ok(raw),
-                Verify::Mismatch => {
-                    last_err = corrupt(format!(
-                        "{} checksum mismatch at DVA {i} (offset {:#x}, txg {})",
-                        checksum::name(bp.checksum()),
-                        dva.offset,
-                        bp.phys_birth()
-                    ));
-                }
+            match res {
+                Ok(raw) => return Ok(raw),
+                Err(e) => last_err = e,
             }
         }
         Err(last_err)
-    }
-
-    fn read_dva_raw(&self, dva: &crate::blkptr::Dva, len: u64) -> Result<Vec<u8>, BibFsError> {
-        self.layout.read(self.dev.as_ref(), dva, len)
     }
 
     fn read_gang(&self, bp: &BlkPtr, i: usize, depth: u32) -> Result<Vec<u8>, BibFsError> {
@@ -534,9 +802,17 @@ impl Pool {
             ));
         }
         let dva = bp.dva(i);
-        let hdr = self.read_dva_raw(&dva, GANG_HEADER_SIZE as u64)?;
         let id = bp.dva(0);
         let verifier = [id.vdev, id.offset, bp.phys_birth(), 0];
+        let hdr = self
+            .topology
+            .read_verified(&dva, GANG_HEADER_SIZE as u64, &|raw| {
+                if verify_embedded(raw, &verifier).is_some() {
+                    Verify::Ok
+                } else {
+                    Verify::Mismatch
+                }
+            })?;
         let e = verify_embedded(&hdr, &verifier).ok_or_else(|| {
             corrupt(format!(
                 "gang header at {:#x} fails its checksum",

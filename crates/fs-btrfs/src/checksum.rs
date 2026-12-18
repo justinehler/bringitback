@@ -130,6 +130,22 @@ pub fn verify_block(csum: CsumType, block: &[u8]) -> Verify {
     }
 }
 
+/// Verifies a data sector against an expected digest slice from `CSUM_TREE`.
+pub fn verify_data_sector(csum: CsumType, sector: &[u8], expected: &[u8]) -> Verify {
+    let n = digest_len(csum);
+    if expected.len() < n {
+        return Verify::Bad;
+    }
+    let Some(computed) = compute(csum, sector) else {
+        return Verify::Unsupported;
+    };
+    if computed.get(..n) == expected.get(..n) {
+        Verify::Ok
+    } else {
+        Verify::Bad
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 pub(crate) mod tests {
