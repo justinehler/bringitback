@@ -258,9 +258,28 @@ struct Known {
     live_dirs: HashMap<LbAddr, Option<u64>>,
     /// File Entries recovered through deleted FIDs: id and whether a directory.
     claimed: HashMap<LbAddr, (u64, bool)>,
+    /// Physical disc sectors already claimed by a live or deleted-FID File Entry.
+    claimed_sectors: HashSet<u64>,
 }
 
 impl Known {
+    fn record_live(&mut self, vol: &UdfVolume<'_>, a: LbAddr) -> bool {
+        if !self.live.insert(a) {
+            return false;
+        }
+        if let Some(sec) = vol.sector_of(a) {
+            self.claimed_sectors.insert(sec);
+        }
+        true
+    }
+
+    fn record_claimed(&mut self, vol: &UdfVolume<'_>, a: LbAddr, id: u64, is_dir: bool) {
+        self.claimed.insert(a, (id, is_dir));
+        if let Some(sec) = vol.sector_of(a) {
+            self.claimed_sectors.insert(sec);
+        }
+    }
+
     fn taken(&self, a: &LbAddr) -> bool {
         self.live.contains(a) || self.claimed.contains_key(a)
     }
@@ -303,7 +322,7 @@ pub fn scan_udf(
     {
         None => em.warn("root directory unreadable (File Set Descriptor or root ICB damaged)"),
         Some((root, rfe)) => {
-            known.live.insert(root);
+            known.record_live(vol, root);
             known.live_dirs.insert(root, None);
             let mut queue = VecDeque::from([(rfe, None::<u64>, 0usize)]);
             let mut steps = 0usize;
@@ -328,7 +347,7 @@ pub fn scan_udf(
                         continue;
                     }
                     let a = fid.icb.loc;
-                    if nodes.len() >= MAX_ENTRIES || !known.live.insert(a) {
+                    if nodes.len() >= MAX_ENTRIES || !known.record_live(vol, a) {
                         continue;
                     }
                     match vol.read_fe(a) {
@@ -403,7 +422,7 @@ pub fn scan_udf(
         };
         match fe {
             Some(fe) => {
-                known.claimed.insert(a, (id, fe.is_dir()));
+                known.record_claimed(vol, a, id, fe.is_dir());
                 let mut n = fe_node(
                     vol,
                     &fe,
@@ -585,6 +604,9 @@ impl FeSweep<'_, '_> {
             return;
         }
         let sector = off / self.vol.block_size();
+        if self.known.claimed_sectors.contains(&sector) {
+            return;
+        }
         for i in 0..self.parts.len() {
             let Some(&part) = self.parts.get(i) else {
                 break;
@@ -604,6 +626,7 @@ impl FeSweep<'_, '_> {
             }
             self.found += 1;
             self.offer(&fe);
+            break;
         }
     }
 
@@ -795,7 +818,15 @@ pub fn scan_udf_history(
                         Some(fe) => {
                             let mut n =
                                 fe_node(vol, &fe, a.key(), dir_id, &fid.name, deleted, source);
-                            n.health = Some(RecoveryHealth::Intact);
+                            n.health = Some(if n.meta.get("ad_damaged").is_some() {
+                                if n.extents.is_empty() && n.size > 0 {
+                                    RecoveryHealth::Unknown
+                                } else {
+                                    RecoveryHealth::Partial { intact_ratio: 0.5 }
+                                }
+                            } else {
+                                RecoveryHealth::Intact
+                            });
                             if fe.is_dir() && depth < MAX_DEPTH {
                                 queue.push_back((fe, Some(a.key()), depth + 1));
                             }

@@ -314,7 +314,6 @@ impl ScanHandle {
             .map(|h| {
                 convert::checkpoint_info(
                     h,
-                    live.started_ms,
                     live.view_recoverable.get(&h.sequence).copied().unwrap_or(0),
                 )
             })

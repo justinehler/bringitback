@@ -356,18 +356,72 @@ fn is_eperm(e: &std::io::Error) -> bool {
     }
 }
 
+/// Read alignment in bytes for opening `path` directly or via the privileged helper.
+///
+/// Optical drives use 2048-byte alignment (so odd-sector-count discs don't fail on their
+/// trailing sector); other raw character/Windows devices use 4096-byte alignment; regular
+/// files and non-optical Linux block devices use 1 (unaligned reads permitted).
+pub(crate) fn device_read_alignment(path: &Path) -> u32 {
+    if is_optical_device_path(path) {
+        return 2048;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if is_macos_disk_node_name(path) {
+            let s = path.to_string_lossy();
+            let id = s
+                .strip_prefix("/dev/r")
+                .or_else(|| s.strip_prefix("/dev/"))
+                .unwrap_or(&s);
+            if let Some(info) = macos::diskutil_info(id) {
+                if macos::is_optical_info(&info) {
+                    return 2048;
+                }
+            }
+        }
+        if needs_aligned_reads(path) {
+            4096
+        } else {
+            1
+        }
+    }
+    #[cfg(windows)]
+    {
+        if is_raw_device_path(path) {
+            let desc = find_descriptor(path, 0);
+            if desc.is_optical || desc.sector_size == 2048 {
+                return 2048;
+            }
+            return 4096;
+        }
+        1
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if needs_aligned_reads(path) {
+            4096
+        } else {
+            1
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        1
+    }
+}
+
 /// Opens a file or device node strictly read-only. Raw devices that need aligned reads
 /// get 2048-byte alignment for optical discs (so odd-sector-count discs don't fail on
 /// the trailing sector) and 4 KiB alignment otherwise.
 pub(crate) fn open_read_only_for(path: &Path, optical: bool) -> std::io::Result<FileBlockDevice> {
-    let align = if needs_aligned_reads(path) {
-        if optical || is_optical_device_path(path) {
+    let align = if optical {
+        if needs_aligned_reads(path) || is_optical_device_path(path) {
             2048
         } else {
-            4096
+            1
         }
     } else {
-        1
+        device_read_alignment(path)
     };
     FileBlockDevice::open_with_alignment(path, align)
 }
@@ -586,7 +640,11 @@ impl Source {
                 let mut file = open_read_only_for(&path, initial_optical).map_err(map_open_err)?;
                 let mut descriptor =
                     known_descriptor.unwrap_or_else(|| find_descriptor(&path, file.len()));
-                if descriptor.is_optical && !initial_optical && needs_aligned_reads(&path) {
+                if descriptor.is_optical
+                    && !initial_optical
+                    && needs_aligned_reads(&path)
+                    && file.block_size() != 2048
+                {
                     file = open_read_only_for(&path, true).map_err(map_open_err)?;
                 }
                 let file = if file.len() == 0 && descriptor.size_bytes > 0 {
@@ -1098,5 +1156,37 @@ mod tests {
         std::fs::write(&p, vec![0u8; 64 * 2048]).unwrap();
         let s = Source::open(&p).unwrap();
         assert!(s.descriptor().is_optical);
+    }
+
+    #[test]
+    fn device_read_alignment_and_macos_optical_info() {
+        assert_eq!(device_read_alignment(Path::new("/dev/sr0")), 2048);
+        assert_eq!(device_read_alignment(Path::new("/dev/cdrom")), 2048);
+        assert_eq!(device_read_alignment(Path::new(r"\\.\CdRom0")), 2048);
+
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("disk.img");
+        std::fs::write(&f, vec![0u8; 4096]).unwrap();
+        assert_eq!(device_read_alignment(&f), 1);
+
+        let mut d = plist::Dictionary::new();
+        assert!(!macos::is_optical_info(&d));
+        d.insert("DeviceBlockSize".into(), plist::Value::Integer(512.into()));
+        assert!(!macos::is_optical_info(&d));
+
+        let mut d_opt = plist::Dictionary::new();
+        d_opt.insert("OpticalMedia".into(), plist::Value::Boolean(true));
+        assert!(macos::is_optical_info(&d_opt));
+
+        let mut d_dev = plist::Dictionary::new();
+        d_dev.insert(
+            "OpticalDeviceType".into(),
+            plist::Value::String("DVD-ROM".into()),
+        );
+        assert!(macos::is_optical_info(&d_dev));
+
+        let mut d_bs = plist::Dictionary::new();
+        d_bs.insert("DeviceBlockSize".into(), plist::Value::Integer(2048.into()));
+        assert!(macos::is_optical_info(&d_bs));
     }
 }

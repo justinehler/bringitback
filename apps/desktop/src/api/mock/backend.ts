@@ -1129,7 +1129,7 @@ export function createMockBridge(): BibBridge {
         p.nonTriedBytes = size - p.bytesDone;
         p.rescuedBytes = p.bytesDone - p.nonTrimmedBytes;
         if (p.bytesDone >= size) {
-          if (p.nonTrimmedBytes > 0 && !req.skipBadSectors) {
+          if (p.nonTrimmedBytes > 0 && (req.skipBadSectors || (req.maxRetries ?? req.readRetries) > 0)) {
             // Trim and split the failed areas down to single bad sectors.
             p.phase = "splitting";
             p.badBytes = p.badSectors * device.sectorSize;

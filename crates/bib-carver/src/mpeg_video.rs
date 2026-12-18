@@ -28,6 +28,9 @@ use crate::util::be16_at;
 pub(crate) const DVD_SECTOR_SIZE: u64 = 2048;
 /// Mode 2 Form 2 pack size used by VCD and SVCD `.DAT` streams.
 pub(crate) const VCD_PACK_SIZE: u64 = 2324;
+/// Raw CD-ROM Mode 2 XA sector stride in 2352-byte-sectored RIFF/CDXA `.DAT` files
+/// (24-byte XA header + 2324-byte MPEG pack payload + 4-byte EDC).
+const CDXA_RAW_SECTOR_SIZE: u64 = 2352;
 
 /// Streaming read chunk size (1 MiB, a multiple of 2048).
 const SCAN_CHUNK_SIZE: usize = 1 << 20;
@@ -470,6 +473,7 @@ fn analyze_pack(data: &[u8], preferred_stride: Option<u64>) -> Option<PackAnalys
     let mut saw_sys = false;
     let mut saw_valid_pes = false;
     let mut saw_media_pes = false;
+    let mut saw_unbounded_pes = false;
     let mut saw_program_end = false;
     let mut audio_codec: Option<MpegAudioCodec> = None;
     let mut video_seq: Option<VideoSeqInfo> = None;
@@ -538,6 +542,7 @@ fn analyze_pack(data: &[u8], preferred_stride: Option<u64>) -> Option<PackAnalys
             }
             saw_valid_pes = true;
             saw_media_pes |= is_media_pes_stream_id(stream_id);
+            saw_unbounded_pes = true;
             break;
         }
         let Some(pkt_end) = cur.checked_add(6).and_then(|v| v.checked_add(pes_len)) else {
@@ -618,7 +623,7 @@ fn analyze_pack(data: &[u8], preferred_stride: Option<u64>) -> Option<PackAnalys
     } else if !saw_program_end {
         let fits_dvd = cur < dvd
             && data.len() >= dvd
-            && is_padding_slice(&data[cur..dvd])
+            && (saw_unbounded_pes || is_padding_slice(&data[cur..dvd]))
             && (data.len() == dvd
                 || preferred_stride == Some(DVD_SECTOR_SIZE)
                 || parse_mpeg_pack_header(&data[dvd..]).is_some()
@@ -626,7 +631,7 @@ fn analyze_pack(data: &[u8], preferred_stride: Option<u64>) -> Option<PackAnalys
         let fits_vcd = !fits_dvd
             && cur < vcd
             && data.len() >= vcd
-            && is_padding_slice(&data[cur..vcd])
+            && (saw_unbounded_pes || is_padding_slice(&data[cur..vcd]))
             && (data.len() == vcd
                 || preferred_stride == Some(VCD_PACK_SIZE)
                 || parse_mpeg_pack_header(&data[vcd..]).is_some()
@@ -637,6 +642,8 @@ fn analyze_pack(data: &[u8], preferred_stride: Option<u64>) -> Option<PackAnalys
         } else if fits_vcd {
             pack_len = VCD_PACK_SIZE;
             stride_hint = Some(VCD_PACK_SIZE);
+        } else if saw_unbounded_pes {
+            return None;
         }
     }
 
@@ -681,7 +688,8 @@ fn scr_span_ticks(first: u64, last: u64) -> u64 {
 struct ActiveClip {
     segments: Vec<(u64, u64)>,
     size: u64,
-    standard: MpegStreamStandard,
+    pack_standard: MpegStreamStandard,
+    video_standard: MpegStreamStandard,
     saw_pci_dsi: bool,
     saw_rdi: bool,
     saw_program_end: bool,
@@ -708,7 +716,8 @@ impl ActiveClip {
         let mut clip = Self {
             segments: vec![(pos, pa.pack_len)],
             size: pa.pack_len,
-            standard: pa.hdr.standard,
+            pack_standard: pa.hdr.standard,
+            video_standard: pa.hdr.standard,
             saw_pci_dsi: matches!(pa.nav_kind, NavKind::DvdVideoPciDsi),
             saw_rdi: matches!(pa.nav_kind, NavKind::DvdVrRdi),
             saw_program_end: pa.saw_program_end,
@@ -732,7 +741,7 @@ impl ActiveClip {
         if let Some(vs) = pa.video_seq
             && vs.is_mpeg2_ext
         {
-            clip.standard = MpegStreamStandard::Mpeg2;
+            clip.video_standard = MpegStreamStandard::Mpeg2;
         }
         clip
     }
@@ -741,7 +750,7 @@ impl ActiveClip {
         if self.pending_gap_sectors > opts.max_gap_sectors {
             return false;
         }
-        if pa.hdr.standard != self.standard {
+        if pa.hdr.standard != self.pack_standard {
             return false;
         }
         if is_scr_discontinuity(self.last_scr, pa.hdr.scr_base, opts.scr_discontinuity_ms) {
@@ -786,6 +795,9 @@ impl ActiveClip {
             self.audio_codec = pa.audio_codec;
         }
         if let Some(vs) = pa.video_seq {
+            if vs.is_mpeg2_ext {
+                self.video_standard = MpegStreamStandard::Mpeg2;
+            }
             if self.width.is_none() {
                 self.width = Some(vs.width);
                 self.height = Some(vs.height);
@@ -811,12 +823,12 @@ impl ActiveClip {
             (MpegClipSource::DvdVr, "mpg")
         } else if self.from_cdxa
             || self.stride == Some(VCD_PACK_SIZE)
-            || (self.standard == MpegStreamStandard::Mpeg1
+            || (self.video_standard == MpegStreamStandard::Mpeg1
                 && self.audio_codec == Some(MpegAudioCodec::Mp2)
                 && matches!((self.width, self.height), (Some(352), Some(240 | 288))))
         {
             (MpegClipSource::VcdSvcd, "mpg")
-        } else if self.standard == MpegStreamStandard::Mpeg2
+        } else if self.video_standard == MpegStreamStandard::Mpeg2
             && self.stride == Some(DVD_SECTOR_SIZE)
             && matches!(
                 self.audio_codec,
@@ -857,7 +869,7 @@ impl ActiveClip {
             segments: self.segments,
             size: self.size,
             extension,
-            standard: self.standard,
+            standard: self.video_standard,
             source_kind,
             audio_codec: self.audio_codec,
             width: self.width,
@@ -996,6 +1008,7 @@ pub fn scan_mpeg_clips<R: ReadAt + ?Sized>(
     let mut active: Option<ActiveClip> = None;
     let mut pos = start;
     let mut in_cdxa = false;
+    let mut cdxa_xa_stride = false;
     let mut last_reported = start;
     const PROGRESS_INTERVAL: u64 = SCAN_CHUNK_SIZE as u64;
 
@@ -1012,13 +1025,22 @@ pub fn scan_mpeg_clips<R: ReadAt + ?Sized>(
             last_reported = pos;
         }
 
-        let preferred_stride = active.as_ref().and_then(|a| a.stride);
+        let preferred_stride = if cdxa_xa_stride {
+            Some(VCD_PACK_SIZE)
+        } else {
+            active.as_ref().and_then(|a| a.stride)
+        };
         let slice = win.view(pos, MAX_PACK_PEEK)?;
         if slice.is_empty() {
             break;
         }
+        let pack_slice = if cdxa_xa_stride {
+            &slice[..slice.len().min(VCD_PACK_SIZE as usize)]
+        } else {
+            slice
+        };
 
-        if let Some(pa) = analyze_pack(slice, preferred_stride)
+        if let Some(pa) = analyze_pack(pack_slice, preferred_stride)
             && pa.valid_structure
         {
             if let Some(a) = active.as_mut() {
@@ -1039,14 +1061,22 @@ pub fn scan_mpeg_clips<R: ReadAt + ?Sized>(
                 active = Some(ActiveClip::new(pos, &pa, in_cdxa));
             }
 
-            if pa.saw_program_end
-                && let Some(finished) = active.take().and_then(|c| c.finalize(opts.min_clip_packs))
-            {
-                clips.push(finished);
+            let step = if cdxa_xa_stride {
+                CDXA_RAW_SECTOR_SIZE
+            } else {
+                pa.pack_len
+            };
+
+            if pa.saw_program_end {
+                if let Some(finished) = active.take().and_then(|c| c.finalize(opts.min_clip_packs))
+                {
+                    clips.push(finished);
+                }
                 in_cdxa = false;
+                cdxa_xa_stride = false;
             }
 
-            pos = pos.saturating_add(pa.pack_len);
+            pos = pos.saturating_add(step);
             continue;
         }
 
@@ -1058,22 +1088,29 @@ pub fn scan_mpeg_clips<R: ReadAt + ?Sized>(
         {
             if parse_mpeg_pack_header(&slice[44..]).is_some() {
                 in_cdxa = true;
+                cdxa_xa_stride = false;
                 pos = pos.saturating_add(44);
                 continue;
             }
-            // Some Mode 2 XA dumps include a 24-byte CD-ROM XA sector header before the pack.
+            // Some Mode 2 XA dumps include a 24-byte CD-ROM XA sector header before each
+            // 2324-byte pack payload (2352-byte sector stride: 24 B header + 2324 B pack + 4 B EDC).
             if slice.len() >= 44 + 24 + 12 && parse_mpeg_pack_header(&slice[44 + 24..]).is_some() {
                 in_cdxa = true;
+                cdxa_xa_stride = true;
                 pos = pos.saturating_add(44 + 24);
                 continue;
             }
         }
 
-        let gap_step = active
-            .as_ref()
-            .and_then(|a| a.stride)
-            .unwrap_or(opts.sector_size)
-            .max(1);
+        let gap_step = if cdxa_xa_stride {
+            CDXA_RAW_SECTOR_SIZE
+        } else {
+            active
+                .as_ref()
+                .and_then(|a| a.stride)
+                .unwrap_or(opts.sector_size)
+                .max(1)
+        };
 
         if let Some(a) = active.as_mut() {
             let check_len = (gap_step as usize).min(slice.len());
@@ -1088,10 +1125,12 @@ pub fn scan_mpeg_clips<R: ReadAt + ?Sized>(
                     clips.push(finished);
                 }
                 in_cdxa = false;
+                cdxa_xa_stride = false;
             }
             pos = pos.saturating_add(gap_step);
         } else {
             in_cdxa = false;
+            cdxa_xa_stride = false;
             let step = opts.sector_size.max(1);
             let rem = pos % step;
             let advance = if rem == 0 { step } else { step - rem };
@@ -1688,5 +1727,165 @@ mod tests {
             let clips = scan_mpeg_clips(&hdr[..len], &MpegScanOptions::default(), |_| {}).unwrap();
             assert!(clips.is_empty());
         }
+    }
+
+    #[test]
+    fn mpeg2_unbounded_pes_length_zero_recovers_full_clip() {
+        let mut expected = Vec::new();
+        for i in 0..10u64 {
+            let scr = i * 9000;
+            if i == 3 {
+                expected.extend_from_slice(&mpeg2_ac3_pack_2048(scr, 0));
+            } else {
+                let mut pack = mpeg2_pack_header(scr, 25_200, 0);
+                let payload = if i == 0 {
+                    video_seq_header(720, 480, 4, true)
+                } else {
+                    vec![0x00, 0x00, 0x01, 0x00, 0x12, 0x34]
+                };
+                // Build a video PES packet with PES_packet_length == 0 (unbounded, valid in ISO/IEC 13818-1).
+                let mut pes = mpeg2_pes(0xE0, &payload, 0, Some(scr + 9000), 2048 - pack.len());
+                pes[4] = 0x00;
+                pes[5] = 0x00;
+                pack.extend_from_slice(&pes);
+                assert_eq!(pack.len(), 2048);
+                expected.extend_from_slice(&pack);
+            }
+        }
+
+        let mut disc = vec![0u8; 4096];
+        let start_off = disc.len() as u64;
+        disc.extend_from_slice(&expected);
+        disc.extend_from_slice(&vec![0u8; 4096]);
+
+        let clips = scan_mpeg_clips(&disc, &MpegScanOptions::default(), |_| {}).unwrap();
+        assert_eq!(clips.len(), 1);
+        let c = &clips[0];
+        assert_eq!(c.pack_count, 10);
+        assert_eq!(c.size, expected.len() as u64);
+        assert_eq!(c.segments, vec![(start_off, expected.len() as u64)]);
+        assert_eq!(c.standard, MpegStreamStandard::Mpeg2);
+        assert_eq!(c.width, Some(720));
+        assert_eq!(c.height, Some(480));
+        assert_eq!(c.fps_x100, Some(2997));
+        assert_eq!(c.audio_codec, Some(MpegAudioCodec::Ac3));
+
+        let mut exported = Vec::new();
+        let written = export_mpeg_clip(&disc, c, &mut exported, None).unwrap();
+        assert_eq!(written, expected.len() as u64);
+        assert_eq!(exported, expected);
+    }
+
+    #[test]
+    fn riff_cdxa_2352_xa_sectored_dat_recovers_all_packs_and_exports_cleanly() {
+        let num_packs = 10u64;
+        let data_bytes = (num_packs * 2352) as u32;
+        let mut dat = Vec::new();
+        dat.extend_from_slice(b"RIFF");
+        dat.extend_from_slice(&(data_bytes + 36).to_le_bytes());
+        dat.extend_from_slice(b"CDXAfmt ");
+        dat.extend_from_slice(&16u32.to_le_bytes());
+        dat.extend_from_slice(&[0u8; 16]);
+        dat.extend_from_slice(b"data");
+        dat.extend_from_slice(&data_bytes.to_le_bytes());
+        assert_eq!(dat.len(), 44);
+
+        let mut expected_mpeg = Vec::new();
+        let mut expected_segments = Vec::new();
+        for i in 0..num_packs {
+            // 24-byte CD-ROM Mode 2 Form 2 XA sector header
+            let mut xa_hdr = [0u8; 24];
+            xa_hdr[0..12].copy_from_slice(&[
+                0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+            ]);
+            xa_hdr[15] = 0x02; // Mode 2
+            xa_hdr[18] = 0x62; // Form 2 + real-time + video
+            xa_hdr[22] = 0x62;
+            dat.extend_from_slice(&xa_hdr);
+
+            let pack_off = dat.len() as u64;
+            let seq = (i == 0).then_some((352, 240, 4));
+            let pack = mpeg1_vcd_pack_2324(i * 9000, seq, i % 3 == 2);
+            dat.extend_from_slice(&pack);
+            expected_mpeg.extend_from_slice(&pack);
+            expected_segments.push((pack_off, 2324));
+
+            // 4-byte EDC trailer
+            dat.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        }
+
+        let clips = scan_mpeg_clips(&dat, &MpegScanOptions::default(), |_| {}).unwrap();
+        assert_eq!(clips.len(), 1);
+        let c = &clips[0];
+        assert_eq!(c.pack_count, num_packs);
+        assert_eq!(c.size, num_packs * 2324);
+        assert_eq!(c.standard, MpegStreamStandard::Mpeg1);
+        assert_eq!(c.source_kind, MpegClipSource::VcdSvcd);
+        assert_eq!(c.audio_codec, Some(MpegAudioCodec::Mp2));
+        assert_eq!(c.width, Some(352));
+        assert_eq!(c.height, Some(240));
+        assert_eq!(c.fps_x100, Some(2997));
+        assert_eq!(c.segments, expected_segments);
+
+        let mut exported = Vec::new();
+        let written = export_mpeg_clip(&dat, c, &mut exported, None).unwrap();
+        assert_eq!(written, expected_mpeg.len() as u64);
+        assert_eq!(exported, expected_mpeg);
+    }
+
+    #[test]
+    fn mpeg1_packs_with_mpeg2_seq_extension_do_not_split() {
+        let mut stream = Vec::new();
+        for i in 0..10u64 {
+            let mut pack = mpeg1_pack_header(i * 9000, 3528);
+            let payload = if i == 0 {
+                // Sequence header followed by MPEG-2 sequence extension `00 00 01 B5 14 ...`
+                video_seq_header(352, 240, 4, true)
+            } else {
+                vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x0F]
+            };
+            let pes = mpeg1_pes(0xE0, &payload, 2324 - pack.len());
+            pack.extend_from_slice(&pes);
+            assert_eq!(pack.len(), 2324);
+            stream.extend_from_slice(&pack);
+        }
+
+        let clips = scan_mpeg_clips(&stream, &MpegScanOptions::default(), |_| {}).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].pack_count, 10);
+        assert_eq!(clips[0].size, 10 * 2324);
+        assert_eq!(clips[0].standard, MpegStreamStandard::Mpeg2);
+        assert_eq!(clips[0].width, Some(352));
+        assert_eq!(clips[0].height, Some(240));
+    }
+
+    #[test]
+    fn short_cdxa_program_end_resets_cdxa_state() {
+        let mut disc = Vec::new();
+        // Short 1-pack (< min_clip_packs) RIFF/CDXA clip ending with 00 00 01 B9.
+        let mut short_pack = mpeg1_pack_header(0, 3528);
+        short_pack.extend_from_slice(&mpeg1_pes(0xE0, &[0x11, 0x22], 200));
+        short_pack.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
+        disc.extend_from_slice(b"RIFF");
+        disc.extend_from_slice(&((short_pack.len() as u32) + 36).to_le_bytes());
+        disc.extend_from_slice(b"CDXAfmt ");
+        disc.extend_from_slice(&16u32.to_le_bytes());
+        disc.extend_from_slice(&[0u8; 16]);
+        disc.extend_from_slice(b"data");
+        disc.extend_from_slice(&(short_pack.len() as u32).to_le_bytes());
+        disc.extend_from_slice(&short_pack);
+        // Pad to next 2048-byte sector boundary.
+        disc.resize(2048, 0);
+
+        // Follow with a normal 10-pack MPEG-2 video-only stream (no audio, no nav -> ProgramStream).
+        for i in 0..10u64 {
+            let seq = (i == 0).then_some((720, 480, 4));
+            disc.extend_from_slice(&mpeg2_video_pack_2048(i * 9000, seq, 0));
+        }
+
+        let clips = scan_mpeg_clips(&disc, &MpegScanOptions::default(), |_| {}).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].pack_count, 10);
+        assert_eq!(clips[0].source_kind, MpegClipSource::ProgramStream);
     }
 }

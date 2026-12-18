@@ -21,7 +21,7 @@ use std::sync::Arc;
 use bib_fs::conformance::{self, TestMountedExt};
 use bib_fs::{
     BibFsError, BlockDevice, EntryKind, EntrySource, FilesystemDriver, FilesystemKind, FsEntry,
-    HistoryKind, MountedFs, ProbeConfidence, ScanEvent, ScanMode, ScanOptions,
+    HistoryKind, MountedFs, ProbeConfidence, RecoveryHealth, ScanEvent, ScanMode, ScanOptions,
 };
 use bib_io::images::optical::{parse_cue, CD_SYNC_PATTERN};
 use bib_io::images::OpticalBlockDevice;
@@ -1014,4 +1014,273 @@ fn mixed_mode_cd_recovers_iso_data_and_audio_tracks() {
     assert_eq!(&wav[0..4], b"RIFF");
     assert_eq!(&wav[8..12], b"WAVE");
     assert_eq!(&wav[44..], audio_pcm.as_slice());
+}
+
+#[test]
+fn udf_vat_deep_metadata_does_not_duplicate_live_files() {
+    // Regression test for High #4: FeSweep must track claimed physical sectors so live
+    // files on UDF 1.50 & 2.01 VAT discs are NOT re-emitted as duplicate DeletedOrphan entries.
+    for udf_201 in [false, true] {
+        let (img, _, _, _) = build_vat_image(udf_201, true);
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::with_block_size(img, 2048));
+        let fs = UdfDriver.open(dev).expect("open VAT disc");
+
+        let (entries, _) = scan_conforming(fs.as_ref(), &ScanOptions::new(ScanMode::DeepMetadata));
+
+        let live_paths = ["/shared.txt", "/v2_file.txt", "/v3_file.txt"];
+        let mut live_phys_extents: Vec<Option<u64>> = Vec::new();
+        for p in live_paths {
+            let e = find_by_path(&entries, p);
+            assert_eq!(e.source, EntrySource::Live, "udf_201={udf_201} path={p}");
+            assert!(!e.deleted, "udf_201={udf_201} path={p}");
+            live_phys_extents.extend(e.extents.iter().map(|r| r.phys_offset));
+        }
+
+        // Physical ICB blocks of live Rev 3 entries: shared.txt=40, v2_file.txt=32, v3_file.txt=42, root=44.
+        let live_phys_icbs = [32u64, 40, 42, 44];
+        let orphans: Vec<&FsEntry> = entries
+            .iter()
+            .filter(|e| e.source == EntrySource::DeletedOrphan)
+            .collect();
+        for o in &orphans {
+            let icb = o.fs_meta.get("icb_block").and_then(|v| v.as_u64());
+            let part = o.fs_meta.get("partition_ref").and_then(|v| v.as_u64());
+            if part == Some(0) {
+                assert!(
+                    !icb.is_some_and(|b| live_phys_icbs.contains(&b)),
+                    "udf_201={udf_201}: live physical ICB {icb:?} duplicated as DeletedOrphan: {o:#?}"
+                );
+            }
+            for ext in &o.extents {
+                assert!(
+                    !live_phys_extents.contains(&ext.phys_offset),
+                    "udf_201={udf_201}: live file extent {:?} duplicated as DeletedOrphan: {o:#?}",
+                    ext.phys_offset
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn enhanced_cd_extra_discovers_udf_session_2_and_vrs() {
+    // Regression test for High #9 and multi-session VRS:
+    // Session 1 = Audio Track 01 (CD-DA, LBA 0..50), Session 2 = single UDF Data Track 02
+    // starting at LBA 200 (after 150-sector PREGAP).
+    let audio_sectors = 50usize;
+    let pregap = 150u32;
+    let s2_start = audio_sectors as u32 + pregap; // LBA 200
+
+    let mut u = Udf::new("NSR03");
+    let payload = b"Hello from CD-Extra UDF Session 2!\n";
+    let mut fsd = vec![0u8; SS];
+    fsd[16..28].copy_from_slice(&ts());
+    fsd[304..336].copy_from_slice(&dstring("CDExtra Set", 32));
+    fsd[400..416].copy_from_slice(&long_ad(SS as u32, 0, 2, 0));
+    tag(&mut fsd, 256, 3, 1, 512);
+    u.write_block(1, &fsd, true);
+
+    u.fe(4, &file_fe(payload.to_vec(), 3, payload.len() as u64), true);
+    let mut root = fid_p(None, 0x0A, 2, 0, SS as u32, 2);
+    root.extend(fid_p(Some(cs0_8("cd_extra.txt")), 0, 4, 0, SS as u32, 2));
+    let mut rfe = file_fe(root.clone(), 3, root.len() as u64);
+    rfe.file_type = 4;
+    u.fe(2, &rfe, true);
+
+    let mut s2_img = u.finish(0x0201);
+    let vds_main = s2_start + 32;
+    let vds_res = s2_start + 48;
+    for (rel_base, abs_base) in [(32usize, vds_main), (48usize, vds_res)] {
+        tag(
+            &mut s2_img[rel_base * SS..(rel_base + 1) * SS],
+            1,
+            3,
+            abs_base,
+            512,
+        );
+        let pd = &mut s2_img[(rel_base + 1) * SS..(rel_base + 2) * SS];
+        pd[188..192].copy_from_slice(&(PART_START + s2_start).to_le_bytes());
+        tag(pd, 5, 3, abs_base + 1, 512);
+        let lvd = &mut s2_img[(rel_base + 2) * SS..(rel_base + 3) * SS];
+        let table_len = u32::from_le_bytes([lvd[264], lvd[265], lvd[266], lvd[267]]) as usize;
+        tag(lvd, 6, 3, abs_base + 2, 440 + table_len);
+        tag(
+            &mut s2_img[(rel_base + 3) * SS..(rel_base + 4) * SS],
+            8,
+            3,
+            abs_base + 3,
+            512,
+        );
+    }
+    for (rel_loc, abs_loc) in [
+        (256usize, s2_start + 256),
+        (
+            s2_img.len() / SS - 1,
+            s2_start + (s2_img.len() / SS - 1) as u32,
+        ),
+    ] {
+        let a = &mut s2_img[rel_loc * SS..(rel_loc + 1) * SS];
+        a[20..24].copy_from_slice(&vds_main.to_le_bytes());
+        a[28..32].copy_from_slice(&vds_res.to_le_bytes());
+        tag(a, 2, 3, abs_loc, 512);
+    }
+
+    let audio_pcm = pattern(audio_sectors * 2352, 0x42);
+    let cue = "\
+        TITLE \"Enhanced CD\"\n\
+        FILE \"audio.bin\" BINARY\n\
+          REM SESSION 1\n\
+          TRACK 01 AUDIO\n\
+            TITLE \"Intro\"\n\
+            INDEX 01 00:00:00\n\
+        FILE \"data.iso\" BINARY\n\
+          REM SESSION 2\n\
+          TRACK 02 MODE1/2048\n\
+            PREGAP 00:02:00\n\
+            INDEX 01 00:00:00\n";
+    let parsed = parse_cue(cue).expect("parse cue");
+    let layout = parsed
+        .build_layout(&[audio_pcm.len() as u64, s2_img.len() as u64])
+        .expect("layout");
+    assert_eq!(layout.data_session_start_lbas(), vec![u64::from(s2_start)]);
+
+    let dev: Arc<dyn BlockDevice> = Arc::new(
+        OpticalBlockDevice::from_devices(
+            layout,
+            vec![
+                Arc::new(MemoryBlockDevice::new(audio_pcm.clone())),
+                Arc::new(MemoryBlockDevice::with_block_size(s2_img, 2048)),
+            ],
+        )
+        .expect("optical device"),
+    );
+
+    let probe = UdfDriver
+        .probe(dev.as_ref())
+        .expect("probe CD-Extra UDF Session 2");
+    assert_eq!(probe.kind, FilesystemKind::Udf);
+    // VRS was located at session_start_lba + 16, yielding Definite confidence.
+    assert_eq!(probe.confidence, ProbeConfidence::Definite);
+    assert_eq!(probe.details["audio_tracks"], 1);
+    assert!(probe.details["recognition_sequence"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v == "NSR03")));
+
+    let fs = UdfDriver.open(dev).expect("open CD-Extra");
+    let (entries, _) = scan_conforming(fs.as_ref(), &ScanOptions::new(ScanMode::FastOnly));
+    let f = find_by_path(&entries, "/cd_extra.txt");
+    assert_eq!(read_all_conforming(fs.as_ref(), f), payload);
+
+    let audio = find_by_path(&entries, "/Audio Tracks/01 - Intro.wav");
+    let wav = read_all_conforming(fs.as_ref(), audio);
+    assert_eq!(&wav[44..], audio_pcm.as_slice());
+}
+
+#[test]
+fn udf_sparing_table_intact_copy_beats_corrupt_equal_seq_and_spared_sbd() {
+    // Regression test for Medium #12:
+    // - Sparing Table copy 0 (sector 200) has valid CRC and seq = 1.
+    // - Sparing Table copy 1 (sector 201) has equal seq = 1 but corrupted body (crc_ok = false).
+    // Copy 0 MUST win. Also verify Space Bitmap Descriptor inside a spared packet is read via
+    // sector_of() from its remapped spare sector.
+    let mut u = Udf::new("NSR03");
+    let mut fsd = vec![0u8; SS];
+    fsd[16..28].copy_from_slice(&ts());
+    fsd[304..336].copy_from_slice(&dstring("Sparable CRC", 32));
+    fsd[400..416].copy_from_slice(&long_ad(SS as u32, 0, 2, 0));
+    tag(&mut fsd, 256, 3, 1, 512);
+    u.write_block(1, &fsd, true);
+
+    let payload = pattern(SS, 0x99);
+    u.write_block(32, &[0xBA; SS], true); // defective original block 32
+    let fe = file_fe(
+        short_ad(payload.len() as u32, 0, 32),
+        0,
+        payload.len() as u64,
+    );
+    u.fe(10, &fe, true);
+
+    let mut root = fid_p(None, 0x0A, 2, 0, SS as u32, 2);
+    root.extend(fid_p(Some(cs0_8("good.bin")), 0, 10, 0, SS as u32, 2));
+    let mut rfe = file_fe(root.clone(), 3, root.len() as u64);
+    rfe.file_type = 4;
+    u.fe(2, &rfe, true);
+
+    let spare_map = sparable_part_map(0, 32, SS as u32, &[200, 201]);
+    let mut img = u.finish_with(0x0201, &[spare_map], (1, 0));
+    if img.len() < 860 * SS {
+        img.resize(860 * SS, 0);
+    }
+
+    // Move packet 0 (blocks 0..32, including SBD at block 0, FSD at 1, Root at 2, FE at 10)
+    // to spare disc sectors 782..814 and wipe the original packet 0 sectors!
+    let p0_orig = (PART_START as usize) * SS..(PART_START as usize + 32) * SS;
+    let p0_copy = img[p0_orig.clone()].to_vec();
+    img[782 * SS..(782 + 32) * SS].copy_from_slice(&p0_copy);
+    img[p0_orig].fill(0xEE);
+
+    // Copy 0 at sector 200: seq = 1, valid CRC, maps packet 0 -> 782 and packet 32 -> 750.
+    let st_good = sparing_table_sector(200, 1, &[(0, 782), (32, 750)]);
+    img[200 * SS..201 * SS].copy_from_slice(&st_good);
+
+    // Copy 1 at sector 201: equal seq = 1, maps packet 32 -> bogus sector 820, then corrupt body
+    // byte after tag() so tag checksum & location still pass while body CRC fails!
+    let mut st_corrupt = sparing_table_sector(201, 1, &[(0, 782), (32, 820)]);
+    st_corrupt[60] ^= 0x01; // flips a body byte -> crc_ok == false, tag header unchanged!
+    img[201 * SS..202 * SS].copy_from_slice(&st_corrupt);
+
+    // Real file payload in spare sector 750.
+    img[750 * SS..751 * SS].copy_from_slice(&payload);
+
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::with_block_size(img, 2048));
+    let fs = UdfDriver.open(dev).expect("open sparable");
+    assert!(
+        fs.allocation_bitmap().expect("allocation_bitmap").is_some(),
+        "SBD inside spared packet 0 must be read via sector_of()"
+    );
+    let (entries, _) = scan_conforming(fs.as_ref(), &ScanOptions::new(ScanMode::FastOnly));
+    let f = find_by_path(&entries, "/good.bin");
+    assert_eq!(read_all_conforming(fs.as_ref(), f), payload);
+}
+
+#[test]
+fn udf_history_scan_reports_extent_damage_and_wav_header_boundary() {
+    // Verify scan_udf_history reports Partial/Unknown health when allocation descriptors are
+    // damaged in a historical VAT revision.
+    let (mut img, vat1_sec, _, _) = build_vat_image(true, true);
+
+    // Replace v1_only.txt's FE at physical block 20 with a file pointing to an out-of-range
+    // allocation descriptor so `extents()` reports `damaged > 0`.
+    let bad_ads = long_ad(SS as u32, 0, 9999, 0);
+    let mut bad_fe = vec![0u8; SS];
+    bad_fe[20..22].copy_from_slice(&4u16.to_le_bytes());
+    bad_fe[24..26].copy_from_slice(&1u16.to_le_bytes());
+    bad_fe[27] = 5; // FILE
+    bad_fe[34..36].copy_from_slice(&1u16.to_le_bytes()); // long AD
+    bad_fe[56..64].copy_from_slice(&(SS as u64).to_le_bytes());
+    bad_fe[172..176].copy_from_slice(&(bad_ads.len() as u32).to_le_bytes());
+    bad_fe[176..176 + bad_ads.len()].copy_from_slice(&bad_ads);
+    tag(&mut bad_fe, 261, 3, 2, 176 + bad_ads.len());
+    let fe_off = (PART_START as usize + 20) * SS;
+    img[fe_off..fe_off + SS].copy_from_slice(&bad_fe);
+
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::with_block_size(img, 2048));
+    let fs = UdfDriver.open(dev).expect("open");
+    let mut opts = ScanOptions::new(ScanMode::FastOnly);
+    opts.history_id = Some(format!("vat:{vat1_sec}"));
+    let (entries, _) = scan_conforming(fs.as_ref(), &opts);
+    let damaged_entry = find_by_path(&entries, "/v1_only.txt");
+    assert_eq!(
+        damaged_entry.health,
+        RecoveryHealth::Partial { intact_ratio: 0.5 }
+    );
+
+    // Verify wav_header u32 boundary clamping keeps riff_size == data_size + 36.
+    for pcm in [u64::from(u32::MAX - 35), u64::from(u32::MAX), u64::MAX] {
+        let h = fs_udf::cdda::wav_header(pcm);
+        let riff_size = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+        let data_size = u32::from_le_bytes([h[40], h[41], h[42], h[43]]);
+        assert_eq!(data_size, u32::MAX - 36);
+        assert_eq!(riff_size, data_size + 36);
+    }
 }

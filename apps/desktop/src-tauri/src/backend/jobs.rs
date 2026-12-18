@@ -287,6 +287,16 @@ fn wire_confidence(c: bib_carver::Confidence) -> CarveConfidence {
     }
 }
 
+/// Maps a pass's `done` out of `total` bytes into `[range_start, range_start + range_len]`.
+pub(super) fn scale_progress(done: u64, total: u64, range_start: u64, range_len: u64) -> u64 {
+    if total == 0 {
+        return range_start;
+    }
+    let clamped = done.min(total);
+    let delta = ((u128::from(clamped) * u128::from(range_len)) / u128::from(total)) as u64;
+    range_start.saturating_add(delta)
+}
+
 /// Throttle for job progress events.
 struct Throttle(Option<Instant>);
 
@@ -767,19 +777,6 @@ impl Backend {
             req.partition_id.as_deref(),
         )?;
         let t = self.open_job_target(&source_path, target)?;
-        let target_is_optical_or_raw = t.is_optical
-            || self
-                .inner
-                .registry
-                .best_match(t.device.as_ref())
-                .is_none_or(|m| {
-                    matches!(
-                        m.result.kind,
-                        bib_fs::FilesystemKind::Udf
-                            | bib_fs::FilesystemKind::Iso9660
-                            | bib_fs::FilesystemKind::Raw
-                    )
-                });
         let cluster = req.cluster_size.filter(|c| (512..=(64 << 20)).contains(c));
         self.spawn_job(
             "videorebuild",
@@ -799,71 +796,140 @@ impl Backend {
                     Throttle(None),
                 ));
                 me.emit_video(&lock(&state).0);
-                let on_read = |end: u64| {
-                    let mut g = lock(&state);
-                    let (p, throttle) = &mut *g;
-                    p.bytes_done = p.bytes_done.max(end.min(total));
-                    if throttle.ready() {
-                        me.emit_video(p);
-                    }
-                };
                 let gate = me.inner.io_priority.gate(&t.source_path);
-                let reader = JobReader {
-                    dev: t.device.as_ref(),
-                    gate: Arc::clone(&gate),
-                    stop,
-                    high_water: AtomicU64::new(0),
-                    on_read: &on_read,
+                let probed_kind = if t.is_optical || stop.load(Ordering::Relaxed) {
+                    None
+                } else {
+                    let paced = PacedBlockDevice::new(
+                        Arc::clone(&t.device),
+                        Arc::clone(&gate),
+                        Arc::clone(stop),
+                    );
+                    me.inner.registry.best_match(&paced).map(|m| m.result.kind)
                 };
-                let opts = VideoScanOptions {
-                    cluster_size: cluster,
-                    stop_flag: Some(Arc::clone(stop)),
-                    max_videos: 2000,
-                    ..VideoScanOptions::default()
-                };
-                let result = camera_video::scan_camera_videos(&reader, &opts);
-                let mpeg_outcome = match result {
-                    Ok(scan) => {
-                        let mut stored: Vec<StoredClip> =
-                            scan.videos.into_iter().map(StoredClip::Mp4).collect();
-                        let mut cancelled = scan.cancelled || stop.load(Ordering::Relaxed);
-                        if !cancelled && (target_is_optical_or_raw || stored.is_empty()) {
-                            let noop = |_: u64| {};
-                            let mpeg_reader = JobReader {
-                                dev: t.device.as_ref(),
-                                gate: Arc::clone(&gate),
-                                stop,
-                                high_water: AtomicU64::new(0),
-                                on_read: &noop,
-                            };
-                            let mpeg_opts = MpegScanOptions {
-                                stop_flag: Some(Arc::clone(stop)),
-                                max_clips: 2000,
-                                ..MpegScanOptions::default()
-                            };
-                            match mpeg_video::scan_mpeg_clips(&mpeg_reader, &mpeg_opts, |mp| {
-                                let mut g = lock(&state);
-                                let (p, throttle) = &mut *g;
-                                p.bytes_done = p.bytes_done.max(mp.bytes_done.min(total));
-                                if throttle.ready() {
-                                    me.emit_video(p);
-                                }
-                            }) {
-                                Ok(mpeg_clips) => {
-                                    stored.extend(mpeg_clips.into_iter().map(StoredClip::Mpeg));
-                                    if stop.load(Ordering::Relaxed) {
-                                        cancelled = true;
-                                    }
-                                    Ok((stored, cancelled))
-                                }
-                                Err(_) if stop.load(Ordering::Relaxed) => Ok((stored, true)),
-                                Err(e) => Err(e),
-                            }
-                        } else {
-                            Ok((stored, cancelled))
+                let is_optical = t.is_optical
+                    || matches!(
+                        probed_kind,
+                        Some(
+                            bib_fs::FilesystemKind::Udf
+                                | bib_fs::FilesystemKind::Iso9660
+                                | bib_fs::FilesystemKind::AudioCd
+                        )
+                    );
+                let is_raw =
+                    !is_optical && matches!(probed_kind, None | Some(bib_fs::FilesystemKind::Raw));
+                let mpeg_outcome = if stop.load(Ordering::Relaxed) {
+                    Ok((Vec::new(), true))
+                } else if is_optical {
+                    // Optical discs (DVD-VR, VIDEO_TS, VCD, UDF, ISO 9660) store MPEG-1/2
+                    // program streams rather than fragmented camera FAT32 MP4s; scan MPEG
+                    // directly so scratched discs are never read twice.
+                    let noop = |_: u64| {};
+                    let mpeg_reader = JobReader {
+                        dev: t.device.as_ref(),
+                        gate: Arc::clone(&gate),
+                        stop,
+                        high_water: AtomicU64::new(0),
+                        on_read: &noop,
+                    };
+                    let mpeg_opts = MpegScanOptions {
+                        stop_flag: Some(Arc::clone(stop)),
+                        max_clips: 2000,
+                        ..MpegScanOptions::default()
+                    };
+                    match mpeg_video::scan_mpeg_clips(&mpeg_reader, &mpeg_opts, |mp| {
+                        let mut g = lock(&state);
+                        let (p, throttle) = &mut *g;
+                        p.bytes_done = p.bytes_done.max(mp.bytes_done.min(total));
+                        if throttle.ready() {
+                            me.emit_video(p);
                         }
+                    }) {
+                        Ok(mpeg_clips) => {
+                            let stored: Vec<StoredClip> =
+                                mpeg_clips.into_iter().map(StoredClip::Mpeg).collect();
+                            Ok((stored, stop.load(Ordering::Relaxed)))
+                        }
+                        Err(_) if stop.load(Ordering::Relaxed) => Ok((Vec::new(), true)),
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
+                } else {
+                    // Split progress cleanly across both passes (0..total/2 for camera
+                    // MP4/MOV, total/2..total when MPEG-1/2 runs) so progress never freezes
+                    // at 100% during the second pass.
+                    let first_half = total / 2;
+                    let second_half = total.saturating_sub(first_half);
+                    let on_read = |end: u64| {
+                        let mut g = lock(&state);
+                        let (p, throttle) = &mut *g;
+                        let scaled = scale_progress(end, total, 0, first_half);
+                        p.bytes_done = p.bytes_done.max(scaled);
+                        if throttle.ready() {
+                            me.emit_video(p);
+                        }
+                    };
+                    let reader = JobReader {
+                        dev: t.device.as_ref(),
+                        gate: Arc::clone(&gate),
+                        stop,
+                        high_water: AtomicU64::new(0),
+                        on_read: &on_read,
+                    };
+                    let opts = VideoScanOptions {
+                        cluster_size: cluster,
+                        stop_flag: Some(Arc::clone(stop)),
+                        max_videos: 2000,
+                        ..VideoScanOptions::default()
+                    };
+                    match camera_video::scan_camera_videos(&reader, &opts) {
+                        Ok(scan) => {
+                            let mut stored: Vec<StoredClip> =
+                                scan.videos.into_iter().map(StoredClip::Mp4).collect();
+                            let mut cancelled = scan.cancelled || stop.load(Ordering::Relaxed);
+                            if !cancelled && (is_raw || stored.is_empty()) {
+                                let noop = |_: u64| {};
+                                let mpeg_reader = JobReader {
+                                    dev: t.device.as_ref(),
+                                    gate: Arc::clone(&gate),
+                                    stop,
+                                    high_water: AtomicU64::new(0),
+                                    on_read: &noop,
+                                };
+                                let mpeg_opts = MpegScanOptions {
+                                    stop_flag: Some(Arc::clone(stop)),
+                                    max_clips: 2000,
+                                    ..MpegScanOptions::default()
+                                };
+                                match mpeg_video::scan_mpeg_clips(&mpeg_reader, &mpeg_opts, |mp| {
+                                    let mut g = lock(&state);
+                                    let (p, throttle) = &mut *g;
+                                    let scaled = scale_progress(
+                                        mp.bytes_done,
+                                        total,
+                                        first_half,
+                                        second_half,
+                                    );
+                                    p.bytes_done = p.bytes_done.max(scaled);
+                                    if throttle.ready() {
+                                        me.emit_video(p);
+                                    }
+                                }) {
+                                    Ok(mpeg_clips) => {
+                                        stored.extend(mpeg_clips.into_iter().map(StoredClip::Mpeg));
+                                        if stop.load(Ordering::Relaxed) {
+                                            cancelled = true;
+                                        }
+                                        Ok((stored, cancelled))
+                                    }
+                                    Err(_) if stop.load(Ordering::Relaxed) => Ok((stored, true)),
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                Ok((stored, cancelled))
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
                 };
                 let mut g = lock(&state);
                 let p = &mut g.0;

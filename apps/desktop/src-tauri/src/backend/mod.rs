@@ -790,21 +790,23 @@ mod tests {
 
     #[test]
     fn optical_imaging_profile_applies_preset_and_explicit_overrides() {
-        let req = ImagingRequest {
+        // Exact default optical request sent by ImagerModal: skip_bad_sectors = true enables
+        // multi-pass ddrescue mode (skip ahead on pass 1, then trim, split, and retry).
+        let optical_default = ImagingRequest {
             device_id: "sr0".into(),
             partition_id: None,
             destination: "/tmp/out.iso".into(),
             format: ImageFormat::Raw,
-            skip_bad_sectors: false,
-            read_retries: 0,
+            skip_bad_sectors: true,
+            read_retries: 2,
             mapfile_path: None,
-            max_retries: None,
-            skip_size: None,
-            reverse: None,
+            max_retries: Some(2),
+            skip_size: Some(1 << 20),
+            reverse: Some(false),
             optical_profile: Some(true),
         };
         let opts = resolve_imaging_options(
-            &req,
+            &optical_default,
             false,
             Path::new("/tmp/out.iso.map"),
             Arc::new(AtomicBool::new(false)),
@@ -814,6 +816,36 @@ mod tests {
         assert_eq!(opts.skip_size, 1 << 20);
         assert_eq!(opts.max_retries, 2);
         assert!(opts.retry_bad_sectors);
+        assert!(opts.trim);
+        assert!(opts.split);
+        assert!(!opts.reverse);
+
+        // Exact default HDD request sent by ImagerModal.
+        let hdd_default = ImagingRequest {
+            device_id: "disk0".into(),
+            partition_id: None,
+            destination: "/tmp/out.img".into(),
+            format: ImageFormat::Raw,
+            skip_bad_sectors: true,
+            read_retries: 1,
+            mapfile_path: None,
+            max_retries: Some(1),
+            skip_size: Some(64 << 20),
+            reverse: Some(false),
+            optical_profile: None,
+        };
+        let opts_hdd = resolve_imaging_options(
+            &hdd_default,
+            false,
+            Path::new("/tmp/out.img.map"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(opts_hdd.chunk_size, 1 << 20);
+        assert_eq!(opts_hdd.skip_size, 64 << 20);
+        assert_eq!(opts_hdd.max_retries, 1);
+        assert!(opts_hdd.retry_bad_sectors);
+        assert!(opts_hdd.trim);
+        assert!(opts_hdd.split);
 
         // Auto-enabled when source is optical and optical_profile is None, with explicit overrides.
         let req_auto = ImagingRequest {
@@ -821,7 +853,7 @@ mod tests {
             max_retries: Some(4),
             skip_size: Some(256 << 10),
             reverse: Some(true),
-            ..req.clone()
+            ..optical_default.clone()
         };
         let opts_auto = resolve_imaging_options(
             &req_auto,
@@ -833,21 +865,43 @@ mod tests {
         assert_eq!(opts_auto.sector_size, 2048);
         assert_eq!(opts_auto.max_retries, 4);
         assert_eq!(opts_auto.skip_size, 256 << 10);
+        assert!(opts_auto.retry_bad_sectors);
+        assert!(opts_auto.trim);
+        assert!(opts_auto.split);
         assert!(opts_auto.reverse);
 
-        // Explicit skip_bad_sectors overrides retries to 0.
-        let req_skip = ImagingRequest {
-            skip_bad_sectors: true,
-            ..req
+        // Turning skip_bad_sectors off disables pass-1 skip-ahead (skip_size = 0) while
+        // still honoring configured retries.
+        let req_no_skip = ImagingRequest {
+            skip_bad_sectors: false,
+            ..optical_default.clone()
         };
-        let opts_skip = resolve_imaging_options(
-            &req_skip,
+        let opts_no_skip = resolve_imaging_options(
+            &req_no_skip,
             true,
             Path::new("/tmp/out.iso.map"),
             Arc::new(AtomicBool::new(false)),
         );
-        assert!(!opts_skip.retry_bad_sectors);
-        assert_eq!(opts_skip.max_retries, 0);
+        assert_eq!(opts_no_skip.skip_size, 0);
+        assert!(opts_no_skip.retry_bad_sectors);
+        assert_eq!(opts_no_skip.max_retries, 2);
+
+        // Turning both skip_bad_sectors off and retries to 0 runs a single copy-only pass.
+        let req_copy_only = ImagingRequest {
+            skip_bad_sectors: false,
+            read_retries: 0,
+            max_retries: Some(0),
+            ..optical_default
+        };
+        let opts_copy_only = resolve_imaging_options(
+            &req_copy_only,
+            true,
+            Path::new("/tmp/out.iso.map"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(opts_copy_only.skip_size, 0);
+        assert!(!opts_copy_only.retry_bad_sectors);
+        assert_eq!(opts_copy_only.max_retries, 0);
     }
 
     fn iso_both32(v: u32) -> [u8; 8] {
@@ -1279,5 +1333,88 @@ mod tests {
         assert!(exported.complete);
         assert!(exported.path.ends_with(".mpg"), "{}", exported.path);
         assert_eq!(std::fs::read(&exported.path).unwrap(), clip_bytes);
+    }
+
+    #[test]
+    fn video_reassembly_scales_two_pass_progress_and_handles_iso_optical() {
+        assert_eq!(jobs::scale_progress(0, 0, 0, 0), 0);
+        let total = 1001u64;
+        let first = total / 2;
+        let second = total - first;
+        assert_eq!(jobs::scale_progress(0, total, 0, first), 0);
+        assert_eq!(jobs::scale_progress(total, total, 0, first), first);
+        assert_eq!(jobs::scale_progress(0, total, first, second), first);
+        assert_eq!(jobs::scale_progress(total, total, first, second), total);
+        assert_eq!(
+            jobs::scale_progress(total.saturating_mul(2), total, first, second),
+            total
+        );
+
+        struct VideoSink(Mutex<Vec<VideoRebuildProgress>>);
+        impl EventSink for VideoSink {
+            fn scan_event(&self, _: &str, _: &ScanEvent) {}
+            fn recovery_progress(&self, _: &RecoveryProgress) {}
+            fn imaging_progress(&self, _: &ImagingProgress) {}
+            fn video_rebuild_progress(&self, p: &VideoRebuildProgress) {
+                self.0.lock().unwrap().push(p.clone());
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Build a valid ISO 9660 image and append a 12-pack DVD-VR MPEG-2 clip so
+        // video reassembly detects ISO 9660 inside the background worker and scans MPEG directly.
+        let mut img = build_multisession_iso_bytes(64);
+        let clip_start = img.len();
+        img.extend_from_slice(&synthetic_vro_mpeg2_pack(0, false, true, false));
+        img.extend_from_slice(&synthetic_vro_mpeg2_pack(3000, true, false, false));
+        img.extend_from_slice(&synthetic_vro_mpeg2_pack(6000, false, false, true));
+        for i in 3u64..12 {
+            img.extend_from_slice(&synthetic_vro_mpeg2_pack(i * 3000, false, false, false));
+        }
+        img.extend(vec![0u8; 4 * 2048]);
+
+        let iso_path = tmp.path().join("disc.iso");
+        std::fs::write(&iso_path, &img).unwrap();
+
+        let sink = Arc::new(VideoSink(Mutex::new(Vec::new())));
+        let backend =
+            Backend::new(tmp.path().join("work"), sink.clone()).with_job_delay(Duration::ZERO);
+        let dev = backend.open_disk_image(iso_path.to_str().unwrap()).unwrap();
+        let job_id = backend
+            .start_video_reassembly(VideoReassemblyRequest {
+                session_id: None,
+                device_id: Some(dev.id),
+                partition_id: None,
+                cluster_size: None,
+            })
+            .unwrap();
+
+        let start = Instant::now();
+        let done = loop {
+            if let Some(p) = sink
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|p| p.job_id == job_id && p.state != JobState::Running)
+                .cloned()
+            {
+                break p;
+            }
+            assert!(start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(done.state, JobState::Done, "{:?}", done.error);
+        assert_eq!(done.clips.len(), 1);
+        assert_eq!(done.clips[0].offset, clip_start as u64);
+        assert_eq!(done.bytes_done, done.bytes_total);
+
+        let events = sink.0.lock().unwrap();
+        let mut prev = 0u64;
+        for ev in events.iter().filter(|e| e.job_id == job_id) {
+            assert!(ev.bytes_done >= prev, "progress must be monotonic");
+            assert!(ev.bytes_done <= ev.bytes_total);
+            prev = ev.bytes_done;
+        }
     }
 }

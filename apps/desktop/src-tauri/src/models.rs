@@ -825,6 +825,9 @@ pub struct ImagingRequest {
     pub partition_id: Option<String>,
     pub destination: String,
     pub format: ImageFormat,
+    /// Multi-pass `ddrescue` mode: skip ahead past unreadable areas on the first pass and
+    /// return to trim, split and retry them afterward. When `false`, skip-ahead is disabled
+    /// (`skip_size = 0`); if retries are also `0`, only the copying pass runs.
     pub skip_bad_sectors: bool,
     pub read_retries: u8,
     /// Rescue map (GNU ddrescue format, or JSON when it ends in `.json`). An existing map

@@ -815,6 +815,11 @@ impl Backend {
 /// [`ImagingOptions::optical_rescue`] when `req.optical_profile` is `Some(true)` or when
 /// `req.optical_profile` is `None` and the source is optical, then applying explicit
 /// overrides from `req`.
+///
+/// `req.skip_bad_sectors == true` enables multi-pass `ddrescue` mode (skip ahead on the
+/// first pass, then trim, split, and retry unreadable areas). `false` disables pass-1
+/// skip-ahead (`skip_size = 0`), while still trimming/splitting/retrying if retries are
+/// requested (`max_retries > 0`).
 pub(super) fn resolve_imaging_options(
     req: &ImagingRequest,
     is_optical: bool,
@@ -827,9 +832,7 @@ pub(super) fn resolve_imaging_options(
     } else {
         ImagingOptions::default()
     };
-    let max_retries = if req.skip_bad_sectors {
-        0
-    } else if let Some(m) = req.max_retries {
+    let max_retries = if let Some(m) = req.max_retries {
         m.min(16)
     } else if req.read_retries > 0 {
         u32::from(req.read_retries).min(16)
@@ -838,10 +841,17 @@ pub(super) fn resolve_imaging_options(
     } else {
         0
     };
+    let skip_size = if req.skip_bad_sectors {
+        req.skip_size.unwrap_or(defaults.skip_size)
+    } else {
+        0
+    };
     ImagingOptions {
-        retry_bad_sectors: !req.skip_bad_sectors,
+        retry_bad_sectors: req.skip_bad_sectors || max_retries > 0,
+        trim: true,
+        split: true,
         max_retries,
-        skip_size: req.skip_size.unwrap_or(defaults.skip_size),
+        skip_size,
         reverse: req.reverse.unwrap_or(defaults.reverse),
         overwrite: true,
         mapfile_path: Some(map_path.to_path_buf()),

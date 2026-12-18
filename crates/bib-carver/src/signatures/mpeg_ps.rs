@@ -26,6 +26,11 @@ const MAX_PES_PER_PACK: usize = 64;
 const MAX_ZERO_GAP_SECTORS: u64 = 8;
 /// Maximum pack iterations per candidate to guarantee bounded runtime on hostile inputs.
 const MAX_PACK_ITERATIONS: u64 = 32_000_000;
+/// Maximum number of tiny non-sector-aligned (`< 512` byte) packs accepted per candidate
+/// so crafted dummy-pack streams cannot spin millions of iterations.
+const MAX_SMALL_PACKS: u64 = 65_536;
+/// Pack span threshold below which packs count toward [`MAX_SMALL_PACKS`].
+const SMALL_PACK_THRESHOLD: u64 = 512;
 
 /// Returns `true` if every byte in `[start, end)` is `0x00` or `0xFF` (sector padding).
 fn range_is_padding(src: &mut Src<'_>, start: u64, end: u64) -> bool {
@@ -109,13 +114,15 @@ impl Detector for MpegPs {
         let mut pos = 0u64;
         let mut last_valid_end = 0u64;
         let mut pack_count = 0u64;
+        let mut small_pack_count = 0u64;
         let mut has_media_pes = false;
         let mut has_dvd_nav = false;
         let mut saw_program_end = false;
         let mut clamped = false;
         let mut detected_stride: Option<u64> = None;
 
-        while pos < limit && pack_count < MAX_PACK_ITERATIONS {
+        while pos < limit && pack_count < MAX_PACK_ITERATIONS && small_pack_count < MAX_SMALL_PACKS
+        {
             if pack_count.is_multiple_of(256) && src.cancelled() {
                 return None;
             }
@@ -245,6 +252,9 @@ impl Detector for MpegPs {
                     detected_stride.get_or_insert(VCD_PACK_SIZE);
                 }
                 if peek_pack_header(src, cur).is_some_and(|nh| nh.standard == first_hdr.standard) {
+                    if pack_span < SMALL_PACK_THRESHOLD {
+                        small_pack_count = small_pack_count.saturating_add(1);
+                    }
                     last_valid_end = cur;
                     pos = cur;
                     continue;
@@ -490,5 +500,30 @@ mod tests {
             .carve(disk.as_slice(), &CarveConfig::default())
             .unwrap();
         assert!(hits.is_empty(), "unexpected false positive hits: {hits:?}");
+    }
+
+    #[test]
+    fn carver_caps_tiny_dummy_pack_streams() {
+        use super::MAX_SMALL_PACKS;
+
+        // Build a 20-byte MPEG-1 dummy pack (12-byte header + 8-byte video PES).
+        let mut dummy_pack = mpeg1_pack_header(0, 3528);
+        dummy_pack.extend_from_slice(&[0x00, 0x00, 0x01, 0xE0, 0x00, 0x02, 0x0F, 0xAA]);
+        assert_eq!(dummy_pack.len(), 20);
+
+        let extra_packs = 256u64;
+        let total_packs = (MAX_SMALL_PACKS + extra_packs) as usize;
+        let mut hostile = Vec::with_capacity(total_packs * dummy_pack.len());
+        for _ in 0..total_packs {
+            hostile.extend_from_slice(&dummy_pack);
+        }
+
+        let hits = Carver::new()
+            .carve(hostile.as_slice(), &CarveConfig::default())
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].kind, SignatureKind::MpegPs);
+        assert_eq!(hits[0].offset, 0);
+        assert_eq!(hits[0].size, MAX_SMALL_PACKS * dummy_pack.len() as u64);
     }
 }

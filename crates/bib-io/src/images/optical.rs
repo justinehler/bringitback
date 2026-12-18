@@ -391,7 +391,9 @@ impl ParsedCue {
                 // Advance past any unindexed gap + INDEX 00..INDEX 01 frames in the file.
                 let advance_frames = add(lead_gap, pregap_frames)?;
                 file_byte_cursor = add(file_byte_cursor, mul(advance_frames, sec_bytes)?)?;
-                disc_lba = add(disc_lba, lead_gap)?;
+                if i > 0 {
+                    disc_lba = add(disc_lba, lead_gap)?;
+                }
                 pregap_frames
             } else {
                 let lead_frames = ct.index1.saturating_sub(prev_file_frame);
@@ -400,7 +402,12 @@ impl ParsedCue {
             };
 
             let total_pregap = add(ct.pregap, in_file_pregap)?;
-            disc_lba = add(disc_lba, total_pregap)?;
+            // Track 1 INDEX 01 always starts at disc LBA 0 (its pregap sits in the
+            // negative 00:00:00..00:02:00 lead-in window). Only subsequent tracks'
+            // pregaps advance the logical disc LBA cursor.
+            if i > 0 {
+                disc_lba = add(disc_lba, total_pregap)?;
+            }
 
             if file_byte_cursor > data_end {
                 return Err(corrupt(format!(
@@ -1102,10 +1109,50 @@ pub fn parse_ccd(text: &str, img_len: u64) -> Result<OpticalLayout> {
 
 // ------------------------------------------------------------------ Nero (.nrg)
 
+/// Returns `true` if `tag` is a known Nero `.nrg` metadata chunk identifier.
+pub(crate) fn is_known_nrg_chunk_tag(tag: &[u8]) -> bool {
+    matches!(
+        tag,
+        b"CUEX"
+            | b"CUES"
+            | b"DAOX"
+            | b"DAOI"
+            | b"ETN2"
+            | b"ETNF"
+            | b"SINF"
+            | b"CDTX"
+            | b"MTYP"
+            | b"END!"
+    )
+}
+
 /// Detects a Nero `.nrg` v1 (`NERO` + u32 BE) or v2 (`NER5` + u64 BE) footer in `tail`
 /// (the last bytes of a `len`-byte file).
 pub(crate) fn looks_like_nrg_footer(tail: &[u8], len: u64) -> bool {
-    parse_nrg_footer_from_tail(tail, len).is_some()
+    let Some((chunk_offset, _footer_offset)) = parse_nrg_footer_from_tail(tail, len) else {
+        return false;
+    };
+    let valid_len = len.min(tail.len() as u64);
+    let tail_start = len.saturating_sub(valid_len);
+    if chunk_offset >= tail_start {
+        if let Ok(rel) = usize::try_from(chunk_offset - tail_start) {
+            if let Some(tag) = tail.get(rel..rel + 4) {
+                return is_known_nrg_chunk_tag(tag);
+            }
+        }
+    }
+    true
+}
+
+/// Verifies that `dev` has a valid Nero `.nrg` footer AND that the 4 bytes at
+/// `chunk_offset` match a known Nero chunk tag.
+pub(crate) fn looks_like_nrg_device(dev: &dyn BlockDevice, tail: &[u8]) -> Result<bool> {
+    let Some((chunk_offset, _footer_offset)) = parse_nrg_footer_from_tail(tail, dev.len()) else {
+        return Ok(false);
+    };
+    let mut tag = [0u8; 4];
+    dev.read_exact_at(chunk_offset, &mut tag)?;
+    Ok(is_known_nrg_chunk_tag(&tag))
 }
 
 /// Returns `(chunk_offset, footer_offset)` if `tail` ends with a valid `NER5` or `NERO`
@@ -1169,7 +1216,8 @@ fn nrg_mode_to_track(
         0x05 => (TrackMode::Mode1, 2352),
         0x06 => (TrackMode::Mode2Form1, 2352),
         0x07 => (TrackMode::Audio, 2352),
-        0x0f..=0x11 => (TrackMode::Raw, 2352),
+        0x0f => (TrackMode::Mode1, 2352),
+        0x10 | 0x11 => (TrackMode::Mode2Form1, 2352),
         other => match hint_sector_size {
             Some(2048) => (TrackMode::Mode1, 2048),
             Some(2336) => (TrackMode::Mode2Form1, 2336),
@@ -1386,7 +1434,7 @@ pub fn parse_nrg(dev: &dyn BlockDevice) -> Result<OpticalLayout> {
                         let f = decode_bcd(*entry.get(7).unwrap_or(&0)).map(u64::from);
                         match (m, s, f) {
                             (Some(m), Some(s), Some(f)) if s < 60 && f < 75 => {
-                                Some((m * 60 + s) * 75 + f)
+                                ((m * 60 + s) * 75 + f).checked_sub(150)
                             }
                             _ => None,
                         }
@@ -1636,25 +1684,29 @@ fn resolve_companion_file(sheet_dir: &Path, name: &str) -> Result<PathBuf> {
             }
         }
     }
-    let meta = std::fs::metadata(&candidate)
+    // Fail closed: canonicalize both directory and candidate, verify containment,
+    // and ensure the resolved target is a regular file.
+    let canon_dir = std::fs::canonicalize(base_dir).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("optical sheet directory `{}`: {e}", base_dir.display()),
+        )
+    })?;
+    let canon_file = std::fs::canonicalize(&candidate)
+        .map_err(|e| io::Error::new(e.kind(), format!("optical companion file `{name}`: {e}")))?;
+    if !canon_file.starts_with(&canon_dir) {
+        return Err(invalid_input(format!(
+            "optical companion file `{name}` escapes the sheet directory"
+        )));
+    }
+    let meta = std::fs::metadata(&canon_file)
         .map_err(|e| io::Error::new(e.kind(), format!("optical companion file `{name}`: {e}")))?;
     if !meta.is_file() {
         return Err(unsupported(format!(
             "optical companion file `{name}` is not a regular file"
         )));
     }
-    // Verify symlinks cannot escape `base_dir`.
-    if let (Ok(canon_dir), Ok(canon_file)) = (
-        std::fs::canonicalize(base_dir),
-        std::fs::canonicalize(&candidate),
-    ) {
-        if !canon_file.starts_with(&canon_dir) {
-            return Err(invalid_input(format!(
-                "optical companion file `{name}` escapes the sheet directory"
-            )));
-        }
-    }
-    Ok(candidate)
+    Ok(canon_file)
 }
 
 /// Resolves the sibling `.img` (case-insensitive) for a `.ccd` descriptor.
@@ -1764,44 +1816,119 @@ impl OpticalBlockDevice {
             }
         }
         let mut dev = Self { layout, files };
+        dev.refine_raw_tracks();
         dev.refine_mode2_tracks();
         Ok(dev)
     }
 
-    /// Probes the first sector of each Mode 2 / 2352 (or 2336) track to distinguish XA
-    /// Form 1 (2048-byte user payload) from Form 2 (2324-byte user payload) via subheader
-    /// byte 18 bit 5 (`0x20`).
-    fn refine_mode2_tracks(&mut self) {
+    /// Probes the first sector of any 2352-byte [`TrackMode::Raw`] track for a 12-byte CD-ROM
+    /// sync header + mode byte so raw data tracks are classified cleanly rather than
+    /// zero-filled during logical reads.
+    fn refine_raw_tracks(&mut self) {
         for track in &mut self.layout.tracks {
-            if track.mode != TrackMode::Mode2Form1 || track.sector_count == 0 {
+            if track.mode != TrackMode::Raw
+                || track.raw_sector_size != OPTICAL_RAW_SECTOR_SIZE
+                || track.sector_count == 0
+            {
                 continue;
             }
             let Some(backing) = self.files.get(track.file_index) else {
                 continue;
             };
-            if track.raw_sector_size == OPTICAL_RAW_SECTOR_SIZE {
-                let mut hdr = [0u8; 24];
-                if backing
-                    .dev
-                    .read_exact_at(track.file_byte_offset, &mut hdr)
-                    .is_ok()
-                    && hdr.get(15) == Some(&2)
-                    && hdr.get(18).is_some_and(|&b| (b & 0x20) != 0)
-                {
-                    track.mode = TrackMode::Mode2Form2;
-                    track.user_sector_size = 2324;
+            let mut hdr = [0u8; 24];
+            if backing
+                .dev
+                .read_exact_at(track.file_byte_offset, &mut hdr)
+                .is_ok()
+            {
+                let probed = if hdr.get(0..12) == Some(CD_SYNC_PATTERN.as_slice()) {
+                    match hdr.get(15) {
+                        Some(&1) => TrackMode::Mode1,
+                        Some(&2) => TrackMode::Mode2Form1,
+                        _ => TrackMode::Audio,
+                    }
+                } else {
+                    TrackMode::Audio
+                };
+                if let Some(geom) = SectorGeometry::for_mode(probed, OPTICAL_RAW_SECTOR_SIZE) {
+                    track.mode = probed;
+                    track.data_offset = geom.data_offset;
+                    track.user_sector_size = geom.user_size;
                 }
-            } else if track.raw_sector_size == 2336 {
-                let mut subhdr = [0u8; 8];
-                if backing
-                    .dev
-                    .read_exact_at(track.file_byte_offset, &mut subhdr)
-                    .is_ok()
-                    && subhdr.get(2).is_some_and(|&b| (b & 0x20) != 0)
-                {
-                    track.mode = TrackMode::Mode2Form2;
-                    track.user_sector_size = 2324;
+            }
+        }
+    }
+
+    /// Samples sectors across each Mode 2 / 2352 (or 2336) track to classify purely Form 2
+    /// (2324-byte user payload) tracks via XA subheader bit 5 (`0x20`), while keeping mixed
+    /// Form 1 + Form 2 CD-ROM XA tracks as [`TrackMode::Mode2Form1`] (2048-byte logical view).
+    fn refine_mode2_tracks(&mut self) {
+        for track in &mut self.layout.tracks {
+            if track.mode != TrackMode::Mode2Form1 || track.sector_count == 0 {
+                continue;
+            }
+            if track.raw_sector_size != OPTICAL_RAW_SECTOR_SIZE && track.raw_sector_size != 2336 {
+                continue;
+            }
+            let Some(backing) = self.files.get(track.file_index) else {
+                continue;
+            };
+
+            // Sample the first up to 17 sectors (covering sector 0 through ISO 9660 PVD at
+            // sector 16) plus evenly spaced sectors through the end of the track.
+            let mut sample_indices: Vec<u64> = (0..track.sector_count.min(17)).collect();
+            if track.sector_count > 17 {
+                let rem = track.sector_count - 17;
+                let step = (rem / 8).max(1);
+                let mut idx = 17u64;
+                while idx < track.sector_count && sample_indices.len() < 25 {
+                    sample_indices.push(idx);
+                    idx = idx.saturating_add(step);
                 }
+                let last = track.sector_count - 1;
+                if sample_indices.last() != Some(&last) {
+                    sample_indices.push(last);
+                }
+            }
+
+            let sec_bytes = u64::from(track.raw_sector_size);
+            let mut saw_form1 = false;
+            let mut saw_form2 = false;
+            for rel_lba in sample_indices {
+                let Some(sector_off) = rel_lba
+                    .checked_mul(sec_bytes)
+                    .and_then(|off| track.file_byte_offset.checked_add(off))
+                else {
+                    break;
+                };
+                if track.raw_sector_size == OPTICAL_RAW_SECTOR_SIZE {
+                    let mut hdr = [0u8; 24];
+                    if backing.dev.read_exact_at(sector_off, &mut hdr).is_ok()
+                        && hdr.get(15) == Some(&2)
+                    {
+                        if hdr.get(18).is_some_and(|&b| (b & 0x20) != 0) {
+                            saw_form2 = true;
+                        } else {
+                            saw_form1 = true;
+                            break;
+                        }
+                    }
+                } else {
+                    let mut subhdr = [0u8; 8];
+                    if backing.dev.read_exact_at(sector_off, &mut subhdr).is_ok() {
+                        if subhdr.get(2).is_some_and(|&b| (b & 0x20) != 0) {
+                            saw_form2 = true;
+                        } else {
+                            saw_form1 = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if saw_form2 && !saw_form1 {
+                track.mode = TrackMode::Mode2Form2;
+                track.user_sector_size = 2324;
             }
         }
     }
@@ -1882,13 +2009,10 @@ impl OpticalBlockDevice {
         let mode_byte = *head.get(15).unwrap_or(&1);
         let mode = match mode_byte {
             1 => TrackMode::Mode1,
-            2 => {
-                if head.get(18).is_some_and(|&b| (b & 0x20) != 0) {
-                    TrackMode::Mode2Form2
-                } else {
-                    TrackMode::Mode2Form1
-                }
-            }
+            // Start as Mode2Form1; `from_devices` -> `refine_mode2_tracks` probes multiple
+            // sectors so mixed Form 1 + Form 2 XA images stay Mode2Form1 while pure Form 2
+            // images refine to Mode2Form2.
+            2 => TrackMode::Mode2Form1,
             _ => return Err(corrupt("unsupported raw CD-ROM mode byte")),
         };
         let geometry = SectorGeometry::for_mode(mode, OPTICAL_RAW_SECTOR_SIZE)
@@ -2692,6 +2816,311 @@ INDEX 1=7
         fake[0..12].copy_from_slice(&CD_SYNC_PATTERN);
         fake[15] = 1;
         assert!(!looks_like_raw_2352_cd(&fake, fake.len() as u64));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cue_rejects_symlink_escape_and_returns_canonical_path() {
+        let outer = testgen::scratch_dir("optical-symlink-outer");
+        let sheet_dir = outer.join("sheet");
+        std::fs::create_dir_all(&sheet_dir).unwrap();
+
+        let p0 = tagged_payload(0xD1, 0);
+        let secret_path = outer.join("secret.bin");
+        std::fs::write(&secret_path, make_mode1_2352_sector(0, &p0)).unwrap();
+
+        let escape_link = sheet_dir.join("escape.bin");
+        std::os::unix::fs::symlink(&secret_path, &escape_link).unwrap();
+
+        let cue = "FILE \"escape.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+        let cue_path = sheet_dir.join("escape.cue");
+        std::fs::write(&cue_path, cue).unwrap();
+
+        let err = OpticalBlockDevice::open_cue(&cue_path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // A valid companion file inside `sheet_dir` resolves to its canonical path.
+        let local_bin = sheet_dir.join("local.bin");
+        std::fs::write(&local_bin, make_mode1_2352_sector(0, &p0)).unwrap();
+        let resolved = resolve_companion_file(&sheet_dir, "local.bin").unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&local_bin).unwrap());
+
+        std::fs::remove_dir_all(&outer).unwrap();
+    }
+
+    #[test]
+    fn nrg_v1_cues_subtracts_150_frame_lead_in() {
+        let p0 = tagged_payload(0xE1, 0);
+        let p1 = tagged_payload(0xE2, 1);
+        let mut nrg = Vec::new();
+        nrg.extend_from_slice(&make_mode1_2352_sector(0, &p0));
+        nrg.extend_from_slice(&make_mode1_2352_sector(1, &p1));
+        let chunk_off = nrg.len() as u32;
+
+        // CUES chunk: 8-byte entries [adr_ctrl, track_bcd, index_bcd, 0, 0, M_bcd, S_bcd, F_bcd]
+        // Track 0x00 INDEX 00 at 00:00:00 (lead-in)
+        // Track 0x01 INDEX 00 at 00:00:00 (pregap)
+        // Track 0x01 INDEX 01 at 00:02:00 (150 frames -> LBA 0)
+        // Track 0xAA INDEX 01 at 00:02:02 (152 frames -> LBA 2)
+        let mut cues = Vec::new();
+        cues.extend_from_slice(&[0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        cues.extend_from_slice(&[0x41, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        cues.extend_from_slice(&[0x41, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        cues.extend_from_slice(&[0x41, 0xAA, 0x01, 0x00, 0x00, 0x00, 0x02, 0x02]);
+
+        // Case A: CUES-only Nero v1 image.
+        let mut nrg_cues_only = nrg.clone();
+        push_nrg_chunk(&mut nrg_cues_only, b"CUES", &cues);
+        push_nrg_chunk(&mut nrg_cues_only, b"END!", &[]);
+        nrg_cues_only.extend_from_slice(b"NERO");
+        nrg_cues_only.extend_from_slice(&chunk_off.to_be_bytes());
+
+        let (dev_a, fmt_a) =
+            open_device_auto(Arc::new(MemoryBlockDevice::new(nrg_cues_only))).unwrap();
+        assert_eq!(fmt_a, ImageFormat::NeroNrg);
+        let la = dev_a.optical_layout().unwrap();
+        assert_eq!(la.tracks.len(), 1);
+        assert_eq!(la.tracks[0].start_lba, 0);
+        assert_eq!(la.tracks[0].sector_count, 2);
+        let mut sec = [0u8; 2048];
+        dev_a.read_exact_at(0, &mut sec).unwrap();
+        assert_eq!(&sec, &p0);
+        dev_a.read_exact_at(2048, &mut sec).unwrap();
+        assert_eq!(&sec, &p1);
+
+        // Case B: DAOI + CUES Nero v1 image.
+        let mut nrg_daoi_cues = nrg;
+        let mut daoi = vec![0u8; 22 + 30];
+        let daoi_len = daoi.len() as u32;
+        daoi[0..4].copy_from_slice(&daoi_len.to_be_bytes());
+        daoi[20] = 1;
+        daoi[21] = 1;
+        daoi[22 + 12..22 + 14].copy_from_slice(&2352u16.to_be_bytes());
+        daoi[22 + 14] = 0x05;
+        daoi[22 + 18..22 + 22].copy_from_slice(&0u32.to_be_bytes());
+        daoi[22 + 22..22 + 26].copy_from_slice(&0u32.to_be_bytes());
+        daoi[22 + 26..22 + 30].copy_from_slice(&(2u32 * 2352).to_be_bytes());
+        push_nrg_chunk(&mut nrg_daoi_cues, b"CUES", &cues);
+        push_nrg_chunk(&mut nrg_daoi_cues, b"DAOI", &daoi);
+        push_nrg_chunk(&mut nrg_daoi_cues, b"END!", &[]);
+        nrg_daoi_cues.extend_from_slice(b"NERO");
+        nrg_daoi_cues.extend_from_slice(&chunk_off.to_be_bytes());
+
+        let (dev_b, fmt_b) =
+            open_device_auto(Arc::new(MemoryBlockDevice::new(nrg_daoi_cues))).unwrap();
+        assert_eq!(fmt_b, ImageFormat::NeroNrg);
+        let lb = dev_b.optical_layout().unwrap();
+        assert_eq!(lb.tracks[0].start_lba, 0);
+        assert_eq!(lb.tracks[0].sector_count, 2);
+        dev_b.read_exact_at(0, &mut sec).unwrap();
+        assert_eq!(&sec, &p0);
+    }
+
+    #[test]
+    fn nrg_raw_modes_0x0f_0x10_and_probed_raw_tracks_are_readable() {
+        let p0 = tagged_payload(0x71, 0);
+        let p1 = tagged_payload(0x72, 1);
+        let p2 = tagged_payload(0x73, 2);
+        let aud = audio_sector(0x99);
+
+        let mut nrg = Vec::new();
+        nrg.extend_from_slice(&make_mode1_2352_sector(0, &p0)); // Track 1: mode 0x0f -> Mode1/2352
+        nrg.extend_from_slice(&make_mode2_2352_sector(1, false, &p1)); // Track 2: mode 0x10 -> Mode2Form1/2352
+        nrg.extend_from_slice(&make_mode1_2352_sector(2, &p2)); // Track 3: unknown mode 0xFE + 2352 -> probed Mode1
+        nrg.extend_from_slice(&aud); // Track 4: unknown mode 0xFE + 2352 -> probed Audio
+        let chunk_off = nrg.len() as u64;
+
+        let mut daox = vec![0u8; 22 + 4 * 42];
+        let daox_len = daox.len() as u32;
+        daox[0..4].copy_from_slice(&daox_len.to_be_bytes());
+        daox[20] = 1;
+        daox[21] = 4;
+
+        let modes = [0x0fu8, 0x10u8, 0xfeu8, 0xfeu8];
+        for (idx, &mode_code) in modes.iter().enumerate() {
+            let base = 22 + idx * 42;
+            let start = (idx as u64) * 2352;
+            let end = ((idx + 1) as u64) * 2352;
+            daox[base + 12..base + 14].copy_from_slice(&2352u16.to_be_bytes());
+            daox[base + 14] = mode_code;
+            daox[base + 18..base + 26].copy_from_slice(&start.to_be_bytes());
+            daox[base + 26..base + 34].copy_from_slice(&start.to_be_bytes());
+            daox[base + 34..base + 42].copy_from_slice(&end.to_be_bytes());
+        }
+
+        push_nrg_chunk(&mut nrg, b"DAOX", &daox);
+        push_nrg_chunk(&mut nrg, b"END!", &[]);
+        nrg.extend_from_slice(b"NER5");
+        nrg.extend_from_slice(&chunk_off.to_be_bytes());
+
+        let (dev, fmt) = open_device_auto(Arc::new(MemoryBlockDevice::new(nrg))).unwrap();
+        assert_eq!(fmt, ImageFormat::NeroNrg);
+        let layout = dev.optical_layout().unwrap();
+        assert_eq!(layout.tracks.len(), 4);
+        assert_eq!(layout.tracks[0].mode, TrackMode::Mode1);
+        assert_eq!(layout.tracks[1].mode, TrackMode::Mode2Form1);
+        assert_eq!(layout.tracks[2].mode, TrackMode::Mode1);
+        assert_eq!(layout.tracks[3].mode, TrackMode::Audio);
+
+        let mut sec = [0u8; 2048];
+        dev.read_exact_at(0, &mut sec).unwrap();
+        assert_eq!(&sec, &p0);
+        dev.read_exact_at(2048, &mut sec).unwrap();
+        assert_eq!(&sec, &p1);
+        dev.read_exact_at(2 * 2048, &mut sec).unwrap();
+        assert_eq!(&sec, &p2);
+
+        let mut raw = [0u8; 2352];
+        dev.read_raw_optical_sector(3, &mut raw).unwrap().unwrap();
+        assert_eq!(&raw, &aud);
+    }
+
+    #[test]
+    fn cue_track1_pregap_and_index00_keep_start_lba_zero() {
+        let dir = testgen::scratch_dir("optical-cue-t1-pregap");
+
+        // Case A: Track 1 with virtual PREGAP 00:02:00 + Track 2 with PREGAP 00:02:00.
+        let p0 = tagged_payload(0x31, 0);
+        let p1 = tagged_payload(0x32, 1);
+        let mut t1_bin = Vec::new();
+        t1_bin.extend_from_slice(&make_mode1_2352_sector(0, &p0));
+        t1_bin.extend_from_slice(&make_mode1_2352_sector(1, &p1));
+        let a0 = audio_sector(0x44);
+        std::fs::write(dir.join("t1.bin"), &t1_bin).unwrap();
+        std::fs::write(dir.join("t2.bin"), a0).unwrap();
+
+        let cue_a = "\
+FILE \"t1.bin\" BINARY
+  TRACK 01 MODE1/2352
+    PREGAP 00:02:00
+    INDEX 01 00:00:00
+FILE \"t2.bin\" BINARY
+  TRACK 02 AUDIO
+    PREGAP 00:02:00
+    INDEX 01 00:00:00
+";
+        let cue_a_path = dir.join("pregap.cue");
+        std::fs::write(&cue_a_path, cue_a).unwrap();
+        let dev_a = OpticalBlockDevice::open_cue(&cue_a_path).unwrap();
+        let la = dev_a.layout();
+        assert_eq!(la.tracks[0].start_lba, 0);
+        assert_eq!(la.tracks[0].pregap_sectors, 150);
+        assert_eq!(la.tracks[0].file_byte_offset, 0);
+        assert_eq!(la.tracks[0].sector_count, 2);
+        // Track 2 pregap still advances disc_lba: 2 + 150 = 152.
+        assert_eq!(la.tracks[1].start_lba, 152);
+        assert_eq!(la.tracks[1].pregap_sectors, 150);
+        let mut sec = [0u8; 2048];
+        dev_a.read_exact_at(0, &mut sec).unwrap();
+        assert_eq!(&sec, &p0);
+
+        // Case B: Single BIN with Track 1 INDEX 00 00:00:00 + INDEX 01 00:02:00 (in-file pregap)
+        // followed by Track 2 with 2-sector in-file pregap.
+        let mut single_bin = vec![0u8; 150 * 2352];
+        single_bin.extend_from_slice(&make_mode1_2352_sector(0, &p0));
+        single_bin.extend_from_slice(&make_mode1_2352_sector(1, &p1));
+        single_bin.extend_from_slice(&[0u8; 2 * 2352]); // Track 2 INDEX 00..01 pregap
+        single_bin.extend_from_slice(&a0);
+        std::fs::write(dir.join("in_file_pregap.bin"), &single_bin).unwrap();
+
+        let cue_b = "\
+FILE \"in_file_pregap.bin\" BINARY
+  TRACK 01 MODE1/2352
+    INDEX 00 00:00:00
+    INDEX 01 00:02:00
+  TRACK 02 AUDIO
+    INDEX 00 00:02:02
+    INDEX 01 00:02:04
+";
+        let cue_b_path = dir.join("in_file_pregap.cue");
+        std::fs::write(&cue_b_path, cue_b).unwrap();
+        let dev_b = OpticalBlockDevice::open_cue(&cue_b_path).unwrap();
+        let lb = dev_b.layout();
+        assert_eq!(lb.tracks[0].start_lba, 0);
+        assert_eq!(lb.tracks[0].pregap_sectors, 150);
+        assert_eq!(lb.tracks[0].file_byte_offset, 150 * 2352);
+        assert_eq!(lb.tracks[0].sector_count, 2);
+        // Track 2 starts at LBA 2 + 2 = 4.
+        assert_eq!(lb.tracks[1].start_lba, 4);
+        assert_eq!(lb.tracks[1].pregap_sectors, 2);
+        assert_eq!(lb.tracks[1].sector_count, 1);
+
+        dev_b.read_exact_at(0, &mut sec).unwrap();
+        assert_eq!(&sec, &p0);
+        dev_b.read_exact_at(2048, &mut sec).unwrap();
+        assert_eq!(&sec, &p1);
+        let mut raw = [0u8; 2352];
+        dev_b.read_raw_optical_sector(4, &mut raw).unwrap().unwrap();
+        assert_eq!(&raw, &a0);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_mode2_form1_and_form2_track_exposes_both_forms() {
+        let mut f2_payload = vec![0u8; 2324];
+        for (i, b) in f2_payload.iter_mut().enumerate() {
+            *b = 0xA0u8.wrapping_add((i % 211) as u8);
+        }
+        let f1_payload = tagged_payload(0x55, 1);
+
+        // Sector 0 = Form 2, Sector 1 = Form 1, Sector 2 = Form 2.
+        let mut raw_img = Vec::with_capacity(3 * 2352);
+        raw_img.extend_from_slice(&make_mode2_2352_sector(0, true, &f2_payload));
+        raw_img.extend_from_slice(&make_mode2_2352_sector(1, false, &f1_payload));
+        raw_img.extend_from_slice(&make_mode2_2352_sector(2, true, &f2_payload));
+
+        let dev =
+            OpticalBlockDevice::open_raw_2352(Arc::new(MemoryBlockDevice::new(raw_img))).unwrap();
+        let layout = dev.layout();
+        // Mixed track must stay Mode2Form1 (not misclassified as pure Mode2Form2 from sector 0).
+        assert_eq!(layout.tracks[0].mode, TrackMode::Mode2Form1);
+        assert_eq!(layout.tracks[0].user_sector_size, 2048);
+
+        let mut sec = [0u8; 2048];
+        dev.read_exact_at(2048, &mut sec).unwrap();
+        assert_eq!(&sec, &f1_payload);
+        dev.read_exact_at(0, &mut sec).unwrap();
+        assert_eq!(&sec[..], &f2_payload[..2048]);
+
+        let mut raw = [0u8; 2352];
+        dev.read_raw_optical_sector(0, &mut raw).unwrap().unwrap();
+        assert!(is_mode2_form2_sector(&raw));
+        assert_eq!(&raw[24..2348], &f2_payload[..]);
+
+        dev.read_raw_optical_sector(1, &mut raw).unwrap().unwrap();
+        assert!(!is_mode2_form2_sector(&raw));
+        assert_eq!(&raw[24..2072], &f1_payload[..]);
+    }
+
+    #[test]
+    fn fake_nrg_footer_with_bogus_chunk_tag_is_detected_as_raw() {
+        let dir = testgen::scratch_dir("optical-nrg-false-pos");
+
+        // Case 1: NERO v1 footer whose chunk_offset points outside the last 512 bytes to bogus data.
+        let mut raw1 = vec![0x42u8; 4096];
+        let tail1 = raw1.len() - 8;
+        raw1[tail1..tail1 + 4].copy_from_slice(b"NERO");
+        raw1[tail1 + 4..tail1 + 8].copy_from_slice(&128u32.to_be_bytes());
+        let path1 = dir.join("bogus_v1.img");
+        std::fs::write(&path1, &raw1).unwrap();
+        assert_eq!(detect_image_format(&path1).unwrap(), ImageFormat::Raw);
+        let (_, fmt1) = open_device_auto(Arc::new(MemoryBlockDevice::new(raw1))).unwrap();
+        assert_eq!(fmt1, ImageFormat::Raw);
+
+        // Case 2: NER5 v2 footer whose chunk_offset points inside the last 512 bytes to bogus data.
+        let mut raw2 = vec![0x33u8; 4096];
+        let tail2 = raw2.len() - 12;
+        let off2 = (raw2.len() - 64) as u64;
+        raw2[tail2..tail2 + 4].copy_from_slice(b"NER5");
+        raw2[tail2 + 4..tail2 + 12].copy_from_slice(&off2.to_be_bytes());
+        let path2 = dir.join("bogus_v2.img");
+        std::fs::write(&path2, &raw2).unwrap();
+        assert_eq!(detect_image_format(&path2).unwrap(), ImageFormat::Raw);
+        let (_, fmt2) = open_device_auto(Arc::new(MemoryBlockDevice::new(raw2))).unwrap();
+        assert_eq!(fmt2, ImageFormat::Raw);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -49,8 +49,8 @@ impl AudioCdDriver {
 
 /// Builds a canonical 44-byte RIFF/WAVE PCM header (44,100 Hz, 2 channels, 16-bit LE PCM).
 pub fn wav_header(pcm_bytes: u64) -> [u8; WAV_HEADER_LEN] {
-    let data_size = u32::try_from(pcm_bytes).unwrap_or(u32::MAX);
-    let riff_size = data_size.saturating_add(36);
+    let data_size = pcm_bytes.min(u64::from(u32::MAX - 36)) as u32;
+    let riff_size = data_size + 36;
     let mut h = [0u8; WAV_HEADER_LEN];
     let put = |dst: &mut [u8], off: usize, src: &[u8]| {
         if let Some(slot) = dst.get_mut(off..off.saturating_add(src.len())) {

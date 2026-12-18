@@ -195,7 +195,10 @@ pub fn detect_image_format(path: &Path) -> Result<ImageFormat> {
     }
     let file = FileBlockDevice::open(path)?;
     let (head, tail) = head_and_tail(&file)?;
-    let fmt = detect_format_from_bytes(&head, &tail, file.len());
+    let mut fmt = detect_format_from_bytes(&head, &tail, file.len());
+    if fmt == ImageFormat::NeroNrg && !optical::looks_like_nrg_device(&file, &tail)? {
+        fmt = ImageFormat::Raw;
+    }
     if fmt == ImageFormat::Raw
         && file.len() >= u64::from(optical::OPTICAL_RAW_SECTOR_SIZE) * 2
         && file
@@ -252,6 +255,9 @@ pub fn open_image_auto(path: &Path) -> Result<Arc<dyn BlockDevice>> {
 pub fn open_device_auto(dev: Arc<dyn BlockDevice>) -> Result<(Arc<dyn BlockDevice>, ImageFormat)> {
     let (head, tail) = head_and_tail(dev.as_ref())?;
     let mut format = detect_format_from_bytes(&head, &tail, dev.len());
+    if format == ImageFormat::NeroNrg && !optical::looks_like_nrg_device(dev.as_ref(), &tail)? {
+        format = ImageFormat::Raw;
+    }
     if format == ImageFormat::Raw
         && dev.len() >= u64::from(optical::OPTICAL_RAW_SECTOR_SIZE) * 2
         && dev

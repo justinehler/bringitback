@@ -22,6 +22,19 @@ pub(crate) fn diskutil_info(id: &str) -> Option<Dictionary> {
     parse_dict(&out)
 }
 
+/// Returns `true` when `diskutil info -plist` describes an optical disc or 2048-byte
+/// sector optical medium.
+pub(crate) fn is_optical_info(info: &Dictionary) -> bool {
+    s(info, "OpticalDeviceType").is_some()
+        || s(info, "OpticalMediaType").is_some()
+        || b(info, "OpticalMedia").unwrap_or(false)
+        || matches!(
+            s(info, "Content"),
+            Some("CD_partition_scheme" | "DVD_partition_scheme")
+        )
+        || u(info, "DeviceBlockSize") == Some(2048)
+}
+
 pub(crate) fn parse_dict(bytes: &[u8]) -> Option<Dictionary> {
     Value::from_reader(std::io::Cursor::new(bytes))
         .ok()?

@@ -761,14 +761,14 @@ pub fn checkpoint_kind(k: HistoryKind) -> CheckpointKind {
 }
 
 /// Converts an engine [`EngineHistory`] point into a wire [`CheckpointInfo`].
-pub fn checkpoint_info(
-    h: &EngineHistory,
-    fallback_ms: i64,
-    recoverable_count: u64,
-) -> CheckpointInfo {
+///
+/// Dateless points (such as ISO 9660 bridge trees or optical sessions without recorded
+/// volume timestamps) serialize an empty timestamp (`""`) instead of fabricating a scan
+/// start time.
+pub fn checkpoint_info(h: &EngineHistory, recoverable_count: u64) -> CheckpointInfo {
     CheckpointInfo {
         xid: h.sequence,
-        timestamp: iso_ms(h.timestamp.unwrap_or(fallback_ms)),
+        timestamp: h.timestamp.map(iso_ms).unwrap_or_default(),
         kind: checkpoint_kind(h.kind),
         name: (!h.label.trim().is_empty()).then(|| h.label.clone()),
         file_count: h.entry_count.unwrap_or(0),
@@ -1716,12 +1716,15 @@ mod tests {
             timestamp: Some(1_700_000_000_000),
             entry_count: Some(12),
         };
-        let sess_cp = checkpoint_info(&sess_hp, 0, 5);
+        let sess_cp = checkpoint_info(&sess_hp, 5);
         assert_eq!(sess_cp.kind, CheckpointKind::Session);
         assert_eq!(sess_cp.history_id.as_deref(), Some("iso-session:0"));
         assert_eq!(sess_cp.name.as_deref(), Some("Session 1"));
         assert_eq!(sess_cp.recoverable_count, 5);
+        assert_eq!(sess_cp.timestamp, iso_ms(1_700_000_000_000));
 
+        // Dateless optical points (ISO bridges, VAT revisions, dateless sessions) must
+        // serialize an empty timestamp instead of fabricating a scan-start time.
         let tree_hp = EngineHistory {
             id: "iso-bridge:0".into(),
             kind: HistoryKind::AlternateTree,
@@ -1730,10 +1733,13 @@ mod tests {
             timestamp: None,
             entry_count: None,
         };
-        let tree_cp = checkpoint_info(&tree_hp, 1_700_000_000_000, 0);
+        let tree_cp = checkpoint_info(&tree_hp, 0);
         assert_eq!(tree_cp.kind, CheckpointKind::Tree);
         assert_eq!(tree_cp.history_id.as_deref(), Some("iso-bridge:0"));
         assert_eq!(tree_cp.name.as_deref(), Some("ISO 9660 (bridge)"));
+        assert_eq!(tree_cp.timestamp, "");
+        let tree_json = serde_json::to_value(&tree_cp).unwrap();
+        assert_eq!(tree_json["timestamp"], "");
 
         let apfs_cp = checkpoint_info(
             &EngineHistory {
@@ -1744,11 +1750,11 @@ mod tests {
                 timestamp: None,
                 entry_count: Some(3),
             },
-            0,
             1,
         );
         assert_eq!(apfs_cp.kind, CheckpointKind::Checkpoint);
         assert_eq!(apfs_cp.history_id.as_deref(), Some("checkpoint:42"));
+        assert_eq!(apfs_cp.timestamp, "");
 
         let snap_cp = checkpoint_info(
             &EngineHistory {
@@ -1759,11 +1765,11 @@ mod tests {
                 timestamp: None,
                 entry_count: Some(4),
             },
-            0,
             2,
         );
         assert_eq!(snap_cp.kind, CheckpointKind::Snapshot);
         assert_eq!(snap_cp.name.as_deref(), Some("com.apple.TimeMachine.2026"));
+        assert_eq!(snap_cp.timestamp, "");
 
         // Preview classification: WAV is Audio, MPEG-2 optical files stay None (safe for webview).
         assert_eq!(

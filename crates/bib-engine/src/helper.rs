@@ -1216,12 +1216,8 @@ fn open_for_helper(path: &Path, allow_files: bool) -> std::io::Result<Arc<dyn Bl
                 format!("{} is not a disk device", path.display()),
             ));
         }
-        let alignment = if ft.is_char_device() {
-            if crate::devices::is_optical_device_path(&canonical) {
-                2048
-            } else {
-                4096
-            }
+        let alignment = if device {
+            crate::devices::device_read_alignment(&canonical)
         } else {
             1
         };

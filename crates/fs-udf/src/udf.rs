@@ -63,10 +63,21 @@ pub mod file_type {
 
 /// One Volume Recognition Sequence identifier.
 pub fn vrs(dev: &dyn BlockDevice, sector: u64) -> Vec<String> {
+    vrs_at(dev, sector, 0)
+}
+
+/// Volume Recognition Sequence identifiers starting at `session_start_lba`.
+pub fn vrs_at(dev: &dyn BlockDevice, sector: u64, session_start_lba: u64) -> Vec<String> {
     let step = sector.max(2048);
+    let base = session_start_lba
+        .saturating_mul(sector)
+        .saturating_add(VRS_OFFSET);
     let mut out = Vec::new();
     for i in 0..64 {
-        let Some(b) = read_vec(dev, VRS_OFFSET + i * step, 7, 7) else {
+        let Some(off) = base.checked_add(i * step) else {
+            break;
+        };
+        let Some(b) = read_vec(dev, off, 7, 7) else {
             break;
         };
         let id = String::from_utf8_lossy(slice(&b, 1, 5)).into_owned();
@@ -584,13 +595,20 @@ pub struct UdfMeta {
     pub warnings: Vec<String>,
 }
 
-/// Parses a single Sparing Table buffer, returning `(sequence_number, entries)` when valid.
-fn parse_sparing_table(b: &[u8]) -> Option<(u32, Vec<(u32, u32)>)> {
+/// A parsed UDF Sparing Table copy.
+struct ParsedSparingTable {
+    crc_ok: bool,
+    seq: u32,
+    entries: Vec<(u32, u32)>,
+}
+
+/// Parses a single Sparing Table buffer at disc sector `loc`.
+fn parse_sparing_table(b: &[u8], loc: u32) -> Option<ParsedSparingTable> {
     if b.len() < 56 {
         return None;
     }
     let t = Tag::parse(b)?;
-    if t.id != 0 || !t.checksum_ok {
+    if t.id != 0 || !t.checksum_ok || t.location != loc {
         return None;
     }
     let ident = regid_ident(b, 16);
@@ -612,7 +630,11 @@ fn parse_sparing_table(b: &[u8]) -> Option<(u32, Vec<(u32, u32)>)> {
         }
         entries.push((orig_lbn, mapped_sector));
     }
-    Some((seq, entries))
+    Some(ParsedSparingTable {
+        crc_ok: t.crc_ok,
+        seq,
+        entries,
+    })
 }
 
 /// Loads sparing tables for any [`PartMap::Sparable`] in `vds.maps`.
@@ -640,7 +662,7 @@ fn load_sparing_tables(
         let read_len = usize::try_from((*table_size).max(ss as u32))
             .unwrap_or(ss as usize)
             .min(MAX_SPARING_TABLE_BYTES);
-        let mut best: Option<(u32, Vec<(u32, u32)>)> = None;
+        let mut best: Option<ParsedSparingTable> = None;
         for &loc in table_locs {
             if loc == 0 {
                 continue;
@@ -651,15 +673,18 @@ fn load_sparing_tables(
             let Some(b) = read_vec(dev, off, read_len, MAX_SPARING_TABLE_BYTES) else {
                 continue;
             };
-            if let Some((seq, entries)) = parse_sparing_table(&b) {
-                if best.as_ref().is_none_or(|(bseq, _)| seq >= *bseq) {
-                    best = Some((seq, entries));
+            if let Some(parsed) = parse_sparing_table(&b, loc) {
+                if best
+                    .as_ref()
+                    .is_none_or(|b| (parsed.crc_ok, parsed.seq) > (b.crc_ok, b.seq))
+                {
+                    best = Some(parsed);
                 }
             }
         }
         match best {
-            Some((_, entries)) => {
-                for (orig, mapped) in entries {
+            Some(table) => {
+                for (orig, mapped) in table.entries {
                     sparing_map.insert(orig, mapped);
                 }
             }
@@ -988,7 +1013,11 @@ impl UdfMeta {
         let anchor =
             find_anchor_at(dev, session_start_lba, session_end_lba).ok_or("no UDF anchor")?;
         let ss = anchor.sector;
-        let vrs = vrs(dev, ss);
+        let mut vrs_ids = vrs_at(dev, ss, session_start_lba);
+        if vrs_ids.is_empty() && session_start_lba > 0 {
+            vrs_ids = vrs(dev, ss);
+        }
+        let vrs = vrs_ids;
         let mut warnings = Vec::new();
         let mut vds = parse_vds(dev, ss, anchor.main.1, anchor.main.0);
         if !vds.has_lvd || vds.partitions.is_empty() {
@@ -1062,7 +1091,7 @@ impl UdfMeta {
                     spans.push((first.start_lba, last.end_lba()));
                 }
             }
-            if spans.len() > 1 {
+            if !spans.is_empty() {
                 for (start_lba, end_lba) in spans {
                     if let Ok(m) = Self::open_at_session(dev, start_lba, Some(end_lba)) {
                         if seen_anchors.insert(m.anchor.location) {
@@ -1345,9 +1374,13 @@ impl UdfVolume<'_> {
                 let mut rem = len;
                 let mut blk = 0u32;
                 while rem > 0 {
+                    let Some(lbn) = ad.loc.lbn.checked_add(blk) else {
+                        damaged += 1;
+                        break;
+                    };
                     let take = rem.min(bs);
                     let loc = LbAddr {
-                        lbn: ad.loc.lbn.saturating_add(blk),
+                        lbn,
                         part: ad.loc.part,
                     };
                     let phys = match self.sector_of(loc) {
@@ -1360,7 +1393,13 @@ impl UdfVolume<'_> {
                     push_run(&mut out, logical, phys, take);
                     logical = logical.saturating_add(take);
                     rem -= take;
-                    blk = blk.saturating_add(1);
+                    let Some(next_blk) = blk.checked_add(1) else {
+                        if rem > 0 {
+                            damaged += 1;
+                        }
+                        break;
+                    };
+                    blk = next_blk;
                 }
             } else {
                 let phys = match self.sector_of(ad.loc) {
@@ -1426,13 +1465,68 @@ impl UdfVolume<'_> {
         for p in &self.vds.partitions {
             let Some((len, pos)) = p.bitmap else { continue };
             let start = u64::from(p.start);
-            let Some(b) = read_vec(
-                self.dev(),
-                (start + u64::from(pos)) * bs,
-                (len as usize).min(64 << 20),
-                64 << 20,
-            ) else {
-                continue;
+            let want = (len as usize).min(64 << 20);
+            let sparable_part = (!self.sparing_map.is_empty())
+                .then(|| {
+                    self.vds
+                        .maps
+                        .iter()
+                        .position(|m| {
+                            matches!(m, PartMap::Sparable { number, .. } if *number == p.number)
+                        })
+                        .and_then(|i| u16::try_from(i).ok())
+                })
+                .flatten();
+            let b = match sparable_part {
+                Some(part) => {
+                    let bs_usize = usize::try_from(bs).unwrap_or(0);
+                    if bs_usize == 0 {
+                        continue;
+                    }
+                    let blocks = (want as u64).div_ceil(bs);
+                    let mut buf = Vec::with_capacity(want);
+                    let mut ok = true;
+                    for i in 0..blocks {
+                        let Ok(i32_off) = u32::try_from(i) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(lbn) = pos.checked_add(i32_off) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(sec) = self.sector_of(LbAddr { lbn, part }) else {
+                            ok = false;
+                            break;
+                        };
+                        let take = (want - buf.len()).min(bs_usize);
+                        let Some(off) = sec.checked_mul(bs) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(chunk) = read_vec(self.dev(), off, take, bs_usize) else {
+                            ok = false;
+                            break;
+                        };
+                        buf.extend_from_slice(&chunk);
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    buf
+                }
+                None => {
+                    let Some(off) = start
+                        .checked_add(u64::from(pos))
+                        .and_then(|s| s.checked_mul(bs))
+                    else {
+                        continue;
+                    };
+                    let Some(buf) = read_vec(self.dev(), off, want, 64 << 20) else {
+                        continue;
+                    };
+                    buf
+                }
             };
             if Tag::expect(&b, tag::SBD, Some(pos)).is_none() {
                 continue;

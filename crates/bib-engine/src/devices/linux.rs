@@ -78,6 +78,11 @@ pub(crate) fn list_from_sysfs(
         let real = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         let bus = bus_type(&name, &real, &dir, info.tran.as_deref());
         let is_optical = name.starts_with("sr") || read_u64(&dir.join("device/type")) == Some(5);
+        // Many Linux kernels/drives report sentinel sizes for empty optical trays
+        // (0x1fffff = 2_097_151 sectors ~= 1 GiB, or <= 4 sectors such as 2 sectors = 1 KiB).
+        if is_optical && (sectors <= 4 || sectors == 2_097_151) {
+            continue;
+        }
         let removable = is_optical
             || read_u64(&dir.join("removable")) == Some(1)
             || matches!(bus, BusType::Usb | BusType::Sd);
@@ -626,12 +631,17 @@ mod tests {
         write(&sr0.join("queue/discard_max_bytes"), "4096\n");
         write(&sr0.join("device/type"), "5\n");
         write(&sr0.join("device/model"), "HL-DT-ST DVDRAM  \n");
-        // Empty optical tray on sr1 (size == 0) must be skipped.
-        let sr1 = sb.join("sr1");
-        write(&sr1.join("size"), "0\n");
-        write(&sr1.join("removable"), "1\n");
-        write(&sr1.join("device/type"), "5\n");
-        write(&sr1.join("device/model"), "Empty DVD Drive\n");
+        // Empty optical trays must be skipped:
+        // - sr1: kernel sentinel 0x1fffff (2_097_151 sectors ~= 1 GiB)
+        // - sr2: small sentinel <= 4 sectors (2 sectors = 1 KiB)
+        // - sr3: 0 sectors
+        for (name, sectors) in [("sr1", "2097151\n"), ("sr2", "2\n"), ("sr3", "0\n")] {
+            let sr = sb.join(name);
+            write(&sr.join("size"), sectors);
+            write(&sr.join("removable"), "1\n");
+            write(&sr.join("device/type"), "5\n");
+            write(&sr.join("device/model"), "Empty DVD Drive\n");
+        }
 
         let devs = list_from_sysfs(&sb, Path::new("/dev"), &HashMap::new(), &HashMap::new());
         assert_eq!(devs.len(), 1);
