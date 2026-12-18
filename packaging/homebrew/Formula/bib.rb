@@ -5,18 +5,18 @@
 class Bib < Formula
   desc "File and partition recovery from the command line (BringItBack CLI)"
   homepage "https://ehler.ca/BringItBack"
-  version "0.0.8"
+  version "0.1.0"
   license "MIT"
 
   on_macos do
-    url "https://github.com/justinehler/bringitback/releases/download/v0.0.8/bib-cli-0.0.8-macos-universal.tar.gz"
-    sha256 "fa8376f0c8bb18c7161f0965a045b20e34067de2387feaad9cc7c3fa86923070"
+    url "https://github.com/justinehler/bringitback/releases/download/v0.1.0/bib-cli-0.1.0-macos-universal.tar.gz"
+    sha256 "7d41d22fcf3191cc1d4cf592f8fb47d004bba5393cd357225668423fc41aa3c9"
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/justinehler/bringitback/releases/download/v0.0.8/bib-cli-0.0.8-linux-x64.tar.gz"
-      sha256 "c9136f16d5e57baf54c419e000068b208bffb83c53fbcef379cdadd4c5411392"
+      url "https://github.com/justinehler/bringitback/releases/download/v0.1.0/bib-cli-0.1.0-linux-x64.tar.gz"
+      sha256 "4fc42932a14edd29577b79747cb7316fc13948bd9c478aa188060327eb7993d6"
     end
   end
 

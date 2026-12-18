@@ -3,8 +3,8 @@
 #   brew install --cask justinehler/tap/bringitback
 # Bump with packaging/update-manifests.sh <version>; see packaging/README.md.
 cask "bringitback" do
-  version "0.0.8"
-  sha256 "62dbad295e3a9e57c738ccfe7d38dc6b0e58ee0cbfe00622f5ff165b21049785"
+  version "0.1.0"
+  sha256 "9986f24db93df2c8889f11d6a8b704f2de18265f7c05ee2aa81c8000b1dccc6b"
 
   url "https://github.com/justinehler/bringitback/releases/download/v#{version}/BringItBack-#{version}-macos-universal.dmg",
       verified: "github.com/justinehler/bringitback/"
@@ -17,9 +17,7 @@ cask "bringitback" do
     strategy :github_latest
   end
 
-  # Uncomment once a release with the signed in-app updater is out, so `brew upgrade`
-  # leaves updates to the app itself.
-  # auto_updates true
+  auto_updates true
   depends_on macos: ">= :big_sur"
 
   app "BringItBack.app"

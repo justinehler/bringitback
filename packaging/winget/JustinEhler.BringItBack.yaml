@@ -6,7 +6,7 @@
 # (see packaging/README.md). Bump with packaging/update-manifests.sh <version>.
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: JustinEhler.BringItBack
-PackageVersion: 0.0.8
+PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: Justin Ehler
 PublisherUrl: https://github.com/justinehler
@@ -31,14 +31,14 @@ Tags:
   - undelete
   - apfs
   - ntfs
-ReleaseNotesUrl: https://github.com/justinehler/bringitback/releases/tag/v0.0.8
+ReleaseNotesUrl: https://github.com/justinehler/bringitback/releases/tag/v0.1.0
 Installers:
   - Architecture: x64
     InstallerType: nsis
     Scope: machine
     ElevationRequirement: elevatesSelf
     UpgradeBehavior: install
-    InstallerUrl: https://github.com/justinehler/bringitback/releases/download/v0.0.8/BringItBack-0.0.8-windows-x64-setup.exe
-    InstallerSha256: 3406F70AF45F6830A74BBB2B357F6C34059CCAD6EC8924FC8DE2AB5CAB73706A
+    InstallerUrl: https://github.com/justinehler/bringitback/releases/download/v0.1.0/BringItBack-0.1.0-windows-x64-setup.exe
+    InstallerSha256: B87E35DEDBD62D00679C9C50D68C47CDA0306EFCAFC5330D59F02772043F6CEF
 ManifestType: singleton
 ManifestVersion: 1.6.0

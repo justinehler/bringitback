@@ -1,5 +1,5 @@
 {
-    "version": "0.0.8",
+    "version": "0.1.0",
     "description": "Free, open-source file and partition recovery: the BringItBack desktop app and the bib command-line tool.",
     "homepage": "https://ehler.ca/BringItBack",
     "license": "MIT",
@@ -10,12 +10,12 @@
     "architecture": {
         "64bit": {
             "url": [
-                "https://github.com/justinehler/bringitback/releases/download/v0.0.8/BringItBack-0.0.8-windows-x64.msi",
-                "https://github.com/justinehler/bringitback/releases/download/v0.0.8/bib-cli-0.0.8-windows-x64.zip"
+                "https://github.com/justinehler/bringitback/releases/download/v0.1.0/BringItBack-0.1.0-windows-x64.msi",
+                "https://github.com/justinehler/bringitback/releases/download/v0.1.0/bib-cli-0.1.0-windows-x64.zip"
             ],
             "hash": [
-                "bbda74d055ceae38246c37ffacbbf8e2f42fae9e9291cdf1406792e5e67bb52a",
-                "ba69733abc9f0ff8d90a11d7a3557154deeff24a71619c3566ae89e983d7eb97"
+                "4e39fb73ebce06489c1ec528c012284452c6f2b3d39bc6f2d51853ac37ee7677",
+                "23a283ec89946f4dd386feb31bd337004db3379e65182a652ab39befe71ed491"
             ],
             "extract_dir": [
                 "PFiles\\BringItBack",

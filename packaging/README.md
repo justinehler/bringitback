@@ -11,7 +11,7 @@ This folder holds the package-manager recipes for BringItBack, plus setup notes 
 | `aur/PKGBUILD` | `bringitback-bin`: desktop app (from the .deb) and `bib` CLI | AUR |
 | `update-manifests.sh` | Bumps all of the above to a release | — |
 
-The recipes currently point at **v0.0.8** and carry that release's real SHA-256 hashes.
+The recipes currently point at **v0.1.0** and carry that release's real SHA-256 hashes.
 
 ## After each release
 

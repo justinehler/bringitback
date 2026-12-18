@@ -5,7 +5,7 @@
 # Bump with packaging/update-manifests.sh <version>, then regenerate .SRCINFO:
 #   makepkg --printsrcinfo > .SRCINFO
 pkgname=bringitback-bin
-pkgver=0.0.8
+pkgver=0.1.0
 pkgrel=1
 pkgdesc="Free, open-source file and partition recovery (desktop app and bib CLI)"
 arch=('x86_64')
@@ -19,8 +19,8 @@ _release="https://github.com/justinehler/bringitback/releases/download/v${pkgver
 source=("BringItBack_${pkgver}_amd64.deb::${_release}/BringItBack_${pkgver}_amd64.deb"
         "bib-cli-${pkgver}-linux-x64.tar.gz::${_release}/bib-cli-${pkgver}-linux-x64.tar.gz")
 noextract=("BringItBack_${pkgver}_amd64.deb")
-sha256sums=('e9fe3a5fcd1e70092c1737ce0ca755bf7718ca156ab97898c07c0678c7363a9c'  # BringItBack_${pkgver}_amd64.deb
-            'c9136f16d5e57baf54c419e000068b208bffb83c53fbcef379cdadd4c5411392') # bib-cli-${pkgver}-linux-x64.tar.gz
+sha256sums=('b67f5bec0579060e7c995d7ee8402733b378275b53c22925842fc3ca91facf3e'  # BringItBack_${pkgver}_amd64.deb
+            '4fc42932a14edd29577b79747cb7316fc13948bd9c478aa188060327eb7993d6') # bib-cli-${pkgver}-linux-x64.tar.gz
 
 prepare() {
   mkdir -p deb
