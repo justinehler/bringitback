@@ -1844,7 +1844,7 @@ export function createMockBridge(): BibBridge {
       return {
         supported: false,
         available: false,
-        currentVersion: "0.0.8",
+        currentVersion: "0.1.0",
         latestVersion: null,
         notes: null,
         reason: "In-app updates aren't available in the browser preview.",
@@ -1857,7 +1857,7 @@ export function createMockBridge(): BibBridge {
 
     async checkForUpdates() {
       await wait(800);
-      return { currentVersion: "0.0.8", latestVersion: "0.0.8", releaseUrl: "https://github.com/justinehler/bringitback/releases/tag/v0.0.8", updateAvailable: false };
+      return { currentVersion: "0.1.0", latestVersion: "0.1.0", releaseUrl: "https://github.com/justinehler/bringitback/releases/tag/v0.1.0", updateAvailable: false };
     },
 
     async openExternalUrl(url) {
