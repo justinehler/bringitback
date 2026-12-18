@@ -236,6 +236,8 @@ fn reverse_pass(
                     } else {
                         0
                     },
+                    latency_cliff: None,
+                    skipped_slow_bytes: 0,
                 });
             }
         }

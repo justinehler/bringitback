@@ -7,6 +7,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::smart::{detect_smr_model, SmartHealth};
+
 /// How a storage device is attached to the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +137,29 @@ impl DeviceDescriptor {
             partitions: Vec::new(),
         })
     }
+
+    /// Detects whether this device is a Shingled Magnetic Recording (SMR) drive using its
+    /// model name, optional [`SmartHealth`] telemetry, and rotational-HDD TRIM cues.
+    pub fn detect_smr(&self, smart: Option<&SmartHealth>) -> Option<String> {
+        if self.is_optical || matches!(self.bus_type, BusType::Image | BusType::Virtual) {
+            return None;
+        }
+        if let Some(reason) = detect_smr_model(&self.name, smart) {
+            return Some(reason);
+        }
+        if !self.is_ssd && self.trim_likely {
+            return Some(
+                "Rotational HDD reports TRIM/UNMAP support, indicating Drive-Managed SMR (DM-SMR)"
+                    .into(),
+            );
+        }
+        None
+    }
+
+    /// `true` when [`DeviceDescriptor::detect_smr`] flags this device as SMR.
+    pub fn is_smr(&self, smart: Option<&SmartHealth>) -> bool {
+        self.detect_smr(smart).is_some()
+    }
 }
 
 #[cfg(test)]
@@ -193,5 +218,44 @@ mod tests {
         assert_eq!(d.name, "disk.img");
         assert_eq!(d.bus_type, BusType::Image);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn descriptor_smr_detection() {
+        let smr_hdd = DeviceDescriptor {
+            id: "sdb".into(),
+            path: "/dev/sdb".into(),
+            name: "ST4000DM004-2CV104".into(),
+            size_bytes: 4 << 40,
+            sector_size: 512,
+            bus_type: BusType::Sata,
+            ..DeviceDescriptor::default()
+        };
+        assert!(smr_hdd.is_smr(None));
+        assert!(smr_hdd.detect_smr(None).unwrap().contains("ST4000DM004"));
+
+        // Rotational HDD with trim_likely=true also flags DM-SMR.
+        let trim_hdd = DeviceDescriptor {
+            id: "sdc".into(),
+            path: "/dev/sdc".into(),
+            name: "Generic 2TB HDD".into(),
+            is_ssd: false,
+            trim_likely: true,
+            bus_type: BusType::Sata,
+            ..DeviceDescriptor::default()
+        };
+        assert!(trim_hdd.is_smr(None));
+
+        // SSD with trim_likely=true is NOT flagged as SMR.
+        let ssd = DeviceDescriptor {
+            id: "nvme0n1".into(),
+            path: "/dev/nvme0n1".into(),
+            name: "Samsung 980 PRO".into(),
+            is_ssd: true,
+            trim_likely: true,
+            bus_type: BusType::Nvme,
+            ..DeviceDescriptor::default()
+        };
+        assert!(!ssd.is_smr(None));
     }
 }

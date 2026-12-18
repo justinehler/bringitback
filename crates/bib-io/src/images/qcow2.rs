@@ -10,16 +10,18 @@
 //!   byte offset and the rest the number of additional 512-byte sectors spanned by the
 //!   compressed data, which is raw deflate (compression type 0) or zstd (type 1).
 //!
-//! Encrypted images, backing files (overlays), external data files and extended L2
-//! entries (subclusters) are rejected as unsupported.
+//! Backing file (overlay) chains are supported when opened by path (via
+//! [`Qcow2BlockDevice::open`] or [`super::open_image_auto`]) or when a backing device is
+//! supplied via [`Qcow2BlockDevice::with_backing`]. Encrypted images, external data files
+//! and extended L2 entries (subclusters) are rejected as unsupported.
 
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::util::{
-    be_u32, be_u64, corrupt, mul, read_head, read_mapped, read_vec, unsupported, Lru,
-    MAX_TABLE_BYTES,
+    add, be_u32, be_u64, corrupt, mul, read_head, read_mapped, read_parent_padded, read_vec,
+    unsupported, ChainGuard, Lru, MAX_TABLE_BYTES,
 };
 use crate::{BlockDevice, FileBlockDevice, Result};
 
@@ -29,6 +31,7 @@ const L1_OFFSET_MASK: u64 = 0x00FF_FFFF_FFFF_FE00;
 const L2_OFFSET_MASK: u64 = 0x00FF_FFFF_FFFF_FE00;
 const L2_COMPRESSED: u64 = 1 << 62;
 const L2_ZERO: u64 = 1;
+const MAX_BACKING_NAME: u64 = 4096;
 
 /// Compression algorithm of compressed clusters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,9 +42,12 @@ pub enum Qcow2Compression {
     Zstd,
 }
 
-/// A read-only view of the virtual disk inside a QCOW2 image.
+/// A read-only view of the virtual disk inside a QCOW2 image (standalone or overlay
+/// backing chain).
 pub struct Qcow2BlockDevice {
     inner: Arc<dyn BlockDevice>,
+    backing: Option<Arc<dyn BlockDevice>>,
+    backing_file: Option<String>,
     version: u32,
     size: u64,
     cluster_bits: u32,
@@ -58,86 +64,170 @@ impl std::fmt::Debug for Qcow2BlockDevice {
             .field("size", &self.size)
             .field("cluster_size", &self.cluster_size())
             .field("compression", &self.compression)
+            .field("has_backing", &self.backing.is_some())
             .finish()
     }
 }
 
-impl Qcow2BlockDevice {
-    /// Opens a `.qcow2` file read-only.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::new(Arc::new(FileBlockDevice::open(path)?))
-    }
+struct ParsedQcow2 {
+    version: u32,
+    size: u64,
+    cluster_bits: u32,
+    l1: Vec<u64>,
+    compression: Qcow2Compression,
+    backing_file: Option<String>,
+}
 
-    /// Parses a QCOW2 image held by `inner`.
-    pub fn new(inner: Arc<dyn BlockDevice>) -> Result<Self> {
-        let h: [u8; 112] = read_head(inner.as_ref(), 0)?;
-        if h[..4] != MAGIC {
-            return Err(corrupt("QCOW2 magic `QFI\\xFB` not found"));
-        }
-        let version = be_u32(&h, 4)?;
-        if version != 2 && version != 3 {
-            return Err(unsupported(format!("QCOW version {version}")));
-        }
-        if be_u64(&h, 8)? != 0 {
-            return Err(unsupported(
-                "QCOW2 overlay with a backing file: open the base image instead (overlays \
-                 need their backing chain to be read)",
-            ));
-        }
-        let cluster_bits = be_u32(&h, 20)?;
-        if !(9..=21).contains(&cluster_bits) {
+fn parse_qcow2(inner: &dyn BlockDevice) -> Result<ParsedQcow2> {
+    let h: [u8; 112] = read_head(inner, 0)?;
+    if h[..4] != MAGIC {
+        return Err(corrupt("QCOW2 magic `QFI\\xFB` not found"));
+    }
+    let version = be_u32(&h, 4)?;
+    if version != 2 && version != 3 {
+        return Err(unsupported(format!("QCOW version {version}")));
+    }
+    let backing_offset = be_u64(&h, 8)?;
+    let backing_size = u64::from(be_u32(&h, 16)?);
+    let backing_file = if backing_offset != 0 {
+        if backing_size == 0 || backing_size > MAX_BACKING_NAME {
             return Err(corrupt(format!(
-                "invalid QCOW2 cluster_bits {cluster_bits}"
+                "invalid QCOW2 backing_file_size {backing_size}"
             )));
         }
-        let size = be_u64(&h, 24)?;
-        if be_u32(&h, 32)? != 0 {
-            return Err(unsupported("encrypted QCOW2 images are not supported"));
-        }
-        let l1_size = u64::from(be_u32(&h, 36)?);
-        let l1_offset = be_u64(&h, 40)?;
-        let mut compression = Qcow2Compression::Deflate;
-        if version == 3 {
-            let incompatible = be_u64(&h, 72)?;
-            let header_len = be_u32(&h, 100)?;
-            // bit 0 dirty and bit 1 corrupt only concern writers / refcounts.
-            if incompatible & (1 << 2) != 0 {
-                return Err(unsupported("QCOW2 images with an external data file"));
-            }
-            if incompatible & (1 << 4) != 0 {
-                return Err(unsupported("QCOW2 extended L2 entries (subclusters)"));
-            }
-            if incompatible & !0b1_1011 != 0 {
-                return Err(unsupported(format!(
-                    "unknown QCOW2 incompatible features {incompatible:#x}"
-                )));
-            }
-            if incompatible & (1 << 3) != 0 && header_len > 104 {
-                compression = match h[104] {
-                    0 => Qcow2Compression::Deflate,
-                    1 => Qcow2Compression::Zstd,
-                    t => return Err(unsupported(format!("QCOW2 compression type {t}"))),
-                };
-            }
-        }
         let raw = read_vec(
-            inner.as_ref(),
-            l1_offset,
-            mul(l1_size, 8)?,
-            MAX_TABLE_BYTES,
-            "QCOW2 L1 table",
-        )?;
-        let l1 = super::util::be_u64_table(&raw);
-        Ok(Self {
             inner,
-            version,
-            size,
-            cluster_bits,
-            l1,
-            compression,
+            backing_offset,
+            backing_size,
+            MAX_BACKING_NAME,
+            "QCOW2 backing file name",
+        )?;
+        let name = String::from_utf8(raw)
+            .map_err(|_| corrupt("QCOW2 backing file name is not valid UTF-8"))?;
+        Some(name)
+    } else {
+        None
+    };
+    let cluster_bits = be_u32(&h, 20)?;
+    if !(9..=21).contains(&cluster_bits) {
+        return Err(corrupt(format!(
+            "invalid QCOW2 cluster_bits {cluster_bits}"
+        )));
+    }
+    let size = be_u64(&h, 24)?;
+    if be_u32(&h, 32)? != 0 {
+        return Err(unsupported("encrypted QCOW2 images are not supported"));
+    }
+    let l1_size = u64::from(be_u32(&h, 36)?);
+    let l1_offset = be_u64(&h, 40)?;
+    let mut compression = Qcow2Compression::Deflate;
+    if version == 3 {
+        let incompatible = be_u64(&h, 72)?;
+        let header_len = be_u32(&h, 100)?;
+        // bit 0 dirty and bit 1 corrupt only concern writers / refcounts.
+        if incompatible & (1 << 2) != 0 {
+            return Err(unsupported("QCOW2 images with an external data file"));
+        }
+        if incompatible & (1 << 4) != 0 {
+            return Err(unsupported("QCOW2 extended L2 entries (subclusters)"));
+        }
+        if incompatible & !0b1_1011 != 0 {
+            return Err(unsupported(format!(
+                "unknown QCOW2 incompatible features {incompatible:#x}"
+            )));
+        }
+        if incompatible & (1 << 3) != 0 && header_len > 104 {
+            compression = match h[104] {
+                0 => Qcow2Compression::Deflate,
+                1 => Qcow2Compression::Zstd,
+                t => return Err(unsupported(format!("QCOW2 compression type {t}"))),
+            };
+        }
+    }
+    let raw = read_vec(
+        inner,
+        l1_offset,
+        mul(l1_size, 8)?,
+        MAX_TABLE_BYTES,
+        "QCOW2 L1 table",
+    )?;
+    let l1 = super::util::be_u64_table(&raw);
+    Ok(ParsedQcow2 {
+        version,
+        size,
+        cluster_bits,
+        l1,
+        compression,
+        backing_file,
+    })
+}
+
+impl Qcow2BlockDevice {
+    /// Opens a `.qcow2` file read-only, resolving any backing-file chain relative to the
+    /// image's directory.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let mut guard = ChainGuard::new();
+        Self::open_chain(path.as_ref(), &mut guard)
+    }
+
+    pub(crate) fn open_chain(path: &Path, guard: &mut ChainGuard) -> Result<Self> {
+        let canon = guard.enter(path)?;
+        let inner: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice::open(&canon)?);
+        let parsed = parse_qcow2(inner.as_ref())?;
+        let backing = if let Some(hint) = &parsed.backing_file {
+            let backing_path = ChainGuard::resolve_parent(&canon, hint, "QCOW2")?;
+            let (dev, _) = super::open_image_chain(&backing_path, guard)?;
+            Some(dev)
+        } else {
+            None
+        };
+        Ok(Self::finish(inner, parsed, backing))
+    }
+
+    /// Parses a standalone QCOW2 image held by `inner`. Overlays with a backing file
+    /// need their backing device; use [`Qcow2BlockDevice::open`] or
+    /// [`Qcow2BlockDevice::with_backing`].
+    pub fn new(inner: Arc<dyn BlockDevice>) -> Result<Self> {
+        // Check header backing_file_offset before full parse so truncated/synthetic
+        // headers with a nonzero backing offset still report Unsupported cleanly.
+        let h: [u8; 16] = read_head(inner.as_ref(), 0)?;
+        if h[..4] == MAGIC && matches!(be_u32(&h, 4)?, 2 | 3) && be_u64(&h, 8)? != 0 {
+            return Err(unsupported(
+                "QCOW2 overlay with a backing file: open by path or pass its backing device with \
+                 `with_backing`",
+            ));
+        }
+        let parsed = parse_qcow2(inner.as_ref())?;
+        Ok(Self::finish(inner, parsed, None))
+    }
+
+    /// Parses a QCOW2 overlay held by `inner`, falling back to `backing` for unallocated
+    /// clusters (except v3 clusters explicitly marked zero with `QCOW_OFLAG_ZERO`).
+    pub fn with_backing(
+        inner: Arc<dyn BlockDevice>,
+        backing: Arc<dyn BlockDevice>,
+    ) -> Result<Self> {
+        let parsed = parse_qcow2(inner.as_ref())?;
+        Ok(Self::finish(inner, parsed, Some(backing)))
+    }
+
+    fn finish(
+        inner: Arc<dyn BlockDevice>,
+        parsed: ParsedQcow2,
+        backing: Option<Arc<dyn BlockDevice>>,
+    ) -> Self {
+        Self {
+            inner,
+            backing,
+            backing_file: parsed.backing_file,
+            version: parsed.version,
+            size: parsed.size,
+            cluster_bits: parsed.cluster_bits,
+            l1: parsed.l1,
+            compression: parsed.compression,
             l2_cache: Lru::new(32),
             cluster_cache: Lru::new(32),
-        })
+        }
     }
 
     /// Cluster size in bytes.
@@ -153,6 +243,16 @@ impl Qcow2BlockDevice {
     /// Algorithm used by compressed clusters.
     pub fn compression(&self) -> Qcow2Compression {
         self.compression
+    }
+
+    /// The backing file name stored in the QCOW2 header, if any.
+    pub fn backing_file(&self) -> Option<&str> {
+        self.backing_file.as_deref()
+    }
+
+    /// `true` if this overlay delegates unallocated clusters to a backing device.
+    pub fn has_backing(&self) -> bool {
+        self.backing.is_some()
     }
 
     fn l2_entry(&self, cluster: u64) -> Result<u64> {
@@ -237,13 +337,21 @@ impl BlockDevice for Qcow2BlockDevice {
                     super::util::copy_padded(&data, within, dst);
                     return Ok(());
                 }
-                let host = entry & L2_OFFSET_MASK;
-                if host == 0 || (self.version >= 3 && entry & L2_ZERO != 0) {
+                if self.version >= 3 && entry & L2_ZERO != 0 {
+                    // Explicit zero cluster overrides any backing image.
                     dst.fill(0);
                     return Ok(());
                 }
-                self.inner
-                    .read_exact_at(super::util::add(host, within)?, dst)
+                let host = entry & L2_OFFSET_MASK;
+                if host == 0 {
+                    if let Some(backing) = self.backing.as_deref() {
+                        let virt_off = add(mul(cluster, self.cluster_size())?, within)?;
+                        return read_parent_padded(backing, virt_off, dst);
+                    }
+                    dst.fill(0);
+                    return Ok(());
+                }
+                self.inner.read_exact_at(add(host, within)?, dst)
             },
         )
     }
@@ -331,5 +439,130 @@ mod tests {
                 let _ = dev.read_at(0, &mut vec![0u8; 140_000]);
             }
         }
+    }
+
+    #[test]
+    fn backing_chain_raw_and_qcow2_with_zero_flag_and_security() {
+        use crate::images::open_image_auto;
+        use testgen::{scratch_dir, QcowCluster};
+
+        let dir = scratch_dir("qcow2-chain");
+        let cs = 1usize << 12; // 4 KiB clusters
+        let base_data = pattern(cs * 6 + 300);
+
+        // Gen 0: raw base image.
+        std::fs::write(dir.join("base.raw"), &base_data).unwrap();
+
+        // Gen 1: QCOW2 overlay backed by raw base:
+        // - cluster 0: Unallocated (falls back to raw base)
+        // - cluster 1: Data override
+        // - cluster 2: Explicit Zero (overrides raw base with zeros!)
+        // - cluster 3..6: Unallocated
+        let g1_c1 = vec![0xA1u8; cs];
+        let gen1 = testgen::qcow2_overlay(
+            base_data.len(),
+            12,
+            QcowMode::Raw,
+            "base.raw",
+            &[
+                QcowCluster::Unallocated,
+                QcowCluster::Data(&g1_c1),
+                QcowCluster::Zero,
+                QcowCluster::Unallocated,
+                QcowCluster::Unallocated,
+                QcowCluster::Unallocated,
+                QcowCluster::Unallocated,
+            ],
+        );
+        std::fs::write(dir.join("mid.qcow2"), &gen1).unwrap();
+
+        // Gen 2: compressed QCOW2 overlay backed by mid.qcow2:
+        // - cluster 3: compressed Data override
+        // - cluster 4: Explicit Zero
+        // - all others: Unallocated (fall through mid to base, preserving mid's Zero on cluster 2!)
+        let g2_c3 = pattern(cs);
+        let gen2 = testgen::qcow2_overlay(
+            base_data.len(),
+            12,
+            QcowMode::Deflate,
+            "mid.qcow2",
+            &[
+                QcowCluster::Unallocated,
+                QcowCluster::Unallocated,
+                QcowCluster::Unallocated,
+                QcowCluster::Data(&g2_c3),
+                QcowCluster::Zero,
+                QcowCluster::Unallocated,
+                QcowCluster::Unallocated,
+            ],
+        );
+        let leaf_path = dir.join("leaf.qcow2");
+        std::fs::write(&leaf_path, &gen2).unwrap();
+
+        let mut expect = base_data.clone();
+        expect[cs..2 * cs].copy_from_slice(&g1_c1);
+        expect[2 * cs..3 * cs].fill(0);
+        expect[3 * cs..4 * cs].copy_from_slice(&g2_c3);
+        expect[4 * cs..5 * cs].fill(0);
+
+        let leaf = Qcow2BlockDevice::open(&leaf_path).unwrap();
+        assert!(leaf.has_backing());
+        assert_eq!(leaf.backing_file(), Some("mid.qcow2"));
+        assert_reads_match(&leaf, &expect);
+
+        let auto = open_image_auto(&leaf_path).unwrap();
+        assert_reads_match(auto.as_ref(), &expect);
+
+        // Security checks: missing backing, traversal, cycle, max depth > 32.
+        let miss = testgen::qcow2_overlay(cs, 12, QcowMode::Raw, "ghost.qcow2", &[]);
+        std::fs::write(dir.join("miss.qcow2"), &miss).unwrap();
+        assert_eq!(
+            Qcow2BlockDevice::open(dir.join("miss.qcow2"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        for bad in ["../secret.raw", "/etc/passwd", r"..\escape.qcow2"] {
+            let trav = testgen::qcow2_overlay(cs, 12, QcowMode::Raw, bad, &[]);
+            std::fs::write(dir.join("trav.qcow2"), &trav).unwrap();
+            assert_eq!(
+                Qcow2BlockDevice::open(dir.join("trav.qcow2"))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::Unsupported,
+                "backing {bad} must be refused"
+            );
+        }
+
+        let cyc1 = testgen::qcow2_overlay(cs, 12, QcowMode::Raw, "cyc2.qcow2", &[]);
+        let cyc2 = testgen::qcow2_overlay(cs, 12, QcowMode::Raw, "cyc1.qcow2", &[]);
+        std::fs::write(dir.join("cyc1.qcow2"), &cyc1).unwrap();
+        std::fs::write(dir.join("cyc2.qcow2"), &cyc2).unwrap();
+        assert_eq!(
+            Qcow2BlockDevice::open(dir.join("cyc1.qcow2"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        std::fs::write(dir.join("q0.raw"), vec![0u8; cs]).unwrap();
+        for i in 1..=33 {
+            let prev = if i == 1 {
+                "q0.raw".to_string()
+            } else {
+                format!("q{}.qcow2", i - 1)
+            };
+            let ov = testgen::qcow2_overlay(cs, 12, QcowMode::Raw, &prev, &[]);
+            std::fs::write(dir.join(format!("q{i}.qcow2")), &ov).unwrap();
+        }
+        assert_eq!(
+            Qcow2BlockDevice::open(dir.join("q33.qcow2"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

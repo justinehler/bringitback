@@ -62,8 +62,156 @@ pub struct SmartHealth {
     pub nvme_media_errors: Option<u64>,
     /// NVMe "percentage used" endurance estimate (or the SSD wear the OS reports).
     pub nvme_wear_pct: Option<u8>,
+    /// `true` when the drive is identified as Shingled Magnetic Recording (DM-SMR or
+    /// HM-SMR), where drive-managed TRIM/garbage collection may discard deleted sectors
+    /// similarly to an SSD.
+    #[serde(default)]
+    pub is_smr: bool,
+    /// Explanation of why the drive was identified as SMR (known model family, ZAC/ZBC
+    /// zoning mode, or ATA TRIM reported on a rotational HDD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smr_reason: Option<String>,
     /// One-sentence explanation for the user.
     pub summary: String,
+}
+
+impl SmartHealth {
+    /// Enriches `self` with SMR detection using `model` if SMR was not already detected
+    /// from SMART telemetry.
+    pub fn enrich_smr(&mut self, model: &str) {
+        if !self.is_smr {
+            if let Some(reason) = detect_smr_model(model, Some(self)) {
+                self.is_smr = true;
+                self.smr_reason = Some(reason);
+            }
+        }
+    }
+}
+
+/// Checks whether a token matches `<prefix><1+ digits><suffix>` (e.g. `ST1000LM035` or
+/// `WD40NDZW`).
+fn matches_numbered_family(upper: &str, prefix: &str, suffix: &str) -> bool {
+    for tok in upper.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            if let Some(mid) = rest.strip_suffix(suffix) {
+                if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detects well-known Drive-Managed (DM-SMR) and Host-Managed (HM-SMR) hard drive model
+/// families, as well as ZAC/ZBC or TRIM-on-rotational-HDD cues captured in `smart_attrs`.
+///
+/// Returns `Some(reason)` explaining the match, or `None` for CMR HDDs, SSDs, and
+/// unrecognized models.
+pub fn detect_smr_model(model: &str, smart_attrs: Option<&SmartHealth>) -> Option<String> {
+    if let Some(s) = smart_attrs {
+        if s.is_smr || s.smr_reason.is_some() {
+            return s.smr_reason.clone().or_else(|| {
+                Some("SMART telemetry indicates Shingled Magnetic Recording (SMR)".into())
+            });
+        }
+    }
+    let upper = model.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return None;
+    }
+
+    // Explicit SMR / ZAC markings in model or family string.
+    if upper.contains("HM-SMR")
+        || upper.contains("DM-SMR")
+        || upper.contains("(SMR)")
+        || upper.contains("HOST-MANAGED")
+        || upper.contains("HOST MANAGED")
+        || upper.contains(" ZAC")
+    {
+        return Some(format!(
+            "Model `{}` explicitly indicates Shingled Magnetic Recording (SMR)",
+            model.trim()
+        ));
+    }
+
+    // Seagate Rosewood / 2.5" mobile DM-SMR families.
+    for suffix in ["LM035", "LM048", "LM049", "LM007", "LM015", "LM024"] {
+        if matches_numbered_family(&upper, "ST", suffix) {
+            return Some(format!(
+                "Seagate Rosewood 2.5\" DM-SMR family (`ST*{suffix}`)"
+            ));
+        }
+    }
+    if upper.contains("ST5000LM000") {
+        return Some("Seagate BarraCuda 2.5\" 5TB DM-SMR (`ST5000LM000`)".into());
+    }
+
+    // Seagate BarraCuda Compute / Desktop 3.5" & Archive DM-SMR.
+    for exact in [
+        "ST2000DM008",
+        "ST3000DM007",
+        "ST4000DM004",
+        "ST6000DM003",
+        "ST8000DM004",
+    ] {
+        if upper.contains(exact) {
+            return Some(format!(
+                "Seagate BarraCuda Compute DM-SMR model (`{exact}`)"
+            ));
+        }
+    }
+    for prefix in ["ST5000AS", "ST6000AS", "ST8000AS"] {
+        if upper.contains(prefix) {
+            return Some(format!("Seagate Archive DM-SMR model (`{prefix}*`)"));
+        }
+    }
+
+    // Seagate Backup Plus / Expansion Slim & Portable USB enclosures (Rosewood SMR).
+    let is_seagate_usb =
+        upper.contains("BACKUP PLUS") || upper.contains("BUP ") || upper.contains("EXPANSION");
+    if is_seagate_usb && (upper.contains("SLIM") || upper.contains("PORTABLE")) {
+        return Some(
+            "Seagate Backup Plus / Expansion portable enclosure (typically Rosewood DM-SMR)".into(),
+        );
+    }
+
+    // Western Digital Blue 3.5" DM-SMR.
+    for exact in ["WD20EZAZ", "WD40EZAZ", "WD60EZAZ", "WD20EZBX"] {
+        if upper.contains(exact) {
+            return Some(format!("Western Digital Blue DM-SMR model (`{exact}`)"));
+        }
+    }
+
+    // Western Digital Red DM-SMR (2–6 TB EFAX; 8 TB+ EFAX are CMR).
+    for exact in ["WD20EFAX", "WD30EFAX", "WD40EFAX", "WD60EFAX"] {
+        if upper.contains(exact) {
+            return Some(format!("Western Digital Red DM-SMR model (`{exact}`)"));
+        }
+    }
+
+    // Western Digital 2.5" Blue / My Passport / Elements DM-SMR.
+    for suffix in ["NDZW", "SPZX", "SDRW", "SMZW", "SDZW", "EDAZ"] {
+        if matches_numbered_family(&upper, "WD", suffix) {
+            return Some(format!(
+                "Western Digital 2.5\" DM-SMR family (`WD*{suffix}`)"
+            ));
+        }
+    }
+
+    // Toshiba DM-SMR families.
+    for (prefix, label) in [
+        ("MQ04AB", "Toshiba MQ04AB 2.5\" DM-SMR family"),
+        ("HDWD2", "Toshiba P300 DM-SMR family (`HDWD2*`)"),
+        ("DT02ABA", "Toshiba DT02ABA DM-SMR family"),
+        ("HDWL1", "Toshiba L200 slim DM-SMR family (`HDWL1*`)"),
+    ] {
+        if upper.contains(prefix) {
+            return Some(label.into());
+        }
+    }
+
+    None
 }
 
 /// Raw facts gathered from one source, before a verdict is reached.
@@ -83,6 +231,7 @@ struct Readings {
     uncorrectable: Option<u64>,
     media_errors: Option<u64>,
     wear_pct: Option<u8>,
+    smr_reason: Option<String>,
     /// Why no data was available.
     unavailable: Option<String>,
 }
@@ -111,6 +260,7 @@ impl Readings {
         self.uncorrectable = self.uncorrectable.or(other.uncorrectable);
         self.media_errors = self.media_errors.or(other.media_errors);
         self.wear_pct = self.wear_pct.or(other.wear_pct);
+        self.smr_reason = self.smr_reason.or(other.smr_reason);
         if self.has_verdict() {
             self.unavailable = None;
         } else {
@@ -193,6 +343,8 @@ impl Readings {
             uncorrectable_sectors: self.uncorrectable,
             nvme_media_errors: self.media_errors,
             nvme_wear_pct: self.wear_pct,
+            is_smr: self.smr_reason.is_some(),
+            smr_reason: self.smr_reason,
             summary,
         }
     }
@@ -305,6 +457,37 @@ fn readings_from_smartctl(v: &Value) -> Readings {
         let write = as_u64(log.pointer("/write/total_uncorrected_errors"));
         if read.is_some() || write.is_some() {
             r.uncorrectable = Some(read.unwrap_or(0) + write.unwrap_or(0));
+        }
+    }
+
+    // SMR detection from ZAC/ZBC zoning, TRIM-on-rotational-HDD, or model name/family.
+    let zoned = v.get("zoned").and_then(Value::as_str).unwrap_or("");
+    let zoned_lower = zoned.to_ascii_lowercase();
+    if zoned_lower.contains("managed") || zoned_lower.contains("aware") {
+        r.smr_reason = Some(format!(
+            "Drive reports ZAC/ZBC zoned SMR capability ({zoned})"
+        ));
+    }
+    if r.smr_reason.is_none() {
+        let rpm = as_u64(v.get("rotation_rate")).unwrap_or(0);
+        let trim_supported = v
+            .pointer("/trim/supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if rpm > 0 && trim_supported {
+            r.smr_reason = Some(format!(
+                "Rotational HDD ({rpm} RPM) reports ATA TRIM support, indicating DM-SMR firmware"
+            ));
+        }
+    }
+    if r.smr_reason.is_none() {
+        if let Some(model) = v.get("model_name").and_then(Value::as_str) {
+            r.smr_reason = detect_smr_model(model, None);
+        }
+    }
+    if r.smr_reason.is_none() {
+        if let Some(family) = v.get("model_family").and_then(Value::as_str) {
+            r.smr_reason = detect_smr_model(family, None);
         }
     }
 
@@ -878,5 +1061,94 @@ mod tests {
         let h = read_smart_health("/dev/bib-io-no-such-device");
         assert_eq!(h.status, SmartStatus::Unknown);
         assert!(!h.recommend_image_first);
+    }
+
+    #[test]
+    fn smr_model_and_smartctl_cues_detection() {
+        // Known SMR families across Seagate, WD, and Toshiba.
+        for smr_model in [
+            "ST1000LM035-1RK172",
+            "ST2000LM048",
+            "ST1000LM049-2GH172",
+            "ST2000DM008-2FR102",
+            "ST4000DM004-2CV104",
+            "ST6000DM003-2CY186",
+            "ST8000DM004-2CX188",
+            "Seagate Backup Plus Slim",
+            "Seagate Expansion Portable",
+            "WDC WD20EZAZ-00GGJB0",
+            "WDC WD40EZAZ-00SF3B0",
+            "WDC WD60EZAZ-00ZGHB0",
+            "WDC WD20EFAX-68FB5N0",
+            "WDC WD30EFAX-68JH4N0",
+            "WDC WD40EFAX-68JH4N0",
+            "WDC WD60EFAX-68SHWN0",
+            "WDC WD40NDZW-11MR8S1",
+            "WDC WD20SPZX-22UA7T0",
+            "WDC WD50SDRW-11BGAA0",
+            "TOSHIBA MQ04ABF100",
+            "TOSHIBA HDWD240",
+            "TOSHIBA DT02ABA400",
+        ] {
+            assert!(
+                detect_smr_model(smr_model, None).is_some(),
+                "expected SMR match for {smr_model}"
+            );
+        }
+
+        // CMR HDDs and SSDs must NOT false-positive.
+        for cmr_or_ssd in [
+            "WDC WD10EZEX-08WN4A0",
+            "WDC WD80EFAX-68LHPN0",
+            "WDC WD40EFZX-68AWUN0",
+            "ST1000DM010-2EP102",
+            "ST16000NM001G-2KK103",
+            "Samsung SSD 860 EVO 500GB",
+            "TOSHIBA HDWD110",
+            "",
+        ] {
+            assert!(
+                detect_smr_model(cmr_or_ssd, None).is_none(),
+                "unexpected SMR false positive for {cmr_or_ssd}"
+            );
+        }
+
+        // Existing non-SMR smartctl fixtures remain is_smr = false.
+        let cmr_hdd = parse_smartctl_json(HDD_FAILING).unwrap();
+        assert!(!cmr_hdd.is_smr);
+        assert!(cmr_hdd.smr_reason.is_none());
+        let ssd = parse_smartctl_json(SATA_SSD_HEALTHY).unwrap();
+        assert!(!ssd.is_smr);
+
+        // smartctl JSON with rotational HDD + TRIM supported triggers DM-SMR detection.
+        let trim_hdd_json = r#"{
+            "smartctl": { "exit_status": 0 },
+            "model_name": "GENERIC 4TB HDD",
+            "rotation_rate": 5400,
+            "trim": { "supported": true },
+            "smart_status": { "passed": true }
+        }"#;
+        let h_trim = parse_smartctl_json(trim_hdd_json).unwrap();
+        assert!(h_trim.is_smr);
+        assert!(h_trim.smr_reason.as_deref().unwrap().contains("TRIM"));
+        assert_eq!(h_trim.status, SmartStatus::Healthy);
+        assert!(detect_smr_model("GENERIC 4TB HDD", Some(&h_trim)).is_some());
+
+        // smartctl JSON with ZAC/ZBC zoned field triggers HM-SMR detection.
+        let zac_json = r#"{
+            "smartctl": { "exit_status": 0 },
+            "model_name": "HGST ULTRASTAR 14TB",
+            "zoned": "host-managed",
+            "smart_status": { "passed": true }
+        }"#;
+        let h_zac = parse_smartctl_json(zac_json).unwrap();
+        assert!(h_zac.is_smr);
+        assert!(h_zac.smr_reason.as_deref().unwrap().contains("ZAC/ZBC"));
+
+        // enrich_smr populates from model name.
+        let mut h = SmartHealth::default();
+        h.enrich_smr("WDC WD40EFAX-68JH4N0");
+        assert!(h.is_smr);
+        assert!(h.smr_reason.is_some());
     }
 }

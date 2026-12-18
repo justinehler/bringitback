@@ -61,7 +61,7 @@ pub use sparsebundle::{SparseBundleBlockDevice, SparseBundleInfo};
 pub use sparseimage::{SparseImageBlockDevice, SparseImageInfo};
 pub use vdi::{VdiBlockDevice, VdiImageType, VdiInfo};
 pub use vhd::{VhdBlockDevice, VhdDiskType};
-pub use vhdx::VhdxBlockDevice;
+pub use vhdx::{VhdxBlockDevice, VhdxParentLocator};
 pub use vmdk::{VmdkBlockDevice, VmdkLayout};
 
 /// A disk image container format.
@@ -216,14 +216,25 @@ pub fn detect_image_format(path: &Path) -> Result<ImageFormat> {
 /// Opens the image at `path` with the right reader and reports its format.
 ///
 /// Raw images (and `.dmg` files without a `koly` trailer, which are uncompressed) are
-/// served directly by [`FileBlockDevice`]. Encrypted DMGs and images that need a
-/// parent/backing image fail with [`std::io::ErrorKind::Unsupported`].
+/// served directly by [`FileBlockDevice`]. Differencing / backing-file chains for VHDX,
+/// VMDK and QCOW2 are resolved relative to each image's directory. Encrypted DMGs fail
+/// with [`std::io::ErrorKind::Unsupported`].
 pub fn open_image(path: &Path) -> Result<(Arc<dyn BlockDevice>, ImageFormat)> {
+    let mut guard = util::ChainGuard::new();
+    open_image_chain(path, &mut guard)
+}
+
+pub(crate) fn open_image_chain(
+    path: &Path,
+    guard: &mut util::ChainGuard,
+) -> Result<(Arc<dyn BlockDevice>, ImageFormat)> {
     let format = detect_image_format(path)?;
     let dev: Arc<dyn BlockDevice> = match format {
         ImageFormat::SplitRaw => Arc::new(SplitRawBlockDevice::open(path)?),
         ImageFormat::SparseBundle => Arc::new(SparseBundleBlockDevice::open(path)?),
-        ImageFormat::Vmdk => Arc::new(VmdkBlockDevice::open(path)?),
+        ImageFormat::Vhdx => Arc::new(VhdxBlockDevice::open_chain(path, guard)?),
+        ImageFormat::Qcow2 => Arc::new(Qcow2BlockDevice::open_chain(path, guard)?),
+        ImageFormat::Vmdk => Arc::new(VmdkBlockDevice::open_chain(path, guard)?),
         ImageFormat::E01 => Arc::new(E01BlockDevice::open(path)?),
         ImageFormat::CueBin => Arc::new(OpticalBlockDevice::open_cue(path)?),
         ImageFormat::CloneCd => Arc::new(OpticalBlockDevice::open_ccd(path)?),
@@ -232,14 +243,18 @@ pub fn open_image(path: &Path) -> Result<(Arc<dyn BlockDevice>, ImageFormat)> {
             FileBlockDevice::open(path)?,
         ))?),
         ImageFormat::Raw => {
-            let file = FileBlockDevice::open(path)?;
+            let canon = guard.enter(path)?;
+            let file = FileBlockDevice::open(&canon)?;
             let head: [u8; 8] = util::read_head(&file, 0)?;
             if &head == b"encrcdsa" {
                 return Err(util::unsupported("encrypted DMG images are not supported"));
             }
             Arc::new(file)
         }
-        other => open_device_as(Arc::new(FileBlockDevice::open(path)?), other)?,
+        other => {
+            let canon = guard.enter(path)?;
+            open_device_as(Arc::new(FileBlockDevice::open(&canon)?), other)?
+        }
     };
     Ok((dev, format))
 }

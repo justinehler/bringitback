@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+bib-crypto.workspace = true
 bib-io.workspace = true
 serde.workspace = true
 # AppleRAID headers embed an XML property list (same crate bib-io uses for DMG).

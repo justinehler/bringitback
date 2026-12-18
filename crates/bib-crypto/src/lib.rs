@@ -36,6 +36,7 @@
 
 pub mod aead;
 pub mod bitlocker;
+pub mod disk_image;
 pub mod error;
 pub mod kdf;
 pub mod luks;
@@ -43,6 +44,7 @@ pub mod primitives;
 mod sector;
 mod util;
 pub mod veracrypt;
+pub mod wd_bridge;
 
 #[cfg(test)]
 mod tests;
@@ -53,10 +55,22 @@ use bib_io::BlockDevice;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub use bitlocker::{BitLockerDevice, BitLockerVolume};
+pub use bitlocker::{
+    detect_interrupted_boundary, BitLockerDevice, BitLockerInfo, BitLockerVolume, ConversionState,
+    InterruptedConversion,
+};
+pub use disk_image::{
+    probe_encrypted_dmg, probe_encrypted_qcow2, probe_encrypted_sparsebundle, EncrcdsaHeader,
+    EncryptedDmgDevice, EncryptedQcow2Device, EncryptedQcow2Info, EncryptedSparsebundleDevice,
+    EncryptedSparsebundleInfo,
+};
 pub use error::{CryptoError, Result};
 pub use luks::{LuksDevice, LuksHeader};
 pub use veracrypt::VeraCryptDevice;
+pub use wd_bridge::{
+    probe_wd_bridge, unlock_wd_bridge, WdBridgeChipset, WdBridgeDevice, WdBridgeInfo, WdCipherMode,
+    WdKeySector,
+};
 /// Re-exported so dependants can hold key material in [`zeroize::Zeroizing`] buffers.
 pub use zeroize;
 
@@ -73,6 +87,12 @@ pub enum ContainerKind {
     BitLocker,
     /// VeraCrypt or TrueCrypt (only confirmed by a successful unlock).
     VeraCrypt,
+    /// Western Digital USB-to-SATA hardware bridge encryption (`My Book`, `My Passport`).
+    WdBridge,
+    /// Encrypted Apple DMG v2 (`encrcdsa`).
+    EncryptedDmg,
+    /// Encrypted QEMU QCOW2 with embedded LUKS header (`QCOW_CRYPT_LUKS`).
+    EncryptedQcow2,
 }
 
 /// One way to unlock a container (a LUKS keyslot or a BitLocker protector).
@@ -244,6 +264,66 @@ pub fn probe_encrypted_container(dev: &dyn BlockDevice) -> Option<EncryptedConta
             },
         });
     }
+    if let Some(dmg) = disk_image::probe_encrypted_dmg(dev) {
+        return Some(EncryptedContainerInfo {
+            kind: ContainerKind::EncryptedDmg,
+            certain: true,
+            uuid: Some(dmg.uuid).filter(|s| !s.is_empty()),
+            label: None,
+            cipher: Some("aes-cbc-hmac-sha1".into()),
+            payload_offset: Some(dmg.data_offset),
+            key_slots: vec![KeySlotInfo {
+                id: "0".into(),
+                kind: "pbkdf2-sha1".into(),
+                active: true,
+            }],
+            unlocks_without_credentials: false,
+            warnings: Vec::new(),
+        });
+    }
+    if let Some(qcow) = disk_image::probe_encrypted_qcow2(dev) {
+        return Some(EncryptedContainerInfo {
+            kind: ContainerKind::EncryptedQcow2,
+            certain: true,
+            uuid: Some(qcow.luks_header.uuid.clone()).filter(|s| !s.is_empty()),
+            label: Some(qcow.luks_header.label.clone()).filter(|s| !s.is_empty()),
+            cipher: Some(qcow.luks_header.cipher.clone()),
+            payload_offset: Some(qcow.crypto_header_offset),
+            key_slots: qcow
+                .luks_header
+                .keyslots
+                .iter()
+                .map(|k| KeySlotInfo {
+                    id: k.index.to_string(),
+                    kind: k.kdf.clone(),
+                    active: k.active,
+                })
+                .collect(),
+            unlocks_without_credentials: false,
+            warnings: qcow.luks_header.warnings,
+        });
+    }
+    if let Some(wd) = wd_bridge::probe_wd_bridge(dev) {
+        return Some(EncryptedContainerInfo {
+            kind: ContainerKind::WdBridge,
+            certain: true,
+            uuid: None,
+            label: Some(wd.chipset.name().into()),
+            cipher: Some(wd.cipher_mode.name().into()),
+            payload_offset: Some(0),
+            key_slots: vec![KeySlotInfo {
+                id: format!("lba-{}", wd.key_sector_lba),
+                kind: if wd.user_password_required {
+                    "wd-password".into()
+                } else {
+                    "wd-default-empty".into()
+                },
+                active: true,
+            }],
+            unlocks_without_credentials: !wd.user_password_required,
+            warnings: Vec::new(),
+        });
+    }
     if veracrypt::looks_encrypted(dev) {
         return Some(EncryptedContainerInfo {
             kind: ContainerKind::VeraCrypt,
@@ -299,6 +379,27 @@ pub fn unlock_container(
         return Err(last.unwrap_or_else(|| {
             CryptoError::MissingCredentials("BitLocker password or recovery password".into())
         }));
+    }
+    if disk_image::probe_encrypted_dmg(&*dev).is_some() {
+        let pass = creds
+            .passphrase
+            .as_ref()
+            .ok_or_else(|| CryptoError::MissingCredentials("encrypted DMG passphrase".into()))?;
+        return Ok(Arc::new(EncryptedDmgDevice::unlock(dev, pass.as_bytes())?));
+    }
+    if disk_image::probe_encrypted_qcow2(&*dev).is_some() {
+        let pass = creds
+            .passphrase
+            .as_ref()
+            .ok_or_else(|| CryptoError::MissingCredentials("encrypted QCOW2 passphrase".into()))?;
+        return Ok(Arc::new(EncryptedQcow2Device::unlock(
+            dev,
+            pass.as_bytes(),
+        )?));
+    }
+    if wd_bridge::probe_wd_bridge(&*dev).is_some() {
+        let pw = creds.passphrase.as_deref().map(String::as_str);
+        return Ok(Arc::new(wd_bridge::unlock_wd_bridge(dev, pw)?));
     }
     let pass = creds.passphrase.as_ref().ok_or(CryptoError::NotEncrypted)?;
     Ok(Arc::new(veracrypt::unlock(

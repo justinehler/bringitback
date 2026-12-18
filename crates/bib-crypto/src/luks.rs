@@ -821,6 +821,17 @@ impl LuksDevice {
     pub fn key_bits(&self) -> u32 {
         self.cipher.key_bits()
     }
+
+    /// Decrypts one data unit in place using an explicit 512-byte-unit IV sector number
+    /// (used by embedded LUKS containers such as QEMU QCOW2-LUKS).
+    pub(crate) fn decrypt_sector(&self, buf: &mut [u8], iv_sector: u64) {
+        self.cipher.decrypt(buf, iv_sector);
+    }
+
+    /// Underlying encryption sector size in bytes.
+    pub(crate) fn crypto_sector_size(&self) -> u64 {
+        self.sector_size
+    }
 }
 
 impl BlockDevice for LuksDevice {

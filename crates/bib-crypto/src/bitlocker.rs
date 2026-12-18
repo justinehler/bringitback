@@ -57,8 +57,150 @@ pub mod entry_type {
     pub const FVEK: u16 = 0x0003;
     /// Description string.
     pub const DESCRIPTION: u16 = 0x0007;
+    /// Conversion / EOW encrypted range information.
+    pub const CONVERSION_INFO: u16 = 0x000B;
     /// Relocated volume header block.
     pub const VOLUME_HEADER_BLOCK: u16 = 0x000F;
+    /// End-of-volume / Encrypt-on-Write information block.
+    pub const EOW_INFORMATION: u16 = 0x0011;
+}
+
+/// BitLocker metadata block header volume conversion state codes (`curr_state` / `next_state`).
+pub mod conversion_state {
+    /// Volume is fully decrypted.
+    pub const DECRYPTED: u16 = 1;
+    /// Volume is switching state (encrypting toward [`ENCRYPTED`], or decrypting when
+    /// `next_state == DECRYPTED`).
+    pub const SWITCHING: u16 = 2;
+    /// Volume is actively decrypting.
+    pub const DECRYPTING: u16 = 3;
+    /// Volume is fully encrypted.
+    pub const ENCRYPTED: u16 = 4;
+    /// Encryption paused mid-conversion.
+    pub const PAUSED_ENCRYPTING: u16 = 5;
+    /// Decryption paused mid-conversion.
+    pub const PAUSED_DECRYPTING: u16 = 6;
+}
+
+/// Conversion mode of a BitLocker volume (including interrupted encryption/decryption).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversionState {
+    /// Entire volume is encrypted (the normal completed state).
+    FullyEncrypted,
+    /// Encryption stopped at this byte offset: `[0, offset)` is encrypted and
+    /// `[offset, volume_len)` is plaintext.
+    EncryptingAt(u64),
+    /// Decryption stopped at this byte offset: `[0, offset)` is plaintext and
+    /// `[offset, volume_len)` is encrypted.
+    DecryptingAt(u64),
+    /// Conversion was paused at this byte offset; exact encrypted spans are given by
+    /// [`InterruptedConversion::encrypted_ranges`].
+    PausedAt(u64),
+}
+
+/// Boundary map describing which byte ranges of a BitLocker volume are encrypted versus
+/// plaintext (for volumes interrupted mid-encryption or mid-decryption).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptedConversion {
+    /// High-level conversion state.
+    pub mode: ConversionState,
+    /// Byte offset where conversion last progressed (0 when fully encrypted).
+    pub conversion_offset: u64,
+    /// Sorted, half-open encrypted byte ranges `[start, end)`. Bytes outside every range
+    /// are passed through as plaintext.
+    pub encrypted_ranges: Vec<(u64, u64)>,
+}
+
+impl InterruptedConversion {
+    /// A normal, fully encrypted volume covering `[0, volume_len)`.
+    pub fn fully_encrypted(volume_len: u64) -> Self {
+        Self {
+            mode: ConversionState::FullyEncrypted,
+            conversion_offset: 0,
+            encrypted_ranges: vec![(0, volume_len)],
+        }
+    }
+
+    /// Encryption interrupted at `offset`: `[0, offset)` encrypted, remainder plaintext.
+    pub fn encrypting_at(offset: u64) -> Self {
+        let encrypted_ranges = if offset > 0 {
+            vec![(0, offset)]
+        } else {
+            Vec::new()
+        };
+        Self {
+            mode: ConversionState::EncryptingAt(offset),
+            conversion_offset: offset,
+            encrypted_ranges,
+        }
+    }
+
+    /// Decryption interrupted at `offset`: `[0, offset)` plaintext, `[offset, volume_len)`
+    /// encrypted.
+    pub fn decrypting_at(offset: u64, volume_len: u64) -> Self {
+        let encrypted_ranges = if offset < volume_len {
+            vec![(offset, volume_len)]
+        } else {
+            Vec::new()
+        };
+        Self {
+            mode: ConversionState::DecryptingAt(offset),
+            conversion_offset: offset,
+            encrypted_ranges,
+        }
+    }
+
+    /// Conversion paused at `offset` with explicit encrypted byte ranges `[start, end)`.
+    pub fn paused_at(offset: u64, mut encrypted_ranges: Vec<(u64, u64)>) -> Self {
+        encrypted_ranges.retain(|&(a, b)| a < b);
+        encrypted_ranges.sort_by_key(|&(a, _)| a);
+        Self {
+            mode: ConversionState::PausedAt(offset),
+            conversion_offset: offset,
+            encrypted_ranges,
+        }
+    }
+
+    /// Returns `true` if `byte_offset` lies inside an encrypted range.
+    pub fn is_encrypted(&self, byte_offset: u64) -> bool {
+        if matches!(self.mode, ConversionState::FullyEncrypted) && self.encrypted_ranges.is_empty()
+        {
+            return true;
+        }
+        let idx = self
+            .encrypted_ranges
+            .partition_point(|&(_, end)| end <= byte_offset);
+        self.encrypted_ranges
+            .get(idx)
+            .is_some_and(|&(start, end)| byte_offset >= start && byte_offset < end)
+    }
+
+    /// Returns `true` when the volume has both encrypted and plaintext regions.
+    pub fn is_interrupted(&self) -> bool {
+        !matches!(self.mode, ConversionState::FullyEncrypted)
+    }
+}
+
+/// Public summary of a BitLocker volume's headers, protectors, and conversion state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitLockerInfo {
+    /// Volume GUID.
+    pub guid: String,
+    /// Encryption method.
+    pub method: EncryptionMethod,
+    /// Description string (computer name, drive letter, date).
+    pub description: Option<String>,
+    /// Bytes per sector.
+    pub bytes_per_sector: u32,
+    /// Size of the encrypted part of the volume in bytes (raw header field).
+    pub encrypted_size: u64,
+    /// Parsed conversion / interrupted-encryption boundary state.
+    pub conversion: InterruptedConversion,
+    /// Key protectors.
+    pub protectors: Vec<ProtectorInfo>,
+    /// `true` when protection is suspended (clear key present).
+    pub has_clear_key: bool,
 }
 
 /// FVE value types.
@@ -225,6 +367,12 @@ pub struct BitLockerVolume {
     pub header_size: u64,
     /// Offsets of the three FVE metadata areas.
     pub metadata_offsets: [u64; 3],
+    /// Raw FVE metadata block header `curr_state` field.
+    pub curr_state: u16,
+    /// Raw FVE metadata block header `next_state` field.
+    pub next_state: u16,
+    /// Parsed conversion / interrupted-encryption boundary map.
+    pub conversion: InterruptedConversion,
     /// Key protectors.
     pub protectors: Vec<ProtectorInfo>,
     prot: Vec<Protector>,
@@ -364,12 +512,17 @@ impl BitLockerVolume {
             CryptoError::Unsupported(format!("encryption method {method_code:#x}"))
         })?;
         let guid = crate::util::guid_text(&array::<16>(hdr, 16).ok_or_else(|| bad("guid"))?);
+        let curr_state = le16(&all, 12).unwrap_or(0);
+        let next_state = le16(&all, 14).unwrap_or(0);
+        let encrypted_size = le64(&all, 16).unwrap_or(0);
+        let dev_len = dev.len() - (dev.len() % u64::from(bps));
+        let mut explicit_ranges: Vec<(u64, u64)> = Vec::new();
         let mut v = Self {
             guid,
             method,
             description: None,
             bytes_per_sector: bps,
-            encrypted_size: le64(&all, 16).unwrap_or(0),
+            encrypted_size,
             header_offset: le64(&all, 56).unwrap_or(0),
             header_size: u64::from(le32(&all, 28).unwrap_or(0)) * u64::from(bps),
             metadata_offsets: [
@@ -377,6 +530,9 @@ impl BitLockerVolume {
                 le64(&all, 40).unwrap_or(0),
                 le64(&all, 48).unwrap_or(0),
             ],
+            curr_state,
+            next_state,
+            conversion: InterruptedConversion::fully_encrypted(dev_len),
             protectors: Vec::new(),
             prot: Vec::new(),
             fvek: None,
@@ -425,9 +581,29 @@ impl BitLockerVolume {
                         v.header_size = s;
                     }
                 }
+                (
+                    entry_type::CONVERSION_INFO | entry_type::EOW_INFORMATION,
+                    value_type::OFFSET_SIZE,
+                ) => {
+                    if let (Some(o), Some(s)) = (le64(e.data, 0), le64(e.data, 8)) {
+                        if s > 0 {
+                            let end = o.saturating_add(s).min(dev_len);
+                            if o < end {
+                                explicit_ranges.push((o, end));
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
+        v.conversion = derive_conversion_state(
+            curr_state,
+            next_state,
+            encrypted_size,
+            dev_len,
+            explicit_ranges,
+        );
         if v.header_size == 0 || v.header_size > 1 << 20 {
             v.header_size = 16 * u64::from(bps);
         }
@@ -490,6 +666,20 @@ impl BitLockerVolume {
         self.prot
             .iter()
             .any(|p| p.info.kind == ProtectorKind::ClearKey)
+    }
+
+    /// Returns a serializable summary including the parsed conversion state.
+    pub fn info(&self) -> BitLockerInfo {
+        BitLockerInfo {
+            guid: self.guid.clone(),
+            method: self.method,
+            description: self.description.clone(),
+            bytes_per_sector: self.bytes_per_sector,
+            encrypted_size: self.encrypted_size,
+            conversion: self.conversion.clone(),
+            protectors: self.protectors.clone(),
+            has_clear_key: self.has_clear_key(),
+        }
     }
 
     fn unlock_with(
@@ -792,11 +982,264 @@ impl BitLockerDevice {
         &self.volume
     }
 
+    /// Current interrupted-conversion boundary map used when reading sectors.
+    pub fn conversion(&self) -> &InterruptedConversion {
+        &self.volume.conversion
+    }
+
+    /// Overrides the conversion boundary map (e.g. after running
+    /// [`detect_interrupted_boundary`] on a volume whose on-disk metadata was stale after
+    /// a sudden power loss).
+    pub fn with_conversion(mut self, conversion: InterruptedConversion) -> Self {
+        self.volume.conversion = conversion;
+        self
+    }
+
     fn in_metadata(&self, off: u64) -> bool {
         self.volume
             .metadata_offsets
             .iter()
             .any(|&m| m != 0 && off >= m && off < m.saturating_add(METADATA_AREA))
+    }
+
+    /// Classifies a single physical sector at `off` as `Some(true)` (encrypted),
+    /// `Some(false)` (plaintext), or `None` (ambiguous, e.g. high-entropy compressed data)
+    /// using Shannon entropy and common filesystem magic signatures.
+    fn classify_sector(&self, off: u64) -> std::io::Result<Option<bool>> {
+        let ss = self.volume.bytes_per_sector as usize;
+        if off < self.volume.header_size || self.in_metadata(off) {
+            return Ok(None);
+        }
+        let mut raw = vec![0u8; ss];
+        self.inner.read_exact_at(off, &mut raw)?;
+        let mut dec = raw.clone();
+        self.key.decrypt(&mut dec, off, ss as u64);
+
+        let raw_zero = raw.iter().all(|&b| b == 0);
+        let dec_zero = dec.iter().all(|&b| b == 0);
+        if raw_zero && !dec_zero {
+            return Ok(Some(false));
+        }
+        if dec_zero && !raw_zero {
+            return Ok(Some(true));
+        }
+
+        let raw_magic = has_plaintext_magic(&raw);
+        let dec_magic = has_plaintext_magic(&dec);
+        if dec_magic && !raw_magic {
+            return Ok(Some(true));
+        }
+        if raw_magic && !dec_magic {
+            return Ok(Some(false));
+        }
+
+        let h_raw = shannon_entropy(&raw);
+        let h_dec = shannon_entropy(&dec);
+        // AES ciphertext in a 512-byte sector has entropy ~7.18 bits/byte; structured
+        // plaintext (text, metadata, sparse buffers) is markedly lower.
+        if h_dec + 0.75 < h_raw && h_raw > 6.5 {
+            Ok(Some(true))
+        } else if h_raw + 0.75 < h_dec && h_dec > 6.5 {
+            Ok(Some(false))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Derives an [`InterruptedConversion`] from FVE metadata header conversion fields.
+fn derive_conversion_state(
+    curr_state: u16,
+    next_state: u16,
+    encrypted_size: u64,
+    dev_len: u64,
+    explicit_ranges: Vec<(u64, u64)>,
+) -> InterruptedConversion {
+    if !explicit_ranges.is_empty() {
+        let off = if encrypted_size > 0 {
+            encrypted_size.min(dev_len)
+        } else {
+            explicit_ranges.first().map_or(0, |&(a, _)| a)
+        };
+        let mode = match (curr_state, next_state) {
+            (conversion_state::DECRYPTING, _)
+            | (conversion_state::SWITCHING, conversion_state::DECRYPTED) => {
+                ConversionState::DecryptingAt(off)
+            }
+            (conversion_state::SWITCHING, _) => ConversionState::EncryptingAt(off),
+            (conversion_state::PAUSED_ENCRYPTING | conversion_state::PAUSED_DECRYPTING, _) => {
+                ConversionState::PausedAt(off)
+            }
+            _ => ConversionState::PausedAt(off),
+        };
+        let mut ranges = explicit_ranges;
+        ranges.sort_by_key(|&(a, _)| a);
+        return InterruptedConversion {
+            mode,
+            conversion_offset: off,
+            encrypted_ranges: ranges,
+        };
+    }
+
+    let bound = encrypted_size.min(dev_len);
+    match (curr_state, next_state) {
+        (conversion_state::DECRYPTING, _)
+        | (conversion_state::SWITCHING, conversion_state::DECRYPTED)
+            if bound > 0 && bound < dev_len =>
+        {
+            InterruptedConversion::decrypting_at(bound, dev_len)
+        }
+        (conversion_state::PAUSED_DECRYPTING, _) if bound > 0 && bound < dev_len => {
+            InterruptedConversion::paused_at(bound, vec![(bound, dev_len)])
+        }
+        (conversion_state::PAUSED_ENCRYPTING, _) if bound > 0 && bound < dev_len => {
+            InterruptedConversion::paused_at(bound, vec![(0, bound)])
+        }
+        (conversion_state::SWITCHING, _) if bound > 0 && bound < dev_len => {
+            InterruptedConversion::encrypting_at(bound)
+        }
+        // Metadata has a partial `encrypted_volume_size` with unset/default state.
+        (0 | conversion_state::ENCRYPTED, _) if bound > 0 && bound < dev_len => {
+            InterruptedConversion::encrypting_at(bound)
+        }
+        _ => InterruptedConversion::fully_encrypted(dev_len),
+    }
+}
+
+/// Returns `true` if `sec` starts with or contains recognizable plaintext filesystem
+/// structures (NTFS MFT records, FAT/NTFS/exFAT boot headers, GPT header).
+fn has_plaintext_magic(sec: &[u8]) -> bool {
+    if sec.starts_with(b"FILE")
+        || sec.starts_with(b"INDX")
+        || sec.starts_with(b"BAAD")
+        || sec.starts_with(b"RCRD")
+        || sec.starts_with(b"RSTR")
+        || sec.starts_with(b"EFI PART")
+    {
+        return true;
+    }
+    if let Some(oem) = sec.get(3..11) {
+        if oem == b"NTFS    " || oem == b"EXFAT   " || oem == b"MSDOS5.0" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes Shannon entropy (bits per byte, `0.0..=8.0`) of `buf`.
+fn shannon_entropy(buf: &[u8]) -> f64 {
+    if buf.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    for &b in buf {
+        if let Some(slot) = counts.get_mut(usize::from(b)) {
+            *slot += 1;
+        }
+    }
+    let total = buf.len() as f64;
+    let mut entropy = 0.0;
+    for &c in &counts {
+        if c > 0 {
+            let p = f64::from(c) / total;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+/// Read-only heuristic helper that locates an interrupted encryption or decryption
+/// boundary when FVE metadata conversion fields are stale or zeroed after a crash/BSOD.
+///
+/// Samples sectors across `device` (spaced by `sample_step_sectors`, or automatically
+/// chosen when `0`), compares ciphertext versus decrypted plaintext entropy and
+/// filesystem signatures, and binary-searches any detected transition down to the exact
+/// sector boundary.
+pub fn detect_interrupted_boundary(
+    device: &BitLockerDevice,
+    sample_step_sectors: u64,
+) -> Result<Option<InterruptedConversion>> {
+    let ss = u64::from(device.volume.bytes_per_sector);
+    let total_sectors = device.len / ss;
+    if total_sectors < 4 {
+        return Ok(None);
+    }
+    let step = if sample_step_sectors == 0 {
+        (total_sectors / 512).max(1)
+    } else {
+        sample_step_sectors
+    };
+
+    // Coarse scan: collect `(sector_index, is_encrypted)` for non-ambiguous samples.
+    let mut samples: Vec<(u64, bool)> = Vec::new();
+    let mut s = 0u64;
+    while s < total_sectors {
+        if let Some(is_enc) = device.classify_sector(s * ss)? {
+            samples.push((s, is_enc));
+        }
+        s = s.saturating_add(step);
+    }
+    if samples.len() < 2 {
+        return Ok(None);
+    }
+
+    // Look for a single clean transition: Encrypted -> Plaintext or Plaintext -> Encrypted.
+    let mut transitions: Vec<(u64, u64, bool)> = Vec::new();
+    for pair in samples.windows(2) {
+        if let [a, b] = pair {
+            if a.1 != b.1 {
+                transitions.push((a.0, b.0, a.1));
+            }
+        }
+    }
+    let Some(&(mut lo, mut hi, left_encrypted)) = transitions.first() else {
+        return Ok(None);
+    };
+    if transitions.len() != 1 {
+        // Multiple transitions — not a single linear interrupted conversion boundary.
+        return Ok(None);
+    }
+
+    // Binary-search between `lo` (state = `left_encrypted`) and `hi` (state = `!left_encrypted`)
+    // to pinpoint the exact first sector with state `!left_encrypted`.
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        // Probe `mid`, or expand slightly inside `(lo, hi)` if `mid` is ambiguous/metadata.
+        let mut classified = device.classify_sector(mid * ss)?;
+        let mut probe_sector = mid;
+        if classified.is_none() {
+            let max_delta = ((hi - lo) / 2).min(64);
+            for d in 1..=max_delta {
+                if mid + d < hi {
+                    if let Some(c) = device.classify_sector((mid + d) * ss)? {
+                        classified = Some(c);
+                        probe_sector = mid + d;
+                        break;
+                    }
+                }
+                if mid > lo + d {
+                    if let Some(c) = device.classify_sector((mid - d) * ss)? {
+                        classified = Some(c);
+                        probe_sector = mid - d;
+                        break;
+                    }
+                }
+            }
+        }
+        match classified {
+            Some(c) if c == left_encrypted => lo = probe_sector,
+            Some(_) => hi = probe_sector,
+            None => break,
+        }
+    }
+
+    let boundary = hi * ss;
+    if left_encrypted {
+        Ok(Some(InterruptedConversion::encrypting_at(boundary)))
+    } else {
+        Ok(Some(InterruptedConversion::decrypting_at(
+            boundary, device.len,
+        )))
     }
 }
 
@@ -804,11 +1247,6 @@ impl BlockDevice for BitLockerDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> bib_io::Result<usize> {
         let ss = u64::from(self.volume.bytes_per_sector);
         let hdr = self.volume.header_size;
-        let enc_end = if self.volume.encrypted_size == 0 {
-            self.len
-        } else {
-            self.volume.encrypted_size
-        };
         read_sectors(self.len, ss, offset, buf, |first, out| {
             self.inner.read_exact_at(first * ss, out)?;
             for (i, sec) in out.chunks_mut(ss as usize).enumerate() {
@@ -821,10 +1259,12 @@ impl BlockDevice for BitLockerDevice {
                         )
                     })?;
                     self.inner.read_exact_at(phys, sec)?;
-                    self.key.decrypt(sec, phys, ss);
+                    if self.volume.conversion.is_encrypted(phys) {
+                        self.key.decrypt(sec, phys, ss);
+                    }
                 } else if self.in_metadata(off) {
                     sec.fill(0);
-                } else if off < enc_end {
+                } else if self.volume.conversion.is_encrypted(off) {
                     self.key.decrypt(sec, off, ss);
                 }
             }

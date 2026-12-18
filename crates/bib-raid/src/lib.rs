@@ -32,6 +32,7 @@
 pub mod apple;
 pub mod engine;
 pub mod error;
+pub mod finder;
 mod gf;
 pub mod ldm;
 pub mod lvm;
@@ -47,12 +48,17 @@ use std::sync::Arc;
 use bib_io::BlockDevice;
 use serde::{Deserialize, Serialize};
 
+pub use apple::{
+    assemble_corestorage, AssembledCoreStorage, CoreStorageCredential, FileVault2Device,
+};
 pub use engine::{
     ConcatPart, Extent, LinearDevice, ParityLayout, Raid10Layout, RaidArrayDevice, RaidGeometry,
     RaidLevel, RaidMember,
 };
 pub use error::{RaidError, Result};
-pub use lvm::LvmVolumeDevice;
+pub use finder::{find_raid_parameters, FinderOptions, RaidCandidate};
+pub use lvm::{LvmSnapshotDevice, LvmVolumeDevice, ThinVolumeDevice};
+pub use spaces::{assemble_storage_spaces, AssembledStorageSpace, StorageSpaceDevice};
 
 /// Which multi-device format a single device belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -107,9 +113,11 @@ pub struct AssembledVolume {
     pub warnings: Vec<String>,
 }
 
-/// Assembles every md array, LVM logical volume, AppleRAID set and LDM volume that can
-/// be found on `devs`. Core Storage and Storage Spaces need an explicit map (see
-/// [`apple::open_corestorage_lv`] and [`spaces::open_storage_space`]).
+/// Assembles every md array, LVM logical volume (including thin, RAID, mirror, snapshot,
+/// and cache volumes), AppleRAID set, Apple Core Storage logical volume (including Fusion
+/// Drives), Windows LDM volume, and Windows Storage Spaces virtual disk found on `devs`.
+/// Encrypted Core Storage FileVault 2 volumes are reported with a descriptive error and
+/// can be unlocked via [`apple::assemble_corestorage`] + [`AssembledCoreStorage::unlock`].
 ///
 /// Raw md members are not probed for the other formats: an md 0.90 / 1.0 superblock
 /// sits at the end of the device, so a RAID 1 member (or the first member of a RAID 0
@@ -172,6 +180,38 @@ pub fn assemble_all(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledVolume> {
                 warnings: g.warnings.clone(),
             });
         }
+    }
+    for cs in apple::assemble_corestorage(devs) {
+        let name = if cs.lv_name.is_empty() {
+            cs.lvg_name.clone()
+        } else if cs.lvg_name.is_empty() {
+            cs.lv_name.clone()
+        } else {
+            format!("{}/{}", cs.lvg_name, cs.lv_name)
+        };
+        out.push(AssembledVolume {
+            kind: MemberKind::CoreStorage,
+            name,
+            uuid: cs.lv_uuid,
+            device: cs.device,
+            warnings: cs.warnings,
+        });
+    }
+    for sp in spaces::assemble_storage_spaces(devs) {
+        let name = if sp.space_name.is_empty() {
+            sp.pool_name.clone()
+        } else if sp.pool_name.is_empty() {
+            sp.space_name.clone()
+        } else {
+            format!("{}/{}", sp.pool_name, sp.space_name)
+        };
+        out.push(AssembledVolume {
+            kind: MemberKind::StorageSpaces,
+            name,
+            uuid: sp.space_guid,
+            device: sp.device,
+            warnings: sp.warnings,
+        });
     }
     out
 }

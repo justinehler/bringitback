@@ -1,11 +1,15 @@
 //! Shared helpers for the image readers: bounds-checked field access, block-mapped read
 //! loops, bounded metadata reads and a small LRU cache.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::BlockDevice;
+
+/// Maximum depth of a differencing / backing-file image chain (child -> parent -> ...).
+pub(crate) const MAX_CHAIN_DEPTH: usize = 32;
 
 /// Largest metadata table (BAT, L1, grain directory, plist, ...) loaded into memory.
 pub(crate) const MAX_TABLE_BYTES: u64 = 256 << 20;
@@ -191,6 +195,137 @@ pub(crate) fn copy_padded(src: &[u8], within: u64, dst: &mut [u8]) {
     }
     if let Some(rest) = dst.get_mut(n..) {
         rest.fill(0);
+    }
+}
+
+/// Reads from a parent/backing [`BlockDevice`] at `offset` into `dst`, zero-filling any
+/// bytes that lie past the end of `parent`.
+pub(crate) fn read_parent_padded(
+    parent: &dyn BlockDevice,
+    offset: u64,
+    dst: &mut [u8],
+) -> io::Result<()> {
+    let avail = usize::try_from((dst.len() as u64).min(parent.len().saturating_sub(offset)))
+        .unwrap_or(dst.len());
+    if avail > 0 {
+        if let Some(head) = dst.get_mut(..avail) {
+            parent.read_exact_at(offset, head)?;
+        }
+    }
+    if let Some(tail) = dst.get_mut(avail..) {
+        tail.fill(0);
+    }
+    Ok(())
+}
+
+/// Tracks recursion depth and canonicalized paths while opening a differencing /
+/// backing-file image chain, preventing cycles and unbounded recursion.
+#[derive(Debug, Default)]
+pub(crate) struct ChainGuard {
+    visited: HashSet<PathBuf>,
+    depth: usize,
+}
+
+impl ChainGuard {
+    /// Creates an empty guard for the root (leaf) image of a chain.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validates `path` (regular file, depth limit, cycle check), records its canonical
+    /// path, and returns the canonical path.
+    pub(crate) fn enter(&mut self, path: &Path) -> io::Result<PathBuf> {
+        if self.depth >= MAX_CHAIN_DEPTH {
+            return Err(corrupt(format!(
+                "image parent/backing chain exceeds maximum depth of {MAX_CHAIN_DEPTH}"
+            )));
+        }
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(unsupported(format!(
+                "image `{}` is not a regular file",
+                path.display()
+            )));
+        }
+        let canon = std::fs::canonicalize(path)?;
+        if !self.visited.insert(canon.clone()) {
+            return Err(corrupt(format!(
+                "image parent/backing chain contains a cycle at `{}`",
+                path.display()
+            )));
+        }
+        self.depth = self.depth.saturating_add(1);
+        Ok(canon)
+    }
+
+    /// Resolves a relative parent/backing path `raw_hint` against `child_path`'s
+    /// directory. Rejects path traversal (`..`), absolute paths, control characters,
+    /// non-regular files and symlinks that escape the child's directory.
+    pub(crate) fn resolve_parent(
+        child_path: &Path,
+        raw_hint: &str,
+        kind: &str,
+    ) -> io::Result<PathBuf> {
+        if raw_hint.is_empty() || raw_hint.chars().any(|c| c.is_control()) {
+            return Err(corrupt(format!("{kind} parent path is empty or invalid")));
+        }
+        // Normalize Windows backslashes so Hyper-V / VMware relative hints (e.g. `.\base.vhdx`)
+        // resolve cleanly on Unix hosts as well.
+        let normalized = raw_hint.replace('\\', "/");
+        // Reject Windows drive-letter prefixes (e.g. `C:/...`) even on Unix where `Path`
+        // treats `C:` as a normal component.
+        if normalized.as_bytes().get(1) == Some(&b':') {
+            return Err(unsupported(format!(
+                "{kind} parent path `{raw_hint}` must be a plain relative path"
+            )));
+        }
+        let rel = Path::new(&normalized);
+        let mut clean = PathBuf::new();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => clean.push(seg),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(unsupported(format!(
+                        "{kind} parent path `{raw_hint}` must be a plain relative path"
+                    )));
+                }
+            }
+        }
+        if clean.as_os_str().is_empty() {
+            return Err(corrupt(format!("{kind} parent path `{raw_hint}` is empty")));
+        }
+        let child_dir = match child_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir_canon = std::fs::canonicalize(child_dir).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("{kind} parent directory `{}`: {e}", child_dir.display()),
+            )
+        })?;
+        let full = child_dir.join(&clean);
+        let meta = std::fs::metadata(&full).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("{kind} parent image `{raw_hint}` not found or unreadable: {e}"),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(unsupported(format!(
+                "{kind} parent image `{raw_hint}` is not a regular file"
+            )));
+        }
+        let full_canon = std::fs::canonicalize(&full).map_err(|e| {
+            io::Error::new(e.kind(), format!("{kind} parent image `{raw_hint}`: {e}"))
+        })?;
+        if !full_canon.starts_with(&dir_canon) {
+            return Err(unsupported(format!(
+                "{kind} parent path `{raw_hint}` escapes the image directory"
+            )));
+        }
+        Ok(full_canon)
     }
 }
 

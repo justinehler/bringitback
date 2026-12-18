@@ -308,6 +308,182 @@ pub(crate) fn vhdx(data: &[u8], block: u32, logical_sector: u32) -> Vec<u8> {
     img
 }
 
+/// Encodes `s` as UTF-16LE bytes (without a trailing NUL).
+fn to_utf16le_bytes(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// One payload block override for [`vhdx_diff`].
+pub(crate) enum VhdxDiffBlock<'a> {
+    /// Block not present in child (`0`): read from parent.
+    NotPresent,
+    /// Block explicitly zeroed (`2`): read as zeros, overriding parent.
+    Zero,
+    /// Block fully present (`6`): read entirely from child.
+    Full(&'a [u8]),
+    /// Block partially present (`7`): `data` holds full block bytes and `present_sectors`
+    /// lists logical sector indices (within the block) whose LSB bitmap bits are 1.
+    Partial(&'a [u8], Vec<usize>),
+}
+
+/// Builds a differencing VHDX (`HasParent = 1`) with a `Parent Locator` metadata item.
+pub(crate) fn vhdx_diff(
+    virtual_size: usize,
+    block: u32,
+    logical_sector: u32,
+    locator_kvs: &[(&str, &str)],
+    blocks_spec: &[VhdxDiffBlock<'_>],
+) -> Vec<u8> {
+    use crate::images::vhdx::*;
+    const MIB: usize = 1 << 20;
+    let bs = block as usize;
+    let lss = logical_sector as usize;
+    let total_blocks = virtual_size.div_ceil(bs);
+    let chunk_ratio = ((1usize << 23) * lss) / bs;
+    let num_chunks = total_blocks.div_ceil(chunk_ratio).max(1);
+    let bat_entries = num_chunks * (chunk_ratio + 1);
+    let log_at = MIB;
+    let meta_at = 2 * MIB;
+    let bat_at = 3 * MIB;
+    let bat_len = (bat_entries * 8).div_ceil(MIB) * MIB;
+    let mut img = vec![0u8; bat_at + bat_len];
+    img[..8].copy_from_slice(b"vhdxfile");
+
+    for (off, seq) in [(64 * 1024, 2u64), (128 * 1024, 1)] {
+        let h = &mut img[off..off + 4096];
+        h[..4].copy_from_slice(b"head");
+        put_le64(h, 8, seq);
+        h[16..32].copy_from_slice(&[3u8; 16]);
+        h[32..48].copy_from_slice(&[4u8; 16]);
+        put_le16(h, 66, 1);
+        put_le32(h, 68, MIB as u32);
+        put_le64(h, 72, log_at as u64);
+        let ck = vhdx_checksum(h, 4);
+        put_le32(h, 4, ck);
+    }
+    for off in [192 * 1024, 256 * 1024] {
+        let r = &mut img[off..off + 65536];
+        r[..4].copy_from_slice(b"regi");
+        put_le32(r, 8, 2);
+        r[16..32].copy_from_slice(&BAT_GUID);
+        put_le64(r, 32, bat_at as u64);
+        put_le32(r, 40, bat_len as u32);
+        put_le32(r, 44, 1);
+        r[48..64].copy_from_slice(&METADATA_GUID);
+        put_le64(r, 64, meta_at as u64);
+        put_le32(r, 72, MIB as u32);
+        put_le32(r, 76, 1);
+        let ck = vhdx_checksum(r, 4);
+        put_le32(r, 4, ck);
+    }
+
+    // Build Parent Locator item bytes: 20-byte header + N*12 entries + UTF-16LE strings.
+    let mut loc = vec![0u8; 20 + locator_kvs.len() * 12];
+    loc[..16].copy_from_slice(&PARENT_LOCATOR_TYPE_VHDX);
+    put_le16(&mut loc, 18, locator_kvs.len() as u16);
+    for (idx, &(k, v)) in locator_kvs.iter().enumerate() {
+        let kb = to_utf16le_bytes(k);
+        let vb = to_utf16le_bytes(v);
+        let k_off = loc.len() as u32;
+        loc.extend_from_slice(&kb);
+        let v_off = loc.len() as u32;
+        loc.extend_from_slice(&vb);
+        let e = 20 + idx * 12;
+        put_le32(&mut loc, e, k_off);
+        put_le32(&mut loc, e + 4, v_off);
+        put_le16(&mut loc, e + 8, kb.len() as u16);
+        put_le16(&mut loc, e + 10, vb.len() as u16);
+    }
+
+    {
+        let m = &mut img[meta_at..meta_at + MIB];
+        m[..8].copy_from_slice(b"metadata");
+        let items: Vec<([u8; 16], Vec<u8>, u32)> = vec![
+            (
+                FILE_PARAMETERS,
+                // Flags = 2 (HasParent).
+                [block.to_le_bytes(), 2u32.to_le_bytes()].concat(),
+                4,
+            ),
+            (
+                VIRTUAL_DISK_SIZE,
+                (virtual_size as u64).to_le_bytes().to_vec(),
+                6,
+            ),
+            (VIRTUAL_DISK_ID, vec![11u8; 16], 6),
+            (
+                LOGICAL_SECTOR_SIZE,
+                logical_sector.to_le_bytes().to_vec(),
+                6,
+            ),
+            (PHYSICAL_SECTOR_SIZE, 4096u32.to_le_bytes().to_vec(), 6),
+            (PARENT_LOCATOR, loc, 4),
+        ];
+        put_le16(m, 10, items.len() as u16);
+        let mut item_off = 64 * 1024;
+        for (i, (id, bytes, flags)) in items.iter().enumerate() {
+            let e = 32 + i * 32;
+            m[e..e + 16].copy_from_slice(id);
+            put_le32(m, e + 16, item_off as u32);
+            put_le32(m, e + 20, bytes.len() as u32);
+            put_le32(m, e + 24, *flags);
+            m[item_off..item_off + bytes.len()].copy_from_slice(bytes);
+            item_off += bytes.len().div_ceil(64) * 64;
+        }
+    }
+
+    // Track sector bitmaps per chunk (only allocate 1 MiB SB block for chunks that need one).
+    let mut chunk_bitmaps: Vec<Option<Vec<u8>>> = vec![None; num_chunks];
+    let sectors_per_block = bs / lss;
+    let bitmap_bytes_per_block = sectors_per_block / 8;
+
+    for (i, spec) in blocks_spec.iter().enumerate() {
+        let entry_at = bat_at + (i + i / chunk_ratio) * 8;
+        match spec {
+            VhdxDiffBlock::NotPresent => {
+                put_le64(&mut img, entry_at, 0);
+            }
+            VhdxDiffBlock::Zero => {
+                put_le64(&mut img, entry_at, 2);
+            }
+            VhdxDiffBlock::Full(chunk) => {
+                pad_to(&mut img, MIB);
+                let file_off = img.len();
+                put_le64(&mut img, entry_at, file_off as u64 | 6);
+                let mut c = chunk.to_vec();
+                c.resize(bs, 0);
+                img.extend_from_slice(&c);
+            }
+            VhdxDiffBlock::Partial(chunk, present_sectors) => {
+                pad_to(&mut img, MIB);
+                let file_off = img.len();
+                put_le64(&mut img, entry_at, file_off as u64 | 7);
+                let mut c = chunk.to_vec();
+                c.resize(bs, 0);
+                img.extend_from_slice(&c);
+                let chunk_idx = i / chunk_ratio;
+                let block_in_chunk = i % chunk_ratio;
+                let sb = chunk_bitmaps[chunk_idx].get_or_insert_with(|| vec![0u8; MIB]);
+                let base = block_in_chunk * bitmap_bytes_per_block;
+                for &s in present_sectors {
+                    sb[base + s / 8] |= 1u8 << (s % 8);
+                }
+            }
+        }
+    }
+
+    for (chunk_idx, sb_opt) in chunk_bitmaps.into_iter().enumerate() {
+        if let Some(sb) = sb_opt {
+            pad_to(&mut img, MIB);
+            let sb_off = img.len();
+            img.extend_from_slice(&sb);
+            let sb_bat_idx = chunk_idx * (chunk_ratio + 1) + chunk_ratio;
+            put_le64(&mut img, bat_at + sb_bat_idx * 8, sb_off as u64 | 6);
+        }
+    }
+    img
+}
+
 // ---------------------------------------------------------------------------- QCOW2
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,6 +607,108 @@ pub(crate) fn qcow2(data: &[u8], cluster_bits: u32, version: u32, mode: QcowMode
     }
     put_be64(&mut img, 48, (n * cs) as u64);
     put_be32(&mut img, 56, rt as u32);
+    img
+}
+
+/// One cluster state for [`qcow2_overlay`].
+pub(crate) enum QcowCluster<'a> {
+    /// Unallocated (L2 = 0): falls back to backing image.
+    Unallocated,
+    /// Explicitly zeroed (v3 `QCOW_OFLAG_ZERO`): reads as zero, overriding backing.
+    Zero,
+    /// Allocated data cluster (raw or compressed per `mode`).
+    Data(&'a [u8]),
+}
+
+/// Builds a QCOW2 v3 overlay with `backing_name` in its header.
+pub(crate) fn qcow2_overlay(
+    virtual_size: usize,
+    cluster_bits: u32,
+    mode: QcowMode,
+    backing_name: &str,
+    clusters_spec: &[QcowCluster<'_>],
+) -> Vec<u8> {
+    let cs = 1usize << cluster_bits;
+    let per_l2 = cs / 8;
+    let total_clusters = virtual_size.div_ceil(cs);
+    let l1_entries = total_clusters.div_ceil(per_l2);
+    let l1_clusters = (l1_entries * 8).div_ceil(cs).max(1);
+    let mut img = vec![0u8; cs * (1 + l1_clusters)];
+    img[..4].copy_from_slice(b"QFI\xFB");
+    put_be32(&mut img, 4, 3);
+    // Place backing file name right after the 112-byte v3 header (inside cluster 0).
+    let bf = backing_name.as_bytes();
+    let bf_off = 128usize;
+    img[bf_off..bf_off + bf.len()].copy_from_slice(bf);
+    put_be64(&mut img, 8, bf_off as u64);
+    put_be32(&mut img, 16, bf.len() as u32);
+    put_be32(&mut img, 20, cluster_bits);
+    put_be64(&mut img, 24, virtual_size as u64);
+    put_be32(&mut img, 36, l1_entries as u32);
+    put_be64(&mut img, 40, cs as u64);
+    put_be32(&mut img, 96, 4);
+    if mode == QcowMode::Zstd {
+        put_be64(&mut img, 72, 1 << 3);
+        put_be32(&mut img, 100, 112);
+        img[104] = 1;
+    } else {
+        put_be32(&mut img, 100, 104);
+    }
+
+    let x = 62 - (cluster_bits - 8);
+    for t in 0..l1_entries {
+        let first = t * per_l2;
+        let last = ((t + 1) * per_l2).min(clusters_spec.len());
+        let mut l2 = vec![0u8; cs];
+        let mut any = false;
+        let l2_at = img.len();
+        img.resize(l2_at + cs, 0);
+        for (c, spec) in clusters_spec.iter().enumerate().take(last).skip(first) {
+            let entry: u64 = match spec {
+                QcowCluster::Unallocated => continue,
+                QcowCluster::Zero => {
+                    any = true;
+                    1u64 // L2_ZERO
+                }
+                QcowCluster::Data(bytes) => {
+                    any = true;
+                    let mut chunk = bytes.to_vec();
+                    chunk.resize(cs, 0);
+                    match mode {
+                        QcowMode::Raw => {
+                            pad_to(&mut img, cs);
+                            let at = img.len() as u64;
+                            img.extend_from_slice(&chunk);
+                            at | (1 << 63)
+                        }
+                        QcowMode::Deflate | QcowMode::Zstd => {
+                            let comp = if mode == QcowMode::Deflate {
+                                miniz_oxide::deflate::compress_to_vec(&chunk, 6)
+                            } else {
+                                ruzstd::encoding::compress_to_vec(
+                                    &chunk[..],
+                                    ruzstd::encoding::CompressionLevel::Fastest,
+                                )
+                            };
+                            img.push(0xCC);
+                            let at = img.len() as u64;
+                            img.extend_from_slice(&comp);
+                            let extra = ((at + comp.len() as u64 - 1) >> 9) - (at >> 9);
+                            (1 << 62) | (extra << x) | at
+                        }
+                    }
+                }
+            };
+            let i = (c - first) * 8;
+            l2[i..i + 8].copy_from_slice(&entry.to_be_bytes());
+        }
+        if any {
+            img[l2_at..l2_at + cs].copy_from_slice(&l2);
+            put_be64(&mut img, cs + t * 8, l2_at as u64 | (1 << 63));
+        } else {
+            img.truncate(l2_at);
+        }
+    }
     img
 }
 
@@ -561,6 +839,131 @@ pub(crate) fn vmdk_sparse_with(data: &[u8], grain: u64, gtes: u32, stream: bool)
     marker(&mut img, 1, 3);
     img.extend_from_slice(&vmdk_header(cap, grain, gtes, gd_sector, flags, 1));
     img.extend_from_slice(&[0u8; 512]); // end-of-stream marker
+    img
+}
+
+/// One grain state for [`vmdk_diff_sparse`].
+pub(crate) enum VmdkGrain<'a> {
+    /// Unallocated (`gte == 0`): delegates to parent.
+    Unallocated,
+    /// Explicitly zeroed (`gte == 1`): reads as zeros, overriding parent.
+    Zero,
+    /// Allocated data grain.
+    Data(&'a [u8]),
+}
+
+/// Builds a differencing sparse (or streamOptimized) VMDK with an embedded descriptor
+/// naming `parent_hint` and `parentCID=11223344`.
+pub(crate) fn vmdk_diff_sparse(
+    virtual_size: usize,
+    grain: u64,
+    gtes: u32,
+    stream: bool,
+    parent_hint: &str,
+    grains_spec: &[VmdkGrain<'_>],
+) -> Vec<u8> {
+    let gb = grain as usize * 512;
+    let cap = virtual_size.div_ceil(512) as u64;
+    let grains = virtual_size.div_ceil(gb);
+    let gt_count = grains.div_ceil(gtes as usize);
+    let gt_bytes = (gtes as usize * 4).div_ceil(512) * 512;
+    let create = if stream {
+        "streamOptimized"
+    } else {
+        "monolithicSparse"
+    };
+    let desc = format!(
+        "# Disk DescriptorFile\nversion=1\nCID=aabbccdd\nparentCID=11223344\n\
+         parentFileNameHint=\"{parent_hint}\"\ncreateType=\"{create}\"\n\n\
+         # Extent description\nRW {cap} SPARSE \"child.vmdk\"\n"
+    );
+    let mut desc_bytes = desc.into_bytes();
+    desc_bytes.resize(20 * 512, 0);
+    let mut gt = vec![0u32; gt_count * gtes as usize];
+
+    if !stream {
+        let gd_sector = 21u64;
+        let gd_bytes = (gt_count * 4).div_ceil(512) * 512;
+        let first_gt = 21 * 512 + gd_bytes;
+        let mut img = vmdk_header(cap, grain, gtes, gd_sector, 1 | 2, 0);
+        img.extend_from_slice(&desc_bytes);
+        img.resize(first_gt + gt_count * gt_bytes, 0);
+        for t in 0..gt_count {
+            put_le32(
+                &mut img,
+                21 * 512 + t * 4,
+                ((first_gt + t * gt_bytes) / 512) as u32,
+            );
+        }
+        pad_to(&mut img, gb);
+        for (g, spec) in grains_spec.iter().enumerate() {
+            match spec {
+                VmdkGrain::Unallocated => gt[g] = 0,
+                VmdkGrain::Zero => gt[g] = 1,
+                VmdkGrain::Data(chunk) => {
+                    gt[g] = (img.len() / 512) as u32;
+                    let mut c = chunk.to_vec();
+                    c.resize(gb, 0);
+                    img.extend_from_slice(&c);
+                }
+            }
+        }
+        for (i, e) in gt.iter().enumerate() {
+            let t = i / gtes as usize;
+            put_le32(
+                &mut img,
+                first_gt + t * gt_bytes + (i % gtes as usize) * 4,
+                *e,
+            );
+        }
+        return img;
+    }
+
+    let flags = 1 | (1 << 16) | (1 << 17);
+    let mut img = vmdk_header(cap, grain, gtes, u64::MAX, flags, 1);
+    img.extend_from_slice(&desc_bytes);
+    for (g, spec) in grains_spec.iter().enumerate() {
+        match spec {
+            VmdkGrain::Unallocated => gt[g] = 0,
+            VmdkGrain::Zero => gt[g] = 1,
+            VmdkGrain::Data(chunk) => {
+                gt[g] = (img.len() / 512) as u32;
+                let mut c = chunk.to_vec();
+                c.resize(gb, 0);
+                let comp = miniz_oxide::deflate::compress_to_vec_zlib(&c, 6);
+                img.extend_from_slice(&((g as u64) * grain).to_le_bytes());
+                img.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                img.extend_from_slice(&comp);
+                pad_to(&mut img, 512);
+            }
+        }
+    }
+    let marker = |img: &mut Vec<u8>, sectors: u64, kind: u32| {
+        let mut m = vec![0u8; 512];
+        put_le64(&mut m, 0, sectors);
+        put_le32(&mut m, 12, kind);
+        img.extend_from_slice(&m);
+    };
+    let mut gt_sectors = Vec::new();
+    for t in 0..gt_count {
+        marker(&mut img, (gt_bytes / 512) as u64, 1);
+        gt_sectors.push((img.len() / 512) as u32);
+        let mut table = vec![0u8; gt_bytes];
+        for i in 0..gtes as usize {
+            put_le32(&mut table, i * 4, gt[t * gtes as usize + i]);
+        }
+        img.extend_from_slice(&table);
+    }
+    marker(&mut img, 1, 2);
+    let gd_sector = (img.len() / 512) as u64;
+    let mut gd = vec![0u8; (gt_count * 4).div_ceil(512) * 512];
+    for (t, s) in gt_sectors.iter().enumerate() {
+        put_le32(&mut gd, t * 4, *s);
+    }
+    img.extend_from_slice(&gd);
+    marker(&mut img, 1, 3);
+    img.extend_from_slice(&vmdk_header(cap, grain, gtes, gd_sector, flags, 1));
+    img.extend_from_slice(&[0u8; 512]);
     img
 }
 

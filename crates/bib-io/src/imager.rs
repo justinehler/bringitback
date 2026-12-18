@@ -37,6 +37,7 @@
 //! [`ImagingOptions::overwrite`] is set, so an existing file (or device node) is never
 //! clobbered by accident; resuming reopens the existing image without truncating it.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -216,6 +217,228 @@ struct MapJson {
 
 const MAP_JSON_FORMAT: &str = "bringitback-imaging-map/1";
 
+/// Alias for [`ImagingMap`], matching GNU `ddrescue` mapfile terminology.
+pub type Mapfile = ImagingMap;
+
+/// Alias for [`ImagingReport`], used as the summary returned by targeted re-imaging
+/// operations such as [`DiskImager::retry_ranges`].
+pub type ImagingStats = ImagingReport;
+
+/// Health summary of a file's byte extents against an [`ImagingMap`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MapfileFileHealth {
+    /// Total distinct bytes covered by the file's extents (clamped to the map size).
+    pub total_bytes: u64,
+    /// Bytes marked [`BlockStatus::Finished`].
+    pub finished_bytes: u64,
+    /// Bytes marked unreadable ([`BlockStatus::NonTrimmed`], [`BlockStatus::NonSplit`],
+    /// or [`BlockStatus::BadSector`]).
+    pub bad_bytes: u64,
+    /// Bytes still [`BlockStatus::NonTried`].
+    pub non_tried_bytes: u64,
+    /// Estimated number of sectors affected by non-finished ranges.
+    pub bad_sector_count: u64,
+    /// Merged non-finished `(offset, len)` byte intervals intersecting the file's extents.
+    pub bad_ranges: Vec<(u64, u64)>,
+    /// `true` when every byte of the file's extents is [`BlockStatus::Finished`].
+    pub is_clean: bool,
+}
+
+/// Alert raised by [`LatencyTracker`] when drive read latency abruptly degrades
+/// ("latency cliff"), indicating thermal throttling, head degradation, or severe media
+/// damage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyCliffAlert {
+    /// Healthy baseline median read latency in milliseconds before the cliff.
+    pub baseline_p50_ms: u64,
+    /// Recent 99th-percentile read latency in milliseconds.
+    pub recent_p99_ms: u64,
+    /// Number of consecutive slow reads observed.
+    pub consecutive_slow: u32,
+    /// Human-readable recommendation for the operator.
+    pub recommendation: String,
+}
+
+/// Sliding-window read latency monitor and latency-cliff detector.
+///
+/// Reusable by both [`DiskImager`] and pre-scan triage logic to catch drives whose read
+/// latency abruptly degrades from a healthy baseline (e.g. `p50 < 50 ms`) into sustained
+/// multi-second stalls (`>= 5` consecutive slow reads `> 1500 ms` or `> 20x` baseline, or
+/// sustained `p99 > 2000 ms`).
+#[derive(Debug, Clone)]
+pub struct LatencyTracker {
+    window: VecDeque<u64>,
+    window_size: usize,
+    baseline_p50: Option<u64>,
+    baseline_fast_ms: u64,
+    slow_abs_ms: u64,
+    slow_multiplier: u64,
+    consecutive_trigger: u32,
+    sustained_p99_ms: u64,
+    min_samples: usize,
+    consecutive_slow: u32,
+}
+
+impl Default for LatencyTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatencyTracker {
+    /// Creates a tracker with production defaults: 64-sample window, fast baseline
+    /// `< 50 ms`, slow read `> 1500 ms` or `> 20x` baseline for `>= 5` consecutive reads,
+    /// or sustained `p99 > 2000 ms`.
+    pub fn new() -> Self {
+        Self::with_thresholds(64, 50, 1500, 20, 5, 2000)
+    }
+
+    /// Creates a tracker with explicit detection thresholds.
+    pub fn with_thresholds(
+        window_size: usize,
+        baseline_fast_ms: u64,
+        slow_abs_ms: u64,
+        slow_multiplier: u64,
+        consecutive_trigger: u32,
+        sustained_p99_ms: u64,
+    ) -> Self {
+        let window_size = window_size.max(8);
+        Self {
+            window: VecDeque::with_capacity(window_size),
+            window_size,
+            baseline_p50: None,
+            baseline_fast_ms,
+            slow_abs_ms,
+            slow_multiplier: slow_multiplier.max(2),
+            consecutive_trigger: consecutive_trigger.max(1),
+            sustained_p99_ms,
+            min_samples: 8.min(window_size),
+            consecutive_slow: 0,
+        }
+    }
+
+    /// Records one completed read duration in milliseconds and returns an alert if a
+    /// latency cliff is active.
+    pub fn record(&mut self, duration_ms: u64) -> Option<LatencyCliffAlert> {
+        let is_slow = self.is_slow_sample(duration_ms);
+        if is_slow {
+            self.consecutive_slow = self.consecutive_slow.saturating_add(1);
+        } else {
+            self.consecutive_slow = 0;
+        }
+        if self.window.len() >= self.window_size {
+            self.window.pop_front();
+        }
+        self.window.push_back(duration_ms);
+        // Establish or refresh healthy baseline only when not inside a slow streak.
+        if self.consecutive_slow == 0 && self.window.len() >= self.min_samples {
+            let p50 = self.p50_ms();
+            if self.baseline_p50.is_none() || p50 < self.baseline_fast_ms {
+                self.baseline_p50 = Some(p50);
+            }
+        }
+        self.check_cliff()
+    }
+
+    fn is_slow_sample(&self, duration_ms: u64) -> bool {
+        if duration_ms > self.slow_abs_ms {
+            return true;
+        }
+        if let Some(base) = self.baseline_p50 {
+            if base < self.baseline_fast_ms {
+                let rel_threshold = base.max(5).saturating_mul(self.slow_multiplier);
+                if duration_ms > rel_threshold {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn percentile(&self, pct: usize) -> u64 {
+        if self.window.is_empty() {
+            return 0;
+        }
+        let mut sorted: Vec<u64> = self.window.iter().copied().collect();
+        sorted.sort_unstable();
+        let idx = ((sorted.len().saturating_sub(1)) * pct) / 100;
+        sorted.get(idx).copied().unwrap_or(0)
+    }
+
+    /// Current median (p50) latency across the sliding window, in milliseconds.
+    pub fn p50_ms(&self) -> u64 {
+        self.percentile(50)
+    }
+
+    /// Current 99th-percentile (p99) latency across the sliding window, in milliseconds.
+    pub fn p99_ms(&self) -> u64 {
+        self.percentile(99)
+    }
+
+    /// Healthy baseline p50 latency recorded before any slow streak, in milliseconds.
+    pub fn baseline_p50_ms(&self) -> u64 {
+        self.baseline_p50.unwrap_or_else(|| self.p50_ms())
+    }
+
+    /// Number of consecutive slow reads currently observed.
+    pub fn consecutive_slow(&self) -> u32 {
+        self.consecutive_slow
+    }
+
+    /// Number of read samples currently held in the sliding window.
+    pub fn sample_count(&self) -> usize {
+        self.window.len()
+    }
+
+    /// Evaluates whether the current window exhibits a latency cliff.
+    pub fn check_cliff(&self) -> Option<LatencyCliffAlert> {
+        let recent_p99_ms = self.p99_ms();
+        let baseline_p50_ms = self.baseline_p50_ms();
+
+        let abrupt_jump = self.baseline_p50.is_some_and(|b| b < self.baseline_fast_ms)
+            && self.consecutive_slow >= self.consecutive_trigger;
+        let sustained_high = self.window.len() >= self.min_samples
+            && recent_p99_ms > self.sustained_p99_ms
+            && self
+                .window
+                .iter()
+                .filter(|&&ms| ms > self.sustained_p99_ms)
+                .count()
+                >= 3;
+
+        if abrupt_jump || sustained_high {
+            let recommendation = if abrupt_jump {
+                format!(
+                    "Read latency jumped from {baseline_p50_ms} ms baseline to {recent_p99_ms} ms \
+                     p99 ({} consecutive slow reads). Pause imaging to let the drive cool or \
+                     inspect SMART/cables, then resume from the mapfile.",
+                    self.consecutive_slow
+                )
+            } else {
+                format!(
+                    "Sustained high read latency ({recent_p99_ms} ms p99). Consider skipping \
+                     this region, cooling the drive, or switching to reverse pass."
+                )
+            };
+            Some(LatencyCliffAlert {
+                baseline_p50_ms,
+                recent_p99_ms,
+                consecutive_slow: self.consecutive_slow,
+                recommendation,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Clears all samples and resets the baseline and slow-read counter.
+    pub fn reset(&mut self) {
+        self.window.clear();
+        self.baseline_p50 = None;
+        self.consecutive_slow = 0;
+    }
+}
+
 /// Which byte of the source is in which state: the resumable mapfile of a rescue.
 ///
 /// Blocks are kept sorted, contiguous from `0` to [`ImagingMap::size`], and merged
@@ -393,6 +616,103 @@ impl ImagingMap {
             }
         }
         out
+    }
+
+    /// Returns all non-finished `(offset, len)` byte intervals intersecting
+    /// `[offset, offset + len)` (clamped to the map size), merged where adjacent.
+    pub fn bad_ranges_in(&self, offset: u64, len: u64) -> Vec<(u64, u64)> {
+        let end = offset.saturating_add(len).min(self.size);
+        if offset >= end {
+            return Vec::new();
+        }
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        let mut i = self.blocks.partition_point(|b| b.end() <= offset);
+        while let Some(b) = self.blocks.get(i) {
+            if b.pos >= end {
+                break;
+            }
+            if b.status != BlockStatus::Finished {
+                let s = b.pos.max(offset);
+                let e = b.end().min(end);
+                if s < e {
+                    match out.last_mut() {
+                        Some((lo, l)) if lo.saturating_add(*l) == s => {
+                            *l = l.saturating_add(e - s);
+                        }
+                        _ => out.push((s, e - s)),
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Computes a [`MapfileFileHealth`] summary over a file's `(offset, len)` byte
+    /// extents using 512-byte sectors for `bad_sector_count`.
+    pub fn file_health(&self, extents: &[(u64, u64)]) -> MapfileFileHealth {
+        self.file_health_with_sector_size(extents, 512)
+    }
+
+    /// Like [`ImagingMap::file_health`], using an explicit `sector_size` for
+    /// `bad_sector_count`.
+    pub fn file_health_with_sector_size(
+        &self,
+        extents: &[(u64, u64)],
+        sector_size: u64,
+    ) -> MapfileFileHealth {
+        let sector = sector_size.max(1);
+        let merged = normalize_ranges(extents, self.size);
+        let mut health = MapfileFileHealth::default();
+        for (start, end) in merged {
+            health.total_bytes = health.total_bytes.saturating_add(end - start);
+            let mut i = self.blocks.partition_point(|b| b.end() <= start);
+            while let Some(b) = self.blocks.get(i) {
+                if b.pos >= end {
+                    break;
+                }
+                let s = b.pos.max(start);
+                let e = b.end().min(end);
+                if s < e {
+                    let n = e - s;
+                    match b.status {
+                        BlockStatus::Finished => {
+                            health.finished_bytes = health.finished_bytes.saturating_add(n);
+                        }
+                        BlockStatus::NonTried => {
+                            health.non_tried_bytes = health.non_tried_bytes.saturating_add(n);
+                            push_merged_range(&mut health.bad_ranges, s, n);
+                        }
+                        BlockStatus::NonTrimmed
+                        | BlockStatus::NonSplit
+                        | BlockStatus::BadSector => {
+                            health.bad_bytes = health.bad_bytes.saturating_add(n);
+                            push_merged_range(&mut health.bad_ranges, s, n);
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        health.bad_sector_count = health
+            .bad_ranges
+            .iter()
+            .map(|&(_, len)| len.div_ceil(sector))
+            .fold(0u64, u64::saturating_add);
+        health.is_clean = health.bad_bytes == 0 && health.non_tried_bytes == 0;
+        health
+    }
+
+    /// Emits a valid GNU `ddrescue -m` domain mapfile covering `[0, total_size)` where
+    /// only `ranges` (`(offset, len)`) are marked `+` (in-domain) and everything else is
+    /// `?` (out-of-domain).
+    pub fn export_domain_map(&self, ranges: &[(u64, u64)], total_size: u64) -> String {
+        let mut domain = ImagingMap::new(total_size);
+        for &(offset, len) in ranges {
+            domain.set_range(offset, len, BlockStatus::Finished);
+        }
+        domain.set_current(0, ImagingPhase::Finished, 1);
+        domain.to_ddrescue()
     }
 
     /// Sets `[pos, pos + len)` (clamped to the map) to `status`.
@@ -616,6 +936,43 @@ impl ImagingMap {
     }
 }
 
+fn push_merged_range(out: &mut Vec<(u64, u64)>, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    match out.last_mut() {
+        Some((lo, l)) if lo.saturating_add(*l) >= offset => {
+            let new_end = lo.saturating_add(*l).max(offset.saturating_add(len));
+            *l = new_end - *lo;
+        }
+        _ => out.push((offset, len)),
+    }
+}
+
+/// Clamps `(offset, len)` ranges to `limit`, sorts them, and merges overlapping or
+/// adjacent `[start, end)` intervals.
+fn normalize_ranges(ranges: &[(u64, u64)], limit: u64) -> Vec<(u64, u64)> {
+    let mut intervals: Vec<(u64, u64)> = ranges
+        .iter()
+        .filter_map(|&(off, len)| {
+            let s = off.min(limit);
+            let e = off.saturating_add(len).min(limit);
+            (s < e).then_some((s, e))
+        })
+        .collect();
+    intervals.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        match merged.last_mut() {
+            Some((_, last_e)) if s <= *last_e => {
+                *last_e = (*last_e).max(e);
+            }
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
+}
+
 fn single_char(s: &str) -> Option<char> {
     let mut it = s.chars();
     let c = it.next()?;
@@ -685,6 +1042,15 @@ pub struct ImagingOptions {
     pub checkpoint_interval: Duration,
     /// Cooperative cancellation: set to `true` to stop after the current read.
     pub stop_flag: Arc<AtomicBool>,
+    /// Minimum read throughput in bytes/sec during Pass 1/2 copying before skipping ahead
+    /// over a slow region (analogous to `ddrescue --min-read-rate`). `None` disables.
+    pub min_read_rate_bps: Option<u64>,
+    /// Single-read latency threshold in milliseconds above which a copying chunk is
+    /// treated as slow and triggers skip-ahead in Pass 1/2. `None` disables.
+    pub slow_read_timeout_ms: Option<u64>,
+    /// Pause the rescue cleanly (like cooperative cancellation, after checkpointing the
+    /// mapfile) if [`LatencyTracker`] detects a latency cliff (default `false`).
+    pub pause_on_latency_cliff: bool,
 }
 
 impl Default for ImagingOptions {
@@ -704,11 +1070,25 @@ impl Default for ImagingOptions {
             mapfile_path: None,
             checkpoint_interval: Duration::from_secs(30),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            min_read_rate_bps: None,
+            slow_read_timeout_ms: None,
+            pause_on_latency_cliff: false,
         }
     }
 }
 
 impl ImagingOptions {
+    /// Rescue preset tuned for failing mechanical HDDs: skips slow regions (< 512 KiB/s
+    /// or > 1500 ms per chunk) during Pass 1/2 and pauses cleanly on a latency cliff.
+    pub fn cautious_hdd() -> Self {
+        Self {
+            min_read_rate_bps: Some(512 << 10),
+            slow_read_timeout_ms: Some(1500),
+            pause_on_latency_cliff: true,
+            ..Self::default()
+        }
+    }
+
     /// Rescue preset tuned for scratched optical discs (CD, DVD, Blu-ray).
     ///
     /// Uses 64 KiB copying reads (so a single scratched sector does not poison a 1 MiB
@@ -730,7 +1110,7 @@ impl ImagingOptions {
 }
 
 /// Progress of an imaging run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImagingProgress {
     /// Bytes processed (tried at least once) so far.
@@ -760,6 +1140,13 @@ pub struct ImagingProgress {
     pub bad_areas: u64,
     /// Average rescue rate of this run, in bytes per second.
     pub read_rate_bps: u64,
+    /// Active latency-cliff alert, if read latency abruptly degraded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_cliff: Option<LatencyCliffAlert>,
+    /// Bytes skipped ahead during Pass 1/2 due to slow reads (`min_read_rate_bps` /
+    /// `slow_read_timeout_ms`).
+    #[serde(default)]
+    pub skipped_slow_bytes: u64,
 }
 
 /// Outcome of an imaging run; also the content of the JSON report file.
@@ -958,6 +1345,9 @@ impl DiskImager {
             started: now,
             last_save: now,
             last_report: now,
+            latency: LatencyTracker::new(),
+            latency_cliff: None,
+            skipped_slow_bytes: 0,
         };
         let sector32 = u32::try_from(sector).unwrap_or(u32::MAX);
         match run.run() {
@@ -975,6 +1365,98 @@ impl DiskImager {
                 Err(e)
             }
         }
+    }
+
+    /// Targeted file-sector re-imaging: re-reads ONLY the non-finished sectors within
+    /// `ranges` (`(offset, len)` byte intervals) from `dev`, patching `out` and updating
+    /// `map` in place.
+    ///
+    /// Runs up to `max_retries` passes (alternating forward/backward direction on even
+    /// passes), stopping early as soon as every byte in `ranges` is
+    /// [`BlockStatus::Finished`].
+    pub fn retry_ranges(
+        &self,
+        dev: &dyn BlockDevice,
+        out: &mut dyn ImageSink,
+        map: &mut ImagingMap,
+        ranges: &[(u64, u64)],
+        max_retries: u32,
+        progress: &mut dyn FnMut(&ImagingProgress),
+    ) -> Result<ImagingStats> {
+        let (sector, chunk) = self.geometry(dev)?;
+        map.fit_to(dev.len())?;
+        ensure_len(out, dev.len())?;
+        let target_intervals = normalize_ranges(ranges, dev.len());
+        let now = Instant::now();
+        let mut run = Rescue {
+            opts: &self.opts,
+            dev,
+            out,
+            rescued_at_start: map.bytes(BlockStatus::Finished),
+            map,
+            progress,
+            sector,
+            chunk,
+            buf: vec![0u8; usize::try_from(chunk).unwrap_or(0)],
+            started: now,
+            last_save: now,
+            last_report: now,
+            latency: LatencyTracker::new(),
+            latency_cliff: None,
+            skipped_slow_bytes: 0,
+        };
+        let sector32 = u32::try_from(sector).unwrap_or(u32::MAX);
+        let passes = max_retries.max(1);
+        let mut cancelled = false;
+
+        'passes: for pass in 1..=passes {
+            let mut pending: Vec<(u64, u64)> = Vec::new();
+            for &(s, e) in &target_intervals {
+                for (off, len) in run.map.bad_ranges_in(s, e - s) {
+                    push_merged_range(&mut pending, off, len);
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            let backward = pass % 2 == 0;
+            if backward {
+                pending.reverse();
+            }
+            run.enter(
+                ImagingPhase::Retrying,
+                pass,
+                pending.first().map_or(0, |r| r.0),
+            )?;
+            for (start, len) in pending {
+                let end = start.saturating_add(len);
+                let mut sectors = Vec::new();
+                let mut p = start;
+                while p < end {
+                    let next = (align_down(p, sector) + sector).min(end);
+                    sectors.push((p, next));
+                    p = next;
+                }
+                if backward {
+                    sectors.reverse();
+                }
+                for (a, b) in sectors {
+                    if run.stopped() {
+                        cancelled = true;
+                        break 'passes;
+                    }
+                    run.attempt(a, b - a, BlockStatus::BadSector)?;
+                    run.tick(false)?;
+                }
+            }
+        }
+
+        run.out.flush()?;
+        run.checkpoint(true)?;
+        run.report(true);
+        Ok(ImagingReport::from_map(
+            run.map, sector32, !cancelled, cancelled,
+        ))
     }
 
     /// Images `dev` sequentially into `out` in a single streaming pass (every byte of
@@ -1013,6 +1495,8 @@ impl DiskImager {
                 non_split_bytes: 0,
                 bad_areas: r.bad_ranges.len() as u64,
                 read_rate_bps: rate(rescued, started),
+                latency_cliff: None,
+                skipped_slow_bytes: 0,
             }
         };
         let mut buf = vec![0u8; chunk];
@@ -1121,10 +1605,13 @@ struct Rescue<'a> {
     started: Instant,
     last_save: Instant,
     last_report: Instant,
+    latency: LatencyTracker,
+    latency_cliff: Option<LatencyCliffAlert>,
+    skipped_slow_bytes: u64,
 }
 
 impl Rescue<'_> {
-    /// Runs every phase. `Ok(true)` when cancelled.
+    /// Runs every phase. `Ok(true)` when cancelled or paused on a latency cliff.
     fn run(&mut self) -> Result<bool> {
         self.report(true);
         let (resume_phase, resume_pass, resume_pos) =
@@ -1155,32 +1642,63 @@ impl Rescue<'_> {
 
     fn stopped(&self) -> bool {
         self.opts.stop_flag.load(Ordering::Relaxed)
+            || (self.opts.pause_on_latency_cliff && self.latency_cliff.is_some())
     }
 
-    /// Reads `[pos, pos + len)` and writes it to the image. `Ok(false)` on a media error.
-    fn read(&mut self, pos: u64, len: u64) -> Result<bool> {
+    /// Reads `[pos, pos + len)` and writes it to the image, returning `(ok, elapsed)`.
+    /// `ok` is `false` on a non-fatal media error.
+    fn read_timed(&mut self, pos: u64, len: u64) -> Result<(bool, Duration)> {
         let n = usize::try_from(len).map_err(|_| invalid_input("read too large"))?;
         let Some(b) = self.buf.get_mut(..n) else {
             return Err(invalid_input("read larger than the chunk buffer"));
         };
-        match self.dev.read_exact_at(pos, b) {
+        let t0 = Instant::now();
+        let res = self.dev.read_exact_at(pos, b);
+        let elapsed = t0.elapsed();
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        if let Some(alert) = self.latency.record(elapsed_ms) {
+            self.latency_cliff = Some(alert);
+        }
+        match res {
             Ok(()) => {
                 self.out.seek(SeekFrom::Start(pos))?;
                 self.out.write_all(b)?;
-                Ok(true)
+                Ok((true, elapsed))
             }
             Err(e) if is_fatal_device_error(&e) => Err(e),
-            Err(_) => Ok(false),
+            Err(_) => Ok((false, elapsed)),
         }
+    }
+
+    fn is_slow_read(&self, len: u64, elapsed: Duration) -> bool {
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        if self
+            .opts
+            .slow_read_timeout_ms
+            .is_some_and(|lim| elapsed_ms >= lim)
+        {
+            return true;
+        }
+        if let Some(min_bps) = self.opts.min_read_rate_bps.filter(|&r| r > 0) {
+            let secs = elapsed.as_secs_f64();
+            if secs > 0.0 && ((len as f64 / secs) as u64) < min_bps {
+                return true;
+            }
+        }
+        false
     }
 
     /// Reads one range and marks it finished, or `fail` on a media error.
     fn attempt(&mut self, pos: u64, len: u64, fail: BlockStatus) -> Result<bool> {
+        self.attempt_timed(pos, len, fail).map(|(ok, _)| ok)
+    }
+
+    fn attempt_timed(&mut self, pos: u64, len: u64, fail: BlockStatus) -> Result<(bool, Duration)> {
         self.map.current_pos = pos;
-        let ok = self.read(pos, len)?;
+        let (ok, elapsed) = self.read_timed(pos, len)?;
         let status = if ok { BlockStatus::Finished } else { fail };
         self.map.set_range(pos, len, status);
-        Ok(ok)
+        Ok((ok, elapsed))
     }
 
     fn progress_snapshot(&self) -> ImagingProgress {
@@ -1201,6 +1719,8 @@ impl Rescue<'_> {
             non_split_bytes: m.bytes(BlockStatus::NonSplit),
             bad_areas,
             read_rate_bps: rate(rescued.saturating_sub(self.rescued_at_start), self.started),
+            latency_cliff: self.latency_cliff.clone(),
+            skipped_slow_bytes: self.skipped_slow_bytes,
         }
     }
 
@@ -1293,9 +1813,18 @@ impl Rescue<'_> {
                 // Reads end on chunk boundaries so later passes stay aligned.
                 let next = (align_down(pos, self.chunk) + self.chunk).min(e);
                 let len = next - pos;
-                if self.attempt(pos, len, BlockStatus::NonTrimmed)? {
-                    skip = min_skip;
-                    pos = next;
+                let (ok, elapsed) = self.attempt_timed(pos, len, BlockStatus::NonTrimmed)?;
+                if ok {
+                    if skipping && self.is_slow_read(len, elapsed) {
+                        let jumped = next.saturating_add(skip).min(e);
+                        self.skipped_slow_bytes =
+                            self.skipped_slow_bytes.saturating_add(jumped - next);
+                        pos = jumped;
+                        skip = skip.saturating_mul(2).min(max_skip);
+                    } else {
+                        skip = min_skip;
+                        pos = next;
+                    }
                 } else {
                     pos = next;
                     if skipping {
@@ -1320,9 +1849,19 @@ impl Rescue<'_> {
                     return Ok(true);
                 }
                 let pos = align_down(end - 1, self.chunk).max(s);
-                if self.attempt(pos, end - pos, BlockStatus::NonTrimmed)? {
-                    skip = min_skip;
-                    end = pos;
+                let len = end - pos;
+                let (ok, elapsed) = self.attempt_timed(pos, len, BlockStatus::NonTrimmed)?;
+                if ok {
+                    if skipping && self.is_slow_read(len, elapsed) {
+                        let jumped = pos.saturating_sub(skip).max(s);
+                        self.skipped_slow_bytes =
+                            self.skipped_slow_bytes.saturating_add(pos - jumped);
+                        end = jumped;
+                        skip = skip.saturating_mul(2).min(max_skip);
+                    } else {
+                        skip = min_skip;
+                        end = pos;
+                    }
                 } else {
                     end = pos;
                     if skipping {
@@ -1603,7 +2142,7 @@ mod tests {
         let mut map = ImagingMap::new(dev.len());
         let mut seen = Vec::new();
         let report = imager
-            .rescue(dev, &mut out, &mut map, &mut |p| seen.push(*p))
+            .rescue(dev, &mut out, &mut map, &mut |p| seen.push(p.clone()))
             .unwrap();
         (out.into_inner(), map, report, seen)
     }
@@ -2194,5 +2733,232 @@ mod tests {
         assert_eq!(&out[..30 * 2048], &data[..30 * 2048]);
         assert!(out[30 * 2048..33 * 2048].iter().all(|&b| b == 0));
         assert_eq!(&out[33 * 2048..], &data[33 * 2048..]);
+    }
+
+    #[test]
+    fn latency_tracker_detects_cliff_and_sustained_high_p99() {
+        let mut tracker = LatencyTracker::new();
+        // 12 healthy reads of 5..12 ms establish a fast baseline (< 50 ms).
+        for ms in [6, 8, 5, 10, 7, 9, 12, 8, 6, 7, 11, 8] {
+            assert!(tracker.record(ms).is_none());
+        }
+        assert!(tracker.baseline_p50_ms() < 50);
+        assert_eq!(tracker.consecutive_slow(), 0);
+
+        // A single transient spike does not trigger a cliff.
+        assert!(tracker.record(2500).is_none());
+        assert_eq!(tracker.consecutive_slow(), 1);
+        assert!(tracker.record(7).is_none());
+        assert_eq!(tracker.consecutive_slow(), 0);
+
+        // 5 consecutive slow reads (> 1500 ms or > 20x baseline) trigger a cliff alert!
+        for _ in 0..4 {
+            assert!(tracker.record(1600).is_none());
+        }
+        let alert = tracker.record(1700).unwrap();
+        assert!(alert.baseline_p50_ms < 50);
+        assert!(alert.recent_p99_ms >= 1700);
+        assert_eq!(alert.consecutive_slow, 5);
+        assert!(!alert.recommendation.is_empty());
+
+        // Sustained high p99 (> 2000 ms) also triggers even without 5 consecutive slow reads.
+        tracker.reset();
+        for _ in 0..8 {
+            assert!(tracker.record(80).is_none());
+        }
+        assert!(tracker.record(2200).is_none());
+        assert!(tracker.record(80).is_none());
+        assert!(tracker.record(2400).is_none());
+        assert!(tracker.record(80).is_none());
+        let sustained = tracker.record(2500).unwrap();
+        assert!(sustained.recent_p99_ms >= 2200);
+    }
+
+    #[test]
+    fn slow_read_timeout_skips_ahead_in_pass_1_then_finishes() {
+        struct SlowZoneDisk {
+            data: Vec<u8>,
+            slow_range: std::ops::Range<u64>,
+            delay: Duration,
+            order: Mutex<Vec<u64>>,
+        }
+        impl BlockDevice for SlowZoneDisk {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                let end = (offset + buf.len() as u64).min(self.data.len() as u64);
+                if offset >= end {
+                    return Ok(0);
+                }
+                self.order.lock().unwrap().push(offset);
+                if offset < self.slow_range.end && end > self.slow_range.start {
+                    std::thread::sleep(self.delay);
+                }
+                let n = (end - offset) as usize;
+                buf[..n].copy_from_slice(&self.data[offset as usize..end as usize]);
+                Ok(n)
+            }
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+        }
+
+        let chunk = 4096usize;
+        let data = pattern(chunk * 8);
+        let dev = SlowZoneDisk {
+            data: data.clone(),
+            slow_range: (chunk as u64)..(chunk as u64 * 3),
+            delay: Duration::from_millis(25),
+            order: Mutex::new(Vec::new()),
+        };
+        let imager = DiskImager::new(ImagingOptions {
+            chunk_size: chunk,
+            sector_size: 512,
+            min_skip_size: (chunk * 2) as u64,
+            skip_size: (chunk * 4) as u64,
+            slow_read_timeout_ms: Some(15),
+            ..ImagingOptions::default()
+        });
+        let (out, map, report, seen) = rescue_mem(&imager, &dev);
+        assert!(report.completed && !report.cancelled);
+        assert_eq!(out, data);
+        assert!(map.is_complete());
+        // Pass 1 saw slow read at chunk 1, skipped chunks 2..4, and recorded skipped_slow_bytes!
+        let max_skipped = seen.iter().map(|p| p.skipped_slow_bytes).max().unwrap_or(0);
+        assert!(max_skipped >= (chunk * 2) as u64, "skipped={max_skipped}");
+        // Verify chunk 4 was read BEFORE chunk 2 (proving skip-ahead jumped past the slow zone).
+        let order = dev.order.lock().unwrap();
+        let pos_c4 = order.iter().position(|&o| o == (chunk * 4) as u64).unwrap();
+        let pos_c2 = order.iter().position(|&o| o == (chunk * 2) as u64).unwrap();
+        assert!(pos_c4 < pos_c2, "read order={order:?}");
+    }
+
+    #[test]
+    fn mapfile_file_health_domain_map_and_targeted_retry_ranges() {
+        let sector = 512u64;
+        let data = pattern(64 * 1024);
+        // Sectors 10, 11 (in file A), sector 40 (in file A's second extent), and sector 100
+        // (outside file A) fail initially; sectors 10 and 40 succeed on retry, while 11 and
+        // 100 remain permanently bad.
+        let dev = SimDisk::new(data.clone(), [11, 100])
+            .with_flaky(10, 1)
+            .with_flaky(40, 1);
+
+        // Initial fast pass (no retry/trim/split): chunks covering 10..12, 40, 100 are NonTrimmed.
+        let mut out = Cursor::new(Vec::new());
+        let mut map = ImagingMap::new(data.len() as u64);
+        let fast = DiskImager::new(ImagingOptions {
+            chunk_size: 4096,
+            sector_size: 512,
+            retry_bad_sectors: false,
+            skip_size: 0,
+            ..ImagingOptions::default()
+        });
+        let r1 = fast.rescue(&dev, &mut out, &mut map, &mut |_| {}).unwrap();
+        assert!(r1.completed);
+        assert!(!map.is_complete());
+
+        // File A spans two extents: [8*512, 16*512) (4 KiB) and [38*512, 42*512) (2 KiB).
+        let file_extents = [(8 * sector, 8 * sector), (38 * sector, 4 * sector)];
+        let bad_in_first = map.bad_ranges_in(8 * sector, 8 * sector);
+        assert!(!bad_in_first.is_empty());
+
+        let h_before = map.file_health(&file_extents);
+        assert_eq!(h_before.total_bytes, 12 * sector);
+        assert!(!h_before.is_clean);
+        assert!(h_before.bad_bytes > 0);
+        assert!(h_before.bad_sector_count > 0);
+
+        // Export GNU ddrescue domain mapfile for just File A's extents and verify round-trip!
+        let domain_txt = map.export_domain_map(&file_extents, data.len() as u64);
+        let parsed_domain = ImagingMap::parse_ddrescue(&domain_txt).unwrap();
+        assert_eq!(parsed_domain.bytes(BlockStatus::Finished), 12 * sector);
+        assert_eq!(
+            parsed_domain.bytes(BlockStatus::NonTried),
+            data.len() as u64 - 12 * sector
+        );
+        assert_eq!(
+            parsed_domain.status_at(8 * sector),
+            Some(BlockStatus::Finished)
+        );
+        assert_eq!(parsed_domain.status_at(0), Some(BlockStatus::NonTried));
+
+        // Targeted re-imaging of ONLY File A's extents!
+        let retrier = DiskImager::new(opts(4096));
+        let stats = retrier
+            .retry_ranges(&dev, &mut out, &mut map, &file_extents, 2, &mut |_| {})
+            .unwrap();
+        assert!(stats.completed && !stats.cancelled);
+
+        // File A now has ONLY sector 11 bad (sectors 10 and 40 recovered!).
+        let h_after = map.file_health(&file_extents);
+        assert_eq!(h_after.total_bytes, 12 * sector);
+        assert_eq!(h_after.bad_bytes, sector);
+        assert_eq!(h_after.finished_bytes, 11 * sector);
+        assert_eq!(h_after.bad_sector_count, 1);
+        assert_eq!(h_after.bad_ranges, vec![(11 * sector, sector)]);
+        assert!(!h_after.is_clean);
+
+        // Verify patched destination bytes for recovered sectors 10 and 40 match source!
+        let img = out.into_inner();
+        assert_eq!(
+            &img[(10 * sector) as usize..(11 * sector) as usize],
+            &data[(10 * sector) as usize..(11 * sector) as usize]
+        );
+        assert_eq!(
+            &img[(40 * sector) as usize..(41 * sector) as usize],
+            &data[(40 * sector) as usize..(41 * sector) as usize]
+        );
+        // Verify sector 100 outside File A's extents was NOT touched (still NonTrimmed)!
+        assert_eq!(map.status_at(100 * sector), Some(BlockStatus::NonTrimmed));
+    }
+
+    #[test]
+    fn pause_on_latency_cliff_stops_cleanly_and_reports_alert() {
+        struct CliffDisk {
+            data: Vec<u8>,
+            cliff_after: u64,
+        }
+        impl BlockDevice for CliffDisk {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                let end = (offset + buf.len() as u64).min(self.data.len() as u64);
+                if offset >= end {
+                    return Ok(0);
+                }
+                if offset >= self.cliff_after {
+                    // > 20x the 5 ms floor (100 ms), triggering abrupt cliff after 5 reads.
+                    std::thread::sleep(Duration::from_millis(110));
+                }
+                let n = (end - offset) as usize;
+                buf[..n].copy_from_slice(&self.data[offset as usize..end as usize]);
+                Ok(n)
+            }
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+        }
+
+        let chunk = 4096usize;
+        let data = pattern(chunk * 20);
+        let dev = CliffDisk {
+            data,
+            cliff_after: (chunk * 10) as u64,
+        };
+        let imager = DiskImager::new(ImagingOptions {
+            chunk_size: chunk,
+            sector_size: 512,
+            skip_size: 0,
+            pause_on_latency_cliff: true,
+            ..ImagingOptions::default()
+        });
+        let (_out, map, report, seen) = rescue_mem(&imager, &dev);
+        assert!(report.cancelled && !report.completed);
+        assert!(map.bytes(BlockStatus::NonTried) > 0);
+        let alert = seen
+            .iter()
+            .rev()
+            .find_map(|p| p.latency_cliff.as_ref())
+            .unwrap();
+        assert!(alert.baseline_p50_ms < 50);
+        assert!(alert.consecutive_slow >= 5);
+        assert!(alert.recent_p99_ms >= 100);
     }
 }

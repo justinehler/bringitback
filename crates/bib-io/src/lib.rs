@@ -43,6 +43,7 @@ pub mod device;
 pub mod imager;
 pub mod images;
 pub mod smart;
+pub mod stitch;
 
 pub use descriptor::{BusType, DeviceDescriptor, DevicePartition};
 pub use device::{
@@ -51,13 +52,18 @@ pub use device::{
 };
 pub use imager::{
     BadRange, BlockStatus, DiskImager, ImageSink, ImagingMap, ImagingOptions, ImagingPhase,
-    ImagingProgress, ImagingReport, MapBlock,
+    ImagingProgress, ImagingReport, ImagingStats, LatencyCliffAlert, LatencyTracker, MapBlock,
+    Mapfile, MapfileFileHealth,
 };
 pub use images::{
     detect_image_format, open_device_auto, open_image, open_image_auto, ImageFormat,
     OpticalBlockDevice, OpticalLayout, OpticalSession, OpticalTrack, SectorGeometry, TrackMode,
 };
-pub use smart::{read_smart_health, SmartHealth, SmartStatus};
+pub use smart::{detect_smr_model, read_smart_health, SmartHealth, SmartStatus};
+pub use stitch::{
+    detect_interrupted_move, scan_for_interrupted_moves, MoveDirection, StitchLayout,
+    StitchedBlockDevice,
+};
 
 /// Result type of every [`BlockDevice`] operation.
 pub type Result<T, E = std::io::Error> = std::result::Result<T, E>;

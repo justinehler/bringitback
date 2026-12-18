@@ -974,3 +974,286 @@ fn bitlocker_protector_count_is_capped() {
     let open = unlock_container(dev, &ContainerCredentials::default()).unwrap();
     assert_eq!(read_all(&*open), plain);
 }
+
+// ------------------------------------------------ BitLocker interrupted conversion
+
+/// Builds a BitLocker volume where ONLY sectors inside `actually_encrypted` are encrypted,
+/// while FVE metadata records `curr_state`, `next_state`, `recorded_enc_size`, and optional
+/// extra FVE entries (e.g. `CONVERSION_INFO`).
+#[allow(clippy::too_many_arguments)]
+fn build_interrupted_bitlocker(
+    method: EncryptionMethod,
+    plain: &mut [u8],
+    curr_state: u16,
+    next_state: u16,
+    recorded_enc_size: u64,
+    extra_entries: &[u8],
+    actually_encrypted: &dyn Fn(u64) -> bool,
+) -> Vec<u8> {
+    let ss = 512usize;
+    let meta = [MIB, 2 * MIB, 3 * MIB];
+    let hdr_off = 5 * MIB;
+    let hdr_sectors = 16usize;
+    for &m in &meta {
+        plain[m..m + 64 * KIB].fill(0);
+    }
+    let (head, rest) = plain.split_at_mut(hdr_off);
+    rest[..hdr_sectors * ss].copy_from_slice(&head[..hdr_sectors * ss]);
+
+    let vmk = noise(32, 600);
+    let fvek = noise(64, 601);
+    let mut ents = vmk_entry(&Prot::Clear, &vmk, 1);
+    let vmk_aes = Aes::new(&vmk).unwrap();
+    let fvek_len = match method {
+        EncryptionMethod::AesXts128 => 32,
+        EncryptionMethod::AesCbc128 => 16,
+        EncryptionMethod::AesCbc256 => 32,
+        _ => 64,
+    };
+    ents.extend(ccm_key_entry(
+        bitlocker::entry_type::FVEK,
+        &vmk_aes,
+        [0xEE; 12],
+        &key_entry(method.code(), &fvek[..fvek_len]),
+    ));
+    ents.extend_from_slice(extra_entries);
+
+    let mut block = vec![0u8; 64 + 48];
+    block[..8].copy_from_slice(bitlocker::FVE_SIGNATURE);
+    block[10..12].copy_from_slice(&2u16.to_le_bytes());
+    block[12..14].copy_from_slice(&curr_state.to_le_bytes());
+    block[14..16].copy_from_slice(&next_state.to_le_bytes());
+    block[16..24].copy_from_slice(&recorded_enc_size.to_le_bytes());
+    block[28..32].copy_from_slice(&(hdr_sectors as u32).to_le_bytes());
+    for (i, m) in meta.iter().enumerate() {
+        block[32 + i * 8..40 + i * 8].copy_from_slice(&(*m as u64).to_le_bytes());
+    }
+    block[56..64].copy_from_slice(&(hdr_off as u64).to_le_bytes());
+    let msize = 48 + ents.len();
+    block[64..68].copy_from_slice(&(msize as u32).to_le_bytes());
+    block[68..72].copy_from_slice(&1u32.to_le_bytes());
+    block[72..76].copy_from_slice(&48u32.to_le_bytes());
+    block[76..80].copy_from_slice(&(msize as u32).to_le_bytes());
+    block[80..96].copy_from_slice(&[0x5A; 16]);
+    block[100..104].copy_from_slice(&method.code().to_le_bytes());
+    block.extend(ents);
+
+    let key = SectorKey::new(method, &fvek[..fvek_len]).unwrap();
+    let mut img = plain.to_vec();
+    for (i, sec) in img.chunks_mut(ss).enumerate() {
+        let off = (i * ss) as u64;
+        if meta
+            .iter()
+            .any(|&m| (i * ss) >= m && (i * ss) < m + 64 * KIB)
+        {
+            continue;
+        }
+        if actually_encrypted(off) {
+            key.encrypt(sec, off, ss as u64);
+        }
+    }
+    img[..hdr_sectors * ss].fill(0);
+    img[..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    img[3..11].copy_from_slice(bitlocker::FVE_SIGNATURE);
+    img[11..13].copy_from_slice(&512u16.to_le_bytes());
+    img[13] = 8;
+    for (i, m) in meta.iter().enumerate() {
+        img[176 + i * 8..184 + i * 8].copy_from_slice(&(*m as u64).to_le_bytes());
+    }
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    for &m in &meta {
+        img[m..m + block.len()].copy_from_slice(&block);
+    }
+    img
+}
+
+/// Generates structured, low-entropy NTFS-like plaintext (realistic MFT records + text).
+fn structured_ntfs_plain(len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; len];
+    p[3..11].copy_from_slice(b"NTFS    ");
+    for (i, sec) in p.chunks_mut(512).enumerate().skip(16) {
+        if i % 3 == 0 {
+            sec[..4].copy_from_slice(b"FILE");
+            let tag = format!("MFT-REC-{i:06}");
+            sec[16..16 + tag.len()].copy_from_slice(tag.as_bytes());
+        } else if i % 3 == 1 {
+            let line = format!("USER-DOC-SECTOR-{i:06} ");
+            for chunk in sec.chunks_mut(line.len()) {
+                chunk.copy_from_slice(&line.as_bytes()[..chunk.len()]);
+            }
+        }
+        // i % 3 == 2 stays all-zero free space.
+    }
+    p
+}
+
+#[test]
+fn bitlocker_interrupted_encrypting_and_straddling_reads() {
+    let total = 8 * MIB;
+    let boundary = (total / 2) as u64; // 4 MiB = exact 50%
+    let mut plain = structured_ntfs_plain(total);
+    let img = build_interrupted_bitlocker(
+        EncryptionMethod::AesXts256,
+        &mut plain,
+        bitlocker::conversion_state::SWITCHING,
+        bitlocker::conversion_state::ENCRYPTED,
+        boundary,
+        &[],
+        &|off| off < boundary,
+    );
+    let dev = mem(img);
+    let vol = bitlocker::BitLockerVolume::read(&*dev).unwrap();
+    let info = vol.info();
+    assert_eq!(
+        info.conversion.mode,
+        bitlocker::ConversionState::EncryptingAt(boundary)
+    );
+    assert!(info.conversion.is_interrupted());
+    assert!(info.conversion.is_encrypted(boundary - 512));
+    assert!(!info.conversion.is_encrypted(boundary));
+
+    let open = vol.unlock_clear_key(dev).unwrap();
+    assert_eq!(read_all(&open), plain);
+
+    // Unaligned read straddling the exact 50% conversion boundary!
+    let mut straddle = vec![0u8; 4096];
+    let start = boundary - 1777;
+    open.read_exact_at(start, &mut straddle).unwrap();
+    assert_eq!(&straddle[..], &plain[start as usize..start as usize + 4096]);
+}
+
+#[test]
+fn bitlocker_interrupted_decrypting_and_straddling_reads() {
+    let total = 8 * MIB;
+    let boundary = (total / 2) as u64; // first 50% plaintext, rest encrypted
+    let mut plain = structured_ntfs_plain(total);
+    let img = build_interrupted_bitlocker(
+        EncryptionMethod::AesXts128,
+        &mut plain,
+        bitlocker::conversion_state::DECRYPTING,
+        bitlocker::conversion_state::DECRYPTED,
+        boundary,
+        &[],
+        &|off| off >= boundary,
+    );
+    let dev = mem(img);
+    let vol = bitlocker::BitLockerVolume::read(&*dev).unwrap();
+    assert_eq!(
+        vol.conversion.mode,
+        bitlocker::ConversionState::DecryptingAt(boundary)
+    );
+    assert!(!vol.conversion.is_encrypted(boundary - 512));
+    assert!(vol.conversion.is_encrypted(boundary));
+
+    let open = vol.unlock_clear_key(dev).unwrap();
+    assert_eq!(read_all(&open), plain);
+
+    // Unaligned read straddling the exact 50% decryption boundary!
+    let mut straddle = vec![0u8; 3333];
+    let start = boundary - 1111;
+    open.read_exact_at(start, &mut straddle).unwrap();
+    assert_eq!(&straddle[..], &plain[start as usize..start as usize + 3333]);
+}
+
+#[test]
+fn bitlocker_heuristic_detects_stale_metadata_interrupted_boundaries() {
+    let total = 8 * MIB;
+    // Pick a non-power-of-two sector boundary (4 MiB + 37 * 512 bytes) to verify
+    // binary search pinpoints the exact sector!
+    let boundary = (4 * MIB + 37 * 512) as u64;
+
+    // Case 1: Interrupted encryption whose metadata is stale (claims FullyEncrypted).
+    let mut plain_enc = structured_ntfs_plain(total);
+    let img_enc = build_interrupted_bitlocker(
+        EncryptionMethod::AesXts256,
+        &mut plain_enc,
+        bitlocker::conversion_state::ENCRYPTED,
+        bitlocker::conversion_state::ENCRYPTED,
+        total as u64,
+        &[],
+        &|off| off < boundary,
+    );
+    let dev_enc = mem(img_enc);
+    let open_enc = bitlocker::BitLockerVolume::read(&*dev_enc)
+        .unwrap()
+        .unlock_clear_key(dev_enc)
+        .unwrap();
+    assert_eq!(
+        open_enc.conversion().mode,
+        bitlocker::ConversionState::FullyEncrypted
+    );
+    let detected = bitlocker::detect_interrupted_boundary(&open_enc, 64)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        detected.mode,
+        bitlocker::ConversionState::EncryptingAt(boundary)
+    );
+    let stitched = open_enc.with_conversion(detected);
+    assert_eq!(read_all(&stitched), plain_enc);
+
+    // Case 2: Interrupted decryption whose metadata is stale (claims FullyEncrypted).
+    let mut plain_dec = structured_ntfs_plain(total);
+    let img_dec = build_interrupted_bitlocker(
+        EncryptionMethod::AesXts128,
+        &mut plain_dec,
+        bitlocker::conversion_state::ENCRYPTED,
+        bitlocker::conversion_state::ENCRYPTED,
+        total as u64,
+        &[],
+        &|off| off >= boundary,
+    );
+    let dev_dec = mem(img_dec);
+    let open_dec = bitlocker::BitLockerVolume::read(&*dev_dec)
+        .unwrap()
+        .unlock_clear_key(dev_dec)
+        .unwrap();
+    let detected = bitlocker::detect_interrupted_boundary(&open_dec, 64)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        detected.mode,
+        bitlocker::ConversionState::DecryptingAt(boundary)
+    );
+    let stitched = open_dec.with_conversion(detected);
+    assert_eq!(read_all(&stitched), plain_dec);
+}
+
+#[test]
+fn bitlocker_paused_conversion_explicit_eow_range_entry() {
+    let total = 8 * MIB;
+    let range_start = (4 * MIB) as u64;
+    let range_len = (2 * MIB) as u64;
+    let mut range_data = Vec::new();
+    range_data.extend_from_slice(&range_start.to_le_bytes());
+    range_data.extend_from_slice(&range_len.to_le_bytes());
+    let conv_entry = fve_entry(
+        bitlocker::entry_type::CONVERSION_INFO,
+        bitlocker::value_type::OFFSET_SIZE,
+        &range_data,
+    );
+
+    let mut plain = structured_ntfs_plain(total);
+    let img = build_interrupted_bitlocker(
+        EncryptionMethod::AesXts128,
+        &mut plain,
+        bitlocker::conversion_state::PAUSED_ENCRYPTING,
+        bitlocker::conversion_state::ENCRYPTED,
+        range_start + range_len,
+        &conv_entry,
+        &|off| off >= range_start && off < range_start + range_len,
+    );
+    let dev = mem(img);
+    let vol = bitlocker::BitLockerVolume::read(&*dev).unwrap();
+    assert_eq!(
+        vol.conversion.mode,
+        bitlocker::ConversionState::PausedAt(range_start + range_len)
+    );
+    assert_eq!(
+        vol.conversion.encrypted_ranges,
+        vec![(range_start, range_start + range_len)]
+    );
+    let open = vol.unlock_clear_key(dev).unwrap();
+    assert_eq!(read_all(&open), plain);
+}
