@@ -196,7 +196,16 @@
     "openImageFile": "ডিস্ক ইমেজ ফাইল…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx এবং আরও অনেক কিছু",
     "openSparseBundle": "Sparse bundle ফোল্ডার…",
-    "openSparseBundleDesc": "Apple .sparsebundle ফোল্ডার (যেমন Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle ফোল্ডার (যেমন Time Machine)",
+    "mediaOptical": "অপটিক্যাল",
+    "opticalSessions_one": "{{count}}টি সেশন",
+    "opticalSessions_other": "{{count}}টি সেশন",
+    "opticalDataTracks_one": "{{count}}টি ডেটা ট্র্যাক",
+    "opticalDataTracks_other": "{{count}}টি ডেটা ট্র্যাক",
+    "opticalAudioTracks_one": "{{count}}টি অডিও ট্র্যাক",
+    "opticalAudioTracks_other": "{{count}}টি অডিও ট্র্যাক",
+    "opticalTracks_one": "{{count}}টি ট্র্যাক",
+    "opticalTracks_other": "{{count}}টি ট্র্যাক"
   },
   "sidebar": {
     "files": "ফাইল",
@@ -346,7 +355,10 @@
     "latest": "সর্বশেষ",
     "mergedView": "একত্রিত ভিউ",
     "snapshot": "স্ন্যাপশট",
-    "recoverableCount": "{{count}}টি রিকভারযোগ্য"
+    "recoverableCount": "{{count}}টি রিকভারযোগ্য",
+    "sessionsAndTrees": "সেশন ও ট্রি",
+    "session": "সেশন",
+    "alternateTree": "বিকল্প ট্রি"
   },
   "detail": {
     "fileDetailsAria": "ফাইলের বিবরণ",
@@ -779,7 +791,10 @@
     "errorFallback": "ড্রাইভ সাড়া দেওয়া বন্ধ করেছে বা গন্তব্যে লেখা যায়নি।",
     "errorMapSaved": "এখন পর্যন্ত অগ্রগতি ম্যাপ ফাইলে সংরক্ষিত আছে, তাই আপনি পরে আবার চালিয়ে যেতে পারবেন।",
     "stoppedWithMap": "থামানো হয়েছে। অগ্রগতি ম্যাপ ফাইলে সংরক্ষিত আছে: যেখান থেকে থেমেছিলেন সেখান থেকে চালিয়ে যেতে একই ইমেজ ও ম্যাপ ফাইল দিয়ে আবার শুরু করুন।",
-    "stoppedNoMap": "থামানো হয়েছে। আংশিক ইমেজটি অসম্পূর্ণ; এটি মুছে ফেলুন বা আবার শুরু করুন।"
+    "stoppedNoMap": "থামানো হয়েছে। আংশিক ইমেজটি অসম্পূর্ণ; এটি মুছে ফেলুন বা আবার শুরু করুন।",
+    "isoImageDesc": "ISO ইমেজ (.iso), স্ট্যান্ডার্ড 2048-বাইট সেক্টর কপি যা BringItBack এবং ডিস্ক টুল দিয়ে পড়া যায়।",
+    "opticalProfileTitle": "অপটিক্যাল ডিস্ক উদ্ধারের ডিফল্ট প্রয়োগ করা হয়েছে",
+    "opticalProfileBody": "2048-বাইট সেক্টর, রেডিয়াল আঁচড়ের জন্য 1 MiB স্কিপ-অ্যাহেড এবং .iso ইমেজ হিসেবে সংরক্ষিত 2টি পুনঃচেষ্টা পাস ব্যবহার করে। গভীর আঁচড় থাকলে ড্রাইভ প্রতি সেক্টরে কয়েক সেকেন্ড পুনঃচেষ্টা করতে পারে।"
   },
   "partitions": {
     "title": "হারানো পার্টিশন খুঁজুন",
@@ -963,7 +978,9 @@
     "low": "কম",
     "percentFrames": "{{percent}}% ফ্রেম",
     "savedClipToast": "{{name}} সংরক্ষিত হয়েছে ({{size}})",
-    "savedPartialClipToast": "{{name}} সংরক্ষিত হয়েছে — কিছু অংশ অনুপস্থিত ছিল"
+    "savedPartialClipToast": "{{name}} সংরক্ষিত হয়েছে — কিছু অংশ অনুপস্থিত ছিল",
+    "cssEncrypted": "CSS এনক্রিপ্ট করা",
+    "cssEncryptedTooltip": "বাণিজ্যিক DVD কপি সুরক্ষা (CSS) শনাক্ত হয়েছে। BringItBack এনক্রিপশন বাইপাস করে না।"
   },
   "actions": {
     "openedImageToast": "{{name}} শুধুমাত্র পাঠযোগ্য হিসেবে খোলা হয়েছে",

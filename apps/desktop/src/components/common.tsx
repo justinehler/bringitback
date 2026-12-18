@@ -69,7 +69,7 @@ export function EntryIcon({ entry, size = 15, open }: { entry: Pick<FsEntry, "ki
 }
 
 export function DeviceIcon({ device, size = 18 }: { device: DeviceInfo; size?: number }) {
-  const I = device.media === "image" ? Disc3 : device.bus === "sd" ? MemoryStick : device.isInternal ? Laptop : device.media === "hdd" ? HardDrive : Usb;
+  const I = device.media === "image" || device.media === "optical" ? Disc3 : device.bus === "sd" ? MemoryStick : device.isInternal ? Laptop : device.media === "hdd" ? HardDrive : Usb;
   return <I size={size} strokeWidth={1.6} />;
 }
 

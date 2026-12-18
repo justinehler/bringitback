@@ -179,7 +179,12 @@
     "openImageFile": "디스크 이미지 파일…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx 등",
     "openSparseBundle": "스파스 번들 폴더…",
-    "openSparseBundleDesc": "Apple .sparsebundle 폴더(예: Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle 폴더(예: Time Machine)",
+    "mediaOptical": "광학 디스크",
+    "opticalSessions_other": "세션 {{count}}개",
+    "opticalDataTracks_other": "데이터 트랙 {{count}}개",
+    "opticalAudioTracks_other": "오디오 트랙 {{count}}개",
+    "opticalTracks_other": "트랙 {{count}}개"
   },
   "sidebar": {
     "files": "파일",
@@ -328,7 +333,10 @@
     "latest": "최신",
     "mergedView": "병합 보기",
     "snapshot": "스냅샷",
-    "recoverableCount": "{{count}}개 복구 가능"
+    "recoverableCount": "{{count}}개 복구 가능",
+    "sessionsAndTrees": "세션 및 트리",
+    "session": "세션",
+    "alternateTree": "대체 트리"
   },
   "detail": {
     "fileDetailsAria": "파일 세부 정보",
@@ -756,7 +764,10 @@
     "errorFallback": "드라이브가 응답을 중지했거나 대상에 쓸 수 없습니다.",
     "errorMapSaved": "지금까지의 진행률은 맵 파일에 저장되어 나중에 재개할 수 있습니다.",
     "stoppedWithMap": "중지됨. 진행률이 맵 파일에 저장되었습니다. 같은 이미지와 맵 파일로 다시 시작하면 중단된 지점부터 계속합니다.",
-    "stoppedNoMap": "중지됨. 부분 이미지가 불완전합니다. 삭제하거나 다시 시작하세요."
+    "stoppedNoMap": "중지됨. 부분 이미지가 불완전합니다. 삭제하거나 다시 시작하세요.",
+    "isoImageDesc": "ISO 이미지(.iso), BringItBack 및 디스크 도구에서 읽을 수 있는 표준 2048바이트 섹터 복사본입니다.",
+    "opticalProfileTitle": "광학 디스크 복구 기본값이 적용됨",
+    "opticalProfileBody": "2048바이트 섹터, 방사형 스크래치용 1 MiB 건너뛰기 및 2회 재시도를 사용해 .iso 이미지로 저장합니다. 심한 스크래치가 있으면 드라이브가 섹터당 몇 초씩 재시도할 수 있습니다."
   },
   "partitions": {
     "title": "유실된 파티션 찾기",
@@ -940,7 +951,9 @@
     "low": "낮음",
     "percentFrames": "프레임의 {{percent}}%",
     "savedClipToast": "{{name}} ({{size}}) 저장됨",
-    "savedPartialClipToast": "{{name}} 저장됨 — 일부 누락됨"
+    "savedPartialClipToast": "{{name}} 저장됨 — 일부 누락됨",
+    "cssEncrypted": "CSS 암호화됨",
+    "cssEncryptedTooltip": "상용 DVD 복사 방지(CSS)가 감지되었습니다. BringItBack은 암호화를 우회하지 않습니다."
   },
   "actions": {
     "openedImageToast": "{{name}}을(를) 읽기 전용으로 열었습니다",

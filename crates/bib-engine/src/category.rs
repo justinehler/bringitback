@@ -82,7 +82,7 @@ impl EntryCategory {
             | "heif" | "avif" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2"
             | "pef" | "raf" | "srw" | "psd" | "svg" | "ico" | "icns" => EntryCategory::Photo,
             "mp4" | "m4v" | "mov" | "avi" | "mkv" | "webm" | "wmv" | "flv" | "3gp" | "mts"
-            | "m2ts" | "mpg" | "mpeg" => EntryCategory::Video,
+            | "m2ts" | "mpg" | "mpeg" | "vob" | "vro" => EntryCategory::Video,
             "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "oga" | "opus" | "aif" | "aiff"
             | "wma" | "alac" | "caf" => EntryCategory::Audio,
             "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
@@ -147,6 +147,19 @@ mod tests {
         );
         assert_eq!(EntryCategory::from_name(".bashrc"), EntryCategory::Other);
         assert_eq!(EntryCategory::from_name("notes.md"), EntryCategory::Text);
+        assert_eq!(
+            EntryCategory::from_name("Track 01.wav"),
+            EntryCategory::Audio
+        );
+        assert_eq!(
+            EntryCategory::from_name("VTS_01_1.VOB"),
+            EntryCategory::Video
+        );
+        assert_eq!(
+            EntryCategory::from_name("VR_MOVIE.VRO"),
+            EntryCategory::Video
+        );
+        assert_eq!(EntryCategory::from_name("clip.mpg"), EntryCategory::Video);
         assert_eq!(EntryCategory::parse("Photos"), Some(EntryCategory::Photo));
         assert_eq!(EntryCategory::parse("video"), Some(EntryCategory::Video));
         assert_eq!(EntryCategory::parse("bogus"), None);

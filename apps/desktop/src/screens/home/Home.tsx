@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import {
   Boxes,
   ChevronDown,
@@ -20,10 +21,10 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { bridge, type DeviceInfo, type PartitionInfo, type RecentSessionInfo } from "@/api/bridge";
+import { bridge, type DeviceInfo, type OpticalSummary, type PartitionInfo, type RecentSessionInfo } from "@/api/bridge";
 import { Button, Callout, FsPill, IconButton, Spinner, Tag, cx } from "@/components/ui";
 import { DeviceIcon } from "@/components/common";
-import { encryptionLabel, formatBytes, formatCount, formatRelativeTime, isolateLtr } from "@/lib/format";
+import { FS_LABEL, encryptionLabel, formatBytes, formatCount, formatRelativeTime, isolateLtr } from "@/lib/format";
 import { PartitionScanModal } from "@/modals/PartitionScanModal";
 import { RaidModal, virtualKindInfo } from "@/modals/RaidModal";
 import { loadSavedScan, openDiskImage } from "@/state/actions";
@@ -262,7 +263,7 @@ function RecentScans({ items, opening, open, remove }: ReturnType<typeof useRece
           return (
             <div key={r.path} className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2.5 last:border-b-0">
               <div className="flex min-w-0 flex-1 items-center gap-3">
-                <div className="w-[52px] shrink-0">
+                <div className="min-w-[52px] shrink-0">
                   <FsPill fs={r.fs} />
                 </div>
                 <div className="min-w-0">
@@ -395,6 +396,18 @@ function OpenImageButton() {
 
 /* --------------------------------- Drives --------------------------------- */
 
+function formatOpticalSummary(s: OpticalSummary, t: TFunction): string | null {
+  if (s.audioTracks > 0 && s.dataTracks === 0 && s.sessions <= 1) {
+    return [s.format || FS_LABEL.audiocd, t("home.opticalTracks", { count: s.audioTracks })].join(" · ");
+  }
+  const parts: string[] = [];
+  if (s.format) parts.push(s.format);
+  if (s.sessions > 0) parts.push(t("home.opticalSessions", { count: s.sessions }));
+  if (s.dataTracks > 0) parts.push(t("home.opticalDataTracks", { count: s.dataTracks }));
+  if (s.audioTracks > 0) parts.push(t("home.opticalAudioTracks", { count: s.audioTracks }));
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceInfo; onDeepScan: DeepScanRequest; onFindPartitions: (deviceId: string) => void }) {
   const { t } = useTranslation();
   const startingTarget = useApp((s) => s.startingScanTarget);
@@ -411,16 +424,19 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
   const mediaLabel =
     device.media === "image"
       ? t("home.mediaDiskImage")
-      : device.media === "ssd"
-        ? t("home.mediaSsd")
-        : device.media === "hdd"
-          ? t("home.mediaHdd")
-          : t("home.mediaFlash");
+      : device.media === "optical"
+        ? t("home.mediaOptical")
+        : device.media === "ssd"
+          ? t("home.mediaSsd")
+          : device.media === "hdd"
+            ? t("home.mediaHdd")
+            : t("home.mediaFlash");
   const subtitle = virtual
     ? `${virtual.detail} · ${formatBytes(device.size)} · ${t("home.readOnly")}`
     : device.media === "image"
       ? (device.imagePath ?? t("home.virtualDiskImage", { size: isolateLtr(formatBytes(device.size)) }))
       : `${device.isInternal ? t("home.internal") : t("home.external")} · ${mediaLabel} · ${formatBytes(device.size)}`;
+  const opticalBadge = device.opticalSummary ? formatOpticalSummary(device.opticalSummary, t) : null;
   const busy = startingTarget !== null;
   const startingWhole = startingTarget === `${device.id}:whole`;
 
@@ -462,8 +478,13 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
             {device.smart?.recommendImageFirst && <Tag tone="caution">{device.smart.status === "failing" ? t("home.driveFailing") : t("home.smartWarning")}</Tag>}
             {device.trim.enabled && <Tag tone="caution">{t("home.trimOn")}</Tag>}
           </div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[12px] text-muted">
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
             <span className="truncate" dir={device.media === "image" && device.imagePath ? "ltr" : "auto"}>{subtitle}</span>
+            {opticalBadge && (
+              <span className="inline-flex h-[18px] items-center rounded-[5px] bg-hover px-1.5 text-[11px] font-medium text-muted">
+                {opticalBadge}
+              </span>
+            )}
             {device.media !== "image" && (
               <span className="hidden font-mono text-[11px] text-subtle sm:inline" dir="ltr" data-selectable>
                 {device.node}
@@ -581,7 +602,7 @@ function PartitionRow({ device, partition: p, last, onDeepScan }: { device: Devi
     <div className={cx("px-4 py-2.5", !last && "border-b border-line")}>
       <div className="grid grid-cols-1 items-center gap-x-5 gap-y-2 md:grid-cols-[minmax(0,1fr)_185px_auto]">
         <div className="flex min-w-0 items-center gap-3">
-          <div className="w-[52px] shrink-0">
+          <div className="min-w-[52px] shrink-0">
             <FsPill fs={p.fs} />
           </div>
           <div className="min-w-0">

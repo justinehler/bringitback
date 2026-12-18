@@ -213,7 +213,20 @@
     "openImageFile": "קובץ תמונת דיסק…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx ועוד",
     "openSparseBundle": "תיקיית .sparsebundle…",
-    "openSparseBundleDesc": "תיקיית Apple .sparsebundle (למשל Time Machine)"
+    "openSparseBundleDesc": "תיקיית Apple .sparsebundle (למשל Time Machine)",
+    "mediaOptical": "אופטי",
+    "opticalSessions_one": "הפעלה אחת",
+    "opticalSessions_two": "שתי הפעלות",
+    "opticalSessions_other": "{{count}} הפעלות",
+    "opticalDataTracks_one": "רצועת נתונים אחת",
+    "opticalDataTracks_two": "שתי רצועות נתונים",
+    "opticalDataTracks_other": "{{count}} רצועות נתונים",
+    "opticalAudioTracks_one": "רצועת שמע אחת",
+    "opticalAudioTracks_two": "שתי רצועות שמע",
+    "opticalAudioTracks_other": "{{count}} רצועות שמע",
+    "opticalTracks_one": "רצועה אחת",
+    "opticalTracks_two": "שתי רצועות",
+    "opticalTracks_other": "{{count}} רצועות"
   },
   "sidebar": {
     "files": "קבצים",
@@ -364,7 +377,10 @@
     "latest": "עדכני",
     "mergedView": "תצוגה ממוזגת",
     "snapshot": "תמונת מצב",
-    "recoverableCount": "{{count}} ניתנים לשחזור"
+    "recoverableCount": "{{count}} ניתנים לשחזור",
+    "sessionsAndTrees": "הפעלות ועצים",
+    "session": "הפעלה",
+    "alternateTree": "עץ חלופי"
   },
   "detail": {
     "fileDetailsAria": "פרטי קובץ",
@@ -802,7 +818,10 @@
     "errorFallback": "הכונן הפסיק להגיב או שלא ניתן לכתוב ליעד.",
     "errorMapSaved": "ההתקדמות עד כה נשמרה בקובץ המפה, כך שתוכל להמשיך מאוחר יותר.",
     "stoppedWithMap": "נעצר. ההתקדמות נשמרה בקובץ המפה: התחל שוב עם אותה תמונה וקובץ מפה כדי להמשיך מהמקום שבו עצרת.",
-    "stoppedNoMap": "נעצר. התמונה החלקית אינה שלמה; מחק אותה או התחל מחדש."
+    "stoppedNoMap": "נעצר. התמונה החלקית אינה שלמה; מחק אותה או התחל מחדש.",
+    "isoImageDesc": "תמונת ISO (.iso), עותק תקני בסקטורים של 2048 בתים הניתן לקריאה ב-BringItBack ובכלי דיסקים.",
+    "opticalProfileTitle": "הוחלו ברירות המחדל לחילוץ מדיסק אופטי",
+    "opticalProfileBody": "משתמש בסקטורים של 2048 בתים, דילוג של 1 MiB לשריטות רדיאליות ו-2 מעברי ניסיון חוזר הנשמרים כתמונת .iso. שריטות עמוקות עלולות לגרום לכונן לנסות שוב במשך מספר שניות לכל סקטור."
   },
   "partitions": {
     "title": "איתור מחיצות אבודות",
@@ -986,7 +1005,9 @@
     "low": "נמוך",
     "percentFrames": "{{percent}}% מהפריימים",
     "savedClipToast": "{{name}} נשמר ({{size}})",
-    "savedPartialClipToast": "{{name}} נשמר — חלק מהקטעים היו חסרים"
+    "savedPartialClipToast": "{{name}} נשמר — חלק מהקטעים היו חסרים",
+    "cssEncrypted": "מוצפן CSS",
+    "cssEncryptedTooltip": "זוהתה הגנת העתקה מסחרית של DVD ‏(CSS). BringItBack אינו עוקף הצפנה."
   },
   "actions": {
     "openedImageToast": "{{name}} נפתח לקריאה בלבד",

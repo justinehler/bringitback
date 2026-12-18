@@ -32,10 +32,12 @@
 )]
 #![warn(missing_debug_implementations)]
 
+pub mod cdda;
 pub mod desc;
 pub mod driver;
 pub mod iso;
 pub mod scan;
 pub mod udf;
 
+pub use cdda::AudioCdDriver;
 pub use driver::UdfDriver;

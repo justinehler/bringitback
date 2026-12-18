@@ -196,7 +196,16 @@
     "openImageFile": "Skivavbildsfil…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx med flera",
     "openSparseBundle": "Sparse bundle-mapp…",
-    "openSparseBundleDesc": "Apple .sparsebundle-mapp (t.ex. Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle-mapp (t.ex. Time Machine)",
+    "mediaOptical": "Optisk",
+    "opticalSessions_one": "{{count}} session",
+    "opticalSessions_other": "{{count}} sessioner",
+    "opticalDataTracks_one": "{{count}} dataspår",
+    "opticalDataTracks_other": "{{count}} dataspår",
+    "opticalAudioTracks_one": "{{count}} ljudspår",
+    "opticalAudioTracks_other": "{{count}} ljudspår",
+    "opticalTracks_one": "{{count}} spår",
+    "opticalTracks_other": "{{count}} spår"
   },
   "sidebar": {
     "files": "Filer",
@@ -346,7 +355,10 @@
     "latest": "Senaste",
     "mergedView": "Sammanslagen vy",
     "snapshot": "Ögonblicksbild",
-    "recoverableCount": "{{count}} återställningsbara"
+    "recoverableCount": "{{count}} återställningsbara",
+    "sessionsAndTrees": "Sessioner och träd",
+    "session": "Session",
+    "alternateTree": "Alternativt träd"
   },
   "detail": {
     "fileDetailsAria": "Fildetaljer",
@@ -779,7 +791,10 @@
     "errorFallback": "Enheten slutade svara eller så gick det inte att skriva till målet.",
     "errorMapSaved": "Förloppet hittills sparas i kartfilen, så du kan återuppta senare.",
     "stoppedWithMap": "Stoppad. Förloppet sparas i kartfilen: starta igen med samma avbild och kartfil för att fortsätta där du slutade.",
-    "stoppedNoMap": "Stoppad. Den delvisa avbilden är ofullständig; radera den eller börja om."
+    "stoppedNoMap": "Stoppad. Den delvisa avbilden är ofullständig; radera den eller börja om.",
+    "isoImageDesc": "ISO-avbildning (.iso), standardkopia med 2048-byte-sektorer läsbar av BringItBack och skivverktyg.",
+    "opticalProfileTitle": "Standardinställningar för optisk skivräddning tillämpade",
+    "opticalProfileBody": "Använder 2048-byte-sektorer, 1 MiB hopp vid radiella repor och 2 nya försök sparade som en .iso-avbildning. Djupa repor kan få enheten att försöka igen i flera sekunder per sektor."
   },
   "partitions": {
     "title": "Hitta förlorade partitioner",
@@ -963,7 +978,9 @@
     "low": "Låg",
     "percentFrames": "{{percent}}% av bildrutorna",
     "savedClipToast": "Sparade {{name}} ({{size}})",
-    "savedPartialClipToast": "Sparade {{name}} — vissa delar saknades"
+    "savedPartialClipToast": "Sparade {{name}} — vissa delar saknades",
+    "cssEncrypted": "CSS-krypterad",
+    "cssEncryptedTooltip": "Kommersiellt DVD-kopieringsskydd (CSS) upptäcktes. BringItBack kringgår inte kryptering."
   },
   "actions": {
     "openedImageToast": "Öppnade {{name}} skrivskyddat",

@@ -430,7 +430,7 @@ fn string_enums_match_the_typescript_unions() {
         literals(&ts.interface("ScanPhase")["key"].1)
     );
     assert_eq!(
-        literals_of!(CheckpointKind: Checkpoint, Snapshot),
+        literals_of!(CheckpointKind: Checkpoint, Snapshot, Session, Tree),
         literals(&ts.interface("CheckpointInfo")["kind"].1)
     );
     assert_eq!(

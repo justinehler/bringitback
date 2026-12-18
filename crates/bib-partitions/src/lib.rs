@@ -54,6 +54,8 @@ pub enum PartitionScheme {
     Mbr,
     /// Apple Partition Map.
     Apm,
+    /// Optical disc table of contents (CD/DVD/Blu-ray multi-session or audio tracks).
+    OpticalToc,
     /// No partition table: the device is a bare volume (or the table is gone).
     #[default]
     None,
@@ -121,6 +123,12 @@ pub enum PartitionTypeHint {
     Extended,
     /// GPT protective MBR entry.
     ProtectiveMbr,
+    /// Optical disc data track (ISO 9660 / UDF).
+    OpticalData,
+    /// Optical disc CD-DA audio track.
+    OpticalAudio,
+    /// Optical disc video track (e.g. Mode 2 Form 2 VCD/SVCD).
+    OpticalVideo,
     /// Unrecognized type code.
     #[default]
     Unknown,
@@ -182,6 +190,14 @@ pub struct PartitionTable {
 fn logical_sector_size(dev: &dyn BlockDevice) -> u32 {
     match dev.block_size() {
         4096 => 4096,
+        2048 => 2048,
+        _ => 512,
+    }
+}
+
+fn mbr_sector_size(dev: &dyn BlockDevice) -> u32 {
+    match dev.block_size() {
+        4096 => 4096,
         _ => 512,
     }
 }
@@ -199,7 +215,7 @@ pub fn discover_partitions(dev: &dyn BlockDevice) -> Result<PartitionTable> {
             // MBR: the disk was repartitioned as MBR and the old GPT's backup copy at the
             // end of the disk was never wiped. The MBR is the live table.
             if g.from_backup {
-                if let Ok(Ok(m)) = mbr::read_mbr(dev, logical_sector_size(dev)) {
+                if let Ok(Ok(m)) = mbr::read_mbr(dev, mbr_sector_size(dev)) {
                     if !m.is_protective() && !m.partitions.is_empty() {
                         warnings.push(format!(
                             "sector 0 holds a valid MBR but only the backup GPT at the end of \
@@ -222,7 +238,7 @@ pub fn discover_partitions(dev: &dyn BlockDevice) -> Result<PartitionTable> {
         Ok(None) => {}
         Err(e) => warnings.push(format!("Apple Partition Map unreadable: {e}")),
     }
-    let ss = logical_sector_size(dev);
+    let ss = mbr_sector_size(dev);
     match mbr::read_mbr(dev, ss) {
         Ok(Ok(m)) if m.is_protective() && !m.is_hybrid() => {
             warnings.push(
@@ -246,15 +262,15 @@ pub fn discover_partitions(dev: &dyn BlockDevice) -> Result<PartitionTable> {
         }
         Ok(Err(mbr::NotMbr::VolumeBootRecord)) => {
             warnings.push("no partition table: a volume starts at sector 0".into());
-            Ok(empty(ss, warnings))
+            Ok(empty(dev, warnings))
         }
-        Ok(Err(_)) => Ok(empty(ss, warnings)),
+        Ok(Err(_)) => Ok(empty(dev, warnings)),
         Err(e) => {
             if warnings.is_empty() {
                 return Err(e);
             }
             warnings.push(format!("sector 0 unreadable: {e}"));
-            Ok(empty(ss, warnings))
+            Ok(empty(dev, warnings))
         }
     }
 }
@@ -307,10 +323,19 @@ fn prefer_4k_sectors(dev: &dyn BlockDevice, m: mbr::Mbr, warnings: &mut Vec<Stri
     }
 }
 
-fn empty(sector_size: u32, warnings: Vec<String>) -> PartitionTable {
+fn empty(dev: &dyn BlockDevice, warnings: Vec<String>) -> PartitionTable {
+    if dev.optical_layout().is_some() {
+        return PartitionTable {
+            scheme: PartitionScheme::OpticalToc,
+            sector_size: 2048,
+            disk_id: None,
+            partitions: Vec::new(),
+            warnings,
+        };
+    }
     PartitionTable {
         scheme: PartitionScheme::None,
-        sector_size,
+        sector_size: logical_sector_size(dev),
         disk_id: None,
         partitions: Vec::new(),
         warnings,

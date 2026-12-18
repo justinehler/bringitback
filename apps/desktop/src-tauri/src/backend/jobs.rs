@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bib_carver::camera_video::{self, ReassembledVideo, VideoScanOptions};
+use bib_carver::mpeg_video::{
+    self, MpegAudioCodec, MpegClip, MpegClipSource, MpegScanOptions, MpegStreamStandard,
+};
 use bib_carver::search::{self, SearchHit, SearchOptions, SearchQuery};
 use bib_engine::{RecoveryContext, ScanSession as EngineSession, TargetChoice};
 use bib_fs::EntryKind;
@@ -62,11 +65,102 @@ pub(super) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "unexpected internal error".into())
 }
 
+/// A single reassembled clip stored for export: fragmented MP4/MOV or optical MPEG-1/2 PS.
+#[derive(Clone)]
+enum StoredClip {
+    Mp4(ReassembledVideo),
+    Mpeg(MpegClip),
+}
+
+impl StoredClip {
+    fn extension(&self) -> &str {
+        match self {
+            Self::Mp4(v) => v.extension(),
+            Self::Mpeg(c) => c.extension,
+        }
+    }
+
+    fn offset(&self) -> u64 {
+        match self {
+            Self::Mp4(v) => v.ftyp_offset,
+            Self::Mpeg(c) => c.segments.first().map_or(0, |&(off, _)| off),
+        }
+    }
+
+    fn complete(&self) -> bool {
+        match self {
+            Self::Mp4(v) => v.complete,
+            Self::Mpeg(c) => c.zero_gap_sectors == 0 && !c.css_encrypted,
+        }
+    }
+
+    fn to_wire(&self, id: String) -> ReassembledClip {
+        match self {
+            Self::Mp4(v) => ReassembledClip {
+                id,
+                extension: v.extension().to_string(),
+                size: v.total_size,
+                brand: v.brand.trim().to_string(),
+                codec: v.codec.clone(),
+                width: v.width,
+                height: v.height,
+                duration_sec: v.duration_ms.map(|ms| ms as f64 / 1000.0),
+                confidence: wire_confidence(v.confidence),
+                offset: v.ftyp_offset,
+                fragments: u32::try_from(v.segments.len()).unwrap_or(u32::MAX),
+                cluster_size: v.cluster_size,
+                verified_samples: v.verified_samples,
+                total_samples: v.total_samples,
+                complete: v.complete,
+                css_encrypted: false,
+                audio_codec: None,
+            },
+            Self::Mpeg(c) => ReassembledClip {
+                id,
+                extension: c.extension.to_string(),
+                size: c.size,
+                brand: match c.source_kind {
+                    MpegClipSource::DvdVr => "DVD-VR",
+                    MpegClipSource::DvdVideo => "DVD-Video",
+                    MpegClipSource::VcdSvcd => "VCD/SVCD",
+                    MpegClipSource::ProgramStream => "MPEG-PS",
+                }
+                .to_string(),
+                codec: Some(
+                    match c.standard {
+                        MpegStreamStandard::Mpeg1 => "mpeg1",
+                        MpegStreamStandard::Mpeg2 => "mpeg2",
+                    }
+                    .to_string(),
+                ),
+                width: c.width.map(u32::from),
+                height: c.height.map(u32::from),
+                duration_sec: c.duration_ms.map(|ms| ms as f64 / 1000.0),
+                confidence: wire_confidence(c.confidence),
+                offset: c.segments.first().map_or(0, |&(off, _)| off),
+                fragments: u32::try_from(c.segments.len()).unwrap_or(u32::MAX),
+                cluster_size: 2048,
+                verified_samples: c.pack_count,
+                total_samples: c.pack_count.saturating_add(c.zero_gap_sectors),
+                complete: c.zero_gap_sectors == 0 && !c.css_encrypted,
+                css_encrypted: c.css_encrypted,
+                audio_codec: c.audio_codec.and_then(|a| match a {
+                    MpegAudioCodec::Ac3 => Some("ac3".to_string()),
+                    MpegAudioCodec::Mp2 => Some("mp2".to_string()),
+                    MpegAudioCodec::Lpcm => Some("lpcm".to_string()),
+                    MpegAudioCodec::Dts => Some("dts".to_string()),
+                    MpegAudioCodec::Unknown => None,
+                }),
+            },
+        }
+    }
+}
+
 /// Reassembled videos of one `start_video_reassembly` job.
 pub(super) struct VideoJob {
     source_path: PathBuf,
     target: TargetChoice,
-    clips: Vec<(String, ReassembledVideo)>,
+    clips: Vec<(String, StoredClip)>,
 }
 
 pub(super) type VideoResults = Mutex<Vec<(String, VideoJob)>>;
@@ -78,6 +172,8 @@ struct JobTarget {
     device: Arc<dyn BlockDevice>,
     /// Offset of the searched range on the physical device.
     base_offset: u64,
+    /// Whether the underlying source is an optical drive or optical disc image.
+    is_optical: bool,
 }
 
 /// Reads a block device for the carver, yielding to interactive reads of the same drive
@@ -517,11 +613,13 @@ impl Backend {
             TargetChoice::Partition(n) => source.target(Some(n))?,
         };
         let slice_base = parse_slice_path(&source_path.to_string_lossy()).map_or(0, |(o, ..)| o);
+        let is_optical = source.descriptor().is_optical || source.optical_layout().is_some();
         Ok(JobTarget {
             source_path: source_path.to_path_buf(),
             target,
             device: t.device,
             base_offset: slice_base.saturating_add(t.spec.offset_bytes),
+            is_optical,
         })
     }
 
@@ -669,6 +767,19 @@ impl Backend {
             req.partition_id.as_deref(),
         )?;
         let t = self.open_job_target(&source_path, target)?;
+        let target_is_optical_or_raw = t.is_optical
+            || self
+                .inner
+                .registry
+                .best_match(t.device.as_ref())
+                .is_none_or(|m| {
+                    matches!(
+                        m.result.kind,
+                        bib_fs::FilesystemKind::Udf
+                            | bib_fs::FilesystemKind::Iso9660
+                            | bib_fs::FilesystemKind::Raw
+                    )
+                });
         let cluster = req.cluster_size.filter(|c| (512..=(64 << 20)).contains(c));
         self.spawn_job(
             "videorebuild",
@@ -691,14 +802,15 @@ impl Backend {
                 let on_read = |end: u64| {
                     let mut g = lock(&state);
                     let (p, throttle) = &mut *g;
-                    p.bytes_done = end.min(total);
+                    p.bytes_done = p.bytes_done.max(end.min(total));
                     if throttle.ready() {
                         me.emit_video(p);
                     }
                 };
+                let gate = me.inner.io_priority.gate(&t.source_path);
                 let reader = JobReader {
                     dev: t.device.as_ref(),
-                    gate: me.inner.io_priority.gate(&t.source_path),
+                    gate: Arc::clone(&gate),
                     stop,
                     high_water: AtomicU64::new(0),
                     on_read: &on_read,
@@ -710,37 +822,60 @@ impl Backend {
                     ..VideoScanOptions::default()
                 };
                 let result = camera_video::scan_camera_videos(&reader, &opts);
+                let mpeg_outcome = match result {
+                    Ok(scan) => {
+                        let mut stored: Vec<StoredClip> =
+                            scan.videos.into_iter().map(StoredClip::Mp4).collect();
+                        let mut cancelled = scan.cancelled || stop.load(Ordering::Relaxed);
+                        if !cancelled && (target_is_optical_or_raw || stored.is_empty()) {
+                            let noop = |_: u64| {};
+                            let mpeg_reader = JobReader {
+                                dev: t.device.as_ref(),
+                                gate: Arc::clone(&gate),
+                                stop,
+                                high_water: AtomicU64::new(0),
+                                on_read: &noop,
+                            };
+                            let mpeg_opts = MpegScanOptions {
+                                stop_flag: Some(Arc::clone(stop)),
+                                max_clips: 2000,
+                                ..MpegScanOptions::default()
+                            };
+                            match mpeg_video::scan_mpeg_clips(&mpeg_reader, &mpeg_opts, |mp| {
+                                let mut g = lock(&state);
+                                let (p, throttle) = &mut *g;
+                                p.bytes_done = p.bytes_done.max(mp.bytes_done.min(total));
+                                if throttle.ready() {
+                                    me.emit_video(p);
+                                }
+                            }) {
+                                Ok(mpeg_clips) => {
+                                    stored.extend(mpeg_clips.into_iter().map(StoredClip::Mpeg));
+                                    if stop.load(Ordering::Relaxed) {
+                                        cancelled = true;
+                                    }
+                                    Ok((stored, cancelled))
+                                }
+                                Err(_) if stop.load(Ordering::Relaxed) => Ok((stored, true)),
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            Ok((stored, cancelled))
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
                 let mut g = lock(&state);
                 let p = &mut g.0;
-                match result {
-                    Ok(scan) => {
-                        let clips: Vec<(String, ReassembledVideo)> = scan
-                            .videos
+                match mpeg_outcome {
+                    Ok((stored, cancelled)) => {
+                        let clips: Vec<(String, StoredClip)> = stored
                             .into_iter()
                             .enumerate()
-                            .map(|(i, v)| (format!("clip-{}", i + 1), v))
+                            .map(|(i, c)| (format!("clip-{}", i + 1), c))
                             .collect();
-                        p.clips = clips
-                            .iter()
-                            .map(|(id, v)| ReassembledClip {
-                                id: id.clone(),
-                                extension: v.extension().to_string(),
-                                size: v.total_size,
-                                brand: v.brand.trim().to_string(),
-                                codec: v.codec.clone(),
-                                width: v.width,
-                                height: v.height,
-                                duration_sec: v.duration_ms.map(|ms| ms as f64 / 1000.0),
-                                confidence: wire_confidence(v.confidence),
-                                offset: v.ftyp_offset,
-                                fragments: u32::try_from(v.segments.len()).unwrap_or(u32::MAX),
-                                cluster_size: v.cluster_size,
-                                verified_samples: v.verified_samples,
-                                total_samples: v.total_samples,
-                                complete: v.complete,
-                            })
-                            .collect();
-                        p.state = if scan.cancelled {
+                        p.clips = clips.iter().map(|(id, c)| c.to_wire(id.clone())).collect();
+                        p.state = if cancelled {
                             JobState::Cancelled
                         } else {
                             p.bytes_done = total;
@@ -779,23 +914,23 @@ impl Backend {
         dest_path: &str,
     ) -> BridgeResult<ExportedClipInfo> {
         let dest = absolute(dest_path)?;
-        let (source_path, target, video) = {
+        let (source_path, target, clip) = {
             let results = lock(&self.inner.video_results);
             let (_, job) = results.iter().find(|(id, _)| id == job_id).ok_or_else(|| {
                 BridgeError::NotFound("Those reassembly results are no longer available.".into())
             })?;
-            let (_, v) = job
+            let (_, c) = job
                 .clips
                 .iter()
                 .find(|(id, _)| id == clip_id)
                 .ok_or_else(|| BridgeError::NotFound("That clip isn't in the results.".into()))?;
-            (job.source_path.clone(), job.target, v.clone())
+            (job.source_path.clone(), job.target, c.clone())
         };
         let file = if dest.is_dir() {
             unique_name(
                 &dest,
-                &format!("{clip_id}-{:x}", video.ftyp_offset),
-                video.extension(),
+                &format!("{clip_id}-{:x}", clip.offset()),
+                clip.extension(),
             )
         } else {
             if dest.exists() {
@@ -824,11 +959,15 @@ impl Backend {
                     .create_new(true)
                     .open(&part)?,
             );
-            let n = camera_video::export_reassembled(
-                &DevReader(t.device.as_ref(), Arc::clone(&gate)),
-                &video,
-                &mut out,
-            )?;
+            let reader = DevReader(t.device.as_ref(), Arc::clone(&gate));
+            let n = match &clip {
+                StoredClip::Mp4(video) => {
+                    camera_video::export_reassembled(&reader, video, &mut out)?
+                }
+                StoredClip::Mpeg(mpeg) => {
+                    mpeg_video::export_mpeg_clip(&reader, mpeg, &mut out, None)?
+                }
+            };
             use std::io::Write;
             out.flush()?;
             out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
@@ -846,7 +985,7 @@ impl Backend {
             clip_id: clip_id.to_string(),
             path: file.to_string_lossy().into_owned(),
             bytes_written: written,
-            complete: video.complete,
+            complete: clip.complete(),
         })
     }
 

@@ -37,7 +37,7 @@ use bib_engine::{
     RecentSessions, RecoveryContext, RecoveryTarget, ScanConfig, ScanSession as EngineSession,
     ScanStatus, Scanner, SessionEntry, Source, SourceInfo, TargetChoice, UnlockCredentials,
 };
-use bib_fs::{EntryKind, FilesystemKind as EngineFs, HistoryKind, HistoryPoint as EngineHistory};
+use bib_fs::{EntryKind, FilesystemKind as EngineFs, HistoryPoint as EngineHistory};
 use bib_io::{
     read_smart_health, BlockDevice, DeviceDescriptor, DiskImager, ImagingOptions, SliceBlockDevice,
     SmartHealth,
@@ -786,5 +786,498 @@ mod tests {
             waited < Duration::from_millis(500),
             "thumb should wake promptly when high read finishes, waited {waited:?}"
         );
+    }
+
+    #[test]
+    fn optical_imaging_profile_applies_preset_and_explicit_overrides() {
+        let req = ImagingRequest {
+            device_id: "sr0".into(),
+            partition_id: None,
+            destination: "/tmp/out.iso".into(),
+            format: ImageFormat::Raw,
+            skip_bad_sectors: false,
+            read_retries: 0,
+            mapfile_path: None,
+            max_retries: None,
+            skip_size: None,
+            reverse: None,
+            optical_profile: Some(true),
+        };
+        let opts = resolve_imaging_options(
+            &req,
+            false,
+            Path::new("/tmp/out.iso.map"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(opts.chunk_size, 64 << 10);
+        assert_eq!(opts.sector_size, 2048);
+        assert_eq!(opts.skip_size, 1 << 20);
+        assert_eq!(opts.max_retries, 2);
+        assert!(opts.retry_bad_sectors);
+
+        // Auto-enabled when source is optical and optical_profile is None, with explicit overrides.
+        let req_auto = ImagingRequest {
+            optical_profile: None,
+            max_retries: Some(4),
+            skip_size: Some(256 << 10),
+            reverse: Some(true),
+            ..req.clone()
+        };
+        let opts_auto = resolve_imaging_options(
+            &req_auto,
+            true,
+            Path::new("/tmp/out.iso.map"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(opts_auto.chunk_size, 64 << 10);
+        assert_eq!(opts_auto.sector_size, 2048);
+        assert_eq!(opts_auto.max_retries, 4);
+        assert_eq!(opts_auto.skip_size, 256 << 10);
+        assert!(opts_auto.reverse);
+
+        // Explicit skip_bad_sectors overrides retries to 0.
+        let req_skip = ImagingRequest {
+            skip_bad_sectors: true,
+            ..req
+        };
+        let opts_skip = resolve_imaging_options(
+            &req_skip,
+            true,
+            Path::new("/tmp/out.iso.map"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(!opts_skip.retry_bad_sectors);
+        assert_eq!(opts_skip.max_retries, 0);
+    }
+
+    fn iso_both32(v: u32) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0..4].copy_from_slice(&v.to_le_bytes());
+        b[4..8].copy_from_slice(&v.to_be_bytes());
+        b
+    }
+
+    fn iso_both16(v: u16) -> [u8; 4] {
+        let mut b = [0u8; 4];
+        b[0..2].copy_from_slice(&v.to_le_bytes());
+        b[2..4].copy_from_slice(&v.to_be_bytes());
+        b
+    }
+
+    fn iso_dir_rec(lba: u32, size: u32, flags: u8, name: &[u8]) -> Vec<u8> {
+        let len = (33 + name.len()).div_ceil(2) * 2;
+        let mut r = vec![0u8; len];
+        r[0] = len as u8;
+        r[2..10].copy_from_slice(&iso_both32(lba));
+        r[10..18].copy_from_slice(&iso_both32(size));
+        r[18..25].copy_from_slice(&[124, 6, 15, 12, 0, 0, 0]);
+        r[25] = flags;
+        r[28..32].copy_from_slice(&iso_both16(1));
+        r[32] = name.len() as u8;
+        r[33..33 + name.len()].copy_from_slice(name);
+        r
+    }
+
+    fn build_multisession_iso_bytes(s2_start: u32) -> Vec<u8> {
+        const SS: usize = 2048;
+        let total = (s2_start + 64) as usize;
+        let mut img = vec![0u8; total * SS];
+        let write_dir = |img: &mut [u8], lba: u32, recs: &[Vec<u8>]| {
+            let mut pos = lba as usize * SS;
+            for r in recs {
+                img[pos..pos + r.len()].copy_from_slice(r);
+                pos += r.len();
+            }
+        };
+        let write_pvd = |img: &mut [u8], lba: u32, vol_spaces: u32, root: &[u8], label: &str| {
+            let s = &mut img[lba as usize * SS..(lba as usize + 1) * SS];
+            s[0] = 1;
+            s[1..6].copy_from_slice(b"CD001");
+            s[6] = 1;
+            s[40..72].fill(b' ');
+            let lb = label.as_bytes();
+            s[40..40 + lb.len().min(32)].copy_from_slice(&lb[..lb.len().min(32)]);
+            s[80..88].copy_from_slice(&iso_both32(vol_spaces));
+            s[120..124].copy_from_slice(&iso_both16(1));
+            s[124..128].copy_from_slice(&iso_both16(1));
+            s[128..132].copy_from_slice(&iso_both16(SS as u16));
+            s[156..156 + root.len()].copy_from_slice(root);
+            let term = &mut img[(lba as usize + 1) * SS..(lba as usize + 2) * SS];
+            term[0] = 255;
+            term[1..6].copy_from_slice(b"CD001");
+            term[6] = 1;
+        };
+
+        let old_data = b"only in session 1";
+        let shared_data = b"shared across sessions";
+        img[39 * SS..39 * SS + old_data.len()].copy_from_slice(old_data);
+        img[40 * SS..40 * SS + shared_data.len()].copy_from_slice(shared_data);
+        let s1_root = iso_dir_rec(20, SS as u32, 2, &[0]);
+        write_dir(
+            &mut img,
+            20,
+            &[
+                s1_root.clone(),
+                iso_dir_rec(20, SS as u32, 2, &[1]),
+                iso_dir_rec(39, old_data.len() as u32, 0, b"OLD.TXT;1"),
+                iso_dir_rec(40, shared_data.len() as u32, 0, b"SHARED.TXT;1"),
+            ],
+        );
+        write_pvd(&mut img, 16, 64, &s1_root, "SESSION1");
+
+        let new_data = b"added in session 2";
+        let new_lba = s2_start + 30;
+        let s2_root_lba = s2_start + 20;
+        img[new_lba as usize * SS..new_lba as usize * SS + new_data.len()]
+            .copy_from_slice(new_data);
+        let s2_root = iso_dir_rec(s2_root_lba, SS as u32, 2, &[0]);
+        write_dir(
+            &mut img,
+            s2_root_lba,
+            &[
+                s2_root.clone(),
+                iso_dir_rec(s2_root_lba, SS as u32, 2, &[1]),
+                iso_dir_rec(40, shared_data.len() as u32, 0, b"SHARED.TXT;1"),
+                iso_dir_rec(new_lba, new_data.len() as u32, 0, b"NEW.TXT;1"),
+            ],
+        );
+        write_pvd(&mut img, s2_start + 16, total as u32, &s2_root, "SESSION2");
+        img
+    }
+
+    #[test]
+    fn set_checkpoint_switches_to_optical_iso_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s2_start = 75u32;
+        let iso = build_multisession_iso_bytes(s2_start);
+        let bin_path = tmp.path().join("multisession.bin");
+        let cue_path = tmp.path().join("multisession.cue");
+        std::fs::write(&bin_path, &iso).unwrap();
+        std::fs::write(
+            &cue_path,
+            "FILE \"multisession.bin\" BINARY\n\
+             REM SESSION 1\n\
+             TRACK 01 MODE1/2048\n\
+             INDEX 01 00:00:00\n\
+             REM SESSION 2\n\
+             TRACK 02 MODE1/2048\n\
+             INDEX 01 00:01:00\n",
+        )
+        .unwrap();
+
+        let backend = Backend::new(tmp.path().join("work"), Arc::new(NullSink))
+            .with_job_delay(Duration::ZERO);
+        let dev = backend.open_disk_image(cue_path.to_str().unwrap()).unwrap();
+        assert_eq!(dev.media, MediaKind::Image);
+        let summary = dev.optical_summary.as_ref().expect("optical summary");
+        assert_eq!(summary.sessions, 2);
+        assert_eq!(summary.data_tracks, 2);
+        assert_eq!(summary.audio_tracks, 0);
+        assert_eq!(summary.format.as_deref(), Some("CUE/BIN"));
+        assert_eq!(dev.partitions[0].fs, FilesystemKind::Iso9660);
+
+        let started = backend
+            .start_scan(StartScanRequest {
+                device_id: dev.id.clone(),
+                partition_id: Some(dev.partitions[0].id.clone()),
+                mode: ScanMode::Quick,
+            })
+            .unwrap();
+        let done = backend
+            .wait_for_scan(&started.id, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(done.state, ScanState::Done);
+        let s1_cp = done
+            .checkpoints
+            .iter()
+            .find(|c| c.history_id.as_deref() == Some("iso-session:0"))
+            .expect("iso-session:0 checkpoint");
+        assert_eq!(s1_cp.kind, CheckpointKind::Session);
+        assert_eq!(s1_cp.name.as_deref(), Some("Session 1"));
+
+        let live_entries = backend.get_entries(&done.id).unwrap();
+        assert!(live_entries.iter().any(|e| e.name == "NEW.TXT"));
+        assert!(!live_entries.iter().any(|e| e.name == "OLD.TXT"));
+
+        // Switch to Session 1 and verify both in-memory entries and paged SQLite viewport.
+        let switched = backend.set_checkpoint(&done.id, Some(s1_cp.xid)).unwrap();
+        assert_eq!(switched.active_checkpoint, Some(s1_cp.xid));
+        let s1_entries = backend.get_entries(&done.id).unwrap();
+        let old = s1_entries
+            .iter()
+            .find(|e| e.name == "OLD.TXT")
+            .expect("OLD.TXT in Session 1");
+        assert!(matches!(
+            old.source,
+            EntrySource::Checkpoint { xid } if xid == s1_cp.xid
+        ));
+        let data = backend
+            .read_entry(&done.id, &old.id, 0, old.size as usize)
+            .unwrap();
+        assert_eq!(data, b"only in session 1");
+
+        let vp = backend
+            .query_viewport(
+                &done.id,
+                ViewportRequest::new(ViewportScope::All, ViewportSort::Name),
+            )
+            .unwrap();
+        assert!(vp.entries.iter().any(|e| e.name == "OLD.TXT"));
+
+        // Switch back to latest session.
+        let back = backend.set_checkpoint(&done.id, None).unwrap();
+        assert_eq!(back.active_checkpoint, None);
+        assert!(backend
+            .get_entries(&done.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "NEW.TXT"));
+
+        backend.close_session(&done.id).unwrap();
+    }
+
+    #[test]
+    fn audio_cd_wav_tracks_preview_and_stream_via_preview_protocol() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 2 audio tracks of 10 CD-DA sectors (2352 bytes/sector) each.
+        let mut pcm = vec![0u8; 20 * 2352];
+        for (i, b) in pcm.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let bin_path = tmp.path().join("album.bin");
+        let cue_path = tmp.path().join("album.cue");
+        std::fs::write(&bin_path, &pcm).unwrap();
+        std::fs::write(
+            &cue_path,
+            "TITLE \"Demo Album\"\n\
+             FILE \"album.bin\" BINARY\n\
+               TRACK 01 AUDIO\n\
+                 TITLE \"Intro\"\n\
+                 INDEX 01 00:00:00\n\
+               TRACK 02 AUDIO\n\
+                 TITLE \"Outro\"\n\
+                 INDEX 01 00:00:10\n",
+        )
+        .unwrap();
+
+        let backend = Backend::new(tmp.path().join("work"), Arc::new(NullSink))
+            .with_job_delay(Duration::ZERO);
+        let dev = backend.open_disk_image(cue_path.to_str().unwrap()).unwrap();
+        assert_eq!(dev.media, MediaKind::Image);
+        let summary = dev.optical_summary.as_ref().expect("optical summary");
+        assert_eq!(summary.audio_tracks, 2);
+        assert_eq!(summary.data_tracks, 0);
+        assert_eq!(dev.partitions[0].fs, FilesystemKind::AudioCd);
+
+        let started = backend
+            .start_scan(StartScanRequest {
+                device_id: dev.id.clone(),
+                partition_id: Some(dev.partitions[0].id.clone()),
+                mode: ScanMode::Quick,
+            })
+            .unwrap();
+        let done = backend
+            .wait_for_scan(&started.id, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(done.state, ScanState::Done);
+        assert_eq!(done.fs, FilesystemKind::AudioCd);
+
+        let entries = backend.get_entries(&done.id).unwrap();
+        let wav = entries
+            .iter()
+            .find(|e| e.name.ends_with(".wav"))
+            .expect("synthesized .wav track");
+        assert_eq!(wav.preview, PreviewKind::Audio);
+        assert_eq!(wav.size, 44 + 10 * 2352);
+
+        let preview = backend.get_preview(&done.id, &wav.id).unwrap();
+        match preview {
+            PreviewPayload::Audio {
+                url,
+                duration_sec,
+                codec,
+                ..
+            } => {
+                assert!(url.is_some());
+                assert!(duration_sec > 0.0);
+                assert_eq!(codec, "PCM");
+            }
+            other => panic!("expected Audio preview, got {other:?}"),
+        }
+
+        // Stream via bib-preview:// protocol (full and ranged).
+        let resp = crate::preview::serve(
+            &backend,
+            crate::preview::PreviewRequest {
+                method: "GET",
+                path: &format!("/file/{}/{}", done.id, wav.id),
+                query: None,
+                range: Some("bytes=0-63"),
+                origin: Some("tauri://localhost"),
+            },
+        );
+        assert_eq!(resp.status, 206);
+        assert_eq!(resp.header("Content-Type"), Some("audio/wav"));
+        assert!(resp.body.starts_with(b"RIFF"));
+        assert_eq!(&resp.body[8..12], b"WAVE");
+        assert_eq!(&resp.body[44..64], &pcm[0..20]);
+
+        backend.close_session(&done.id).unwrap();
+    }
+
+    fn synthetic_vro_mpeg2_pack(
+        scr_base: u64,
+        with_seq: bool,
+        is_rdi: bool,
+        is_ac3: bool,
+    ) -> Vec<u8> {
+        let s = scr_base & ((1u64 << 33) - 1);
+        let b4 = 0x40 | (((s >> 30) as u8 & 0x07) << 3) | 0x04 | (((s >> 28) as u8) & 0x03);
+        let b5 = ((s >> 20) & 0xFF) as u8;
+        let b6 = (((s >> 15) as u8 & 0x1F) << 3) | 0x04 | (((s >> 13) as u8) & 0x03);
+        let b7 = ((s >> 5) & 0xFF) as u8;
+        let b8 = (((s as u8) & 0x1F) << 3) | 0x04;
+        let b9 = 0x01;
+        let mux = 25_200u32;
+        let b10 = ((mux >> 14) & 0xFF) as u8;
+        let b11 = ((mux >> 6) & 0xFF) as u8;
+        let b12 = (((mux & 0x3F) as u8) << 2) | 0x03;
+        let b13 = 0xF8;
+        let mut pack = vec![
+            0x00, 0x00, 0x01, 0xBA, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13,
+        ];
+        if is_rdi {
+            // System header (24 bytes) + RDI private_stream_2 (0xBF, substream 0x50)
+            pack.extend_from_slice(&[0x00, 0x00, 0x01, 0xBB, 0x00, 0x12]);
+            pack.resize(14 + 24, 0x00);
+            pack.extend_from_slice(&[0x00, 0x00, 0x01, 0xBF, 0x07, 0xD4, 0x50]);
+            pack.resize(2048, 0x00);
+            return pack;
+        }
+        let pes_total = 2048 - 14;
+        let pes_len = (pes_total - 6) as u16;
+        let stream_id = if is_ac3 { 0xBD } else { 0xE0 };
+        pack.extend_from_slice(&[0x00, 0x00, 0x01, stream_id]);
+        pack.extend_from_slice(&pes_len.to_be_bytes());
+        pack.extend_from_slice(&[0x80, 0x00, 0x00]); // MPEG-2 PES, no scrambling, no PTS
+        if is_ac3 {
+            // DVD AC-3 private_stream_1 substream header (0x80) + syncword 0B 77
+            pack.extend_from_slice(&[0x80, 0x01, 0x00, 0x01, 0x0B, 0x77]);
+        } else if with_seq {
+            // MPEG-2 sequence header: 720x480 @ 29.97fps (code 4) + sequence extension
+            let (w, h): (u16, u16) = (720, 480);
+            pack.extend_from_slice(&[
+                0x00,
+                0x00,
+                0x01,
+                0xB3,
+                ((w >> 4) & 0xFF) as u8,
+                (((w & 0x0F) << 4) | ((h >> 8) & 0x0F)) as u8,
+                (h & 0xFF) as u8,
+                (2 << 4) | 4,
+                0x09,
+                0xC4,
+                0x20,
+                0x00,
+                0x00,
+                0x00,
+                0x01,
+                0xB5,
+                0x14,
+                0x82,
+                0x00,
+                0x01,
+                0x00,
+                0x00,
+            ]);
+        } else {
+            pack.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x00, 0x0F]);
+        }
+        pack.resize(2048, 0xAA);
+        pack
+    }
+
+    #[test]
+    fn video_reassembly_finds_and_exports_synthetic_vro_mpeg2_clip() {
+        struct VideoSink(Mutex<Vec<VideoRebuildProgress>>);
+        impl EventSink for VideoSink {
+            fn scan_event(&self, _: &str, _: &ScanEvent) {}
+            fn recovery_progress(&self, _: &RecoveryProgress) {}
+            fn imaging_progress(&self, _: &ImagingProgress) {}
+            fn video_rebuild_progress(&self, p: &VideoRebuildProgress) {
+                self.0.lock().unwrap().push(p.clone());
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        // Build a synthetic mini-DVD image containing a 12-pack DVD-VR MPEG-2 + AC-3 clip at LBA 4.
+        let mut img = vec![0u8; 4 * 2048];
+        let clip_start = img.len();
+        img.extend_from_slice(&synthetic_vro_mpeg2_pack(0, false, true, false));
+        img.extend_from_slice(&synthetic_vro_mpeg2_pack(3000, true, false, false));
+        img.extend_from_slice(&synthetic_vro_mpeg2_pack(6000, false, false, true));
+        for i in 3u64..12 {
+            img.extend_from_slice(&synthetic_vro_mpeg2_pack(i * 3000, false, false, false));
+        }
+        let clip_bytes = img[clip_start..].to_vec();
+        img.extend(vec![0u8; 4 * 2048]);
+
+        let vro_path = src_dir.join("camcorder.iso");
+        std::fs::write(&vro_path, &img).unwrap();
+
+        let sink = Arc::new(VideoSink(Mutex::new(Vec::new())));
+        let backend =
+            Backend::new(tmp.path().join("work"), sink.clone()).with_job_delay(Duration::ZERO);
+        let dev = backend.open_disk_image(vro_path.to_str().unwrap()).unwrap();
+        let job_id = backend
+            .start_video_reassembly(VideoReassemblyRequest {
+                session_id: None,
+                device_id: Some(dev.id),
+                partition_id: None,
+                cluster_size: None,
+            })
+            .unwrap();
+
+        let start = Instant::now();
+        let done = loop {
+            if let Some(p) = sink
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|p| p.job_id == job_id && p.state != JobState::Running)
+                .cloned()
+            {
+                break p;
+            }
+            assert!(start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(done.state, JobState::Done, "{:?}", done.error);
+        assert_eq!(done.clips.len(), 1);
+        let clip = &done.clips[0];
+        assert_eq!(clip.extension, "mpg");
+        assert_eq!(clip.brand, "DVD-VR");
+        assert_eq!(clip.codec.as_deref(), Some("mpeg2"));
+        assert_eq!(clip.audio_codec.as_deref(), Some("ac3"));
+        assert_eq!(clip.width, Some(720));
+        assert_eq!(clip.height, Some(480));
+        assert_eq!(clip.offset, clip_start as u64);
+        assert_eq!(clip.size, clip_bytes.len() as u64);
+        assert!(clip.complete);
+        assert!(!clip.css_encrypted);
+
+        let exported = backend
+            .export_reassembled_video(&job_id, &clip.id, out_dir.to_str().unwrap())
+            .unwrap();
+        assert_eq!(exported.bytes_written, clip_bytes.len() as u64);
+        assert!(exported.complete);
+        assert!(exported.path.ends_with(".mpg"), "{}", exported.path);
+        assert_eq!(std::fs::read(&exported.path).unwrap(), clip_bytes);
     }
 }

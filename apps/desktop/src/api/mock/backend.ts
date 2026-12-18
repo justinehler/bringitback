@@ -53,7 +53,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const GB = 1e9;
 
 const RATE: Record<string, number> = { usb: 940e6, sd: 88e6, nvme: 2_800e6, image: 1_400e6, sata: 520e6, thunderbolt: 2_400e6 };
-const rateFor = (d: DeviceInfo) => (d.media === "hdd" ? 182e6 : (RATE[d.bus] ?? 300e6));
+const rateFor = (d: DeviceInfo) => (d.media === "optical" ? 11e6 : d.media === "hdd" ? 182e6 : (RATE[d.bus] ?? 300e6));
 
 const PHASE_ORDER: ScanPhase["key"][] = ["mount", "metadata", "deleted", "checkpoints", "orphans", "carving", "finalizing"];
 
@@ -62,7 +62,18 @@ function phaseLabel(key: ScanPhase["key"], fs: string): string {
     case "mount":
       return fs === "apfs" ? "Reading container superblock" : "Reading volume header";
     case "metadata":
-      return { apfs: "Walking the file-system tree", ntfs: "Reading the $MFT", exfat: "Reading directory entries", ext4: "Reading inode tables", btrfs: "Walking subvolume trees" }[fs] ?? "Reading file-system metadata";
+      return (
+        {
+          apfs: "Walking the file-system tree",
+          ntfs: "Reading the $MFT",
+          exfat: "Reading directory entries",
+          ext4: "Reading inode tables",
+          btrfs: "Walking subvolume trees",
+          udf: "Reading UDF descriptors",
+          iso9660: "Reading ISO 9660 directory records",
+          audiocd: "Reading CD-DA table of contents",
+        }[fs] ?? "Reading file-system metadata"
+      );
     case "deleted":
       return "Searching for deleted files";
     case "checkpoints":
@@ -155,6 +166,8 @@ const DATASET_FOR_FS: Partial<Record<FilesystemKind, string>> = {
   exfat: "sd-card",
   fat32: "sd-card",
   apfs: "img-data",
+  udf: "opt-udf",
+  iso9660: "opt-udf",
 };
 
 const SAMPLE_RULES = `# Teach the carver a format it doesn't know.
@@ -1107,7 +1120,7 @@ export function createMockBridge(): BibBridge {
         p.throughput = rateFor(device) * between(Math.random, 0.85, 1.03);
         p.readRateBps = Math.round(p.throughput);
         p.bytesDone = Math.min(size, p.bytesDone + size / 60);
-        if (device.media === "hdd" && Math.random() < 0.08) {
+        if ((device.media === "hdd" || device.media === "optical") && Math.random() < 0.08) {
           const n = intBetween(Math.random, 1, 8);
           p.badSectors += n;
           p.badAreas += 1;
@@ -1470,14 +1483,57 @@ export function createMockBridge(): BibBridge {
     /* ------------------------------ video reassembly ----------------------------- */
 
     async startVideoReassembly(req) {
-      const total = req.sessionId ? rec(req.sessionId).rangeSize : (devices.find((d) => d.id === req.deviceId)?.size ?? 0);
+      const sessionRec = req.sessionId ? rec(req.sessionId) : null;
+      const dev = sessionRec ? sessionRec.device : devices.find((d) => d.id === req.deviceId);
+      const total = sessionRec ? sessionRec.rangeSize : (dev?.size ?? 0);
       if (!total) throw new BridgeError("notFound", "Choose a scan, drive or partition.");
       const jobId = startJob("videoRebuild", "videorebuild");
-      const clips: ReassembledClip[] = [
-        { id: "clip-1", extension: "mp4", size: 412_331_008, brand: "mp41", codec: "avc1", width: 3840, height: 2160, durationSec: 96.4, confidence: "high", offset: 1_073_741_824, fragments: 214, clusterSize: 131072, verifiedSamples: 5784, totalSamples: 5784, complete: true },
-        { id: "clip-2", extension: "mp4", size: 187_904_000, brand: "mp41", codec: "hvc1", width: 2704, height: 1520, durationSec: 61.2, confidence: "medium", offset: 2_281_701_376, fragments: 97, clusterSize: 131072, verifiedSamples: 3601, totalSamples: 3672, complete: false },
-        { id: "clip-3", extension: "mov", size: 58_720_256, brand: "qt  ", codec: "avc1", width: 1920, height: 1080, durationSec: 22.5, confidence: "medium", offset: 3_221_225_472, fragments: 12, clusterSize: 32768, verifiedSamples: 675, totalSamples: 675, complete: true },
-      ];
+      const isOptical = dev?.media === "optical" || sessionRec?.ds.fs === "udf" || sessionRec?.ds.fs === "iso9660";
+      const clips: ReassembledClip[] = isOptical
+        ? [
+            {
+              id: "clip-vro-1",
+              extension: "mpg",
+              size: 620_756_992,
+              brand: "DVD-VR",
+              codec: "mpeg2",
+              audioCodec: "ac3",
+              width: 720,
+              height: 480,
+              durationSec: 685,
+              confidence: "high",
+              offset: 48_234_496,
+              fragments: 18,
+              clusterSize: 2048,
+              verifiedSamples: 20520,
+              totalSamples: 20520,
+              complete: true,
+            },
+            {
+              id: "clip-vob-2",
+              extension: "vob",
+              size: 214_958_080,
+              brand: "DVD-Video",
+              codec: "mpeg2",
+              audioCodec: "mp2",
+              cssEncrypted: true,
+              width: 720,
+              height: 480,
+              durationSec: 242,
+              confidence: "medium",
+              offset: 812_646_400,
+              fragments: 4,
+              clusterSize: 2048,
+              verifiedSamples: 6810,
+              totalSamples: 7260,
+              complete: false,
+            },
+          ]
+        : [
+            { id: "clip-1", extension: "mp4", size: 412_331_008, brand: "mp41", codec: "avc1", width: 3840, height: 2160, durationSec: 96.4, confidence: "high", offset: 1_073_741_824, fragments: 214, clusterSize: 131072, verifiedSamples: 5784, totalSamples: 5784, complete: true },
+            { id: "clip-2", extension: "mp4", size: 187_904_000, brand: "mp41", codec: "hvc1", width: 2704, height: 1520, durationSec: 61.2, confidence: "medium", offset: 2_281_701_376, fragments: 97, clusterSize: 131072, verifiedSamples: 3601, totalSamples: 3672, complete: false },
+            { id: "clip-3", extension: "mov", size: 58_720_256, brand: "qt  ", codec: "avc1", width: 1920, height: 1080, durationSec: 22.5, confidence: "medium", offset: 3_221_225_472, fragments: 12, clusterSize: 32768, verifiedSamples: 675, totalSamples: 675, complete: true },
+          ];
       const p: VideoRebuildProgress = { jobId, state: "running", bytesDone: 0, bytesTotal: total, clips: [] };
       runJob(
         jobId,

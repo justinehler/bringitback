@@ -196,7 +196,16 @@
     "openImageFile": "Ficheiro de imagem de disco…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx e mais",
     "openSparseBundle": "Pasta sparse bundle…",
-    "openSparseBundleDesc": "Pasta .sparsebundle da Apple (ex.: Time Machine)"
+    "openSparseBundleDesc": "Pasta .sparsebundle da Apple (ex.: Time Machine)",
+    "mediaOptical": "Ótico",
+    "opticalSessions_one": "{{count}} sessão",
+    "opticalSessions_other": "{{count}} sessões",
+    "opticalDataTracks_one": "{{count}} faixa de dados",
+    "opticalDataTracks_other": "{{count}} faixas de dados",
+    "opticalAudioTracks_one": "{{count}} faixa de áudio",
+    "opticalAudioTracks_other": "{{count}} faixas de áudio",
+    "opticalTracks_one": "{{count}} faixa",
+    "opticalTracks_other": "{{count}} faixas"
   },
   "sidebar": {
     "files": "Ficheiros",
@@ -346,7 +355,10 @@
     "latest": "Mais recente",
     "mergedView": "Vista combinada",
     "snapshot": "Instantâneo",
-    "recoverableCount": "{{count}} recuperáveis"
+    "recoverableCount": "{{count}} recuperáveis",
+    "sessionsAndTrees": "Sessões e árvores",
+    "session": "Sessão",
+    "alternateTree": "Árvore alternativa"
   },
   "detail": {
     "fileDetailsAria": "Detalhes do ficheiro",
@@ -779,7 +791,10 @@
     "errorFallback": "A unidade deixou de responder ou não foi possível escrever no destino.",
     "errorMapSaved": "O progresso até agora está guardado no ficheiro de mapa, pelo que pode retomar mais tarde.",
     "stoppedWithMap": "Parada. O progresso está guardado no ficheiro de mapa: inicie novamente com a mesma imagem e ficheiro de mapa para continuar de onde ficou.",
-    "stoppedNoMap": "Parada. A imagem parcial está incompleta; elimine-a ou comece novamente."
+    "stoppedNoMap": "Parada. A imagem parcial está incompleta; elimine-a ou comece novamente.",
+    "isoImageDesc": "Imagem ISO (.iso), cópia padrão em setores de 2048 bytes legível pelo BringItBack e ferramentas de disco.",
+    "opticalProfileTitle": "Predefinições de recuperação de disco ótico aplicadas",
+    "opticalProfileBody": "Utiliza setores de 2048 bytes, salto de 1 MiB para riscos radiais e 2 passagens de nova tentativa guardadas como imagem .iso. Riscos profundos podem fazer a unidade tentar novamente durante vários segundos por setor."
   },
   "partitions": {
     "title": "Encontrar partições perdidas",
@@ -963,7 +978,9 @@
     "low": "Baixa",
     "percentFrames": "{{percent}}% dos fotogramas",
     "savedClipToast": "{{name}} guardado ({{size}})",
-    "savedPartialClipToast": "{{name}} guardado — faltavam algumas partes"
+    "savedPartialClipToast": "{{name}} guardado — faltavam algumas partes",
+    "cssEncrypted": "Encriptado com CSS",
+    "cssEncryptedTooltip": "Foi detetada proteção anticópia comercial de DVD (CSS). O BringItBack não contorna encriptação."
   },
   "actions": {
     "openedImageToast": "{{name}} aberto só de leitura",

@@ -196,7 +196,16 @@
     "openImageFile": "Schijfimagebestand…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx en meer",
     "openSparseBundle": "Sparsebundle-map…",
-    "openSparseBundleDesc": "Apple .sparsebundle-map (bijv. Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle-map (bijv. Time Machine)",
+    "mediaOptical": "Optisch",
+    "opticalSessions_one": "{{count}} sessie",
+    "opticalSessions_other": "{{count}} sessies",
+    "opticalDataTracks_one": "{{count}} datatrack",
+    "opticalDataTracks_other": "{{count}} datatracks",
+    "opticalAudioTracks_one": "{{count}} audiotrack",
+    "opticalAudioTracks_other": "{{count}} audiotracks",
+    "opticalTracks_one": "{{count}} track",
+    "opticalTracks_other": "{{count}} tracks"
   },
   "sidebar": {
     "files": "Bestanden",
@@ -346,7 +355,10 @@
     "latest": "Nieuwste",
     "mergedView": "Samengevoegde weergave",
     "snapshot": "Momentopname",
-    "recoverableCount": "{{count}} herstelbaar"
+    "recoverableCount": "{{count}} herstelbaar",
+    "sessionsAndTrees": "Sessies en structuren",
+    "session": "Sessie",
+    "alternateTree": "Alternatieve structuur"
   },
   "detail": {
     "fileDetailsAria": "Bestandsdetails",
@@ -779,7 +791,10 @@
     "errorFallback": "De schijf reageerde niet meer of er kon niet naar de bestemming worden geschreven.",
     "errorMapSaved": "De voortgang tot nu toe is opgeslagen in het kaartbestand, zodat je later kunt hervatten.",
     "stoppedWithMap": "Gestopt. Voortgang is opgeslagen in het kaartbestand: start opnieuw met dezelfde kopie en hetzelfde kaartbestand om verder te gaan waar je gebleven was.",
-    "stoppedNoMap": "Gestopt. De gedeeltelijke kopie is onvolledig; verwijder deze of begin opnieuw."
+    "stoppedNoMap": "Gestopt. De gedeeltelijke kopie is onvolledig; verwijder deze of begin opnieuw.",
+    "isoImageDesc": "ISO-image (.iso), standaard kopie met 2048-byte sectoren, leesbaar door BringItBack en schijfhulpmiddelen.",
+    "opticalProfileTitle": "Standaardinstellingen voor optische schijf toegepast",
+    "opticalProfileBody": "Gebruikt 2048-byte sectoren, 1 MiB overslaan bij radiale krassen en 2 herhaalpogingen opgeslagen als .iso-image. Diepe krassen kunnen ertoe leiden dat het station meerdere seconden per sector opnieuw probeert."
   },
   "partitions": {
     "title": "Verloren partities zoeken",
@@ -963,7 +978,9 @@
     "low": "Laag",
     "percentFrames": "{{percent}}% van de frames",
     "savedClipToast": "{{name}} opgeslagen ({{size}})",
-    "savedPartialClipToast": "{{name}} opgeslagen — sommige delen ontbraken"
+    "savedPartialClipToast": "{{name}} opgeslagen — sommige delen ontbraken",
+    "cssEncrypted": "CSS-versleuteld",
+    "cssEncryptedTooltip": "Commerciële dvd-kopieerbeveiliging (CSS) gedetecteerd. BringItBack omzeilt geen versleuteling."
   },
   "actions": {
     "openedImageToast": "{{name}} alleen-lezen geopend",

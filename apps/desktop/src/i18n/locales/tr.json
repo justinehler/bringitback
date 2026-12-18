@@ -196,7 +196,16 @@
     "openImageFile": "Disk görüntüsü dosyası…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx ve daha fazlası",
     "openSparseBundle": "Sparse bundle klasörü…",
-    "openSparseBundleDesc": "Apple .sparsebundle klasörü (örn. Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle klasörü (örn. Time Machine)",
+    "mediaOptical": "Optik",
+    "opticalSessions_one": "{{count}} oturum",
+    "opticalSessions_other": "{{count}} oturum",
+    "opticalDataTracks_one": "{{count}} veri izi",
+    "opticalDataTracks_other": "{{count}} veri izi",
+    "opticalAudioTracks_one": "{{count}} ses izi",
+    "opticalAudioTracks_other": "{{count}} ses izi",
+    "opticalTracks_one": "{{count}} parça",
+    "opticalTracks_other": "{{count}} parça"
   },
   "sidebar": {
     "files": "Dosyalar",
@@ -346,7 +355,10 @@
     "latest": "En son",
     "mergedView": "Birleştirilmiş görünüm",
     "snapshot": "Anlık görüntü",
-    "recoverableCount": "{{count}} kurtarılabilir"
+    "recoverableCount": "{{count}} kurtarılabilir",
+    "sessionsAndTrees": "Oturumlar ve ağaçlar",
+    "session": "Oturum",
+    "alternateTree": "Alternatif ağaç"
   },
   "detail": {
     "fileDetailsAria": "Dosya ayrıntıları",
@@ -779,7 +791,10 @@
     "errorFallback": "Sürücü yanıt vermeyi durdurdu veya hedefe yazılamadı.",
     "errorMapSaved": "Şimdiye kadarki ilerleme harita dosyasına kaydedildi; daha sonra devam edebilirsiniz.",
     "stoppedWithMap": "Durduruldu. İlerleme harita dosyasında kayıtlı: kaldığınız yerden devam etmek için aynı görüntü ve harita dosyasıyla yeniden başlatın.",
-    "stoppedNoMap": "Durduruldu. Kısmi görüntü eksik; silin veya baştan başlayın."
+    "stoppedNoMap": "Durduruldu. Kısmi görüntü eksik; silin veya baştan başlayın.",
+    "isoImageDesc": "ISO kalıbı (.iso), BringItBack ve disk araçları tarafından okunabilen standart 2048 baytlık sektör kopyası.",
+    "opticalProfileTitle": "Optik disk kurtarma varsayılanları uygulandı",
+    "opticalProfileBody": "2048 baytlık sektörler, radyal çizikler için 1 MiB atlama ve .iso kalıbı olarak kaydedilen 2 yeniden deneme geçişi kullanır. Derin çizikler sürücünün sektör başına birkaç saniye yeniden denemesine yol açabilir."
   },
   "partitions": {
     "title": "Kayıp bölümleri bul",
@@ -963,7 +978,9 @@
     "low": "Düşük",
     "percentFrames": "Karelerin %{{percent}}'i",
     "savedClipToast": "{{name}} ({{size}}) kaydedildi",
-    "savedPartialClipToast": "{{name}} kaydedildi — bazı parçalar eksikti"
+    "savedPartialClipToast": "{{name}} kaydedildi — bazı parçalar eksikti",
+    "cssEncrypted": "CSS şifreli",
+    "cssEncryptedTooltip": "Ticari DVD kopya koruması (CSS) algılandı. BringItBack şifrelemeyi atlamaz."
   },
   "actions": {
     "openedImageToast": "{{name}} salt okunur olarak açıldı",

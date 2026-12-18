@@ -63,7 +63,7 @@ pub(crate) fn list_from_sysfs(
     for name in names {
         // Loop devices are disk images (snap packages, mounted .img files): open the
         // image file directly instead.
-        if ["ram", "zram", "fd", "sr", "nbd", "loop"]
+        if ["ram", "zram", "fd", "nbd", "loop"]
             .iter()
             .any(|p| name.starts_with(p))
         {
@@ -77,22 +77,26 @@ pub(crate) fn list_from_sysfs(
         let info = lsblk.get(&name).cloned().unwrap_or_default();
         let real = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         let bus = bus_type(&name, &real, &dir, info.tran.as_deref());
-        let removable = read_u64(&dir.join("removable")) == Some(1)
+        let is_optical = name.starts_with("sr") || read_u64(&dir.join("device/type")) == Some(5);
+        let removable = is_optical
+            || read_u64(&dir.join("removable")) == Some(1)
             || matches!(bus, BusType::Usb | BusType::Sd);
         let rotational = read_u64(&dir.join("queue/rotational")) == Some(1);
         let discard = read_u64(&dir.join("queue/discard_max_bytes")).unwrap_or(0) > 0;
-        let is_ssd = !rotational && !matches!(bus, BusType::Virtual);
+        let is_ssd = !is_optical && !rotational && !matches!(bus, BusType::Virtual);
         let model = read_trimmed(&dir.join("device/model")).or(info.model.clone());
         let partitions = partitions(&dir, &name, dev_dir, mounts, lsblk);
         let dev_path = join_linux_dev(dev_dir, &name);
+        let sector_size = read_u64(&dir.join("queue/logical_block_size"))
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(if is_optical { 2048 } else { 512 });
         out.push(DeviceDescriptor {
             id: name.clone(),
             path: dev_path,
             name: model.unwrap_or_else(|| name.clone()),
             size_bytes: sectors.saturating_mul(512),
-            sector_size: read_u64(&dir.join("queue/logical_block_size"))
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(512),
+            sector_size,
             is_removable: removable,
             is_internal: !removable
                 && !matches!(
@@ -100,7 +104,8 @@ pub(crate) fn list_from_sysfs(
                     BusType::Usb | BusType::Thunderbolt | BusType::FireWire | BusType::Virtual
                 ),
             is_ssd,
-            trim_likely: is_ssd && discard,
+            is_optical,
+            trim_likely: !is_optical && is_ssd && discard,
             bus_type: bus,
             partitions,
         });
@@ -607,6 +612,40 @@ mod tests {
         assert!(backing_disks_with(&dev_block, &btrfs, 7, 1, &hosts).is_empty());
         let none = |_: &Path| None;
         assert!(backing_disks_with(&dev_block, &btrfs, 7, 0, &none).is_empty());
+    }
+
+    #[test]
+    fn sysfs_optical_drives_skip_empty_trays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sb = tmp.path().join("block");
+        // Loaded optical disc on sr0 without queue/logical_block_size (defaults to 2048).
+        let sr0 = sb.join("sr0");
+        write(&sr0.join("size"), "1433600\n");
+        write(&sr0.join("removable"), "1\n");
+        write(&sr0.join("queue/rotational"), "0\n");
+        write(&sr0.join("queue/discard_max_bytes"), "4096\n");
+        write(&sr0.join("device/type"), "5\n");
+        write(&sr0.join("device/model"), "HL-DT-ST DVDRAM  \n");
+        // Empty optical tray on sr1 (size == 0) must be skipped.
+        let sr1 = sb.join("sr1");
+        write(&sr1.join("size"), "0\n");
+        write(&sr1.join("removable"), "1\n");
+        write(&sr1.join("device/type"), "5\n");
+        write(&sr1.join("device/model"), "Empty DVD Drive\n");
+
+        let devs = list_from_sysfs(&sb, Path::new("/dev"), &HashMap::new(), &HashMap::new());
+        assert_eq!(devs.len(), 1);
+        let d = &devs[0];
+        assert_eq!(d.id, "sr0");
+        assert_eq!(d.path, "/dev/sr0");
+        assert_eq!(d.name, "HL-DT-ST DVDRAM");
+        assert_eq!(d.size_bytes, 1_433_600 * 512);
+        assert_eq!(d.sector_size, 2048);
+        assert!(d.is_optical);
+        assert!(d.is_removable);
+        assert!(!d.is_internal);
+        assert!(!d.is_ssd);
+        assert!(!d.trim_likely);
     }
 
     #[test]

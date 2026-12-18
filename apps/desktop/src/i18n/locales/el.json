@@ -196,7 +196,16 @@
     "openImageFile": "Αρχείο εικόνας δίσκου…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx και άλλα",
     "openSparseBundle": "Φάκελος sparse bundle…",
-    "openSparseBundleDesc": "Φάκελος Apple .sparsebundle (π.χ. Time Machine)"
+    "openSparseBundleDesc": "Φάκελος Apple .sparsebundle (π.χ. Time Machine)",
+    "mediaOptical": "Οπτικός",
+    "opticalSessions_one": "{{count}} συνεδρία",
+    "opticalSessions_other": "{{count}} συνεδρίες",
+    "opticalDataTracks_one": "{{count}} κομμάτι δεδομένων",
+    "opticalDataTracks_other": "{{count}} κομμάτια δεδομένων",
+    "opticalAudioTracks_one": "{{count}} κομμάτι ήχου",
+    "opticalAudioTracks_other": "{{count}} κομμάτια ήχου",
+    "opticalTracks_one": "{{count}} κομμάτι",
+    "opticalTracks_other": "{{count}} κομμάτια"
   },
   "sidebar": {
     "files": "Αρχεία",
@@ -346,7 +355,10 @@
     "latest": "Πιο πρόσφατο",
     "mergedView": "Συγχωνευμένη προβολή",
     "snapshot": "Στιγμιότυπο",
-    "recoverableCount": "{{count}} ανακτήσιμα"
+    "recoverableCount": "{{count}} ανακτήσιμα",
+    "sessionsAndTrees": "Συνεδρίες και δέντρα",
+    "session": "Συνεδρία",
+    "alternateTree": "Εναλλακτικό δέντρο"
   },
   "detail": {
     "fileDetailsAria": "Λεπτομέρειες αρχείου",
@@ -779,7 +791,10 @@
     "errorFallback": "Ο δίσκος σταμάτησε να αποκρίνεται ή δεν ήταν δυνατή η εγγραφή στον προορισμό.",
     "errorMapSaved": "Η πρόοδος μέχρι στιγμής αποθηκεύτηκε στο αρχείο χάρτη, ώστε να μπορείτε να συνεχίσετε αργότερα.",
     "stoppedWithMap": "Διακόπηκε. Η πρόοδος είναι αποθηκευμένη στο αρχείο χάρτη: ξεκινήστε ξανά με την ίδια εικόνα και το ίδιο αρχείο χάρτη για να συνεχίσετε.",
-    "stoppedNoMap": "Διακόπηκε. Η μερική εικόνα είναι ελλιπής· διαγράψτε την ή ξεκινήστε από την αρχή."
+    "stoppedNoMap": "Διακόπηκε. Η μερική εικόνα είναι ελλιπής· διαγράψτε την ή ξεκινήστε από την αρχή.",
+    "isoImageDesc": "Εικόνα ISO (.iso), τυπικό αντίγραφο τομέων 2048 byte αναγνώσιμο από το BringItBack και εργαλεία δίσκου.",
+    "opticalProfileTitle": "Εφαρμόστηκαν προεπιλογές διάσωσης οπτικού δίσκου",
+    "opticalProfileBody": "Χρησιμοποιεί τομείς 2048 byte, παράλειψη 1 MiB για ακτινικές γρατζουνιές και 2 περάσματα επανάληψης σε εικόνα .iso. Οι βαθιές γρατζουνιές μπορεί να κάνουν τη μονάδα να επαναλαμβάνει για αρκετά δευτερόλεπτα ανά τομέα."
   },
   "partitions": {
     "title": "Εύρεση χαμένων διαμερισμάτων",
@@ -963,7 +978,9 @@
     "low": "Χαμηλή",
     "percentFrames": "{{percent}}% των καρέ",
     "savedClipToast": "Αποθηκεύτηκε το {{name}} ({{size}})",
-    "savedPartialClipToast": "Αποθηκεύτηκε το {{name}} — έλειπαν ορισμένα τμήματα"
+    "savedPartialClipToast": "Αποθηκεύτηκε το {{name}} — έλειπαν ορισμένα τμήματα",
+    "cssEncrypted": "Κρυπτογραφημένο CSS",
+    "cssEncryptedTooltip": "Εντοπίστηκε εμπορική προστασία αντιγραφής DVD (CSS). Το BringItBack δεν παρακάμπτει την κρυπτογράφηση."
   },
   "actions": {
     "openedImageToast": "Ανοίχτηκε το {{name}} μόνο για ανάγνωση",

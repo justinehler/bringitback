@@ -196,7 +196,16 @@
     "openImageFile": "Lemezképfájl…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx és egyebek",
     "openSparseBundle": "Sparse bundle mappa…",
-    "openSparseBundleDesc": "Apple .sparsebundle mappa (pl. Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle mappa (pl. Time Machine)",
+    "mediaOptical": "Optikai",
+    "opticalSessions_one": "{{count}} menet",
+    "opticalSessions_other": "{{count}} menet",
+    "opticalDataTracks_one": "{{count}} adatsáv",
+    "opticalDataTracks_other": "{{count}} adatsáv",
+    "opticalAudioTracks_one": "{{count}} hangsáv",
+    "opticalAudioTracks_other": "{{count}} hangsáv",
+    "opticalTracks_one": "{{count}} sáv",
+    "opticalTracks_other": "{{count}} sáv"
   },
   "sidebar": {
     "files": "Fájlok",
@@ -346,7 +355,10 @@
     "latest": "Legújabb",
     "mergedView": "Egyesített nézet",
     "snapshot": "Pillanatkép",
-    "recoverableCount": "{{count}} helyreállítható"
+    "recoverableCount": "{{count}} helyreállítható",
+    "sessionsAndTrees": "Menetek és fák",
+    "session": "Menet",
+    "alternateTree": "Alternatív fa"
   },
   "detail": {
     "fileDetailsAria": "Fájl részletei",
@@ -779,7 +791,10 @@
     "errorFallback": "A meghajtó nem válaszolt, vagy a cél nem volt írható.",
     "errorMapSaved": "Az eddigi haladás mentve van a térképfájlban, így később folytathatja.",
     "stoppedWithMap": "Leállítva. A haladás mentve van a térképfájlban: indítsa újra ugyanazzal a lemezképpel és térképfájllal a folytatáshoz.",
-    "stoppedNoMap": "Leállítva. A részleges lemezkép hiányos; törölje vagy kezdje újra."
+    "stoppedNoMap": "Leállítva. A részleges lemezkép hiányos; törölje vagy kezdje újra.",
+    "isoImageDesc": "ISO-lemezkép (.iso), szabványos 2048 bájtos szektormásolat, amelyet a BringItBack és a lemezeszközök is olvasnak.",
+    "opticalProfileTitle": "Optikai lemezmentési alapbeállítások alkalmazva",
+    "opticalProfileBody": "2048 bájtos szektorokat, sugárirányú karcolásokhoz 1 MiB ugrást és 2 újrapróbálkozási menetet használ .iso képbe mentve. Súlyos karcolásoknál a meghajtó szektoronként több másodpercig is próbálkozhat."
   },
   "partitions": {
     "title": "Elveszett partíciók keresése",
@@ -963,7 +978,9 @@
     "low": "Alacsony",
     "percentFrames": "a képkockák {{percent}}%-a",
     "savedClipToast": "{{name}} mentve ({{size}})",
-    "savedPartialClipToast": "{{name}} mentve — néhány rész hiányzott"
+    "savedPartialClipToast": "{{name}} mentve — néhány rész hiányzott",
+    "cssEncrypted": "CSS-titkosított",
+    "cssEncryptedTooltip": "Kereskedelmi DVD-másolásvédelem (CSS) észlelve. A BringItBack nem kerüli meg a titkosítást."
   },
   "actions": {
     "openedImageToast": "{{name}} megnyitva csak olvasható módban",

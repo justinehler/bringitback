@@ -199,7 +199,7 @@ export function HealthBadge({ health, contentStatus, compact }: { health: Recove
 }
 
 export function FsPill({ fs }: { fs: FilesystemKind }) {
-  return <span className="inline-flex h-5 items-center rounded-[5px] border border-line-strong px-1.5 font-mono text-[10.5px] font-medium tracking-tight text-muted" dir="ltr">{FS_LABEL[fs] ?? i18n.t("common.unknown")}</span>;
+  return <span className="inline-flex h-5 items-center rounded-[5px] border border-line-strong px-1.5 font-mono text-[10.5px] font-medium tracking-tight whitespace-nowrap text-muted" dir="ltr">{FS_LABEL[fs] ?? i18n.t("common.unknown")}</span>;
 }
 
 export function Tag({ children, tone = "neutral", icon }: { children: ReactNode; tone?: "neutral" | "accent" | "caution" | "active"; icon?: ReactNode }) {

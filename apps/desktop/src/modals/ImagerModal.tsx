@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertTriangle, CheckCircle2, ChevronDown, FolderOpen, Info, OctagonAlert, RotateCcw, ShieldAlert } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, Disc3, FolderOpen, Info, OctagonAlert, RotateCcw, ShieldAlert } from "lucide-react";
 import { bridge, type DestinationCheck, type ImagingPhase, type ImagingProgress } from "@/api/bridge";
 import { DeviceIcon } from "@/components/common";
 import { Button, Callout, Modal, Segmented, Spinner, Switch, cx } from "@/components/ui";
@@ -67,12 +67,15 @@ export function ImagerModal() {
   const wasOpen = useRef(false);
 
   const device = devices.find((d) => d.id === deviceId);
-  const ext = format === "dmg" ? "dmg" : "img";
+  const isOptical = device?.media === "optical";
+  const ext = isOptical ? "iso" : format === "dmg" ? "dmg" : "img";
   // The backend counts only what is still to be written (a resumed image already holds its rescued bytes).
   const noSpace = dest?.enoughSpace === false;
   const blocked = !device || !dest || dest.sameDevice || !dest.writable || noSpace;
   const failingDrive = !!device?.smart && (device.smart.status === "failing" || device.smart.status === "warning" || device.smart.recommendImageFirst);
-  const customised = mapfile.trim() !== "" || retries !== "1" || skipSize !== "64" || reverse || !skipBad;
+  const defaultRetries = isOptical ? "2" : "1";
+  const defaultSkipSize: SkipSize = isOptical ? "1" : "64";
+  const customised = mapfile.trim() !== "" || retries !== defaultRetries || skipSize !== defaultSkipSize || reverse || !skipBad;
 
   const job = useBackgroundJob<ImagingProgress, []>({
     open,
@@ -81,13 +84,14 @@ export function ImagerModal() {
         deviceId: device!.id,
         partitionId: null,
         destination: dest!.path,
-        format,
+        format: isOptical ? "raw" : format,
         skipBadSectors: skipBad,
         readRetries: Number(retries),
         maxRetries: Number(retries),
         mapfilePath: mapfile.trim() || null,
         skipSize: SKIP_BYTES[skipSize],
         reverse,
+        opticalProfile: isOptical ? true : null,
       }),
     subscribe: (jobId, cb) => bridge().onImagingProgress(jobId, cb),
     cancelJob: (jobId) => bridge().cancelJob(jobId),
@@ -123,7 +127,14 @@ export function ImagerModal() {
     // Reset only on closed -> open transition so an open modal with an active rescue is never orphaned.
     if (!wasOpen.current) {
       wasOpen.current = true;
+      const presetDev = preset ? useApp.getState().devices.find((d) => d.id === preset) : undefined;
+      const optical = presetDev?.media === "optical";
       setDeviceId(preset ?? null);
+      setFormat("raw");
+      setSkipBad(true);
+      setRetries(optical ? "2" : "1");
+      setSkipSize(optical ? "1" : "64");
+      setReverse(false);
       setDest(null);
       job.reset();
       setOpeningImage(false);
@@ -235,8 +246,12 @@ export function ImagerModal() {
                     role="radio"
                     aria-checked={sel}
                     onClick={() => {
+                      const optical = d.media === "optical";
                       setDeviceId(d.id);
                       setDest(null);
+                      setRetries(optical ? "2" : "1");
+                      setSkipSize(optical ? "1" : "64");
+                      if (optical) setFormat("raw");
                     }}
                     className={cx("flex items-center gap-3 border-b border-line px-3 py-2 text-start last:border-b-0", sel ? "bg-accent-soft" : "hover:bg-hover")}
                   >
@@ -254,11 +269,18 @@ export function ImagerModal() {
               })}
             </div>
             {failingDrive && device?.smart?.summary && <span className="text-[11.5px] leading-snug text-partial">{device.smart.summary}</span>}
+            {isOptical && (
+              <Callout tone="info" icon={<Disc3 size={15} />} title={t("imager.opticalProfileTitle")}>
+                {t("imager.opticalProfileBody")}
+              </Callout>
+            )}
           </section>
 
           <section className="flex flex-col gap-2">
             <h3 className="text-[12.5px] font-semibold">{t("imager.imageFormat")}</h3>
-            {isMac ? (
+            {isOptical ? (
+              <p className="text-[12.5px] text-muted">{t("imager.isoImageDesc")}</p>
+            ) : isMac ? (
               <Segmented
                 label={t("imager.imageFormat")}
                 value={format}
@@ -353,8 +375,8 @@ export function ImagerModal() {
                     value={skipSize}
                     onChange={setSkipSize}
                     options={[
-                      { value: "1", label: "1 MiB" },
-                      { value: "64", label: "64 MiB", title: t("common.default") },
+                      { value: "1", label: "1 MiB", title: isOptical ? t("common.default") : undefined },
+                      { value: "64", label: "64 MiB", title: !isOptical ? t("common.default") : undefined },
                       { value: "256", label: "256 MiB" },
                       { value: "0", label: t("imager.never"), title: t("imager.neverSkipTooltip") },
                     ]}

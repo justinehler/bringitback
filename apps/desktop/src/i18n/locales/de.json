@@ -196,7 +196,16 @@
     "openImageFile": "Disk-Image-Datei…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx und mehr",
     "openSparseBundle": "Sparse-Bundle-Ordner…",
-    "openSparseBundleDesc": "Apple-.sparsebundle-Ordner (z. B. Time Machine)"
+    "openSparseBundleDesc": "Apple-.sparsebundle-Ordner (z. B. Time Machine)",
+    "mediaOptical": "Optisch",
+    "opticalSessions_one": "{{count}} Sitzung",
+    "opticalSessions_other": "{{count}} Sitzungen",
+    "opticalDataTracks_one": "{{count}} Datenspur",
+    "opticalDataTracks_other": "{{count}} Datenspuren",
+    "opticalAudioTracks_one": "{{count}} Audiospur",
+    "opticalAudioTracks_other": "{{count}} Audiospuren",
+    "opticalTracks_one": "{{count}} Spur",
+    "opticalTracks_other": "{{count}} Spuren"
   },
   "sidebar": {
     "files": "Dateien",
@@ -346,7 +355,10 @@
     "latest": "Aktuell",
     "mergedView": "Kombinierte Ansicht",
     "snapshot": "Schnappschuss",
-    "recoverableCount": "{{count}} wiederherstellbar"
+    "recoverableCount": "{{count}} wiederherstellbar",
+    "sessionsAndTrees": "Sitzungen & Bäume",
+    "session": "Sitzung",
+    "alternateTree": "Alternativer Baum"
   },
   "detail": {
     "fileDetailsAria": "Dateidetails",
@@ -779,7 +791,10 @@
     "errorFallback": "Das Laufwerk reagiert nicht mehr oder das Ziel konnte nicht beschrieben werden.",
     "errorMapSaved": "Der bisherige Fortschritt ist in der Map-Datei gespeichert, sodass Sie später fortsetzen können.",
     "stoppedWithMap": "Gestoppt. Der Fortschritt ist in der Map-Datei gespeichert: Starten Sie erneut mit demselben Abbild und derselben Map-Datei, um fortzusetzen.",
-    "stoppedNoMap": "Gestoppt. Das Teilabbild ist unvollständig; löschen Sie es oder starten Sie neu."
+    "stoppedNoMap": "Gestoppt. Das Teilabbild ist unvollständig; löschen Sie es oder starten Sie neu.",
+    "isoImageDesc": "ISO-Abbild (.iso), Standardkopie mit 2048-Byte-Sektoren, lesbar von BringItBack und Disc-Programmen.",
+    "opticalProfileTitle": "Standardwerte für optische Disc-Rettung aktiv",
+    "opticalProfileBody": "Verwendet 2048-Byte-Sektoren, 1 MiB Überspringen bei radialen Kratzern und 2 Wiederholungsdurchläufe als .iso-Abbild. Starke Kratzer können dazu führen, dass das Laufwerk mehrere Sekunden pro Sektor erneut liest."
   },
   "partitions": {
     "title": "Verlorene Partitionen suchen",
@@ -963,7 +978,9 @@
     "low": "Niedrig",
     "percentFrames": "{{percent}} % der Frames",
     "savedClipToast": "{{name}} gespeichert ({{size}})",
-    "savedPartialClipToast": "{{name}} gespeichert — einige Teile fehlten"
+    "savedPartialClipToast": "{{name}} gespeichert — einige Teile fehlten",
+    "cssEncrypted": "CSS-verschlüsselt",
+    "cssEncryptedTooltip": "Kommerzieller DVD-Kopierschutz (CSS) wurde erkannt. BringItBack umgeht keine Verschlüsselung."
   },
   "actions": {
     "openedImageToast": "{{name}} schreibgeschützt geöffnet",

@@ -118,7 +118,8 @@ interface BrowserChromeProps {
 function useShowCheckpointBar() {
   const view = useApp((s) => s.view);
   const session = useApp((s) => s.session)!;
-  return session.checkpoints.length > 0 && (view?.kind === "checkpoints" || session.activeCheckpoint !== null);
+  const isOpticalFs = session.fs === "udf" || session.fs === "iso9660";
+  return session.checkpoints.length > 0 && (view?.kind === "checkpoints" || session.activeCheckpoint !== null || isOpticalFs);
 }
 
 function MemoryFileBrowser({ timelineOpen, onToggleTimeline, onCloseTimeline }: BrowserChromeProps) {
@@ -449,6 +450,7 @@ function Breadcrumb() {
   const { t } = useTranslation();
   const folderId = useApp((s) => s.folderId);
   const view = useApp((s) => s.view);
+  const sessionFs = useApp((s) => s.session?.fs ?? null);
   const entries = useApp((s) => s.entries);
   const children = useApp((s) => s.children);
   const openFolder = useApp((s) => s.openFolder);
@@ -456,6 +458,7 @@ function Breadcrumb() {
   useApp((s) => s.rev);
 
   if (!folderId) {
+    const isOpticalFs = sessionFs === "udf" || sessionFs === "iso9660";
     const title =
       view?.kind === "carved"
         ? view.category
@@ -463,7 +466,9 @@ function Breadcrumb() {
           : t("sidebar.rawCarved")
         : view?.kind === "category"
           ? t(CATEGORY_TITLE_KEY[view.category]!)
-          : t(VIEW_TITLE_KEY[view?.kind ?? "all"]!);
+          : view?.kind === "checkpoints" && isOpticalFs
+            ? t("checkpoints.sessionsAndTrees")
+            : t(VIEW_TITLE_KEY[view?.kind ?? "all"]!);
     return <h2 className="truncate text-[13.5px] font-semibold">{title}</h2>;
   }
   const { lost } = roots(entries, children);

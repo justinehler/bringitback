@@ -196,7 +196,16 @@
     "openImageFile": "Fitxer d'imatge de disc…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx i més",
     "openSparseBundle": "Carpeta sparse bundle…",
-    "openSparseBundleDesc": "Carpeta .sparsebundle d'Apple (p. ex., Time Machine)"
+    "openSparseBundleDesc": "Carpeta .sparsebundle d'Apple (p. ex., Time Machine)",
+    "mediaOptical": "Òptic",
+    "opticalSessions_one": "{{count}} sessió",
+    "opticalSessions_other": "{{count}} sessions",
+    "opticalDataTracks_one": "{{count}} pista de dades",
+    "opticalDataTracks_other": "{{count}} pistes de dades",
+    "opticalAudioTracks_one": "{{count}} pista d'àudio",
+    "opticalAudioTracks_other": "{{count}} pistes d'àudio",
+    "opticalTracks_one": "{{count}} pista",
+    "opticalTracks_other": "{{count}} pistes"
   },
   "sidebar": {
     "files": "Fitxers",
@@ -346,7 +355,10 @@
     "latest": "Més recent",
     "mergedView": "Vista combinada",
     "snapshot": "Instantània",
-    "recoverableCount": "{{count}} recuperables"
+    "recoverableCount": "{{count}} recuperables",
+    "sessionsAndTrees": "Sessions i arbres",
+    "session": "Sessió",
+    "alternateTree": "Arbre alternatiu"
   },
   "detail": {
     "fileDetailsAria": "Detalls del fitxer",
@@ -779,7 +791,10 @@
     "errorFallback": "La unitat ha deixat de respondre o no s'ha pogut escriure a la destinació.",
     "errorMapSaved": "El progrés fins ara es desa al fitxer de mapa, així ho podeu reprendre més tard.",
     "stoppedWithMap": "Aturat. El progrés es desa al fitxer de mapa: torneu a iniciar amb la mateixa imatge i el mateix fitxer de mapa per continuar on ho vau deixar.",
-    "stoppedNoMap": "Aturat. La imatge parcial és incompleta; suprimiu-la o torneu a començar."
+    "stoppedNoMap": "Aturat. La imatge parcial és incompleta; suprimiu-la o torneu a començar.",
+    "isoImageDesc": "Imatge ISO (.iso), còpia estàndard de sectors de 2048 bytes llegible per BringItBack i eines de disc.",
+    "opticalProfileTitle": "Valors predeterminats de rescat òptic aplicats",
+    "opticalProfileBody": "Utilitza sectors de 2048 bytes, salt d'1 MiB per a ratllades radials i 2 passades de reintent desades com a imatge .iso. Les ratllades greus poden fer que la unitat reintenti durant diversos segons per sector."
   },
   "partitions": {
     "title": "Cercar particions perdudes",
@@ -963,7 +978,9 @@
     "low": "Baixa",
     "percentFrames": "{{percent}}% dels fotogrames",
     "savedClipToast": "S'ha desat {{name}} ({{size}})",
-    "savedPartialClipToast": "S'ha desat {{name}} — faltaven algunes parts"
+    "savedPartialClipToast": "S'ha desat {{name}} — faltaven algunes parts",
+    "cssEncrypted": "Xifrat CSS",
+    "cssEncryptedTooltip": "S'ha detectat protecció anticòpia comercial de DVD (CSS). BringItBack no eludeix el xifratge."
   },
   "actions": {
     "openedImageToast": "S'ha obert {{name}} en només lectura",

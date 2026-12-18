@@ -196,7 +196,16 @@
     "openImageFile": "Diskafbildningsfil…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx med flere",
     "openSparseBundle": "Sparse bundle-mappe…",
-    "openSparseBundleDesc": "Apple .sparsebundle-mappe (f.eks. Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle-mappe (f.eks. Time Machine)",
+    "mediaOptical": "Optisk",
+    "opticalSessions_one": "{{count}} session",
+    "opticalSessions_other": "{{count}} sessioner",
+    "opticalDataTracks_one": "{{count}} dataspor",
+    "opticalDataTracks_other": "{{count}} dataspor",
+    "opticalAudioTracks_one": "{{count}} lydspor",
+    "opticalAudioTracks_other": "{{count}} lydspor",
+    "opticalTracks_one": "{{count}} spor",
+    "opticalTracks_other": "{{count}} spor"
   },
   "sidebar": {
     "files": "Filer",
@@ -346,7 +355,10 @@
     "latest": "Seneste",
     "mergedView": "Sammenlagt visning",
     "snapshot": "Øjebliksbillede",
-    "recoverableCount": "{{count}} gendannelige"
+    "recoverableCount": "{{count}} gendannelige",
+    "sessionsAndTrees": "Sessioner og træer",
+    "session": "Session",
+    "alternateTree": "Alternativt træ"
   },
   "detail": {
     "fileDetailsAria": "Fildetaljer",
@@ -779,7 +791,10 @@
     "errorFallback": "Drevet holdt op med at svare, eller der kunne ikke skrives til destinationen.",
     "errorMapSaved": "Fremgangen indtil nu er gemt i kortfilen, så du kan genoptage senere.",
     "stoppedWithMap": "Stoppet. Fremgangen er gemt i kortfilen: start igen med samme billede og kortfil for at fortsætte, hvor du slap.",
-    "stoppedNoMap": "Stoppet. Det delvise billede er ufuldstændigt; slet det, eller start forfra."
+    "stoppedNoMap": "Stoppet. Det delvise billede er ufuldstændigt; slet det, eller start forfra.",
+    "isoImageDesc": "ISO-afbildning (.iso), standardkopi med 2048-byte-sektorer, der kan læses af BringItBack og diskværktøjer.",
+    "opticalProfileTitle": "Standarder for optisk diskredning anvendt",
+    "opticalProfileBody": "Bruger 2048-byte-sektorer, 1 MiB spring ved radiale ridser og 2 genforsøg gemt som en .iso-afbildning. Alvorlige ridser kan få drevet til at prøve igen i flere sekunder pr. sektor."
   },
   "partitions": {
     "title": "Find tabte partitioner",
@@ -963,7 +978,9 @@
     "low": "Lav",
     "percentFrames": "{{percent}}% af billederne",
     "savedClipToast": "Gemte {{name}} ({{size}})",
-    "savedPartialClipToast": "Gemte {{name}} — nogle dele manglede"
+    "savedPartialClipToast": "Gemte {{name}} — nogle dele manglede",
+    "cssEncrypted": "CSS-krypteret",
+    "cssEncryptedTooltip": "Kommerciel DVD-kopibeskyttelse (CSS) blev registreret. BringItBack omgår ikke kryptering."
   },
   "actions": {
     "openedImageToast": "Åbnede {{name}} skrivebeskyttet",

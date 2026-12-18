@@ -236,6 +236,19 @@ impl BlockDevice for PacedBlockDevice {
     fn block_size(&self) -> u32 {
         self.inner.block_size()
     }
+
+    fn optical_layout(&self) -> Option<&bib_io::OpticalLayout> {
+        self.inner.optical_layout()
+    }
+
+    fn read_raw_optical_sector(
+        &self,
+        lba: u64,
+        buf: &mut [u8; 2352],
+    ) -> Option<std::io::Result<()>> {
+        self.gate.wait_if_interactive(&self.stop);
+        self.inner.read_raw_optical_sector(lba, buf)
+    }
 }
 
 /// Wraps an interactive job's block device (recovery) so it claims its drive's
@@ -258,5 +271,18 @@ impl BlockDevice for InteractiveBlockDevice {
 
     fn block_size(&self) -> u32 {
         self.inner.block_size()
+    }
+
+    fn optical_layout(&self) -> Option<&bib_io::OpticalLayout> {
+        self.inner.optical_layout()
+    }
+
+    fn read_raw_optical_sector(
+        &self,
+        lba: u64,
+        buf: &mut [u8; 2352],
+    ) -> Option<std::io::Result<()>> {
+        let _io = self.gate.enter();
+        self.inner.read_raw_optical_sector(lba, buf)
     }
 }

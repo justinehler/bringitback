@@ -230,7 +230,24 @@
     "openImageFile": "Disko atvaizdo failas…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx ir kt.",
     "openSparseBundle": ".sparsebundle aplankas…",
-    "openSparseBundleDesc": "Apple .sparsebundle aplankas (pvz., Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle aplankas (pvz., Time Machine)",
+    "mediaOptical": "Optinis",
+    "opticalSessions_one": "{{count}} seansas",
+    "opticalSessions_few": "{{count}} seansai",
+    "opticalSessions_many": "{{count}} seanso",
+    "opticalSessions_other": "{{count}} seansų",
+    "opticalDataTracks_one": "{{count}} duomenų takelis",
+    "opticalDataTracks_few": "{{count}} duomenų takeliai",
+    "opticalDataTracks_many": "{{count}} duomenų takelio",
+    "opticalDataTracks_other": "{{count}} duomenų takelių",
+    "opticalAudioTracks_one": "{{count}} garso takelis",
+    "opticalAudioTracks_few": "{{count}} garso takeliai",
+    "opticalAudioTracks_many": "{{count}} garso takelio",
+    "opticalAudioTracks_other": "{{count}} garso takelių",
+    "opticalTracks_one": "{{count}} takelis",
+    "opticalTracks_few": "{{count}} takeliai",
+    "opticalTracks_many": "{{count}} takelio",
+    "opticalTracks_other": "{{count}} takelių"
   },
   "sidebar": {
     "files": "Failai",
@@ -382,7 +399,10 @@
     "latest": "Naujausias",
     "mergedView": "Sujungtas rodinys",
     "snapshot": "Momentinė kopija",
-    "recoverableCount": "galima atkurti: {{count}}"
+    "recoverableCount": "galima atkurti: {{count}}",
+    "sessionsAndTrees": "Seansai ir medžiai",
+    "session": "Seansas",
+    "alternateTree": "Alternatyvus medis"
   },
   "detail": {
     "fileDetailsAria": "Failo informacija",
@@ -825,7 +845,10 @@
     "errorFallback": "Diskas nustojo atsakyti arba nepavyko įrašyti į paskirties vietą.",
     "errorMapSaved": "Iki šiol pasiekta eiga išsaugota žemėlapio faile, todėl galėsite tęsti vėliau.",
     "stoppedWithMap": "Sustabdyta. Eiga išsaugota žemėlapio faile: pradėkite iš naujo su tuo pačiu atvaizdu ir .map failu, kad tęstumėte nuo sustabdytos vietos.",
-    "stoppedNoMap": "Sustabdyta. Dalinis atvaizdas nepilnas; ištrinkite jį arba pradėkite iš naujo."
+    "stoppedNoMap": "Sustabdyta. Dalinis atvaizdas nepilnas; ištrinkite jį arba pradėkite iš naujo.",
+    "isoImageDesc": "ISO atvaizdas (.iso), standartinė 2048 baitų sektorių kopija, skaitoma BringItBack ir diskų įrankiais.",
+    "opticalProfileTitle": "Pritaikyti optinių diskų gelbėjimo numatytieji nustatymai",
+    "opticalProfileBody": "Naudojami 2048 baitų sektoriai, 1 MiB praleidimas radialiniams įbrėžimams ir 2 pakartotiniai bandymai, išsaugomi kaip .iso atvaizdas. Dėl gilių įbrėžimų įrenginys gali bandyti skaityti sektorių kelias sekundes."
   },
   "partitions": {
     "title": "Rasti prarastus skaidinius",
@@ -1009,7 +1032,9 @@
     "low": "Žemas",
     "percentFrames": "{{percent}}% kadrų",
     "savedClipToast": "Išsaugota {{name}} ({{size}})",
-    "savedPartialClipToast": "Išsaugota {{name}} — trūko kai kurių dalių"
+    "savedPartialClipToast": "Išsaugota {{name}} — trūko kai kurių dalių",
+    "cssEncrypted": "Užšifruota CSS",
+    "cssEncryptedTooltip": "Aptikta komercinė DVD kopijavimo apsauga (CSS). BringItBack neapeina šifravimo."
   },
   "actions": {
     "openedImageToast": "Atidaryta {{name}} tik skaitymo režimu",

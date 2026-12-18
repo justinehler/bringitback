@@ -74,10 +74,12 @@ impl Backend {
         {
             let cache = lock(&self.inner.smart_cache);
             for d in devices {
-                if matches!(
-                    d.bus_type,
-                    bib_io::BusType::Virtual | bib_io::BusType::Image
-                ) {
+                if d.is_optical
+                    || matches!(
+                        d.bus_type,
+                        bib_io::BusType::Virtual | bib_io::BusType::Image
+                    )
+                {
                     continue;
                 }
                 if let Some((at, health)) = cache.get(&d.path) {

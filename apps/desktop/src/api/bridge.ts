@@ -273,6 +273,9 @@ async function createTauriBridge(): Promise<BibBridge> {
                 "sparseimage",
                 "sparsebundle",
                 "iso",
+                "cue",
+                "ccd",
+                "nrg",
                 "bin",
                 "e01",
                 "E01",
@@ -371,7 +374,7 @@ async function createTauriBridge(): Promise<BibBridge> {
       const path = await dialog.save({
         title: "Save disk image",
         defaultPath: suggestedName,
-        filters: [{ name: "Disk image", extensions: ["img", "dmg"] }],
+        filters: [{ name: "Disk image", extensions: ["img", "iso", "dmg"] }],
       });
       if (!path) return null;
       return call<DestinationInfo>("describe_path", { path });

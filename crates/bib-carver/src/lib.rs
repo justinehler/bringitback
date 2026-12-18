@@ -25,6 +25,7 @@
 //! frames), [`search`] (raw text/hex search), [`custom_rules`] (user
 //! signatures plugged into [`CarveConfig::custom_rules`]),
 //! [`camera_video`] (reassembly of fragmented, interleaved camera videos),
+//! [`mpeg_video`] (reassembly of optical disc and camcorder MPEG-1/2 clips),
 //! [`repair`] (best-effort repair of truncated JPEGs and unfinalized MP4/MOV
 //! recordings on export) and [`raster_preview`] (pure-Rust PNG previews of
 //! TIFF, BMP, WebP, HDR, EXR and PSD files, and embedded HEIC/AVIF
@@ -79,6 +80,7 @@ mod crc;
 pub mod custom_rules;
 mod dedup;
 mod engine;
+pub mod mpeg_video;
 pub mod raster_preview;
 pub mod raw_thumb;
 mod reader;

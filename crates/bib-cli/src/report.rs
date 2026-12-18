@@ -72,7 +72,9 @@ pub fn report_cmd(a: ReportArgs) -> CliResult {
         &out,
         a.allow_same_device,
     )?;
-    let smart = a.smart.then(|| read_smart_health(&meta.source_path));
+    let smart = (a.smart
+        && !bib_engine::devices::is_optical_device_path(Path::new(&meta.source_path)))
+    .then(|| read_smart_health(&meta.source_path));
     let opts = ReportOptions {
         title: a.title.clone(),
         smart,

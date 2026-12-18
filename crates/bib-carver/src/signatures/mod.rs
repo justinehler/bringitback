@@ -22,6 +22,7 @@ mod jpeg;
 mod kdbx;
 mod matroska;
 mod mp3;
+mod mpeg_ps;
 mod ogg;
 mod ole2;
 mod pdf;
@@ -151,6 +152,7 @@ pub(crate) fn registry() -> Vec<Box<dyn Detector>> {
         Box::new(exr::Exr),
         Box::new(isobmff::Isobmff),
         Box::new(matroska::Matroska),
+        Box::new(mpeg_ps::MpegPs),
         Box::new(pdf::Pdf),
         Box::new(zip::Zip),
         Box::new(sevenz::SevenZip),
@@ -224,6 +226,8 @@ mod tests {
             b"\x00\x00\x00\x18ftypisom",
             b"\x00\x00\x00\x08widemdat",
             b"\x1aE\xdf\xa3",
+            b"\x00\x00\x01\xBA\x44\x00\x04\x00\x04\x01\x01\x89\xC3\xF8",
+            b"\x00\x00\x01\xBA\x21\x00\x01\x00\x01\x80\x00\x01",
             b"%PDF-1.7",
             b"PK\x03\x04\x14\x00",
             b"{\\rtf1",

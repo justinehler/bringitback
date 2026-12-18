@@ -46,7 +46,7 @@ export interface Dataset {
 
 const EXT_CATEGORY: Record<string, FileCategory> = {
   jpg: "photo", jpeg: "photo", arw: "photo", dng: "photo", heic: "photo", png: "photo",
-  mp4: "video", mov: "video", mkv: "video",
+  mp4: "video", mov: "video", mkv: "video", vro: "video", vob: "video", mpg: "video", mpeg: "video",
   pdf: "document", docx: "document", xlsx: "document", pages: "document", key: "document",
   md: "text", txt: "text", csv: "text",
   ts: "code", tsx: "code", rs: "code", json: "code", toml: "code", sh: "code",
@@ -606,9 +606,60 @@ function imageData(b: Builder) {
   for (const n of ["Thesis final.pdf", "Thesis final.docx", "Lab results.xlsx", "README.md"]) b.file(docs, n, { size: between(b.r, 40_000, 4 * MB), modified: "2024-08-01T10:00:00Z", deletedAt: chance(b.r, 0.5) ? "2024-09-20T10:00:00Z" : null });
 }
 
+function opticalUdf(b: Builder) {
+  const rtav = b.folder(b.rootId, "DVD_RTAV", { modified: "2025-08-19T18:42:00Z" });
+  b.file(rtav, "VR_MANGR.IFO", { size: 65_536, modified: "2025-08-19T18:42:00Z" });
+  b.file(rtav, "VR_MANGR.BUP", { size: 65_536, modified: "2025-08-19T18:42:00Z" });
+  b.file(rtav, "VR_MOVIE.VRO", {
+    size: 1_940 * MB,
+    modified: "2025-08-19T18:40:00Z",
+    scene: "golden",
+    dimensions: { width: 720, height: 480 },
+    durationSec: 2140,
+  });
+  b.file(rtav, "Summer_Lake_2007.mpg", {
+    size: 620 * MB,
+    modified: "2025-07-04T14:15:00Z",
+    deletedAt: "2025-08-19T18:30:00Z",
+    health: "intact",
+    scene: "coast",
+    dimensions: { width: 720, height: 480 },
+    durationSec: 685,
+  });
+  const dcim = b.folder(b.rootId, "DCIM", { modified: "2025-08-19T18:42:00Z" });
+  const canon = b.folder(dcim, "100CANON", { modified: "2025-07-04T14:18:00Z" });
+  b.shoot(canon, {
+    prefix: "IMG_",
+    start: 101,
+    count: 14,
+    from: "2025-07-02T09:00:00Z",
+    to: "2025-07-04T14:10:00Z",
+    scene: "golden",
+    deleteRate: 0.35,
+    deleteWindow: ["2025-08-19T18:20:00Z", "2025-08-19T18:35:00Z"],
+    dims: { width: 3264, height: 2448 },
+  });
+  b.carve({
+    count: 10,
+    from: "2025-07-01T10:00:00Z",
+    to: "2025-08-19T18:00:00Z",
+    kinds: [
+      { ext: "mpg", sig: "MPEG-2 Program Stream", size: [80 * MB, 420 * MB], scene: "golden", dur: [90, 480] },
+      { ext: "jpg", sig: "JPEG / Exif", size: [1.8 * MB, 4.5 * MB], scene: "coast" },
+    ],
+  });
+}
+
 /* ------------------------------------------------------------------------- */
 
-const PROFILES: Record<string, { profile: Omit<Profile, "partitionOffset" | "partitionSize">; build: (b: Builder) => void; checkpoints?: Array<{ at: string; kind?: "snapshot"; name?: string }> }> = {
+const PROFILES: Record<
+  string,
+  {
+    profile: Omit<Profile, "partitionOffset" | "partitionSize">;
+    build: (b: Builder) => void;
+    checkpoints?: Array<{ at: string; kind?: CheckpointInfo["kind"]; name?: string; historyId?: string }>;
+  }
+> = {
   "t7-media": {
     profile: { fs: "apfs", odds: [0.72, 0.18], zeroFill: false },
     build: t7Media,
@@ -649,6 +700,15 @@ const PROFILES: Record<string, { profile: Omit<Profile, "partitionOffset" | "par
     build: imageData,
     checkpoints: [{ at: "2024-10-02T10:00:00Z" }, { at: "2024-09-28T10:00:00Z" }],
   },
+  "opt-udf": {
+    profile: { fs: "udf", odds: [0.85, 0.12], zeroFill: false },
+    build: opticalUdf,
+    checkpoints: [
+      { at: "2025-08-19T18:42:00Z", kind: "checkpoint", name: "VAT #2", historyId: "vat:2" },
+      { at: "2025-07-04T14:20:00Z", kind: "session", name: "Session 1", historyId: "session:1" },
+      { at: "", kind: "tree", name: "ISO 9660 (bridge)", historyId: "tree:iso9660" },
+    ],
+  },
 };
 
 const cache = new Map<string, Dataset>();
@@ -670,14 +730,19 @@ export function datasetFor(partitionId: string, offset: number, size: number): D
   }
 
   const files = b.entries.filter((e) => e.kind === "file");
-  const checkpoints: CheckpointInfo[] = (def.checkpoints ?? []).map((c) => {
-    const xid = xidAt(c.at);
-    const visible = files.filter((f) => !f.carveOnly && f.source.tier !== "orphan" && f.createdXid <= xid && (f.deletedXid === null || f.deletedXid > xid));
+  const checkpoints: CheckpointInfo[] = (def.checkpoints ?? []).map((c, idx) => {
+    const dated = !!c.at && !Number.isNaN(Date.parse(c.at));
+    const xid = dated ? xidAt(c.at) : X0 - 10 - idx;
+    const visible =
+      c.kind === "tree"
+        ? files.filter((f) => !f.carveOnly && f.source.tier !== "orphan" && !f.deleted)
+        : files.filter((f) => !f.carveOnly && f.source.tier !== "orphan" && f.createdXid <= xid && (f.deletedXid === null || f.deletedXid > xid));
     return {
       xid,
       timestamp: c.at,
       kind: c.kind ?? "checkpoint",
       name: c.name,
+      historyId: c.historyId,
       fileCount: visible.length,
       recoverableCount: visible.filter((f) => f.deletedXid !== null).length,
       valid: true,
@@ -707,6 +772,10 @@ export function datasetFor(partitionId: string, offset: number, size: number): D
 export function viewAt(ds: Dataset, xid: number | null, deep: boolean): MockEntry[] {
   if (xid === null) {
     return ds.entries.filter((e) => (deep || !e.carveOnly) && (e.id !== ds.lostId || ds.entries.some((c) => c.parentId === ds.lostId)));
+  }
+  const cp = ds.checkpoints.find((c) => c.xid === xid);
+  if (cp?.kind === "tree") {
+    return ds.entries.filter((e) => !e.carveOnly && e.source.tier !== "orphan" && e.id !== ds.lostId && (e.parentId === null || !e.deleted));
   }
   return ds.entries
     .filter((e) => {

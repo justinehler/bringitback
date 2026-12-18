@@ -196,7 +196,16 @@
     "openImageFile": "Disk image file…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx and more",
     "openSparseBundle": "Sparse bundle folder…",
-    "openSparseBundleDesc": "Apple .sparsebundle folder (e.g. Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle folder (e.g. Time Machine)",
+    "mediaOptical": "Optical",
+    "opticalSessions_one": "{{count}} session",
+    "opticalSessions_other": "{{count}} sessions",
+    "opticalDataTracks_one": "{{count}} data track",
+    "opticalDataTracks_other": "{{count}} data tracks",
+    "opticalAudioTracks_one": "{{count}} audio track",
+    "opticalAudioTracks_other": "{{count}} audio tracks",
+    "opticalTracks_one": "{{count}} track",
+    "opticalTracks_other": "{{count}} tracks"
   },
   "sidebar": {
     "files": "Files",
@@ -346,7 +355,10 @@
     "latest": "Latest",
     "mergedView": "Merged view",
     "snapshot": "Snapshot",
-    "recoverableCount": "{{count}} recoverable"
+    "recoverableCount": "{{count}} recoverable",
+    "sessionsAndTrees": "Sessions & trees",
+    "session": "Session",
+    "alternateTree": "Alternate tree"
   },
   "detail": {
     "fileDetailsAria": "File details",
@@ -779,7 +791,10 @@
     "errorFallback": "The drive stopped responding or the destination couldn't be written.",
     "errorMapSaved": "Progress so far is saved in the map file, so you can resume later.",
     "stoppedWithMap": "Stopped. Progress is saved in the map file: start again with the same image and map file to continue where you left off.",
-    "stoppedNoMap": "Stopped. The partial image is incomplete; delete it or start again."
+    "stoppedNoMap": "Stopped. The partial image is incomplete; delete it or start again.",
+    "isoImageDesc": "ISO image (.iso), standard 2048-byte sector copy readable by BringItBack and disc tools.",
+    "opticalProfileTitle": "Optical disc rescue defaults applied",
+    "opticalProfileBody": "Uses 2048-byte sectors, 1 MiB skip-ahead for radial scratches, and 2 retry passes saved as an .iso image. Severe scratches can cause the drive to retry for several seconds per sector."
   },
   "partitions": {
     "title": "Find lost partitions",
@@ -963,7 +978,9 @@
     "low": "Low",
     "percentFrames": "{{percent}}% of frames",
     "savedClipToast": "Saved {{name}} ({{size}})",
-    "savedPartialClipToast": "Saved {{name}} — some parts were missing"
+    "savedPartialClipToast": "Saved {{name}} — some parts were missing",
+    "cssEncrypted": "CSS encrypted",
+    "cssEncryptedTooltip": "Commercial DVD copy protection (CSS) was detected. BringItBack does not bypass encryption."
   },
   "actions": {
     "openedImageToast": "Opened {{name}} read-only",

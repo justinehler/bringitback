@@ -230,7 +230,24 @@
     "openImageFile": "Soubor obrazu disku…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx a další",
     "openSparseBundle": "Složka sparse bundle…",
-    "openSparseBundleDesc": "Složka Apple .sparsebundle (např. Time Machine)"
+    "openSparseBundleDesc": "Složka Apple .sparsebundle (např. Time Machine)",
+    "mediaOptical": "Optický",
+    "opticalSessions_one": "{{count}} relace",
+    "opticalSessions_few": "{{count}} relace",
+    "opticalSessions_many": "{{count}} relací",
+    "opticalSessions_other": "{{count}} relací",
+    "opticalDataTracks_one": "{{count}} datová stopa",
+    "opticalDataTracks_few": "{{count}} datové stopy",
+    "opticalDataTracks_many": "{{count}} datových stop",
+    "opticalDataTracks_other": "{{count}} datové stopy",
+    "opticalAudioTracks_one": "{{count}} zvuková stopa",
+    "opticalAudioTracks_few": "{{count}} zvukové stopy",
+    "opticalAudioTracks_many": "{{count}} zvukových stop",
+    "opticalAudioTracks_other": "{{count}} zvukové stopy",
+    "opticalTracks_one": "{{count}} stopa",
+    "opticalTracks_few": "{{count}} stopy",
+    "opticalTracks_many": "{{count}} stop",
+    "opticalTracks_other": "{{count}} stopy"
   },
   "sidebar": {
     "files": "Soubory",
@@ -382,7 +399,10 @@
     "latest": "Nejnovější",
     "mergedView": "Sloučené zobrazení",
     "snapshot": "Snímek",
-    "recoverableCount": "{{count}} obnovitelných"
+    "recoverableCount": "{{count}} obnovitelných",
+    "sessionsAndTrees": "Relace a stromy",
+    "session": "Relace",
+    "alternateTree": "Alternativní strom"
   },
   "detail": {
     "fileDetailsAria": "Podrobnosti souboru",
@@ -825,7 +845,10 @@
     "errorFallback": "Disk přestal odpovídat nebo do cíle nelze zapisovat.",
     "errorMapSaved": "Dosavadní průběh je uložen v souboru mapy, takže můžete pokračovat později.",
     "stoppedWithMap": "Zastaveno. Průběh je uložen v souboru mapy: spusťte znovu se stejným obrazem a souborem mapy pro pokračování.",
-    "stoppedNoMap": "Zastaveno. Částečný obraz je neúplný; smažte jej nebo začněte znovu."
+    "stoppedNoMap": "Zastaveno. Částečný obraz je neúplný; smažte jej nebo začněte znovu.",
+    "isoImageDesc": "Obraz ISO (.iso), standardní kopie 2048bajtových sektorů čitelná v BringItBack a nástrojích pro disky.",
+    "opticalProfileTitle": "Použita výchozí nastavení pro záchranu optických disků",
+    "opticalProfileBody": "Používá 2048bajtové sektory, přeskočení 1 MiB u radiálních škrábanců a 2 opakované průchody uložené jako obraz .iso. Hluboké škrábance mohou způsobit, že mechanika bude jeden sektor číst několik sekund."
   },
   "partitions": {
     "title": "Najít ztracené oddíly",
@@ -1009,7 +1032,9 @@
     "low": "Nízká",
     "percentFrames": "{{percent}} % snímků",
     "savedClipToast": "Uloženo {{name}} ({{size}})",
-    "savedPartialClipToast": "Uloženo {{name}} — některé části chyběly"
+    "savedPartialClipToast": "Uloženo {{name}} — některé části chyběly",
+    "cssEncrypted": "Šifrováno CSS",
+    "cssEncryptedTooltip": "Byla zjištěna komerční ochrana DVD proti kopírování (CSS). BringItBack šifrování neobchází."
   },
   "actions": {
     "openedImageToast": "Otevřeno {{name}} pouze pro čtení",

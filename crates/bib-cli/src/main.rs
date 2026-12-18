@@ -203,8 +203,8 @@ struct TargetArgs {
     /// Scan depth
     #[arg(long, short = 'm', value_enum, default_value = "fast")]
     mode: ModeArg,
-    /// Scan this checkpoint or snapshot (id from `bib inspect`)
-    #[arg(long)]
+    /// Scan this checkpoint, snapshot, optical session, or alternate tree (id from `bib inspect`)
+    #[arg(long, alias = "history-id")]
     history: Option<String>,
     /// Also carve plain-text files
     #[arg(long)]
@@ -542,7 +542,71 @@ pub(crate) fn scheme_name(s: PartitionScheme) -> &'static str {
         PartitionScheme::Gpt => "GPT",
         PartitionScheme::Mbr => "MBR",
         PartitionScheme::Apm => "Apple Partition Map",
+        PartitionScheme::OpticalToc => "Optical TOC",
         _ => "no partition table",
+    }
+}
+
+fn track_mode_name(m: bib_io::TrackMode) -> &'static str {
+    match m {
+        bib_io::TrackMode::Mode1 => "Mode 1 (2048)",
+        bib_io::TrackMode::Mode2Form1 => "Mode 2/Form 1",
+        bib_io::TrackMode::Mode2Form2 => "Mode 2/Form 2",
+        bib_io::TrackMode::Audio => "Audio (CD-DA)",
+        bib_io::TrackMode::Raw => "Raw (2352)",
+    }
+}
+
+fn history_kind_name(k: bib_fs::HistoryKind) -> &'static str {
+    match k {
+        bib_fs::HistoryKind::Checkpoint => "checkpoint",
+        bib_fs::HistoryKind::Snapshot => "snapshot",
+        bib_fs::HistoryKind::Journal => "journal",
+        bib_fs::HistoryKind::Generation => "generation",
+        bib_fs::HistoryKind::Session => "session",
+        bib_fs::HistoryKind::AlternateTree => "alternate tree",
+    }
+}
+
+/// Prints the optical disc session/track table, each line prefixed with `indent`.
+pub(crate) fn print_optical_layout(layout: &bib_io::OpticalLayout, indent: &str) {
+    let mut header = format!(
+        "{indent}Optical layout: {} session(s), {} track(s), {} sector(s)",
+        layout.sessions.len(),
+        layout.tracks.len(),
+        layout.total_sectors
+    );
+    match (&layout.disc_title, &layout.disc_performer) {
+        (Some(title), Some(perf)) => header.push_str(&format!(" — \"{title}\" by {perf}")),
+        (Some(title), None) => header.push_str(&format!(" — \"{title}\"")),
+        (None, Some(perf)) => header.push_str(&format!(" — {perf}")),
+        (None, None) => {}
+    }
+    println!("{header}");
+    for s in &layout.sessions {
+        let end = s.start_lba.saturating_add(s.sector_count);
+        println!(
+            "{indent}  Session {:>2}: tracks {:02}–{:02}  LBA {}..{} ({} sectors)",
+            s.number, s.first_track, s.last_track, s.start_lba, end, s.sector_count
+        );
+    }
+    for t in &layout.tracks {
+        let mut meta = String::new();
+        match (&t.title, &t.performer) {
+            (Some(title), Some(perf)) => meta.push_str(&format!("  \"{title}\" — {perf}")),
+            (Some(title), None) => meta.push_str(&format!("  \"{title}\"")),
+            (None, Some(perf)) => meta.push_str(&format!("  {perf}")),
+            (None, None) => {}
+        }
+        println!(
+            "{indent}  Track {:02} (S{})  {:<13}  LBA {}..{} ({} sectors){meta}",
+            t.number,
+            t.session,
+            track_mode_name(t.mode),
+            t.start_lba,
+            t.end_lba(),
+            t.sector_count
+        );
     }
 }
 
@@ -558,9 +622,13 @@ fn device_flags(d: &DeviceDescriptor) -> String {
     if d.is_removable {
         f.push("removable");
     }
-    f.push(if d.is_ssd { "SSD" } else { "HDD" });
-    if d.trim_likely {
-        f.push("TRIM");
+    if d.is_optical {
+        f.push("optical");
+    } else {
+        f.push(if d.is_ssd { "SSD" } else { "HDD" });
+        if d.trim_likely {
+            f.push("TRIM");
+        }
     }
     f.join(", ")
 }
@@ -569,7 +637,8 @@ fn device_flags(d: &DeviceDescriptor) -> String {
 struct DeviceWithSmart<'a> {
     #[serde(flatten)]
     device: &'a DeviceDescriptor,
-    smart: SmartHealth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    smart: Option<SmartHealth>,
 }
 
 fn smart_label(s: SmartStatus) -> &'static str {
@@ -585,7 +654,13 @@ fn devices(smart: bool, json: bool) -> CliResult {
     let devs = bib_engine::list_devices()?;
     let smart_map: Vec<Option<SmartHealth>> = if smart {
         devs.iter()
-            .map(|d| Some(read_smart_health(&d.path)))
+            .map(|d| {
+                if d.is_optical || bib_engine::devices::is_optical_device_path(Path::new(&d.path)) {
+                    None
+                } else {
+                    Some(read_smart_health(&d.path))
+                }
+            })
             .collect()
     } else {
         vec![None; devs.len()]
@@ -594,7 +669,7 @@ fn devices(smart: bool, json: bool) -> CliResult {
         if smart {
             let enriched: Vec<DeviceWithSmart<'_>> = devs
                 .iter()
-                .zip(smart_map.into_iter().flatten())
+                .zip(smart_map)
                 .map(|(device, smart)| DeviceWithSmart { device, smart })
                 .collect();
             print_json(&enriched)?;
@@ -608,8 +683,9 @@ fn devices(smart: bool, json: bool) -> CliResult {
         return Ok(ExitCode::SUCCESS);
     }
     for (d, sh) in devs.iter().zip(smart_map.iter()) {
+        let badge = if d.is_optical { " [optical]" } else { "" };
         println!(
-            "{:<22} {:>9}  {:<11} {}  ({})",
+            "{:<22} {:>9}  {:<11} {}{badge}  ({})",
             d.path,
             fmt::bytes(d.size_bytes),
             format!("{:?}", d.bus_type).to_ascii_uppercase(),
@@ -664,6 +740,9 @@ pub(crate) fn print_source_info(info: &SourceInfo, indent: &str) {
     if info.descriptor.trim_likely {
         println!("{indent}TRIM is likely enabled: deleted file contents may already be erased.");
     }
+    if let Some(layout) = &info.optical_layout {
+        print_optical_layout(layout, indent);
+    }
     for v in &info.volumes {
         let name = match v.partition {
             Some(n) => format!("#{n}"),
@@ -711,21 +790,42 @@ pub(crate) fn print_source_info(info: &SourceInfo, indent: &str) {
             ),
         }
         if !v.history_points.is_empty() {
-            let latest = v
-                .history_points
-                .iter()
-                .map(|h| h.sequence)
-                .max()
-                .unwrap_or(0);
-            println!(
-                "{indent}         {} history point(s), newest #{latest}: {}",
-                v.history_points.len(),
-                v.history_points
+            let has_optical_history = v.history_points.iter().any(|h| {
+                matches!(
+                    h.kind,
+                    bib_fs::HistoryKind::Session | bib_fs::HistoryKind::AlternateTree
+                )
+            });
+            if has_optical_history {
+                println!(
+                    "{indent}         {} history point(s) (pass --history-id <id> to `bib scan`):",
+                    v.history_points.len()
+                );
+                for h in &v.history_points {
+                    println!(
+                        "{indent}           [{}] {}  (--history-id {})",
+                        history_kind_name(h.kind),
+                        h.label,
+                        h.id
+                    );
+                }
+            } else {
+                let latest = v
+                    .history_points
                     .iter()
-                    .map(|h| h.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+                    .map(|h| h.sequence)
+                    .max()
+                    .unwrap_or(0);
+                println!(
+                    "{indent}         {} history point(s), newest #{latest}: {}",
+                    v.history_points.len(),
+                    v.history_points
+                        .iter()
+                        .map(|h| h.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
         }
         if let Some(e) = &v.open_error {
             println!("{indent}         could not open: {e}");

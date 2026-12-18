@@ -26,7 +26,8 @@ export function Sidebar() {
   const [carvedOpen, setCarvedOpen] = useState(false);
 
   const showCarved = session.mode === "deep" || counts.carved > 0;
-  const showCheckpoints = session.fs === "apfs" || session.fs === "btrfs" || session.fs === "zfs" || counts.checkpoints > 0;
+  const isOpticalFs = session.fs === "udf" || session.fs === "iso9660";
+  const showCheckpoints = session.checkpoints.length > 0 || session.fs === "apfs" || session.fs === "btrfs" || session.fs === "zfs" || counts.checkpoints > 0;
 
   // Automatically reveal Advanced if user navigates into an advanced view
   useEffect(() => {
@@ -115,7 +116,13 @@ export function Sidebar() {
                 )}
               </>
             )}
-            {showCheckpoints && item({ kind: "checkpoints" }, <History size={14} />, t("sidebar.checkpoints"), counts.checkpoints)}
+            {showCheckpoints &&
+              item(
+                { kind: "checkpoints" },
+                <History size={14} />,
+                isOpticalFs ? t("checkpoints.sessionsAndTrees") : t("sidebar.checkpoints"),
+                isOpticalFs && counts.checkpoints === 0 ? session.checkpoints.length : counts.checkpoints,
+              )}
             {item({ kind: "lost" }, <FolderSearch size={14} />, t("sidebar.lostFolders"), counts.lost)}
             <div className="mx-2 my-1.5 h-px bg-line" role="separator" />
             <PowerTools />

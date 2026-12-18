@@ -230,7 +230,24 @@
     "openImageFile": "Файл образу диска…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx та інші",
     "openSparseBundle": "Папка .sparsebundle…",
-    "openSparseBundleDesc": "Папка Apple .sparsebundle (наприклад, Time Machine)"
+    "openSparseBundleDesc": "Папка Apple .sparsebundle (наприклад, Time Machine)",
+    "mediaOptical": "Оптичний",
+    "opticalSessions_one": "{{count}} сесія",
+    "opticalSessions_few": "{{count}} сесії",
+    "opticalSessions_many": "{{count}} сесій",
+    "opticalSessions_other": "{{count}} сесії",
+    "opticalDataTracks_one": "{{count}} доріжка даних",
+    "opticalDataTracks_few": "{{count}} доріжки даних",
+    "opticalDataTracks_many": "{{count}} доріжок даних",
+    "opticalDataTracks_other": "{{count}} доріжки даних",
+    "opticalAudioTracks_one": "{{count}} аудіодоріжка",
+    "opticalAudioTracks_few": "{{count}} аудіодоріжки",
+    "opticalAudioTracks_many": "{{count}} аудіодоріжок",
+    "opticalAudioTracks_other": "{{count}} аудіодоріжки",
+    "opticalTracks_one": "{{count}} доріжка",
+    "opticalTracks_few": "{{count}} доріжки",
+    "opticalTracks_many": "{{count}} доріжок",
+    "opticalTracks_other": "{{count}} доріжки"
   },
   "sidebar": {
     "files": "Файли",
@@ -382,7 +399,10 @@
     "latest": "Остання",
     "mergedView": "Об'єднаний вигляд",
     "snapshot": "Знімок",
-    "recoverableCount": "можна відновити: {{count}}"
+    "recoverableCount": "можна відновити: {{count}}",
+    "sessionsAndTrees": "Сесії та дерева",
+    "session": "Сесія",
+    "alternateTree": "Альтернативне дерево"
   },
   "detail": {
     "fileDetailsAria": "Відомості про файл",
@@ -825,7 +845,10 @@
     "errorFallback": "Диск перестав відповідати або не вдалося записати в місце призначення.",
     "errorMapSaved": "Поточний прогрес збережено у файлі карти, тому ви зможете продовжити пізніше.",
     "stoppedWithMap": "Зупинено. Прогрес збережено у файлі карти: запустіть знову з тим самим образом і файлом .map, щоб продовжити з місця зупинки.",
-    "stoppedNoMap": "Зупинено. Частковий образ неповний — видаліть його або почніть спочатку."
+    "stoppedNoMap": "Зупинено. Частковий образ неповний — видаліть його або почніть спочатку.",
+    "isoImageDesc": "Образ ISO (.iso) — стандартна посекторна копія (2048 байтів), зрозуміла BringItBack та дисковим утилітам.",
+    "opticalProfileTitle": "Застосовано параметри порятунку оптичних дисків",
+    "opticalProfileBody": "Використовуються сектори 2048 байтів, пропуск 1 МіБ для радіальних подряпин і 2 повторні проходи зі збереженням у файл .iso. За глибоких подряпин привід може повторювати читання сектора по кілька секунд."
   },
   "partitions": {
     "title": "Пошук втрачених розділів",
@@ -1009,7 +1032,9 @@
     "low": "Низька",
     "percentFrames": "{{percent}}% кадрів",
     "savedClipToast": "Збережено {{name}} ({{size}})",
-    "savedPartialClipToast": "Збережено {{name}} — деякі частини відсутні"
+    "savedPartialClipToast": "Збережено {{name}} — деякі частини відсутні",
+    "cssEncrypted": "Шифрування CSS",
+    "cssEncryptedTooltip": "Виявлено комерційний захист DVD від копіювання (CSS). BringItBack не обходить шифрування."
   },
   "actions": {
     "openedImageToast": "Відкрито {{name}} лише для читання",

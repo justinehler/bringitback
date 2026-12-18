@@ -20,13 +20,15 @@
 //! | Apple `.sparseimage` (`sprs`) | [`SparseImageBlockDevice`] |
 //! | VirtualBox `.vdi` (fixed, dynamic) | [`VdiBlockDevice`] |
 //! | AFF4 `.aff4` (Standard v1.0 and pre-standard; stored, deflate, Snappy, LZ4) | [`Aff4BlockDevice`] |
+//! | Optical disc images (`.bin`/`.cue`, `.ccd`/`.img`, `.nrg`, raw 2352-byte CD) | [`OpticalBlockDevice`] |
 //!
 //! [`open_image_auto`] picks the right reader from the file's magic numbers (and, for
-//! split images and sparse bundles, its name or directory layout).
+//! split images, sparse bundles and optical cue/ccd descriptors, its name or layout).
 
 pub mod aff4;
 pub mod dmg;
 pub mod e01;
+pub mod optical;
 pub mod qcow2;
 pub mod raw_split;
 pub mod sparsebundle;
@@ -50,6 +52,9 @@ use crate::{BlockDevice, FileBlockDevice, Result};
 pub use aff4::{Aff4BlockDevice, Aff4Compression, Aff4Info, Aff4StreamInfo};
 pub use dmg::{DmgBlockDevice, DmgChunkKind};
 pub use e01::{E01BlockDevice, E01Info};
+pub use optical::{
+    OpticalBlockDevice, OpticalLayout, OpticalSession, OpticalTrack, SectorGeometry, TrackMode,
+};
 pub use qcow2::{Qcow2BlockDevice, Qcow2Compression};
 pub use raw_split::{ConcatBlockDevice, SplitRawBlockDevice};
 pub use sparsebundle::{SparseBundleBlockDevice, SparseBundleInfo};
@@ -87,6 +92,14 @@ pub enum ImageFormat {
     Vdi,
     /// AFF4 forensic container.
     Aff4,
+    /// Optical disc image with a `.cue` sheet and `.bin`/`.wav` track file(s).
+    CueBin,
+    /// CloneCD optical disc image (`.ccd` + `.img`).
+    CloneCd,
+    /// Nero Burning ROM optical disc image (`.nrg`).
+    NeroNrg,
+    /// Raw 2352-byte CD-ROM image detected by consecutive sector sync headers.
+    RawOptical2352,
 }
 
 impl ImageFormat {
@@ -105,6 +118,10 @@ impl ImageFormat {
             ImageFormat::SparseImage => "Apple sparse image",
             ImageFormat::Vdi => "VirtualBox VDI",
             ImageFormat::Aff4 => "AFF4 forensic image",
+            ImageFormat::CueBin => "Optical disc image (CUE/BIN)",
+            ImageFormat::CloneCd => "CloneCD optical image (CCD/IMG)",
+            ImageFormat::NeroNrg => "Nero optical image (NRG)",
+            ImageFormat::RawOptical2352 => "Raw 2352-byte CD-ROM image",
         }
     }
 }
@@ -141,6 +158,9 @@ pub fn detect_format_from_bytes(head: &[u8], tail: &[u8], len: u64) -> ImageForm
     if vhd::parse_footer_lenient(tail).is_some() || vhd::parse_footer(head).is_ok() {
         return ImageFormat::Vhd;
     }
+    if optical::looks_like_nrg_footer(tail, len) {
+        return ImageFormat::NeroNrg;
+    }
     ImageFormat::Raw
 }
 
@@ -165,9 +185,29 @@ pub fn detect_image_format(path: &Path) -> Result<ImageFormat> {
     if raw_split::looks_split(path) {
         return Ok(ImageFormat::SplitRaw);
     }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("cue") && optical::looks_like_cue_file(path)? {
+            return Ok(ImageFormat::CueBin);
+        }
+        if ext.eq_ignore_ascii_case("ccd") && optical::looks_like_ccd_file(path)? {
+            return Ok(ImageFormat::CloneCd);
+        }
+    }
     let file = FileBlockDevice::open(path)?;
     let (head, tail) = head_and_tail(&file)?;
-    Ok(detect_format_from_bytes(&head, &tail, file.len()))
+    let fmt = detect_format_from_bytes(&head, &tail, file.len());
+    if fmt == ImageFormat::Raw
+        && file.len() >= u64::from(optical::OPTICAL_RAW_SECTOR_SIZE) * 2
+        && file
+            .len()
+            .is_multiple_of(u64::from(optical::OPTICAL_RAW_SECTOR_SIZE))
+    {
+        let cd_head: [u8; 2368] = util::read_head(&file, 0)?;
+        if optical::looks_like_raw_2352_cd(&cd_head, file.len()) {
+            return Ok(ImageFormat::RawOptical2352);
+        }
+    }
+    Ok(fmt)
 }
 
 /// Opens the image at `path` with the right reader and reports its format.
@@ -182,6 +222,12 @@ pub fn open_image(path: &Path) -> Result<(Arc<dyn BlockDevice>, ImageFormat)> {
         ImageFormat::SparseBundle => Arc::new(SparseBundleBlockDevice::open(path)?),
         ImageFormat::Vmdk => Arc::new(VmdkBlockDevice::open(path)?),
         ImageFormat::E01 => Arc::new(E01BlockDevice::open(path)?),
+        ImageFormat::CueBin => Arc::new(OpticalBlockDevice::open_cue(path)?),
+        ImageFormat::CloneCd => Arc::new(OpticalBlockDevice::open_ccd(path)?),
+        ImageFormat::NeroNrg => Arc::new(OpticalBlockDevice::open_nrg(path)?),
+        ImageFormat::RawOptical2352 => Arc::new(OpticalBlockDevice::open_raw_2352(Arc::new(
+            FileBlockDevice::open(path)?,
+        ))?),
         ImageFormat::Raw => {
             let file = FileBlockDevice::open(path)?;
             let head: [u8; 8] = util::read_head(&file, 0)?;
@@ -205,7 +251,18 @@ pub fn open_image_auto(path: &Path) -> Result<Arc<dyn BlockDevice>> {
 /// reference other files need a path: use [`open_image`] for those.
 pub fn open_device_auto(dev: Arc<dyn BlockDevice>) -> Result<(Arc<dyn BlockDevice>, ImageFormat)> {
     let (head, tail) = head_and_tail(dev.as_ref())?;
-    let format = detect_format_from_bytes(&head, &tail, dev.len());
+    let mut format = detect_format_from_bytes(&head, &tail, dev.len());
+    if format == ImageFormat::Raw
+        && dev.len() >= u64::from(optical::OPTICAL_RAW_SECTOR_SIZE) * 2
+        && dev
+            .len()
+            .is_multiple_of(u64::from(optical::OPTICAL_RAW_SECTOR_SIZE))
+    {
+        let cd_head: [u8; 2368] = util::read_head(dev.as_ref(), 0)?;
+        if optical::looks_like_raw_2352_cd(&cd_head, dev.len()) {
+            format = ImageFormat::RawOptical2352;
+        }
+    }
     Ok((open_device_as(dev, format)?, format))
 }
 
@@ -221,9 +278,16 @@ fn open_device_as(dev: Arc<dyn BlockDevice>, format: ImageFormat) -> Result<Arc<
         ImageFormat::SparseImage => Arc::new(SparseImageBlockDevice::new(dev)?),
         ImageFormat::Vdi => Arc::new(VdiBlockDevice::new(dev)?),
         ImageFormat::Aff4 => Arc::new(Aff4BlockDevice::new(dev)?),
+        ImageFormat::NeroNrg => Arc::new(OpticalBlockDevice::from_nrg_device(dev)?),
+        ImageFormat::RawOptical2352 => Arc::new(OpticalBlockDevice::open_raw_2352(dev)?),
         ImageFormat::SparseBundle => {
             return Err(crate::invalid_input(
                 "a sparse bundle is a directory of band files: open it by path",
+            ))
+        }
+        ImageFormat::CueBin | ImageFormat::CloneCd => {
+            return Err(crate::invalid_input(
+                "CUE/BIN and CloneCD optical images reference companion files: open them by path",
             ))
         }
     })

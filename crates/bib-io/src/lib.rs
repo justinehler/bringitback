@@ -53,7 +53,10 @@ pub use imager::{
     BadRange, BlockStatus, DiskImager, ImageSink, ImagingMap, ImagingOptions, ImagingPhase,
     ImagingProgress, ImagingReport, MapBlock,
 };
-pub use images::{detect_image_format, open_device_auto, open_image, open_image_auto, ImageFormat};
+pub use images::{
+    detect_image_format, open_device_auto, open_image, open_image_auto, ImageFormat,
+    OpticalBlockDevice, OpticalLayout, OpticalSession, OpticalTrack, SectorGeometry, TrackMode,
+};
 pub use smart::{read_smart_health, SmartHealth, SmartStatus};
 
 /// Result type of every [`BlockDevice`] operation.

@@ -24,10 +24,11 @@ export type FilesystemKind =
   | "jfs"
   | "udf"
   | "iso9660"
+  | "audiocd"
   | "ufs"
   | "unknown";
 
-export type MediaKind = "ssd" | "hdd" | "flash" | "image";
+export type MediaKind = "ssd" | "hdd" | "flash" | "optical" | "image";
 export type BusKind = "usb" | "thunderbolt" | "nvme" | "sata" | "sd" | "image";
 
 export type EncryptionKind = "filevault" | "bitlocker" | "luks" | "veracrypt" | "zfs" | "bcachefs";
@@ -54,7 +55,7 @@ export interface EncryptionInfo {
   uncertain?: boolean;
 }
 
-export type AdvisoryCode = "trim" | "quickFormatted" | "smartWarning" | "imageReadOnly" | "systemVolume" | "degradedPool";
+export type AdvisoryCode = "trim" | "quickFormatted" | "smartWarning" | "imageReadOnly" | "systemVolume" | "degradedPool" | "opticalMedia";
 
 export interface Advisory {
   code: AdvisoryCode;
@@ -94,6 +95,13 @@ export interface SmartInfo {
   summary: string;
 }
 
+export interface OpticalSummary {
+  sessions: number;
+  dataTracks: number;
+  audioTracks: number;
+  format?: string;
+}
+
 export interface DeviceInfo {
   id: string;
   name: string;
@@ -115,6 +123,8 @@ export interface DeviceInfo {
   imagePath?: string;
   /** Set for assembled RAID arrays and logical volumes. */
   virtualInfo?: VirtualDeviceInfo;
+  /** Set for optical drives and multi-session / cue-sheet optical disc images. */
+  opticalSummary?: OpticalSummary;
 }
 
 export type VirtualKind =
@@ -148,9 +158,11 @@ export interface ScanPhase {
 export interface CheckpointInfo {
   xid: number;
   timestamp: string;
-  kind: "checkpoint" | "snapshot";
-  /** Snapshot name, e.g. a Time Machine local snapshot. */
+  kind: "checkpoint" | "snapshot" | "session" | "tree";
+  /** Snapshot, session, or alternate tree name (e.g. a Time Machine snapshot, "Session 1", or "ISO 9660 (bridge)"). */
   name?: string;
+  /** Optional stable history identifier for non-xid trees/sessions. */
+  historyId?: string;
   fileCount: number;
   /** Files visible here that the current tree no longer has. */
   recoverableCount: number;
@@ -406,6 +418,8 @@ export interface ImagingRequest {
   skipSize?: number | null;
   /** Read the first copying pass backward from the end of the drive. */
   reverse?: boolean | null;
+  /** Apply optical disc rescue defaults (2048-byte sector alignment and scratch skip-ahead). */
+  opticalProfile?: boolean | null;
 }
 
 export type ImagingPhase = "copying" | "trimming" | "splitting" | "retrying" | "done";
@@ -734,6 +748,8 @@ export interface ReassembledClip {
   size: number;
   brand: string;
   codec?: string;
+  audioCodec?: string;
+  cssEncrypted?: boolean;
   width?: number;
   height?: number;
   durationSec?: number;

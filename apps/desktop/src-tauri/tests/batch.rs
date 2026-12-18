@@ -734,6 +734,7 @@ fn md_mirror_auto_assembles_and_manual_raid0_reassembles() {
             max_retries: None,
             skip_size: None,
             reverse: None,
+            optical_profile: None,
         })
         .unwrap();
     let fin = wait_job(&s.sink.imaging, |p: &ImagingProgress| {
@@ -936,6 +937,7 @@ fn multi_pass_imager_reports_phases_and_honours_the_map() {
         max_retries: Some(2),
         skip_size: Some(1 << 20),
         reverse: Some(true),
+        optical_profile: None,
     };
     let job = b.create_disk_image(req.clone()).unwrap();
     let fin = wait_job(&s.sink.imaging, |p: &ImagingProgress| {

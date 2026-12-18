@@ -97,6 +97,9 @@ pub struct DeviceDescriptor {
     pub is_internal: bool,
     /// Solid-state storage (SSD, NVMe, flash).
     pub is_ssd: bool,
+    /// `true` when the device is an optical disc drive or optical disc image (CD, DVD, Blu-ray).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_optical: bool,
     /// `true` when the device is an SSD that very likely honours TRIM/UNMAP, in which
     /// case the contents of deleted files have probably been discarded by the controller
     /// and recovery expectations should be lowered.
@@ -126,6 +129,7 @@ impl DeviceDescriptor {
             is_removable: false,
             is_internal: false,
             is_ssd: false,
+            is_optical: false,
             trim_likely: false,
             bus_type: BusType::Image,
             partitions: Vec::new(),
@@ -149,6 +153,7 @@ mod tests {
             is_removable: true,
             is_internal: false,
             is_ssd: true,
+            is_optical: false,
             trim_likely: false,
             bus_type: BusType::Usb,
             partitions: vec![DevicePartition {
@@ -165,8 +170,16 @@ mod tests {
         };
         let json = serde_json::to_string(&d).unwrap();
         assert!(json.contains("\"bus_type\":\"usb\""));
+        assert!(!json.contains("is_optical"));
         let back: DeviceDescriptor = serde_json::from_str(&json).unwrap();
         assert_eq!(back, d);
+
+        let mut opt = d;
+        opt.is_optical = true;
+        let opt_json = serde_json::to_string(&opt).unwrap();
+        assert!(opt_json.contains("\"is_optical\":true"));
+        let opt_back: DeviceDescriptor = serde_json::from_str(&opt_json).unwrap();
+        assert_eq!(opt_back, opt);
     }
 
     #[test]

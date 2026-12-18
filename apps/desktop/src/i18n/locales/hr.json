@@ -213,7 +213,20 @@
     "openImageFile": "Datoteka slike diska…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx i više",
     "openSparseBundle": "Mapa .sparsebundle…",
-    "openSparseBundleDesc": "Apple .sparsebundle mapa (npr. Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle mapa (npr. Time Machine)",
+    "mediaOptical": "Optički",
+    "opticalSessions_one": "{{count}} sesija",
+    "opticalSessions_few": "{{count}} sesije",
+    "opticalSessions_other": "{{count}} sesija",
+    "opticalDataTracks_one": "{{count}} podatkovni zapis",
+    "opticalDataTracks_few": "{{count}} podatkovna zapisa",
+    "opticalDataTracks_other": "{{count}} podatkovnih zapisa",
+    "opticalAudioTracks_one": "{{count}} audio zapis",
+    "opticalAudioTracks_few": "{{count}} audio zapisa",
+    "opticalAudioTracks_other": "{{count}} audio zapisa",
+    "opticalTracks_one": "{{count}} zapis",
+    "opticalTracks_few": "{{count}} zapisa",
+    "opticalTracks_other": "{{count}} zapisa"
   },
   "sidebar": {
     "files": "Datoteke",
@@ -364,7 +377,10 @@
     "latest": "Najnovije",
     "mergedView": "Spojeni prikaz",
     "snapshot": "Snimka stanja",
-    "recoverableCount": "moguće oporaviti: {{count}}"
+    "recoverableCount": "moguće oporaviti: {{count}}",
+    "sessionsAndTrees": "Sesije i stabla",
+    "session": "Sesija",
+    "alternateTree": "Alternativno stablo"
   },
   "detail": {
     "fileDetailsAria": "Pojedinosti o datoteci",
@@ -802,7 +818,10 @@
     "errorFallback": "Disk je prestao odgovarati ili nije bilo moguće pisati na odredište.",
     "errorMapSaved": "Dosadašnji napredak spremljen je u datoteci karte pa možete nastaviti kasnije.",
     "stoppedWithMap": "Zaustavljeno. Napredak je spremljen u datoteci karte: pokrenite ponovno s istom slikom i .map datotekom kako biste nastavili gdje ste stali.",
-    "stoppedNoMap": "Zaustavljeno. Djelomična slika je nepotpuna; izbrišite je ili počnite ispočetka."
+    "stoppedNoMap": "Zaustavljeno. Djelomična slika je nepotpuna; izbrišite je ili počnite ispočetka.",
+    "isoImageDesc": "ISO slika (.iso), standardna kopija sektora od 2048 bajtova čitljiva u BringItBack i alatima za diskove.",
+    "opticalProfileTitle": "Primijenjene zadane postavke za spašavanje optičkog diska",
+    "opticalProfileBody": "Koristi sektore od 2048 bajtova, preskakanje od 1 MiB za radijalne ogrebotine i 2 ponovna prolaza spremljena kao .iso slika. Teške ogrebotine mogu uzrokovati da pogon ponavlja čitanje nekoliko sekundi po sektoru."
   },
   "partitions": {
     "title": "Pronađi izgubljene particije",
@@ -986,7 +1005,9 @@
     "low": "Niska",
     "percentFrames": "{{percent}}% sličica",
     "savedClipToast": "Spremljeno {{name}} ({{size}})",
-    "savedPartialClipToast": "Spremljeno {{name}} — neki dijelovi su nedostajali"
+    "savedPartialClipToast": "Spremljeno {{name}} — neki dijelovi su nedostajali",
+    "cssEncrypted": "CSS šifrirano",
+    "cssEncryptedTooltip": "Otkrivena je komercijalna DVD zaštita od kopiranja (CSS). BringItBack ne zaobilazi šifriranje."
   },
   "actions": {
     "openedImageToast": "Otvoreno {{name}} samo za čitanje",

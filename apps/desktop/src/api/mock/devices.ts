@@ -204,6 +204,43 @@ export function initialDevices(): DeviceInfo[] {
         }),
       ],
     },
+    {
+      id: "dev-optical",
+      name: "Family Camcorder DVD-R",
+      model: "USB SuperDrive DVD-R",
+      vendor: "HL-DT-ST",
+      node: "/dev/sr0",
+      bus: "usb",
+      media: "optical",
+      size: 4_707_319_808,
+      sectorSize: 2048,
+      isInternal: false,
+      isRemovable: true,
+      isSystem: false,
+      trim: { supported: false, enabled: false },
+      opticalSummary: { sessions: 2, dataTracks: 2, audioTracks: 0, format: "DVD-R" },
+      advisories: [
+        {
+          code: "opticalMedia",
+          level: "info",
+          title: "Optical disc media",
+          body: "Multi-session DVD-R with 2 sessions. Create an .iso image first if surface scratches cause slow reads.",
+        },
+      ],
+      partitions: [
+        part({
+          id: "opt-udf",
+          deviceId: "dev-optical",
+          name: "FAMILY_DVD",
+          node: "sr0s1",
+          fs: "udf",
+          size: 4_120_000_000,
+          used: 3_480_000_000,
+          offset: 0,
+          mountPoint: "/Volumes/FAMILY_DVD",
+        }),
+      ],
+    },
   ];
 }
 

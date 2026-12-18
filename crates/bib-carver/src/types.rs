@@ -181,6 +181,8 @@ pub enum SignatureKind {
     Matroska,
     /// AVI (RIFF), including OpenDML `AVIX` extensions.
     Avi,
+    /// MPEG-1 / MPEG-2 Program Stream (`.mpg`, `.vob`, `.vro`, VCD `.dat`).
+    MpegPs,
     /// PDF.
     Pdf,
     /// ZIP and ZIP-based documents (OOXML, iWork, EPUB, ODF, JAR, APK).
@@ -244,7 +246,7 @@ const GIB: u64 = 1 << 30;
 
 impl SignatureKind {
     /// Every detector family.
-    pub const ALL: [SignatureKind; 37] = [
+    pub const ALL: [SignatureKind; 38] = [
         SignatureKind::Jpeg,
         SignatureKind::Png,
         SignatureKind::Gif,
@@ -254,6 +256,7 @@ impl SignatureKind {
         SignatureKind::Isobmff,
         SignatureKind::Matroska,
         SignatureKind::Avi,
+        SignatureKind::MpegPs,
         SignatureKind::Pdf,
         SignatureKind::Zip,
         SignatureKind::Rtf,
@@ -298,6 +301,7 @@ impl SignatureKind {
             SignatureKind::Isobmff => 256 * GIB,
             SignatureKind::Matroska => 256 * GIB,
             SignatureKind::Avi => 64 * GIB,
+            SignatureKind::MpegPs => 64 * GIB,
             SignatureKind::Pdf => 512 * MIB,
             SignatureKind::Zip => 16 * GIB,
             SignatureKind::Rtf => 256 * MIB,
@@ -341,6 +345,7 @@ impl SignatureKind {
             SignatureKind::Isobmff => "isobmff",
             SignatureKind::Matroska => "matroska",
             SignatureKind::Avi => "avi",
+            SignatureKind::MpegPs => "mpeg_ps",
             SignatureKind::Pdf => "pdf",
             SignatureKind::Zip => "zip",
             SignatureKind::Rtf => "rtf",

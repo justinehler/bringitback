@@ -196,7 +196,16 @@
     "openImageFile": "Disk image file…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx at iba pa",
     "openSparseBundle": "Sparse bundle folder…",
-    "openSparseBundleDesc": "Apple .sparsebundle folder (hal. Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle folder (hal. Time Machine)",
+    "mediaOptical": "Optikal",
+    "opticalSessions_one": "{{count}} session",
+    "opticalSessions_other": "{{count}} session",
+    "opticalDataTracks_one": "{{count}} data track",
+    "opticalDataTracks_other": "{{count}} data track",
+    "opticalAudioTracks_one": "{{count}} audio track",
+    "opticalAudioTracks_other": "{{count}} audio track",
+    "opticalTracks_one": "{{count}} track",
+    "opticalTracks_other": "{{count}} track"
   },
   "sidebar": {
     "files": "Mga File",
@@ -346,7 +355,10 @@
     "latest": "Pinakabago",
     "mergedView": "Pinagsamang view",
     "snapshot": "Snapshot",
-    "recoverableCount": "{{count}} maaaring i-recover"
+    "recoverableCount": "{{count}} maaaring i-recover",
+    "sessionsAndTrees": "Mga session at tree",
+    "session": "Session",
+    "alternateTree": "Alternatibong tree"
   },
   "detail": {
     "fileDetailsAria": "Mga detalye ng file",
@@ -779,7 +791,10 @@
     "errorFallback": "Huminto sa pagtugon ang drive o hindi masulatan ang destinasyon.",
     "errorMapSaved": "Naka-save ang progreso sa ngayon sa map file, kaya maaari mo itong ituloy mamaya.",
     "stoppedWithMap": "Nahinto. Naka-save ang progreso sa map file: magsimula muli gamit ang parehong image at map file upang ituloy kung saan ka huminto.",
-    "stoppedNoMap": "Nahinto. Hindi kumpleto ang bahagyang image; i-delete ito o magsimula muli."
+    "stoppedNoMap": "Nahinto. Hindi kumpleto ang bahagyang image; i-delete ito o magsimula muli.",
+    "isoImageDesc": "ISO image (.iso), karaniwang 2048-byte sector copy na nababasa ng BringItBack at mga disc tool.",
+    "opticalProfileTitle": "Nailapat ang mga default para sa optical disc rescue",
+    "opticalProfileBody": "Gumagamit ng 2048-byte sector, 1 MiB skip-ahead para sa mga gasgas, at 2 retry pass na naka-save bilang .iso image. Maaaring mag-retry nang ilang segundo bawat sector ang drive sa malalalim na gasgas."
   },
   "partitions": {
     "title": "Hanapin ang mga nawalang partisyon",
@@ -963,7 +978,9 @@
     "low": "Mababa",
     "percentFrames": "{{percent}}% ng mga frame",
     "savedClipToast": "Na-save ang {{name}} ({{size}})",
-    "savedPartialClipToast": "Na-save ang {{name}} — may ilang bahaging nawawala"
+    "savedPartialClipToast": "Na-save ang {{name}} — may ilang bahaging nawawala",
+    "cssEncrypted": "Naka-encrypt sa CSS",
+    "cssEncryptedTooltip": "May natukoy na komersyal na proteksyon sa kopya ng DVD (CSS). Hindi nilalampasan ng BringItBack ang encryption."
   },
   "actions": {
     "openedImageToast": "Binuksan ang {{name}} nang read-only",

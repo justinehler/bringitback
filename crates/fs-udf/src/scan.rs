@@ -751,12 +751,104 @@ fn own_sweep(obs: &mut FeSweep<'_, '_>) -> bool {
     true
 }
 
-/// Scans an ISO 9660 volume.
+/// Scans a historical UDF tree (an older VAT revision or earlier optical session)
+/// without running the partition-wide orphan sweep.
+pub fn scan_udf_history(
+    vol: &UdfVolume<'_>,
+    opts: &ScanOptions,
+    em: &mut Emitter<'_>,
+    deleted: bool,
+    source: EntrySource,
+) -> Result<(), BibFsError> {
+    for w in &vol.warnings {
+        em.warn(w.clone());
+    }
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut seen: HashSet<LbAddr> = HashSet::new();
+    let mut parsed: HashSet<u64> = HashSet::new();
+
+    em.phase("history tree");
+    match vol
+        .file_set()
+        .and_then(|(r, _, _)| Some((r, vol.read_fe(r)?)))
+    {
+        None => em.warn("root directory unreadable (File Set Descriptor or root ICB damaged)"),
+        Some((root, rfe)) => {
+            seen.insert(root);
+            let mut queue = VecDeque::from([(rfe, None::<u64>, 0usize)]);
+            let mut steps = 0usize;
+            while let Some((dir, dir_id, depth)) = queue.pop_front() {
+                steps += 1;
+                if steps & 0xFF == 0 {
+                    opts.check_cancelled()?;
+                }
+                let content = read_dir_content(vol, &dir, MAX_DIR_BYTES, &mut parsed);
+                for fid in parse_fids(&content) {
+                    if fid.is_parent() || fid.is_deleted() {
+                        continue;
+                    }
+                    let a = fid.icb.loc;
+                    if nodes.len() >= MAX_ENTRIES || !seen.insert(a) {
+                        continue;
+                    }
+                    match vol.read_fe(a) {
+                        Some(fe) => {
+                            let mut n =
+                                fe_node(vol, &fe, a.key(), dir_id, &fid.name, deleted, source);
+                            n.health = Some(RecoveryHealth::Intact);
+                            if fe.is_dir() && depth < MAX_DEPTH {
+                                queue.push_back((fe, Some(a.key()), depth + 1));
+                            }
+                            nodes.push(n);
+                        }
+                        None => {
+                            em.warn(format!(
+                                "file entry of {:?} (block {}) unreadable",
+                                fid.name, a.lbn
+                            ));
+                            let mut meta = Map::new();
+                            meta.insert("icb_block".into(), json!(a.lbn));
+                            meta.insert("file_entry_unreadable".into(), json!(true));
+                            nodes.push(Node {
+                                id: a.key(),
+                                parent: dir_id,
+                                name: fid.name.clone(),
+                                kind: fid_kind(&fid),
+                                deleted,
+                                source,
+                                health: Some(RecoveryHealth::Unknown),
+                                meta,
+                                ..Node::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    em.phase("emit");
+    emit_nodes(nodes, None, opts, em).map(|_| ())
+}
+
+/// Scans an ISO 9660 volume (live tree).
 pub fn scan_iso(
     dev: &dyn BlockDevice,
     vol: &IsoVolume,
     opts: &ScanOptions,
     em: &mut Emitter<'_>,
+) -> Result<(), BibFsError> {
+    scan_iso_mode(dev, vol, opts, em, false, EntrySource::Live)
+}
+
+/// Scans an ISO 9660 volume with explicit `deleted` and `source` classification
+/// (used for earlier multi-session burns and UDF/ISO bridge trees).
+pub fn scan_iso_mode(
+    dev: &dyn BlockDevice,
+    vol: &IsoVolume,
+    opts: &ScanOptions,
+    em: &mut Emitter<'_>,
+    deleted: bool,
+    source: EntrySource,
 ) -> Result<(), BibFsError> {
     let (vd, rr_skip) = match (&vol.joliet, vol.rock_ridge) {
         (_, Some(skip)) => (&vol.pvd, Some(skip)),
@@ -871,8 +963,8 @@ pub fn scan_iso(
                 created: rr.as_ref().and_then(|r| r.created),
                 modified: rr.as_ref().and_then(|r| r.modified).or(first.recorded),
                 accessed: rr.as_ref().and_then(|r| r.accessed),
-                deleted: false,
-                source: EntrySource::Live,
+                deleted,
+                source,
                 health: Some(RecoveryHealth::Intact),
                 extents,
                 inline,

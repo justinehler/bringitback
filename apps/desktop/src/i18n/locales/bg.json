@@ -196,7 +196,16 @@
     "openImageFile": "Файл с дисков образ…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx и други",
     "openSparseBundle": "Папка sparse bundle…",
-    "openSparseBundleDesc": "Папка Apple .sparsebundle (напр. Time Machine)"
+    "openSparseBundleDesc": "Папка Apple .sparsebundle (напр. Time Machine)",
+    "mediaOptical": "Оптичен",
+    "opticalSessions_one": "{{count}} сесия",
+    "opticalSessions_other": "{{count}} сесии",
+    "opticalDataTracks_one": "{{count}} пътека с данни",
+    "opticalDataTracks_other": "{{count}} пътеки с данни",
+    "opticalAudioTracks_one": "{{count}} аудио пътека",
+    "opticalAudioTracks_other": "{{count}} аудио пътеки",
+    "opticalTracks_one": "{{count}} пътека",
+    "opticalTracks_other": "{{count}} пътеки"
   },
   "sidebar": {
     "files": "Файлове",
@@ -346,7 +355,10 @@
     "latest": "Последно",
     "mergedView": "Обединен изглед",
     "snapshot": "Моментна снимка",
-    "recoverableCount": "{{count}} възстановими"
+    "recoverableCount": "{{count}} възстановими",
+    "sessionsAndTrees": "Сесии и дървета",
+    "session": "Сесия",
+    "alternateTree": "Алтернативно дърво"
   },
   "detail": {
     "fileDetailsAria": "Подробности за файла",
@@ -779,7 +791,10 @@
     "errorFallback": "Дискът спря да отговаря или не можа да се запише в дестинацията.",
     "errorMapSaved": "Напредъкът досега е запазен във файла с картата, за да можете да възобновите по-късно.",
     "stoppedWithMap": "Спряно. Напредъкът е запазен във файла с картата: стартирайте отново със същия образ и файл с карта, за да продължите.",
-    "stoppedNoMap": "Спряно. Частичният образ е непълен; изтрийте го или започнете отначало."
+    "stoppedNoMap": "Спряно. Частичният образ е непълен; изтрийте го или започнете отначало.",
+    "isoImageDesc": "ISO образ (.iso), стандартно копие със сектори от 2048 байта, четимо от BringItBack и дискови инструменти.",
+    "opticalProfileTitle": "Приложени са настройки за спасяване на оптичен диск",
+    "opticalProfileBody": "Използва сектори от 2048 байта, прескачане на 1 MiB при радиални драскотини и 2 повторни опита, запазени като .iso образ. Тежките драскотини може да накарат устройството да повтаря опита по няколко секунди на сектор."
   },
   "partitions": {
     "title": "Намери изгубени дялове",
@@ -963,7 +978,9 @@
     "low": "Ниска",
     "percentFrames": "{{percent}}% от кадрите",
     "savedClipToast": "Запазено {{name}} ({{size}})",
-    "savedPartialClipToast": "Запазено {{name}} — някои части липсваха"
+    "savedPartialClipToast": "Запазено {{name}} — някои части липсваха",
+    "cssEncrypted": "CSS криптиран",
+    "cssEncryptedTooltip": "Открита е търговска DVD защита срещу копиране (CSS). BringItBack не заобикаля криптирането."
   },
   "actions": {
     "openedImageToast": "Отворено {{name}} само за четене",

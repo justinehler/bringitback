@@ -311,18 +311,12 @@ impl ScanHandle {
         let checkpoints = live
             .history
             .iter()
-            .map(|h| CheckpointInfo {
-                xid: h.sequence,
-                timestamp: iso_ms(h.timestamp.unwrap_or(live.started_ms)),
-                kind: if h.kind == HistoryKind::Snapshot {
-                    CheckpointKind::Snapshot
-                } else {
-                    CheckpointKind::Checkpoint
-                },
-                name: (h.kind == HistoryKind::Snapshot).then(|| h.label.clone()),
-                file_count: h.entry_count.unwrap_or(0),
-                recoverable_count: live.view_recoverable.get(&h.sequence).copied().unwrap_or(0),
-                valid: true,
+            .map(|h| {
+                convert::checkpoint_info(
+                    h,
+                    live.started_ms,
+                    live.view_recoverable.get(&h.sequence).copied().unwrap_or(0),
+                )
             })
             .collect();
         crate::models::ScanSession {
@@ -675,6 +669,22 @@ impl Backend {
                 }
                 fn block_size(&self) -> u32 {
                     self.inner.block_size()
+                }
+                fn optical_layout(&self) -> Option<&bib_io::OpticalLayout> {
+                    self.inner.optical_layout()
+                }
+                fn read_raw_optical_sector(
+                    &self,
+                    lba: u64,
+                    buf: &mut [u8; 2352],
+                ) -> Option<std::io::Result<()>> {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return Some(Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "scan stopped",
+                        )));
+                    }
+                    self.inner.read_raw_optical_sector(lba, buf)
                 }
             }
             let stoppable: Arc<dyn BlockDevice> = Arc::new(StoppableDevice {
@@ -1527,7 +1537,8 @@ fn is_local_device_path(lower: &str) -> bool {
     if let Some(rest) = lower.strip_prefix(r"\\.\") {
         return (drive(rest) && rest.len() == 2)
             || numbered(rest, "physicaldrive")
-            || numbered(rest, "harddiskvolume");
+            || numbered(rest, "harddiskvolume")
+            || numbered(rest, "cdrom");
     }
     false
 }

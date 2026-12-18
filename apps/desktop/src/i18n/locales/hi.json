@@ -196,7 +196,16 @@
     "openImageFile": "डिस्क इमेज फ़ाइल…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx और अन्य",
     "openSparseBundle": "Sparse bundle फ़ोल्डर…",
-    "openSparseBundleDesc": "Apple .sparsebundle फ़ोल्डर (जैसे Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle फ़ोल्डर (जैसे Time Machine)",
+    "mediaOptical": "ऑप्टिकल",
+    "opticalSessions_one": "{{count}} सत्र",
+    "opticalSessions_other": "{{count}} सत्र",
+    "opticalDataTracks_one": "{{count}} डेटा ट्रैक",
+    "opticalDataTracks_other": "{{count}} डेटा ट्रैक",
+    "opticalAudioTracks_one": "{{count}} ऑडियो ट्रैक",
+    "opticalAudioTracks_other": "{{count}} ऑडियो ट्रैक",
+    "opticalTracks_one": "{{count}} ट्रैक",
+    "opticalTracks_other": "{{count}} ट्रैक"
   },
   "sidebar": {
     "files": "फ़ाइलें",
@@ -346,7 +355,10 @@
     "latest": "नवीनतम",
     "mergedView": "मर्ज किया गया दृश्य",
     "snapshot": "स्नैपशॉट",
-    "recoverableCount": "{{count}} रिकवर करने योग्य"
+    "recoverableCount": "{{count}} रिकवर करने योग्य",
+    "sessionsAndTrees": "सत्र और ट्री",
+    "session": "सत्र",
+    "alternateTree": "वैकल्पिक ट्री"
   },
   "detail": {
     "fileDetailsAria": "फ़ाइल विवरण",
@@ -779,7 +791,10 @@
     "errorFallback": "ड्राइव ने प्रतिक्रिया देना बंद कर दिया या गंतव्य पर लिखा नहीं जा सका।",
     "errorMapSaved": "अब तक की प्रगति मैप फ़ाइल में सहेजी गई है, इसलिए आप बाद में जारी रख सकते हैं।",
     "stoppedWithMap": "रुका हुआ। प्रगति मैप फ़ाइल में सहेजी गई है: जहाँ छोड़ा था वहीं से जारी रखने के लिए उसी इमेज और मैप फ़ाइल के साथ फिर शुरू करें।",
-    "stoppedNoMap": "रुका हुआ। आंशिक इमेज अधूरी है; इसे हटाएँ या फिर से शुरू करें।"
+    "stoppedNoMap": "रुका हुआ। आंशिक इमेज अधूरी है; इसे हटाएँ या फिर से शुरू करें।",
+    "isoImageDesc": "ISO इमेज (.iso), मानक 2048-बाइट सेक्टर कॉपी जिसे BringItBack और डिस्क टूल पढ़ सकते हैं।",
+    "opticalProfileTitle": "ऑप्टिकल डिस्क रिकवरी डिफ़ॉल्ट लागू किए गए",
+    "opticalProfileBody": "2048-बाइट सेक्टर, रेडियल खरोंच के लिए 1 MiB स्किप-अहेड और .iso इमेज के रूप में सहेजे गए 2 रीट्राई पास उपयोग करता है। गहरी खरोंच पर ड्राइव प्रति सेक्टर कई सेकंड तक पुनः प्रयास कर सकती है।"
   },
   "partitions": {
     "title": "खोए हुए विभाजन खोजें",
@@ -963,7 +978,9 @@
     "low": "कम",
     "percentFrames": "{{percent}}% फ़्रेम",
     "savedClipToast": "{{name}} सहेजा गया ({{size}})",
-    "savedPartialClipToast": "{{name}} सहेजा गया — कुछ हिस्से लापता थे"
+    "savedPartialClipToast": "{{name}} सहेजा गया — कुछ हिस्से लापता थे",
+    "cssEncrypted": "CSS एन्क्रिप्टेड",
+    "cssEncryptedTooltip": "व्यावसायिक DVD कॉपी सुरक्षा (CSS) का पता चला है। BringItBack एन्क्रिप्शन को बायपास नहीं करता है।"
   },
   "actions": {
     "openedImageToast": "{{name}} केवल-पढ़ने के लिए खोला गया",

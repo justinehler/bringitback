@@ -196,7 +196,16 @@
     "openImageFile": "வட்டுப் படக் கோப்பு…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx மற்றும் பல",
     "openSparseBundle": "Sparse bundle கோப்புறை…",
-    "openSparseBundleDesc": "Apple .sparsebundle கோப்புறை (எ.கா. Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle கோப்புறை (எ.கா. Time Machine)",
+    "mediaOptical": "ஒளியியல்",
+    "opticalSessions_one": "{{count}} அமர்வு",
+    "opticalSessions_other": "{{count}} அமர்வுகள்",
+    "opticalDataTracks_one": "{{count}} தரவுத் தடம்",
+    "opticalDataTracks_other": "{{count}} தரவுத் தடங்கள்",
+    "opticalAudioTracks_one": "{{count}} ஒலித் தடம்",
+    "opticalAudioTracks_other": "{{count}} ஒலித் தடங்கள்",
+    "opticalTracks_one": "{{count}} தடம்",
+    "opticalTracks_other": "{{count}} தடங்கள்"
   },
   "sidebar": {
     "files": "கோப்புகள்",
@@ -346,7 +355,10 @@
     "latest": "சமீபத்தியது",
     "mergedView": "இணைக்கப்பட்ட காட்சி",
     "snapshot": "ஸ்னாப்ஷாட்",
-    "recoverableCount": "{{count}} மீட்கக்கூடியவை"
+    "recoverableCount": "{{count}} மீட்கக்கூடியவை",
+    "sessionsAndTrees": "அமர்வுகள் & மரங்கள்",
+    "session": "அமர்வு",
+    "alternateTree": "மாற்று மரம்"
   },
   "detail": {
     "fileDetailsAria": "கோப்பு விவரங்கள்",
@@ -779,7 +791,10 @@
     "errorFallback": "இயக்கி பதிலளிப்பதை நிறுத்தியது அல்லது இலக்கில் எழுத முடியவில்லை.",
     "errorMapSaved": "இதுவரை உள்ள முன்னேற்றம் வரைபடக் கோப்பில் சேமிக்கப்பட்டுள்ளது, எனவே பின்னர் தொடரலாம்.",
     "stoppedWithMap": "நிறுத்தப்பட்டது. முன்னேற்றம் வரைபடக் கோப்பில் சேமிக்கப்பட்டுள்ளது: விட்ட இடத்திலிருந்து தொடர அதே படம் மற்றும் வரைபடக் கோப்புடன் மீண்டும் தொடங்கவும்.",
-    "stoppedNoMap": "நிறுத்தப்பட்டது. பகுதியளவு படம் முழுமையற்றது; அதை நீக்கவும் அல்லது மீண்டும் தொடங்கவும்."
+    "stoppedNoMap": "நிறுத்தப்பட்டது. பகுதியளவு படம் முழுமையற்றது; அதை நீக்கவும் அல்லது மீண்டும் தொடங்கவும்.",
+    "isoImageDesc": "ISO படம் (.iso), BringItBack மற்றும் வட்டுக் கருவிகள் படிக்கக்கூடிய நிலையான 2048-பைட் செக்டர் நகல்.",
+    "opticalProfileTitle": "ஒளியியல் வட்டு மீட்பு இயல்புநிலைகள் பயன்படுத்தப்பட்டன",
+    "opticalProfileBody": "2048-பைட் செக்டர்கள், கீறல்களுக்கு 1 MiB தாவல் மற்றும் .iso படமாகச் சேமிக்கப்படும் 2 மறுமுயற்சி சுற்றுகளைப் பயன்படுத்துகிறது. ஆழமான கீறல்களில் இயக்கி ஒரு செக்டருக்குப் பல வினாடிகள் மறுமுயற்சி செய்யலாம்."
   },
   "partitions": {
     "title": "தொலைந்த பகிர்வுகளைக் கண்டறி",
@@ -963,7 +978,9 @@
     "low": "குறைந்த",
     "percentFrames": "{{percent}}% ஃபிரேம்கள்",
     "savedClipToast": "{{name}} சேமிக்கப்பட்டது ({{size}})",
-    "savedPartialClipToast": "{{name}} சேமிக்கப்பட்டது — சில பகுதிகள் காணவில்லை"
+    "savedPartialClipToast": "{{name}} சேமிக்கப்பட்டது — சில பகுதிகள் காணவில்லை",
+    "cssEncrypted": "CSS குறியாக்கம்",
+    "cssEncryptedTooltip": "வணிக DVD நகல் பாதுகாப்பு (CSS) கண்டறியப்பட்டது. BringItBack குறியாக்கத்தைத் தவிர்க்காது."
   },
   "actions": {
     "openedImageToast": "{{name}} படிக்க மட்டுமேயாகத் திறக்கப்பட்டது",

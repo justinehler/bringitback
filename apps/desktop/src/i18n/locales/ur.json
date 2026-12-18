@@ -196,7 +196,16 @@
     "openImageFile": "ڈسک امیج فائل…",
     "openImageFileDesc": ".dmg، .sparseimage، .E01، .AFF4، .vmdk، .vdi، .vhdx اور مزید",
     "openSparseBundle": "اسپارس بنڈل فولڈر…",
-    "openSparseBundleDesc": "Apple .sparsebundle فولڈر (مثلاً Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle فولڈر (مثلاً Time Machine)",
+    "mediaOptical": "آپٹیکل",
+    "opticalSessions_one": "{{count}} سیشن",
+    "opticalSessions_other": "{{count}} سیشنز",
+    "opticalDataTracks_one": "{{count}} ڈیٹا ٹریک",
+    "opticalDataTracks_other": "{{count}} ڈیٹا ٹریکس",
+    "opticalAudioTracks_one": "{{count}} آڈیو ٹریک",
+    "opticalAudioTracks_other": "{{count}} آڈیو ٹریکس",
+    "opticalTracks_one": "{{count}} ٹریک",
+    "opticalTracks_other": "{{count}} ٹریکس"
   },
   "sidebar": {
     "files": "فائلیں",
@@ -346,7 +355,10 @@
     "latest": "تازہ ترین",
     "mergedView": "ضم شدہ منظر",
     "snapshot": "اسنیپ شاٹ",
-    "recoverableCount": "{{count}} قابلِ بحالی"
+    "recoverableCount": "{{count}} قابلِ بحالی",
+    "sessionsAndTrees": "سیشنز اور ٹریز",
+    "session": "سیشن",
+    "alternateTree": "متبادل ٹری"
   },
   "detail": {
     "fileDetailsAria": "فائل کی تفصیلات",
@@ -779,7 +791,10 @@
     "errorFallback": "ڈرائیو نے جواب دینا بند کر دیا یا منزل پر لکھا نہیں جا سکا۔",
     "errorMapSaved": "اب تک کی پیش رفت میپ فائل میں محفوظ ہے، تاکہ آپ بعد میں جاری رکھ سکیں۔",
     "stoppedWithMap": "رک گیا۔ پیش رفت میپ فائل میں محفوظ ہے: جہاں چھوڑا تھا وہاں سے جاری رکھنے کے لیے اسی امیج اور میپ فائل کے ساتھ دوبارہ شروع کریں۔",
-    "stoppedNoMap": "رک گیا۔ جزوی امیج نامکمل ہے؛ اسے حذف کریں یا دوبارہ شروع کریں۔"
+    "stoppedNoMap": "رک گیا۔ جزوی امیج نامکمل ہے؛ اسے حذف کریں یا دوبارہ شروع کریں۔",
+    "isoImageDesc": "ISO امیج (.iso)، معیاری 2048 بائٹ سیکٹر کاپی جو BringItBack اور ڈسک ٹولز میں پڑھی جا سکتی ہے۔",
+    "opticalProfileTitle": "آپٹیکل ڈسک ریسکیو کی طے شدہ ترتیبات لاگو ہو گئیں",
+    "opticalProfileBody": "2048 بائٹ سیکٹرز، ریڈیل خراشوں کے لیے 1 MiB اسکیپ اور .iso امیج کے طور پر محفوظ کردہ 2 ری ٹرائی پاسز استعمال کرتا ہے۔ گہری خراشوں پر ڈرائیو فی سیکٹر کئی سیکنڈ تک دوبارہ کوشش کر سکتی ہے۔"
   },
   "partitions": {
     "title": "گمشدہ پارٹیشنز تلاش کریں",
@@ -963,7 +978,9 @@
     "low": "کم",
     "percentFrames": "{{percent}}% فریمز",
     "savedClipToast": "{{name}} محفوظ ہو گئی ({{size}})",
-    "savedPartialClipToast": "{{name}} محفوظ ہو گئی — کچھ حصے غائب تھے"
+    "savedPartialClipToast": "{{name}} محفوظ ہو گئی — کچھ حصے غائب تھے",
+    "cssEncrypted": "CSS انکرپٹڈ",
+    "cssEncryptedTooltip": "کمرشل DVD کاپی پروٹیکشن (CSS) کا پتہ چلا ہے۔ BringItBack انکرپشن کو بائی پاس نہیں کرتا۔"
   },
   "actions": {
     "openedImageToast": "{{name}} صرف پڑھنے کے لیے کھولی گئی",

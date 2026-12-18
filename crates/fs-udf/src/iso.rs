@@ -1,6 +1,8 @@
 //! ISO 9660 / ECMA-119 with Joliet (UCS-2 supplementary volume descriptors) and Rock
 //! Ridge (SUSP / RRIP system-use entries).
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
 use bib_fs::BlockDevice;
 
 use bib_io::bytes::{le16, le32, slice, u8_at, utf16be};
@@ -15,6 +17,11 @@ pub const SECTOR: u64 = 2048;
 pub const MAX_VDS: u64 = 64;
 /// Most continuation areas followed per record.
 pub const MAX_CE: usize = 16;
+/// Maximum number of ISO 9660 sessions discovered on a single disc.
+pub const MAX_SESSIONS: usize = 64;
+/// Bounded window (in sectors) scanned after each session's `volume_space` when
+/// discovering multi-session plain `.iso` images without a CUE sheet.
+const FALLBACK_SCAN_WINDOW: u64 = 256;
 
 /// Directory record file flags.
 pub mod flags {
@@ -145,6 +152,8 @@ pub struct VolDesc {
 /// The volume descriptors of an ISO 9660 volume.
 #[derive(Debug, Clone, Default)]
 pub struct IsoVolume {
+    /// Disc-absolute starting LBA of this session (`0` for the first/only session).
+    pub session_start_lba: u64,
     /// Primary volume descriptor.
     pub pvd: VolDesc,
     /// Joliet supplementary descriptor.
@@ -156,7 +165,9 @@ pub struct IsoVolume {
 }
 
 fn a_string(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).trim_end().to_string()
+    String::from_utf8_lossy(b)
+        .trim_end_matches(|c: char| c == '\0' || c.is_whitespace())
+        .to_string()
 }
 
 fn parse_vd(b: &[u8], sector: u64, joliet: bool) -> Option<VolDesc> {
@@ -167,7 +178,9 @@ fn parse_vd(b: &[u8], sector: u64, joliet: bool) -> Option<VolDesc> {
     let root = DirRecord::parse(slice(b, 156, 34), sector * SECTOR + 156)?;
     let text = |o: usize, n: usize| {
         if joliet {
-            utf16be(slice(b, o, n)).trim_end().to_string()
+            utf16be(slice(b, o, n))
+                .trim_end_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_string()
         } else {
             a_string(slice(b, o, n))
         }
@@ -186,13 +199,24 @@ fn parse_vd(b: &[u8], sector: u64, joliet: bool) -> Option<VolDesc> {
 }
 
 impl IsoVolume {
-    /// Reads the volume descriptor set.
+    /// Reads the volume descriptor set at LBA 0.
     pub fn open(dev: &dyn BlockDevice) -> Option<Self> {
-        let mut v = IsoVolume::default();
+        Self::open_at(dev, 0)
+    }
+
+    /// Reads the volume descriptor set for a session starting at disc-absolute
+    /// `session_start_lba`. All directory record extents remain disc-absolute.
+    pub fn open_at(dev: &dyn BlockDevice, session_start_lba: u64) -> Option<Self> {
+        let mut v = IsoVolume {
+            session_start_lba,
+            ..IsoVolume::default()
+        };
         let mut have_pvd = false;
+        let vd_base = session_start_lba.checked_add(VD_START)?;
         for i in 0..MAX_VDS {
-            let s = VD_START + i;
-            let b = read_vec(dev, s * SECTOR, SECTOR as usize, SECTOR as usize)?;
+            let s = vd_base.checked_add(i)?;
+            let off = s.checked_mul(SECTOR)?;
+            let b = read_vec(dev, off, SECTOR as usize, SECTOR as usize)?;
             if slice(&b, 1, 5) != b"CD001" {
                 break;
             }
@@ -217,20 +241,141 @@ impl IsoVolume {
         }
         // Rock Ridge: the root's "." record starts its system use with "SP".
         let bs = u64::from(v.pvd.block_size);
-        if let Some(b) = read_vec(
-            dev,
-            u64::from(v.pvd.root.extent) * bs,
-            SECTOR as usize,
-            SECTOR as usize,
-        ) {
-            if let Some(dot) = DirRecord::parse(&b, 0) {
-                let su = &dot.system_use;
-                if slice(su, 0, 2) == b"SP" && slice(su, 4, 2) == [0xBE, 0xEF] {
-                    v.rock_ridge = Some(u8_at(su, 6));
+        if let Some(root_off) = u64::from(v.pvd.root.extent).checked_mul(bs) {
+            if let Some(b) = read_vec(dev, root_off, SECTOR as usize, SECTOR as usize) {
+                if let Some(dot) = DirRecord::parse(&b, 0) {
+                    let su = &dot.system_use;
+                    if slice(su, 0, 2) == b"SP" && slice(su, 4, 2) == [0xBE, 0xEF] {
+                        v.rock_ridge = Some(u8_at(su, 6));
+                    }
                 }
             }
         }
         Some(v)
+    }
+
+    /// Discovers all ISO 9660 sessions on `dev`, ordered ascending by `session_start_lba`
+    /// (Session 1, Session 2, ...). The last element is the newest/live session.
+    pub fn discover_sessions(dev: &dyn BlockDevice) -> Vec<Self> {
+        let dev_sectors = dev.len() / SECTOR;
+        let mut initial_candidates: BTreeSet<u64> = BTreeSet::new();
+        initial_candidates.insert(0);
+        if let Some(layout) = dev.optical_layout() {
+            for lba in layout.data_session_start_lbas() {
+                initial_candidates.insert(lba);
+            }
+        }
+
+        let mut found: BTreeMap<u64, Self> = BTreeMap::new();
+        for lba in initial_candidates {
+            if found.len() >= MAX_SESSIONS {
+                break;
+            }
+            if let Some(vol) = Self::open_at(dev, lba) {
+                found.insert(lba, vol);
+            }
+        }
+
+        // Bounded fallback probing after each session's `volume_space` so multi-session
+        // plain `.iso` files work even without a `.cue` sheet.
+        const CD_GAPS: [u64; 4] = [6750, 6900, 11250, 11400];
+        const CHUNK_SECTORS: u64 = 64;
+        let mut probed_anchors: HashSet<u64> = HashSet::new();
+
+        loop {
+            if found.len() >= MAX_SESSIONS {
+                break;
+            }
+            let mut next_anchors: Vec<(u64, u64)> = Vec::new();
+            for (&start, vol) in &found {
+                let vs = u64::from(vol.pvd.volume_space);
+                if vs == 0 {
+                    continue;
+                }
+                for anchor in [vs, start.saturating_add(vs)] {
+                    if anchor > start
+                        && anchor.saturating_add(VD_START) < dev_sectors
+                        && probed_anchors.insert(anchor)
+                    {
+                        next_anchors.push((start, anchor));
+                    }
+                }
+            }
+            if next_anchors.is_empty() {
+                break;
+            }
+
+            let mut added_any = false;
+            for (prev_start, anchor) in next_anchors {
+                if found.len() >= MAX_SESSIONS {
+                    break;
+                }
+                let mut probe_lbas: Vec<u64> = Vec::new();
+                probe_lbas.push(anchor);
+                let aligned16 = anchor.div_ceil(16).saturating_mul(16);
+                if aligned16 != anchor {
+                    probe_lbas.push(aligned16);
+                }
+                for gap in CD_GAPS {
+                    probe_lbas.push(anchor.saturating_add(gap));
+                }
+
+                // Also scan a small bounded window after `anchor` for PVD signatures.
+                let scan_end = anchor
+                    .saturating_add(VD_START)
+                    .saturating_add(FALLBACK_SCAN_WINDOW)
+                    .min(dev_sectors);
+                let mut cur = anchor;
+                while cur < scan_end {
+                    let count = CHUNK_SECTORS.min(scan_end - cur);
+                    let bytes = (count as usize).saturating_mul(SECTOR as usize);
+                    if let Some(off) = cur.checked_mul(SECTOR) {
+                        if let Some(buf) = read_vec(dev, off, bytes, bytes) {
+                            for i in 0..count as usize {
+                                let sec = slice(&buf, i * SECTOR as usize, 7);
+                                if sec == b"\x01CD001\x01" {
+                                    let pvd_sec = cur + i as u64;
+                                    if let Some(sess_start) = pvd_sec.checked_sub(VD_START) {
+                                        if sess_start > prev_start
+                                            && !probe_lbas.contains(&sess_start)
+                                        {
+                                            probe_lbas.push(sess_start);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cur = cur.saturating_add(count);
+                }
+
+                for cand in probe_lbas {
+                    if found.len() >= MAX_SESSIONS {
+                        break;
+                    }
+                    if cand <= prev_start
+                        || found.contains_key(&cand)
+                        || cand.saturating_add(VD_START) >= dev_sectors
+                    {
+                        continue;
+                    }
+                    if let Some(vol) = Self::open_at(dev, cand) {
+                        // A genuine subsequent ISO session places its root directory at or
+                        // after the session start LBA (avoiding false positives from an
+                        // embedded `.iso` file stored inside an earlier session).
+                        if u64::from(vol.pvd.root.extent) >= cand && vol.pvd.volume_space > 0 {
+                            found.insert(cand, vol);
+                            added_any = true;
+                        }
+                    }
+                }
+            }
+            if !added_any {
+                break;
+            }
+        }
+
+        found.into_values().collect()
     }
 }
 

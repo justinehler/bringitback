@@ -196,7 +196,16 @@
     "openImageFile": "فایل ایمیج دیسک…",
     "openImageFileDesc": ".dmg، .sparseimage، .E01، .AFF4، .vmdk، .vdi، .vhdx و موارد بیشتر",
     "openSparseBundle": "پوشه بسته پراکنده…",
-    "openSparseBundleDesc": "پوشه Apple .sparsebundle (مانند Time Machine)"
+    "openSparseBundleDesc": "پوشه Apple .sparsebundle (مانند Time Machine)",
+    "mediaOptical": "نوری",
+    "opticalSessions_one": "{{count}} نشست",
+    "opticalSessions_other": "{{count}} نشست",
+    "opticalDataTracks_one": "{{count}} شیار داده",
+    "opticalDataTracks_other": "{{count}} شیار داده",
+    "opticalAudioTracks_one": "{{count}} شیار صوتی",
+    "opticalAudioTracks_other": "{{count}} شیار صوتی",
+    "opticalTracks_one": "{{count}} شیار",
+    "opticalTracks_other": "{{count}} شیار"
   },
   "sidebar": {
     "files": "فایل‌ها",
@@ -346,7 +355,10 @@
     "latest": "آخرین",
     "mergedView": "نمای ادغام‌شده",
     "snapshot": "اسنپ‌شات",
-    "recoverableCount": "{{count}} قابل بازیابی"
+    "recoverableCount": "{{count}} قابل بازیابی",
+    "sessionsAndTrees": "نشست‌ها و درخت‌ها",
+    "session": "نشست",
+    "alternateTree": "درخت جایگزین"
   },
   "detail": {
     "fileDetailsAria": "جزئیات فایل",
@@ -779,7 +791,10 @@
     "errorFallback": "درایو پاسخ نداد یا مقصد قابل نوشتن نبود.",
     "errorMapSaved": "پیشرفت تا اینجا در فایل نقشه ذخیره شده است تا بعداً ادامه دهید.",
     "stoppedWithMap": "متوقف شد. پیشرفت در فایل نقشه ذخیره است: برای ادامه از همان‌جا، دوباره با همان ایمیج و فایل نقشه شروع کنید.",
-    "stoppedNoMap": "متوقف شد. ایمیج ناقص است؛ آن را حذف کنید یا از نو شروع کنید."
+    "stoppedNoMap": "متوقف شد. ایمیج ناقص است؛ آن را حذف کنید یا از نو شروع کنید.",
+    "isoImageDesc": "تصویر ISO (.iso)، کپی استاندارد با سکتورهای 2048 بایتی قابل خواندن در BringItBack و ابزارهای دیسک.",
+    "opticalProfileTitle": "تنظیمات پیش‌فرض بازیابی دیسک نوری اعمال شد",
+    "opticalProfileBody": "از سکتورهای 2048 بایتی، پرش 1 MiB برای خط‌وخش‌های شعاعی و 2 دور تلاش مجدد با ذخیره به‌صورت تصویر .iso استفاده می‌کند. خط‌وخش شدید ممکن است باعث شود درایو برای هر سکتور چند ثانیه تلاش کند."
   },
   "partitions": {
     "title": "یافتن پارتیشن‌های گمشده",
@@ -963,7 +978,9 @@
     "low": "پایین",
     "percentFrames": "{{percent}}٪ از فریم‌ها",
     "savedClipToast": "{{name}} ذخیره شد ({{size}})",
-    "savedPartialClipToast": "{{name}} ذخیره شد — برخی بخش‌ها موجود نبود"
+    "savedPartialClipToast": "{{name}} ذخیره شد — برخی بخش‌ها موجود نبود",
+    "cssEncrypted": "رمزگذاری‌شده با CSS",
+    "cssEncryptedTooltip": "محافظت کپی تجاری DVD ‏(CSS) شناسایی شد. BringItBack رمزگذاری را دور نمی‌زند."
   },
   "actions": {
     "openedImageToast": "{{name}} به‌صورت فقط‌خواندنی باز شد",

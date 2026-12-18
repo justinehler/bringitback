@@ -728,24 +728,10 @@ impl Backend {
             } else {
                 raw
             };
-            sector = u64::from(dev.block_size().max(512));
-            let defaults = ImagingOptions::default();
-            let imager = DiskImager::new(ImagingOptions {
-                retry_bad_sectors: !req.skip_bad_sectors,
-                max_retries: if req.skip_bad_sectors {
-                    0
-                } else {
-                    req.max_retries
-                        .unwrap_or(u32::from(req.read_retries))
-                        .min(16)
-                },
-                skip_size: req.skip_size.unwrap_or(defaults.skip_size),
-                reverse: req.reverse.unwrap_or(false),
-                overwrite: true,
-                mapfile_path: Some(map_path.to_path_buf()),
-                stop_flag: Arc::clone(stop),
-                ..defaults
-            });
+            let is_optical = source.descriptor().is_optical || source.optical_layout().is_some();
+            let opts = resolve_imaging_options(req, is_optical, map_path, Arc::clone(stop));
+            sector = u64::from(opts.sector_size.max(dev.block_size()).max(512));
+            let imager = DiskImager::new(opts);
             let mut map = if resume {
                 bib_io::ImagingMap::load(map_path)?
             } else {
@@ -822,6 +808,45 @@ impl Backend {
             }
         }
         self.emit_imaging(&p);
+    }
+}
+
+/// Builds [`ImagingOptions`] for an imaging request, starting from
+/// [`ImagingOptions::optical_rescue`] when `req.optical_profile` is `Some(true)` or when
+/// `req.optical_profile` is `None` and the source is optical, then applying explicit
+/// overrides from `req`.
+pub(super) fn resolve_imaging_options(
+    req: &ImagingRequest,
+    is_optical: bool,
+    map_path: &Path,
+    stop: Arc<AtomicBool>,
+) -> ImagingOptions {
+    let use_optical = req.optical_profile.unwrap_or(is_optical);
+    let defaults = if use_optical {
+        ImagingOptions::optical_rescue()
+    } else {
+        ImagingOptions::default()
+    };
+    let max_retries = if req.skip_bad_sectors {
+        0
+    } else if let Some(m) = req.max_retries {
+        m.min(16)
+    } else if req.read_retries > 0 {
+        u32::from(req.read_retries).min(16)
+    } else if use_optical {
+        defaults.max_retries
+    } else {
+        0
+    };
+    ImagingOptions {
+        retry_bad_sectors: !req.skip_bad_sectors,
+        max_retries,
+        skip_size: req.skip_size.unwrap_or(defaults.skip_size),
+        reverse: req.reverse.unwrap_or(defaults.reverse),
+        overwrite: true,
+        mapfile_path: Some(map_path.to_path_buf()),
+        stop_flag: stop,
+        ..defaults
     }
 }
 

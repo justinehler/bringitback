@@ -179,7 +179,12 @@
     "openImageFile": "File citra disk…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx, dan lainnya",
     "openSparseBundle": "Folder sparse bundle…",
-    "openSparseBundleDesc": "Folder Apple .sparsebundle (misalnya Time Machine)"
+    "openSparseBundleDesc": "Folder Apple .sparsebundle (misalnya Time Machine)",
+    "mediaOptical": "Optik",
+    "opticalSessions_other": "{{count}} sesi",
+    "opticalDataTracks_other": "{{count}} trek data",
+    "opticalAudioTracks_other": "{{count}} trek audio",
+    "opticalTracks_other": "{{count}} trek"
   },
   "sidebar": {
     "files": "File",
@@ -328,7 +333,10 @@
     "latest": "Terbaru",
     "mergedView": "Tampilan gabungan",
     "snapshot": "Snapshot",
-    "recoverableCount": "{{count}} dapat dipulihkan"
+    "recoverableCount": "{{count}} dapat dipulihkan",
+    "sessionsAndTrees": "Sesi & pohon",
+    "session": "Sesi",
+    "alternateTree": "Pohon alternatif"
   },
   "detail": {
     "fileDetailsAria": "Detail file",
@@ -756,7 +764,10 @@
     "errorFallback": "Drive berhenti merespons atau tujuan tidak dapat ditulis.",
     "errorMapSaved": "Progres sejauh ini disimpan di file peta, sehingga Anda dapat melanjutkan nanti.",
     "stoppedWithMap": "Dihentikan. Progres disimpan di file peta: mulai lagi dengan citra dan file peta yang sama untuk melanjutkan dari tempat terakhir berhenti.",
-    "stoppedNoMap": "Dihentikan. Citra sebagian tidak lengkap; hapus atau mulai lagi."
+    "stoppedNoMap": "Dihentikan. Citra sebagian tidak lengkap; hapus atau mulai lagi.",
+    "isoImageDesc": "Image ISO (.iso), salinan sektor standar 2048 byte yang dapat dibaca BringItBack dan alat cakram.",
+    "opticalProfileTitle": "Default pemulihan cakram optik diterapkan",
+    "opticalProfileBody": "Menggunakan sektor 2048 byte, lompatan 1 MiB untuk goresan radial, dan 2 kali percobaan ulang yang disimpan sebagai image .iso. Goresan parah dapat membuat drive mencoba ulang beberapa detik per sektor."
   },
   "partitions": {
     "title": "Cari partisi hilang",
@@ -940,7 +951,9 @@
     "low": "Rendah",
     "percentFrames": "{{percent}}% bingkai",
     "savedClipToast": "{{name}} tersimpan ({{size}})",
-    "savedPartialClipToast": "{{name}} tersimpan — beberapa bagian hilang"
+    "savedPartialClipToast": "{{name}} tersimpan — beberapa bagian hilang",
+    "cssEncrypted": "Terenkripsi CSS",
+    "cssEncryptedTooltip": "Perlindungan salinan DVD komersial (CSS) terdeteksi. BringItBack tidak melewati enkripsi."
   },
   "actions": {
     "openedImageToast": "{{name}} dibuka hanya-baca",

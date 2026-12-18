@@ -30,6 +30,7 @@ pub enum FilesystemKind {
     Bcachefs,
     Reiserfs,
     Jfs,
+    AudioCd,
     Unknown,
 }
 
@@ -39,6 +40,7 @@ pub enum MediaKind {
     Ssd,
     Hdd,
     Flash,
+    Optical,
     Image,
 }
 
@@ -126,6 +128,8 @@ pub enum AdvisoryCode {
     SystemVolume,
     /// A multi-disk Btrfs / ZFS pool with member disks missing (data on them unreadable).
     DegradedPool,
+    /// An optical disc drive (CD, DVD, Blu-ray) where scratched media should be imaged first.
+    OpticalMedia,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +201,16 @@ pub struct SmartInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OpticalSummary {
+    pub sessions: u32,
+    pub data_tracks: u32,
+    pub audio_tracks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
     pub id: String,
     pub name: String,
@@ -220,6 +234,9 @@ pub struct DeviceInfo {
     /// Set for virtual devices: assembled RAID arrays and logical volumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_info: Option<VirtualDeviceInfo>,
+    /// Optical disc session and track summary, when the source carries an optical TOC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optical_summary: Option<OpticalSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +311,8 @@ pub struct ScanPhase {
 pub enum CheckpointKind {
     Checkpoint,
     Snapshot,
+    Session,
+    Tree,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,6 +326,8 @@ pub struct CheckpointInfo {
     pub file_count: u64,
     pub recoverable_count: u64,
     pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -820,6 +841,9 @@ pub struct ImagingRequest {
     /// Read the first copying pass backward from the end of the drive.
     #[serde(default)]
     pub reverse: Option<bool>,
+    /// Use the optical disc rescue profile (64 KiB chunks, 2048-byte sectors, 1 MiB skip, 2 retries).
+    #[serde(default)]
+    pub optical_profile: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1456,6 +1480,12 @@ pub struct ReassembledClip {
     pub total_samples: u64,
     /// Every sample was located and verified.
     pub complete: bool,
+    /// `true` when an MPEG-2 DVD clip carries CSS scrambling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub css_encrypted: bool,
+    /// Audio codec detected inside the clip (`ac3`, `mp2`, `lpcm`, `dts`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
 }
 
 /// Emitted on `bib://videorebuild/<job id>`.

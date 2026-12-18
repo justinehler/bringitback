@@ -196,7 +196,16 @@
     "openImageFile": "Fichier d'image disque…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx et plus",
     "openSparseBundle": "Dossier sparse bundle…",
-    "openSparseBundleDesc": "Dossier .sparsebundle Apple (p. ex. Time Machine)"
+    "openSparseBundleDesc": "Dossier .sparsebundle Apple (p. ex. Time Machine)",
+    "mediaOptical": "Optique",
+    "opticalSessions_one": "{{count}} session",
+    "opticalSessions_other": "{{count}} sessions",
+    "opticalDataTracks_one": "{{count}} piste de données",
+    "opticalDataTracks_other": "{{count}} pistes de données",
+    "opticalAudioTracks_one": "{{count}} piste audio",
+    "opticalAudioTracks_other": "{{count}} pistes audio",
+    "opticalTracks_one": "{{count}} piste",
+    "opticalTracks_other": "{{count}} pistes"
   },
   "sidebar": {
     "files": "Fichiers",
@@ -346,7 +355,10 @@
     "latest": "Dernier",
     "mergedView": "Vue fusionnée",
     "snapshot": "Instantané",
-    "recoverableCount": "{{count}} récupérables"
+    "recoverableCount": "{{count}} récupérables",
+    "sessionsAndTrees": "Sessions et arborescences",
+    "session": "Session",
+    "alternateTree": "Arborescence alternative"
   },
   "detail": {
     "fileDetailsAria": "Détails du fichier",
@@ -779,7 +791,10 @@
     "errorFallback": "Le disque ne répond plus ou la destination n’est pas accessible en écriture.",
     "errorMapSaved": "La progression jusqu’ici est enregistrée dans le fichier .map, vous pouvez donc reprendre plus tard.",
     "stoppedWithMap": "Arrêté. La progression est enregistrée dans le fichier .map : relancez avec la même image et le même fichier .map pour reprendre où vous en étiez.",
-    "stoppedNoMap": "Arrêté. L’image partielle est incomplète ; supprimez-la ou recommencez."
+    "stoppedNoMap": "Arrêté. L’image partielle est incomplète ; supprimez-la ou recommencez.",
+    "isoImageDesc": "Image ISO (.iso), copie standard par secteurs de 2048 octets lisible par BringItBack et les outils de disque.",
+    "opticalProfileTitle": "Paramètres de récupération optique appliqués",
+    "opticalProfileBody": "Utilise des secteurs de 2048 octets, un saut de 1 MiB pour les rayures radiales et 2 passes de nouvelle tentative enregistrées en image .iso. Les rayures profondes peuvent amener le lecteur à réessayer plusieurs secondes par secteur."
   },
   "partitions": {
     "title": "Chercher des partitions perdues",
@@ -963,7 +978,9 @@
     "low": "Faible",
     "percentFrames": "{{percent}} % des images",
     "savedClipToast": "{{name}} enregistré ({{size}})",
-    "savedPartialClipToast": "{{name}} enregistré — certaines parties manquaient"
+    "savedPartialClipToast": "{{name}} enregistré — certaines parties manquaient",
+    "cssEncrypted": "Chiffré CSS",
+    "cssEncryptedTooltip": "Une protection anticopie DVD commerciale (CSS) a été détectée. BringItBack ne contourne pas le chiffrement."
   },
   "actions": {
     "openedImageToast": "{{name}} ouvert en lecture seule",

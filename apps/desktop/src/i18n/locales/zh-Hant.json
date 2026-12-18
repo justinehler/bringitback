@@ -179,7 +179,12 @@
     "openImageFile": "磁碟映像檔案…",
     "openImageFileDesc": ".dmg、.sparseimage、.E01、.AFF4、.vmdk、.vdi、.vhdx 等",
     "openSparseBundle": "稀疏套件資料夾…",
-    "openSparseBundleDesc": "Apple .sparsebundle 資料夾（例如 Time Machine）"
+    "openSparseBundleDesc": "Apple .sparsebundle 資料夾（例如 Time Machine）",
+    "mediaOptical": "光碟",
+    "opticalSessions_other": "{{count}} 個區段",
+    "opticalDataTracks_other": "{{count}} 條資料軌",
+    "opticalAudioTracks_other": "{{count}} 條音訊軌",
+    "opticalTracks_other": "{{count}} 條音軌"
   },
   "sidebar": {
     "files": "檔案",
@@ -328,7 +333,10 @@
     "latest": "最新",
     "mergedView": "合併檢視",
     "snapshot": "快照",
-    "recoverableCount": "{{count}} 個可復原"
+    "recoverableCount": "{{count}} 個可復原",
+    "sessionsAndTrees": "區段與目錄樹",
+    "session": "區段",
+    "alternateTree": "備用目錄樹"
   },
   "detail": {
     "fileDetailsAria": "檔案詳細資訊",
@@ -756,7 +764,10 @@
     "errorFallback": "磁碟機停止回應或目的地無法寫入。",
     "errorMapSaved": "目前進度已儲存於對應檔中，您可以稍後繼續。",
     "stoppedWithMap": "已停止。進度已儲存於對應檔中：使用同一個映像與對應檔重新開始即可從中斷處繼續。",
-    "stoppedNoMap": "已停止。部分映像不完整，請將其刪除或重新開始。"
+    "stoppedNoMap": "已停止。部分映像不完整，請將其刪除或重新開始。",
+    "isoImageDesc": "ISO 映像檔 (.iso)，標準 2048 位元組磁區副本，可由 BringItBack 與光碟工具讀取。",
+    "opticalProfileTitle": "已套用光碟救援預設設定",
+    "opticalProfileBody": "使用 2048 位元組磁區、針對放射狀刮痕的 1 MiB 跳過步長與 2 次重試，並儲存為 .iso 映像檔。嚴重刮痕可能會使光碟機在單一磁區重試數秒。"
   },
   "partitions": {
     "title": "尋找遺失分割區",
@@ -940,7 +951,9 @@
     "low": "低",
     "percentFrames": "{{percent}}% 的影格",
     "savedClipToast": "已儲存 {{name}} ({{size}})",
-    "savedPartialClipToast": "已儲存 {{name}} — 部分內容遺失"
+    "savedPartialClipToast": "已儲存 {{name}} — 部分內容遺失",
+    "cssEncrypted": "CSS 加密",
+    "cssEncryptedTooltip": "偵測到商業 DVD 防拷保護 (CSS)。BringItBack 不會略過加密。"
   },
   "actions": {
     "openedImageToast": "已以唯讀方式開啟 {{name}}",

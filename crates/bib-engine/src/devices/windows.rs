@@ -14,7 +14,8 @@ const SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue';\
 disks=@(Get-Disk | Select-Object Number,FriendlyName,Size,BusType,LogicalSectorSize,IsBoot,IsSystem);\
 physical=@(Get-PhysicalDisk | Select-Object DeviceId,MediaType,BusType);\
 partitions=@(Get-Partition | Select-Object DiskNumber,PartitionNumber,Offset,Size,DriveLetter,Type);\
-volumes=@(Get-Volume | Select-Object DriveLetter,FileSystemLabel,FileSystem)\
+volumes=@(Get-Volume | Select-Object DriveLetter,FileSystemLabel,FileSystem);\
+optical=@(Get-CimInstance Win32_CDROMDrive | Select-Object DeviceID,Drive,Name,Size,MediaLoaded,VolumeName)\
 } | ConvertTo-Json -Depth 4 -Compress";
 
 pub(crate) fn run_powershell(script: &str) -> Option<Vec<u8>> {
@@ -194,6 +195,7 @@ pub(crate) fn parse(json: &[u8]) -> Vec<DeviceDescriptor> {
                 is_removable: removable,
                 is_internal: !removable && !matches!(bus, BusType::FireWire | BusType::Virtual),
                 is_ssd: ssd,
+                is_optical: false,
                 // Windows sends TRIM to SATA/NVMe SSDs by default (DisableDeleteNotify=0).
                 trim_likely: ssd && !matches!(bus, BusType::Usb | BusType::Virtual),
                 bus_type: bus,
@@ -206,6 +208,45 @@ pub(crate) fn parse(json: &[u8]) -> Vec<DeviceDescriptor> {
             .and_then(|n| n.parse::<u64>().ok())
             .unwrap_or(u64::MAX)
     });
+    for (idx, o) in items(root.get("optical")).into_iter().enumerate() {
+        let size_bytes = num(o, "Size").unwrap_or(0);
+        let media_loaded = o
+            .get("MediaLoaded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !media_loaded && size_bytes == 0 {
+            continue;
+        }
+        let path = text(o, "Drive")
+            .and_then(|drive| {
+                let bytes = drive.as_bytes();
+                (bytes.len() == 2
+                    && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+                    && bytes.get(1) == Some(&b':'))
+                .then(|| format!(r"\\.\{}", drive.to_ascii_uppercase()))
+            })
+            .unwrap_or_else(|| format!(r"\\.\CdRom{idx}"));
+        let name = match (text(o, "Name"), text(o, "VolumeName")) {
+            (Some(drive_name), Some(vol)) => format!("{drive_name} ({vol})"),
+            (Some(drive_name), None) => drive_name.to_string(),
+            (None, Some(vol)) => vol.to_string(),
+            (None, None) => "Optical Drive".to_string(),
+        };
+        out.push(DeviceDescriptor {
+            id: format!("cdrom{idx}"),
+            path,
+            name,
+            size_bytes,
+            sector_size: 2048,
+            is_removable: true,
+            is_internal: false,
+            is_ssd: false,
+            is_optical: true,
+            trim_likely: false,
+            bus_type: BusType::Unknown,
+            partitions: Vec::new(),
+        });
+    }
     out
 }
 
@@ -245,5 +286,37 @@ mod tests {
         assert_eq!(d[1].bus_type, BusType::Usb);
         assert!(d[1].is_removable && !d[1].is_internal && !d[1].trim_likely);
         assert_eq!(d[1].partitions[0].fs_type.as_deref(), Some("exFAT"));
+    }
+
+    #[test]
+    fn parses_optical_cdrom_drives() {
+        let json = br#"{
+            "disks": [],
+            "optical": [
+                {"DeviceID": "SCSI\\CDROM0", "Drive": "D:", "Name": "HL-DT-ST BD-RE", "Size": 4700372992, "MediaLoaded": true, "VolumeName": "BACKUP_2009"},
+                {"DeviceID": "SCSI\\CDROM1", "Drive": "E:", "Name": "Empty DVD", "Size": null, "MediaLoaded": false, "VolumeName": null},
+                {"DeviceID": "SCSI\\CDROM2", "Drive": null, "Name": "USB CD-RW", "Size": 681574400, "MediaLoaded": true, "VolumeName": ""}
+            ]
+        }"#;
+        let d = parse(json);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].id, "cdrom0");
+        assert_eq!(d[0].path, r"\\.\D:");
+        assert_eq!(d[0].name, "HL-DT-ST BD-RE (BACKUP_2009)");
+        assert_eq!(d[0].size_bytes, 4_700_372_992);
+        assert_eq!(d[0].sector_size, 2048);
+        assert!(
+            d[0].is_optical
+                && d[0].is_removable
+                && !d[0].is_internal
+                && !d[0].is_ssd
+                && !d[0].trim_likely
+        );
+
+        assert_eq!(d[1].id, "cdrom2");
+        assert_eq!(d[1].path, r"\\.\CdRom2");
+        assert_eq!(d[1].name, "USB CD-RW");
+        assert_eq!(d[1].size_bytes, 681_574_400);
+        assert!(d[1].is_optical);
     }
 }

@@ -196,7 +196,16 @@
     "openImageFile": "Diskbildefil…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx med flere",
     "openSparseBundle": "Sparse bundle-mappe…",
-    "openSparseBundleDesc": "Apple .sparsebundle-mappe (f.eks. Time Machine)"
+    "openSparseBundleDesc": "Apple .sparsebundle-mappe (f.eks. Time Machine)",
+    "mediaOptical": "Optisk",
+    "opticalSessions_one": "{{count}} økt",
+    "opticalSessions_other": "{{count}} økter",
+    "opticalDataTracks_one": "{{count}} dataspor",
+    "opticalDataTracks_other": "{{count}} dataspor",
+    "opticalAudioTracks_one": "{{count}} lydspor",
+    "opticalAudioTracks_other": "{{count}} lydspor",
+    "opticalTracks_one": "{{count}} spor",
+    "opticalTracks_other": "{{count}} spor"
   },
   "sidebar": {
     "files": "Filer",
@@ -346,7 +355,10 @@
     "latest": "Siste",
     "mergedView": "Sammenslått visning",
     "snapshot": "Øyeblikksbilde",
-    "recoverableCount": "{{count}} gjenopprettbare"
+    "recoverableCount": "{{count}} gjenopprettbare",
+    "sessionsAndTrees": "Økter og trær",
+    "session": "Økt",
+    "alternateTree": "Alternativt tre"
   },
   "detail": {
     "fileDetailsAria": "Fildetaljer",
@@ -779,7 +791,10 @@
     "errorFallback": "Stasjonen sluttet å svare, eller det gikk ikke an å skrive til målet.",
     "errorMapSaved": "Fremdriften hittil er lagret i kartfilen, så du kan gjenoppta senere.",
     "stoppedWithMap": "Stoppet. Fremdriften er lagret i kartfilen: start på nytt med samme bilde og kartfil for å fortsette der du slapp.",
-    "stoppedNoMap": "Stoppet. Det delvise bildet er ufullstendig; slett det eller start på nytt."
+    "stoppedNoMap": "Stoppet. Det delvise bildet er ufullstendig; slett det eller start på nytt.",
+    "isoImageDesc": "ISO-avbildning (.iso), standardkopi med 2048-byte-sektorer som kan leses av BringItBack og plateverktøy.",
+    "opticalProfileTitle": "Standardinnstillinger for optisk plate brukt",
+    "opticalProfileBody": "Bruker 2048-byte-sektorer, 1 MiB hopping over radielle riper og 2 nye forsøk lagret som en .iso-avbildning. Alvorlige riper kan få stasjonen til å prøve på nytt i flere sekunder per sektor."
   },
   "partitions": {
     "title": "Finn tapte partisjoner",
@@ -963,7 +978,9 @@
     "low": "Lav",
     "percentFrames": "{{percent}}% av bildene",
     "savedClipToast": "Lagret {{name}} ({{size}})",
-    "savedPartialClipToast": "Lagret {{name}} — noen deler manglet"
+    "savedPartialClipToast": "Lagret {{name}} — noen deler manglet",
+    "cssEncrypted": "CSS-kryptert",
+    "cssEncryptedTooltip": "Kommersiell DVD-kopibeskyttelse (CSS) ble oppdaget. BringItBack omgår ikke kryptering."
   },
   "actions": {
     "openedImageToast": "Åpnet {{name}} skrivebeskyttet",

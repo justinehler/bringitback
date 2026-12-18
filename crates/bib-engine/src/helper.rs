@@ -1216,7 +1216,15 @@ fn open_for_helper(path: &Path, allow_files: bool) -> std::io::Result<Arc<dyn Bl
                 format!("{} is not a disk device", path.display()),
             ));
         }
-        let alignment = if ft.is_char_device() { 4096 } else { 1 };
+        let alignment = if ft.is_char_device() {
+            if crate::devices::is_optical_device_path(&canonical) {
+                2048
+            } else {
+                4096
+            }
+        } else {
+            1
+        };
         let mut len = meta.len();
         if len == 0 {
             use std::io::{Seek, SeekFrom};

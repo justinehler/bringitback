@@ -179,7 +179,12 @@
     "openImageFile": "Tệp ảnh đĩa…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx và các định dạng khác",
     "openSparseBundle": "Thư mục sparse bundle…",
-    "openSparseBundleDesc": "Thư mục .sparsebundle của Apple (ví dụ: Time Machine)"
+    "openSparseBundleDesc": "Thư mục .sparsebundle của Apple (ví dụ: Time Machine)",
+    "mediaOptical": "Quang học",
+    "opticalSessions_other": "{{count}} phiên",
+    "opticalDataTracks_other": "{{count}} rãnh dữ liệu",
+    "opticalAudioTracks_other": "{{count}} rãnh âm thanh",
+    "opticalTracks_other": "{{count}} rãnh"
   },
   "sidebar": {
     "files": "Tệp",
@@ -328,7 +333,10 @@
     "latest": "Mới nhất",
     "mergedView": "Chế độ xem gộp",
     "snapshot": "Ảnh chụp nhanh",
-    "recoverableCount": "{{count}} có thể khôi phục"
+    "recoverableCount": "{{count}} có thể khôi phục",
+    "sessionsAndTrees": "Phiên và cây thư mục",
+    "session": "Phiên",
+    "alternateTree": "Cây thay thế"
   },
   "detail": {
     "fileDetailsAria": "Chi tiết tệp",
@@ -756,7 +764,10 @@
     "errorFallback": "Ổ đĩa ngừng phản hồi hoặc không thể ghi vào đích đến.",
     "errorMapSaved": "Tiến trình đến lúc này đã lưu trong tệp bản đồ để bạn tiếp tục sau.",
     "stoppedWithMap": "Đã dừng. Tiến trình đã lưu trong tệp bản đồ: bắt đầu lại với cùng tệp ảnh và tệp bản đồ để tiếp tục từ chỗ dừng.",
-    "stoppedNoMap": "Đã dừng. Ảnh đĩa chưa hoàn chỉnh; hãy xóa hoặc bắt đầu lại."
+    "stoppedNoMap": "Đã dừng. Ảnh đĩa chưa hoàn chỉnh; hãy xóa hoặc bắt đầu lại.",
+    "isoImageDesc": "Ảnh ISO (.iso), bản sao sector chuẩn 2048 byte có thể đọc bằng BringItBack và các công cụ đĩa.",
+    "opticalProfileTitle": "Đã áp dụng mặc định cứu hộ đĩa quang",
+    "opticalProfileBody": "Dùng sector 2048 byte, bước nhảy 1 MiB cho vết xước hướng tâm và 2 lượt thử lại lưu thành ảnh .iso. Vết xước nặng có thể khiến ổ đĩa thử lại vài giây cho mỗi sector."
   },
   "partitions": {
     "title": "Tìm phân vùng bị mất",
@@ -940,7 +951,9 @@
     "low": "Thấp",
     "percentFrames": "{{percent}}% khung hình",
     "savedClipToast": "Đã lưu {{name}} ({{size}})",
-    "savedPartialClipToast": "Đã lưu {{name}} — thiếu một số phần"
+    "savedPartialClipToast": "Đã lưu {{name}} — thiếu một số phần",
+    "cssEncrypted": "Mã hóa CSS",
+    "cssEncryptedTooltip": "Phát hiện bảo vệ chống sao chép DVD thương mại (CSS). BringItBack không vượt qua mã hóa."
   },
   "actions": {
     "openedImageToast": "Đã mở {{name}} chỉ đọc",

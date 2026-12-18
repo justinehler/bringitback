@@ -124,7 +124,7 @@ export interface SmartPreflightPrompt {
 
 /** True when a physical drive reports hardware wear/failure that warrants imaging before deep reads. */
 export function hasSmartRisk(d: DeviceInfo | undefined): boolean {
-  if (!d || d.media === "image" || d.virtualInfo) return false;
+  if (!d || d.media === "image" || d.media === "optical" || d.virtualInfo) return false;
   const s = d.smart;
   return (!!s && (s.status === "warning" || s.status === "failing" || s.recommendImageFirst)) || d.advisories.some((a) => a.code === "smartWarning");
 }

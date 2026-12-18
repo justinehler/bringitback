@@ -182,6 +182,7 @@ export const FS_LABEL: Record<string, string> = {
   jfs: "JFS",
   udf: "UDF",
   iso9660: "ISO 9660",
+  audiocd: "Audio CD",
   ufs: "UFS",
   unknown: "Unknown",
 };

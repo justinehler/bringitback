@@ -230,7 +230,24 @@
     "openImageFile": "Plik obrazu dysku…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx i inne",
     "openSparseBundle": "Folder sparse bundle…",
-    "openSparseBundleDesc": "Folder Apple .sparsebundle (np. Time Machine)"
+    "openSparseBundleDesc": "Folder Apple .sparsebundle (np. Time Machine)",
+    "mediaOptical": "Optyczny",
+    "opticalSessions_one": "{{count}} sesja",
+    "opticalSessions_few": "{{count}} sesje",
+    "opticalSessions_many": "{{count}} sesji",
+    "opticalSessions_other": "{{count}} sesji",
+    "opticalDataTracks_one": "{{count}} ścieżka danych",
+    "opticalDataTracks_few": "{{count}} ścieżki danych",
+    "opticalDataTracks_many": "{{count}} ścieżek danych",
+    "opticalDataTracks_other": "{{count}} ścieżki danych",
+    "opticalAudioTracks_one": "{{count}} ścieżka audio",
+    "opticalAudioTracks_few": "{{count}} ścieżki audio",
+    "opticalAudioTracks_many": "{{count}} ścieżek audio",
+    "opticalAudioTracks_other": "{{count}} ścieżki audio",
+    "opticalTracks_one": "{{count}} ścieżka",
+    "opticalTracks_few": "{{count}} ścieżki",
+    "opticalTracks_many": "{{count}} ścieżek",
+    "opticalTracks_other": "{{count}} ścieżki"
   },
   "sidebar": {
     "files": "Pliki",
@@ -382,7 +399,10 @@
     "latest": "Najnowszy",
     "mergedView": "Widok połączony",
     "snapshot": "Migawka",
-    "recoverableCount": "{{count}} do odzyskania"
+    "recoverableCount": "{{count}} do odzyskania",
+    "sessionsAndTrees": "Sesje i drzewa",
+    "session": "Sesja",
+    "alternateTree": "Alternatywne drzewo"
   },
   "detail": {
     "fileDetailsAria": "Szczegóły pliku",
@@ -825,7 +845,10 @@
     "errorFallback": "Dysk przestał odpowiadać lub nie można zapisać w miejscu docelowym.",
     "errorMapSaved": "Dotychczasowy postęp został zapisany w pliku mapy, więc możesz wznowić później.",
     "stoppedWithMap": "Zatrzymano. Postęp jest zapisany w pliku mapy: uruchom ponownie z tym samym obrazem i plikiem mapy, aby kontynuować.",
-    "stoppedNoMap": "Zatrzymano. Częściowy obraz jest niekompletny; usuń go lub zacznij od nowa."
+    "stoppedNoMap": "Zatrzymano. Częściowy obraz jest niekompletny; usuń go lub zacznij od nowa.",
+    "isoImageDesc": "Obraz ISO (.iso), standardowa kopia sektorów 2048 B czytelna dla BringItBack i narzędzi dyskowych.",
+    "opticalProfileTitle": "Zastosowano ustawienia ratowania płyt optycznych",
+    "opticalProfileBody": "Używa sektorów 2048 B, przeskoku 1 MiB dla rys promieniowych oraz 2 przebiegów ponawiania zapisywanych jako obraz .iso. Głębokie rysy mogą powodować wielosekundowe próby odczytu jednego sektora przez napęd."
   },
   "partitions": {
     "title": "Znajdź utracone partycje",
@@ -1009,7 +1032,9 @@
     "low": "Niska",
     "percentFrames": "{{percent}}% klatek",
     "savedClipToast": "Zapisano {{name}} ({{size}})",
-    "savedPartialClipToast": "Zapisano {{name}} — brakowało niektórych części"
+    "savedPartialClipToast": "Zapisano {{name}} — brakowało niektórych części",
+    "cssEncrypted": "Zaszyfrowane CSS",
+    "cssEncryptedTooltip": "Wykryto komercyjne zabezpieczenie DVD (CSS). BringItBack nie omija szyfrowania."
   },
   "actions": {
     "openedImageToast": "Otwarto {{name}} tylko do odczytu",

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { FsEntry, ScanSession } from "../api/types";
+import type { DeviceInfo, FsEntry, ScanSession } from "../api/types";
+import { datasetFor, viewAt } from "../api/mock/dataset";
+import { initialDevices } from "../api/mock/devices";
+import { FS_LABEL } from "../lib/format";
 import {
   MAX_SCROLL_H,
   captureScrollAnchor,
@@ -12,7 +15,7 @@ import {
   duplicateIndexOf,
   type FrozenListingSnapshot,
 } from "./derived";
-import { DEFAULT_FILTERS, useApp, type EntryMeta, type ViewCounts } from "./store";
+import { DEFAULT_FILTERS, hasSmartRisk, useApp, type EntryMeta, type ViewCounts } from "./store";
 
 function makeFile(id: string, name: string, parentId: string | null = "root", deleted = false): FsEntry {
   return {
@@ -351,6 +354,50 @@ describe("scroll-anchor preservation", () => {
     const newH = newRows * rowStep - 12;
     const nextTop = resolveAnchorScrollTop(anchor, newItems, { canvasH: newH, virtualH: newH, clientHeight, rowStep, cols });
     assert.equal(nextTop, 8 * rowStep + 25);
+  });
+});
+
+describe("optical disc and legacy media rescue", () => {
+  it("never flags optical drives as having SMART risk and labels optical filesystems cleanly", () => {
+    const opticalDev: DeviceInfo = {
+      id: "dev-opt-test",
+      name: "USB DVD-R",
+      model: "DVD-RW",
+      vendor: "HL-DT-ST",
+      node: "/dev/sr0",
+      bus: "usb",
+      media: "optical",
+      size: 4_700_000_000,
+      sectorSize: 2048,
+      isInternal: false,
+      isRemovable: true,
+      isSystem: false,
+      trim: { supported: false, enabled: false },
+      smart: { status: "failing", recommendImageFirst: true, summary: "Synthetic" },
+      partitions: [],
+      advisories: [{ code: "smartWarning", level: "caution", title: "Synthetic", body: "Synthetic" }],
+    };
+    assert.equal(hasSmartRisk(opticalDev), false);
+    assert.equal(hasSmartRisk({ ...opticalDev, media: "hdd" }), true);
+    assert.equal(FS_LABEL.audiocd, "Audio CD");
+    assert.equal(FS_LABEL.udf, "UDF");
+    assert.equal(FS_LABEL.iso9660, "ISO 9660");
+  });
+
+  it("exposes the contextual optical mock device with sessions, VAT, and undated bridge tree", () => {
+    const devs = initialDevices();
+    assert.equal(devs[0]?.id, "dev-t7");
+    const opt = devs.find((d) => d.media === "optical");
+    assert.ok(opt, "expected an optical mock device");
+    assert.equal(opt.opticalSummary?.sessions, 2);
+    assert.ok(opt.advisories.some((a) => a.code === "opticalMedia"));
+    const ds = datasetFor("opt-udf", 0, opt.partitions[0]!.size);
+    assert.equal(ds.fs, "udf");
+    const kinds = new Set(ds.checkpoints.map((c) => c.kind));
+    assert.ok(kinds.has("checkpoint") && kinds.has("session") && kinds.has("tree"));
+    const bridgeTree = ds.checkpoints.find((c) => c.kind === "tree")!;
+    assert.equal(bridgeTree.timestamp, "");
+    assert.ok(viewAt(ds, bridgeTree.xid, false).length > 1);
   });
 });
 

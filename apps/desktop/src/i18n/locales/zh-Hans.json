@@ -179,7 +179,12 @@
     "openImageFile": "磁盘镜像文件…",
     "openImageFileDesc": ".dmg、.sparseimage、.E01、.AFF4、.vmdk、.vdi、.vhdx 等",
     "openSparseBundle": "稀疏捆绑包文件夹…",
-    "openSparseBundleDesc": "Apple .sparsebundle 文件夹（如 Time Machine）"
+    "openSparseBundleDesc": "Apple .sparsebundle 文件夹（如 Time Machine）",
+    "mediaOptical": "光盘",
+    "opticalSessions_other": "{{count}} 个区段",
+    "opticalDataTracks_other": "{{count}} 条数据轨道",
+    "opticalAudioTracks_other": "{{count}} 条音频轨道",
+    "opticalTracks_other": "{{count}} 条音轨"
   },
   "sidebar": {
     "files": "文件",
@@ -328,7 +333,10 @@
     "latest": "最新",
     "mergedView": "合并视图",
     "snapshot": "快照",
-    "recoverableCount": "{{count}} 个可恢复"
+    "recoverableCount": "{{count}} 个可恢复",
+    "sessionsAndTrees": "区段与目录树",
+    "session": "区段",
+    "alternateTree": "备用目录树"
   },
   "detail": {
     "fileDetailsAria": "文件详情",
@@ -756,7 +764,10 @@
     "errorFallback": "驱动器停止响应或目标位置无法写入。",
     "errorMapSaved": "当前进度已保存在映射文件中，您可以稍后继续。",
     "stoppedWithMap": "已停止。进度已保存在映射文件中：使用同一镜像和映射文件重新开始即可从中断处继续。",
-    "stoppedNoMap": "已停止。部分镜像不完整，请删除或重新开始。"
+    "stoppedNoMap": "已停止。部分镜像不完整，请删除或重新开始。",
+    "isoImageDesc": "ISO 镜像 (.iso)，标准 2048 字节扇区副本，可被 BringItBack 及光盘工具读取。",
+    "opticalProfileTitle": "已应用光盘救援默认设置",
+    "opticalProfileBody": "使用 2048 字节扇区、针对径向划痕的 1 MiB 跳过步长以及 2 次重试，保存为 .iso 镜像。严重划痕可能导致光驱在单个扇区重试数秒。"
   },
   "partitions": {
     "title": "查找丢失分区",
@@ -940,7 +951,9 @@
     "low": "低",
     "percentFrames": "{{percent}}% 的帧",
     "savedClipToast": "已保存 {{name}} ({{size}})",
-    "savedPartialClipToast": "已保存 {{name}} — 部分内容缺失"
+    "savedPartialClipToast": "已保存 {{name}} — 部分内容缺失",
+    "cssEncrypted": "CSS 加密",
+    "cssEncryptedTooltip": "检测到商业 DVD 防拷贝保护 (CSS)。BringItBack 不会绕过加密。"
   },
   "actions": {
     "openedImageToast": "已以只读方式打开 {{name}}",

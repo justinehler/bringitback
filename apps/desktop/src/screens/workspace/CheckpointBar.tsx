@@ -1,13 +1,19 @@
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Camera, History } from "lucide-react";
+import { Camera, Disc3, History, Layers } from "lucide-react";
+import type { CheckpointInfo } from "@/api/bridge";
 import { Spinner, cx } from "@/components/ui";
 import { formatCount, formatDateTime } from "@/lib/format";
 import { useApp } from "@/state/store";
 
+function hasValidTimestamp(ts: string | null | undefined): boolean {
+  return !!ts && !Number.isNaN(Date.parse(ts));
+}
+
 /**
- * APFS keeps a ring of recent checkpoints (and any snapshots). Each one is a
- * complete, older view of the volume, so files deleted after it was written
- * appear intact there. Picking one swaps the tree to that moment.
+ * Displays historical or alternate filesystem trees: APFS checkpoints and snapshots,
+ * UDF VAT revisions, multi-session optical disc burns, and ISO 9660/UDF bridge trees.
+ * Picking one swaps the workspace tree to that point or view.
  */
 export function CheckpointBar() {
   const { t } = useTranslation();
@@ -17,36 +23,98 @@ export function CheckpointBar() {
   const cps = [...session.checkpoints].sort((a, b) => b.xid - a.xid);
   const active = session.activeCheckpoint;
   const scanning = session.state === "running";
+  const activeCp = active !== null ? session.checkpoints.find((c) => c.xid === active) : undefined;
+  const headerLabel =
+    active === null
+      ? t("checkpoints.latestMerged")
+      : activeCp?.name
+        ? activeCp.name
+        : t("checkpoints.transaction", { xid: formatCount(active) });
+
+  const renderCardMeta = (c: CheckpointInfo): { title: string; sub: string; icon?: ReactNode; tooltip?: string } => {
+    const dated = hasValidTimestamp(c.timestamp);
+    const dateStr = dated ? formatDateTime(c.timestamp) : null;
+    if (c.kind === "snapshot") {
+      return {
+        title: dateStr ?? c.name ?? t("checkpoints.snapshot"),
+        sub: t("checkpoints.snapshot"),
+        icon: <Camera size={11} className="shrink-0 text-active" />,
+        tooltip: c.name,
+      };
+    }
+    if (c.kind === "session") {
+      return {
+        title: c.name || dateStr || t("checkpoints.session"),
+        sub: t("checkpoints.session"),
+        icon: <Disc3 size={11} className="shrink-0 text-active" />,
+        tooltip: c.name && dateStr ? `${c.name} · ${dateStr}` : (c.name ?? dateStr ?? undefined),
+      };
+    }
+    if (c.kind === "tree") {
+      return {
+        title: c.name || dateStr || t("checkpoints.alternateTree"),
+        sub: t("checkpoints.alternateTree"),
+        icon: <Layers size={11} className="shrink-0 text-active" />,
+        tooltip: c.name && dateStr ? `${c.name} · ${dateStr}` : (c.name ?? dateStr ?? undefined),
+      };
+    }
+    return {
+      title: dateStr ?? c.name ?? `xid ${formatCount(c.xid)}`,
+      sub: c.name && dateStr ? c.name : `xid ${formatCount(c.xid)}`,
+      tooltip: c.name,
+    };
+  };
 
   return (
     <div className="shrink-0 border-b border-line bg-sunken/60 px-3 py-2.5">
       <div className="flex items-center gap-2 text-[12px]">
         <History size={14} className="text-active" />
-        <span className="font-medium">{active === null ? t("checkpoints.latestMerged") : t("checkpoints.transaction", { xid: formatCount(active) })}</span>
+        <span className="font-medium">{headerLabel}</span>
         {switching && <Spinner size={12} />}
         {scanning && <span className="text-subtle">{t("checkpoints.availableAfterScan")}</span>}
       </div>
       <div className="scroll-quiet mt-2 flex gap-1.5 overflow-x-auto pb-0.5" role="radiogroup" aria-label={t("checkpoints.checkpointAria")}>
         <CpButton selected={active === null} disabled={scanning || switching} onClick={() => void setCheckpoint(null)} title={t("checkpoints.latest")} sub={t("checkpoints.mergedView")} />
-        {cps.map((c) => (
-          <CpButton
-            key={c.xid}
-            selected={active === c.xid}
-            disabled={scanning || switching || !c.valid}
-            onClick={() => void setCheckpoint(c.xid)}
-            title={formatDateTime(c.timestamp)}
-            sub={c.kind === "snapshot" ? t("checkpoints.snapshot") : `xid ${formatCount(c.xid)}`}
-            badge={c.recoverableCount > 0 ? t("checkpoints.recoverableCount", { count: formatCount(c.recoverableCount) }) : undefined}
-            snapshot={c.kind === "snapshot"}
-            tooltip={c.name}
-          />
-        ))}
+        {cps.map((c) => {
+          const meta = renderCardMeta(c);
+          return (
+            <CpButton
+              key={c.historyId ?? c.xid}
+              selected={active === c.xid}
+              disabled={scanning || switching || !c.valid}
+              onClick={() => void setCheckpoint(c.xid)}
+              title={meta.title}
+              sub={meta.sub}
+              badge={c.recoverableCount > 0 ? t("checkpoints.recoverableCount", { count: formatCount(c.recoverableCount) }) : undefined}
+              icon={meta.icon}
+              tooltip={meta.tooltip}
+            />
+          );
+        })}
       </div>
     </div>
   );
 }
 
-function CpButton({ selected, disabled, onClick, title, sub, badge, snapshot, tooltip }: { selected: boolean; disabled: boolean; onClick: () => void; title: string; sub: string; badge?: string; snapshot?: boolean; tooltip?: string }) {
+function CpButton({
+  selected,
+  disabled,
+  onClick,
+  title,
+  sub,
+  badge,
+  icon,
+  tooltip,
+}: {
+  selected: boolean;
+  disabled: boolean;
+  onClick: () => void;
+  title: string;
+  sub: string;
+  badge?: string;
+  icon?: ReactNode;
+  tooltip?: string;
+}) {
   return (
     <button
       type="button"
@@ -61,7 +129,7 @@ function CpButton({ selected, disabled, onClick, title, sub, badge, snapshot, to
       )}
     >
       <span className="flex items-center gap-1 text-[12px] font-medium">
-        {snapshot && <Camera size={11} className="text-active" />}
+        {icon}
         {title}
       </span>
       <span className="font-mono text-[10.5px] text-subtle">{sub}</span>

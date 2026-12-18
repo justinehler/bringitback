@@ -264,7 +264,32 @@
     "openImageFile": "ملف صورة قرص…",
     "openImageFileDesc": ".dmg و.sparseimage و.E01 و.AFF4 و.vmdk و.vdi و.vhdx وغيرها",
     "openSparseBundle": "مجلد حزمة متناثرة…",
-    "openSparseBundleDesc": "مجلد Apple .sparsebundle (مثل Time Machine)"
+    "openSparseBundleDesc": "مجلد Apple .sparsebundle (مثل Time Machine)",
+    "mediaOptical": "ضوئي",
+    "opticalSessions_zero": "0 جلسات",
+    "opticalSessions_one": "جلسة واحدة",
+    "opticalSessions_two": "جلستان",
+    "opticalSessions_few": "{{count}} جلسات",
+    "opticalSessions_many": "{{count}} جلسة",
+    "opticalSessions_other": "{{count}} جلسة",
+    "opticalDataTracks_zero": "0 مسارات بيانات",
+    "opticalDataTracks_one": "مسار بيانات واحد",
+    "opticalDataTracks_two": "مسارا بيانات",
+    "opticalDataTracks_few": "{{count}} مسارات بيانات",
+    "opticalDataTracks_many": "{{count}} مسار بيانات",
+    "opticalDataTracks_other": "{{count}} مسار بيانات",
+    "opticalAudioTracks_zero": "0 مسارات صوتية",
+    "opticalAudioTracks_one": "مسار صوتي واحد",
+    "opticalAudioTracks_two": "مساران صوتيان",
+    "opticalAudioTracks_few": "{{count}} مسارات صوتية",
+    "opticalAudioTracks_many": "{{count}} مسارًا صوتيًا",
+    "opticalAudioTracks_other": "{{count}} مسار صوتي",
+    "opticalTracks_zero": "0 مسارات",
+    "opticalTracks_one": "مسار واحد",
+    "opticalTracks_two": "مساران",
+    "opticalTracks_few": "{{count}} مسارات",
+    "opticalTracks_many": "{{count}} مسارًا",
+    "opticalTracks_other": "{{count}} مسار"
   },
   "sidebar": {
     "files": "الملفات",
@@ -418,7 +443,10 @@
     "latest": "الأحدث",
     "mergedView": "عرض مدمج",
     "snapshot": "لقطة",
-    "recoverableCount": "{{count}} قابل للاستعادة"
+    "recoverableCount": "{{count}} قابل للاستعادة",
+    "sessionsAndTrees": "الجلسات والأشجار",
+    "session": "جلسة",
+    "alternateTree": "شجرة بديلة"
   },
   "detail": {
     "fileDetailsAria": "تفاصيل الملف",
@@ -871,7 +899,10 @@
     "errorFallback": "توقف القرص عن الاستجابة أو تعذرت الكتابة إلى الوجهة.",
     "errorMapSaved": "تم حفظ التقدم حتى الآن في ملف الخريطة، لتتمكن من الاستئناف لاحقًا.",
     "stoppedWithMap": "متوقف. التقدم محفوظ في ملف الخريطة: ابدأ مجددًا بنفس الصورة وملف الخريطة للمتابعة من حيث توقفت.",
-    "stoppedNoMap": "متوقف. الصورة الجزئية غير مكتملة؛ احذفها أو ابدأ من جديد."
+    "stoppedNoMap": "متوقف. الصورة الجزئية غير مكتملة؛ احذفها أو ابدأ من جديد.",
+    "isoImageDesc": "صورة ISO (.iso)، نسخة قياسية بقطاعات 2048 بايت قابلة للقراءة في BringItBack وأدوات الأقراص.",
+    "opticalProfileTitle": "تم تطبيق إعدادات إنقاذ الأقراص الضوئية",
+    "opticalProfileBody": "تستخدم قطاعات 2048 بايت، وتخطيًا بمقدار 1 MiB للخدوش الشعاعية، وممرّين لإعادة المحاولة مع الحفظ كصورة .iso. قد تؤدي الخدوش الشديدة إلى إعادة المحاولة لعدة ثوانٍ لكل قطاع."
   },
   "partitions": {
     "title": "البحث عن أقسام مفقودة",
@@ -1055,7 +1086,9 @@
     "low": "منخفضة",
     "percentFrames": "{{percent}}% من الإطارات",
     "savedClipToast": "تم حفظ {{name}} ({{size}})",
-    "savedPartialClipToast": "تم حفظ {{name}} — كانت بعض الأجزاء مفقودة"
+    "savedPartialClipToast": "تم حفظ {{name}} — كانت بعض الأجزاء مفقودة",
+    "cssEncrypted": "مشفر بـ CSS",
+    "cssEncryptedTooltip": "تم اكتشاف حماية نسخ DVD التجارية (CSS). لا يتجاوز BringItBack التشفير."
   },
   "actions": {
     "openedImageToast": "تم فتح {{name}} للقراءة فقط",

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Clapperboard, FolderOpen, OctagonAlert } from "lucide-react";
+import { Clapperboard, FolderOpen, Lock, OctagonAlert } from "lucide-react";
 import { bridge, type ExportedClipInfo, type ReassembledClip, type VideoRebuildProgress } from "@/api/bridge";
 import { Button, Callout, Modal, ProgressBar, Spinner, Tag, cx } from "@/components/ui";
 import { formatBytes, formatClock, formatCount, isolateLtr } from "@/lib/format";
@@ -18,9 +18,15 @@ const CODEC_LABEL: Record<string, string> = {
   apch: "ProRes HQ",
   apcn: "ProRes",
   av01: "AV1",
+  mpeg2: "MPEG-2",
+  mpeg1: "MPEG-1",
+  ac3: "AC-3",
+  mp2: "MPEG Audio",
+  lpcm: "LPCM",
+  dts: "DTS",
 };
 
-/** Best-effort camera family from the MP4/MOV brand; falls back to the container. */
+/** Best-effort camera/camcorder family from the container brand; falls back to the container. */
 function profileOf(c: ReassembledClip): string {
   const brand = c.brand.trim();
   const b = brand.toLowerCase();
@@ -28,8 +34,20 @@ function profileOf(c: ReassembledClip): string {
   if (b === "caep") return "Canon";
   if (b === "niko") return "Nikon";
   if (b === "qt") return "QuickTime (MOV)";
+  if (b === "dvd-vr" || b === "dvdvr" || b === "vro") return "DVD-VR";
+  if (b === "dvd-video" || b === "dvdvideo" || b === "vob") return "DVD-Video";
+  if (b === "vcd/svcd" || b === "vcd" || b === "svcd") return "VCD/SVCD";
+  if (b === "mpeg-ps" || b === "mpegps" || b === "mpg" || b === "mpeg") return "MPEG-PS";
   const container = c.extension.toUpperCase();
   return brand ? `${container} · ${brand}` : container;
+}
+
+function codecSummary(c: ReassembledClip): string {
+  const parts = [
+    c.codec ? (CODEC_LABEL[c.codec.toLowerCase()] ?? CODEC_LABEL[c.codec] ?? c.codec) : null,
+    c.audioCodec ? (CODEC_LABEL[c.audioCodec.toLowerCase()] ?? CODEC_LABEL[c.audioCodec] ?? c.audioCodec) : null,
+  ].filter(Boolean);
+  return parts.join(" · ") || "—";
 }
 
 const resolutionOf = (c: ReassembledClip) => {
@@ -187,7 +205,7 @@ export function VideoReassemblyModal() {
 
         {clips.length > 0 && (
           <div className="overflow-hidden rounded-[9px] border border-line">
-            <div className="grid h-8 grid-cols-[minmax(0,1.3fr)_80px_92px_84px_92px_120px] items-center gap-2 border-b border-line bg-sunken/60 px-3 text-[11.5px] font-medium text-subtle">
+            <div className="grid h-8 grid-cols-[minmax(0,1.3fr)_108px_92px_84px_92px_120px] items-center gap-2 border-b border-line bg-sunken/60 px-3 text-[11.5px] font-medium text-subtle">
               <span>{t("videoRebuild.colClip")}</span>
               <span>{t("videoRebuild.colCodec")}</span>
               <span>{t("videoRebuild.colVideo")}</span>
@@ -199,16 +217,26 @@ export function VideoReassemblyModal() {
               {clips.map((c) => {
                 const ex = exports[c.id];
                 const res = resolutionOf(c);
+                const codec = codecSummary(c);
                 return (
-                  <li key={c.id} className="grid grid-cols-[minmax(0,1.3fr)_80px_92px_84px_92px_120px] items-center gap-2 px-3 py-2 text-[12.5px]">
+                  <li key={c.id} className="grid grid-cols-[minmax(0,1.3fr)_108px_92px_84px_92px_120px] items-center gap-2 px-3 py-2 text-[12.5px]">
                     <div className="min-w-0">
-                      <div className="truncate font-medium text-fg">{profileOf(c)}</div>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate font-medium text-fg">{profileOf(c)}</span>
+                        {c.cssEncrypted && (
+                          <span className="shrink-0" title={t("videoRebuild.cssEncryptedTooltip")}>
+                            <Tag tone="caution" icon={<Lock size={10} />}>
+                              {t("videoRebuild.cssEncrypted")}
+                            </Tag>
+                          </span>
+                        )}
+                      </div>
                       <div className="truncate font-mono text-[10.5px] text-subtle" dir="ltr">
                         0x{c.offset.toString(16).toUpperCase()} · {t("videoRebuild.pieces", { count: formatCount(c.fragments) })}
                       </div>
                     </div>
-                    <span className="truncate text-muted" dir="ltr">
-                      {c.codec ? (CODEC_LABEL[c.codec] ?? c.codec) : "—"}
+                    <span className="truncate text-muted" dir="ltr" title={codec}>
+                      {codec}
                     </span>
                     <span className="truncate text-muted" dir="ltr">
                       {[res, c.durationSec !== undefined ? formatClock(c.durationSec) : null].filter(Boolean).join(" · ") || "—"}

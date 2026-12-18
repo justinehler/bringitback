@@ -708,6 +708,27 @@ impl Default for ImagingOptions {
     }
 }
 
+impl ImagingOptions {
+    /// Rescue preset tuned for scratched optical discs (CD, DVD, Blu-ray).
+    ///
+    /// Uses 64 KiB copying reads (so a single scratched sector does not poison a 1 MiB
+    /// read), 2048-byte optical sector granularity, edge trimming, binary splitting,
+    /// 2 retry passes over bad sectors and a 1 MiB skip cap suited to localized scratches.
+    pub fn optical_rescue() -> Self {
+        Self {
+            chunk_size: 64 << 10,
+            sector_size: 2048,
+            retry_bad_sectors: true,
+            trim: true,
+            split: true,
+            max_retries: 2,
+            min_skip_size: 64 << 10,
+            skip_size: 1 << 20,
+            ..Self::default()
+        }
+    }
+}
+
 /// Progress of an imaging run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2094,5 +2115,84 @@ mod tests {
         let smaller = SimDisk::new(pattern(128 << 10), []);
         assert!(imager.image_to_path(&smaller, &img, &mut |_| {}).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn optical_rescue_preset_recovers_scratched_2048_byte_disc() {
+        let opts = ImagingOptions::optical_rescue();
+        assert_eq!(opts.chunk_size, 64 << 10);
+        assert_eq!(opts.sector_size, 2048);
+        assert!(opts.retry_bad_sectors);
+        assert!(opts.trim);
+        assert!(opts.split);
+        assert_eq!(opts.max_retries, 2);
+        assert_eq!(opts.min_skip_size, 64 << 10);
+        assert_eq!(opts.skip_size, 1 << 20);
+
+        // Simulated 512 KiB (256 x 2048-byte sectors) scratched CD/DVD:
+        // - Radial scratch across sectors 30..33 (3 permanently unreadable 2048-byte sectors)
+        // - Single marginal sector 100 that fails initially but succeeds on retry.
+        struct ScratchedOptical {
+            data: Vec<u8>,
+            perm_bad: std::ops::Range<u64>,
+            flaky_lba: u64,
+            flaky_attempts: std::sync::atomic::AtomicU32,
+        }
+        impl BlockDevice for ScratchedOptical {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                if offset >= self.data.len() as u64 {
+                    return Ok(0);
+                }
+                let n = (buf.len() as u64).min(self.data.len() as u64 - offset) as usize;
+                let first_lba = offset / 2048;
+                let last_lba = (offset + n as u64 - 1) / 2048;
+                if first_lba < self.perm_bad.end && last_lba >= self.perm_bad.start {
+                    return Err(std::io::Error::other("optical media read error"));
+                }
+                if first_lba <= self.flaky_lba && self.flaky_lba <= last_lba {
+                    let attempt = self.flaky_attempts.fetch_add(1, Ordering::Relaxed);
+                    // Fail copying (0), trimming (1), and retry pass 1 (2); succeed on retry pass 2 (3).
+                    if attempt < 3 {
+                        return Err(std::io::Error::other("marginal optical sector"));
+                    }
+                }
+                buf[..n].copy_from_slice(&self.data[offset as usize..offset as usize + n]);
+                Ok(n)
+            }
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+            fn block_size(&self) -> u32 {
+                2048
+            }
+        }
+
+        let total = 256 * 2048;
+        let data = pattern(total);
+        let dev = ScratchedOptical {
+            data: data.clone(),
+            perm_bad: 30..33,
+            flaky_lba: 100,
+            flaky_attempts: std::sync::atomic::AtomicU32::new(0),
+        };
+        let imager = DiskImager::new(opts);
+        let (out, map, report, _) = rescue_mem(&imager, &dev);
+        assert!(report.completed);
+        assert!(!report.cancelled);
+        assert_eq!(report.sector_size, 2048);
+        assert_eq!(report.bad_bytes, 3 * 2048);
+        assert_eq!(
+            report.bad_ranges,
+            vec![BadRange {
+                offset: 30 * 2048,
+                len: 3 * 2048,
+            }]
+        );
+        assert_eq!(report.rescued_bytes, (256 - 3) * 2048);
+        assert_eq!(map.bytes(BlockStatus::BadSector), 3 * 2048);
+        // Every non-scratched sector (including retried LBA 100) matches exactly!
+        assert_eq!(&out[..30 * 2048], &data[..30 * 2048]);
+        assert!(out[30 * 2048..33 * 2048].iter().all(|&b| b == 0));
+        assert_eq!(&out[33 * 2048..], &data[33 * 2048..]);
     }
 }

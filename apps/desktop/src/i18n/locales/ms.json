@@ -179,7 +179,12 @@
     "openImageFile": "Fail imej cakera…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx dan banyak lagi",
     "openSparseBundle": "Folder sparse bundle…",
-    "openSparseBundleDesc": "Folder Apple .sparsebundle (cth. Time Machine)"
+    "openSparseBundleDesc": "Folder Apple .sparsebundle (cth. Time Machine)",
+    "mediaOptical": "Optik",
+    "opticalSessions_other": "{{count}} sesi",
+    "opticalDataTracks_other": "{{count}} trek data",
+    "opticalAudioTracks_other": "{{count}} trek audio",
+    "opticalTracks_other": "{{count}} trek"
   },
   "sidebar": {
     "files": "Fail",
@@ -328,7 +333,10 @@
     "latest": "Terkini",
     "mergedView": "Paparan gabungan",
     "snapshot": "Snapshot",
-    "recoverableCount": "{{count}} boleh dipulihkan"
+    "recoverableCount": "{{count}} boleh dipulihkan",
+    "sessionsAndTrees": "Sesi & pepohon",
+    "session": "Sesi",
+    "alternateTree": "Pepohon alternatif"
   },
   "detail": {
     "fileDetailsAria": "Butiran fail",
@@ -756,7 +764,10 @@
     "errorFallback": "Pemacu berhenti bertindak balas atau destinasi tidak dapat ditulis.",
     "errorMapSaved": "Kemajuan setakat ini disimpan dalam fail peta, supaya anda boleh menyambung kemudian.",
     "stoppedWithMap": "Dihentikan. Kemajuan disimpan dalam fail peta: mulakan semula dengan imej dan fail peta yang sama untuk meneruskan dari tempat anda berhenti.",
-    "stoppedNoMap": "Dihentikan. Imej separa tidak lengkap; padamkannya atau mulakan semula."
+    "stoppedNoMap": "Dihentikan. Imej separa tidak lengkap; padamkannya atau mulakan semula.",
+    "isoImageDesc": "Imej ISO (.iso), salinan sektor piawai 2048 bait yang boleh dibaca oleh BringItBack dan alat cakera.",
+    "opticalProfileTitle": "Lalai penyelamatan cakera optik digunakan",
+    "opticalProfileBody": "Menggunakan sektor 2048 bait, langkauan 1 MiB untuk calar jejarian, dan 2 laluan cuba semula disimpan sebagai imej .iso. Calar teruk boleh menyebabkan pemacu mencuba semula beberapa saat bagi setiap sektor."
   },
   "partitions": {
     "title": "Cari partisi hilang",
@@ -940,7 +951,9 @@
     "low": "Rendah",
     "percentFrames": "{{percent}}% bingkai",
     "savedClipToast": "{{name}} disimpan ({{size}})",
-    "savedPartialClipToast": "{{name}} disimpan — beberapa bahagian hilang"
+    "savedPartialClipToast": "{{name}} disimpan — beberapa bahagian hilang",
+    "cssEncrypted": "Disulitkan CSS",
+    "cssEncryptedTooltip": "Perlindungan salinan DVD komersial (CSS) dikesan. BringItBack tidak memintas penyulitan."
   },
   "actions": {
     "openedImageToast": "{{name}} dibuka baca sahaja",

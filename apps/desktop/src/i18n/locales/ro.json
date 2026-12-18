@@ -213,7 +213,20 @@
     "openImageFile": "Fișier imagine de disc…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx și altele",
     "openSparseBundle": "Folder sparse bundle…",
-    "openSparseBundleDesc": "Folder Apple .sparsebundle (de ex. Time Machine)"
+    "openSparseBundleDesc": "Folder Apple .sparsebundle (de ex. Time Machine)",
+    "mediaOptical": "Optic",
+    "opticalSessions_one": "{{count}} sesiune",
+    "opticalSessions_few": "{{count}} sesiuni",
+    "opticalSessions_other": "{{count}} de sesiuni",
+    "opticalDataTracks_one": "{{count}} pistă de date",
+    "opticalDataTracks_few": "{{count}} piste de date",
+    "opticalDataTracks_other": "{{count}} de piste de date",
+    "opticalAudioTracks_one": "{{count}} pistă audio",
+    "opticalAudioTracks_few": "{{count}} piste audio",
+    "opticalAudioTracks_other": "{{count}} de piste audio",
+    "opticalTracks_one": "{{count}} pistă",
+    "opticalTracks_few": "{{count}} piste",
+    "opticalTracks_other": "{{count}} de piste"
   },
   "sidebar": {
     "files": "Fișiere",
@@ -364,7 +377,10 @@
     "latest": "Cel mai recent",
     "mergedView": "Vizualizare îmbinată",
     "snapshot": "Instantaneu",
-    "recoverableCount": "{{count}} recuperabile"
+    "recoverableCount": "{{count}} recuperabile",
+    "sessionsAndTrees": "Sesiuni și arbori",
+    "session": "Sesiune",
+    "alternateTree": "Arbore alternativ"
   },
   "detail": {
     "fileDetailsAria": "Detalii fișier",
@@ -802,7 +818,10 @@
     "errorFallback": "Unitatea nu a mai răspuns sau nu s-a putut scrie la destinație.",
     "errorMapSaved": "Progresul de până acum este salvat în fișierul hartă, deci poți relua mai târziu.",
     "stoppedWithMap": "Oprit. Progresul este salvat în fișierul hartă: pornește din nou cu aceeași imagine și același fișier hartă pentru a continua.",
-    "stoppedNoMap": "Oprit. Imaginea parțială este incompletă; șterge-o sau începe din nou."
+    "stoppedNoMap": "Oprit. Imaginea parțială este incompletă; șterge-o sau începe din nou.",
+    "isoImageDesc": "Imagine ISO (.iso), copie standard cu sectoare de 2048 octeți, citibilă de BringItBack și instrumente de disc.",
+    "opticalProfileTitle": "Setări implicite pentru recuperare optică aplicate",
+    "opticalProfileBody": "Folosește sectoare de 2048 octeți, salt de 1 MiB pentru zgârieturi radiale și 2 treceri de reîncercare salvate ca imagine .iso. Zgârieturile adânci pot face unitatea să reîncerce câteva secunde per sector."
   },
   "partitions": {
     "title": "Găsește partiții pierdute",
@@ -986,7 +1005,9 @@
     "low": "Scăzută",
     "percentFrames": "{{percent}}% din cadre",
     "savedClipToast": "S-a salvat {{name}} ({{size}})",
-    "savedPartialClipToast": "S-a salvat {{name}} — unele părți au lipsit"
+    "savedPartialClipToast": "S-a salvat {{name}} — unele părți au lipsit",
+    "cssEncrypted": "Criptat CSS",
+    "cssEncryptedTooltip": "A fost detectată protecția comercială anticopiere DVD (CSS). BringItBack nu ocolește criptarea."
   },
   "actions": {
     "openedImageToast": "S-a deschis {{name}} doar în citire",

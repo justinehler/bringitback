@@ -179,7 +179,12 @@
     "openImageFile": "ไฟล์อิมเมจดิสก์…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx และอื่นๆ",
     "openSparseBundle": "โฟลเดอร์สปาร์สบันเดิล…",
-    "openSparseBundleDesc": "โฟลเดอร์ .sparsebundle ของ Apple (เช่น Time Machine)"
+    "openSparseBundleDesc": "โฟลเดอร์ .sparsebundle ของ Apple (เช่น Time Machine)",
+    "mediaOptical": "ออปติคอล",
+    "opticalSessions_other": "{{count}} เซสชัน",
+    "opticalDataTracks_other": "{{count}} แทร็กข้อมูล",
+    "opticalAudioTracks_other": "{{count}} แทร็กเสียง",
+    "opticalTracks_other": "{{count}} แทร็ก"
   },
   "sidebar": {
     "files": "ไฟล์",
@@ -328,7 +333,10 @@
     "latest": "ล่าสุด",
     "mergedView": "มุมมองรวม",
     "snapshot": "สแนปช็อต",
-    "recoverableCount": "กู้คืนได้ {{count}} รายการ"
+    "recoverableCount": "กู้คืนได้ {{count}} รายการ",
+    "sessionsAndTrees": "เซสชันและโครงสร้าง",
+    "session": "เซสชัน",
+    "alternateTree": "โครงสร้างสำรอง"
   },
   "detail": {
     "fileDetailsAria": "รายละเอียดไฟล์",
@@ -756,7 +764,10 @@
     "errorFallback": "ไดรฟ์หยุดตอบสนองหรือไม่สามารถเขียนไปยังปลายทางได้",
     "errorMapSaved": "ความคืบหน้าจนถึงตอนนี้ถูกบันทึกในไฟล์แผนที่แล้ว คุณสามารถทำต่อในภายหลังได้",
     "stoppedWithMap": "หยุดแล้ว ความคืบหน้าถูกบันทึกในไฟล์แผนที่: เริ่มใหม่ด้วยอิมเมจและไฟล์แผนที่เดิมเพื่อทำต่อจากจุดที่ค้างไว้",
-    "stoppedNoMap": "หยุดแล้ว อิมเมจบางส่วนไม่สมบูรณ์ ให้ลบทิ้งหรือเริ่มใหม่"
+    "stoppedNoMap": "หยุดแล้ว อิมเมจบางส่วนไม่สมบูรณ์ ให้ลบทิ้งหรือเริ่มใหม่",
+    "isoImageDesc": "อิมเมจ ISO (.iso) สำเนาเซกเตอร์มาตรฐานขนาด 2048 ไบต์ที่อ่านได้ด้วย BringItBack และเครื่องมือดิสก์",
+    "opticalProfileTitle": "ใช้ค่าเริ่มต้นสำหรับการกู้แผ่นออปติคอลแล้ว",
+    "opticalProfileBody": "ใช้เซกเตอร์ขนาด 2048 ไบต์ ข้ามช่วง 1 MiB สำหรับรอยขีดข่วนแนวรัศมี และลองซ้ำ 2 รอบโดยบันทึกเป็นไฟล์ .iso รอยขีดข่วนลึกอาจทำให้ไดรฟ์ลองอ่านซ้ำหลายวินาทีต่อเซกเตอร์"
   },
   "partitions": {
     "title": "ค้นหาพาร์ติชันที่สูญหาย",
@@ -940,7 +951,9 @@
     "low": "ต่ำ",
     "percentFrames": "{{percent}}% ของเฟรม",
     "savedClipToast": "บันทึก {{name}} ({{size}}) แล้ว",
-    "savedPartialClipToast": "บันทึก {{name}} แล้ว — บางส่วนขาดหายไป"
+    "savedPartialClipToast": "บันทึก {{name}} แล้ว — บางส่วนขาดหายไป",
+    "cssEncrypted": "เข้ารหัส CSS",
+    "cssEncryptedTooltip": "ตรวจพบระบบป้องกันการคัดลอก DVD เชิงพาณิชย์ (CSS) BringItBack ไม่ข้ามการเข้ารหัส"
   },
   "actions": {
     "openedImageToast": "เปิด {{name}} แบบอ่านอย่างเดียวแล้ว",

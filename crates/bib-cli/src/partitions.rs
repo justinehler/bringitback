@@ -4,10 +4,22 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use bib_engine::Source;
-use bib_partitions::{scan_lost_partitions, PartitionScanOptions, RecoveredPartition, ScanMode};
+use bib_io::OpticalLayout;
+use bib_partitions::{
+    scan_lost_partitions, LostPartitionScan, PartitionScanOptions, RecoveredPartition, ScanMode,
+};
 use clap::Args;
+use serde::Serialize;
 
-use crate::{fmt, print_json, scheme_name, CliResult};
+use crate::{fmt, print_json, print_optical_layout, scheme_name, CliResult};
+
+#[derive(Serialize)]
+struct PartitionsJson<'a> {
+    #[serde(flatten)]
+    scan: &'a LostPartitionScan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    optical_layout: Option<&'a OpticalLayout>,
+}
 
 #[derive(Args)]
 pub struct PartitionsArgs {
@@ -74,7 +86,10 @@ pub fn partitions(a: PartitionsArgs) -> CliResult {
     })?;
     progress.finish();
     if a.json {
-        print_json(&scan)?;
+        print_json(&PartitionsJson {
+            scan: &scan,
+            optical_layout: source.optical_layout(),
+        })?;
         return Ok(ExitCode::SUCCESS);
     }
     let live = scan
@@ -86,16 +101,23 @@ pub fn partitions(a: PartitionsArgs) -> CliResult {
         source.origin().display(),
         fmt::bytes(source.len())
     );
+    if let Some(layout) = source.optical_layout() {
+        print_optical_layout(layout, "");
+    }
     if scan.partitions.is_empty() {
-        println!(
-            "No {}partitions found{}.",
-            if a.include_live { "" } else { "lost " },
-            if a.deep {
-                ""
-            } else {
-                " (try --deep to test every sector)"
-            }
-        );
+        if source.optical_layout().is_some() {
+            println!("No additional lost partitions found.");
+        } else {
+            println!(
+                "No {}partitions found{}.",
+                if a.include_live { "" } else { "lost " },
+                if a.deep {
+                    ""
+                } else {
+                    " (try --deep to test every sector)"
+                }
+            );
+        }
     } else {
         println!(
             "{:>3}  {:>14}  {:>10}  {:<12}  {:<16}  {:<36}  {:>4}  TABLE",

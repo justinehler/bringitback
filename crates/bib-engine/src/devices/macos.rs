@@ -370,11 +370,19 @@ fn build_descriptor(
         _ if virtual_disk => BusType::Virtual,
         _ => BusType::Unknown,
     };
-    let removable = b(info, "Removable").unwrap_or(false)
+    let is_optical = s(info, "OpticalDeviceType").is_some()
+        || s(info, "OpticalMediaType").is_some()
+        || b(info, "OpticalMedia").unwrap_or(false)
+        || matches!(
+            s(info, "Content"),
+            Some("CD_partition_scheme" | "DVD_partition_scheme")
+        );
+    let removable = is_optical
+        || b(info, "Removable").unwrap_or(false)
         || b(info, "RemovableMedia").unwrap_or(false)
         || b(info, "Ejectable").unwrap_or(false) && bus != BusType::Virtual;
     let internal = b(info, "Internal").unwrap_or(false) && bus != BusType::Virtual;
-    let ssd = b(info, "SolidState").unwrap_or(false);
+    let ssd = !is_optical && b(info, "SolidState").unwrap_or(false);
     let size = u(info, "TotalSize")
         .or_else(|| u(info, "Size"))
         .unwrap_or(0);
@@ -453,13 +461,15 @@ fn build_descriptor(
         size_bytes: size,
         sector_size: u(info, "DeviceBlockSize")
             .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(512),
+            .filter(|&v| v > 0)
+            .unwrap_or(if is_optical { 2048 } else { 512 }),
         is_removable: removable,
         is_internal: internal,
         is_ssd: ssd,
+        is_optical,
         // macOS enables TRIM on internal Apple SSDs unconditionally; external SSDs only
         // with `trimforce`, whose state is not reported per disk.
-        trim_likely: ssd && internal,
+        trim_likely: !is_optical && ssd && internal,
         bus_type: bus,
         partitions,
     }
@@ -689,5 +699,50 @@ mod tests {
         );
         assert_eq!(external.partitions[1].used_bytes, Some(2_738_211_221_504));
         assert!(!external.partitions[1].is_encrypted);
+    }
+
+    #[test]
+    fn detects_optical_disc_from_diskutil_plist() {
+        let list_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>AllDisksAndPartitions</key><array>
+ <dict>
+  <key>Content</key><string>CD_partition_scheme</string>
+  <key>DeviceIdentifier</key><string>disk4</string>
+  <key>OSInternal</key><false/>
+  <key>Size</key><integer>734003200</integer>
+ </dict>
+</array></dict></plist>"#;
+        let info_xml = r#"<plist version="1.0"><dict>
+            <key>BusProtocol</key><string>USB</string>
+            <key>Content</key><string>CD_partition_scheme</string>
+            <key>OpticalDeviceType</key><string>CD-ROM, CD-R, CD-RW, DVD-ROM</string>
+            <key>OpticalMediaType</key><string>CD-R</string>
+            <key>OpticalMedia</key><true/>
+            <key>Internal</key><false/>
+            <key>SolidState</key><false/>
+            <key>MediaName</key><string>Apple USB SuperDrive</string>
+            <key>TotalSize</key><integer>734003200</integer>
+            <key>DeviceBlockSize</key><integer>2048</integer>
+            <key>VirtualOrPhysical</key><string>Physical</string>
+        </dict></plist>"#;
+        let listing = parse_dict(list_xml.as_bytes()).unwrap();
+        let devices = list_from_listing(&listing, |id| {
+            (id == "disk4")
+                .then(|| parse_dict(info_xml.as_bytes()))
+                .flatten()
+        });
+        assert_eq!(devices.len(), 1);
+        let d = &devices[0];
+        assert_eq!(d.id, "disk4");
+        assert_eq!(d.path, "/dev/rdisk4");
+        assert_eq!(d.name, "Apple USB SuperDrive");
+        assert_eq!(d.sector_size, 2048);
+        assert_eq!(d.size_bytes, 734_003_200);
+        assert!(d.is_optical);
+        assert!(d.is_removable);
+        assert!(!d.is_internal);
+        assert!(!d.is_ssd);
+        assert!(!d.trim_likely);
     }
 }

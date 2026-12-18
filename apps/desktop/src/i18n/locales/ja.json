@@ -179,7 +179,12 @@
     "openImageFile": "ディスクイメージファイル…",
     "openImageFileDesc": ".dmg、.sparseimage、.E01、.AFF4、.vmdk、.vdi、.vhdx など",
     "openSparseBundle": "スパースバンドルフォルダー…",
-    "openSparseBundleDesc": "Apple .sparsebundle フォルダー（Time Machine など）"
+    "openSparseBundleDesc": "Apple .sparsebundle フォルダー（Time Machine など）",
+    "mediaOptical": "光学ディスク",
+    "opticalSessions_other": "{{count}} セッション",
+    "opticalDataTracks_other": "データトラック {{count}}",
+    "opticalAudioTracks_other": "オーディオトラック {{count}}",
+    "opticalTracks_other": "{{count}} トラック"
   },
   "sidebar": {
     "files": "ファイル",
@@ -328,7 +333,10 @@
     "latest": "最新",
     "mergedView": "統合ビュー",
     "snapshot": "スナップショット",
-    "recoverableCount": "{{count}} 件復元可能"
+    "recoverableCount": "{{count}} 件復元可能",
+    "sessionsAndTrees": "セッションとツリー",
+    "session": "セッション",
+    "alternateTree": "代替ツリー"
   },
   "detail": {
     "fileDetailsAria": "ファイル詳細",
@@ -756,7 +764,10 @@
     "errorFallback": "ドライブが応答しなくなったか、保存先に書き込めませんでした。",
     "errorMapSaved": "ここまでの進捗はマップファイルに保存されているため、後で再開できます。",
     "stoppedWithMap": "停止しました。進捗はマップファイルに保存されています。同じイメージとマップファイルで再開すると続きから実行できます。",
-    "stoppedNoMap": "停止しました。部分的なイメージは不完全です。削除するか最初からやり直してください。"
+    "stoppedNoMap": "停止しました。部分的なイメージは不完全です。削除するか最初からやり直してください。",
+    "isoImageDesc": "ISO イメージ (.iso)。BringItBack やディスクツールで読み取れる標準の 2048 バイトセクターコピーです。",
+    "opticalProfileTitle": "光学ディスク復旧の既定値を適用しました",
+    "opticalProfileBody": "2048 バイトセクター、放射状の傷に対する 1 MiB スキップ、および 2 回のリトライを使用して .iso イメージとして保存します。深い傷がある場合、ドライブが 1 セクターごとに数秒間リトライすることがあります。"
   },
   "partitions": {
     "title": "紛失パーティションを検索",
@@ -940,7 +951,9 @@
     "low": "低",
     "percentFrames": "フレームの {{percent}}%",
     "savedClipToast": "{{name}} ({{size}}) を保存しました",
-    "savedPartialClipToast": "{{name}} を保存しました — 一部欠落あり"
+    "savedPartialClipToast": "{{name}} を保存しました — 一部欠落あり",
+    "cssEncrypted": "CSS 暗号化",
+    "cssEncryptedTooltip": "市販 DVD のコピー保護 (CSS) が検出されました。BringItBack は暗号化を解除しません。"
   },
   "actions": {
     "openedImageToast": "{{name}} を読み取り専用で開きました",

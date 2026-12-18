@@ -250,7 +250,9 @@ pub fn header_matches(ext: &str, head: &[u8]) -> Option<bool> {
             at(head, 0, b"FORM") && (at(head, 8, b"AIFF") || at(head, 8, b"AIFC"))
         }
         "caf" => at(head, 0, b"caff"),
-        "mpg" | "mpeg" | "vob" => at(head, 0, b"\0\0\x01\xBA") || at(head, 0, b"\0\0\x01\xB3"),
+        "mpg" | "mpeg" | "vob" | "vro" => {
+            at(head, 0, b"\0\0\x01\xBA") || at(head, 0, b"\0\0\x01\xB3")
+        }
         "pdf" => within(head, 1024, b"%PDF-"),
         "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" | "zip" | "jar" | "apk"
         | "pages" | "numbers" | "key" | "ipa" | "xpi" => zip(head),

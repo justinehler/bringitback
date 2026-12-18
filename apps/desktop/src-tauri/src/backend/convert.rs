@@ -4,7 +4,10 @@ use bib_engine::{
     ContentStatus as EngineContentStatus, EntryCategory, EntryDetails, SessionEntry, SourceInfo,
     VolumeInfo,
 };
-use bib_fs::{EntryKind, EntrySource, FilesystemKind as EngineFs, ProbeResult, RecoveryHealth};
+use bib_fs::{
+    EntryKind, EntrySource, FilesystemKind as EngineFs, HistoryKind, HistoryPoint as EngineHistory,
+    ProbeResult, RecoveryHealth,
+};
 use bib_io::{
     BusType, DeviceDescriptor, DevicePartition, SmartHealth, SmartStatus as IoSmartStatus,
 };
@@ -74,6 +77,7 @@ pub fn fs_kind(k: EngineFs) -> FilesystemKind {
         EngineFs::Bcachefs => FilesystemKind::Bcachefs,
         EngineFs::ReiserFs => FilesystemKind::Reiserfs,
         EngineFs::Jfs => FilesystemKind::Jfs,
+        EngineFs::AudioCd => FilesystemKind::AudioCd,
         _ => FilesystemKind::Unknown,
     }
 }
@@ -99,6 +103,7 @@ pub fn fs_name(k: FilesystemKind) -> &'static str {
         FilesystemKind::Bcachefs => "bcachefs",
         FilesystemKind::Reiserfs => "ReiserFS",
         FilesystemKind::Jfs => "JFS",
+        FilesystemKind::AudioCd => "Audio CD",
         FilesystemKind::Unknown => "Unknown",
     }
 }
@@ -142,6 +147,7 @@ pub fn fs_from_hint(hint: &str) -> FilesystemKind {
         "bcachefs" => FilesystemKind::Bcachefs,
         "reiserfs" | "reiser" | "reiserfs3" => FilesystemKind::Reiserfs,
         "jfs" | "jfs2" => FilesystemKind::Jfs,
+        "audiocd" | "audio cd" | "cdda" | "cd-da" => FilesystemKind::AudioCd,
         _ => fs_from_os_name(&h),
     }
 }
@@ -181,6 +187,8 @@ pub fn fs_from_os_name(name: &str) -> FilesystemKind {
         FilesystemKind::Udf
     } else if n.contains("iso9660") || n.contains("cd9660") {
         FilesystemKind::Iso9660
+    } else if n.contains("audiocd") || n.contains("cdda") || n.contains("cd-da") {
+        FilesystemKind::AudioCd
     } else if n == "ufs" || n.contains("ufs2") || n.contains("ffs") {
         FilesystemKind::Ufs
     } else {
@@ -377,6 +385,7 @@ pub fn bus_kind(b: BusType, removable: bool) -> BusKind {
 fn media_kind(d: &DeviceDescriptor) -> MediaKind {
     match d.bus_type {
         BusType::Image | BusType::Virtual => MediaKind::Image,
+        _ if d.is_optical => MediaKind::Optical,
         BusType::Sd | BusType::Mmc => MediaKind::Flash,
         BusType::Usb if d.is_removable && d.is_ssd => MediaKind::Flash,
         _ if d.is_ssd => MediaKind::Ssd,
@@ -432,6 +441,18 @@ pub fn image_advisory() -> Advisory {
     }
 }
 
+pub fn optical_advisory() -> Advisory {
+    Advisory {
+        code: AdvisoryCode::OpticalMedia,
+        level: AdvisoryLevel::Info,
+        title: "Optical disc drive".into(),
+        body: "Scratched or aging CDs and DVDs can struggle with repeated reads. If the disc is \
+               scratched, create a disc image first so BringItBack can rescue it once and scan \
+               the copy."
+            .into(),
+    }
+}
+
 pub fn smart_advisory(h: &SmartHealth) -> Advisory {
     Advisory {
         code: AdvisoryCode::SmartWarning,
@@ -473,10 +494,14 @@ pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> Dev
         .any(|p| p.mount_point.as_deref().is_some_and(is_system_mount));
     let partitions = d.partitions.iter().map(|p| os_partition(d, p)).collect();
     let mut advisories = Vec::new();
-    if let Some(h) = smart.filter(|h| h.recommend_image_first) {
+    let effective_smart = (!d.is_optical).then_some(smart).flatten();
+    if let Some(h) = effective_smart.filter(|h| h.recommend_image_first) {
         advisories.push(smart_advisory(h));
     }
-    if d.trim_likely {
+    if d.is_optical {
+        advisories.push(optical_advisory());
+    }
+    if d.trim_likely && !d.is_optical {
         advisories.push(trim_advisory());
     }
     if is_system {
@@ -492,7 +517,11 @@ pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> Dev
         media: media_kind(d),
         size: d.size_bytes,
         sector_size: if d.sector_size == 0 {
-            512
+            if d.is_optical {
+                2048
+            } else {
+                512
+            }
         } else {
             d.sector_size
         },
@@ -500,14 +529,15 @@ pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> Dev
         is_removable: d.is_removable,
         is_system,
         trim: TrimInfo {
-            supported: d.is_ssd,
-            enabled: d.trim_likely,
+            supported: d.is_ssd && !d.is_optical,
+            enabled: d.trim_likely && !d.is_optical,
         },
-        smart: smart.and_then(smart_info),
+        smart: effective_smart.and_then(smart_info),
         partitions,
         advisories,
         image_path: None,
         virtual_info: None,
+        optical_summary: None,
     }
 }
 
@@ -669,6 +699,85 @@ fn volume_name(v: &VolumeInfo) -> String {
         })
 }
 
+fn optical_format_label(path: &std::path::Path) -> Option<String> {
+    if let Ok(fmt) = bib_io::detect_image_format(path) {
+        let label = match fmt {
+            bib_io::ImageFormat::CueBin => Some("CUE/BIN"),
+            bib_io::ImageFormat::CloneCd => Some("CloneCD"),
+            bib_io::ImageFormat::NeroNrg => Some("Nero NRG"),
+            bib_io::ImageFormat::RawOptical2352 => Some("Raw 2352-byte CD"),
+            bib_io::ImageFormat::Raw
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("iso")) =>
+            {
+                Some("ISO")
+            }
+            _ => None,
+        };
+        if let Some(label) = label {
+            return Some(label.to_string());
+        }
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "cue" | "bin" => Some("CUE/BIN".into()),
+        "ccd" => Some("CloneCD".into()),
+        "nrg" => Some("Nero NRG".into()),
+        "iso" => Some("ISO".into()),
+        _ => None,
+    }
+}
+
+/// Summarizes an optical disc image's session and track layout for `DeviceInfo`.
+pub fn optical_summary(layout: &bib_io::OpticalLayout, format: Option<String>) -> OpticalSummary {
+    let sessions = if layout.sessions.is_empty() {
+        u32::from(!layout.tracks.is_empty())
+    } else {
+        u32::try_from(layout.sessions.len()).unwrap_or(u32::MAX)
+    };
+    let data_tracks = u32::try_from(layout.tracks.iter().filter(|t| t.mode.is_data()).count())
+        .unwrap_or(u32::MAX);
+    let audio_tracks = u32::try_from(layout.tracks.iter().filter(|t| t.mode.is_audio()).count())
+        .unwrap_or(u32::MAX);
+    OpticalSummary {
+        sessions,
+        data_tracks,
+        audio_tracks,
+        format,
+    }
+}
+
+/// Maps an engine history kind to its wire checkpoint kind.
+pub fn checkpoint_kind(k: HistoryKind) -> CheckpointKind {
+    match k {
+        HistoryKind::Snapshot => CheckpointKind::Snapshot,
+        HistoryKind::Session => CheckpointKind::Session,
+        HistoryKind::AlternateTree => CheckpointKind::Tree,
+        HistoryKind::Checkpoint | HistoryKind::Journal | HistoryKind::Generation => {
+            CheckpointKind::Checkpoint
+        }
+    }
+}
+
+/// Converts an engine [`EngineHistory`] point into a wire [`CheckpointInfo`].
+pub fn checkpoint_info(
+    h: &EngineHistory,
+    fallback_ms: i64,
+    recoverable_count: u64,
+) -> CheckpointInfo {
+    CheckpointInfo {
+        xid: h.sequence,
+        timestamp: iso_ms(h.timestamp.unwrap_or(fallback_ms)),
+        kind: checkpoint_kind(h.kind),
+        name: (!h.label.trim().is_empty()).then(|| h.label.clone()),
+        file_count: h.entry_count.unwrap_or(0),
+        recoverable_count,
+        valid: true,
+        history_id: Some(h.id.clone()),
+    }
+}
+
 /// An opened disk image with every volume probed by the engine.
 pub fn image_device(
     id: &str,
@@ -754,6 +863,12 @@ pub fn image_device(
         advisories: vec![image_advisory()],
         image_path: Some(info.path.clone()),
         virtual_info: None,
+        optical_summary: info.optical_layout.as_ref().map(|layout| {
+            optical_summary(
+                layout,
+                optical_format_label(std::path::Path::new(&info.path)),
+            )
+        }),
     }
 }
 
@@ -877,6 +992,7 @@ pub fn mime_type(ext: Option<&str>) -> &'static str {
         "mov" => "video/quicktime",
         "webm" => "video/webm",
         "mkv" => "video/x-matroska",
+        "mpg" | "mpeg" | "vob" | "vro" => "video/mpeg",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "aac" => "audio/aac",
@@ -966,13 +1082,19 @@ pub struct VolumeCtx {
     pub target_offset: u64,
 }
 
-fn entry_source(e: &SessionEntry, d: &EntryDetails, vol: VolumeCtx) -> EntrySource2 {
+fn entry_source(
+    e: &SessionEntry,
+    d: &EntryDetails,
+    vol: VolumeCtx,
+    view: Option<u64>,
+) -> EntrySource2 {
     let meta = &d.fs_meta;
     let xid = || {
         u64_of(meta, "snapshot_xid")
             .or_else(|| u64_of(meta, "xid"))
             .or_else(|| u64_of(meta, "transid"))
             .or_else(|| u64_of(meta, "journal_tid"))
+            .or(view)
             .unwrap_or(0)
     };
     match e.source {
@@ -1185,10 +1307,10 @@ pub fn fs_entry(
         health,
         content_status: content_status(d.content_status),
         recoverable,
-        source: entry_source(e, d, vol),
+        source: entry_source(e, d, vol, view),
         preview: preview_kind(e.kind, e.extension.as_deref()),
         meta: fs_meta(e, d, vol, parent_inode),
-        duration_sec: None,
+        duration_sec: u64_of(&d.fs_meta, "duration_ms").map(|ms| ms as f64 / 1000.0),
     }
 }
 
@@ -1422,6 +1544,236 @@ mod tests {
         assert_eq!(fs_from_os_name("btrfs"), FilesystemKind::Btrfs);
         assert_eq!(fs_from_os_name("xfs"), FilesystemKind::Xfs);
         assert_eq!(fs_from_os_name("zfs_member"), FilesystemKind::Zfs);
+        assert_eq!(fs_from_os_name("audiocd"), FilesystemKind::AudioCd);
         assert_eq!(fs_from_os_name("swap"), FilesystemKind::Unknown);
+    }
+
+    #[test]
+    fn optical_and_audio_cd_conversions() {
+        assert_eq!(fs_kind(EngineFs::AudioCd), FilesystemKind::AudioCd);
+        assert_eq!(fs_name(FilesystemKind::AudioCd), "Audio CD");
+        assert_eq!(fs_from_hint("audiocd"), FilesystemKind::AudioCd);
+        assert_eq!(fs_from_hint("CD-DA"), FilesystemKind::AudioCd);
+        assert_eq!(
+            serde_json::to_value(FilesystemKind::AudioCd).unwrap(),
+            "audiocd"
+        );
+        assert_eq!(serde_json::to_value(MediaKind::Optical).unwrap(), "optical");
+        assert_eq!(
+            serde_json::to_value(AdvisoryCode::OpticalMedia).unwrap(),
+            "opticalMedia"
+        );
+        assert_eq!(
+            serde_json::to_value(CheckpointKind::Session).unwrap(),
+            "session"
+        );
+        assert_eq!(serde_json::to_value(CheckpointKind::Tree).unwrap(), "tree");
+
+        // Physical optical drive: MediaKind::Optical, OpticalMedia advisory, no SMART.
+        let odd = DeviceDescriptor {
+            id: "sr0".into(),
+            path: "/dev/sr0".into(),
+            name: "USB DVD-RW".into(),
+            size_bytes: 700 << 20,
+            sector_size: 2048,
+            is_removable: true,
+            is_internal: false,
+            is_ssd: false,
+            is_optical: true,
+            trim_likely: false,
+            bus_type: BusType::Usb,
+            partitions: Vec::new(),
+        };
+        let fake_smart = SmartHealth {
+            status: IoSmartStatus::Warning,
+            recommend_image_first: true,
+            temperature_c: Some(45),
+            power_on_hours: Some(100),
+            summary: "warn".into(),
+            ..SmartHealth::default()
+        };
+        let dev = physical_device(&odd, Some(&fake_smart));
+        assert_eq!(dev.media, MediaKind::Optical);
+        assert_eq!(dev.sector_size, 2048);
+        assert!(dev.smart.is_none());
+        assert!(dev
+            .advisories
+            .iter()
+            .any(|a| a.code == AdvisoryCode::OpticalMedia && a.level == AdvisoryLevel::Info));
+        assert!(!dev
+            .advisories
+            .iter()
+            .any(|a| a.code == AdvisoryCode::SmartWarning));
+
+        // Optical disc image: stays MediaKind::Image, populates optical_summary.
+        let layout = bib_io::OpticalLayout {
+            disc_title: Some("Mixed CD".into()),
+            disc_performer: None,
+            total_sectors: 200,
+            sessions: vec![
+                bib_io::OpticalSession {
+                    number: 1,
+                    start_lba: 0,
+                    sector_count: 100,
+                    first_track: 1,
+                    last_track: 1,
+                },
+                bib_io::OpticalSession {
+                    number: 2,
+                    start_lba: 100,
+                    sector_count: 100,
+                    first_track: 2,
+                    last_track: 3,
+                },
+            ],
+            tracks: vec![
+                bib_io::OpticalTrack {
+                    number: 1,
+                    session: 1,
+                    mode: bib_io::TrackMode::Mode1,
+                    start_lba: 0,
+                    sector_count: 100,
+                    pregap_sectors: 0,
+                    raw_sector_size: 2352,
+                    data_offset: 16,
+                    user_sector_size: 2048,
+                    file_index: 0,
+                    file_byte_offset: 0,
+                    title: None,
+                    performer: None,
+                },
+                bib_io::OpticalTrack {
+                    number: 2,
+                    session: 2,
+                    mode: bib_io::TrackMode::Audio,
+                    start_lba: 100,
+                    sector_count: 50,
+                    pregap_sectors: 0,
+                    raw_sector_size: 2352,
+                    data_offset: 0,
+                    user_sector_size: 2352,
+                    file_index: 0,
+                    file_byte_offset: 100 * 2352,
+                    title: Some("Track 2".into()),
+                    performer: None,
+                },
+                bib_io::OpticalTrack {
+                    number: 3,
+                    session: 2,
+                    mode: bib_io::TrackMode::Audio,
+                    start_lba: 150,
+                    sector_count: 50,
+                    pregap_sectors: 0,
+                    raw_sector_size: 2352,
+                    data_offset: 0,
+                    user_sector_size: 2352,
+                    file_index: 0,
+                    file_byte_offset: 150 * 2352,
+                    title: Some("Track 3".into()),
+                    performer: None,
+                },
+            ],
+        };
+        let img_desc = DeviceDescriptor {
+            id: "img-1".into(),
+            path: "/tmp/disc.cue".into(),
+            name: "disc.cue".into(),
+            size_bytes: 200 * 2048,
+            sector_size: 2048,
+            is_removable: false,
+            is_internal: false,
+            is_ssd: false,
+            is_optical: true,
+            trim_likely: false,
+            bus_type: BusType::Image,
+            partitions: Vec::new(),
+        };
+        let info = SourceInfo {
+            path: "/tmp/disc.cue".into(),
+            origin: bib_engine::SourceOrigin::ImageFile(std::path::PathBuf::from("/tmp/disc.cue")),
+            descriptor: img_desc,
+            size_bytes: 200 * 2048,
+            scheme: bib_partitions::PartitionScheme::None,
+            disk_id: None,
+            volumes: Vec::new(),
+            optical_layout: Some(layout),
+            warnings: Vec::new(),
+        };
+        let img_dev = image_device("img-1", &info, &|_| false, &|_| None);
+        assert_eq!(img_dev.media, MediaKind::Image);
+        let summary = img_dev.optical_summary.expect("optical_summary");
+        assert_eq!(summary.sessions, 2);
+        assert_eq!(summary.data_tracks, 1);
+        assert_eq!(summary.audio_tracks, 2);
+        assert_eq!(summary.format.as_deref(), Some("CUE/BIN"));
+
+        // HistoryKind -> CheckpointInfo mapping (Session, AlternateTree, Checkpoint, Snapshot).
+        let sess_hp = EngineHistory {
+            id: "iso-session:0".into(),
+            kind: HistoryKind::Session,
+            label: "Session 1".into(),
+            sequence: 1,
+            timestamp: Some(1_700_000_000_000),
+            entry_count: Some(12),
+        };
+        let sess_cp = checkpoint_info(&sess_hp, 0, 5);
+        assert_eq!(sess_cp.kind, CheckpointKind::Session);
+        assert_eq!(sess_cp.history_id.as_deref(), Some("iso-session:0"));
+        assert_eq!(sess_cp.name.as_deref(), Some("Session 1"));
+        assert_eq!(sess_cp.recoverable_count, 5);
+
+        let tree_hp = EngineHistory {
+            id: "iso-bridge:0".into(),
+            kind: HistoryKind::AlternateTree,
+            label: "ISO 9660 (bridge)".into(),
+            sequence: 2,
+            timestamp: None,
+            entry_count: None,
+        };
+        let tree_cp = checkpoint_info(&tree_hp, 1_700_000_000_000, 0);
+        assert_eq!(tree_cp.kind, CheckpointKind::Tree);
+        assert_eq!(tree_cp.history_id.as_deref(), Some("iso-bridge:0"));
+        assert_eq!(tree_cp.name.as_deref(), Some("ISO 9660 (bridge)"));
+
+        let apfs_cp = checkpoint_info(
+            &EngineHistory {
+                id: "checkpoint:42".into(),
+                kind: HistoryKind::Checkpoint,
+                label: "Checkpoint 42".into(),
+                sequence: 42,
+                timestamp: None,
+                entry_count: Some(3),
+            },
+            0,
+            1,
+        );
+        assert_eq!(apfs_cp.kind, CheckpointKind::Checkpoint);
+        assert_eq!(apfs_cp.history_id.as_deref(), Some("checkpoint:42"));
+
+        let snap_cp = checkpoint_info(
+            &EngineHistory {
+                id: "snapshot:0:99".into(),
+                kind: HistoryKind::Snapshot,
+                label: "com.apple.TimeMachine.2026".into(),
+                sequence: 99,
+                timestamp: None,
+                entry_count: Some(4),
+            },
+            0,
+            2,
+        );
+        assert_eq!(snap_cp.kind, CheckpointKind::Snapshot);
+        assert_eq!(snap_cp.name.as_deref(), Some("com.apple.TimeMachine.2026"));
+
+        // Preview classification: WAV is Audio, MPEG-2 optical files stay None (safe for webview).
+        assert_eq!(
+            preview_kind(EntryKind::File, Some("wav")),
+            PreviewKind::Audio
+        );
+        assert_eq!(mime_type(Some("wav")), "audio/wav");
+        for ext in ["vob", "vro", "mpg", "mpeg"] {
+            assert_eq!(preview_kind(EntryKind::File, Some(ext)), PreviewKind::None);
+            assert_eq!(mime_type(Some(ext)), "video/mpeg");
+        }
     }
 }

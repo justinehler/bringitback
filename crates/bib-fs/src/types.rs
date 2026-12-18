@@ -59,6 +59,8 @@ pub enum FilesystemKind {
     ReiserFs,
     /// IBM JFS / Linux JFS.
     Jfs,
+    /// Audio CD (Red Book CD-DA).
+    AudioCd,
     /// No recognized filesystem: raw bytes (signature carving only).
     #[default]
     Raw,
@@ -89,6 +91,7 @@ impl FilesystemKind {
         FilesystemKind::Bcachefs,
         FilesystemKind::ReiserFs,
         FilesystemKind::Jfs,
+        FilesystemKind::AudioCd,
         FilesystemKind::Raw,
     ];
 
@@ -117,6 +120,7 @@ impl FilesystemKind {
             FilesystemKind::Bcachefs => "bcachefs",
             FilesystemKind::ReiserFs => "reiserfs",
             FilesystemKind::Jfs => "jfs",
+            FilesystemKind::AudioCd => "audiocd",
             FilesystemKind::Raw => "raw",
         }
     }
@@ -146,6 +150,7 @@ impl FilesystemKind {
             FilesystemKind::Bcachefs => "bcachefs",
             FilesystemKind::ReiserFs => "ReiserFS",
             FilesystemKind::Jfs => "JFS",
+            FilesystemKind::AudioCd => "Audio CD",
             FilesystemKind::Raw => "Raw",
         }
     }
@@ -424,6 +429,10 @@ pub enum HistoryKind {
     Journal,
     /// A generation number (e.g. Btrfs generation, NTFS $MFT sequence).
     Generation,
+    /// An optical multi-session burn.
+    Session,
+    /// An alternate filesystem tree on the same volume (e.g. ISO 9660 bridge alongside UDF).
+    AlternateTree,
 }
 
 /// A point in time whose state can be scanned with [`ScanOptions::history_id`].
@@ -568,5 +577,15 @@ mod tests {
         assert_eq!(FilesystemKind::Bcachefs.as_str(), "bcachefs");
         assert_eq!(FilesystemKind::Jfs.to_string(), "JFS");
         assert_eq!(FilesystemKind::Hfs.to_string(), "HFS");
+        assert_eq!(FilesystemKind::AudioCd.as_str(), "audiocd");
+        assert_eq!(FilesystemKind::AudioCd.to_string(), "Audio CD");
+        assert_eq!(
+            serde_json::to_value(HistoryKind::Session).unwrap(),
+            "session"
+        );
+        assert_eq!(
+            serde_json::to_value(HistoryKind::AlternateTree).unwrap(),
+            "alternate_tree"
+        );
     }
 }

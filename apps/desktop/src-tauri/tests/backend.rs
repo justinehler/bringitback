@@ -746,6 +746,7 @@ fn disk_imaging_copies_the_partition_and_guards_the_source() {
         max_retries: None,
         skip_size: None,
         reverse: None,
+        optical_profile: None,
     };
     assert_eq!(
         b.create_disk_image(req(&s.img)).unwrap_err().code(),

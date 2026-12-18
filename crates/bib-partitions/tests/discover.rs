@@ -454,3 +454,114 @@ fn backup_gpt_found_at_alternate_lba_of_cloned_disk() {
     assert!(g.from_backup);
     assert_eq!(g.header.my_lba, (4 << 20) / SS as u64 - 1);
 }
+
+#[test]
+fn optical_disc_without_gpt_apm_mbr_reports_optical_toc() {
+    use bib_io::images::optical::parse_cue;
+    use bib_io::images::OpticalBlockDevice;
+    use std::sync::Arc;
+
+    // Single Mode 1/2048 ISO 9660 track wrapped in an OpticalBlockDevice.
+    let mut iso = vec![0u8; 64 * 2048];
+    let pvd = 16 * 2048;
+    iso[pvd] = 1;
+    iso[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+    iso[pvd + 6] = 1;
+
+    let cue = parse_cue(
+        "FILE \"disc.iso\" BINARY\n\
+         TRACK 01 MODE1/2048\n\
+         INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let layout = cue.build_layout(&[iso.len() as u64]).unwrap();
+    let dev = OpticalBlockDevice::from_devices(
+        layout,
+        vec![Arc::new(MemoryBlockDevice::with_block_size(iso, 2048))],
+    )
+    .unwrap();
+
+    let t = discover_partitions(&dev).unwrap();
+    assert_eq!(t.scheme, PartitionScheme::OpticalToc);
+    assert_eq!(t.sector_size, 2048);
+    assert!(
+        t.partitions.is_empty(),
+        "OpticalToc must leave partitions empty so multi-session disc-absolute LBAs stay intact"
+    );
+
+    // Verify serde names for optical scheme and hints.
+    assert_eq!(
+        serde_json::to_value(PartitionScheme::OpticalToc).unwrap(),
+        "optical_toc"
+    );
+    assert_eq!(
+        serde_json::to_value(PartitionTypeHint::OpticalData).unwrap(),
+        "optical_data"
+    );
+    assert_eq!(
+        serde_json::to_value(PartitionTypeHint::OpticalAudio).unwrap(),
+        "optical_audio"
+    );
+    assert_eq!(
+        serde_json::to_value(PartitionTypeHint::OpticalVideo).unwrap(),
+        "optical_video"
+    );
+}
+
+#[test]
+fn hybrid_mac_pc_optical_disc_preserves_apm() {
+    use bib_io::images::optical::parse_cue;
+    use bib_io::images::OpticalBlockDevice;
+    use std::sync::Arc;
+
+    // Hybrid Mac/PC CD: 2048-byte APM starting at sector 0 + ISO 9660 PVD at sector 16.
+    const BS: usize = 2048;
+    let total_sectors = 128usize;
+    let mut disc = vec![0u8; total_sectors * BS];
+
+    // Block 0: APM Driver Descriptor Record ("ER", block size 2048).
+    disc[0..2].copy_from_slice(&0x4552u16.to_be_bytes());
+    disc[2..4].copy_from_slice(&(BS as u16).to_be_bytes());
+    disc[4..8].copy_from_slice(&(total_sectors as u32).to_be_bytes());
+
+    let put_apm_2k =
+        |buf: &mut [u8], blk: usize, total: u32, start: u32, count: u32, name: &str, ty: &str| {
+            let o = blk * BS;
+            buf[o..o + 2].copy_from_slice(&0x504Du16.to_be_bytes());
+            buf[o + 4..o + 8].copy_from_slice(&total.to_be_bytes());
+            buf[o + 8..o + 12].copy_from_slice(&start.to_be_bytes());
+            buf[o + 12..o + 16].copy_from_slice(&count.to_be_bytes());
+            buf[o + 16..o + 16 + name.len()].copy_from_slice(name.as_bytes());
+            buf[o + 48..o + 48 + ty.len()].copy_from_slice(ty.as_bytes());
+        };
+    put_apm_2k(&mut disc, 1, 2, 1, 2, "Apple", "Apple_partition_map");
+    put_apm_2k(&mut disc, 2, 2, 32, 64, "MacHybrid", "Apple_HFS");
+
+    // Sector 16: ISO 9660 PVD (PC side of the hybrid disc).
+    let pvd = 16 * BS;
+    disc[pvd] = 1;
+    disc[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+    disc[pvd + 6] = 1;
+
+    let cue = parse_cue(
+        "FILE \"hybrid.iso\" BINARY\n\
+         TRACK 01 MODE1/2048\n\
+         INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let layout = cue.build_layout(&[disc.len() as u64]).unwrap();
+    let dev = OpticalBlockDevice::from_devices(
+        layout,
+        vec![Arc::new(MemoryBlockDevice::with_block_size(disc, 2048))],
+    )
+    .unwrap();
+
+    let t = discover_partitions(&dev).unwrap();
+    assert_eq!(t.scheme, PartitionScheme::Apm);
+    assert_eq!(t.sector_size, 2048);
+    assert_eq!(t.partitions.len(), 1);
+    assert_eq!(t.partitions[0].name.as_deref(), Some("MacHybrid"));
+    assert_eq!(t.partitions[0].type_hint, PartitionTypeHint::HfsPlus);
+    assert_eq!(t.partitions[0].offset_bytes, 32 * BS as u64);
+    assert_eq!(t.partitions[0].len_bytes, 64 * BS as u64);
+}

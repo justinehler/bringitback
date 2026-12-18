@@ -196,7 +196,16 @@
     "openImageFile": "Levykuvatiedosto…",
     "openImageFileDesc": ".dmg, .sparseimage, .E01, .AFF4, .vmdk, .vdi, .vhdx ja muut",
     "openSparseBundle": "Sparse bundle -kansio…",
-    "openSparseBundleDesc": "Applen .sparsebundle-kansio (esim. Time Machine)"
+    "openSparseBundleDesc": "Applen .sparsebundle-kansio (esim. Time Machine)",
+    "mediaOptical": "Optinen",
+    "opticalSessions_one": "{{count}} istunto",
+    "opticalSessions_other": "{{count}} istuntoa",
+    "opticalDataTracks_one": "{{count}} dataraita",
+    "opticalDataTracks_other": "{{count}} dataraitaa",
+    "opticalAudioTracks_one": "{{count}} ääniraita",
+    "opticalAudioTracks_other": "{{count}} ääniraitaa",
+    "opticalTracks_one": "{{count}} raita",
+    "opticalTracks_other": "{{count}} raitaa"
   },
   "sidebar": {
     "files": "Tiedostot",
@@ -346,7 +355,10 @@
     "latest": "Uusin",
     "mergedView": "Yhdistetty näkymä",
     "snapshot": "Tilannevedos",
-    "recoverableCount": "{{count}} palautettavissa"
+    "recoverableCount": "{{count}} palautettavissa",
+    "sessionsAndTrees": "Istunnot ja puut",
+    "session": "Istunto",
+    "alternateTree": "Vaihtoehtoinen puu"
   },
   "detail": {
     "fileDetailsAria": "Tiedoston tiedot",
@@ -779,7 +791,10 @@
     "errorFallback": "Asema lakkasi vastaamasta tai kohteeseen ei voitu kirjoittaa.",
     "errorMapSaved": "Tähänastinen edistyminen on tallennettu karttatiedostoon, joten voit jatkaa myöhemmin.",
     "stoppedWithMap": "Pysäytetty. Edistyminen on tallennettu karttatiedostoon: aloita uudelleen samalla levykuvalla ja karttatiedostolla jatkaaksesi siitä, mihin jäit.",
-    "stoppedNoMap": "Pysäytetty. Osittainen levykuva on epätäydellinen; poista se tai aloita alusta."
+    "stoppedNoMap": "Pysäytetty. Osittainen levykuva on epätäydellinen; poista se tai aloita alusta.",
+    "isoImageDesc": "ISO-levykuva (.iso), tavallinen 2048 tavun sektorikopio, jota BringItBack ja levytyökalut voivat lukea.",
+    "opticalProfileTitle": "Optisen levyn pelastusoletukset käytössä",
+    "opticalProfileBody": "Käyttää 2048 tavun sektoreita, 1 MiB ohitusta säteittäisille naarmuille ja 2 uudelleenyrityskierrosta tallennettuna .iso-kuvaksi. Syvät naarmut voivat saada aseman yrittämään lukua useita sekunteja sektoria kohden."
   },
   "partitions": {
     "title": "Etsi kadonneita osioita",
@@ -963,7 +978,9 @@
     "low": "Matala",
     "percentFrames": "{{percent}} % ruuduista",
     "savedClipToast": "Tallennettiin {{name}} ({{size}})",
-    "savedPartialClipToast": "Tallennettiin {{name}} — joitakin osia puuttui"
+    "savedPartialClipToast": "Tallennettiin {{name}} — joitakin osia puuttui",
+    "cssEncrypted": "CSS-salattu",
+    "cssEncryptedTooltip": "Kaupallinen DVD-kopiosuojaus (CSS) havaittiin. BringItBack ei ohita salausta."
   },
   "actions": {
     "openedImageToast": "Avattiin {{name}} vain luku -tilassa",

@@ -29,9 +29,16 @@ pub struct ImageArgs {
     /// Write a JSON summary of unreadable ranges when done
     #[arg(long, value_name = "PATH")]
     map: Option<PathBuf>,
+    /// Use optical disc rescue settings (64 KiB reads, 2048-byte sectors, 2 retry passes;
+    /// enabled automatically for detected optical drives and images)
+    #[arg(long)]
+    optical: bool,
+    /// Read chunk size for the copying pass (e.g. 64K, 1M)
+    #[arg(long, value_name = "BYTES", value_parser = fmt::parse_size)]
+    chunk_size: Option<u64>,
     /// Retry passes over bad sectors after trimming and splitting
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    retries: u32,
+    #[arg(long, value_name = "N")]
+    retries: Option<u32>,
     /// Largest skip after consecutive read errors (e.g. 64M); 0 disables skipping
     #[arg(long, value_name = "BYTES", value_parser = fmt::parse_size)]
     skip_size: Option<u64>,
@@ -157,7 +164,11 @@ fn reverse_pass(
     mapfile: Option<&Path>,
     progress: &mut dyn FnMut(&ImagingProgress),
 ) -> CliResult<()> {
-    let sector = u64::from(dev.block_size().max(512));
+    let sector = u64::from(if opts.sector_size > 0 {
+        opts.sector_size
+    } else {
+        dev.block_size().max(512)
+    });
     let chunk = (opts.chunk_size.max(1) as u64).div_ceil(sector) * sector;
     let mut buf = vec![0u8; usize::try_from(chunk).unwrap_or(1 << 20)];
     let started = Instant::now();
@@ -322,10 +333,27 @@ pub fn image(a: ImageArgs) -> CliResult {
     for extra in [&a.mapfile, &a.map].into_iter().flatten() {
         bib_engine::guard_output_file(&source, extra, a.allow_same_device)?;
     }
-    let defaults = ImagingOptions::default();
+    let optical = a.optical || source.descriptor().is_optical;
+    let defaults = if optical {
+        ImagingOptions::optical_rescue()
+    } else {
+        ImagingOptions::default()
+    };
+    let chunk_size = match a.chunk_size {
+        Some(0) => {
+            return Err(EngineError::InvalidArgument(
+                "--chunk-size must be greater than zero".into(),
+            ));
+        }
+        Some(n) => usize::try_from(n)
+            .map_err(|_| EngineError::InvalidArgument(format!("--chunk-size {n} is too large")))?,
+        None => defaults.chunk_size,
+    };
+    let max_retries = a.retries.unwrap_or(defaults.max_retries);
     let opts = ImagingOptions {
+        chunk_size,
         retry_bad_sectors: !a.no_retry,
-        max_retries: a.retries,
+        max_retries,
         skip_size: a.skip_size.unwrap_or(defaults.skip_size),
         min_skip_size: a
             .skip_size
@@ -369,7 +397,7 @@ pub fn image(a: ImageArgs) -> CliResult {
                 fmt::bytes(report.bad_bytes),
                 fmt::count(report.bad_ranges.len() as u64)
             );
-            if a.retries == 0 && !a.no_retry {
+            if max_retries == 0 && !a.no_retry {
                 println!("  More retry passes may rescue more: add --retries 3");
             }
         }

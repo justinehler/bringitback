@@ -142,6 +142,9 @@ pub struct SourceInfo {
     pub disk_id: Option<String>,
     /// Partitions and whole-device volumes, with what was found on them.
     pub volumes: Vec<VolumeInfo>,
+    /// Optical disc session/track table, when the source is an optical image with a TOC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optical_layout: Option<bib_io::OpticalLayout>,
     /// Non-fatal problems (damaged tables, compressed images, unreadable sectors).
     pub warnings: Vec<String>,
 }
@@ -198,23 +201,82 @@ pub fn is_disk_device_path(path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let s = path.to_string_lossy().to_ascii_uppercase();
-        let Some(rest) = s.strip_prefix(r"\\.\") else {
-            return false;
-        };
-        let drive = rest
-            .strip_prefix("PHYSICALDRIVE")
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-        let volume = rest.len() == 2
-            && rest.ends_with(':')
-            && rest.starts_with(|c: char| c.is_ascii_alphabetic());
-        drive || volume
+        is_windows_disk_device_path(&path.to_string_lossy())
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         false
     }
+}
+
+/// `true` when `s` names a Windows raw disk, CD-ROM, or volume path
+/// (`\\.\PhysicalDriveN`, `\\.\CdRomN`, or `\\.\X:`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_windows_disk_device_path(s: &str) -> bool {
+    let upper = s.to_ascii_uppercase();
+    let Some(rest) = upper.strip_prefix(r"\\.\") else {
+        return false;
+    };
+    let drive = rest
+        .strip_prefix("PHYSICALDRIVE")
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    let cdrom = rest
+        .strip_prefix("CDROM")
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    let volume = rest.len() == 2
+        && rest.ends_with(':')
+        && rest.starts_with(|c: char| c.is_ascii_alphabetic());
+    drive || cdrom || volume
+}
+
+/// `true` when `path` names an optical disc device node (`/dev/srN`, `/dev/cdrom`,
+/// `/dev/dvd`, `\\.\CdRomN`).
+pub fn is_optical_device_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("/dev/") {
+        if rest
+            .strip_prefix("sr")
+            .or_else(|| rest.strip_prefix("scd"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+        if rest
+            .strip_prefix("cdrom")
+            .or_else(|| rest.strip_prefix("dvd"))
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    let upper = s.to_ascii_uppercase();
+    if let Some(rest) = upper
+        .strip_prefix(r"\\.\")
+        .or_else(|| upper.strip_prefix(r"\\?\"))
+    {
+        if rest
+            .strip_prefix("CDROM")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads S.M.A.R.T. health for `descriptor`, returning [`bib_io::SmartStatus::Unknown`]
+/// without probing when the device is an optical drive.
+pub fn read_device_smart_health(descriptor: &DeviceDescriptor) -> bib_io::SmartHealth {
+    if descriptor.is_optical || is_optical_device_path(Path::new(&descriptor.path)) {
+        return bib_io::SmartHealth {
+            status: bib_io::SmartStatus::Unknown,
+            recommend_image_first: false,
+            summary: "SMART is not supported on optical drives".into(),
+            ..bib_io::SmartHealth::default()
+        };
+    }
+    bib_io::read_smart_health(&descriptor.path)
 }
 
 /// `true` when `path` is exactly a macOS disk or partition node name:
@@ -295,10 +357,25 @@ fn is_eperm(e: &std::io::Error) -> bool {
 }
 
 /// Opens a file or device node strictly read-only. Raw devices that need aligned reads
-/// get 4 KiB alignment (a multiple of every common sector size).
-pub(crate) fn open_read_only(path: &Path) -> std::io::Result<FileBlockDevice> {
-    let align = if needs_aligned_reads(path) { 4096 } else { 1 };
+/// get 2048-byte alignment for optical discs (so odd-sector-count discs don't fail on
+/// the trailing sector) and 4 KiB alignment otherwise.
+pub(crate) fn open_read_only_for(path: &Path, optical: bool) -> std::io::Result<FileBlockDevice> {
+    let align = if needs_aligned_reads(path) {
+        if optical || is_optical_device_path(path) {
+            2048
+        } else {
+            4096
+        }
+    } else {
+        1
+    };
     FileBlockDevice::open_with_alignment(path, align)
+}
+
+/// Opens a file or device node strictly read-only. Raw devices that need aligned reads
+/// get 2048-byte alignment for optical paths and 4 KiB alignment otherwise.
+pub(crate) fn open_read_only(path: &Path) -> std::io::Result<FileBlockDevice> {
+    open_read_only_for(path, false)
 }
 
 /// On macOS, `/dev/diskN` is buffered and slow; use `/dev/rdiskN` when it exists.
@@ -375,12 +452,15 @@ fn find_descriptor(path: &Path, len: u64) -> DeviceDescriptor {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let optical = is_optical_device_path(path);
     DeviceDescriptor {
         id: path.to_string_lossy().into_owned(),
         path: path.to_string_lossy().into_owned(),
         name,
         size_bytes: len,
-        sector_size: 512,
+        sector_size: if optical { 2048 } else { 512 },
+        is_removable: optical,
+        is_optical: optical,
         bus_type: BusType::Unknown,
         ..DeviceDescriptor::default()
     }
@@ -425,6 +505,31 @@ fn dmg_data_fork(dev: &dyn BlockDevice) -> Option<std::result::Result<(u64, u64)
     }
 }
 
+/// Updates `descriptor` with the opened image's size, logical sector size, and optical flag.
+fn apply_image_descriptor(
+    descriptor: &mut DeviceDescriptor,
+    dev: &dyn BlockDevice,
+    fmt: bib_io::ImageFormat,
+    path: &Path,
+) {
+    descriptor.size_bytes = dev.len();
+    descriptor.sector_size = dev.block_size();
+    if dev.optical_layout().is_some()
+        || matches!(
+            fmt,
+            bib_io::ImageFormat::CueBin
+                | bib_io::ImageFormat::CloneCd
+                | bib_io::ImageFormat::NeroNrg
+                | bib_io::ImageFormat::RawOptical2352
+        )
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("iso"))
+    {
+        descriptor.is_optical = true;
+    }
+}
+
 impl Source {
     /// Opens a disk image or raw device read-only and discovers its partition table.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -458,7 +563,9 @@ impl Source {
         let mut warnings = Vec::new();
         let (origin, descriptor, raw): (SourceOrigin, DeviceDescriptor, Arc<dyn BlockDevice>) =
             if raw_device {
-                let file = open_read_only(&path).map_err(|e| {
+                let initial_optical = known_descriptor.as_ref().is_some_and(|d| d.is_optical)
+                    || is_optical_device_path(&path);
+                let map_open_err = |e: std::io::Error| {
                     if e.kind() == std::io::ErrorKind::PermissionDenied {
                         let reason = if is_eperm(&e) {
                             "operation not permitted"
@@ -475,9 +582,13 @@ impl Source {
                     } else {
                         EngineError::Io(e)
                     }
-                })?;
+                };
+                let mut file = open_read_only_for(&path, initial_optical).map_err(map_open_err)?;
                 let mut descriptor =
                     known_descriptor.unwrap_or_else(|| find_descriptor(&path, file.len()));
+                if descriptor.is_optical && !initial_optical && needs_aligned_reads(&path) {
+                    file = open_read_only_for(&path, true).map_err(map_open_err)?;
+                }
                 let file = if file.len() == 0 && descriptor.size_bytes > 0 {
                     file.with_len(descriptor.size_bytes)
                 } else {
@@ -494,8 +605,8 @@ impl Source {
             } else if path.is_dir() {
                 let mut descriptor = DeviceDescriptor::for_image_file(&path)?;
                 let raw: Arc<dyn BlockDevice> = match bib_io::open_image(&path) {
-                    Ok((dev, _fmt)) => {
-                        descriptor.size_bytes = dev.len();
+                    Ok((dev, fmt)) => {
+                        apply_image_descriptor(&mut descriptor, dev.as_ref(), fmt, &path);
                         dev
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
@@ -508,8 +619,8 @@ impl Source {
                 let file = open_read_only(&path)?;
                 let mut descriptor = DeviceDescriptor::for_image_file(&path)?;
                 let raw: Arc<dyn BlockDevice> = match bib_io::open_image(&path) {
-                    Ok((dev, _fmt)) => {
-                        descriptor.size_bytes = dev.len();
+                    Ok((dev, fmt)) => {
+                        apply_image_descriptor(&mut descriptor, dev.as_ref(), fmt, &path);
                         dev
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
@@ -583,6 +694,7 @@ impl Source {
             name: name.clone(),
             size_bytes: device.len(),
             sector_size: device.block_size(),
+            is_optical: device.optical_layout().is_some(),
             bus_type: BusType::Image,
             ..DeviceDescriptor::default()
         };
@@ -639,9 +751,14 @@ impl Source {
         } else {
             raw
         };
-        // Match the underlying device's alignment/block size (4 KiB on raw macOS/Windows
-        // devices) so bad-sector retries don't amplify 8x on the same failing 4 KiB block.
-        let retry_granularity = raw.block_size().max(512);
+        // Match the underlying device's alignment/block size (2048 for optical discs,
+        // 4 KiB on raw macOS/Windows disks) so bad-sector retries don't amplify across
+        // failing blocks or overshoot odd-sector-count discs.
+        let retry_granularity = if descriptor.is_optical || raw.block_size() == 2048 {
+            2048
+        } else {
+            raw.block_size().max(512)
+        };
         let tolerant = Arc::new(TolerantBlockDevice::with_sector_size(
             Arc::clone(&raw),
             retry_granularity,
@@ -676,6 +793,11 @@ impl Source {
     /// Drive or image metadata.
     pub fn descriptor(&self) -> &DeviceDescriptor {
         &self.descriptor
+    }
+
+    /// Optical disc session/track table, if this source is an optical disc or image with a TOC.
+    pub fn optical_layout(&self) -> Option<&bib_io::OpticalLayout> {
+        self.raw.optical_layout()
     }
 
     /// The discovered partition table.
@@ -826,6 +948,7 @@ impl Source {
             scheme: self.table.scheme,
             disk_id: self.table.disk_id.clone(),
             volumes,
+            optical_layout: self.optical_layout().cloned(),
             warnings,
         }
     }
@@ -935,5 +1058,45 @@ mod tests {
         assert!(info.volumes[0].filesystem.is_none());
         assert!(s.target(Some(3)).is_err());
         assert!(Source::open(dir.path().join("missing.img")).is_err());
+    }
+
+    #[test]
+    fn optical_and_windows_device_path_helpers() {
+        assert!(is_optical_device_path(Path::new("/dev/sr0")));
+        assert!(is_optical_device_path(Path::new("/dev/sr12")));
+        assert!(is_optical_device_path(Path::new("/dev/cdrom")));
+        assert!(is_optical_device_path(Path::new("/dev/dvd0")));
+        assert!(is_optical_device_path(Path::new(r"\\.\CdRom0")));
+        assert!(is_optical_device_path(Path::new(r"\\.\CDROM3")));
+        assert!(!is_optical_device_path(Path::new("/dev/sda")));
+        assert!(!is_optical_device_path(Path::new("/dev/sr")));
+        assert!(!is_optical_device_path(Path::new(r"\\.\PhysicalDrive0")));
+        assert!(!is_optical_device_path(Path::new(r"\\.\CdRom")));
+
+        assert!(is_windows_disk_device_path(r"\\.\PhysicalDrive0"));
+        assert!(is_windows_disk_device_path(r"\\.\CdRom0"));
+        assert!(is_windows_disk_device_path(r"\\.\CDROM12"));
+        assert!(is_windows_disk_device_path(r"\\.\D:"));
+        assert!(!is_windows_disk_device_path(r"\\.\CDROM"));
+        assert!(!is_windows_disk_device_path(r"\\.\COM1"));
+
+        let optical_desc = DeviceDescriptor {
+            path: "/dev/sr0".into(),
+            is_optical: true,
+            ..DeviceDescriptor::default()
+        };
+        let smart = read_device_smart_health(&optical_desc);
+        assert_eq!(smart.status, bib_io::SmartStatus::Unknown);
+        assert!(!smart.recommend_image_first);
+        assert!(smart.summary.contains("optical"));
+    }
+
+    #[test]
+    fn iso_extension_marks_source_optical() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("disc.ISO");
+        std::fs::write(&p, vec![0u8; 64 * 2048]).unwrap();
+        let s = Source::open(&p).unwrap();
+        assert!(s.descriptor().is_optical);
     }
 }

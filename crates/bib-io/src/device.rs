@@ -54,6 +54,17 @@ pub trait BlockDevice: Send + Sync {
         }
         Ok(())
     }
+
+    /// Optical disc session/track table, if this device is an optical disc or raw optical image.
+    fn optical_layout(&self) -> Option<&crate::images::OpticalLayout> {
+        None
+    }
+
+    /// Reads one raw 2352-byte optical sector at disc-absolute `lba`, if the underlying
+    /// device provides raw optical sectors (e.g. `.bin`/`.cue`, `.ccd`/`.img`, `.nrg`).
+    fn read_raw_optical_sector(&self, _lba: u64, _buf: &mut [u8; 2352]) -> Option<Result<()>> {
+        None
+    }
 }
 
 impl std::fmt::Debug for dyn BlockDevice {
@@ -72,6 +83,12 @@ impl<T: BlockDevice + ?Sized> BlockDevice for &T {
     fn block_size(&self) -> u32 {
         (**self).block_size()
     }
+    fn optical_layout(&self) -> Option<&crate::images::OpticalLayout> {
+        (**self).optical_layout()
+    }
+    fn read_raw_optical_sector(&self, lba: u64, buf: &mut [u8; 2352]) -> Option<Result<()>> {
+        (**self).read_raw_optical_sector(lba, buf)
+    }
 }
 
 impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
@@ -84,6 +101,12 @@ impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
     fn block_size(&self) -> u32 {
         (**self).block_size()
     }
+    fn optical_layout(&self) -> Option<&crate::images::OpticalLayout> {
+        (**self).optical_layout()
+    }
+    fn read_raw_optical_sector(&self, lba: u64, buf: &mut [u8; 2352]) -> Option<Result<()>> {
+        (**self).read_raw_optical_sector(lba, buf)
+    }
 }
 
 impl<T: BlockDevice + ?Sized> BlockDevice for Arc<T> {
@@ -95,6 +118,12 @@ impl<T: BlockDevice + ?Sized> BlockDevice for Arc<T> {
     }
     fn block_size(&self) -> u32 {
         (**self).block_size()
+    }
+    fn optical_layout(&self) -> Option<&crate::images::OpticalLayout> {
+        (**self).optical_layout()
+    }
+    fn read_raw_optical_sector(&self, lba: u64, buf: &mut [u8; 2352]) -> Option<Result<()>> {
+        (**self).read_raw_optical_sector(lba, buf)
     }
 }
 
@@ -392,6 +421,20 @@ impl<D: BlockDevice> BlockDevice for SliceBlockDevice<D> {
     }
     fn block_size(&self) -> u32 {
         self.inner.block_size()
+    }
+    fn optical_layout(&self) -> Option<&crate::images::OpticalLayout> {
+        if self.offset == 0 && self.len == self.inner.len() {
+            self.inner.optical_layout()
+        } else {
+            None
+        }
+    }
+    fn read_raw_optical_sector(&self, lba: u64, buf: &mut [u8; 2352]) -> Option<Result<()>> {
+        if self.offset == 0 && self.len == self.inner.len() {
+            self.inner.read_raw_optical_sector(lba, buf)
+        } else {
+            None
+        }
     }
 }
 
@@ -906,6 +949,22 @@ impl<D: BlockDevice> BlockDevice for TolerantBlockDevice<D> {
     fn block_size(&self) -> u32 {
         self.inner.block_size()
     }
+    fn optical_layout(&self) -> Option<&crate::images::OpticalLayout> {
+        self.inner.optical_layout()
+    }
+    fn read_raw_optical_sector(&self, lba: u64, buf: &mut [u8; 2352]) -> Option<Result<()>> {
+        match self.inner.read_raw_optical_sector(lba, buf)? {
+            Ok(()) => Some(Ok(())),
+            Err(e) if is_fatal_device_error(&e) => Some(Err(e)),
+            Err(_) => {
+                buf.fill(0);
+                let start = lba.saturating_mul(2048);
+                let span = u64::from(self.sector_size).max(2048);
+                self.mark_bad_range(start, start.saturating_add(span));
+                Some(Ok(()))
+            }
+        }
+    }
 }
 
 /// Default memory budget of [`CachedBlockDevice`] (32 MiB).
@@ -1170,6 +1229,14 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDevice<D> {
 
     fn block_size(&self) -> u32 {
         self.inner.block_size()
+    }
+
+    fn optical_layout(&self) -> Option<&crate::images::OpticalLayout> {
+        self.inner.optical_layout()
+    }
+
+    fn read_raw_optical_sector(&self, lba: u64, buf: &mut [u8; 2352]) -> Option<Result<()>> {
+        self.inner.read_raw_optical_sector(lba, buf)
     }
 }
 
@@ -1513,14 +1580,17 @@ mod tests {
         let path = dir.join("img.bin");
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
         std::fs::write(&path, &data).unwrap();
-        for align in [512u32, 4096, 32768] {
+        for align in [512u32, 2048, 4096, 32768] {
             let f = FileBlockDevice::open_with_alignment(&path, align).unwrap();
+            assert_eq!(f.block_size(), align.max(512));
             for (off, len) in [
                 (1usize, 10usize),
                 (511, 2),
+                (2047, 500),
                 (4095, 20_000),
                 (100, 100_000),
                 (199_990, 100),
+                (198_656, 2048),
                 (0, 200_000),
                 (12_345, 150_000),
             ] {
