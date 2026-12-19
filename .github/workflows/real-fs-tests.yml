@@ -21,7 +21,7 @@ jobs:
     name: Real Linux Kernel FS (incl. JFS/HFS/ReiserFS/bcachefs), RAID, LVM, LUKS & E01
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install filesystem & storage tools
@@ -808,7 +808,7 @@ jobs:
     name: Real Windows Kernel FS (NTFS/exFAT/FAT32/ReFS + Storage Spaces + WebDAV)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build bib CLI (release)
@@ -1207,7 +1207,7 @@ jobs:
     name: Real macOS Kernel FS (APFS/FileVault/HFS+J/exFAT/FAT32 + Encrypted DMG/Sparsebundle)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build bib CLI (release)
