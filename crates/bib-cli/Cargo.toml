@@ -24,7 +24,7 @@ bib-raid.workspace = true
 fs-ntfs.workspace = true
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.5"
-clap_mangen = "0.2"
+clap_mangen = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 # Passphrases read from files or the terminal are wiped from memory on drop.
@@ -32,8 +32,8 @@ zeroize = "1"
 
 [dev-dependencies]
 # Independent LUKS encryptor for the unlock tests (AES-XTS + PBKDF2-SHA256).
-aes = "0.8"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+aes = "0.9"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 apfs-testgen.workspace = true
 sha2.workspace = true
 tempfile = "3"
