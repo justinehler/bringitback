@@ -801,14 +801,18 @@ impl BlockDevice for EncryptedSparsebundleDevice {
         while done < want {
             let pos = offset + done;
             let chunk_idx = pos / bs;
-            let chunk_u32 = u32::try_from(chunk_idx).map_err(|_| {
+            let chunk_start = chunk_idx * bs;
+            // Apple encrypted `.sparsebundle` encrypts each band file independently,
+            // resetting the HMAC-SHA1 IV chunk index to 0 at the start of every band.
+            let in_band_chunk = (chunk_start % self.info.band_size) / bs;
+            let chunk_u32 = u32::try_from(in_band_chunk).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "sparsebundle chunk index exceeds u32",
                 )
             })?;
             let in_chunk = (pos % bs) as usize;
-            let has_data = self.read_raw_from_bands(chunk_idx * bs, &mut chunk_buf)?;
+            let has_data = self.read_raw_from_bands(chunk_start, &mut chunk_buf)?;
             if has_data {
                 self.keys.decrypt_chunk(chunk_u32, &mut chunk_buf);
             }
@@ -1393,13 +1397,14 @@ mod tests {
         let b3_first_chunk = noise(4096, 0x3000);
         expected[3 * band_size..3 * band_size + 4096].copy_from_slice(&b3_first_chunk);
 
-        // Encrypt each allocated band with global chunk indices!
-        let enc_band = |data: &[u8], first_chunk: u32| -> Vec<u8> {
+        // Encrypt each allocated band with per-band chunk indices starting at 0,
+        // matching Apple `hdiutil`'s independent per-band encryption.
+        let enc_band = |data: &[u8]| -> Vec<u8> {
             let aes = Aes::new(&aes_key).unwrap();
             let mut out = Vec::new();
             for (i, ch) in data.chunks(4096).enumerate() {
                 let mut ct = ch.to_vec();
-                let mac = hmac_sha1(&hmac_key, &(first_chunk + i as u32).to_be_bytes());
+                let mac = hmac_sha1(&hmac_key, &(i as u32).to_be_bytes());
                 let mut iv = [0u8; 16];
                 iv.copy_from_slice(&mac[..16]);
                 cbc_encrypt(&aes, iv, &mut ct);
@@ -1408,10 +1413,10 @@ mod tests {
             out
         };
 
-        fs::write(dir.join("bands/0"), enc_band(&b0, 0)).unwrap();
+        fs::write(dir.join("bands/0"), enc_band(&b0)).unwrap();
         // Skip bands/1 (sparse hole).
-        fs::write(dir.join("bands/2"), enc_band(&b2, 8)).unwrap();
-        fs::write(dir.join("bands/3"), enc_band(&b3_first_chunk, 12)).unwrap();
+        fs::write(dir.join("bands/2"), enc_band(&b2)).unwrap();
+        fs::write(dir.join("bands/3"), enc_band(&b3_first_chunk)).unwrap();
 
         let token = build_encrcdsa_header(
             b"timemachine-pw",

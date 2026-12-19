@@ -1104,12 +1104,17 @@ fn is_valid_slab_size(v: u64) -> bool {
     ((64 << 10)..=(4u64 << 30)).contains(&v) && v.is_power_of_two()
 }
 
+/// Key uniquely identifying one slab extent: `(space_id, slab_number, column_index, copy_index)`.
+type ExtentKey = (u64, u64, u32, u32);
+
 /// Parsed record paired with its `spaceport.sys` command serial (`D3`) for deduplication.
 struct DecodedRecords {
     pool: Option<(u64, PoolRecord)>,
     drives: BTreeMap<u64, (u64, DriveRecord)>,
     spaces: BTreeMap<u64, (u64, SpaceRecord)>,
-    extents: BTreeMap<(u64, u64, u32, u32), (u64, SlabExtentRecord)>,
+    /// `(serial, record, logical_slab_units)` — modern Windows `spaceport.sys` encodes
+    /// `slab_number` in logical-slab units (`0, d_cols, 2*d_cols, ...`).
+    extents: BTreeMap<ExtentKey, (u64, SlabExtentRecord, bool)>,
 }
 
 impl DecodedRecords {
@@ -1218,7 +1223,7 @@ fn parse_sdbb_record(raw: &[u8], out: &mut DecodedRecords, warnings: &mut Vec<St
             }
         },
         4 => {
-            if let Some((serial, parsed)) = parse_slab_extent_record(rec) {
+            if let Some((serial, parsed, logical_slab_units)) = parse_slab_extent_record(rec) {
                 let key = (
                     parsed.space_id,
                     parsed.slab_number,
@@ -1228,9 +1233,10 @@ fn parse_sdbb_record(raw: &[u8], out: &mut DecodedRecords, warnings: &mut Vec<St
                 let replace = out
                     .extents
                     .get(&key)
-                    .is_none_or(|(prev_s, _)| serial >= *prev_s);
+                    .is_none_or(|(prev_s, _, _)| serial >= *prev_s);
                 if replace {
-                    out.extents.insert(key, (serial, parsed));
+                    out.extents
+                        .insert(key, (serial, parsed, logical_slab_units));
                 }
             } else {
                 warnings.push("skipped malformed SDBB Type 4 (Slab Extent) record".into());
@@ -1392,7 +1398,7 @@ fn parse_space_record(rec: &[u8], header_flags: u32) -> SpaceParseOutcome {
         _ => return SpaceParseOutcome::Malformed,
     };
 
-    // Slab size compact uint (e.g., `04 10 00 00 00` = 256 MiB) + 4 flag bytes (`00 01 01 00`).
+    // Slab size compact uint (e.g., `04 10 00 00 00` = 256 MiB) + 4 flag bytes.
     let Some(slab_size) = read_var_be_u64(rec, &mut pos) else {
         return SpaceParseOutcome::Malformed;
     };
@@ -1400,52 +1406,115 @@ fn parse_space_record(rec: &[u8], header_flags: u32) -> SpaceParseOutcome {
         return SpaceParseOutcome::Malformed;
     };
 
-    let Some(resil_code) = read_u8(rec, &mut pos) else {
-        return SpaceParseOutcome::Malformed;
-    };
-    let Some(interleave_raw) = read_var_be_u64(rec, &mut pos) else {
-        return SpaceParseOutcome::Malformed;
-    };
-    let Some(copy_count_u8) = read_u8(rec, &mut pos) else {
-        return SpaceParseOutcome::Malformed;
-    };
-    let Some(post_copy) = read_fixed::<3>(rec, &mut pos) else {
-        return SpaceParseOutcome::Malformed;
-    };
-    let Some(col_count_u8) = read_u8(rec, &mut pos) else {
-        return SpaceParseOutcome::Malformed;
-    };
-
-    let column_count = u16::from(col_count_u8);
-    if column_count == 0 || column_count > MAX_COLUMNS {
-        return SpaceParseOutcome::Malformed;
-    }
-    let copy_count = u16::from(copy_count_u8).max(1);
-
-    let (resiliency, parity_columns, parity_layout) = match resil_code {
-        1 => (Resiliency::Simple, 0u8, ParityLayout::LeftSymmetric),
-        2 => (Resiliency::Mirror, 0u8, ParityLayout::LeftSymmetric),
-        3 => {
-            let p_cols = post_copy[0];
-            let layout = decode_parity_layout(post_copy[2]);
-            match p_cols {
-                0 | 1 => (Resiliency::Parity, 1u8, layout),
-                2 => (Resiliency::DualParity, 2u8, layout),
-                _ => return SpaceParseOutcome::Malformed,
+    // Modern Windows 10/11/Server 2025 `spaceport.sys` follows `_slab_flags` with two
+    // zero bytes (`00 00`), then 1-byte resiliency (`1=Simple, 2=Mirror, 3=Parity`),
+    // compact var-uints `(fault_tolerance, copy_count, group_or_parity, column_count)`,
+    // and an optional 1-byte `interleave_log2` (e.g. `0x12` = 256 KiB). Legacy records
+    // place the 1-based `resil_code` (`1..=3`) immediately after `_slab_flags`.
+    let (resiliency, parity_columns, parity_layout, copy_count, column_count, interleave) =
+        if rec.get(pos..pos + 2) == Some(&[0x00, 0x00]) {
+            pos += 2;
+            let Some(resil_code) = read_u8(rec, &mut pos) else {
+                return SpaceParseOutcome::Malformed;
+            };
+            let Some(fault_tol) = read_var_be_u64(rec, &mut pos) else {
+                return SpaceParseOutcome::Malformed;
+            };
+            let Some(copies_raw) = read_var_be_u64(rec, &mut pos) else {
+                return SpaceParseOutcome::Malformed;
+            };
+            let Some(_group_or_parity) = read_var_be_u64(rec, &mut pos) else {
+                return SpaceParseOutcome::Malformed;
+            };
+            let Some(cols_raw) = read_var_be_u64(rec, &mut pos) else {
+                return SpaceParseOutcome::Malformed;
+            };
+            let Ok(column_count) = u16::try_from(cols_raw) else {
+                return SpaceParseOutcome::Malformed;
+            };
+            if column_count == 0 || column_count > MAX_COLUMNS {
+                return SpaceParseOutcome::Malformed;
             }
-        }
-        _ => return SpaceParseOutcome::Malformed,
-    };
+            let copy_count = u16::try_from(copies_raw).unwrap_or(1).max(1);
+            let interleave = read_u8(rec, &mut pos)
+                .filter(|&sh| (12..=30).contains(&sh))
+                .map_or(DEFAULT_INTERLEAVE, |sh| 1u64 << sh);
+            let (resiliency, parity_columns, parity_layout) = match resil_code {
+                1 => (Resiliency::Simple, 0u8, ParityLayout::LeftSymmetric),
+                2 => (Resiliency::Mirror, 0u8, ParityLayout::LeftSymmetric),
+                3 => {
+                    if fault_tol >= 2 {
+                        (Resiliency::DualParity, 2u8, ParityLayout::LeftSymmetric)
+                    } else {
+                        (Resiliency::Parity, 1u8, ParityLayout::LeftSymmetric)
+                    }
+                }
+                _ => return SpaceParseOutcome::Malformed,
+            };
+            (
+                resiliency,
+                parity_columns,
+                parity_layout,
+                copy_count,
+                column_count,
+                interleave,
+            )
+        } else {
+            let Some(resil_code) = read_u8(rec, &mut pos) else {
+                return SpaceParseOutcome::Malformed;
+            };
+            let Some(interleave_raw) = read_var_be_u64(rec, &mut pos) else {
+                return SpaceParseOutcome::Malformed;
+            };
+            let Some(copy_count_u8) = read_u8(rec, &mut pos) else {
+                return SpaceParseOutcome::Malformed;
+            };
+            let Some(post_copy) = read_fixed::<3>(rec, &mut pos) else {
+                return SpaceParseOutcome::Malformed;
+            };
+            let Some(col_count_u8) = read_u8(rec, &mut pos) else {
+                return SpaceParseOutcome::Malformed;
+            };
+
+            let column_count = u16::from(col_count_u8);
+            if column_count == 0 || column_count > MAX_COLUMNS {
+                return SpaceParseOutcome::Malformed;
+            }
+            let copy_count = u16::from(copy_count_u8).max(1);
+
+            let (resiliency, parity_columns, parity_layout) = match resil_code {
+                1 => (Resiliency::Simple, 0u8, ParityLayout::LeftSymmetric),
+                2 => (Resiliency::Mirror, 0u8, ParityLayout::LeftSymmetric),
+                3 => {
+                    let p_cols = post_copy[0];
+                    let layout = decode_parity_layout(post_copy[2]);
+                    match p_cols {
+                        0 | 1 => (Resiliency::Parity, 1u8, layout),
+                        2 => (Resiliency::DualParity, 2u8, layout),
+                        _ => return SpaceParseOutcome::Malformed,
+                    }
+                }
+                _ => return SpaceParseOutcome::Malformed,
+            };
+            let interleave = if interleave_raw == 0 {
+                DEFAULT_INTERLEAVE
+            } else {
+                interleave_raw
+            };
+            (
+                resiliency,
+                parity_columns,
+                parity_layout,
+                copy_count,
+                column_count,
+                interleave,
+            )
+        };
 
     let virtual_size = if d5_virtual_size > 0 {
         d5_virtual_size
     } else {
         d6_alloc_size
-    };
-    let interleave = if interleave_raw == 0 {
-        DEFAULT_INTERLEAVE
-    } else {
-        interleave_raw
     };
 
     SpaceParseOutcome::Parsed(
@@ -1469,36 +1538,88 @@ fn parse_space_record(rec: &[u8], header_flags: u32) -> SpaceParseOutcome {
     )
 }
 
-/// Parses a real `spaceport.sys` Type 4 (Slab / Column Extent Allocation) record:
-/// `0x008`: `L2`/`D2` (extent record ID), `L3`/`D3` (command serial),
-/// 6B header (`00 00 01 01 01 06`), `L4`/`D4` (`slab_number`), `L5`/`D5` (`space_id`),
-/// `L6`/`D6` (`column_index`), `L7`/`D7` (`copy_index`), 4B flags (`00 01 01 02`),
-/// `L8`/`D8` (`drive_id`), 2B (`00 00`), `L9`/`D9` (physical slab index or byte offset).
-fn parse_slab_extent_record(rec: &[u8]) -> Option<(u64, SlabExtentRecord)> {
-    let mut pos = 0x08usize;
-    let _extent_id = read_var_be_u64(rec, &mut pos)?;
-    let serial = read_var_be_u64(rec, &mut pos)?;
-    let _hdr6 = read_fixed::<6>(rec, &mut pos)?;
-    let slab_number = read_var_be_u64(rec, &mut pos)?;
-    let space_id = read_var_be_u64(rec, &mut pos)?;
-    let column_index = u32::try_from(read_var_be_u64(rec, &mut pos)?).ok()?;
-    let copy_index = u32::try_from(read_var_be_u64(rec, &mut pos)?).ok()?;
-    let _flags4 = read_fixed::<4>(rec, &mut pos)?;
-    let drive_id = read_var_be_u64(rec, &mut pos)?;
-    let _pad2 = read_fixed::<2>(rec, &mut pos)?;
-    let physical_slab_or_offset = read_var_be_u64(rec, &mut pos)?;
+/// Parses a real `spaceport.sys` Type 4 (Slab / Column Extent Allocation) record.
+///
+/// Supports both:
+/// * Modern Windows 10/11/Server 2025 `spaceport.sys`:
+///   `0x008`: `extent_id`, `serial`, 4B header (`00 xx 01 01`), `space_id`, `slab_number`
+///   (logical-slab units), `column_index`, `copy_index`, `tier_id` (`0xFFFF_FFFF` when
+///   untiered), `drive_id`, `physical_slab`.
+/// * Legacy/fixture layout:
+///   `0x008`: `extent_id`, `serial`, 6B header (`00 00 01 01 01 06`), `slab_number`,
+///   `space_id`, `column_index`, `copy_index`, 4B flags (`00 01 01 02`), `drive_id`,
+///   2B (`00 00`), `physical_slab_or_offset`.
+fn parse_slab_extent_record(rec: &[u8]) -> Option<(u64, SlabExtentRecord, bool)> {
+    let mut base_pos = 0x08usize;
+    let _extent_id = read_var_be_u64(rec, &mut base_pos)?;
+    let serial = read_var_be_u64(rec, &mut base_pos)?;
 
-    Some((
-        serial,
-        SlabExtentRecord {
+    // 1. Try modern Windows `spaceport.sys` Type 4 layout (4-byte header + 7 var-uints,
+    //    terminating cleanly at `rec.len()` with `hdr4[2..4] == [0x01, 0x01]`).
+    let mut mpos = base_pos;
+    let modern = (|| -> Option<(usize, SlabExtentRecord, u64)> {
+        let hdr4 = read_fixed::<4>(rec, &mut mpos)?;
+        if hdr4[0] != 0 || hdr4[2] != 0x01 || hdr4[3] != 0x01 {
+            return None;
+        }
+        let space_id = read_var_be_u64(rec, &mut mpos)?;
+        let slab_number = read_var_be_u64(rec, &mut mpos)?;
+        let column_index = u32::try_from(read_var_be_u64(rec, &mut mpos)?).ok()?;
+        let copy_index = u32::try_from(read_var_be_u64(rec, &mut mpos)?).ok()?;
+        let tier_id = read_var_be_u64(rec, &mut mpos)?;
+        let drive_id = read_var_be_u64(rec, &mut mpos)?;
+        let physical_slab = read_var_be_u64(rec, &mut mpos)?;
+        Some((
+            mpos,
+            SlabExtentRecord {
+                space_id,
+                slab_number,
+                column_index,
+                copy_index,
+                drive_id,
+                physical_offset: physical_slab,
+            },
+            tier_id,
+        ))
+    })();
+    if let Some((end_pos, ext, tier_id)) = modern {
+        if end_pos == rec.len() && tier_id == 0xFFFF_FFFF {
+            return Some((serial, ext, true));
+        }
+    }
+
+    // 2. Try legacy/fixture Type 4 layout.
+    let mut lpos = base_pos;
+    let legacy = (|| -> Option<SlabExtentRecord> {
+        let _hdr6 = read_fixed::<6>(rec, &mut lpos)?;
+        let slab_number = read_var_be_u64(rec, &mut lpos)?;
+        let space_id = read_var_be_u64(rec, &mut lpos)?;
+        let column_index = u32::try_from(read_var_be_u64(rec, &mut lpos)?).ok()?;
+        let copy_index = u32::try_from(read_var_be_u64(rec, &mut lpos)?).ok()?;
+        let _flags4 = read_fixed::<4>(rec, &mut lpos)?;
+        let drive_id = read_var_be_u64(rec, &mut lpos)?;
+        let _pad2 = read_fixed::<2>(rec, &mut lpos)?;
+        let physical_slab_or_offset = read_var_be_u64(rec, &mut lpos)?;
+        Some(SlabExtentRecord {
             space_id,
             slab_number,
             column_index,
             copy_index,
             drive_id,
             physical_offset: physical_slab_or_offset,
-        },
-    ))
+        })
+    })();
+    if let Some(ext) = legacy {
+        return Some((serial, ext, false));
+    }
+
+    // 3. Fallback for modern tiered pools where `tier_id != 0xFFFF_FFFF`.
+    if let Some((end_pos, ext, _)) = modern {
+        if end_pos == rec.len() {
+            return Some((serial, ext, true));
+        }
+    }
+    None
 }
 
 /// Decodes the full `SDBB` database pointed to by `sdbc` on `dev`.
@@ -1515,17 +1636,32 @@ pub fn read_sdbb_database(dev: &dyn BlockDevice, sdbc: &SdbcHeader) -> StoragePo
     let drives: Vec<DriveRecord> = decoded.drives.into_values().map(|(_, d)| d).collect();
     let mut spaces: Vec<SpaceRecord> = decoded.spaces.into_values().map(|(_, s)| s).collect();
     let mut slab_by_space: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut data_cols_by_space: BTreeMap<u64, u64> = BTreeMap::new();
     for sp in &mut spaces {
         if sp.slab_size == 0 {
             sp.slab_size = default_slab;
         }
         slab_by_space.insert(sp.space_id, sp.slab_size);
+        let d_cols = match sp.resiliency {
+            Resiliency::Simple | Resiliency::Mirror => u64::from(sp.column_count),
+            Resiliency::Parity => u64::from(sp.column_count).saturating_sub(1),
+            Resiliency::DualParity => u64::from(sp.column_count).saturating_sub(2),
+        }
+        .max(1);
+        data_cols_by_space.insert(sp.space_id, d_cols);
     }
 
     // Resolve `D9` physical slab index -> byte offset when encoded as a slab index
     // (small index < 64 KiB or non-4KiB-aligned) rather than a direct byte offset.
     let mut extents = Vec::with_capacity(decoded.extents.len());
-    for (_, mut ext) in decoded.extents.into_values() {
+    for (_, mut ext, logical_slab_units) in decoded.extents.into_values() {
+        if logical_slab_units {
+            if let Some(&d_cols) = data_cols_by_space.get(&ext.space_id) {
+                if d_cols > 1 && ext.slab_number.is_multiple_of(d_cols) {
+                    ext.slab_number /= d_cols;
+                }
+            }
+        }
         let sp_slab = slab_by_space
             .get(&ext.space_id)
             .copied()
@@ -3341,5 +3477,87 @@ mod tests {
             parse_space_record(&del_rec, 0),
             SpaceParseOutcome::Deleted
         ));
+    }
+
+    #[test]
+    fn real_windows_server_2025_space_and_extent_records_parse() {
+        // Real Windows Server 2025 SDBB Type 3 ("BibSimple", 2-column Thin Simple, 512 MiB).
+        let simple_raw: [u8; 144] = [
+            0x03, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5a, 0x01, 0x06, 0x01, 0x02, 0xfd, 0x4e,
+            0x82, 0x37, 0xa1, 0x1f, 0x44, 0xb7, 0xaf, 0x22, 0x2a, 0x1a, 0xed, 0x21, 0x6a, 0x56,
+            0x00, 0x0a, 0x00, 0x42, 0x00, 0x69, 0x00, 0x62, 0x00, 0x53, 0x00, 0x69, 0x00, 0x6d,
+            0x00, 0x70, 0x00, 0x6c, 0x00, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04,
+            0x20, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x12, 0x04, 0x60,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        // Real Windows Server 2025 SDBB Type 3 ("BibMirror", 2-way Thin Mirror, 256 MiB).
+        let mirror_raw: [u8; 144] = [
+            0x03, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5c, 0x01, 0x20, 0x01, 0x03, 0xb2, 0x34,
+            0x0f, 0xc5, 0x76, 0x65, 0x41, 0x61, 0x8b, 0x4b, 0x8d, 0xa7, 0x0f, 0xb1, 0x95, 0xca,
+            0x00, 0x0a, 0x00, 0x42, 0x00, 0x69, 0x00, 0x62, 0x00, 0x4d, 0x00, 0x69, 0x00, 0x72,
+            0x00, 0x72, 0x00, 0x6f, 0x00, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04,
+            0x10, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x01, 0x00, 0x00, 0x02, 0x01, 0x01, 0x01, 0x02, 0x01, 0x01, 0x01, 0x01, 0x12,
+            0x04, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        // Real Windows Server 2025 SDBB Type 4 (BibSimple space_id=6, slab=0, col=0, copy=0, drive=2, phys=3).
+        let extent_raw: [u8; 48] = [
+            0x04, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x01, 0x02, 0x00, 0x00, 0x01,
+            0x01, 0x01, 0x06, 0x00, 0x00, 0x00, 0x04, 0xff, 0xff, 0xff, 0xff, 0x01, 0x02, 0x01,
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        // Real Windows Server 2025 SDBB Type 4 (3-col space_id=0x1e, logical slab=3, col=2, copy=0, drive=2, phys=2).
+        let extent_3col_raw: [u8; 48] = [
+            0x04, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x00, 0x01, 0x02, 0x00, 0x04, 0x01,
+            0x01, 0x01, 0x1e, 0x01, 0x03, 0x01, 0x02, 0x00, 0x04, 0xff, 0xff, 0xff, 0xff, 0x01,
+            0x02, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+
+        let mut dec = DecodedRecords::new();
+        let mut warnings = Vec::new();
+        parse_sdbb_record(&simple_raw, &mut dec, &mut warnings);
+        parse_sdbb_record(&mirror_raw, &mut dec, &mut warnings);
+        parse_sdbb_record(&extent_raw, &mut dec, &mut warnings);
+        parse_sdbb_record(&extent_3col_raw, &mut dec, &mut warnings);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        let (_, simple) = dec.spaces.get(&6).unwrap();
+        assert_eq!(simple.friendly_name, "BibSimple");
+        assert_eq!(simple.virtual_size, 512 * MIB as u64);
+        assert_eq!(simple.slab_size, 256 * MIB as u64);
+        assert_eq!(simple.resiliency, Resiliency::Simple);
+        assert_eq!(simple.column_count, 2);
+        assert_eq!(simple.copy_count, 1);
+        assert_eq!(simple.interleave, 256 * KIB as u64);
+
+        let (_, mirror) = dec.spaces.get(&0x20).unwrap();
+        assert_eq!(mirror.friendly_name, "BibMirror");
+        assert_eq!(mirror.virtual_size, 256 * MIB as u64);
+        assert_eq!(mirror.slab_size, 256 * MIB as u64);
+        assert_eq!(mirror.resiliency, Resiliency::Mirror);
+        assert_eq!(mirror.column_count, 1);
+        assert_eq!(mirror.copy_count, 2);
+        assert_eq!(mirror.interleave, 256 * KIB as u64);
+
+        let (_, ext, is_modern) = dec.extents.get(&(6, 0, 0, 0)).unwrap();
+        assert!(is_modern);
+        assert_eq!(ext.drive_id, 2);
+        assert_eq!(ext.physical_offset, 3);
+
+        let (_, ext3, is_modern3) = dec.extents.get(&(0x1e, 3, 2, 0)).unwrap();
+        assert!(is_modern3);
+        assert_eq!(ext3.drive_id, 2);
+        assert_eq!(ext3.physical_offset, 2);
     }
 }
