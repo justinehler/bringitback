@@ -596,6 +596,37 @@ fn real_windows_storage_spaces_pool() {
             .device
             .as_ref()
             .unwrap_or_else(|e| panic!("Storage Space {} failed to open: {e}", exp.space_name));
+        if list_partitions(dev.as_ref()).is_empty()
+            && !read_exact_opt(dev.as_ref(), 0, 512).is_some_and(|b| &b[3..11] == b"NTFS    ")
+        {
+            eprintln!(
+                "  SPACES OFFSET DIAG space={:?} id={} len={} head0={:02x?} head512={:02x?}",
+                sp.space_name,
+                sp.space.space_id,
+                dev.len(),
+                read_exact_opt(dev.as_ref(), 0, 32),
+                read_exact_opt(dev.as_ref(), 512, 32),
+            );
+            if let Some(meta) = bib_raid::spaces::read_pool_metadata(&devs[0]) {
+                eprintln!("  SPACES ALL EXTENTS (count={}):", meta.extents.len());
+                for ex in &meta.extents {
+                    eprintln!("    EXT {ex:?}");
+                }
+            }
+            for (di, d) in devs.iter().enumerate() {
+                let mut hits = Vec::new();
+                let mut off = 0u64;
+                while off + 0x208 <= d.len() {
+                    if let Some(sig) = read_exact_opt(d.as_ref(), off + 0x200, 8) {
+                        if sig == b"EFI PART" {
+                            hits.push(format!("{off:#x}"));
+                        }
+                    }
+                    off += 1 << 20; // 1 MiB stride
+                }
+                eprintln!("  DISK[{di}] EFI PART hits (1 MiB stride): {hits:?}");
+            }
+        }
         verify_space_files(dev, exp, "healthy-3-disks");
     }
 

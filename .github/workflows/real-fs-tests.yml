@@ -1016,6 +1016,7 @@ jobs:
               Dismount-VhdxSafe $p
             }
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Work
+            $global:LASTEXITCODE = 0
           }
       - name: Run real Windows Storage Spaces VHDX Pool integration test (bib-raid)
         if: ${{ !cancelled() }}
@@ -1201,6 +1202,7 @@ jobs:
               Detach-VhdxSafe $p
             }
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Work
+            $global:LASTEXITCODE = 0
           }
       - name: Run Windows loopback WebDAV server smoke test
         if: ${{ !cancelled() }}
