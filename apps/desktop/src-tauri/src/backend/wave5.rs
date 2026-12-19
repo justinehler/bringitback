@@ -652,14 +652,14 @@ impl Backend {
             .map(|&(_, len)| len)
             .sum();
         let recovered_bytes = retried_bytes.saturating_sub(after_entry_bad);
-        let remaining_bad_sectors = stats.bad_bytes.div_ceil(sector_size);
+        let remaining_bad_sectors = after_entry_bad.div_ceil(sector_size);
 
         Ok(TargetedRetryResult {
             rescued_bytes: stats.rescued_bytes,
             bad_bytes: stats.bad_bytes,
             retried_bytes,
             recovered_bytes,
-            remaining_bad_bytes: stats.bad_bytes,
+            remaining_bad_bytes: after_entry_bad,
             remaining_bad_sectors,
             mapfile_path: Some(map_path.to_string_lossy().into_owned()),
         })
@@ -1389,5 +1389,122 @@ mod tests {
             matches!(err, BridgeError::SameDevice(_)),
             "expected SameDevice error when work_dir is in scanned image folder, got {err:?}"
         );
+    }
+
+    #[test]
+    fn retry_entry_bad_sectors_reports_entry_remaining_not_whole_image_bad() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cb = ContainerBuilder::new(BuilderOptions {
+            block_count: 512,
+            ..Default::default()
+        });
+        let mut v = VolumeBuilder::new(&mut cb, "RetryVol", true);
+        let payload = vec![0xABu8; 8192];
+        v.add_file(&mut cb, "target.bin", &payload, Layout::Contiguous);
+        cb.commit(&mut [&mut v]);
+
+        let disk_bytes =
+            apfs_testgen::gpt::wrap_in_gpt(cb.bytes(), *b"Retry-Test-00001", *b"Retry-Test-Part1");
+        let src_dir = dir.path().join("src");
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let src_img = src_dir.join("source.img");
+        let rescued_img = out_dir.join("rescued.img");
+        let map_path = out_dir.join("rescued.img.map");
+        std::fs::write(&src_img, &disk_bytes).unwrap();
+        // Start with a copy of the disk image whose bytes will be patched.
+        let mut rescued = disk_bytes.clone();
+
+        let backend = Backend::new(dir.path().join("work"), Arc::new(NullSink))
+            .with_job_delay(Duration::ZERO);
+        let dev = backend.open_disk_image(src_img.to_str().unwrap()).unwrap();
+        let started = backend
+            .start_scan(StartScanRequest {
+                device_id: dev.id.clone(),
+                partition_id: Some(dev.partitions[0].id.clone()),
+                mode: ScanMode::Quick,
+                auto_name_carved: None,
+                extra_device_ids: None,
+            })
+            .unwrap();
+        let done = backend
+            .wait_for_scan(&started.id, Duration::from_secs(30))
+            .unwrap();
+        let target = backend
+            .get_entries(&done.id)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "target.bin")
+            .expect("target.bin entry");
+        let extents = backend.get_extents(&done.id, &target.id).unwrap();
+        assert!(!extents.is_empty());
+        let entry_phys = extents[0].physical_offset;
+        let entry_len = extents[0].length;
+        assert!(entry_len >= 4096);
+
+        // Zero out the entry's blocks in the rescued image and construct a rescue mapfile
+        // marking BOTH the target entry's first 4096 bytes AND an unrelated 16 KiB tail
+        // region as bad ('-').
+        let unrelated_off = (disk_bytes.len() as u64).saturating_sub(32 * 1024);
+        let unrelated_len = 16 * 1024u64;
+        assert!(unrelated_off > entry_phys + entry_len);
+        for b in &mut rescued[entry_phys as usize..(entry_phys as usize + 4096)] {
+            *b = 0;
+        }
+        std::fs::write(&rescued_img, &rescued).unwrap();
+
+        let total_len = disk_bytes.len() as u64;
+        let map = ImagingMap::from_blocks(
+            total_len,
+            [
+                bib_io::MapBlock {
+                    pos: 0,
+                    size: entry_phys,
+                    status: bib_io::BlockStatus::Finished,
+                },
+                bib_io::MapBlock {
+                    pos: entry_phys,
+                    size: 4096,
+                    status: bib_io::BlockStatus::BadSector,
+                },
+                bib_io::MapBlock {
+                    pos: entry_phys + 4096,
+                    size: unrelated_off - (entry_phys + 4096),
+                    status: bib_io::BlockStatus::Finished,
+                },
+                bib_io::MapBlock {
+                    pos: unrelated_off,
+                    size: unrelated_len,
+                    status: bib_io::BlockStatus::BadSector,
+                },
+                bib_io::MapBlock {
+                    pos: unrelated_off + unrelated_len,
+                    size: total_len - (unrelated_off + unrelated_len),
+                    status: bib_io::BlockStatus::Finished,
+                },
+            ],
+        )
+        .unwrap();
+        map.save(&map_path).unwrap();
+
+        let res = backend
+            .retry_entry_bad_sectors(
+                &done.id,
+                &[EntryIdArg(target.id.clone())],
+                &dev.id,
+                rescued_img.to_str().unwrap(),
+                Some(map_path.to_str().unwrap()),
+                Some(1),
+            )
+            .unwrap();
+
+        assert_eq!(res.retried_bytes, 4096);
+        assert_eq!(res.recovered_bytes, 4096);
+        // Entry-specific remaining bad counts must be 0, NOT the whole-image 16 KiB!
+        assert_eq!(res.remaining_bad_bytes, 0);
+        assert_eq!(res.remaining_bad_sectors, 0);
+        // Whole-image bad total still reflects the untouched 16 KiB unrelated region.
+        assert_eq!(res.bad_bytes, unrelated_len);
     }
 }

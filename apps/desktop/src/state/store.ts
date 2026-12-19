@@ -20,6 +20,7 @@ import { applyLanguagePref, readLanguagePref, type LanguagePref } from "@/i18n";
 import { clearVideoThumbCache } from "@/lib/videoThumb";
 import {
   collectViewportRows,
+  fileMetaOf,
   filesOfRows,
   listingFiles,
   loadExtCounts,
@@ -392,17 +393,44 @@ export function lostFolderId(entries: Map<string, FsEntry>, children: Map<string
   return null;
 }
 
+/** Non-primary perceptual duplicate ids, sorted for deterministic request keys. */
+export function perceptualExcludedIds(groups: PerceptualDuplicateGroup[]): string[] {
+  if (groups.length === 0) return [];
+  const hidden = new Set<string>();
+  for (const g of groups) {
+    for (const id of g.duplicateIds) {
+      if (id !== g.primaryId) hidden.add(id);
+    }
+  }
+  return [...hidden].sort();
+}
+
 /** The database query of the current listing (paged mode). */
 export function pagedRequestOf(
-  s: Pick<State, "view" | "folderId" | "filters" | "sort" | "foldDuplicates" | "duplicateGroups" | "entries" | "children">,
+  s: Pick<
+    State,
+    | "view"
+    | "folderId"
+    | "filters"
+    | "sort"
+    | "foldDuplicates"
+    | "duplicateGroups"
+    | "foldPerceptualDuplicates"
+    | "perceptualGroups"
+    | "entries"
+    | "children"
+  >,
   nowMs = Date.now(),
 ): ViewportRequest | null {
+  const excludeIds =
+    s.foldPerceptualDuplicates && s.perceptualGroups.length > 0 ? perceptualExcludedIds(s.perceptualGroups) : undefined;
   return viewportRequestFor({
     view: s.view,
     folderId: s.folderId,
     filters: s.filters,
     sort: s.sort,
     foldDuplicates: s.foldDuplicates && s.duplicateGroups.length > 0,
+    excludeIds,
     lostId: lostFolderId(s.entries, s.children),
     nowMs,
   });
@@ -1001,12 +1029,54 @@ export const useApp = create<State & Actions>((set, get) => {
     if (!cur) return;
     if (ev.type === "progress") {
       if (ev.session.id !== cur.id) return;
+      const expected = ev.session.counts.found + ev.session.counts.folders;
+      const finished = ev.session.state !== "running" && ev.session.state !== "paused";
+      if (!get().paged && finished && wantsPaging(ev.session.state, expected, get().mode)) {
+        const st = get();
+        const preservedMeta = new Map<string, FileMeta>();
+        for (const id of st.selection) {
+          const existing = st.fileMeta.get(id);
+          if (existing) {
+            preservedMeta.set(id, existing);
+          } else {
+            const e = st.entries.get(id);
+            if (e && e.kind === "file") preservedMeta.set(id, fileMetaOf(e));
+          }
+        }
+        const preservedFocused = st.focusedEntry ?? (st.focusedId ? (st.entries.get(st.focusedId) ?? null) : null);
+        ++pullToken;
+        pullCursor = 0;
+        lastExpectedPulled = -1;
+        pulling = false;
+        pullAgain = false;
+        clearIndexes();
+        set((s) => ({
+          session: ev.session,
+          listingFreeze: "live",
+          paged: true,
+          fileMeta: preservedMeta,
+          focusedEntry: preservedFocused,
+          selectAll: null,
+          refreshingListing: false,
+          rev: s.rev + 1,
+          entryMutationRev: s.entryMutationRev + 1,
+        }));
+        void loadPaged(ev.session.id, sessionEpoch);
+        return;
+      }
       set((s) => ({
         session: ev.session,
         listingFreeze: ev.session.state !== "running" ? "live" : s.listingFreeze,
       }));
-      if (get().mode === "tauri" && !get().paged) {
-        const expected = ev.session.counts.found + ev.session.counts.folders;
+      if (get().paged) {
+        if (ev.session.state !== "running" && cur.state === "running") {
+          if (pagedReloadTimer !== null) {
+            clearTimeout(pagedReloadTimer);
+            pagedReloadTimer = null;
+          }
+          void loadPaged(ev.session.id, sessionEpoch);
+        }
+      } else if (get().mode === "tauri") {
         const settled = ev.session.state !== "running" && cur.state === "running";
         if (expected !== lastExpectedPulled || settled) {
           lastExpectedPulled = expected;
@@ -1323,6 +1393,10 @@ export const useApp = create<State & Actions>((set, get) => {
       const epoch = ++sessionEpoch;
       unsubscribeScan?.();
       unsubscribeScan = null;
+      if (pagedReloadTimer !== null) {
+        clearTimeout(pagedReloadTimer);
+        pagedReloadTimer = null;
+      }
       const token = ++pullToken;
       pullCursor = 0;
       lastExpectedPulled = -1;
@@ -1330,7 +1404,9 @@ export const useApp = create<State & Actions>((set, get) => {
       pullAgain = false;
       clearIndexes();
       clearVideoThumbCache();
-      const paged = wantsPaging(s.state, s.counts.found + s.counts.folders, get().mode);
+      const activeCp = s.activeCheckpoint !== null ? s.checkpoints.find((c) => c.xid === s.activeCheckpoint) : null;
+      const expected = Math.max(s.counts.found + s.counts.folders, activeCp?.fileCount ?? 0);
+      const paged = wantsPaging(s.state, expected, get().mode);
       get().fileMeta.clear();
       set({
         paged,
@@ -1388,6 +1464,10 @@ export const useApp = create<State & Actions>((set, get) => {
       pullAgain = false;
       unsubscribeScan?.();
       unsubscribeScan = null;
+      if (pagedReloadTimer !== null) {
+        clearTimeout(pagedReloadTimer);
+        pagedReloadTimer = null;
+      }
       clearIndexes();
       clearVideoThumbCache(s?.id);
       get().fileMeta.clear();
@@ -1432,20 +1512,25 @@ export const useApp = create<State & Actions>((set, get) => {
       try {
         const next = await bridge().setCheckpoint(s.id, xid);
         if (epoch !== sessionEpoch) return;
+        const cp = xid !== null ? next.checkpoints.find((c) => c.xid === xid) : null;
+        const expected = Math.max(next.counts.found + next.counts.folders, cp?.fileCount ?? 0);
+        const nextPaged = get().paged || wantsPaging(next.state, expected, get().mode);
+        const enteringPaged = nextPaged && !get().paged;
         get().fileMeta.clear();
-        if (get().paged) {
-          set({ focusedEntry: null, selectAll: null });
-          void loadPaged(s.id, epoch);
-        } else if (get().mode === "tauri") {
-          resetAndPull(s.id);
-        } else {
-          const all = await bridge().getEntries(s.id);
-          if (epoch !== sessionEpoch) return;
-          index(all, true, true);
-        }
         clearVideoThumbCache(s.id);
+        if (enteringPaged) {
+          ++pullToken;
+          pullCursor = 0;
+          lastExpectedPulled = -1;
+          pulling = false;
+          pullAgain = false;
+          clearIndexes();
+        }
         const { recoveredIds } = get();
         set({
+          paged: nextPaged,
+          focusedEntry: null,
+          selectAll: null,
           session: next,
           selection: new Set(),
           focusedId: null,
@@ -1457,6 +1542,15 @@ export const useApp = create<State & Actions>((set, get) => {
           ...resetSessionTools(),
           recoveredIds,
         });
+        if (nextPaged) {
+          void loadPaged(s.id, epoch);
+        } else if (get().mode === "tauri") {
+          resetAndPull(s.id);
+        } else {
+          const all = await bridge().getEntries(s.id);
+          if (epoch !== sessionEpoch) return;
+          index(all, true, true);
+        }
       } catch (err) {
         if (epoch === sessionEpoch) handleActionError(err);
       } finally {
@@ -1538,7 +1632,11 @@ export const useApp = create<State & Actions>((set, get) => {
           }
         }
         const shouldAutoFreeze = ids.length > 0 && s.session?.state === "running" && s.listingFreeze === "live";
-        return shouldAutoFreeze ? { selection: next, listingFreeze: "auto" } : { selection: next };
+        return {
+          selection: next,
+          ...(s.selectAll !== null ? { selectAll: null } : {}),
+          ...(shouldAutoFreeze ? { listingFreeze: "auto" as const } : {}),
+        };
       });
     },
     selectFiles(files, on) {
@@ -1573,7 +1671,7 @@ export const useApp = create<State & Actions>((set, get) => {
     clearSelection() {
       selectCancel++;
       if (get().paged && !get().recoveryOpen) get().fileMeta.clear();
-      set({ selection: new Set() });
+      set({ selection: new Set(), selectAll: null });
     },
     setDetailOpen(detailOpen) {
       set({ detailOpen });

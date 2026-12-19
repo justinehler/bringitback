@@ -2906,7 +2906,8 @@ impl<'a> MoovlessScanState<'a> {
                 detected_audio_meta.map(|(codec, sr, ch)| match codec {
                     AudioCodec::Aac => AudioReferenceConfig::default_aac(sr, ch),
                     AudioCodec::Lpcm => AudioReferenceConfig::default_lpcm(sr, ch, 16),
-                    AudioCodec::Ac3 | AudioCodec::Eac3 => AudioReferenceConfig::default_ac3(sr, ch),
+                    AudioCodec::Ac3 => AudioReferenceConfig::default_ac3(sr, ch),
+                    AudioCodec::Eac3 => AudioReferenceConfig::default_eac3(sr, ch),
                     AudioCodec::Ulaw | AudioCodec::Alaw => {
                         AudioReferenceConfig::default_lpcm(sr, ch, 8)
                     }

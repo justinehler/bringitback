@@ -347,7 +347,53 @@ impl RescueJob<'_> {
     }
 }
 
+fn resolve_output_identity(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    abs
+}
+
+fn guard_distinct_outputs(
+    dest: &Path,
+    mapfile: Option<&Path>,
+    report: Option<&Path>,
+) -> CliResult<()> {
+    let mut outputs: Vec<(&str, PathBuf)> = Vec::with_capacity(3);
+    outputs.push(("destination image", resolve_output_identity(dest)));
+    if let Some(p) = mapfile {
+        outputs.push(("--mapfile", resolve_output_identity(p)));
+    }
+    if let Some(p) = report {
+        outputs.push(("--map", resolve_output_identity(p)));
+    }
+    for (i, (label_a, path_a)) in outputs.iter().enumerate() {
+        for (label_b, path_b) in outputs.iter().skip(i + 1) {
+            if path_a == path_b {
+                return Err(EngineError::InvalidArgument(format!(
+                    "{label_a} and {label_b} must refer to different files ({})",
+                    path_a.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn image(a: ImageArgs) -> CliResult {
+    guard_distinct_outputs(&a.dest, a.mapfile.as_deref(), a.map.as_deref())?;
     let source = Source::open(&a.source)?;
     bib_engine::guard_output_file(&source, &a.dest, a.allow_same_device)?;
     for extra in [&a.mapfile, &a.map].into_iter().flatten() {
@@ -912,5 +958,27 @@ mod tests {
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(!std::fs::read_to_string(&out_map).unwrap().is_empty());
+    }
+
+    #[test]
+    fn guard_distinct_outputs_rejects_colliding_image_and_map_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("disk.img");
+        let map = dir.path().join("disk.map");
+        let rep = dir.path().join("disk.json");
+
+        assert!(guard_distinct_outputs(&img, Some(&map), Some(&rep)).is_ok());
+        assert!(matches!(
+            guard_distinct_outputs(&img, Some(&img), None),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            guard_distinct_outputs(&img, None, Some(&img)),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            guard_distinct_outputs(&img, Some(&map), Some(&map)),
+            Err(EngineError::InvalidArgument(_))
+        ));
     }
 }

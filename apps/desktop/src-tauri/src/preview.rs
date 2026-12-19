@@ -16,6 +16,38 @@ use crate::models::PreviewKind;
 
 pub const SCHEME: &str = "bib-preview";
 
+/// The label of the app's main window (`tauri.conf.json`).
+pub const MAIN_WINDOW: &str = "main";
+
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Prefix shared by all pop-out preview windows for `session_id`.
+pub fn preview_session_prefix(session_id: &str) -> String {
+    format!("preview-{:x}-", fnv1a(session_id))
+}
+
+/// The label of the pop-out preview window of one entry.
+pub fn preview_label(session_id: &str, entry_id: &str) -> String {
+    format!("preview-{:x}-{:x}", fnv1a(session_id), fnv1a(entry_id))
+}
+
+/// `true` when `webview_label` is allowed to inspect `(session_id, entry_id)`:
+/// the main window may inspect anything; a pop-out preview window may inspect only
+/// the single entry it was opened for.
+pub fn is_authorized_for_entry(webview_label: &str, session_id: &str, entry_id: &str) -> bool {
+    webview_label == MAIN_WINDOW || webview_label == preview_label(session_id, entry_id)
+}
+
+/// `true` when `webview_label` is the main window or any pop-out preview window for
+/// `session_id`.
+pub fn is_authorized_for_session(webview_label: &str, session_id: &str) -> bool {
+    webview_label == MAIN_WINDOW || webview_label.starts_with(&preview_session_prefix(session_id))
+}
+
 /// Largest body of one response. Media elements and pdf.js ask for ranges and follow
 /// up for the rest.
 pub const MAX_CHUNK: u64 = 8 << 20;
@@ -391,12 +423,28 @@ impl PreviewStore for Backend {
 
 /// Answers one protocol request (a panic while answering becomes a 500).
 pub fn serve(backend: &Backend, req: PreviewRequest<'_>) -> PreviewResponse {
-    let mut r = guarded(|| serve_unguarded(backend, req));
+    let mut r = guarded(|| serve_unguarded(backend, None, req));
     apply_cors(&mut r, req.origin);
     r
 }
 
-fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> PreviewResponse {
+/// Like [`serve`], enforcing that a pop-out preview webview (`preview-*`) may only
+/// fetch its own `(session, entry)` while the main window may fetch any entry.
+pub fn serve_for_webview(
+    backend: &Backend,
+    webview_label: &str,
+    req: PreviewRequest<'_>,
+) -> PreviewResponse {
+    let mut r = guarded(|| serve_unguarded(backend, Some(webview_label), req));
+    apply_cors(&mut r, req.origin);
+    r
+}
+
+fn serve_unguarded(
+    backend: &dyn PreviewStore,
+    webview_label: Option<&str>,
+    req: PreviewRequest<'_>,
+) -> PreviewResponse {
     if req.method.eq_ignore_ascii_case("OPTIONS") {
         let mut headers = base_headers();
         headers.push(("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into()));
@@ -424,6 +472,11 @@ fn serve_unguarded(backend: &dyn PreviewStore, req: PreviewRequest<'_>) -> Previ
         } => (session, entry, Some(*size), false),
         PreviewRoute::ThumbMedia { session, entry } => (session, entry, None, true),
     };
+    if let Some(label) = webview_label {
+        if !is_authorized_for_entry(label, session, entry) {
+            return text(403, "This preview window may only view its own file.");
+        }
+    }
     let is_thumb_image = thumb_size.is_some();
     let low_priority_read = is_thumb_image || is_thumb_media;
     let info = match backend.stream_info(session, entry) {
@@ -775,6 +828,7 @@ pub fn handle<R: tauri::Runtime>(
     };
     let method = request.method().as_str().to_string();
     let uri = request.uri().clone();
+    let webview_label = ctx.webview_label().to_string();
     let range = request
         .headers()
         .get(header::RANGE)
@@ -785,6 +839,23 @@ pub fn handle<R: tauri::Runtime>(
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    // Reject cross-entry requests from pop-out preview windows immediately without
+    // consuming a worker slot or touching the backend.
+    if !method.eq_ignore_ascii_case("OPTIONS") {
+        if let Some(
+            PreviewRoute::File { session, entry }
+            | PreviewRoute::Thumb { session, entry, .. }
+            | PreviewRoute::ThumbMedia { session, entry },
+        ) = route(uri.path(), uri.query())
+        {
+            if !is_authorized_for_entry(&webview_label, &session, &entry) {
+                let mut r = text(403, "This preview window may only view its own file.");
+                apply_cors(&mut r, origin.as_deref());
+                send_response(responder, r);
+                return;
+            }
+        }
+    }
     let low_priority = is_low_priority_request(&method, uri.path(), uri.query());
     // Engine reads can be slow on failing drives; never block the protocol thread, and
     // prioritize full `/file/...` previews ahead of grid `/thumb/...` and `/thumb-media/...` storms.
@@ -795,8 +866,9 @@ pub fn handle<R: tauri::Runtime>(
         let shed_origin = origin.clone();
         pool.execute_low_bounded(
             move || {
-                let r = serve(
+                let r = serve_for_webview(
                     &backend,
+                    &webview_label,
                     PreviewRequest {
                         method: &method,
                         path: uri.path(),
@@ -822,8 +894,9 @@ pub fn handle<R: tauri::Runtime>(
         );
     } else {
         pool.execute(move || {
-            let r = serve(
+            let r = serve_for_webview(
                 &backend,
+                &webview_label,
                 PreviewRequest {
                     method: &method,
                     path: uri.path(),
@@ -1177,6 +1250,7 @@ mod tests {
         for non_vid in ["photo", "doc"] {
             let r = serve_unguarded(
                 &store,
+                None,
                 PreviewRequest {
                     method: "GET",
                     path: &format!("/thumb-media/s1/{non_vid}"),
@@ -1192,6 +1266,7 @@ mod tests {
         // Unranged GET on a > 2 MiB video returns 206 capped to 2 MiB with low priority + no-store.
         let r = serve_unguarded(
             &store,
+            None,
             PreviewRequest {
                 method: "GET",
                 path: "/thumb-media/s1/big-vid",
@@ -1217,6 +1292,7 @@ mod tests {
         // Ranged GET requesting more than 2 MiB is also capped at MAX_THUMB_MEDIA_CHUNK.
         let r_range = serve_unguarded(
             &store,
+            None,
             PreviewRequest {
                 method: "GET",
                 path: "/thumb-media/s1/big-vid",
@@ -1240,6 +1316,7 @@ mod tests {
         // Unranged GET on a <= 2 MiB video returns 200 OK with full body, no-store, low priority.
         let r_small = serve_unguarded(
             &store,
+            None,
             PreviewRequest {
                 method: "GET",
                 path: "/thumb-media/s1/small-vid",
@@ -1260,6 +1337,7 @@ mod tests {
         // HEAD returns 206 headers without reading the body.
         let r_head = serve_unguarded(
             &store,
+            None,
             PreviewRequest {
                 method: "HEAD",
                 path: "/thumb-media/s1/big-vid",
@@ -1279,6 +1357,7 @@ mod tests {
         // /thumb/<session>/<video> keeps serving the SVG poster cleanly.
         let r_poster = serve_unguarded(
             &store,
+            None,
             PreviewRequest {
                 method: "GET",
                 path: "/thumb/s1/big-vid",
@@ -1294,6 +1373,7 @@ mod tests {
         // /file/<session>/<video> still uses high-priority reads (thumb = false) and MAX_WHOLE.
         let r_file = serve_unguarded(
             &store,
+            None,
             PreviewRequest {
                 method: "GET",
                 path: "/file/s1/big-vid",
@@ -1308,5 +1388,86 @@ mod tests {
             store.take_reads(),
             vec![("big-vid".into(), 0, big_size as usize, false)]
         );
+    }
+
+    #[test]
+    fn preview_protocol_scopes_popout_windows_to_their_own_entry() {
+        let store = FakeStore::new([
+            (
+                "entry-a",
+                StreamInfo {
+                    size: 16,
+                    mime: "image/jpeg",
+                    preview: PreviewKind::Image,
+                    is_raw_image: false,
+                    transcode: false,
+                },
+            ),
+            (
+                "entry-b",
+                StreamInfo {
+                    size: 16,
+                    mime: "image/jpeg",
+                    preview: PreviewKind::Image,
+                    is_raw_image: false,
+                    transcode: false,
+                },
+            ),
+        ]);
+        let own_label = preview_label("s1", "entry-a");
+
+        // Main window can read any entry.
+        let main_ok = serve_unguarded(
+            &store,
+            Some(MAIN_WINDOW),
+            PreviewRequest {
+                method: "GET",
+                path: "/file/s1/entry-b",
+                query: None,
+                range: None,
+                origin: None,
+            },
+        );
+        assert_eq!(main_ok.status, 200);
+
+        // Pop-out preview window can read its own entry.
+        let own_ok = serve_unguarded(
+            &store,
+            Some(&own_label),
+            PreviewRequest {
+                method: "GET",
+                path: "/file/s1/entry-a",
+                query: None,
+                range: None,
+                origin: None,
+            },
+        );
+        assert_eq!(own_ok.status, 200);
+        let _ = store.take_reads();
+
+        // Pop-out preview window is refused (403) for another entry or another session,
+        // without issuing any backend reads.
+        for path in [
+            "/file/s1/entry-b",
+            "/thumb/s1/entry-b",
+            "/thumb-media/s1/entry-b",
+            "/file/s2/entry-a",
+        ] {
+            let denied = serve_unguarded(
+                &store,
+                Some(&own_label),
+                PreviewRequest {
+                    method: "GET",
+                    path,
+                    query: None,
+                    range: None,
+                    origin: None,
+                },
+            );
+            assert_eq!(denied.status, 403, "{path}");
+        }
+        assert!(store.take_reads().is_empty());
+        assert!(is_authorized_for_session(&own_label, "s1"));
+        assert!(!is_authorized_for_session(&own_label, "s2"));
     }
 }

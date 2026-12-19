@@ -73,6 +73,8 @@ impl Weigh for Band {
 /// A read-only view of the virtual disk stored in a `.sparsebundle` directory.
 pub struct SparseBundleBlockDevice {
     root: PathBuf,
+    root_canon: PathBuf,
+    bands_dir: PathBuf,
     info: SparseBundleInfo,
     /// Band indices whose canonical file (`bands/<hex>`) exists, sorted.
     present: Vec<u64>,
@@ -99,7 +101,7 @@ pub(crate) fn bundle_root(path: &Path) -> Option<PathBuf> {
     let is_bundle = |dir: &Path| {
         dir.is_dir()
             && (dir.join("Info.plist").is_file() || dir.join("Info.bckup").is_file())
-            && dir.join("bands").is_dir()
+            && real_dir(&dir.join("bands")).is_ok()
     };
     if path.is_dir() {
         return is_bundle(path).then(|| path.to_path_buf());
@@ -172,12 +174,25 @@ pub(crate) fn parse_info(bytes: &[u8]) -> Result<SparseBundleInfo> {
     })
 }
 
+/// Fails unless `path` itself is a real directory (never a symbolic link).
+fn real_dir(path: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_symlink() && meta.is_dir() {
+        Ok(())
+    } else {
+        Err(corrupt(format!(
+            "{} is not a real directory (symlink or non-directory)",
+            path.display()
+        )))
+    }
+}
+
 /// Fails unless `path` itself is a regular file: a symlink (which could point outside
 /// the bundle), a FIFO (opening it would block until a writer appears), a socket or a
 /// device node is refused. `NotFound` is passed through unchanged.
 fn regular_file(path: &Path) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
-    if meta.is_file() {
+    if !meta.file_type().is_symlink() && meta.is_file() {
         Ok(())
     } else {
         Err(corrupt(format!(
@@ -259,16 +274,27 @@ impl SparseBundleBlockDevice {
                 ),
             )
         })?;
-        if let Ok(token) = read_small(&root.join("token"), MAX_PLIST_BYTES) {
+        let root_canon = std::fs::canonicalize(&root)?;
+        let bands = root_canon.join("bands");
+        real_dir(&bands)?;
+        let bands_dir = std::fs::canonicalize(&bands)?;
+        if !bands_dir.starts_with(&root_canon) {
+            return Err(corrupt(format!(
+                "{} escapes sparse bundle root {}",
+                bands.display(),
+                root.display()
+            )));
+        }
+        if let Ok(token) = read_small(&root_canon.join("token"), MAX_PLIST_BYTES) {
             if token.starts_with(b"encrcdsa") || token.starts_with(b"cdsaencr") {
                 return Err(unsupported("encrypted sparse bundles are not supported"));
             }
         }
-        let info = load_info(&root)?;
+        let info = load_info(&root_canon)?;
         let band_count = info.size.div_ceil(info.band_size);
         let mut present = Vec::new();
         let mut aliases = HashMap::new();
-        for entry in std::fs::read_dir(root.join("bands"))? {
+        for entry in std::fs::read_dir(&bands_dir)? {
             let entry = entry?;
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
@@ -291,6 +317,8 @@ impl SparseBundleBlockDevice {
         aliases.retain(|i, _| present.binary_search(i).is_err());
         Ok(Self {
             root,
+            root_canon,
+            bands_dir,
             info,
             present,
             aliases,
@@ -319,11 +347,12 @@ impl SparseBundleBlockDevice {
     }
 
     fn band_path(&self, index: u64) -> Option<PathBuf> {
-        let bands = self.root.join("bands");
         if self.present.binary_search(&index).is_ok() {
-            return Some(bands.join(format!("{index:x}")));
+            return Some(self.bands_dir.join(format!("{index:x}")));
         }
-        self.aliases.get(&index).map(|name| bands.join(name))
+        self.aliases
+            .get(&index)
+            .map(|name| self.bands_dir.join(name))
     }
 
     /// Band files currently held open.
@@ -346,8 +375,25 @@ impl BlockDevice for SparseBundleBlockDevice {
                     return Ok(());
                 };
                 let handle = match self.handles.get_or_load(band, || {
+                    real_dir(&self.bands_dir)?;
+                    let bands_now = std::fs::canonicalize(&self.bands_dir)?;
+                    if bands_now != self.bands_dir || !bands_now.starts_with(&self.root_canon) {
+                        return Err(corrupt(format!(
+                            "{} escapes sparse bundle root {}",
+                            self.bands_dir.display(),
+                            self.root.display()
+                        )));
+                    }
                     regular_file(&path)?;
-                    FileBlockDevice::open(&path).map(Band)
+                    let band_canon = std::fs::canonicalize(&path)?;
+                    if !band_canon.starts_with(&self.bands_dir) {
+                        return Err(corrupt(format!(
+                            "{} escapes bands directory {}",
+                            path.display(),
+                            self.bands_dir.display()
+                        )));
+                    }
+                    FileBlockDevice::open(&band_canon).map(Band)
                 }) {
                     Ok(h) => h,
                     // Deleted since the bundle was opened: still a hole.
@@ -590,6 +636,34 @@ mod tests {
         if made {
             assert!(SparseBundleBlockDevice::open(&root).is_err());
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_bands_directory_is_refused() {
+        let dir = scratch_dir("sb-bands-link");
+        let band = 4096usize;
+        let data = pattern(band * 2);
+        let root = testgen::sparsebundle(
+            &dir,
+            "escape.sparsebundle",
+            &data,
+            band,
+            BundleOpts::default(),
+        );
+        // Move the real bands folder outside the bundle and replace `bands` with a symlink.
+        let external = dir.join("external-bands");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::write(external.join("0"), vec![0x5Au8; band]).unwrap();
+        std::fs::remove_dir_all(root.join("bands")).unwrap();
+        std::os::unix::fs::symlink(&external, root.join("bands")).unwrap();
+
+        let err = SparseBundleBlockDevice::open(&root).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Opening via a band file inside the symlinked `bands` folder is refused too.
+        let err = SparseBundleBlockDevice::open(root.join("bands/0")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

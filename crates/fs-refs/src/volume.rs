@@ -664,24 +664,19 @@ pub fn parse_entry_full(
                         let attrs = le32(root_info, 0x48);
                         let mut size = le64(root_info, 0x58);
                         let mut alloc = le64(root_info, 0x60);
-                        let raw_fid = le64(root_info, 0x80);
-                        let file_id = if raw_fid != 0 {
-                            raw_fid
+                        // Real ReFS 3.x does not store a volume-unique 64-bit file ID
+                        // at `root_info + 0x80` (that field can be constant across
+                        // distinct files, causing live files to collide in TreeStream).
+                        // Hash `(created_time, key)` so distinct files stay distinct
+                        // while live/slack/checkpoint copies of the same file match.
+                        let file_id = if t.created != 0 {
+                            fnv64(&[&t.created.to_le_bytes(), &row.key])
                         } else {
-                            let alt = if root_info.len() >= 0x90 {
-                                le64(root_info, 0x88)
-                            } else {
-                                0
-                            };
-                            if alt != 0 {
-                                alt
-                            } else {
-                                fnv64(&[
-                                    &row.block.to_le_bytes(),
-                                    &(row.offset as u64).to_le_bytes(),
-                                    &row.key,
-                                ])
-                            }
+                            fnv64(&[
+                                &row.block.to_le_bytes(),
+                                &(row.offset as u64).to_le_bytes(),
+                                &row.key,
+                            ])
                         };
                         let best_data = file_node
                             .rows

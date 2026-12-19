@@ -268,18 +268,19 @@ pub struct HelperMutualAuth {
     pub app_commit: [u8; 32],
     /// When known, the user id that must own the token file (Unix).
     pub token_owner_uid: Option<u32>,
-    /// When set (reverse-connected Unix helpers), the session directory in which the
-    /// helper proves it runs as root before the app reveals its secret: it creates
-    /// [`ROOT_PROOF_SUBDIR`]`/`[`ROOT_PROOF_FILE`] holding [`helper_nonce_commit`] of a
-    /// fresh nonce, and sends that nonce after the token. See [`RootProof`].
+    /// When set (reverse-connected helpers on macOS and Windows), the uncreated leaf
+    /// directory that the helper creates to prove it runs elevated before the app reveals
+    /// its secret: it creates this directory and [`ROOT_PROOF_FILE`] inside it holding
+    /// [`helper_nonce_commit`] of a fresh nonce, and sends that nonce after the token.
+    /// See [`RootProof`].
     pub root_proof_dir: Option<PathBuf>,
 }
 
 /// Bytes of the helper's per-session nonce (see [`HelperMutualAuth::root_proof_dir`]).
 pub const HELPER_NONCE_LEN: usize = 32;
-/// Root-owned (`0755`) subdirectory of the session directory holding the commitment.
+/// Legacy default leaf directory name for root-proof directories in tests/callers.
 pub const ROOT_PROOF_SUBDIR: &str = "root";
-/// Root-owned (`0644`) commitment file inside [`ROOT_PROOF_SUBDIR`].
+/// Elevated-owned commitment file inside the proof directory.
 pub const ROOT_PROOF_FILE: &str = "helper.commit";
 
 /// The commitment a helper writes for its nonce (SHA-256, domain separated).
@@ -294,74 +295,399 @@ pub fn helper_nonce_commit(nonce: &[u8; HELPER_NONCE_LEN]) -> [u8; 32] {
 /// What the app checks before revealing its secret to a reverse-connected helper.
 ///
 /// A same-user process can read the one-time token and race the real helper to the
-/// socket, but it cannot create a file owned by root, cannot replace one inside a
-/// root-owned `0755` directory, and cannot invert the SHA-256 commitment. So the app
-/// requires the connecting peer to send a nonce whose commitment sits in a root-owned
-/// file in the session directory before `app_secret` ever leaves the process.
+/// socket, but it cannot create a file owned by root/Administrators inside a safe
+/// directory, cannot replace one inside an elevated-owned read-only directory, and
+/// cannot invert the SHA-256 commitment. So the app requires the connecting peer to
+/// send a nonce whose commitment sits in an elevated-owned proof directory before
+/// `app_secret` ever leaves the process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootProof {
-    /// The session directory passed to the helper as its proof directory.
+    /// The uncreated leaf proof directory passed to the helper as `--root-proof-dir`.
     pub dir: PathBuf,
-    /// Require the proof directory and file to be owned by uid 0 (always on in the
-    /// app; unit tests that run unprivileged turn it off).
+    /// Require the proof directory and file to be owned by root (Unix uid 0) or
+    /// `BUILTIN\Administrators` / `NT AUTHORITY\SYSTEM` (Windows). Always on in the
+    /// app; unit tests that run unprivileged turn it off.
     pub require_root_owner: bool,
 }
 
-/// Creates the root proof in `dir` for a fresh nonce (helper side) and returns the
-/// nonce. The directory is created with `mkdir` (never reused) and the file with
-/// `O_CREAT|O_EXCL|O_NOFOLLOW`, so nothing planted beforehand is followed or trusted.
+/// Handle to a proof directory created by [`create_root_proof`], carrying identity
+/// metadata so [`remove_root_proof`] never removes a swapped-in directory or symlink.
+struct CreatedRootProof {
+    nonce: [u8; HELPER_NONCE_LEN],
+    dir: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    uid: u32,
+}
+
+fn proof_denied(why: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("helper root proof rejected: {why}"),
+    )
+}
+
+/// Rejects relative paths or paths containing `..` components.
+fn check_proof_path_shape(dir: &Path) -> std::io::Result<&Path> {
+    if !dir.is_absolute() {
+        return Err(proof_denied("proof path must be absolute"));
+    }
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(proof_denied("proof path contains parent traversal"));
+    }
+    dir.parent()
+        .ok_or_else(|| proof_denied("proof path has no parent"))
+}
+
+/// On Unix, verifies that the parent directory is not a symbolic link, and when
+/// `require_root_ancestors` is true verifies that every ancestor from `parent` up to
+/// `/` is a non-symlink directory owned by uid 0 that is either non-group/world-writable
+/// or sticky (such as `/private/tmp`).
 #[cfg(unix)]
-fn create_root_proof(dir: &Path) -> std::io::Result<[u8; HELPER_NONCE_LEN]> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+fn check_unix_proof_ancestors(dir: &Path, require_root_ancestors: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = check_proof_path_shape(dir)?;
+    let pm = std::fs::symlink_metadata(parent).map_err(|_| proof_denied("missing parent"))?;
+    if pm.file_type().is_symlink() {
+        return Err(proof_denied("parent is a symbolic link"));
+    }
+    if !pm.is_dir() {
+        return Err(proof_denied("parent is not a directory"));
+    }
+    if !require_root_ancestors {
+        return Ok(());
+    }
+    let mut cur = Some(parent);
+    while let Some(anc) = cur {
+        let m = std::fs::symlink_metadata(anc).map_err(|_| proof_denied("missing ancestor"))?;
+        if m.file_type().is_symlink() {
+            return Err(proof_denied("ancestor is a symbolic link"));
+        }
+        if !m.is_dir() {
+            return Err(proof_denied("ancestor is not a directory"));
+        }
+        if m.uid() != 0 {
+            return Err(proof_denied("ancestor is not owned by root"));
+        }
+        let mode = m.mode();
+        if (mode & 0o022 != 0) && (mode & 0o1000 == 0) {
+            return Err(proof_denied("ancestor is writable without sticky bit"));
+        }
+        cur = anc.parent().filter(|p| *p != anc);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(windows)]
+fn is_windows_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_symlink()
+        || (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+#[cfg(windows)]
+fn windows_system32_exe(rel: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(rel)
+}
+
+/// Windows `FileSystemRights` bits that allow modifying data, attributes, permissions,
+/// ownership, or deleting files/subdirectories.
+#[cfg(any(windows, test))]
+const WIN_WRITE_OR_ADMIN_RIGHTS: u32 = 0x500D_0156;
+
+/// Verifies the `OWNER=<SID>` and `ACE=<Type>;<SID>;<rights>` output emitted by
+/// PowerShell `Get-Acl` for a Windows elevated proof directory or file.
+#[cfg(any(windows, test))]
+fn parse_and_verify_windows_acl_output(
+    output: &str,
+    require_admin_owner: bool,
+) -> std::io::Result<()> {
+    let mut owner: Option<&str> = None;
+    let mut saw_allow_ace = false;
+    let is_privileged_sid = |sid: &str| matches!(sid, "S-1-5-32-544" | "S-1-5-18");
+
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("OWNER=") {
+            owner = Some(val.trim());
+        } else if let Some(rest) = line.strip_prefix("ACE=") {
+            let mut parts = rest.splitn(3, ';');
+            let access_type = parts.next().unwrap_or("").trim();
+            let sid = parts.next().unwrap_or("").trim();
+            let rights_str = parts.next().unwrap_or("").trim();
+            let rights: u32 = rights_str
+                .parse()
+                .map_err(|_| proof_denied("malformed Windows ACL rights"))?;
+            if access_type.eq_ignore_ascii_case("Allow") {
+                saw_allow_ace = true;
+                if require_admin_owner
+                    && !is_privileged_sid(sid)
+                    && (rights & WIN_WRITE_OR_ADMIN_RIGHTS) != 0
+                {
+                    return Err(proof_denied("writable by non-administrator"));
+                }
+            }
+        }
+    }
+
+    if require_admin_owner {
+        let Some(owner_sid) = owner else {
+            return Err(proof_denied("missing Windows owner SID"));
+        };
+        if !is_privileged_sid(owner_sid) {
+            return Err(proof_denied("not owned by Administrators or SYSTEM"));
+        }
+        if !saw_allow_ace {
+            return Err(proof_denied("missing Windows DACL entries"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_acl(path: &Path, require_admin_owner: bool) -> std::io::Result<()> {
+    if !require_admin_owner {
+        return Ok(());
+    }
+    let ps = windows_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:BIB_PROOF_PATH
+$acl = Get-Acl -LiteralPath $p
+$owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+Write-Output "OWNER=$owner"
+foreach ($r in $acl.Access) {
+    $sid = $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+    $type = $r.AccessControlType.ToString()
+    $rights = [uint32]$r.FileSystemRights
+    Write-Output "ACE=$type;$sid;$rights"
+}
+"#;
+    let out = Command::new(&ps)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("BIB_PROOF_PATH", path)
+        .output()
+        .map_err(|_| proof_denied("failed to inspect Windows ACL"))?;
+    if !out.status.success() {
+        return Err(proof_denied("Windows ACL query failed"));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_and_verify_windows_acl_output(&stdout, require_admin_owner)
+}
+
+/// Creates the root proof directory `dir` and its commitment file for a fresh nonce
+/// (helper side). `dir` itself is created atomically (never reused or followed if a
+/// symlink exists), and the file is created with `create_new(true)` (`O_CREAT|O_EXCL|O_NOFOLLOW`
+/// on Unix), so nothing planted beforehand is followed or trusted.
+#[cfg(unix)]
+fn create_root_proof(
+    dir: &Path,
+    require_root_ancestors: bool,
+) -> std::io::Result<CreatedRootProof> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    check_unix_proof_ancestors(dir, require_root_ancestors)?;
     let nonce = crate::util::random_bytes::<HELPER_NONCE_LEN>();
-    use std::os::unix::fs::PermissionsExt;
-    let sub = dir.join(ROOT_PROOF_SUBDIR);
-    std::fs::DirBuilder::new().mode(0o755).create(&sub)?;
-    // The app must be able to read the proof whatever the helper's umask: set the
-    // modes through the opened handles (fchmod), never by path, so nothing swapped in
-    // meanwhile is changed.
-    let d = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY)
-        .open(&sub)?;
-    d.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(sub.join(ROOT_PROOF_FILE))?;
-    f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-    f.write_all(&helper_nonce_commit(&nonce))?;
-    f.flush()?;
-    Ok(nonce)
+    std::fs::DirBuilder::new().mode(0o755).create(dir)?;
+
+    let result: std::io::Result<CreatedRootProof> = (|| {
+        // Set modes through the opened handles (fchmod), never by path, so nothing
+        // swapped in meanwhile is changed.
+        let d = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY)
+            .open(dir)?;
+        d.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        let d_meta = d.metadata()?;
+        let s_meta = std::fs::symlink_metadata(dir)?;
+        if s_meta.file_type().is_symlink()
+            || !s_meta.is_dir()
+            || d_meta.dev() != s_meta.dev()
+            || d_meta.ino() != s_meta.ino()
+        {
+            return Err(proof_denied("proof directory changed during creation"));
+        }
+        // If we are running as root (uid 0), always enforce safe root-owned ancestors
+        // even if the caller did not specify `--token-owner`.
+        if d_meta.uid() == 0 {
+            check_unix_proof_ancestors(dir, true)?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir.join(ROOT_PROOF_FILE))?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        f.write_all(&helper_nonce_commit(&nonce))?;
+        f.flush()?;
+        Ok(CreatedRootProof {
+            nonce,
+            dir: dir.to_path_buf(),
+            dev: d_meta.dev(),
+            ino: d_meta.ino(),
+            uid: d_meta.uid(),
+        })
+    })();
+
+    if result.is_err() {
+        // Clean up only if `dir` is still a real directory we just created.
+        if let Ok(m) = std::fs::symlink_metadata(dir) {
+            if !m.file_type().is_symlink() && m.is_dir() {
+                let _ = std::fs::remove_file(dir.join(ROOT_PROOF_FILE));
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+    result
 }
 
-/// Removes what [`create_root_proof`] created (so the unprivileged app can delete the
-/// session directory afterwards).
-#[cfg(unix)]
-fn remove_root_proof(dir: &Path) {
-    let sub = dir.join(ROOT_PROOF_SUBDIR);
-    let _ = std::fs::remove_file(sub.join(ROOT_PROOF_FILE));
-    let _ = std::fs::remove_dir(&sub);
+#[cfg(windows)]
+fn create_root_proof(dir: &Path, require_privileged: bool) -> std::io::Result<CreatedRootProof> {
+    let parent = check_proof_path_shape(dir)?;
+    let pm = std::fs::symlink_metadata(parent).map_err(|_| proof_denied("missing parent"))?;
+    if is_windows_reparse_or_symlink(&pm) || !pm.is_dir() {
+        return Err(proof_denied("parent is not a real directory"));
+    }
+    let nonce = crate::util::random_bytes::<HELPER_NONCE_LEN>();
+    std::fs::create_dir(dir)?;
+
+    let result: std::io::Result<CreatedRootProof> = (|| {
+        let dm = std::fs::symlink_metadata(dir)?;
+        if is_windows_reparse_or_symlink(&dm) || !dm.is_dir() {
+            return Err(proof_denied("proof directory is a reparse point"));
+        }
+        if require_privileged {
+            let icacls = windows_system32_exe("icacls.exe");
+            // Set owner to BUILTIN\Administrators (*S-1-5-32-544) without following links.
+            let st_owner = Command::new(&icacls)
+                .arg(dir)
+                .args(["/setowner", "*S-1-5-32-544", "/L"])
+                .output()?;
+            if !st_owner.status.success() {
+                return Err(proof_denied("failed to set proof directory owner"));
+            }
+            // Strip inherited ACLs: SYSTEM & Administrators Full, Authenticated Users Read-only.
+            let st_dacl = Command::new(&icacls)
+                .arg(dir)
+                .args([
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-5-18:(OI)(CI)F",
+                    "*S-1-5-32-544:(OI)(CI)F",
+                    "*S-1-5-11:(OI)(CI)R",
+                    "/L",
+                ])
+                .output()?;
+            if !st_dacl.status.success() {
+                return Err(proof_denied("failed to set proof directory ACL"));
+            }
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(ROOT_PROOF_FILE))?;
+        f.write_all(&helper_nonce_commit(&nonce))?;
+        f.flush()?;
+        Ok(CreatedRootProof {
+            nonce,
+            dir: dir.to_path_buf(),
+        })
+    })();
+
+    if result.is_err() {
+        if let Ok(m) = std::fs::symlink_metadata(dir) {
+            if !is_windows_reparse_or_symlink(&m) && m.is_dir() {
+                let _ = std::fs::remove_file(dir.join(ROOT_PROOF_FILE));
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+    result
 }
 
-/// Verifies (app side) that `nonce` matches a commitment in a root proof under
-/// `proof.dir`. Symbolic links, group/world-writable entries, the wrong owner and a
-/// non-matching digest are all rejected.
-fn verify_root_proof(proof: &RootProof, nonce: &[u8; HELPER_NONCE_LEN]) -> std::io::Result<()> {
-    let denied = |why: &str| {
-        std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("helper root proof rejected: {why}"),
-        )
+#[cfg(not(any(unix, windows)))]
+fn create_root_proof(_dir: &Path, _require_privileged: bool) -> std::io::Result<CreatedRootProof> {
+    Err(proof_denied("root proof is not supported on this platform"))
+}
+
+/// Removes what [`create_root_proof`] created after verifying it is not a symbolic link
+/// and (on Unix) still matches the `(dev, ino, uid)` that was created.
+fn remove_root_proof(created: &CreatedRootProof) {
+    let Ok(dm) = std::fs::symlink_metadata(&created.dir) else {
+        return;
     };
-    let sub = proof.dir.join(ROOT_PROOF_SUBDIR);
+    if dm.file_type().is_symlink() || !dm.is_dir() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if dm.dev() != created.dev || dm.ino() != created.ino || dm.uid() != created.uid {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    if is_windows_reparse_or_symlink(&dm) {
+        return;
+    }
+    let file = created.dir.join(ROOT_PROOF_FILE);
+    if let Ok(fm) = std::fs::symlink_metadata(&file) {
+        let safe_file = !fm.file_type().is_symlink() && fm.is_file();
+        #[cfg(windows)]
+        let safe_file = safe_file && !is_windows_reparse_or_symlink(&fm);
+        if safe_file {
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+    let _ = std::fs::remove_dir(&created.dir);
+}
+
+/// Verifies (app side) that `nonce` matches a commitment in the proof directory
+/// `proof.dir`. Symbolic links, reparse points, group/world-writable entries, wrong
+/// owners/ACLs, and non-matching digests are all rejected.
+fn verify_root_proof(proof: &RootProof, nonce: &[u8; HELPER_NONCE_LEN]) -> std::io::Result<()> {
+    let denied = proof_denied;
+    let _parent = check_proof_path_shape(&proof.dir)?;
+    #[cfg(unix)]
+    check_unix_proof_ancestors(&proof.dir, proof.require_root_owner)?;
+    #[cfg(not(unix))]
+    {
+        let pm = std::fs::symlink_metadata(_parent).map_err(|_| denied("missing parent"))?;
+        if pm.file_type().is_symlink() || !pm.is_dir() {
+            return Err(denied("parent is not a real directory"));
+        }
+        #[cfg(windows)]
+        if is_windows_reparse_or_symlink(&pm) {
+            return Err(denied("parent is a reparse point"));
+        }
+    }
+
+    let sub = &proof.dir;
     let file = sub.join(ROOT_PROOF_FILE);
     let check = |path: &Path, want_dir: bool| -> std::io::Result<std::fs::Metadata> {
         let m = std::fs::symlink_metadata(path).map_err(|_| denied("missing"))?;
         if m.file_type().is_symlink() {
             return Err(denied("symbolic link"));
+        }
+        #[cfg(windows)]
+        if is_windows_reparse_or_symlink(&m) {
+            return Err(denied("reparse point"));
         }
         let right_type = if want_dir { m.is_dir() } else { m.is_file() };
         if !right_type {
@@ -377,13 +703,15 @@ fn verify_root_proof(proof: &RootProof, nonce: &[u8; HELPER_NONCE_LEN]) -> std::
                 return Err(denied("not owned by root"));
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        verify_windows_acl(path, proof.require_root_owner)?;
+        #[cfg(not(any(unix, windows)))]
         if proof.require_root_owner {
             return Err(denied("ownership cannot be verified on this platform"));
         }
         Ok(m)
     };
-    check(&sub, true)?;
+    check(sub, true)?;
     let meta = check(&file, false)?;
     if meta.len() != 32 {
         return Err(denied("wrong size"));
@@ -400,6 +728,10 @@ fn verify_root_proof(proof: &RootProof, nonce: &[u8; HELPER_NONCE_LEN]) -> std::
     let opened = f.metadata()?;
     if !opened.is_file() {
         return Err(denied("wrong file type"));
+    }
+    #[cfg(windows)]
+    if is_windows_reparse_or_symlink(&opened) {
+        return Err(denied("reparse point"));
     }
     #[cfg(unix)]
     {
@@ -476,10 +808,21 @@ fn read_token_checked(token_file: &Path, owner_uid: Option<u32>) -> std::io::Res
         // O_NONBLOCK: opening a FIFO planted in its place must not hang.
         oo.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        let sm = std::fs::symlink_metadata(token_file)?;
+        if is_windows_reparse_or_symlink(&sm) {
+            return Err(denied("symbolic link or reparse point"));
+        }
+    }
     let file = oo.open(token_file)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(denied("not a regular file"));
+    }
+    #[cfg(windows)]
+    if is_windows_reparse_or_symlink(&meta) {
+        return Err(denied("symbolic link or reparse point"));
     }
     if meta.len() > MAX_TOKEN_FILE {
         return Err(denied("too large"));
@@ -580,23 +923,19 @@ fn connect_unix(
     use std::os::unix::net::UnixStream;
     let token = read_and_unlink_token(token_file, auth.and_then(|a| a.token_owner_uid))?;
     let proof_dir = auth.and_then(|a| a.root_proof_dir.as_deref());
-    let nonce = match proof_dir {
-        Some(dir) => match create_root_proof(dir) {
-            Ok(n) => Some(n),
-            Err(e) => {
-                remove_root_proof(dir);
-                return Err(e);
-            }
-        },
+    let require_root_ancestors = auth.and_then(|a| a.token_owner_uid).is_some();
+    let created = match proof_dir {
+        Some(dir) => Some(create_root_proof(dir, require_root_ancestors)?),
         None => None,
     };
+    let nonce = created.as_ref().map(|c| c.nonce);
     let handshake = UnixStream::connect(socket_path).and_then(|mut stream| {
         helper_handshake(&mut stream, &token, auth, nonce.as_ref()).map(|()| stream)
     });
     // The proof has served its purpose once the app answered (or failed to): remove
-    // it so the unprivileged app can delete its session directory.
-    if let Some(dir) = proof_dir {
-        remove_root_proof(dir);
+    // it cleanly before serving.
+    if let Some(c) = created {
+        remove_root_proof(&c);
     }
     let mut stream = handshake?;
     let mut reader = stream.try_clone()?;
@@ -641,9 +980,21 @@ fn connect_tcp(
         ));
     }
     let token = read_and_unlink_token(token_file, auth.and_then(|a| a.token_owner_uid))?;
-    let mut stream = TcpStream::connect(parsed)?;
-    let _ = stream.set_nodelay(true);
-    helper_handshake(&mut stream, &token, auth, None)?;
+    let proof_dir = auth.and_then(|a| a.root_proof_dir.as_deref());
+    let require_privileged = cfg!(windows) || auth.and_then(|a| a.token_owner_uid).is_some();
+    let created = match proof_dir {
+        Some(dir) => Some(create_root_proof(dir, require_privileged)?),
+        None => None,
+    };
+    let nonce = created.as_ref().map(|c| c.nonce);
+    let handshake = TcpStream::connect(parsed).and_then(|mut stream| {
+        let _ = stream.set_nodelay(true);
+        helper_handshake(&mut stream, &token, auth, nonce.as_ref()).map(|()| stream)
+    });
+    if let Some(c) = created {
+        remove_root_proof(&c);
+    }
+    let mut stream = handshake?;
     let mut reader = stream.try_clone()?;
     serve(&mut reader, &mut stream, policy)
 }
@@ -679,10 +1030,10 @@ where
 }
 
 /// Like [`accept_authenticated_mutual`], but before revealing `app_secret` also reads
-/// the helper's nonce (sent after the token) and requires it to match the root-owned
+/// the helper's nonce (sent after the token) and requires it to match the elevated-owned
 /// commitment described by `proof` ([`RootProof`]). A peer that only stole the token
 /// never receives the secret.
-pub fn accept_authenticated_mutual_root<R, W>(
+pub fn accept_authenticated_mutual_with_proof<R, W>(
     reader: R,
     writer: W,
     expected_token: &str,
@@ -700,6 +1051,21 @@ where
         Some(app_secret),
         Some(proof),
     )
+}
+
+/// Alias for [`accept_authenticated_mutual_with_proof`].
+pub fn accept_authenticated_mutual_root<R, W>(
+    reader: R,
+    writer: W,
+    expected_token: &str,
+    app_secret: &[u8; APP_SECRET_LEN],
+    proof: &RootProof,
+) -> Result<HelperClient>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    accept_authenticated_mutual_with_proof(reader, writer, expected_token, app_secret, proof)
 }
 
 fn accept_inner<R, W>(
@@ -1646,6 +2012,7 @@ mod tests {
     fn root_proof_handshake_serves_and_cleans_up() {
         use std::os::unix::net::UnixListener;
         let dir = tempfile::tempdir().unwrap();
+        let proof_dir = dir.path().join("proof");
         let img = dir.path().join("disk.img");
         let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&img, &data).unwrap();
@@ -1654,7 +2021,7 @@ mod tests {
         let auth = HelperMutualAuth {
             app_commit: app_commit_for(&secret),
             token_owner_uid: None,
-            root_proof_dir: Some(dir.path().to_path_buf()),
+            root_proof_dir: Some(proof_dir.clone()),
         };
         let sock = dir.path().join("h.sock");
         let tok_file = dir.path().join("tok");
@@ -1675,25 +2042,75 @@ mod tests {
         let reader = stream.try_clone().unwrap();
         // Tests run unprivileged, so the owner check is off; everything else applies.
         let proof = RootProof {
-            dir: dir.path().to_path_buf(),
+            dir: proof_dir.clone(),
             require_root_owner: false,
         };
         let client = Arc::new(
-            accept_authenticated_mutual_root(reader, stream, token, &secret, &proof).unwrap(),
+            accept_authenticated_mutual_with_proof(reader, stream, token, &secret, &proof).unwrap(),
         );
         let dev = client.open_device(&img.to_string_lossy()).unwrap();
         let mut buf = vec![0u8; 4096];
         dev.read_exact_at(0, &mut buf).unwrap();
         assert_eq!(&buf[..], &data[..4096]);
         // The helper removed its proof once the app answered.
-        assert!(!dir.path().join(ROOT_PROOF_SUBDIR).exists());
+        assert!(!proof_dir.exists());
         drop(dev);
         drop(client);
         server.join().unwrap().unwrap();
     }
 
-    /// Plants a proof directory/file for `nonce` and returns the session dir.
-    fn plant_proof(nonce: &[u8; HELPER_NONCE_LEN]) -> tempfile::TempDir {
+    #[cfg(unix)]
+    #[test]
+    fn tcp_mutual_auth_with_proof_serves_and_cleans_up() {
+        use std::net::TcpListener;
+        let dir = tempfile::tempdir().unwrap();
+        let proof_dir = dir.path().join("tcp-proof");
+        let img = dir.path().join("disk.img");
+        let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&img, &data).unwrap();
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let secret = generate_app_secret();
+        let auth = HelperMutualAuth {
+            app_commit: app_commit_for(&secret),
+            token_owner_uid: None,
+            root_proof_dir: Some(proof_dir.clone()),
+        };
+        let tok_file = dir.path().join("tok");
+        std::fs::write(&tok_file, token).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let tok_bg = tok_file.clone();
+        let server = std::thread::spawn(move || {
+            connect_and_serve_tcp_mutual(
+                &addr,
+                &tok_bg,
+                &HelperPolicy {
+                    allow_regular_files: true,
+                },
+                &auth,
+            )
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let reader = stream.try_clone().unwrap();
+        let proof = RootProof {
+            dir: proof_dir.clone(),
+            require_root_owner: false,
+        };
+        let client = Arc::new(
+            accept_authenticated_mutual_with_proof(reader, stream, token, &secret, &proof).unwrap(),
+        );
+        let dev = client.open_device(&img.to_string_lossy()).unwrap();
+        let mut buf = vec![0u8; 4096];
+        dev.read_exact_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..], &data[..4096]);
+        assert!(!proof_dir.exists());
+        drop(dev);
+        drop(client);
+        server.join().unwrap().unwrap();
+    }
+
+    /// Plants a proof directory/file for `nonce` and returns `(temp_parent, proof_dir)`.
+    fn plant_proof(nonce: &[u8; HELPER_NONCE_LEN]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join(ROOT_PROOF_SUBDIR);
         std::fs::create_dir(&sub).unwrap();
@@ -1709,7 +2126,7 @@ mod tests {
             )
             .unwrap();
         }
-        dir
+        (dir, sub)
     }
 
     /// Runs the app side against a peer that sends `token` and `nonce_line`; returns
@@ -1723,7 +2140,7 @@ mod tests {
         let mut incoming = format!("{token}\n").into_bytes();
         incoming.extend_from_slice(nonce_line);
         let sink = Sink::default();
-        let r = accept_authenticated_mutual_root(
+        let r = accept_authenticated_mutual_with_proof(
             std::io::Cursor::new(incoming),
             sink.clone(),
             token,
@@ -1743,9 +2160,9 @@ mod tests {
         let secret = generate_app_secret();
         let secret_hex = bib_io::bytes::to_hex(&secret).into_bytes();
         let real_nonce = [0x5au8; HELPER_NONCE_LEN];
-        let dir = plant_proof(&real_nonce);
+        let (_tmp, proof_dir) = plant_proof(&real_nonce);
         let proof = RootProof {
-            dir: dir.path().to_path_buf(),
+            dir: proof_dir,
             require_root_owner: false,
         };
         let line = |n: &[u8; HELPER_NONCE_LEN]| {
@@ -1774,16 +2191,16 @@ mod tests {
         // Missing commitment.
         let empty = tempfile::tempdir().unwrap();
         let missing = RootProof {
-            dir: empty.path().to_path_buf(),
+            dir: empty.path().join("missing"),
             require_root_owner: false,
         };
         let (ok, written) = app_side(&missing, &line(&real_nonce), &secret);
         assert!(!ok && written.is_empty());
 
         // A commitment for a different nonce.
-        let other = plant_proof(&[0x22u8; HELPER_NONCE_LEN]);
+        let (_other_tmp, other_dir) = plant_proof(&[0x22u8; HELPER_NONCE_LEN]);
         let mismatch = RootProof {
-            dir: other.path().to_path_buf(),
+            dir: other_dir,
             require_root_owner: false,
         };
         let (ok, written) = app_side(&mismatch, &line(&real_nonce), &secret);
@@ -1804,62 +2221,123 @@ mod tests {
         };
 
         // A symbolic link in place of the commitment file (pointing at a valid one).
-        let real = plant_proof(&nonce);
+        let (_real_tmp, real_dir) = plant_proof(&nonce);
         let linked = tempfile::tempdir().unwrap();
         let sub = linked.path().join(ROOT_PROOF_SUBDIR);
         std::fs::create_dir(&sub).unwrap();
-        std::os::unix::fs::symlink(
-            real.path().join(ROOT_PROOF_SUBDIR).join(ROOT_PROOF_FILE),
-            sub.join(ROOT_PROOF_FILE),
-        )
-        .unwrap();
-        assert!(!app_side(&proof_for(linked.path(), false), &nl, &secret).0);
+        std::os::unix::fs::symlink(real_dir.join(ROOT_PROOF_FILE), sub.join(ROOT_PROOF_FILE))
+            .unwrap();
+        assert!(!app_side(&proof_for(&sub, false), &nl, &secret).0);
 
         // A symbolic link in place of the proof directory.
         let dlink = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(
-            real.path().join(ROOT_PROOF_SUBDIR),
-            dlink.path().join(ROOT_PROOF_SUBDIR),
-        )
-        .unwrap();
-        assert!(!app_side(&proof_for(dlink.path(), false), &nl, &secret).0);
+        let linked_proof_dir = dlink.path().join(ROOT_PROOF_SUBDIR);
+        std::os::unix::fs::symlink(&real_dir, &linked_proof_dir).unwrap();
+        assert!(!app_side(&proof_for(&linked_proof_dir, false), &nl, &secret).0);
+
+        // A symbolic link in place of the parent directory of the proof directory.
+        let parent_link_holder = tempfile::tempdir().unwrap();
+        let parent_symlink = parent_link_holder.path().join("swapped-parent");
+        std::os::unix::fs::symlink(_real_tmp.path(), &parent_symlink).unwrap();
+        let via_linked_parent = parent_symlink.join(ROOT_PROOF_SUBDIR);
+        assert!(!app_side(&proof_for(&via_linked_parent, false), &nl, &secret).0);
 
         // A group/world-writable proof directory.
-        let loose = plant_proof(&nonce);
-        std::fs::set_permissions(
-            loose.path().join(ROOT_PROOF_SUBDIR),
-            std::fs::Permissions::from_mode(0o777),
-        )
-        .unwrap();
-        assert!(!app_side(&proof_for(loose.path(), false), &nl, &secret).0);
+        let (_loose_tmp, loose_dir) = plant_proof(&nonce);
+        std::fs::set_permissions(&loose_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!app_side(&proof_for(&loose_dir, false), &nl, &secret).0);
 
         // Owned by this (non-root) user: refused when root ownership is required.
-        let mine = plant_proof(&nonce);
-        assert!(!app_side(&proof_for(mine.path(), false), &nl, &secret)
+        let (_mine_tmp, mine_dir) = plant_proof(&nonce);
+        assert!(!app_side(&proof_for(&mine_dir, false), &nl, &secret)
             .1
             .is_empty());
-        let uid = std::fs::metadata(mine.path()).unwrap().uid();
+        let uid = std::fs::metadata(&mine_dir).unwrap().uid();
         if uid != 0 {
-            let (ok, written) = app_side(&proof_for(mine.path(), true), &nl, &secret);
+            let (ok, written) = app_side(&proof_for(&mine_dir, true), &nl, &secret);
             assert!(!ok && written.is_empty());
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn helper_refuses_a_pre_existing_proof_directory() {
+    fn helper_refuses_pre_existing_and_symlinked_proof_directories() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join(ROOT_PROOF_SUBDIR)).unwrap();
-        assert!(create_root_proof(dir.path()).is_err());
+        let existing = dir.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        assert!(create_root_proof(&existing, false).is_err());
+
+        // Symlinked leaf proof directory: rejected, and target is untouched.
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let sentinel = target.join("keep");
+        std::fs::write(&sentinel, b"important").unwrap();
+        let leaf_link = dir.path().join("leaf-link");
+        std::os::unix::fs::symlink(&target, &leaf_link).unwrap();
+        assert!(create_root_proof(&leaf_link, false).is_err());
+        assert!(sentinel.exists());
+
+        // Symlinked parent directory: rejected before mkdir.
+        let parent_link = dir.path().join("parent-link");
+        std::os::unix::fs::symlink(&target, &parent_link).unwrap();
+        assert!(create_root_proof(&parent_link.join("child"), false).is_err());
+        assert!(!target.join("child").exists());
+
+        // Relative or parent-traversal paths are rejected.
+        assert!(create_root_proof(Path::new("relative/proof"), false).is_err());
+        assert!(create_root_proof(&dir.path().join("..").join("proof"), false).is_err());
+
+        // Normal unprivileged creation, verification, and cleanup.
         let fresh = tempfile::tempdir().unwrap();
-        let nonce = create_root_proof(fresh.path()).unwrap();
+        let proof_dir = fresh.path().join("bib-rp-test");
+        let created = create_root_proof(&proof_dir, false).unwrap();
         let proof = RootProof {
-            dir: fresh.path().to_path_buf(),
+            dir: proof_dir.clone(),
             require_root_owner: false,
         };
-        verify_root_proof(&proof, &nonce).unwrap();
-        remove_root_proof(fresh.path());
-        assert!(!fresh.path().join(ROOT_PROOF_SUBDIR).exists());
+        verify_root_proof(&proof, &created.nonce).unwrap();
+        remove_root_proof(&created);
+        assert!(!proof_dir.exists());
+    }
+
+    #[test]
+    fn windows_acl_parser_enforces_admin_owner_and_denies_non_admin_write() {
+        // Valid: BUILTIN\Administrators owner, SYSTEM + Administrators Full, Auth Users Read.
+        let valid_admin = "\
+OWNER=S-1-5-32-544
+ACE=Allow;S-1-5-18;2032127
+ACE=Allow;S-1-5-32-544;2032127
+ACE=Allow;S-1-5-11;1179817
+";
+        assert!(parse_and_verify_windows_acl_output(valid_admin, true).is_ok());
+
+        // Valid: NT AUTHORITY\SYSTEM owner.
+        let valid_system = "\
+OWNER=S-1-5-18
+ACE=Allow;S-1-5-18;2032127
+ACE=Allow;S-1-5-11;1179817
+";
+        assert!(parse_and_verify_windows_acl_output(valid_system, true).is_ok());
+
+        // Rejected: owned by a regular user SID.
+        let non_admin_owner = "\
+OWNER=S-1-5-21-100-200-300-1001
+ACE=Allow;S-1-5-32-544;2032127
+ACE=Allow;S-1-5-11;1179817
+";
+        assert!(parse_and_verify_windows_acl_output(non_admin_owner, true).is_err());
+
+        // Rejected: non-admin has WriteData (0x2) or FullControl (2032127).
+        let non_admin_write = "\
+OWNER=S-1-5-32-544
+ACE=Allow;S-1-5-32-544;2032127
+ACE=Allow;S-1-5-21-100-200-300-1001;1179819
+";
+        assert!(parse_and_verify_windows_acl_output(non_admin_write, true).is_err());
+
+        // Rejected: missing owner or empty output.
+        assert!(parse_and_verify_windows_acl_output("", true).is_err());
+        assert!(parse_and_verify_windows_acl_output("OWNER=S-1-5-32-544\n", true).is_err());
     }
 
     #[cfg(unix)]

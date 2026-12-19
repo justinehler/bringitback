@@ -288,13 +288,27 @@ pub fn scan_current(
     }
     let mut items: Vec<Item> = Vec::new();
     let mut live: HashSet<Ident> = HashSet::new();
+    let mut used_live_ids: HashSet<u64> = HashSet::new();
     for f in &w.found {
         let i = ident(&f.entry);
         live.insert(i);
+        let mut id = live_id(i);
+        if !used_live_ids.insert(id) {
+            // Disambiguate files in different directories that share an identical
+            // file_id (e.g. identical name & creation timestamp) so TreeStream never
+            // drops one in favor of the other.
+            id = TAG_FILE
+                | (fnv64(&[
+                    &f.dir.to_le_bytes(),
+                    &id.to_le_bytes(),
+                    f.entry.name().as_bytes(),
+                ]) & PAYLOAD);
+            used_live_ids.insert(id);
+        }
         items.push(entry_item(
             fs,
             &f.entry,
-            live_id(i),
+            id,
             parent_of(f.dir),
             false,
             EntrySource::Live,

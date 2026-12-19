@@ -9,10 +9,14 @@
 //! drive letter with no kernel driver, macFUSE, FUSE-T, or Dokan/WinFsp needed.
 //!
 //! * **Loopback only.** The listener refuses to bind anything but a loopback address
-//!   and drops connections from any other peer. With an [owner](MountOptions::owner)
-//!   restriction, connections must also come from a reserved (privileged) source port,
-//!   as the kernel NFS client's do, so an unprivileged local process cannot forge an
-//!   `AUTH_SYS` credential (see [`MountOptions::require_reserved_port`]).
+//!   and drops connections from any other peer. On Linux, with an
+//!   [owner](MountOptions::owner) restriction, connections must also come from a
+//!   reserved (privileged) source port by default, as the kernel NFS client's do, so an
+//!   unprivileged local process cannot forge an `AUTH_SYS` credential (see
+//!   [`MountOptions::require_reserved_port`]). On macOS, `require_reserved_port`
+//!   defaults to `false` so unprivileged `/sbin/mount_nfs` works without root; that
+//!   assumes a single-user trust model unless `require_reserved_port` is enabled with a
+//!   privileged `mount_nfs -o resvport`.
 //! * **Read-only.** Only the read subset of NFSv3 is implemented (`NULL`, `GETATTR`,
 //!   `LOOKUP`, `ACCESS`, `READ`, `READDIR`, `READDIRPLUS`, `FSSTAT`, `FSINFO`,
 //!   `PATHCONF`); every procedure that would change something answers `NFS3ERR_ROFS`.
@@ -179,10 +183,15 @@ pub struct MountOptions {
     /// Concurrent client connections served at most.
     pub max_connections: usize,
     /// With an [`owner`](Self::owner) restriction, refuse connections whose source
-    /// port is not reserved (below 1024) on Unix. The kernel NFS client always uses a
-    /// reserved port (`resvport`); an unprivileged process cannot bind one on Linux, so
-    /// it cannot impersonate another user with a forged `AUTH_SYS` credential. Default
-    /// `true`; only tests without privileges turn it off.
+    /// port is not reserved (below 1024) on Unix. On Linux, `mount -t nfs` runs as root
+    /// and binds a reserved port (`resvport`), so an unprivileged local process cannot
+    /// impersonate another user with a forged `AUTH_SYS` credential. On macOS,
+    /// unprivileged `/sbin/mount_nfs` cannot bind ports below 1024 (`EPERM`), so this
+    /// defaults to `true` on Linux and `false` on macOS. Because `AUTH_SYS` UIDs are
+    /// self-asserted over loopback without a reserved port, `owner` on macOS assumes a
+    /// single-user trust model and does not isolate against other local users on a
+    /// shared host unless this option is set to `true` with privileged
+    /// `mount_nfs -o resvport`.
     pub require_reserved_port: bool,
 }
 

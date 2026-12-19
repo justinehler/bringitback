@@ -12,7 +12,9 @@ pub(super) const PREVIEW_CACHE_MAX_BYTES: u64 = 4 << 20;
 const PREVIEW_CACHE_MAX_ENTRIES: usize = 64;
 const PREVIEW_CACHE_MAX_TOTAL_BYTES: usize = 32 << 20;
 const TRANSCODE_CACHE_ENTRIES: usize = 8;
+const TRANSCODE_CACHE_MAX_BYTES: usize = 32 << 20;
 const RAW_CACHE_ENTRIES: usize = 16;
+const RAW_CACHE_MAX_BYTES: usize = 64 << 20;
 const THUMB_CACHE_ENTRIES: usize = 512;
 const THUMB_CACHE_MAX_BYTES: usize = 24 << 20;
 
@@ -24,6 +26,10 @@ pub const THUMB_MAX_SIZE: u32 = 512;
 pub const THUMB_MAX_SOURCE: u64 = 16 << 20;
 /// Head of a JPEG read to find its EXIF thumbnail (APP1 holds at most 64 KiB).
 const EXIF_THUMB_PROBE: u64 = 72 << 10;
+/// Largest width/height accepted for an EXIF IFD1 thumbnail before decoding.
+const EXIF_THUMB_MAX_DIM: u32 = 4096;
+/// Most memory one EXIF thumbnail decode may allocate.
+const EXIF_THUMB_DECODE_MAX_ALLOC: u64 = 32 << 20;
 /// Most memory one thumbnail decode may allocate (about 64 megapixels of RGBA).
 const THUMB_DECODE_MAX_ALLOC: u64 = 256 << 20;
 const THUMB_JPEG_QUALITY: u8 = 80;
@@ -71,8 +77,14 @@ impl PreviewCaches {
                 PREVIEW_CACHE_MAX_TOTAL_BYTES,
                 |b| b.len(),
             )),
-            transcoded: Mutex::new(LruCache::with_entries(TRANSCODE_CACHE_ENTRIES)),
-            raw: Mutex::new(LruCache::with_entries(RAW_CACHE_ENTRIES)),
+            transcoded: Mutex::new(LruCache::new(
+                TRANSCODE_CACHE_ENTRIES,
+                TRANSCODE_CACHE_MAX_BYTES,
+                |t| t.1.len(),
+            )),
+            raw: Mutex::new(LruCache::new(RAW_CACHE_ENTRIES, RAW_CACHE_MAX_BYTES, |r| {
+                r.jpeg_bytes.len()
+            })),
             thumbs: Mutex::new(LruCache::new(
                 THUMB_CACHE_ENTRIES,
                 THUMB_CACHE_MAX_BYTES,
@@ -239,7 +251,7 @@ fn encode_thumb(img: image::DynamicImage, size: u32) -> Option<GridThumb> {
 fn exif_thumb(head: &[u8], size: u32) -> Option<GridThumb> {
     let (thumb, orientation) = media::jpeg_exif_thumbnail(head)?;
     let (w, h, _) = media::image_info(thumb)?;
-    if w.max(h).saturating_mul(2) < size {
+    if w.max(h) > EXIF_THUMB_MAX_DIM || w.max(h).saturating_mul(2) < size {
         return None;
     }
     match orientation.and_then(image::metadata::Orientation::from_exif) {
@@ -248,8 +260,12 @@ fn exif_thumb(head: &[u8], size: u32) -> Option<GridThumb> {
             bytes: thumb.to_vec(),
         }),
         Some(o) => {
-            let mut img =
-                image::load_from_memory_with_format(thumb, image::ImageFormat::Jpeg).ok()?;
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(EXIF_THUMB_DECODE_MAX_ALLOC);
+            let mut reader =
+                image::ImageReader::with_format(Cursor::new(thumb), image::ImageFormat::Jpeg);
+            reader.limits(limits);
+            let mut img = reader.decode().ok()?;
             img.apply_orientation(o);
             encode_thumb(img, size)
         }
@@ -1616,6 +1632,84 @@ mod tests {
         let rotated = media::tests::jpeg_with_exif_thumb(false, 6, &small);
         assert_eq!(dims(&exif_thumb(&rotated, 300).unwrap()), (120, 160));
         assert!(exif_thumb(&small, 64).is_none(), "no EXIF block");
+    }
+
+    #[test]
+    fn exif_thumb_rejects_oversized_dimensions() {
+        // Minimal JPEG header advertising 5000x100 in SOF0 (exceeds EXIF_THUMB_MAX_DIM).
+        let huge_sof = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, // SOF0, length 11
+            0x08, // 8-bit precision
+            0x00, 0x64, // height = 100
+            0x13, 0x88, // width = 5000
+            0x01, 0x01, 0x11, 0x00, // 1 component
+            0xFF, 0xD9, // EOI
+        ];
+        assert_eq!(media::image_info(&huge_sof), Some((5000, 100, "JPEG")));
+        let photo_upright = media::tests::jpeg_with_exif_thumb(true, 1, &huge_sof);
+        assert!(exif_thumb(&photo_upright, 256).is_none());
+        let photo_rotated = media::tests::jpeg_with_exif_thumb(true, 6, &huge_sof);
+        assert!(exif_thumb(&photo_rotated, 256).is_none());
+    }
+
+    #[test]
+    fn preview_caches_enforce_byte_caps_on_raw_and_transcoded() {
+        let caches = PreviewCaches::new();
+
+        // RAW cache: 64 MiB byte cap across up to 16 entries.
+        {
+            let mut raw = lock(&caches.raw);
+            for i in 0..6u32 {
+                raw.insert(
+                    ("s".into(), format!("r{i}")),
+                    Arc::new(RawThumbCacheEntry {
+                        jpeg_bytes: Arc::from(vec![0u8; 16 << 20]),
+                        width: Some(100),
+                        height: Some(100),
+                        source_format: "CR2",
+                    }),
+                );
+            }
+            assert_eq!(raw.len(), 4);
+            assert_eq!(raw.weight(), RAW_CACHE_MAX_BYTES);
+            // Entries > 64 MiB are not stored.
+            raw.insert(
+                ("s".into(), "huge".into()),
+                Arc::new(RawThumbCacheEntry {
+                    jpeg_bytes: Arc::from(vec![0u8; RAW_CACHE_MAX_BYTES + 1]),
+                    width: None,
+                    height: None,
+                    source_format: "CR2",
+                }),
+            );
+            assert!(raw.get(&("s".into(), "huge".into())).is_none());
+            assert_eq!(raw.weight(), RAW_CACHE_MAX_BYTES);
+        }
+
+        // Transcoded cache: 32 MiB byte cap across up to 8 entries.
+        {
+            let mut tr = lock(&caches.transcoded);
+            for i in 0..5u32 {
+                tr.insert(
+                    ("s".into(), format!("t{i}")),
+                    Arc::new(("image/png", vec![0u8; 10 << 20], 100, 100)),
+                );
+            }
+            assert_eq!(tr.len(), 3);
+            assert!(tr.weight() <= TRANSCODE_CACHE_MAX_BYTES);
+            tr.insert(
+                ("s".into(), "huge".into()),
+                Arc::new((
+                    "image/png",
+                    vec![0u8; TRANSCODE_CACHE_MAX_BYTES + 1],
+                    100,
+                    100,
+                )),
+            );
+            assert!(tr.get(&("s".into(), "huge".into())).is_none());
+            assert!(tr.weight() <= TRANSCODE_CACHE_MAX_BYTES);
+        }
     }
 
     #[test]

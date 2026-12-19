@@ -159,8 +159,7 @@ impl ChunkSpec {
             for (unit, piece) in logical_buf.chunks(su).enumerate() {
                 let first = (unit % factor) * sub;
                 let row = unit / factor;
-                for i in first..(first + sub).min(n) {
-                    let (disk_idx, base) = self.stripes[i];
+                for &(disk_idx, base) in &self.stripes[first..(first + sub).min(n)] {
                     let off = base as usize + row * su;
                     disks[disk_idx][off..off + piece.len()].copy_from_slice(piece);
                 }

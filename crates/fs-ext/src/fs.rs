@@ -465,9 +465,12 @@ impl ExtFs {
             if first >= bm.block_count() {
                 break;
             }
+            if !gd.valid {
+                continue;
+            }
             if gd.flags & BG_BLOCK_UNINIT != 0 {
                 bm.set_range(first, bpg, false);
-            } else if gd.valid && gd.block_bitmap != 0 && gd.block_bitmap < self.sb.blocks_count {
+            } else if gd.block_bitmap != 0 && gd.block_bitmap < self.sb.blocks_count {
                 runs.push((gd.block_bitmap, 1, first));
             }
         }

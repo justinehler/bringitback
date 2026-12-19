@@ -65,16 +65,18 @@ pub fn read_superblocks(dev: &dyn BlockDevice) -> Vec<SuperCandidate> {
     out
 }
 
-/// Picks the superblock to mount: the primary when trustworthy, else the newest
-/// trustworthy mirror, else the first copy with sane geometry.
+/// Picks the superblock to mount: the highest-generation trustworthy copy
+/// (tie-breaking in favor of primary mirror 0), else the first copy with sane geometry.
 pub fn choose_superblock(cands: &[SuperCandidate]) -> Option<&SuperCandidate> {
-    if let Some(p) = cands.iter().find(|c| c.mirror == 0 && c.is_good()) {
-        return Some(p);
-    }
     cands
         .iter()
         .filter(|c| c.is_good())
-        .max_by_key(|c| c.sb.as_ref().map(|s| s.generation))
+        .max_by_key(|c| {
+            (
+                c.sb.as_ref().map(|s| s.generation).unwrap_or(0),
+                c.mirror == 0,
+            )
+        })
         .or_else(|| cands.iter().find(|c| c.valid))
 }
 
@@ -950,4 +952,38 @@ pub fn sorted_backups(sb: &Superblock) -> Vec<BackupRoot> {
     v.sort_by_key(|b| std::cmp::Reverse(b.tree_root_gen));
     v.dedup_by_key(|b| b.tree_root_gen);
     v
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn make_cand(mirror: usize, generation: u64, csum_ok: bool) -> SuperCandidate {
+        let mut buf = vec![0u8; SUPER_INFO_SIZE];
+        buf[0x40..0x48].copy_from_slice(b"_BHRfS_M");
+        buf[0x48..0x50].copy_from_slice(&generation.to_le_bytes());
+        let sb = Superblock::parse(&buf).expect("minimal valid superblock");
+        SuperCandidate {
+            mirror,
+            offset: SUPER_MIRRORS[mirror],
+            sb: Some(sb),
+            csum: if csum_ok { Verify::Ok } else { Verify::Bad },
+            valid: true,
+        }
+    }
+
+    #[test]
+    fn choose_superblock_prefers_highest_generation_then_primary_mirror() {
+        // Backup mirror with higher generation beats stale primary.
+        let cands = vec![make_cand(0, 100, true), make_cand(1, 101, true)];
+        let picked = choose_superblock(&cands).unwrap();
+        assert_eq!(picked.mirror, 1);
+        assert_eq!(picked.sb.as_ref().unwrap().generation, 101);
+
+        // Equal generation tie-breaks to primary mirror 0.
+        let tied = vec![make_cand(1, 105, true), make_cand(0, 105, true)];
+        let picked_tied = choose_superblock(&tied).unwrap();
+        assert_eq!(picked_tied.mirror, 0);
+    }
 }

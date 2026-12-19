@@ -20,6 +20,7 @@
 //! Images larger than [`MAX_PREVIEW_PIXELS`] are refused and decoder
 //! allocations are capped, so hostile or corrupted inputs fail cleanly.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 use image::codecs::png::PngEncoder;
@@ -564,9 +565,17 @@ fn parse_iref(p: &[u8]) -> Vec<([u8; 4], u32, u32)> {
     out
 }
 
-/// The bytes of an item, bounded to 64 MiB.
-fn item_bytes(file: &[u8], idat: Option<&[u8]>, loc: &Location) -> Option<Vec<u8>> {
-    let mut v = Vec::new();
+/// Cumulative byte cap across all HEIF candidate item loads for one file.
+const MAX_HEIF_ITEM_BYTES: usize = 64 << 20;
+
+/// The bytes of an item, bounded by the remaining cumulative `budget`.
+fn item_bytes(
+    file: &[u8],
+    idat: Option<&[u8]>,
+    loc: &Location,
+    budget: &mut usize,
+) -> Option<Vec<u8>> {
+    let mut total = 0usize;
     for &(off, len) in &loc.extents {
         let src = if loc.method == 1 { idat? } else { file };
         let off = usize::try_from(off).ok()?;
@@ -575,10 +584,26 @@ fn item_bytes(file: &[u8], idat: Option<&[u8]>, loc: &Location) -> Option<Vec<u8
         } else {
             usize::try_from(len).ok()?
         };
-        if v.len().checked_add(len)? > 64 << 20 {
+        let end = off.checked_add(len)?;
+        if end > src.len() {
             return None;
         }
-        v.extend_from_slice(src.get(off..off.checked_add(len)?)?);
+        total = total.checked_add(len)?;
+        if total > *budget {
+            return None;
+        }
+    }
+    *budget -= total;
+    let mut v = Vec::with_capacity(total);
+    for &(off, len) in &loc.extents {
+        let src = if loc.method == 1 { idat? } else { file };
+        let off = off as usize;
+        let len = if len == 0 {
+            src.len() - off
+        } else {
+            len as usize
+        };
+        v.extend_from_slice(&src[off..off + len]);
     }
     Some(v)
 }
@@ -674,10 +699,19 @@ fn heif_thumbnail(bytes: &[u8]) -> Option<DecodedPreview> {
         .and_then(|c| bmff::child(c, b"ispe"))
         .and_then(|s| Some((be32_at(s, 4)?, be32_at(s, 8)?)))
         .map_or((None, None), |(w, h)| (Some(w), Some(h)));
-    let load = |id: u32| {
-        locs.iter()
-            .find(|l| l.id == id)
-            .and_then(|l| item_bytes(bytes, idat, l))
+    type SeenLocKey<'a> = (bool, u8, &'a [(u64, u64)]);
+    let mut loc_map: HashMap<u32, &Location> = HashMap::with_capacity(locs.len());
+    for l in &locs {
+        loc_map.entry(l.id).or_insert(l);
+    }
+    let mut budget = MAX_HEIF_ITEM_BYTES;
+    let mut seen_locs: HashSet<SeenLocKey<'_>> = HashSet::new();
+    let mut load = |id: u32, is_exif: bool, budget: &mut usize| -> Option<Vec<u8>> {
+        let loc = *loc_map.get(&id)?;
+        if !seen_locs.insert((is_exif, loc.method, &loc.extents)) {
+            return None;
+        }
+        item_bytes(bytes, idat, loc, budget)
     };
 
     // JPEG-coded items, thumbnails of the primary item first.
@@ -693,9 +727,14 @@ fn heif_thumbnail(bytes: &[u8]) -> Option<DecodedPreview> {
     });
     let mut best: Option<(Vec<u8>, (u32, u32))> = None;
     for id in jpegs {
-        if let Some(j) = load(id)
+        if budget == 0 {
+            break;
+        }
+        if let Some(j) = load(id, false, &mut budget)
             && let Some(d) = jpeg_dims(&j)
-            && best.as_ref().is_none_or(|(_, b)| d.0 * d.1 > b.0 * b.1)
+            && best.as_ref().is_none_or(|(_, b)| {
+                u64::from(d.0) * u64::from(d.1) > u64::from(b.0) * u64::from(b.1)
+            })
         {
             best = Some((j, d));
         }
@@ -703,11 +742,16 @@ fn heif_thumbnail(bytes: &[u8]) -> Option<DecodedPreview> {
     // Otherwise the EXIF thumbnail.
     if best.is_none() {
         for item in items.iter().filter(|i| &i.typ == b"Exif") {
-            let Some(exif) = load(item.id) else {
+            if budget == 0 {
+                break;
+            }
+            let Some(exif) = load(item.id, true, &mut budget) else {
                 continue;
             };
-            let skip = be32_at(&exif, 0)? as usize;
-            let Some(tiff) = exif.get(4 + skip..) else {
+            let Some(tiff) = be32_at(&exif, 0)
+                .and_then(|s| 4usize.checked_add(s as usize))
+                .and_then(|o| exif.get(o..))
+            else {
                 continue;
             };
             if let Some(j) = exif_thumbnail(tiff)
@@ -914,13 +958,19 @@ mod tests {
             method: 0,
             extents: vec![(0, 16), (0, u64::MAX)],
         };
-        assert!(item_bytes(&file, None, &loc).is_none());
+        let mut budget = MAX_HEIF_ITEM_BYTES;
+        assert!(item_bytes(&file, None, &loc, &mut budget).is_none());
+        assert_eq!(budget, MAX_HEIF_ITEM_BYTES);
         let ok = Location {
             id: 1,
             method: 0,
             extents: vec![(0, 16), (16, 0)],
         };
-        assert_eq!(item_bytes(&file, None, &ok).map(|v| v.len()), Some(32));
+        assert_eq!(
+            item_bytes(&file, None, &ok, &mut budget).map(|v| v.len()),
+            Some(32)
+        );
+        assert_eq!(budget, MAX_HEIF_ITEM_BYTES - 32);
     }
 
     #[test]
@@ -1131,5 +1181,94 @@ mod tests {
         huge[14..18].copy_from_slice(&200_000u32.to_be_bytes());
         huge[18..22].copy_from_slice(&200_000u32.to_be_bytes());
         assert!(transcode_preview_to_png("psb", &huge, 64).is_none());
+    }
+
+    type CustomHeifItem = (u32, [u8; 4], Vec<(usize, usize)>);
+
+    /// Builds a HEIF with custom `iloc` extents per `jpeg` item pointing into `mdat`.
+    fn heif_with_custom_extents(mdat_payload_bytes: &[u8], items: &[CustomHeifItem]) -> Vec<u8> {
+        let ftyp = bx(b"ftyp", b"heic\0\0\0\0mif1heic");
+        let pitm = full(b"pitm", 0, &1u16.to_be_bytes());
+        let mut iinf_body = (items.len() as u16).to_be_bytes().to_vec();
+        for (id, typ, _) in items {
+            let mut infe = (*id as u16).to_be_bytes().to_vec();
+            infe.extend_from_slice(&0u16.to_be_bytes());
+            infe.extend_from_slice(typ);
+            infe.push(0);
+            iinf_body.extend(full(b"infe", 2 << 24, &infe));
+        }
+        let iinf = full(b"iinf", 0, &iinf_body);
+        let ispe = full(b"ispe", 0, &[0, 0, 0x01, 0x00, 0, 0, 0x01, 0x00]);
+        let iprp = bx(b"iprp", &bx(b"ipco", &ispe));
+        let iloc_entries_len: usize = items
+            .iter()
+            .map(|(_, _, exts)| 2 + 2 + 2 + 2 + exts.len() * 8)
+            .sum();
+        let iloc_len = 8 + 4 + 2 + 2 + iloc_entries_len;
+        let meta_fixed =
+            4 + bx(b"hdlr", &[0; 21]).len() + pitm.len() + iinf.len() + iprp.len() + iloc_len;
+        let mdat_off = ftyp.len() + 8 + meta_fixed + 8;
+        let mut iloc = vec![0x44, 0x00];
+        iloc.extend_from_slice(&(items.len() as u16).to_be_bytes());
+        for (id, _, exts) in items {
+            iloc.extend_from_slice(&(*id as u16).to_be_bytes());
+            iloc.extend_from_slice(&0u16.to_be_bytes()); // method = file
+            iloc.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index
+            iloc.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            for &(rel_off, len) in exts {
+                iloc.extend_from_slice(&((mdat_off + rel_off) as u32).to_be_bytes());
+                iloc.extend_from_slice(&(len as u32).to_be_bytes());
+            }
+        }
+        let iloc = full(b"iloc", 1 << 24, &iloc);
+        assert_eq!(iloc.len(), iloc_len);
+        let mut meta = vec![0; 4];
+        meta.extend(bx(b"hdlr", &[0; 21]));
+        meta.extend(pitm);
+        meta.extend(iinf);
+        meta.extend(iprp);
+        meta.extend(iloc);
+        let mut v = ftyp;
+        v.extend(bx(b"meta", &meta));
+        assert_eq!(v.len() + 8, mdat_off);
+        v.extend(bx(b"mdat", mdat_payload_bytes));
+        v
+    }
+
+    #[test]
+    fn heif_duplicate_and_overlapping_large_iloc_items_stay_bounded() {
+        let thumb = tiny_jpeg(160, 120);
+        let junk_len = 256 * 1024;
+        let mut mdat = vec![0x5Au8; junk_len + 1024];
+        let thumb_off = mdat.len();
+        mdat.extend_from_slice(&thumb);
+
+        // 1000 jpeg items pointing to the exact same 256 KiB extent (256 MiB if not
+        // deduplicated), followed by a real thumbnail: deduplication skips repeats so
+        // the real thumbnail still loads well within the 64 MiB budget.
+        let mut dup_items: Vec<CustomHeifItem> = vec![(1, *b"hvc1", vec![(0, 16)])];
+        for id in 2..=1001 {
+            dup_items.push((id, *b"jpeg", vec![(0, junk_len)]));
+        }
+        dup_items.push((1002, *b"jpeg", vec![(thumb_off, thumb.len())]));
+        let dup_file = heif_with_custom_extents(&mdat, &dup_items);
+        let t = std::time::Instant::now();
+        let p = transcode_preview_to_png("heic", &dup_file, 512).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(p.bytes, thumb);
+        assert_eq!((p.width, p.height), (160, 120));
+
+        // 400 distinct overlapping 256 KiB items (~100 MiB total > 64 MiB budget),
+        // followed by a valid thumbnail after the budget is exhausted: must stop
+        // within the cumulative 64 MiB budget instead of copying unbounded bytes.
+        let mut overlap_items: Vec<CustomHeifItem> = vec![(1, *b"hvc1", vec![(0, 16)])];
+        for i in 0..400u32 {
+            overlap_items.push((2 + i, *b"jpeg", vec![(i as usize, junk_len)]));
+        }
+        overlap_items.push((500, *b"jpeg", vec![(thumb_off, thumb.len())]));
+        let overlap_file = heif_with_custom_extents(&mdat, &overlap_items);
+        let t = std::time::Instant::now();
+        assert!(transcode_preview_to_png("heic", &overlap_file, 512).is_none());
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 }

@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "preview",
+  "description": "Minimal permissions for BringItBack pop-out preview windows (no save dialog).",
+  "windows": ["preview-*"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-open"
+  ]
+}

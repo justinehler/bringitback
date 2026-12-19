@@ -2492,14 +2492,19 @@ pub struct PhysExtVal {
     pub refcnt: i32,
 }
 
+/// Mask for the 60-bit block count in `j_phys_ext_val_t::len_and_kind`.
+pub const PEXT_LEN_MASK: u64 = 0x0fff_ffff_ffff_ffff;
+/// Bit shift of the 4-bit extent kind in `j_phys_ext_val_t::len_and_kind`.
+pub const PEXT_KIND_SHIFT: u32 = 60;
+
 impl PhysExtVal {
     /// Parses a physical extent value.
     pub fn parse(b: &[u8]) -> Result<Self> {
         const C: &str = "j_phys_ext_val_t";
         let lk = u64_at(b, 0, C)?;
         Ok(Self {
-            len: lk & J_FILE_EXTENT_LEN_MASK,
-            kind: ((lk & J_FILE_EXTENT_FLAG_MASK) >> J_FILE_EXTENT_FLAG_SHIFT) as u8,
+            len: lk & PEXT_LEN_MASK,
+            kind: (lk >> PEXT_KIND_SHIFT) as u8,
             owning_obj_id: u64_at(b, 8, C)?,
             refcnt: i32_at(b, 16, C)?,
         })
@@ -2706,5 +2711,20 @@ mod tests {
                 let _ = FsRecord::parse(&k, b, Some(false));
             }
         }
+    }
+
+    #[test]
+    fn phys_ext_val_uses_60_4_len_and_kind_split() {
+        let mut b = [0u8; 20];
+        let len = (1u64 << 56) | 4;
+        let lk = (1u64 << PEXT_KIND_SHIFT) | len;
+        b[0..8].copy_from_slice(&lk.to_le_bytes());
+        b[8..16].copy_from_slice(&42u64.to_le_bytes());
+        b[16..20].copy_from_slice(&1i32.to_le_bytes());
+        let p = PhysExtVal::parse(&b).unwrap();
+        assert_eq!(p.kind, 1);
+        assert_eq!(p.len, len);
+        assert_eq!(p.owning_obj_id, 42);
+        assert_eq!(p.refcnt, 1);
     }
 }

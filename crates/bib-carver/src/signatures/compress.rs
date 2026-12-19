@@ -27,6 +27,14 @@ const GZIP: Format = Format::new(FileCategory::Archive, "gz", "application/gzip"
 const ALS: Format = Format::new(FileCategory::Audio, "als", "application/x-ableton-live-set");
 /// Decompressed bytes kept from the first member for content classification.
 const PEEK_LEN: usize = 512;
+/// Maximum concatenated gzip members followed in one candidate.
+const MAX_GZIP_MEMBERS: u64 = 4096;
+/// Decompressed bytes allowed before the expansion-ratio bomb guard activates.
+const GZIP_BOMB_THRESHOLD: u64 = 64 << 20;
+/// Maximum decompressed:compressed ratio allowed past [`GZIP_BOMB_THRESHOLD`].
+const GZIP_MAX_RATIO: u64 = 128;
+/// Hard ceiling on total decompressed bytes across all members in one candidate.
+const GZIP_MAX_DECOMPRESSED: u64 = 4 << 30;
 const ZSTD: Format = Format::new(FileCategory::Archive, "zst", "application/zstd");
 const XZ: Format = Format::new(FileCategory::Archive, "xz", "application/x-xz");
 const BZIP2: Format = Format::new(FileCategory::Archive, "bz2", "application/x-bzip2");
@@ -64,14 +72,17 @@ fn gzip_header(src: &mut Src<'_>, pos: u64) -> Option<u64> {
 
 /// Inflates the raw deflate stream at `pos`; returns `(compressed length,
 /// crc32 of the output, output length)`, or `Err(reached)` with how far the
-/// input was consumed when the stream is corrupt or truncated.
+/// input was consumed when the stream is corrupt, truncated, or trips the
+/// decompression-bomb guard.
 fn inflate_member(
     src: &mut Src<'_>,
     pos: u64,
+    state: &mut InflateState,
+    out: &mut [u8],
+    prior_in: u64,
+    prior_out: u64,
     mut peek: Option<&mut Vec<u8>>,
 ) -> Result<(u64, u32, u64), u64> {
-    let mut state = InflateState::new_boxed(DataFormat::Raw);
-    let mut out = vec![0u8; 64 * 1024];
     let mut crc = !0u32;
     let mut total = 0u64;
     let mut consumed = 0u64;
@@ -83,7 +94,7 @@ fn inflate_member(
         let input = src.view(pos + consumed, WINDOW_SIZE);
         let eof = input.is_empty();
         let flush = if eof { MZFlush::Finish } else { MZFlush::None };
-        let r = inflate(&mut state, input, &mut out, flush);
+        let r = inflate(state, input, out, flush);
         consumed += r.bytes_consumed as u64;
         if r.bytes_consumed == 0 && r.bytes_written == 0 {
             stalls += 1;
@@ -96,6 +107,13 @@ fn inflate_member(
             p.extend_from_slice(&out[..take]);
         }
         total += r.bytes_written as u64;
+        let cum_in = prior_in.saturating_add(consumed);
+        let cum_out = prior_out.saturating_add(total);
+        if cum_out > GZIP_MAX_DECOMPRESSED
+            || (cum_out > GZIP_BOMB_THRESHOLD && cum_out > cum_in.saturating_mul(GZIP_MAX_RATIO))
+        {
+            return Err(consumed);
+        }
         match r.status {
             Ok(MZStatus::StreamEnd) => return Ok((consumed, !crc, total)),
             Ok(_) | Err(MZError::Buf) if !(eof && r.bytes_written == 0) => {}
@@ -127,12 +145,33 @@ impl Detector for Gzip {
         }
         let limit = src.limit();
         let mut pos = 0u64;
-        let mut members = 0;
+        let mut members = 0u64;
+        let mut total_in = 0u64;
+        let mut total_out = 0u64;
         let mut peek = Vec::new();
+        let mut state = InflateState::new_boxed(DataFormat::Raw);
+        let mut out = vec![0u8; 64 * 1024];
         while let Some(hlen) = gzip_header(src, pos) {
+            if src.cancelled() {
+                return None;
+            }
+            if members >= MAX_GZIP_MEMBERS {
+                return gzip_format(&peek).partial(pos);
+            }
+            if members > 0 {
+                state.reset(DataFormat::Raw);
+            }
             let data = pos + hlen;
             let peek_buf = (members == 0).then_some(&mut peek);
-            match inflate_member(src, data, peek_buf) {
+            match inflate_member(
+                src,
+                data,
+                &mut state,
+                &mut out,
+                total_in.saturating_add(hlen),
+                total_out,
+                peek_buf,
+            ) {
                 Ok((clen, crc, isize)) => {
                     let trailer = data + clen;
                     let Some(t) = src.array::<8>(trailer) else {
@@ -146,9 +185,14 @@ impl Detector for Gzip {
                         };
                     }
                     pos = trailer + 8;
+                    total_in = total_in.saturating_add(hlen + clen + 8);
+                    total_out = total_out.saturating_add(isize);
                     members += 1;
                 }
                 Err(reached) => {
+                    if src.cancelled() {
+                        return None;
+                    }
                     // A stream that breaks almost immediately is not gzip.
                     if members == 0 && reached < 64 && data + reached < limit {
                         return None;
@@ -527,11 +571,12 @@ fn next_magic(src: &mut Src<'_>, from: u64) -> Option<(u64, bool)> {
             return Some((b, eos));
         }
         let wlen = window.len();
-        if wlen < want || byte + wlen as u64 >= limit {
+        if byte + wlen as u64 >= limit {
             return None;
         }
-        byte += (wlen - 8) as u64;
+        byte += (wlen - 7) as u64;
     }
+    src.return_budget(limit.saturating_sub(byte));
     None
 }
 
@@ -659,5 +704,248 @@ mod tests {
 
         let plain = gzip_member(b"<?xml version=\"1.0\"?><root>not a live set</root>");
         assert_eq!(detect(&plain).unwrap().extension, "gz");
+    }
+
+    struct BitWriter {
+        out: Vec<u8>,
+        acc: u64,
+        n: u32,
+    }
+
+    impl BitWriter {
+        fn put_be(&mut self, value: u64, bits: u32) {
+            for i in (0..bits).rev() {
+                self.acc = (self.acc << 1) | ((value >> i) & 1);
+                self.n += 1;
+                if self.n == 8 {
+                    self.out.push(self.acc as u8);
+                    self.acc = 0;
+                    self.n = 0;
+                }
+            }
+        }
+
+        fn finish_be(mut self) -> Vec<u8> {
+            if self.n > 0 {
+                self.out.push((self.acc << (8 - self.n)) as u8);
+            }
+            self.out
+        }
+    }
+
+    /// Builds a valid multi-block bzip2 stream with odd bit lengths whose blocks
+    /// span > 180 KiB (crossing 64 KiB / 128 KiB cache and scan-chunk boundaries).
+    fn large_multiblock_bzip2() -> Vec<u8> {
+        let mut w = BitWriter {
+            out: b"BZh9".to_vec(),
+            acc: 0,
+            n: 0,
+        };
+        let mut combined = 0u32;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for block_bits in [600_000u32 + 3, 550_000 + 5, 350_000 + 1] {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let crc = state as u32;
+            combined = combined.rotate_left(1) ^ crc;
+            w.put_be(BLOCK_MAGIC, 48);
+            w.put_be(u64::from(crc), 32);
+            let mut left = block_bits;
+            while left > 0 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let n = left.min(32);
+                w.put_be(state & ((1u64 << n) - 1), n);
+                left -= n;
+            }
+        }
+        w.put_be(EOS_MAGIC, 48);
+        w.put_be(u64::from(combined), 32);
+        w.finish_be()
+    }
+
+    #[test]
+    fn bzip2_validates_across_cache_and_chunk_boundaries() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use crate::config::CarveConfig;
+        use crate::engine::Carver;
+        use crate::source::{SrcEnv, Window};
+
+        let bz2 = large_multiblock_bzip2();
+        assert!(bz2.len() > 160 * 1024);
+
+        // 1. Direct Src test with a 128 KiB cache window: Src::view returns a
+        // short cached slice (< want) at the cache boundary.
+        let mut disk = bz2.clone();
+        disk.extend_from_slice(&vec![0xAAu8; 64 * 1024]);
+        let head = disk[..64].to_vec();
+        let d = with_src(&disk, 0, u64::MAX, 128 * 1024, |src| {
+            Bzip2.detect(&head, src)
+        })
+        .expect("bzip2 should detect across cache boundary");
+        assert!(d.size_validated, "must validate exact size, not partial");
+        assert_eq!(d.size, bz2.len() as u64);
+        assert_eq!(d.extension, "bz2");
+
+        // 2. Full Carver test with a 128 KiB scan chunk so the bzip2 stream
+        // straddles chunk boundaries.
+        let offset = 16 * 1024usize;
+        let mut img = vec![0x55u8; offset];
+        img.extend_from_slice(&bz2);
+        img.extend_from_slice(&vec![0x77u8; 64 * 1024]);
+        let cfg = CarveConfig {
+            read_chunk_size: 128 * 1024,
+            ..CarveConfig::default()
+        };
+        let hits = Carver::new().carve(&img, &cfg).expect("carve succeeds");
+        let hit = hits
+            .iter()
+            .find(|h| h.kind == SignatureKind::Bzip2)
+            .expect("carver should find bzip2 hit");
+        assert_eq!(hit.offset, offset as u64);
+        assert_eq!(hit.size, bz2.len() as u64);
+        assert!(hit.size_validated);
+
+        // 3. Unspent search budget is returned when next_magic exits early on
+        // cancellation.
+        let stop = AtomicBool::new(true);
+        let budget = AtomicU64::new(1 << 20);
+        let env = SrcEnv {
+            reader: &disk,
+            dev_len: disk.len() as u64,
+            stop: &stop,
+            block_size: 4096,
+            search_budget: &budget,
+            io_gate: None,
+        };
+        let mut win = Window::new();
+        let mut src = Src::new(&env, 0, u64::MAX, &disk[..128 * 1024], 0, &mut win);
+        assert!(next_magic(&mut src, 32).is_none());
+        assert_eq!(budget.load(Ordering::Relaxed), 1 << 20);
+    }
+
+    /// Emits a valid raw deflate stream (fixed Huffman) decoding to `1 + 258 * reps`
+    /// zero bytes in ~13 bits per 258 zeros (~160:1 ratio, built in milliseconds).
+    fn fixed_huffman_zero_deflate(reps: usize) -> Vec<u8> {
+        struct LsbBits {
+            out: Vec<u8>,
+            acc: u64,
+            n: u32,
+        }
+        impl LsbBits {
+            fn put(&mut self, val: u64, bits: u32) {
+                self.acc |= val << self.n;
+                self.n += bits;
+                while self.n >= 8 {
+                    self.out.push(self.acc as u8);
+                    self.acc >>= 8;
+                    self.n -= 8;
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.n > 0 {
+                    self.out.push(self.acc as u8);
+                }
+                self.out
+            }
+        }
+        let mut b = LsbBits {
+            out: Vec::with_capacity(reps * 2 + 8),
+            acc: 0,
+            n: 0,
+        };
+        // BFINAL=1, BTYPE=01 (fixed Huffman).
+        b.put(0b011, 3);
+        // Literal 0x00: 8-bit fixed Huffman code 00110000 (MSB-first) -> 0x0C LSB-first.
+        b.put(0x0C, 8);
+        // Repeat length 258 (code 285 = 11000101 MSB-first -> 0xA3 LSB-first) + dist 1 (00000).
+        for _ in 0..reps {
+            b.put(0xA3, 8);
+            b.put(0, 5);
+        }
+        // End-of-block symbol 256: 7 bits of 0.
+        b.put(0, 7);
+        b.finish()
+    }
+
+    #[test]
+    fn gzip_bomb_and_member_cap_stay_bounded() {
+        // Sanity check the fixed-Huffman generator on a small stream first.
+        let tiny = fixed_huffman_zero_deflate(4);
+        let decoded = miniz_oxide::inflate::decompress_to_vec(&tiny).unwrap();
+        assert_eq!(decoded.len(), 1 + 4 * 258);
+        assert!(decoded.iter().all(|&b| b == 0));
+
+        // 1. Single-member ~128 MiB gzip bomb (~640 KiB compressed): must abort
+        // once past GZIP_BOMB_THRESHOLD (64 MiB) instead of inflating all 128 MiB.
+        let reps = (128usize << 20) / 258;
+        let deflated = fixed_huffman_zero_deflate(reps);
+        let mut bomb = vec![0x1F, 0x8B, 0x08, 0, 0, 0, 0, 0, 0, 3];
+        bomb.extend_from_slice(&deflated);
+        bomb.extend_from_slice(&0u32.to_le_bytes());
+        bomb.extend_from_slice(&((1 + reps * 258) as u32).to_le_bytes());
+        let t = std::time::Instant::now();
+        let d = detect(&bomb);
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        if let Some(hit) = d {
+            assert!(!hit.size_validated, "bomb must not validate full size");
+            assert!(hit.size < bomb.len() as u64, "must stop before bomb end");
+        }
+
+        // 1b. Multi-member cumulative bomb: 5 valid ~20 MiB zero members (each
+        // individually under 64 MiB, totaling ~100 MiB) must still trip the
+        // cumulative ratio guard during the 4th member.
+        let reps20 = (20usize << 20) / 258;
+        let len20 = 1 + reps20 * 258;
+        let mut crc20 = !0u32;
+        let zero_chunk = [0u8; 64 * 1024];
+        let mut rem = len20;
+        while rem > 0 {
+            let take = rem.min(zero_chunk.len());
+            crc20 = crc32_update(crc20, &zero_chunk[..take]);
+            rem -= take;
+        }
+        let mut member20 = vec![0x1F, 0x8B, 0x08, 0, 0, 0, 0, 0, 0, 3];
+        member20.extend_from_slice(&fixed_huffman_zero_deflate(reps20));
+        member20.extend_from_slice(&(!crc20).to_le_bytes());
+        member20.extend_from_slice(&(len20 as u32).to_le_bytes());
+        let mut multi_bomb = Vec::with_capacity(member20.len() * 5);
+        for _ in 0..5 {
+            multi_bomb.extend_from_slice(&member20);
+        }
+        let d = detect(&multi_bomb).expect("multi-member bomb returns partial");
+        assert!(!d.size_validated, "cumulative bomb must not validate");
+        assert!(
+            d.size < multi_bomb.len() as u64,
+            "cumulative bomb must abort before all 5 members"
+        );
+
+        // 2. Concatenated empty members beyond MAX_GZIP_MEMBERS stop at the cap.
+        let empty_member = gzip_member(b"");
+        let count = (MAX_GZIP_MEMBERS + 10) as usize;
+        let mut many = Vec::with_capacity(empty_member.len() * count);
+        for _ in 0..count {
+            many.extend_from_slice(&empty_member);
+        }
+        let d = detect(&many).expect("should return partial at member cap");
+        assert!(!d.size_validated);
+        assert_eq!(d.size, MAX_GZIP_MEMBERS * empty_member.len() as u64);
+
+        // 3. Normal multi-member gzip still validates cleanly with exact size.
+        let mut multi = Vec::new();
+        for i in 0..5 {
+            multi.extend_from_slice(&gzip_member(
+                format!("member payload number {i} with normal text").as_bytes(),
+            ));
+        }
+        let exact_len = multi.len() as u64;
+        multi.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03]);
+        let d = detect(&multi).expect("valid multi-member gzip");
+        assert!(d.size_validated);
+        assert_eq!(d.size, exact_len);
+        assert_eq!(d.extension, "gz");
     }
 }

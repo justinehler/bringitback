@@ -49,9 +49,11 @@ pub(super) struct JobRecord {
     pub last: serde_json::Value,
 }
 
-/// A job that is still running: its cancel flag and the source it reads (so removing a
-/// virtual device or re-locking a container can stop the jobs reading it).
+/// A job that is still running: its kind, cancel flag and the source it reads (so
+/// removing a virtual device or re-locking a container can stop the jobs reading it,
+/// and the native updater can refuse to restart mid-write).
 pub(super) struct RunningJob {
+    pub kind: JobKind,
     pub stop: Arc<AtomicBool>,
     pub source: Option<PathBuf>,
 }
@@ -359,6 +361,7 @@ impl Backend {
         lock(&self.inner.jobs).insert(
             job.clone(),
             RunningJob {
+                kind,
                 stop: Arc::clone(&stop),
                 source,
             },
@@ -1056,7 +1059,7 @@ impl Backend {
                 &dest,
                 &format!("{clip_id}-{:x}", clip.offset()),
                 clip.extension(),
-            )
+            )?
         } else {
             if dest.exists() {
                 return Err(BridgeError::InvalidInput(format!(
@@ -1106,7 +1109,24 @@ impl Backend {
                 return Err(BridgeError::Io(e));
             }
         };
-        std::fs::rename(&part, &file)?;
+        // Publish `&part` to `&file` without overwriting an existing file (on Unix
+        // `rename` would silently clobber a concurrent occupant; `hard_link` + unlink is
+        // atomic and fails with AlreadyExists, falling back on filesystems without links).
+        if let Err(link_err) = std::fs::hard_link(&part, &file) {
+            if link_err.kind() == std::io::ErrorKind::AlreadyExists || file.exists() {
+                let _ = std::fs::remove_file(&part);
+                return Err(BridgeError::InvalidInput(format!(
+                    "“{}” already exists; choose another name.",
+                    super::display_name(&file)
+                )));
+            }
+            if let Err(e) = std::fs::rename(&part, &file) {
+                let _ = std::fs::remove_file(&part);
+                return Err(BridgeError::Io(e));
+            }
+        } else {
+            let _ = std::fs::remove_file(&part);
+        }
         Ok(ExportedClipInfo {
             clip_id: clip_id.to_string(),
             path: file.to_string_lossy().into_owned(),
@@ -1405,16 +1425,33 @@ impl Backend {
     }
 }
 
-/// `dir/<stem>.<ext>`, or `dir/<stem> (n).<ext>` when taken.
-fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+/// `dir/<stem>.<ext>`, or `dir/<stem> (n).<ext>` when taken. Fails instead of
+/// overwriting an existing file if every candidate slot up to `max_attempts` is taken.
+fn unique_name_with_limit(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    max_attempts: u32,
+) -> BridgeResult<PathBuf> {
     let first = dir.join(format!("{stem}.{ext}"));
     if !first.exists() {
-        return first;
+        return Ok(first);
     }
-    (2..10_000)
+    (2..max_attempts)
         .map(|n| dir.join(format!("{stem} ({n}).{ext}")))
         .find(|p| !p.exists())
-        .unwrap_or(first)
+        .ok_or_else(|| {
+            BridgeError::InvalidInput(format!(
+                "Too many files named “{stem}.{ext}” already exist in “{}”; choose another \
+                 folder or filename.",
+                super::display_name(dir)
+            ))
+        })
+}
+
+/// `dir/<stem>.<ext>`, or `dir/<stem> (n).<ext>` when taken.
+fn unique_name(dir: &Path, stem: &str, ext: &str) -> BridgeResult<PathBuf> {
+    unique_name_with_limit(dir, stem, ext, 10_000)
 }
 
 pub(super) fn empty_video_results() -> VideoResults {
@@ -1423,4 +1460,30 @@ pub(super) fn empty_video_results() -> VideoResults {
 
 pub(super) fn empty_job_log() -> Mutex<Vec<JobRecord>> {
     Mutex::new(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_name_picks_free_slot_and_errors_when_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = unique_name_with_limit(dir.path(), "clip", "mp4", 4).unwrap();
+        assert_eq!(first, dir.path().join("clip.mp4"));
+        std::fs::write(&first, b"1").unwrap();
+
+        let second = unique_name_with_limit(dir.path(), "clip", "mp4", 4).unwrap();
+        assert_eq!(second, dir.path().join("clip (2).mp4"));
+        std::fs::write(&second, b"2").unwrap();
+
+        let third = unique_name_with_limit(dir.path(), "clip", "mp4", 4).unwrap();
+        assert_eq!(third, dir.path().join("clip (3).mp4"));
+        std::fs::write(&third, b"3").unwrap();
+
+        // Exhausted: must return InvalidInput instead of falling back to `clip.mp4`.
+        let err = unique_name_with_limit(dir.path(), "clip", "mp4", 4).unwrap_err();
+        assert!(matches!(err, BridgeError::InvalidInput(_)), "{err:?}");
+        assert_eq!(std::fs::read(&first).unwrap(), b"1");
+    }
 }

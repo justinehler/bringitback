@@ -6,15 +6,25 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { loadBridge } from "../api/bridge";
-import type { DuplicateGroupInfo, FileCategory, FsEntry, RecoveryHealth, ScanSession, SourceTier, ViewportRequest } from "../api/types";
+import type { DuplicateGroupInfo, FileCategory, FsEntry, PerceptualDuplicateGroup, RecoveryHealth, ScanEvent, ScanSession, SourceTier, ViewportRequest } from "../api/types";
 import { groupsOf, idsOf, pageOf, timelineOf, ViewportIndex, viewportRows } from "../api/mock/viewport";
-import { computeListing, duplicateIndexOf, entryExt } from "./derived";
-import { DEFAULT_FILTERS, useApp, type EntryMeta, type Filters, type SmartView, type SortKey, type ViewCounts } from "./store";
+import {
+  computeListing,
+  computeRangedTimeline,
+  duplicateIndexOf,
+  entryExt,
+  folderCheckState,
+  listingSelectAllState,
+  matchingDescendantFiles,
+} from "./derived";
+import { DEFAULT_FILTERS, pagedRequestOf, useApp, type EntryMeta, type Filters, type SmartView, type SortKey, type ViewCounts } from "./store";
 import {
   listingFiles,
+  loadFilteredFolderTotals,
   rangeFiles,
   requestKey,
   subtreeRequest,
+  VIEWPORT_PAGING_THRESHOLD,
   viewportRequestFor,
   ViewportPager,
   wantsPaging,
@@ -550,5 +560,432 @@ describe("paged selections in the store", () => {
       assert.deepEqual(new Set(s.selection), new Set([rows[0]!.id, ...rows.slice(5, 13).map((e) => e.id)]));
       assert.equal(s.selectAll, null);
     });
+  });
+
+  it("clearSelection and toggleSelect clear stale selectAll references", async () => {
+    await withPagedSession([], async () => {
+      const req = viewportRequestFor({ ...baseInput, filters: { ...DEFAULT_FILTERS, deletedOnly: true } })!;
+      await useApp.getState().selectListing(req, true);
+      assert.notEqual(useApp.getState().selectAll, null);
+
+      useApp.getState().clearSelection();
+      assert.equal(useApp.getState().selection.size, 0);
+      assert.equal(useApp.getState().selectAll, null);
+
+      await useApp.getState().selectListing(req, true);
+      const firstId = [...useApp.getState().selection][0]!;
+      assert.notEqual(useApp.getState().selectAll, null);
+
+      useApp.getState().toggleSelect([firstId], false);
+      assert.equal(useApp.getState().selectAll, null);
+      assert.equal(useApp.getState().selection.has(firstId), false);
+    });
+  });
+});
+
+/* ------------------- Lane 3 frontend regression tests -------------------- */
+
+describe("fresh scan completion & checkpoint switch activate paged mode", () => {
+  const entries = fixture();
+  const makeSession = (patch: Partial<ScanSession>): ScanSession => ({
+    id: "scan-large-1",
+    deviceId: "dev-1",
+    partitionId: "p-1",
+    sourceLabel: "Big Volume",
+    fs: "apfs",
+    mode: "deep",
+    state: "running",
+    phase: { key: "metadata", label: "Scanning" },
+    bytesScanned: 0,
+    bytesTotal: 1000,
+    throughput: 0,
+    etaSeconds: null,
+    startedAt: "2026-01-01T00:00:00.000Z",
+    finishedAt: null,
+    counts: { found: 10, deleted: 3, carved: 0, checkpoints: 0, folders: 9 },
+    checkpoints: [],
+    activeCheckpoint: null,
+    carved: { photo: 0, video: 0, document: 0, archive: 0, audio: 0, other: 0, bytes: 0 },
+    savedPath: null,
+    map: { buckets: 1, hits: [0], damaged: [0] },
+    ...patch,
+  });
+
+  it("transitions a fresh running scan above VIEWPORT_PAGING_THRESHOLD into paged mode on completion", async () => {
+    const b = mockBridge;
+    const { api } = fakeApi(entries);
+    const saved = {
+      onScanEvent: b.onScanEvent,
+      getEntriesPage: b.getEntriesPage,
+      getRecoveredIds: b.getRecoveredIds,
+      queryViewport: b.queryViewport,
+      queryViewportIds: b.queryViewportIds,
+      queryViewportGroups: b.queryViewportGroups,
+      closeSession: b.closeSession,
+    };
+    const prevMode = useApp.getState().mode;
+    let emit: ((ev: ScanEvent) => void) | null = null;
+    const inflightPull = { resolve: null as (() => void) | null };
+    let pullCalls = 0;
+
+    Object.assign(b, {
+      onScanEvent: async (_sid: string, cb: (ev: ScanEvent) => void) => {
+        emit = cb;
+        return () => {
+          emit = null;
+        };
+      },
+      getEntriesPage: async () => {
+        pullCalls++;
+        if (pullCalls === 1) {
+          return { entries: entries.slice(0, 15), nextCursor: 15, hasMore: false };
+        }
+        // Simulate an in-flight pull that resolves only after completion switches to paged mode.
+        await new Promise<void>((r) => {
+          inflightPull.resolve = r;
+        });
+        return { entries: entries.slice(15, 30), nextCursor: 30, hasMore: false };
+      },
+      getRecoveredIds: async () => [],
+      queryViewport: api.queryViewport,
+      queryViewportIds: api.queryViewportIds,
+      queryViewportGroups: api.queryViewportGroups,
+      closeSession: async () => {},
+    });
+
+    try {
+      useApp.setState({ mode: "tauri" });
+      const running = makeSession({ state: "running", counts: { found: 6, deleted: 2, carved: 0, checkpoints: 0, folders: 9 } });
+      await useApp.getState().openSession(running);
+      assert.equal(useApp.getState().paged, false);
+      // Wait for initial pullEntries slice to populate entries.
+      await new Promise((r) => setTimeout(r, 15));
+      const pickedFile = entries.slice(0, 15).find((e) => e.kind === "file")!;
+      assert.ok(useApp.getState().entries.has(pickedFile.id));
+      useApp.getState().toggleSelect([pickedFile.id], true);
+      useApp.getState().focus(pickedFile.id);
+
+      // Start a second in-flight pull during the running scan.
+      emit!({
+        type: "progress",
+        session: makeSession({ state: "running", counts: { found: 20, deleted: 5, carved: 0, checkpoints: 0, folders: 9 } }),
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(pullCalls, 2);
+
+      // Finish the scan above VIEWPORT_PAGING_THRESHOLD.
+      const finished = makeSession({
+        state: "done",
+        finishedAt: "2026-01-01T00:05:00.000Z",
+        counts: { found: VIEWPORT_PAGING_THRESHOLD + 500, deleted: 500, carved: 0, checkpoints: 0, folders: 9 },
+      });
+      emit!({ type: "progress", session: finished });
+
+      // Immediately switched to paged mode and preserved selected fileMeta + focusedEntry.
+      assert.equal(useApp.getState().paged, true);
+      assert.equal(useApp.getState().fileMeta.get(pickedFile.id)?.name, pickedFile.name);
+      assert.equal(useApp.getState().focusedEntry?.id, pickedFile.id);
+
+      // Let the cancelled in-flight pull resolve; it must not repopulate file entries.
+      inflightPull.resolve?.();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const st = useApp.getState();
+      assert.equal(st.paged, true);
+      assert.equal(st.entries.has(pickedFile.id), false, "paged mode keeps files out of in-memory entries");
+      assert.ok(st.entries.size > 0, "folder tree loaded from database");
+      for (const e of st.entries.values()) assert.equal(e.kind, "folder");
+      assert.equal(st.fileMeta.get(pickedFile.id)?.name, pickedFile.name);
+      assert.ok(st.pagedSeq > 0);
+    } finally {
+      Object.assign(b, saved);
+      await useApp.getState().closeSession();
+      useApp.setState({ mode: prevMode });
+    }
+  });
+
+  it("activates paged mode when switching to a large completed checkpoint", async () => {
+    const b = mockBridge;
+    const { api } = fakeApi(entries);
+    const saved = {
+      onScanEvent: b.onScanEvent,
+      getEntriesPage: b.getEntriesPage,
+      getRecoveredIds: b.getRecoveredIds,
+      setCheckpoint: b.setCheckpoint,
+      queryViewport: b.queryViewport,
+      queryViewportIds: b.queryViewportIds,
+      queryViewportGroups: b.queryViewportGroups,
+      closeSession: b.closeSession,
+    };
+    const prevMode = useApp.getState().mode;
+    const largeCp = {
+      xid: 42,
+      timestamp: "2025-12-01T00:00:00.000Z",
+      kind: "checkpoint" as const,
+      fileCount: VIEWPORT_PAGING_THRESHOLD + 1000,
+      recoverableCount: 200,
+      valid: true,
+    };
+
+    Object.assign(b, {
+      onScanEvent: async () => () => {},
+      getEntriesPage: async () => ({ entries: entries.slice(0, 12), nextCursor: 12, hasMore: false }),
+      getRecoveredIds: async () => [],
+      setCheckpoint: async () =>
+        makeSession({
+          state: "done",
+          activeCheckpoint: 42,
+          checkpoints: [largeCp],
+          counts: { found: 100, deleted: 10, carved: 0, checkpoints: 1, folders: 9 },
+        }),
+      queryViewport: api.queryViewport,
+      queryViewportIds: api.queryViewportIds,
+      queryViewportGroups: api.queryViewportGroups,
+      closeSession: async () => {},
+    });
+
+    try {
+      useApp.setState({ mode: "tauri" });
+      await useApp.getState().openSession(
+        makeSession({
+          state: "done",
+          checkpoints: [largeCp],
+          counts: { found: 100, deleted: 10, carved: 0, checkpoints: 1, folders: 9 },
+        }),
+      );
+      assert.equal(useApp.getState().paged, false);
+
+      await useApp.getState().setCheckpoint(42);
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.equal(useApp.getState().paged, true);
+      for (const e of useApp.getState().entries.values()) assert.equal(e.kind, "folder");
+    } finally {
+      Object.assign(b, saved);
+      await useApp.getState().closeSession();
+      useApp.setState({ mode: prevMode });
+    }
+  });
+});
+
+describe("perceptual duplicate folding in paged requests & ranged timeline", () => {
+  const entries = fixture();
+  const map = new Map(entries.map((e) => [e.id, e] as const));
+  const children = new Map<string | null, string[]>();
+  for (const e of entries) {
+    const list = children.get(e.parentId) ?? [];
+    list.push(e.id);
+    children.set(e.parentId, list);
+  }
+  const entryMeta = new Map<string, EntryMeta>();
+  for (const e of entries) {
+    entryMeta.set(e.id, { nameKey: e.name.toLowerCase(), modMs: e.modified ? Date.parse(e.modified) : 0, ext: entryExt(e.name) });
+  }
+  const photos = entries.filter((e) => e.kind === "file" && e.category === "photo" && e.modified !== null);
+  const pPrimary = photos[0]!;
+  const pDup1 = photos[1]!;
+  const pDup2 = photos[2]!;
+  const perceptualGroups: PerceptualDuplicateGroup[] = [
+    { primaryId: pPrimary.id, duplicateIds: [pDup2.id, pDup1.id], maxDistance: 4 },
+  ];
+
+  it("wires perceptual duplicate exclusions into pagedRequestOf, requestKey, and viewport queries", async () => {
+    const offReq = pagedRequestOf(
+      {
+        view: { kind: "all" },
+        folderId: null,
+        filters: DEFAULT_FILTERS,
+        sort: { key: "name", dir: 1 },
+        foldDuplicates: false,
+        duplicateGroups: [],
+        foldPerceptualDuplicates: false,
+        perceptualGroups,
+        entries: map,
+        children,
+      },
+      baseInput.nowMs,
+    )!;
+    const onReq = pagedRequestOf(
+      {
+        view: { kind: "all" },
+        folderId: null,
+        filters: DEFAULT_FILTERS,
+        sort: { key: "name", dir: 1 },
+        foldDuplicates: false,
+        duplicateGroups: [],
+        foldPerceptualDuplicates: true,
+        perceptualGroups,
+        entries: map,
+        children,
+      },
+      baseInput.nowMs,
+    )!;
+
+    assert.equal(offReq.excludeIds, undefined);
+    assert.deepEqual(onReq.excludeIds, [pDup1.id, pDup2.id].sort());
+    assert.notEqual(requestKey(offReq), requestKey(onReq));
+
+    const { api } = fakeApi(entries);
+    const ids = new Set((await listingFiles(api, "s", onReq)).map((f) => f.id));
+    assert.equal(ids.has(pPrimary.id), true, "primary photo stays visible");
+    assert.equal(ids.has(pDup1.id), false, "perceptual duplicate 1 is folded");
+    assert.equal(ids.has(pDup2.id), false, "perceptual duplicate 2 is folded");
+  });
+
+  it("excludes perceptual duplicates in ranged computeRangedTimeline just like unranged listings", () => {
+    const files = entries.filter((e) => e.kind === "file");
+    const viewCounts: ViewCounts = {
+      all: files.length,
+      deleted: files.filter((e) => e.deleted).length,
+      byCategory: { photo: photos.length, video: 1, document: 1, audio: 1, archive: 1 },
+      carved: 1,
+      carvedBy: { photo: 1, video: 1, document: 1, archive: 1, audio: 1 },
+      checkpoints: 1,
+      lost: 1,
+    };
+    const rangedFilters: Filters = { ...DEFAULT_FILTERS, dateFrom: "2016-01-01", dateTo: "2020-12-31" };
+    const dummyListing = { items: [], mode: "view" as const, fileCount: 0 };
+
+    const withoutFold = computeRangedTimeline(
+      dummyListing,
+      {
+        entries: map,
+        children,
+        entryMeta,
+        folderBytes: new Map(),
+        viewCounts,
+        view: { kind: "all" },
+        folderId: null,
+        filters: rangedFilters,
+        sort: { key: "name", dir: 1 },
+        foldDuplicates: false,
+        duplicateGroups: [],
+        foldPerceptualDuplicates: false,
+        perceptualGroups,
+      },
+      baseInput.nowMs,
+    );
+    const withFold = computeRangedTimeline(
+      dummyListing,
+      {
+        entries: map,
+        children,
+        entryMeta,
+        folderBytes: new Map(),
+        viewCounts,
+        view: { kind: "all" },
+        folderId: null,
+        filters: rangedFilters,
+        sort: { key: "name", dir: 1 },
+        foldDuplicates: false,
+        duplicateGroups: [],
+        foldPerceptualDuplicates: true,
+        perceptualGroups,
+      },
+      baseInput.nowMs,
+    );
+
+    assert.equal(withFold.dated, withoutFold.dated - 2, "two dated perceptual duplicates excluded from ranged timeline");
+  });
+});
+
+describe("folder & Select-All checkboxes under active filters", () => {
+  const entries = fixture();
+  const map = new Map(entries.map((e) => [e.id, e] as const));
+  const children = new Map<string | null, string[]>();
+  for (const e of entries) {
+    const list = children.get(e.parentId) ?? [];
+    list.push(e.id);
+    children.set(e.parentId, list);
+  }
+  const entryMeta = new Map<string, EntryMeta>();
+  for (const e of entries) {
+    entryMeta.set(e.id, { nameKey: e.name.toLowerCase(), modMs: e.modified ? Date.parse(e.modified) : 0, ext: entryExt(e.name) });
+  }
+  const unfilteredTotals = new Map<string, number>();
+  for (const e of entries) {
+    if (e.kind !== "file") continue;
+    for (let p = e.parentId; p; p = map.get(p)?.parentId ?? null) {
+      unfilteredTotals.set(p, (unfilteredTotals.get(p) ?? 0) + 1);
+    }
+  }
+
+  it("checks and cleanly deselects a filtered folder and ListView Select-All in memory mode without sticking indeterminate", () => {
+    const filters: Filters = { ...DEFAULT_FILTERS, deletedOnly: true };
+    const photosFolder = map.get("2")!;
+    const matching = matchingDescendantFiles(children, map, entryMeta, photosFolder.id, filters, null);
+    const unfilteredTotal = unfilteredTotals.get(photosFolder.id)!;
+    assert.ok(matching.length > 0 && matching.length < unfilteredTotal, "filter narrows folder strictly below unfiltered total");
+
+    // 1) Initial: unchecked
+    let selection = new Set<string>();
+    let state = folderCheckState(unfilteredTotal, 0, matching, selection);
+    assert.equal(state.checked, false);
+    assert.equal(state.indeterminate, false);
+
+    // 2) Select all matching descendants (first checkbox click): reaches checked=true, NOT stuck indeterminate
+    selection = new Set(matching);
+    state = folderCheckState(unfilteredTotal, matching.length, matching, selection);
+    assert.equal(state.checked, true);
+    assert.equal(state.indeterminate, false);
+
+    // 3) Click again (passes !checked === false -> deselects matching descendants): back to unchecked
+    for (const id of matching) selection.delete(id);
+    state = folderCheckState(unfilteredTotal, 0, matching, selection);
+    assert.equal(state.checked, false);
+    assert.equal(state.indeterminate, false);
+
+    // 4) ListView header Select-All in folder "1" under deletedOnly filter
+    const listing = computeListing({
+      entries: map,
+      children,
+      entryMeta,
+      folderBytes: new Map(),
+      viewCounts: {
+        all: entries.length,
+        deleted: 1,
+        byCategory: { photo: 1, video: 1, document: 1, audio: 1, archive: 1 },
+        carved: 1,
+        carvedBy: { photo: 1, video: 1, document: 1, archive: 1, audio: 1 },
+        checkpoints: 1,
+        lost: 1,
+      },
+      view: null,
+      folderId: "1",
+      filters,
+      sort: { key: "name", dir: 1 },
+      foldDuplicates: false,
+      dupIndex: duplicateIndexOf([]),
+    });
+    const folderIdsMap = new Map<string, string[]>();
+    for (const item of listing.items) {
+      if (item.kind === "folder") folderIdsMap.set(item.id, matchingDescendantFiles(children, map, entryMeta, item.id, filters, null));
+    }
+    const allMatchingInListing = listing.items.flatMap((it) => (it.kind === "folder" ? (folderIdsMap.get(it.id) ?? []) : [it.id]));
+    const fullSel = new Set(allMatchingInListing);
+    const selCounts = new Map<string, number>();
+    for (const id of fullSel) {
+      for (let p = map.get(id)?.parentId ?? null; p; p = map.get(p)?.parentId ?? null) {
+        selCounts.set(p, (selCounts.get(p) ?? 0) + 1);
+      }
+    }
+    const headerAfterSelectAll = listingSelectAllState(listing.items, fullSel, unfilteredTotals, selCounts, folderIdsMap);
+    assert.equal(headerAfterSelectAll.allSelected, true);
+    assert.equal(headerAfterSelectAll.someSelected, false);
+
+    // Deselecting all matching items clears back to unchecked
+    const emptySel = new Set<string>();
+    const headerAfterDeselect = listingSelectAllState(listing.items, emptySel, unfilteredTotals, new Map(), folderIdsMap);
+    assert.equal(headerAfterDeselect.allSelected, false);
+    assert.equal(headerAfterDeselect.someSelected, false);
+  });
+
+  it("computes exact filtered folder totals for paged folders so selecting and deselecting toggles cleanly", async () => {
+    const { api } = fakeApi(entries);
+    const req = viewportRequestFor({ ...baseInput, folderId: "1", filters: { ...DEFAULT_FILTERS, deletedOnly: true } })!;
+    const filteredTotals = await loadFilteredFolderTotals(api, "s", req, (id) => map.get(id)?.parentId);
+    const photosMatching = rowsOf(entries, subtreeRequest(req, "2")).map((e) => e.id);
+    assert.equal(filteredTotals.get("2"), photosMatching.length);
+    assert.ok(photosMatching.length > 0 && photosMatching.length < unfilteredTotals.get("2")!);
   });
 });

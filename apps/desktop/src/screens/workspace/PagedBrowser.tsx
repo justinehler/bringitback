@@ -10,9 +10,9 @@ import { bridge, type FsEntry, type ViewportRequest } from "@/api/bridge";
 import { Checkbox, cx } from "@/components/ui";
 import { modKey } from "@/lib/platform";
 import { MAX_SCROLL_H, scrollTopToVirtualTop, virtualTopToScrollTop } from "@/lib/scrollAnchor";
-import { displayPath, useDuplicateIndex, useFolderSelection, type TimelineData } from "@/state/derived";
+import { displayPath, useEffectiveDuplicateIndex, useFolderSelection, type TimelineData } from "@/state/derived";
 import { pagedRequestOf, useApp, type SortKey } from "@/state/store";
-import { fileMetaOf, loadTimeline, PAGE_ROWS, requestKey, ViewportPager } from "@/state/viewport";
+import { fileMetaOf, isRequestNarrowed, loadFilteredFolderTotals, loadTimeline, PAGE_ROWS, requestKey, ViewportPager } from "@/state/viewport";
 import { COLS, GRID_GAP, GridTile, ListRow, PendingRow, PendingTile, ROW_H, computeGridMetrics, useProgrammaticScrollGuard } from "./BrowserRows";
 
 export interface PagedListing {
@@ -54,12 +54,26 @@ export function usePagedListing(): PagedListing {
   const sort = useApp((s) => s.sort);
   const foldDuplicates = useApp((s) => s.foldDuplicates);
   const duplicateGroups = useApp((s) => s.duplicateGroups);
+  const foldPerceptualDuplicates = useApp((s) => s.foldPerceptualDuplicates);
+  const perceptualGroups = useApp((s) => s.perceptualGroups);
   const entries = useApp((s) => s.entries);
   const children = useApp((s) => s.children);
   const handleActionError = useApp((s) => s.handleActionError);
   const req = useMemo(
-    () => pagedRequestOf({ view, folderId, filters, sort, foldDuplicates, duplicateGroups, entries, children }),
-    [view, folderId, filters, sort, foldDuplicates, duplicateGroups, entries, children],
+    () =>
+      pagedRequestOf({
+        view,
+        folderId,
+        filters,
+        sort,
+        foldDuplicates,
+        duplicateGroups,
+        foldPerceptualDuplicates,
+        perceptualGroups,
+        entries,
+        children,
+      }),
+    [view, folderId, filters, sort, foldDuplicates, duplicateGroups, foldPerceptualDuplicates, perceptualGroups, entries, children],
   );
   const key = requestKey(req);
   const [version, setVersion] = useState(0);
@@ -88,7 +102,7 @@ export function usePagedListing(): PagedListing {
   return {
     req: cur.req,
     key: cur.key,
-    scrollKey: `${cur.sessionId}|${requestKey(cur.req ? { ...cur.req, foldDuplicates: false } : null)}`,
+    scrollKey: `${cur.sessionId}|${requestKey(cur.req ? { ...cur.req, foldDuplicates: false, excludeIds: undefined } : null)}`,
     pager: cur.pager,
     version,
     total,
@@ -129,6 +143,36 @@ export function usePagedTimeline(req: ViewportRequest | null, enabled: boolean):
 
 /* ------------------------------ interactions ----------------------------- */
 
+/** Per-folder matching file counts when a paged folder listing is narrowed by filters or folding. */
+function useFilteredFolderTotals(pl: PagedListing): { narrowed: boolean; filteredTotals: Map<string, number> | null } {
+  const sessionId = useApp((s) => s.session?.id ?? null);
+  const pagedSeq = useApp((s) => s.pagedSeq);
+  const entries = useApp((s) => s.entries);
+  const narrowed = pl.mode === "folder" && isRequestNarrowed(pl.req);
+  const needed = Boolean(sessionId && pl.req && narrowed && pl.folderCount > 0);
+  const queryKey = `${sessionId}|${pagedSeq}|${pl.key}`;
+  const [state, setState] = useState<{ key: string; totals: Map<string, number> } | null>(null);
+
+  useEffect(() => {
+    if (!needed || !sessionId || !pl.req) return;
+    let live = true;
+    const req = pl.req;
+    const parentOf = (id: string) => entries.get(id)?.parentId;
+    void loadFilteredFolderTotals(bridge(), sessionId, req, parentOf)
+      .then((totals) => {
+        if (live) setState({ key: queryKey, totals });
+      })
+      .catch(() => {
+        /* fallback handles indeterminate toggle even if counts fail to load */
+      });
+    return () => {
+      live = false;
+    };
+  }, [needed, sessionId, queryKey, entries]);
+
+  return { narrowed, filteredTotals: needed && state?.key === queryKey ? state.totals : null };
+}
+
 function usePagedInteractions(pl: PagedListing, scrollToIndex: (idx: number) => void) {
   const focusedId = useApp((s) => s.focusedId);
   const focus = useApp((s) => s.focus);
@@ -139,6 +183,7 @@ function usePagedInteractions(pl: PagedListing, scrollToIndex: (idx: number) => 
   const selectListing = useApp((s) => s.selectListing);
   const selectListingRange = useApp((s) => s.selectListingRange);
   const { totals, selected } = useFolderSelection();
+  const { narrowed, filteredTotals } = useFilteredFolderTotals(pl);
   const anchor = useRef<number | null>(null);
   const focusIdx = useRef<number>(-1);
   const { req, pager } = pl;
@@ -148,13 +193,24 @@ function usePagedInteractions(pl: PagedListing, scrollToIndex: (idx: number) => 
     focusIdx.current = -1;
   }, [pl.key]);
 
+  const selectableTotalOf = useCallback(
+    (e: FsEntry): number | undefined => {
+      if (e.kind !== "folder" || !narrowed) return undefined;
+      if (filteredTotals) return filteredTotals.get(e.id) ?? 0;
+      const sel = selected.get(e.id) ?? 0;
+      // While filtered totals load, any selected folder toggles cleanly off instead of sticking indeterminate.
+      return sel > 0 ? sel : undefined;
+    },
+    [narrowed, filteredTotals, selected],
+  );
+
   const isChecked = useCallback(
     (e: FsEntry) => {
       if (e.kind === "file") return selection.has(e.id);
-      const total = totals.get(e.id) ?? 0;
-      return total > 0 && (selected.get(e.id) ?? 0) === total;
+      const total = selectableTotalOf(e) ?? totals.get(e.id) ?? 0;
+      return total > 0 && (selected.get(e.id) ?? 0) >= total;
     },
-    [selection, totals, selected],
+    [selection, totals, selected, selectableTotalOf],
   );
 
   const onCheck = useCallback(
@@ -245,7 +301,7 @@ function usePagedInteractions(pl: PagedListing, scrollToIndex: (idx: number) => 
     [pl.total, pager, focusedId, scrollToIndex, focusAt, onCheck, isChecked, onOpen, req, selectListing, focus],
   );
 
-  return { focusedId, onClick, onOpen, onKeyDown, onCheck, selection, totals, selected };
+  return { focusedId, onClick, onOpen, onKeyDown, onCheck, selection, totals, selected, selectableTotalOf };
 }
 
 /** Header checkbox state: "all" only right after Select All on this very listing. */
@@ -275,11 +331,10 @@ export function PagedListView({ pl }: { pl: PagedListing }) {
   const setSort = useApp((s) => s.setSort);
   const entries = useApp((s) => s.entries);
   const recoveredIds = useApp((s) => s.recoveredIds);
-  const fold = useApp((s) => s.foldDuplicates);
   const folderBytes = useApp((s) => s.folderBytes);
   const selectListing = useApp((s) => s.selectListing);
-  const dup = useDuplicateIndex();
-  const copiesOf = fold ? dup.copies : null;
+  const effectiveDup = useEffectiveDuplicateIndex();
+  const copiesOf = effectiveDup.active ? effectiveDup.index.copies : null;
   const scrollRef = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
   const { setScrollTop } = useProgrammaticScrollGuard();
@@ -311,7 +366,7 @@ export function PagedListView({ pl }: { pl: PagedListing }) {
     [canvasH, virtualH, setScrollTop],
   );
 
-  const { focusedId, onClick, onOpen, onKeyDown, onCheck, selection, totals, selected } = usePagedInteractions(pl, scrollToIndex);
+  const { focusedId, onClick, onOpen, onKeyDown, onCheck, selection, totals, selected, selectableTotalOf } = usePagedInteractions(pl, scrollToIndex);
   const { allSelected, someSelected } = useSelectAllState(pl);
   useScrollReset(pl.scrollKey, scrollRef, setScrollTop, measure);
 
@@ -373,6 +428,7 @@ export function PagedListView({ pl }: { pl: PagedListing }) {
         focused={focusedId === e.id}
         total={isFolder ? (totals.get(e.id) ?? 0) : 1}
         sel={isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0}
+        selectableTotal={isFolder ? selectableTotalOf(e) : undefined}
         bytes={isFolder ? (folderBytes.get(e.id) ?? 0) : 0}
         showPath={showPath}
         path={showPath ? displayPath(entries, e) : null}
@@ -419,10 +475,9 @@ export function PagedGridView({ pl }: { pl: PagedListing }) {
   const { t } = useTranslation();
   const session = useApp((s) => s.session)!;
   const recoveredIds = useApp((s) => s.recoveredIds);
-  const fold = useApp((s) => s.foldDuplicates);
   const folderBytes = useApp((s) => s.folderBytes);
-  const dup = useDuplicateIndex();
-  const copiesOf = fold ? dup.copies : null;
+  const effectiveDup = useEffectiveDuplicateIndex();
+  const copiesOf = effectiveDup.active ? effectiveDup.index.copies : null;
   const ref = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
   const { setScrollTop } = useProgrammaticScrollGuard();
@@ -460,7 +515,7 @@ export function PagedGridView({ pl }: { pl: PagedListing }) {
     [layout.cols, layout.rowH, rowStep, canvasH, virtualH, setScrollTop],
   );
 
-  const { focusedId, onClick, onOpen, onKeyDown, onCheck, selection, totals, selected } = usePagedInteractions(pl, scrollToIndex);
+  const { focusedId, onClick, onOpen, onKeyDown, onCheck, selection, totals, selected, selectableTotalOf } = usePagedInteractions(pl, scrollToIndex);
   useScrollReset(pl.scrollKey, ref, setScrollTop, measure);
 
   const onScroll = useCallback(() => {
@@ -523,6 +578,7 @@ export function PagedGridView({ pl }: { pl: PagedListing }) {
                 focused={focusedId === e.id}
                 total={isFolder ? (totals.get(e.id) ?? 0) : 1}
                 sel={isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0}
+                selectableTotal={isFolder ? selectableTotalOf(e) : undefined}
                 bytes={isFolder ? (folderBytes.get(e.id) ?? 0) : 0}
                 copies={isFolder ? undefined : copiesOf?.get(e.id)}
                 recovered={!isFolder && recoveredIds.has(e.id)}

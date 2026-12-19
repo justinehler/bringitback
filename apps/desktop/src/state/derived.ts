@@ -395,26 +395,39 @@ export function usePerceptualDuplicateIndex(): DuplicateIndex {
 }
 
 /** Combined duplicate index reflecting whichever folding toggles are currently active. */
+export function effectiveDuplicateIndexOf(
+  foldExact: boolean,
+  exactGroups: DuplicateGroupInfo[],
+  foldPerceptual: boolean,
+  perceptualGroups: PerceptualDuplicateGroup[],
+): { active: boolean; index: DuplicateIndex } {
+  const exact = duplicateIndexOf(exactGroups);
+  const perceptual = perceptualIndexOf(perceptualGroups);
+  const useExact = foldExact && exact.hidden.size > 0;
+  const usePerc = foldPerceptual && perceptual.hidden.size > 0;
+  if (!useExact && !usePerc) return { active: false, index: EMPTY_DUP_INDEX };
+  if (useExact && !usePerc) return { active: true, index: exact };
+  if (!useExact && usePerc) return { active: true, index: perceptual };
+  const hidden = new Set<string>(exact.hidden);
+  for (const id of perceptual.hidden) hidden.add(id);
+  const copies = new Map<string, number>(exact.copies);
+  for (const [k, v] of perceptual.copies) copies.set(k, Math.max(copies.get(k) ?? 0, v));
+  return {
+    active: true,
+    index: { hidden, copies, extraCount: hidden.size, redundantBytes: exact.redundantBytes },
+  };
+}
+
+/** Combined duplicate index reflecting whichever folding toggles are currently active. */
 export function useEffectiveDuplicateIndex(): { active: boolean; index: DuplicateIndex } {
   const foldExact = useApp((s) => s.foldDuplicates);
+  const exactGroups = useApp((s) => s.duplicateGroups);
   const foldPerceptual = useApp((s) => s.foldPerceptualDuplicates);
-  const exact = useDuplicateIndex();
-  const perceptual = usePerceptualDuplicateIndex();
-  return useMemo(() => {
-    const useExact = foldExact && exact.hidden.size > 0;
-    const usePerc = foldPerceptual && perceptual.hidden.size > 0;
-    if (!useExact && !usePerc) return { active: false, index: EMPTY_DUP_INDEX };
-    if (useExact && !usePerc) return { active: true, index: exact };
-    if (!useExact && usePerc) return { active: true, index: perceptual };
-    const hidden = new Set<string>(exact.hidden);
-    for (const id of perceptual.hidden) hidden.add(id);
-    const copies = new Map<string, number>(exact.copies);
-    for (const [k, v] of perceptual.copies) copies.set(k, Math.max(copies.get(k) ?? 0, v));
-    return {
-      active: true,
-      index: { hidden, copies, extraCount: hidden.size, redundantBytes: exact.redundantBytes },
-    };
-  }, [foldExact, foldPerceptual, exact, perceptual]);
+  const perceptualGroups = useApp((s) => s.perceptualGroups);
+  return useMemo(
+    () => effectiveDuplicateIndexOf(foldExact, exactGroups, foldPerceptual, perceptualGroups),
+    [foldExact, exactGroups, foldPerceptual, perceptualGroups],
+  );
 }
 
 export function useAvailableExtensions(): Array<{ ext: string; count: number }> {
@@ -660,41 +673,85 @@ export function buildTimeline(files: FsEntry[], entryMeta: Map<string, EntryMeta
   return { unit, buckets, undated, dated: stamps.length };
 }
 
+export interface RangedTimelineInput {
+  entries: Entries;
+  children: Children;
+  entryMeta: Map<string, EntryMeta>;
+  folderBytes: Map<string, number>;
+  viewCounts: ViewCounts;
+  view: SmartView | null;
+  folderId: string | null;
+  filters: Filters;
+  sort: { key: SortKey; dir: 1 | -1 };
+  foldDuplicates: boolean;
+  duplicateGroups: DuplicateGroupInfo[];
+  foldPerceptualDuplicates: boolean;
+  perceptualGroups: PerceptualDuplicateGroup[];
+}
+
+/** Computes the timeline histogram for a listing, ignoring only the timeline's own date range. */
+export function computeRangedTimeline(listing: ListingResult, input: RangedTimelineInput, nowMs = Date.now()): TimelineData {
+  const { filters } = input;
+  const ranged = filters.dateFrom !== null || filters.dateTo !== null;
+  let files: FsEntry[];
+  if (!ranged) {
+    files = listing.items;
+  } else {
+    const effectiveDup = effectiveDuplicateIndexOf(
+      input.foldDuplicates,
+      input.duplicateGroups,
+      input.foldPerceptualDuplicates,
+      input.perceptualGroups,
+    );
+    const base = computeListing(
+      {
+        entries: input.entries,
+        children: input.children,
+        entryMeta: input.entryMeta,
+        folderBytes: input.folderBytes,
+        viewCounts: input.viewCounts,
+        view: input.view,
+        folderId: input.folderId,
+        filters: { ...filters, dateFrom: null, dateTo: null },
+        sort: input.sort,
+        foldDuplicates: effectiveDup.active,
+        dupIndex: effectiveDup.index,
+      },
+      { skipSort: true },
+    );
+    files = base.items;
+  }
+  return buildTimeline(files, input.entryMeta, filters.dateBasis, nowMs);
+}
+
 /**
  * Timeline for the current listing. The histogram ignores the timeline's own range so the whole
  * distribution stays visible while a range is selected; every other filter applies.
  */
 export function useTimeline(listing: ListingResult, enabled: boolean): TimelineData | null {
   const filters = useApp((s) => s.filters);
+  const effectiveDup = useEffectiveDuplicateIndex();
   const ranged = filters.dateFrom !== null || filters.dateTo !== null;
   return useMemo(() => {
     if (!enabled) return null;
     const st = useApp.getState();
-    let files: FsEntry[];
-    if (!ranged) {
-      files = listing.items;
-    } else {
-      const base = computeListing(
-        {
-          entries: st.entries,
-          children: st.children,
-          entryMeta: st.entryMeta,
-          folderBytes: st.folderBytes,
-          viewCounts: st.viewCounts,
-          view: st.view,
-          folderId: st.folderId,
-          filters: { ...filters, dateFrom: null, dateTo: null },
-          sort: st.sort,
-          foldDuplicates: st.foldDuplicates,
-          dupIndex: duplicateIndexOf(st.duplicateGroups),
-        },
-        { skipSort: true },
-      );
-      files = base.items;
-    }
-    return buildTimeline(files, st.entryMeta, filters.dateBasis);
+    return computeRangedTimeline(listing, {
+      entries: st.entries,
+      children: st.children,
+      entryMeta: st.entryMeta,
+      folderBytes: st.folderBytes,
+      viewCounts: st.viewCounts,
+      view: st.view,
+      folderId: st.folderId,
+      filters,
+      sort: st.sort,
+      foldDuplicates: st.foldDuplicates,
+      duplicateGroups: st.duplicateGroups,
+      foldPerceptualDuplicates: st.foldPerceptualDuplicates,
+      perceptualGroups: st.perceptualGroups,
+    });
     // `listing` changes whenever the (possibly frozen) result is recomputed, so this follows freezing.
-  }, [enabled, listing, filters, ranged]);
+  }, [enabled, listing, filters, ranged, effectiveDup.active, effectiveDup.index]);
 }
 
 /** Stable string key for a SmartView. */
@@ -966,6 +1023,79 @@ export function useFolderSelection() {
   }, [selection, entries, fileMeta, mutationRev]);
 
   return { totals: folderTotals, bytes: folderBytes, selected };
+}
+
+export interface FolderCheckState {
+  /** Files the folder checkbox controls (matching descendants when narrowed, else all descendants). */
+  selectable: number;
+  /** How many of those selectable files are currently selected. */
+  selected: number;
+  checked: boolean;
+  indeterminate: boolean;
+}
+
+/**
+ * Checkbox state for a folder row. When filters or duplicate folding narrow a folder, compares
+ * selection against the matching descendant ids so checking the folder reaches `checked: true`
+ * and clicking again cleanly deselects instead of getting stuck indeterminate.
+ */
+export function folderCheckState(
+  total: number,
+  unfilteredSelected: number,
+  narrowedIds: readonly string[] | null,
+  selection: ReadonlySet<string>,
+): FolderCheckState {
+  if (narrowedIds !== null) {
+    const selectable = narrowedIds.length;
+    let sel = 0;
+    for (const id of narrowedIds) if (selection.has(id)) sel++;
+    return {
+      selectable,
+      selected: sel,
+      checked: selectable > 0 && sel === selectable,
+      indeterminate: sel > 0 && sel < selectable,
+    };
+  }
+  return {
+    selectable: total,
+    selected: unfilteredSelected,
+    checked: total > 0 && unfilteredSelected === total,
+    indeterminate: unfilteredSelected > 0 && unfilteredSelected < total,
+  };
+}
+
+/** Header Select-All checkbox state for an in-memory listing (narrowing-aware for folders). */
+export function listingSelectAllState(
+  items: readonly FsEntry[],
+  selection: ReadonlySet<string>,
+  totals: ReadonlyMap<string, number>,
+  selected: ReadonlyMap<string, number>,
+  narrowedFolderIds: ReadonlyMap<string, readonly string[]> | null,
+): { allSelected: boolean; someSelected: boolean } {
+  if (selection.size === 0 || items.length === 0) return { allSelected: false, someSelected: false };
+  let anySel = false;
+  let anyUnsel = false;
+  for (const item of items) {
+    if (item.kind === "file") {
+      if (selection.has(item.id)) anySel = true;
+      else anyUnsel = true;
+    } else if (narrowedFolderIds) {
+      const ids = narrowedFolderIds.get(item.id);
+      if (!ids || ids.length === 0) continue;
+      let sel = 0;
+      for (const id of ids) if (selection.has(id)) sel++;
+      if (sel > 0) anySel = true;
+      if (sel < ids.length) anyUnsel = true;
+    } else {
+      const tot = totals.get(item.id) ?? 0;
+      if (tot === 0) continue;
+      const sel = selected.get(item.id) ?? 0;
+      if (sel > 0) anySel = true;
+      if (sel < tot) anyUnsel = true;
+    }
+    if (anySel && anyUnsel) break;
+  }
+  return { allSelected: anySel && !anyUnsel, someSelected: anySel && anyUnsel };
 }
 
 export function useSelectionSummary() {

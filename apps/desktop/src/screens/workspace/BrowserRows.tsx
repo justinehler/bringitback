@@ -118,6 +118,8 @@ export interface ListRowProps {
   total: number;
   /** Of those, selected. */
   sel: number;
+  /** Optional checkbox denominator when filters narrow a folder's selectable files. */
+  selectableTotal?: number;
   /** Folder bytes (folders). */
   bytes: number;
   showPath: boolean;
@@ -132,26 +134,29 @@ export interface ListRowProps {
 }
 
 /** One row of the list view. */
-export const ListRow = memo(function ListRow({ e, idx, top, focused, total, sel, bytes, showPath, path, copies, recovered, onClick, onOpen, onCheck, onContextMenu }: ListRowProps) {
+export const ListRow = memo(function ListRow({ e, idx, top, focused, total, sel, selectableTotal, bytes, showPath, path, copies, recovered, onClick, onOpen, onCheck, onContextMenu }: ListRowProps) {
   const { t } = useTranslation();
   const isFolder = e.kind === "folder";
+  const checkTotal = selectableTotal ?? total;
+  const checked = checkTotal > 0 && sel >= checkTotal;
+  const indeterminate = sel > 0 && sel < checkTotal;
   return (
     <div
       role="row"
-      aria-selected={sel > 0 && sel === total}
+      aria-selected={checked}
       onClick={(ev) => onClick(e, ev, idx)}
       onDoubleClick={() => onOpen(e)}
       onContextMenu={onContextMenu ? (ev) => onContextMenu(e, ev) : undefined}
       className={cx(
         "absolute inset-x-0 grid items-center pe-3 ps-2 text-[13px]",
         COLS,
-        focused ? "bg-accent-soft" : sel > 0 && sel === total ? "bg-selection" : idx % 2 === 1 ? "bg-hover/35" : "",
+        focused ? "bg-accent-soft" : checked ? "bg-selection" : idx % 2 === 1 ? "bg-hover/35" : "",
         !focused && "hover:bg-hover",
       )}
       style={{ top, height: ROW_H }}
     >
       <div className="flex justify-center">
-        <Checkbox label={t("browser.selectEntry", { name: e.name })} checked={total > 0 && sel === total} indeterminate={sel > 0 && sel < total} disabled={total === 0} onChange={(v) => onCheck(e, v)} />
+        <Checkbox label={t("browser.selectEntry", { name: e.name })} checked={checked} indeterminate={indeterminate} disabled={checkTotal === 0} onChange={(v) => onCheck(e, v)} />
       </div>
       <div className="flex min-w-0 items-center gap-2 px-2">
         <EntryIcon entry={e} size={15} />
@@ -196,6 +201,8 @@ export interface GridTileProps {
   focused: boolean;
   total: number;
   sel: number;
+  /** Optional checkbox denominator when filters narrow a folder's selectable files. */
+  selectableTotal?: number;
   bytes: number;
   copies: number | undefined;
   recovered: boolean;
@@ -206,10 +213,12 @@ export interface GridTileProps {
 }
 
 /** One tile of the grid view. */
-export const GridTile = memo(function GridTile({ e, idx, sessionId, focused, total, sel, bytes, copies, recovered, onClick, onOpen, onCheck, onContextMenu }: GridTileProps) {
+export const GridTile = memo(function GridTile({ e, idx, sessionId, focused, total, sel, selectableTotal, bytes, copies, recovered, onClick, onOpen, onCheck, onContextMenu }: GridTileProps) {
   const { t } = useTranslation();
   const isFolder = e.kind === "folder";
-  const checked = total > 0 && sel === total;
+  const checkTotal = selectableTotal ?? total;
+  const checked = checkTotal > 0 && sel >= checkTotal;
+  const indeterminate = sel > 0 && sel < checkTotal;
   return (
     <div
       role="gridcell"
@@ -228,7 +237,7 @@ export const GridTile = memo(function GridTile({ e, idx, sessionId, focused, tot
           <Thumb sessionId={sessionId} entry={e} size={300} className="absolute inset-0" />
         )}
         <div className={cx("absolute top-1.5 start-1.5 transition-opacity", checked || sel > 0 ? "opacity-100" : "opacity-0 group-hover:opacity-100")}>
-          <Checkbox label={t("browser.selectEntry", { name: e.name })} checked={checked} indeterminate={sel > 0 && sel < total} onChange={(v) => onCheck(e, v)} className="shadow-sm" />
+          <Checkbox label={t("browser.selectEntry", { name: e.name })} checked={checked} indeterminate={indeterminate} disabled={checkTotal === 0} onChange={(v) => onCheck(e, v)} className="shadow-sm" />
         </div>
         {!isFolder && (
           <div className="absolute top-1.5 end-1.5 rounded-full bg-black/45 p-[3px] backdrop-blur-sm">

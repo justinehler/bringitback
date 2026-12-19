@@ -129,10 +129,12 @@ fn parse_node_at(b: &[u8], n: usize) -> Option<Node> {
     for i in 0..count {
         // Low 16 bits hold the row offset (upper 16 bits may be 0xFFFF or flags).
         let o = usize::from(le16(b, n + is + 4 * i));
+        if !used.insert(o) {
+            continue;
+        }
         let Some(r) = parse_row(b, n, o, lo, hi) else {
             continue;
         };
-        used.insert(o);
         if r.flags & ROW_DELETED != 0 {
             node.slack.push(r);
         } else {
@@ -314,7 +316,23 @@ fn prefetch(
             todo_slow.push((vblk, r));
         }
         let pblocks: Vec<u64> = todo_phys.keys().copied().collect();
-        let mut next = Vec::new();
+        let mut next: Vec<BlockRef> = Vec::new();
+        let mut next_seen: HashSet<u64> = HashSet::new();
+        let mut push_children = |n: &Node, out_len: usize| {
+            if n.level == 0 {
+                return;
+            }
+            for row in &n.rows {
+                if out_len.saturating_add(next.len()) >= max_nodes {
+                    break;
+                }
+                let child = BlockRef::parse(&row.value, 0, g);
+                let cblk = child.block();
+                if cblk != 0 && next_seen.insert(cblk) {
+                    next.push(child);
+                }
+            }
+        };
         read_blocks(dev, g, &pblocks, |pblk, data| {
             let Some((vblk, via)) = todo_phys.remove(&pblk) else {
                 return;
@@ -334,9 +352,7 @@ fn prefetch(
                 }
             }
             if let Some((_, Some(n))) = read.as_ref() {
-                if n.level > 0 {
-                    next.extend(n.rows.iter().map(|row| BlockRef::parse(&row.value, 0, g)));
-                }
+                push_children(n, out.len().saturating_add(1));
             }
             out.insert(
                 vblk,
@@ -350,8 +366,8 @@ fn prefetch(
         for (vblk, via) in todo_slow {
             let (phys_block, read) = match read_node_via_ref(dev, g, &via, cmap) {
                 Some((p, cksum, node)) => {
-                    if let Some(n) = node.as_ref().filter(|n| n.level > 0) {
-                        next.extend(n.rows.iter().map(|row| BlockRef::parse(&row.value, 0, g)));
+                    if let Some(n) = node.as_ref() {
+                        push_children(n, out.len().saturating_add(1));
                     }
                     (p, Some((cksum, node)))
                 }
@@ -366,6 +382,7 @@ fn prefetch(
                 },
             );
         }
+        next.retain(|r| !out.contains_key(&r.block()));
         level = next;
         depth += 1;
     }
@@ -385,7 +402,12 @@ pub fn walk_mapped(
     let mut out = TreeRows::default();
     let mut ahead = prefetch(dev, g, root, cmap, max_nodes);
     let mut seen = HashSet::new();
-    let mut stack = vec![(root.clone(), 0usize)];
+    let mut queued = HashSet::new();
+    let mut stack = Vec::new();
+    if root.block() != 0 && max_nodes > 0 {
+        queued.insert(root.block());
+        stack.push((root.clone(), 0usize));
+    }
     while let Some((r, depth)) = stack.pop() {
         let blk = r.block();
         if blk == 0 || depth > MAX_LEVELS || !seen.insert(blk) || seen.len() > max_nodes {
@@ -413,7 +435,14 @@ pub fn walk_mapped(
         out.blocks.push(phys_blk);
         if node.level > 0 {
             for row in &node.rows {
-                stack.push((BlockRef::parse(&row.value, 0, g), depth + 1));
+                if queued.len() >= max_nodes {
+                    break;
+                }
+                let child = BlockRef::parse(&row.value, 0, g);
+                let cblk = child.block();
+                if cblk != 0 && queued.insert(cblk) {
+                    stack.push((child, depth + 1));
+                }
             }
         } else {
             out.rows.extend(node.rows.into_iter().map(|mut x| {
@@ -433,4 +462,47 @@ pub fn walk_mapped(
 /// `max_nodes` nodes. Rows come out in depth-first order (last child first).
 pub fn walk(dev: &dyn BlockDevice, g: &Geometry, root: &BlockRef, max_nodes: usize) -> TreeRows {
     walk_mapped(dev, g, root, None, max_nodes)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_index_offsets_are_deduplicated() {
+        let mut buf = vec![0u8; 4096];
+        // Inclusive table root header of 4 bytes (0 -> node header starts at 4).
+        let n = 4usize;
+        let ds = 32usize;
+        let row_size = 24usize;
+        let de = ds + row_size;
+        let is = de;
+        let count = 200usize;
+        buf[n..n + 4].copy_from_slice(&(ds as u32).to_le_bytes());
+        buf[n + 4..n + 8].copy_from_slice(&(de as u32).to_le_bytes());
+        buf[n + 12] = 0; // leaf
+        buf[n + 16..n + 20].copy_from_slice(&(is as u32).to_le_bytes());
+        buf[n + 20..n + 24].copy_from_slice(&(count as u32).to_le_bytes());
+
+        // Single valid row at offset `ds`.
+        let r = n + ds;
+        buf[r..r + 4].copy_from_slice(&(row_size as u32).to_le_bytes());
+        buf[r + 4..r + 6].copy_from_slice(&16u16.to_le_bytes()); // ko
+        buf[r + 6..r + 8].copy_from_slice(&4u16.to_le_bytes()); // ks
+        buf[r + 8..r + 10].copy_from_slice(&0u16.to_le_bytes()); // flags
+        buf[r + 10..r + 12].copy_from_slice(&20u16.to_le_bytes()); // vo
+        buf[r + 12..r + 14].copy_from_slice(&4u16.to_le_bytes()); // vs
+        buf[r + 16..r + 20].copy_from_slice(&[1, 2, 3, 4]);
+        buf[r + 20..r + 24].copy_from_slice(&[5, 6, 7, 8]);
+
+        // 200 duplicate index entries all pointing to the exact same row offset `ds`.
+        for i in 0..count {
+            buf[n + is + 4 * i..n + is + 4 * i + 4].copy_from_slice(&(ds as u32).to_le_bytes());
+        }
+
+        let node = Node::parse(&buf, 0).expect("valid node");
+        assert_eq!(node.rows.len(), 1);
+        assert!(node.slack.is_empty());
+    }
 }

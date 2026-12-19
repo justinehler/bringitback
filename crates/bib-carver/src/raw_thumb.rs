@@ -125,14 +125,21 @@ fn cr3_candidates(reader: &dyn ReadAt, head: &[u8; 16]) -> Option<Cands> {
     let mut cands = Vec::new();
     let mut pos = 0u64;
     let mut n = 0;
-    while pos + 8 <= len && n < 64 {
+    while pos.checked_add(8).is_some_and(|e| e <= len) && n < 64 {
         n += 1;
-        let h = read_array::<16>(reader, pos)?;
-        let size32 = u64::from(be32_at(&h, 0)?);
-        let typ: [u8; 4] = h[4..8].try_into().ok()?;
+        let Some(h8) = read_array::<8>(reader, pos) else {
+            break;
+        };
+        let size32 = u64::from(u32::from_be_bytes([h8[0], h8[1], h8[2], h8[3]]));
+        let typ = [h8[4], h8[5], h8[6], h8[7]];
         let (hdr, size) = match size32 {
             0 => (8, len - pos),
-            1 => (16, u64::from_be_bytes(h[8..16].try_into().ok()?)),
+            1 => {
+                let Some(ext) = read_array::<8>(reader, pos + 8) else {
+                    break;
+                };
+                (16, u64::from_be_bytes(ext))
+            }
             s => (8, s),
         };
         if size < hdr || !bmff::plausible_fourcc(&typ) {
@@ -153,8 +160,10 @@ fn cr3_candidates(reader: &dyn ReadAt, head: &[u8; 16]) -> Option<Cands> {
                 }
             }
             b"uuid" => {
-                let uuid = read_exact_vec(reader, payload_off, 16)?;
-                if uuid == PRVW_UUID {
+                if payload_len >= 16
+                    && let Some(uuid) = read_exact_vec(reader, payload_off, 16)
+                    && uuid == PRVW_UUID
+                {
                     let body_len = payload_len.min(MAX_META_BOX) as usize;
                     let body = read_upto_vec(reader, payload_off, body_len);
                     scan_preview_boxes(&body, payload_off, &mut cands);
@@ -162,7 +171,10 @@ fn cr3_candidates(reader: &dyn ReadAt, head: &[u8; 16]) -> Option<Cands> {
             }
             _ => {}
         }
-        pos = pos.checked_add(size)?;
+        let Some(next) = pos.checked_add(size) else {
+            break;
+        };
+        pos = next;
     }
     Some(cands)
 }
@@ -819,6 +831,38 @@ pub(crate) mod tests {
         assert_eq!((p.width, p.height), (Some(1620), Some(1080)));
         assert_eq!(&file[p.offset as usize..][..4], &[0xFF, 0xD8, 0xFF, 0xE0]);
         assert_eq!(list_raw_previews(&file, 32 << 20).len(), 2);
+    }
+
+    #[test]
+    fn cr3_trailing_short_box_preserves_earlier_prvw() {
+        let prvw_jpeg = tiny_jpeg(1620, 1080, 12_000, 6);
+        let ftyp = bx(b"ftyp", b"crx \x00\x00\x00\x01crx isom");
+        let mut prvw = vec![0, 0, 0, 0, 0, 1];
+        prvw.extend_from_slice(&1620u16.to_be_bytes());
+        prvw.extend_from_slice(&1080u16.to_be_bytes());
+        prvw.extend_from_slice(&[0, 1]);
+        prvw.extend_from_slice(&(prvw_jpeg.len() as u32).to_be_bytes());
+        prvw.extend_from_slice(&prvw_jpeg);
+        let mut prvw_uuid = PRVW_UUID.to_vec();
+        prvw_uuid.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        prvw_uuid.extend_from_slice(&bx(b"PRVW", &prvw));
+
+        // 10-byte trailing `free` box (8-byte header + 2-byte payload).
+        let trailing_free = bx(b"free", &[0u8; 2]);
+        assert_eq!(trailing_free.len(), 10);
+        let file = cat(&[ftyp.clone(), bx(b"uuid", &prvw_uuid), trailing_free]);
+        let p = extract_raw_preview(&file, 32 << 20)
+            .expect("earlier PRVW must survive a trailing 10-byte free box");
+        assert_eq!(p.source_format, "CR3");
+        assert_eq!(p.jpeg_bytes, prvw_jpeg);
+        assert_eq!(list_raw_previews(&file, 32 << 20).len(), 1);
+
+        // Also survives a trailing truncated uuid box (< 16 bytes payload).
+        let short_uuid = bx(b"uuid", &[0x11; 4]);
+        let file_short_uuid = cat(&[ftyp, bx(b"uuid", &prvw_uuid), short_uuid]);
+        let p = extract_raw_preview(&file_short_uuid, 32 << 20)
+            .expect("earlier PRVW must survive a trailing short uuid box");
+        assert_eq!(p.jpeg_bytes, prvw_jpeg);
     }
 
     #[test]

@@ -80,6 +80,8 @@ export interface ListingQueryInput {
   filters: Filters;
   sort: { key: SortKey; dir: 1 | -1 };
   foldDuplicates: boolean;
+  /** Extra entry ids to leave out of the listing (e.g. folded perceptual duplicates). */
+  excludeIds?: readonly string[];
   /** The top-level orphan folder ("Lost folders"), when the scan has one. */
   lostId: string | null;
   nowMs?: number;
@@ -161,7 +163,30 @@ export function viewportRequestFor(input: ListingQueryInput): ViewportRequest | 
   if (f.hideSystemFiles) req.hideSystem = true;
   if (f.onlyEntryIds) req.onlyIds = req.onlyIds ? [] : f.onlyEntryIds;
   if (input.foldDuplicates) req.foldDuplicates = true;
+  if (input.excludeIds && input.excludeIds.length > 0) req.excludeIds = [...input.excludeIds];
   return req;
+}
+
+/** True when a viewport request narrows files via any filter or duplicate folding. */
+export function isRequestNarrowed(req: ViewportRequest | null): boolean {
+  if (!req) return false;
+  return Boolean(
+    req.search?.trim() ||
+      req.categories?.length ||
+      req.health?.length ||
+      req.sources?.length ||
+      req.minSize != null ||
+      req.maxSize != null ||
+      req.dateFrom != null ||
+      req.dateTo != null ||
+      req.extensions?.length ||
+      req.hideSystem ||
+      req.onlyVerified ||
+      req.onlyDeleted ||
+      req.onlyIds != null ||
+      req.foldDuplicates ||
+      req.excludeIds?.length,
+  );
 }
 
 /** The files a folder row stands for: every file below it that the listing's filters keep. */
@@ -431,6 +456,31 @@ export async function loadFolderTotals(
     }
   }
   return { totals, bytes };
+}
+
+/** Recursive matching file counts per folder for a narrowed folder listing (active filters or folding). */
+export async function loadFilteredFolderTotals(
+  api: ViewportApi,
+  sessionId: string,
+  req: ViewportRequest,
+  parentOf: (id: string) => string | null | undefined,
+): Promise<Map<string, number>> {
+  const scopeReq: ViewportRequest =
+    req.scope.kind === "folder" && req.scope.parentId !== null
+      ? subtreeRequest(req, req.scope.parentId)
+      : { ...req, scope: { kind: "all" }, offset: undefined, limit: undefined };
+  const groups = await api.queryViewportGroups(sessionId, scopeReq, "parent");
+  const totals = new Map<string, number>();
+  for (const g of groups) {
+    let p = g.key;
+    let depth = 0;
+    while (p && depth < 128) {
+      totals.set(p, (totals.get(p) ?? 0) + g.files);
+      p = parentOf(p) ?? null;
+      depth++;
+    }
+  }
+  return totals;
 }
 
 /* --------------------------------- timeline -------------------------------- */

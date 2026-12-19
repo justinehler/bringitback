@@ -1536,6 +1536,18 @@ impl AudioReferenceConfig {
         }
     }
 
+    /// Maps channel count `1..=6` to Dolby Digital `(acmod, lfeon)`.
+    fn dolby_acmod_lfe(ch: u16) -> (u8, u8) {
+        match ch {
+            1 => (1, 0), // 1/0 (C)
+            2 => (2, 0), // 2/0 (L, R)
+            3 => (3, 0), // 3/0 (L, C, R)
+            4 => (6, 0), // 2/2 (L, R, Ls, Rs)
+            5 => (7, 0), // 3/2 (L, C, R, Ls, Rs)
+            _ => (7, 1), // 3/2 + LFE (5.1)
+        }
+    }
+
     /// Builds a default Dolby Digital AC-3 (`ac-3`) audio configuration.
     pub(crate) fn default_ac3(sample_rate: u32, channels: u16) -> Self {
         let sr = if sample_rate > 0 { sample_rate } else { 48_000 };
@@ -1550,8 +1562,19 @@ impl AudioReferenceConfig {
             32_000 => 2u8,
             _ => 0u8,
         };
-        // Minimal 3-byte dac3 (fscod, bsid=8, bsmod=0, acmod=2 stereo, lfeon=0, bit_rate_code=10).
-        let dac3 = [(fscod << 6) | (8 << 1), 0x40, 0x00];
+        let (acmod, lfeon) = Self::dolby_acmod_lfe(ch);
+        // ETSI TS 102 366 Annex F.4.1 24-bit `dac3`:
+        // fscod(2) | bsid(5)=8 | bsmod(3)=0 | acmod(3) | lfeon(1) | bit_rate_code(5)=10 | reserved(5)=0.
+        let dac3_bits: u32 = (u32::from(fscod) << 22)
+            | (8u32 << 17)
+            | (u32::from(acmod) << 11)
+            | (u32::from(lfeon) << 10)
+            | (10u32 << 5);
+        let dac3 = [
+            (dac3_bits >> 16) as u8,
+            (dac3_bits >> 8) as u8,
+            dac3_bits as u8,
+        ];
         entry_body.extend_from_slice(&boxed(b"dac3", &dac3));
         let entry = boxed(b"ac-3", &entry_body);
         let stsd = full(b"stsd", 0, &[&1u32.to_be_bytes()[..], &entry].concat());
@@ -1566,6 +1589,57 @@ impl AudioReferenceConfig {
             pcm_frame_bytes: 0,
             min_sample_size: 128,
             max_sample_size: 3840,
+            typical_sample_size: 768,
+            aac_lead_ids: 0,
+            aac_lead_bytes: Vec::new(),
+        }
+    }
+
+    /// Builds a default Enhanced AC-3 / Dolby Digital Plus (`ec-3`) audio configuration.
+    pub(crate) fn default_eac3(sample_rate: u32, channels: u16) -> Self {
+        let sr = if sample_rate > 0 { sample_rate } else { 48_000 };
+        let ch = channels.clamp(1, 6);
+        let mut entry_body = vec![0u8; 28];
+        entry_body[6..8].copy_from_slice(&1u16.to_be_bytes());
+        entry_body[16..18].copy_from_slice(&ch.to_be_bytes());
+        entry_body[18..20].copy_from_slice(&16u16.to_be_bytes());
+        entry_body[24..28].copy_from_slice(&(sr << 16).to_be_bytes());
+        let fscod = match sr {
+            44_100 => 1u8,
+            32_000 => 2u8,
+            _ => 0u8,
+        };
+        let (acmod, lfeon) = Self::dolby_acmod_lfe(ch);
+        // ETSI TS 102 366 Annex F.6 `dec3`:
+        // 16-bit header: data_rate(13)=384 | num_ind_sub(3)=0 (1 independent substream)
+        // 24-bit ind_sub: fscod(2) | bsid(5)=16 | reserved(1)=0 | asvc(1)=0 | bsmod(3)=0 |
+        //                 acmod(3) | lfeon(1) | reserved(3)=0 | num_dep_sub(4)=0 | reserved(1)=0.
+        let hdr: u16 = 384u16 << 3;
+        let sub: u32 = (u32::from(fscod) << 22)
+            | (16u32 << 17)
+            | (u32::from(acmod) << 9)
+            | (u32::from(lfeon) << 8);
+        let dec3 = [
+            (hdr >> 8) as u8,
+            hdr as u8,
+            (sub >> 16) as u8,
+            (sub >> 8) as u8,
+            sub as u8,
+        ];
+        entry_body.extend_from_slice(&boxed(b"dec3", &dec3));
+        let entry = boxed(b"ec-3", &entry_body);
+        let stsd = full(b"stsd", 0, &[&1u32.to_be_bytes()[..], &entry].concat());
+        AudioReferenceConfig {
+            stsd,
+            codec: AudioCodec::Eac3,
+            fourcc: *b"ec-3",
+            timescale: sr,
+            delta: 1536,
+            channels: ch,
+            sample_bits: 16,
+            pcm_frame_bytes: 0,
+            min_sample_size: 128,
+            max_sample_size: 4096,
             typical_sample_size: 768,
             aac_lead_ids: 0,
             aac_lead_bytes: Vec::new(),
@@ -4886,5 +4960,42 @@ mod tests {
             &repaired[ext_offset..ext_offset + ext_length],
             &hevc_payload[..]
         );
+    }
+
+    #[test]
+    fn default_ac3_and_eac3_box_bitfields_are_spec_compliant() {
+        // Stereo 48 kHz AC-3: fscod=0, bsid=8, bsmod=0, acmod=2, lfeon=0, bit_rate_code=10
+        let ac3_stereo = AudioReferenceConfig::default_ac3(48_000, 2);
+        assert_eq!(ac3_stereo.codec, AudioCodec::Ac3);
+        assert_eq!(ac3_stereo.fourcc, *b"ac-3");
+        let ac3_entry = bmff::child(&ac3_stereo.stsd[16..], b"ac-3").unwrap();
+        let dac3 = bmff::child(&ac3_entry[28..], b"dac3").unwrap();
+        assert_eq!(dac3, &[0x10, 0x11, 0x40]);
+
+        // 5.1 44.1 kHz AC-3: fscod=1, bsid=8, bsmod=0, acmod=7, lfeon=1, bit_rate_code=10
+        let ac3_51 = AudioReferenceConfig::default_ac3(44_100, 6);
+        let ac3_51_entry = bmff::child(&ac3_51.stsd[16..], b"ac-3").unwrap();
+        let dac3_51 = bmff::child(&ac3_51_entry[28..], b"dac3").unwrap();
+        let bits =
+            (u32::from(dac3_51[0]) << 16) | (u32::from(dac3_51[1]) << 8) | u32::from(dac3_51[2]);
+        assert_eq!((bits >> 22) & 0x3, 1); // fscod=44.1kHz
+        assert_eq!((bits >> 17) & 0x1f, 8); // bsid=8
+        assert_eq!((bits >> 14) & 0x7, 0); // bsmod=0
+        assert_eq!((bits >> 11) & 0x7, 7); // acmod=3/2
+        assert_eq!((bits >> 10) & 0x1, 1); // lfeon=1
+        assert_eq!((bits >> 5) & 0x1f, 10); // bit_rate_code=10
+
+        // 5.1 48 kHz E-AC-3: ec-3 + dec3 with bsid=16, acmod=7, lfeon=1
+        let eac3 = AudioReferenceConfig::default_eac3(48_000, 6);
+        assert_eq!(eac3.codec, AudioCodec::Eac3);
+        assert_eq!(eac3.fourcc, *b"ec-3");
+        let ec3_entry = bmff::child(&eac3.stsd[16..], b"ec-3").unwrap();
+        let dec3 = bmff::child(&ec3_entry[28..], b"dec3").unwrap();
+        assert_eq!(dec3.len(), 5);
+        let sub = (u32::from(dec3[2]) << 16) | (u32::from(dec3[3]) << 8) | u32::from(dec3[4]);
+        assert_eq!((sub >> 22) & 0x3, 0); // fscod=48kHz
+        assert_eq!((sub >> 17) & 0x1f, 16); // bsid=16 (E-AC-3)
+        assert_eq!((sub >> 9) & 0x7, 7); // acmod=3/2
+        assert_eq!((sub >> 8) & 0x1, 1); // lfeon=1
     }
 }

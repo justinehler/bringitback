@@ -217,6 +217,10 @@ struct Inner {
     video_results: jobs::VideoResults,
     /// Loopback NFS servers of scans (`mount_session`), by session id.
     mounts: Mutex<HashMap<String, mount::ActiveMount>>,
+    /// Destinations a pop-out preview window (`preview-*`) has legitimately recovered into,
+    /// keyed by webview label, so `reveal_path` from a preview window cannot open arbitrary
+    /// paths on the host.
+    preview_reveals: Mutex<HashMap<String, Vec<PathBuf>>>,
     seq: AtomicU64,
     job_delay: Duration,
 }
@@ -366,6 +370,7 @@ impl Backend {
                 job_log: jobs::empty_job_log(),
                 video_results: jobs::empty_video_results(),
                 mounts: Mutex::new(HashMap::new()),
+                preview_reveals: Mutex::new(HashMap::new()),
                 seq: AtomicU64::new(1),
                 job_delay: Duration::from_millis(400),
             }),
@@ -423,14 +428,62 @@ impl Backend {
         }
     }
 
+    /// Returns `true` when any recovery or disk-imaging write job is currently running.
+    pub fn has_active_write_jobs(&self) -> bool {
+        lock(&self.inner.jobs)
+            .values()
+            .any(|j| matches!(j.kind, JobKind::Recovery | JobKind::Imaging))
+    }
+
+    /// Refuses an operation (such as restarting to install an update) while a recovery or
+    /// disk-imaging job is actively writing to disk.
+    pub fn ensure_no_active_write_jobs(&self) -> BridgeResult<()> {
+        if self.has_active_write_jobs() {
+            return Err(BridgeError::Busy(
+                "A recovery or disk-imaging job is currently writing files. Wait for it to \
+                 finish or cancel it before installing an update."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Records `dest` as a folder that the pop-out preview window `label` recovered into,
+    /// allowing `reveal_path` from that window to open only its own recovery destinations.
+    pub fn allow_preview_reveal(&self, label: &str, dest: PathBuf) {
+        let mut map = lock(&self.inner.preview_reveals);
+        let list = map.entry(label.to_string()).or_default();
+        if !list.contains(&dest) {
+            list.push(dest);
+        }
+    }
+
+    /// `true` when `path` matches a recovery destination previously authorized for the
+    /// pop-out preview window `label`.
+    pub fn is_preview_reveal_allowed(&self, label: &str, path: &Path) -> bool {
+        let map = lock(&self.inner.preview_reveals);
+        let Some(allowed) = map.get(label) else {
+            return false;
+        };
+        let canon = std::fs::canonicalize(path).ok();
+        allowed.iter().any(|p| {
+            p == path
+                || canon
+                    .as_ref()
+                    .is_some_and(|c| std::fs::canonicalize(p).ok().as_ref() == Some(c))
+        })
+    }
+
     /// Closes a scan session in the backend (cancelling if still running) so SQLite
     /// connections, cached entries, and raw-device handles are freed promptly.
     pub fn close_session(&self, session_id: &str) -> BridgeResult<()> {
         // Its mounted folder goes first: the server reads through this scan.
         self.stop_mount(session_id, true)?;
-        // Take the handle out and release the sessions lock before resetting views:
-        // a reset waits for any in-flight preview read on that view, and holding the
-        // global sessions lock meanwhile would stall every other command.
+        let preview_prefix = crate::preview::preview_session_prefix(session_id);
+        lock(&self.inner.preview_reveals).retain(|k, _| !k.starts_with(&preview_prefix));
+        // Take the handle out and release the sessions lock before waiting on the worker
+        // and resetting views: a reset waits for any in-flight preview read on that view,
+        // and holding the global sessions lock meanwhile would stall every other command.
         let removed = lock(&self.inner.sessions).remove(session_id);
         if let Some(h) = removed {
             h.closed.store(true, Ordering::Release);
@@ -442,6 +495,9 @@ impl Backend {
                 h.history_stop.store(true, Ordering::Release);
             }
             self.inner.io_priority.wake_all();
+            if let Some(worker) = lock(&h.worker).take() {
+                let _ = worker.join();
+            }
             Self::reset_views(&h);
             self.purge_preview_caches(session_id);
             // History-point scans are scratch databases of this run only.
@@ -1442,5 +1498,104 @@ mod tests {
             assert!(ev.bytes_done <= ev.bytes_total);
             prev = ev.bytes_done;
         }
+    }
+
+    #[test]
+    fn ensure_no_active_write_jobs_blocks_only_recovery_and_imaging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Backend::new(tmp.path().join("work"), Arc::new(NullSink));
+        assert!(backend.ensure_no_active_write_jobs().is_ok());
+
+        // Read-only jobs do not block updates.
+        lock(&backend.inner.jobs).insert(
+            "search-1".into(),
+            jobs::RunningJob {
+                kind: JobKind::RawSearch,
+                stop: Arc::new(AtomicBool::new(false)),
+                source: None,
+            },
+        );
+        assert!(backend.ensure_no_active_write_jobs().is_ok());
+
+        // Recovery and imaging write jobs both block updates with Busy.
+        for kind in [JobKind::Recovery, JobKind::Imaging] {
+            lock(&backend.inner.jobs).insert(
+                "write-job".into(),
+                jobs::RunningJob {
+                    kind,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    source: None,
+                },
+            );
+            assert!(matches!(
+                backend.ensure_no_active_write_jobs(),
+                Err(BridgeError::Busy(_))
+            ));
+            lock(&backend.inner.jobs).remove("write-job");
+        }
+        assert!(backend.ensure_no_active_write_jobs().is_ok());
+    }
+
+    #[test]
+    fn close_session_joins_worker_before_returning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Backend::new(tmp.path().join("work"), Arc::new(NullSink))
+            .with_job_delay(Duration::ZERO);
+        let img = tmp.path().join("empty.img");
+        std::fs::write(&img, vec![0u8; 64 * 1024]).unwrap();
+        let dev = backend.open_disk_image(img.to_str().unwrap()).unwrap();
+        let started = backend
+            .start_scan(StartScanRequest {
+                device_id: dev.id.clone(),
+                partition_id: None,
+                mode: ScanMode::Quick,
+                auto_name_carved: None,
+                extra_device_ids: None,
+            })
+            .unwrap();
+        let _ = backend.wait_for_scan(&started.id, Duration::from_secs(10));
+
+        // Attach a synthetic worker thread that waits for `stop` and flips `exited`
+        // right before returning, proving `close_session` joins it synchronously.
+        let h = backend.handle(&started.id).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        *lock(&h.stop) = Arc::clone(&stop);
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_bg = Arc::clone(&exited);
+        let worker = std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            exited_bg.store(true, Ordering::Release);
+        });
+        *lock(&h.worker) = Some(worker);
+
+        backend.close_session(&started.id).unwrap();
+        assert!(
+            exited.load(Ordering::Acquire),
+            "close_session returned before the scan worker exited"
+        );
+    }
+
+    #[test]
+    fn preview_reveal_allowlist_is_scoped_and_cleared_on_close() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Backend::new(tmp.path().join("work"), Arc::new(NullSink));
+        let allowed_dir = tmp.path().join("recovered");
+        let other_dir = tmp.path().join("other");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let label = crate::preview::preview_label("scan-1", "42");
+        let other_label = crate::preview::preview_label("scan-1", "43");
+        assert!(!backend.is_preview_reveal_allowed(&label, &allowed_dir));
+        backend.allow_preview_reveal(&label, allowed_dir.clone());
+        assert!(backend.is_preview_reveal_allowed(&label, &allowed_dir));
+        assert!(!backend.is_preview_reveal_allowed(&label, &other_dir));
+        assert!(!backend.is_preview_reveal_allowed(&other_label, &allowed_dir));
+
+        backend.close_session("scan-1").unwrap();
+        assert!(!backend.is_preview_reveal_allowed(&label, &allowed_dir));
     }
 }

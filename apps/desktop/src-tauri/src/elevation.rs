@@ -20,12 +20,14 @@
 //! in constant time), so another local process that wins the race to the socket or reads
 //! the token can't drive the elevated helper.
 //!
-//! On macOS the app also refuses to reveal that secret until the connecting peer proves
-//! it runs as root: the helper writes the SHA-256 of a fresh nonce into a root-owned
-//! `root/helper.commit` inside the session directory (`--root-proof-dir`) and sends the
-//! nonce after the token. A same-user process that stole the token can neither create a
-//! root-owned file nor invert the commitment, so it never sees `app_secret`. The helper
-//! removes the proof once the app has answered, so the session directory can be deleted.
+//! On both macOS and Windows the app also refuses to reveal that secret until the
+//! connecting peer proves it runs elevated: the helper creates a unique elevated-owned
+//! proof directory (`--root-proof-dir`, directly inside root-owned sticky `/private/tmp`
+//! on macOS, or Administrators-owned under `%ProgramData%` on Windows) containing
+//! `helper.commit` = SHA-256 of a fresh nonce, and sends the nonce after the token. A
+//! same-user process that stole the token can neither create an elevated-owned proof nor
+//! invert the commitment, so it never sees `app_secret`. The helper removes the proof
+//! once the app has answered.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -391,18 +393,25 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
         f.flush().map_err(BridgeError::Io)?;
     }
 
-    // The helper (running as root) only accepts a token file owned by this user.
+    // The helper (running as root) only accepts a token file owned by this user, and
+    // creates its root-owned proof directly inside root-owned sticky `/private/tmp` so
+    // no same-user process can swap an intermediate parent directory with a symlink.
     let owner = std::fs::metadata(&tok_path).map_err(BridgeError::Io)?.uid();
+    let proof_dir = PathBuf::from("/private/tmp").join(format!(
+        "bib-rp-{}-{}",
+        std::process::id(),
+        &token[..16]
+    ));
     let shell_cmd = format!(
         "{} --bib-helper --read-only --connect {} --token-file {} --token-owner {owner} \
          --app-commit {app_commit} --root-proof-dir {} </dev/null >/dev/null 2>&1 &",
         shell_quote(&exe.to_string_lossy()),
         shell_quote(&sock_path.to_string_lossy()),
         shell_quote(&tok_path.to_string_lossy()),
-        shell_quote(&dir.to_string_lossy()),
+        shell_quote(&proof_dir.to_string_lossy()),
     );
     let root_proof = helper::RootProof {
-        dir: dir.clone(),
+        dir: proof_dir,
         require_root_owner: true,
     };
     let script = format!(
@@ -435,7 +444,7 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let reader = stream.try_clone().map_err(BridgeError::Io)?;
-                match helper::accept_authenticated_mutual_root(
+                match helper::accept_authenticated_mutual_with_proof(
                     reader,
                     stream.try_clone().map_err(BridgeError::Io)?,
                     &token,
@@ -603,6 +612,34 @@ fn first_line(s: &str) -> Option<&str> {
 }
 
 #[cfg(windows)]
+fn windows_system32_exe(rel: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(rel)
+}
+
+/// Parses the user SID (`S-1-...`) from `whoami.exe /user /fo csv /nh` output.
+#[cfg(any(windows, test))]
+fn parse_whoami_user_sid(csv: &str) -> Option<String> {
+    let line = csv.lines().map(str::trim).find(|l| !l.is_empty())?;
+    // Format: "DOMAIN\User","S-1-5-21-..."
+    let (_, rest) = line.rsplit_once(',')?;
+    let sid = rest.trim().trim_matches('"').trim();
+    if sid.starts_with("S-1-")
+        && sid.len() >= 6
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+    {
+        Some(sid.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
 fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
     use std::io::Write as _;
     use std::net::TcpListener;
@@ -612,7 +649,7 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
     let token = random_hex_token()?;
     let (app_secret, app_commit) = app_secret_and_commit();
     let dir = std::env::temp_dir().join(format!("bib-h-{}-{}", std::process::id(), &token[..12]));
-    std::fs::create_dir_all(&dir).map_err(BridgeError::Io)?;
+    std::fs::create_dir(&dir).map_err(BridgeError::Io)?;
 
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
@@ -622,12 +659,66 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
     }
     let _cleanup = Cleanup(dir.clone());
 
+    // Harden the session directory ACL before creating the token file so the token
+    // inherits SYSTEM + Administrators + current-user Full Control only.
+    let whoami = windows_system32_exe("whoami.exe");
+    let whoami_out = Command::new(&whoami)
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .map_err(BridgeError::Io)?;
+    let user_sid = if whoami_out.status.success() {
+        parse_whoami_user_sid(&String::from_utf8_lossy(&whoami_out.stdout))
+    } else {
+        None
+    }
+    .ok_or_else(|| {
+        BridgeError::Engine(
+            "Couldn't determine the current Windows user SID to secure the helper token.".into(),
+        )
+    })?;
+    let icacls = windows_system32_exe("icacls.exe");
+    let user_grant = format!("*{user_sid}:(OI)(CI)F");
+    let acl_out = Command::new(&icacls)
+        .arg(&dir)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            &user_grant,
+            "/L",
+        ])
+        .output()
+        .map_err(BridgeError::Io)?;
+    if !acl_out.status.success() {
+        return Err(BridgeError::Engine(format!(
+            "Couldn't secure helper session directory permissions: {}",
+            String::from_utf8_lossy(&acl_out.stderr).trim()
+        )));
+    }
+
     let tok_path = dir.join("tok");
     {
-        let mut f = std::fs::File::create(&tok_path).map_err(BridgeError::Io)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tok_path)
+            .map_err(BridgeError::Io)?;
         f.write_all(token.as_bytes()).map_err(BridgeError::Io)?;
         f.flush().map_err(BridgeError::Io)?;
     }
+
+    // Elevated-owned proof directory: placed under %ProgramData% when available (where
+    // standard users lack DELETE_CHILD on admin-owned directories), falling back to %TEMP%.
+    let proof_parent = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let proof_dir = proof_parent.join(format!("bib-rp-{}-{}", std::process::id(), &token[..16]));
+    let root_proof = helper::RootProof {
+        dir: proof_dir.clone(),
+        require_root_owner: true,
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").map_err(BridgeError::Io)?;
     let addr = listener.local_addr().map_err(BridgeError::Io)?;
@@ -639,14 +730,16 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
         ps_quote(&format!("\"{escaped}\""))
     };
     let script = format!(
-        "Start-Process -Verb RunAs -WindowStyle Hidden -FilePath {} -ArgumentList @('--bib-helper','--read-only','--connect-tcp',{},'--token-file',{},'--app-commit',{})",
+        "Start-Process -Verb RunAs -WindowStyle Hidden -FilePath {} -ArgumentList @('--bib-helper','--read-only','--connect-tcp',{},'--token-file',{},'--app-commit',{},'--root-proof-dir',{})",
         ps_quote(&exe.to_string_lossy()),
         win_arg(&addr.to_string()),
         win_arg(&tok_path.to_string_lossy()),
         win_arg(&app_commit),
+        win_arg(&proof_dir.to_string_lossy()),
     );
 
-    let output = Command::new("powershell")
+    let ps = windows_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+    let output = Command::new(&ps)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .map_err(BridgeError::Io)?;
@@ -675,7 +768,13 @@ fn spawn_elevated_helper() -> BridgeResult<HelperClient> {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let reader = stream.try_clone().map_err(BridgeError::Io)?;
                 let writer = stream.try_clone().map_err(BridgeError::Io)?;
-                match helper::accept_authenticated_mutual(reader, writer, &token, &app_secret) {
+                match helper::accept_authenticated_mutual_with_proof(
+                    reader,
+                    writer,
+                    &token,
+                    &app_secret,
+                    &root_proof,
+                ) {
                     Ok(client) => {
                         let _ = stream.set_read_timeout(None);
                         let _ = stream.set_write_timeout(None);
@@ -750,6 +849,19 @@ pub fn open_full_disk_access_settings() -> BridgeResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whoami_csv_sid_parser_accepts_valid_sids_and_rejects_junk() {
+        assert_eq!(
+            parse_whoami_user_sid(
+                "\"DESKTOP-ABC\\Justin Ehler\",\"S-1-5-21-123456-789012-345678-1001\"\r\n"
+            ),
+            Some("S-1-5-21-123456-789012-345678-1001".to_string())
+        );
+        assert_eq!(parse_whoami_user_sid(""), None);
+        assert_eq!(parse_whoami_user_sid("\"user\",\"not-a-sid\""), None);
+        assert_eq!(parse_whoami_user_sid("\"user\",\"S-1-5-21;calc\""), None);
+    }
 
     #[test]
     fn powershell_quotes_escape_typographic_single_quotes() {

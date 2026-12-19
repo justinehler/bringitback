@@ -57,6 +57,9 @@ pub const ENCRCDSA_KDF_PBKDF2_SHA1: u32 = 103;
 pub const ENCRCDSA_ALG_3DES: u32 = 17;
 /// CSSM algorithm ID for AES (`CSSM_ALGID_AES`).
 pub const ENCRCDSA_ALG_AES: u32 = 14;
+/// Apple CDSA vendor-defined algorithm ID for AES (`CSSM_ALGID_VENDOR_DEFINED + 1`,
+/// used by modern macOS `hdiutil` for AES-128/AES-256 encrypted DMGs and sparsebundles).
+pub const ENCRCDSA_ALG_APPLE_AES: u32 = 0x8000_0001;
 /// CSSM padding ID for PKCS#7 (`CSSM_PADDING_PKCS7`).
 pub const ENCRCDSA_PADDING_PKCS7: u32 = 7;
 /// CSSM mode ID for CBC (`CSSM_ALGMODE_CBCPadIV8`).
@@ -319,7 +322,7 @@ impl EncrcdsaHeader {
                 tdes.cbc_decrypt(iv, &mut pt);
                 8usize
             }
-            ENCRCDSA_ALG_AES => {
+            ENCRCDSA_ALG_AES | ENCRCDSA_ALG_APPLE_AES => {
                 let key_len = match self.blob_enc_key_bits {
                     128 => 16usize,
                     256 => 32usize,
@@ -1583,5 +1586,37 @@ mod tests {
             &cross[..],
             &expected[cluster_size - 600..cluster_size * 3 + 634]
         );
+    }
+
+    #[test]
+    fn encrypted_dmg_v2_apple_vendor_aes_alg_id_roundtrip() {
+        let plain = noise(4096 * 2 + 123, 0xA991);
+        let hmac_key: [u8; 20] = noise(20, 0xBBBB).try_into().unwrap();
+        let aes_key = noise(32, 0xCCCC);
+        let pass = b"apple-cdsa-pass";
+        let mut hdr = build_encrcdsa_header(
+            pass,
+            4096,
+            plain.len() as u64,
+            4096,
+            &aes_key,
+            &hmac_key,
+            false,
+        );
+        // Patch blob_enc_algorithm to Apple CDSA's `0x80000001` (`CSSM_ALGID_AES`).
+        hdr[768..772].copy_from_slice(&ENCRCDSA_ALG_APPLE_AES.to_be_bytes());
+        let ct = encrypt_encrcdsa_chunks(&plain, 4096, &aes_key, &hmac_key);
+        let mut img = hdr;
+        img.extend_from_slice(&ct);
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(img));
+        assert!(matches!(
+            EncryptedDmgDevice::unlock(dev.clone(), b"wrong-pass"),
+            Err(CryptoError::WrongCredentials)
+        ));
+        let open = EncryptedDmgDevice::unlock(dev, pass).unwrap();
+        let mut got = vec![0u8; plain.len()];
+        open.read_exact_at(0, &mut got).unwrap();
+        assert_eq!(got, plain);
     }
 }

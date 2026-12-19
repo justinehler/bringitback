@@ -7,6 +7,10 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 use crate::backend::{absolute, Backend, EventSink};
 use crate::error::{BridgeError, BridgeResult};
 use crate::models::*;
+use crate::preview::{
+    is_authorized_for_entry, is_authorized_for_session, preview_label, preview_session_prefix,
+    MAIN_WINDOW,
+};
 
 /// Emits bridge events as Tauri events (`bib://scan/<id>`, `bib://recovery/<id>`,
 /// `bib://imaging/<id>`, ..., `bib://backup-diff`), the names `bridge.ts` listens on.
@@ -82,9 +86,6 @@ where
         .map_err(|e| BridgeError::Engine(format!("The operation stopped unexpectedly: {e}")))?
 }
 
-/// The label of the app's main window (`tauri.conf.json`).
-const MAIN_WINDOW: &str = "main";
-
 /// Refuses a command unless it comes from the main window. Pop-out preview windows
 /// only show one file: they never unlock, scan, image, mount, export or change
 /// sessions, so a compromised preview can't drive the rest of the app.
@@ -98,15 +99,30 @@ fn require_main(window: &tauri::WebviewWindow) -> BridgeResult<()> {
     }
 }
 
-/// The label of the pop-out preview window of one entry.
-fn preview_label(session_id: &str, entry_id: &str) -> String {
-    format!("preview-{:x}-{:x}", fnv1a(session_id), fnv1a(entry_id))
+/// Refuses an entry-inspection command unless it comes from the main window or the
+/// pop-out preview window specifically opened for `(session_id, entry_id)`.
+fn require_main_or_preview(
+    window: &tauri::WebviewWindow,
+    session_id: &str,
+    entry_id: &str,
+) -> BridgeResult<()> {
+    if is_authorized_for_entry(window.label(), session_id, entry_id) {
+        Ok(())
+    } else {
+        Err(BridgeError::Unsupported(
+            "This preview window can only inspect its own file.".into(),
+        ))
+    }
 }
 
 /* ------------------------------- sources -------------------------------- */
 
 #[tauri::command]
-pub async fn list_devices(state: State<'_, Backend>) -> BridgeResult<Vec<DeviceInfo>> {
+pub async fn list_devices(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+) -> BridgeResult<Vec<DeviceInfo>> {
+    require_main(&window)?;
     blocking(&state, |b| b.list_devices()).await
 }
 
@@ -186,7 +202,7 @@ pub async fn close_session(
     session_id: String,
 ) -> BridgeResult<()> {
     require_main(&window)?;
-    let prefix = format!("preview-{:x}-", fnv1a(&session_id));
+    let prefix = preview_session_prefix(&session_id);
     for (label, win) in app.webview_windows() {
         if label.starts_with(&prefix) {
             let _ = win.close();
@@ -218,19 +234,23 @@ pub async fn load_session(
 
 #[tauri::command]
 pub async fn get_entries(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
 ) -> BridgeResult<Vec<FsEntry>> {
+    require_main(&window)?;
     blocking(&state, move |b| b.get_entries(&session_id)).await
 }
 
 #[tauri::command]
 pub async fn get_entries_page(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     after_id: i64,
     limit: u32,
 ) -> BridgeResult<EntriesPage> {
+    require_main(&window)?;
     blocking(&state, move |b| {
         b.get_entries_page(&session_id, after_id, limit)
     })
@@ -239,10 +259,12 @@ pub async fn get_entries_page(
 
 #[tauri::command]
 pub async fn query_viewport(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     req: ViewportRequest,
 ) -> BridgeResult<ViewportResult> {
+    require_main(&window)?;
     blocking(&state, move |b| b.query_viewport(&session_id, req)).await
 }
 
@@ -287,9 +309,11 @@ pub async fn query_viewport_timeline(
 
 #[tauri::command]
 pub async fn get_view_summary(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
 ) -> BridgeResult<ViewSummary> {
+    require_main(&window)?;
     blocking(&state, move |b| b.get_view_summary(&session_id)).await
 }
 
@@ -308,17 +332,13 @@ pub async fn set_checkpoint(
 
 #[tauri::command]
 pub async fn get_entry(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     entry_id: String,
 ) -> BridgeResult<FsEntry> {
+    require_main_or_preview(&window, &session_id, &entry_id)?;
     blocking(&state, move |b| b.get_entry(&session_id, &entry_id)).await
-}
-
-fn fnv1a(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 fn pct_encode(s: &str) -> String {
@@ -382,39 +402,47 @@ pub async fn open_preview_window(
 
 #[tauri::command]
 pub async fn get_preview(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     entry_id: String,
 ) -> BridgeResult<PreviewPayload> {
+    require_main_or_preview(&window, &session_id, &entry_id)?;
     blocking(&state, move |b| b.get_preview(&session_id, &entry_id)).await
 }
 
 #[tauri::command]
 pub async fn get_history(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     entry_id: String,
 ) -> BridgeResult<Vec<HistoryPoint>> {
+    require_main_or_preview(&window, &session_id, &entry_id)?;
     blocking(&state, move |b| b.get_history(&session_id, &entry_id)).await
 }
 
 #[tauri::command]
 pub async fn get_extents(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     entry_id: String,
 ) -> BridgeResult<Vec<ExtentRun>> {
+    require_main_or_preview(&window, &session_id, &entry_id)?;
     blocking(&state, move |b| b.get_extents(&session_id, &entry_id)).await
 }
 
 #[tauri::command]
 pub async fn read_hex(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     entry_id: String,
     offset: u64,
     length: u64,
 ) -> BridgeResult<HexBlock> {
+    require_main_or_preview(&window, &session_id, &entry_id)?;
     blocking(&state, move |b| {
         b.read_hex(&session_id, &entry_id, offset, length)
     })
@@ -433,10 +461,16 @@ pub async fn describe_path(
 
 #[tauri::command]
 pub async fn check_destination(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     path: String,
     session_id: String,
 ) -> BridgeResult<DestinationCheck> {
+    if !is_authorized_for_session(window.label(), &session_id) {
+        return Err(BridgeError::Unsupported(
+            "This preview window can only check destinations for its own scan.".into(),
+        ));
+    }
     blocking(&state, move |b| b.check_destination(&path, &session_id)).await
 }
 
@@ -451,21 +485,46 @@ pub async fn start_recovery(
     if !own_entry {
         require_main(&window)?;
     }
-    blocking(&state, move |b| b.start_recovery(plan)).await
+    let preview_dest = if own_entry {
+        Some(absolute(&plan.destination)?)
+    } else {
+        None
+    };
+    let job_id = blocking(&state, move |b| b.start_recovery(plan)).await?;
+    if let Some(dest) = preview_dest {
+        state.inner().allow_preview_reveal(window.label(), dest);
+    }
+    Ok(job_id)
 }
 
 #[tauri::command]
-pub async fn reveal_path(app: AppHandle, path: String) -> BridgeResult<()> {
+pub async fn reveal_path(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, Backend>,
+    path: String,
+) -> BridgeResult<()> {
     use tauri_plugin_opener::OpenerExt;
     let p = absolute(&path)?;
+    if window.label() != MAIN_WINDOW && !state.inner().is_preview_reveal_allowed(window.label(), &p)
+    {
+        return Err(BridgeError::Unsupported(
+            "This preview window can only reveal folders it recovered into.".into(),
+        ));
+    }
     app.opener()
         .reveal_item_in_dir(p)
         .map_err(|e| BridgeError::InvalidInput(format!("Couldn't show “{path}”: {e}")))
 }
 
 #[tauri::command]
-pub async fn open_external_url(app: AppHandle, url: String) -> BridgeResult<()> {
+pub async fn open_external_url(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    url: String,
+) -> BridgeResult<()> {
     use tauri_plugin_opener::OpenerExt;
+    require_main(&window)?;
     if !url.starts_with("https://") {
         return Err(BridgeError::InvalidInput(
             "Only HTTPS links can be opened in the browser.".into(),
@@ -480,11 +539,13 @@ pub async fn open_external_url(app: AppHandle, url: String) -> BridgeResult<()> 
 
 #[tauri::command]
 pub async fn check_image_destination(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     path: String,
     device_id: String,
     mapfile_path: Option<String>,
 ) -> BridgeResult<DestinationCheck> {
+    require_main(&window)?;
     blocking(&state, move |b| {
         b.check_image_destination(&path, &device_id, mapfile_path.as_deref())
     })
@@ -615,7 +676,11 @@ pub async fn export_reassembled_video(
 /* ----------------------------- custom rules ----------------------------- */
 
 #[tauri::command]
-pub async fn get_custom_rules(state: State<'_, Backend>) -> BridgeResult<CustomRulesState> {
+pub async fn get_custom_rules(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+) -> BridgeResult<CustomRulesState> {
+    require_main(&window)?;
     blocking(&state, |b| b.get_custom_rules()).await
 }
 
@@ -633,8 +698,10 @@ pub async fn save_custom_rules(
 
 #[tauri::command]
 pub async fn list_recent_sessions(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
 ) -> BridgeResult<Vec<RecentSessionInfo>> {
+    require_main(&window)?;
     blocking(&state, |b| b.list_recent_sessions()).await
 }
 
@@ -656,17 +723,21 @@ pub async fn remove_recent_session(
 
 #[tauri::command]
 pub async fn get_recovered_ids(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
 ) -> BridgeResult<Vec<String>> {
+    require_main(&window)?;
     blocking(&state, move |b| b.get_recovered_ids(&session_id)).await
 }
 
 #[tauri::command]
 pub async fn list_jobs(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     kind: Option<JobKind>,
 ) -> BridgeResult<Vec<JobInfo>> {
+    require_main(&window)?;
     blocking(&state, move |b| Ok(b.list_jobs(kind))).await
 }
 
@@ -725,9 +796,11 @@ pub async fn unmount_session(
 
 #[tauri::command]
 pub async fn get_mount_status(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
 ) -> BridgeResult<Option<MountStatus>> {
+    require_main(&window)?;
     blocking(&state, move |b| Ok(b.get_mount_status(&session_id))).await
 }
 
@@ -750,7 +823,11 @@ pub async fn start_backup_diff(
 /* ------------------------- updates and diagnostics ------------------------ */
 
 #[tauri::command]
-pub async fn check_for_updates(state: State<'_, Backend>) -> BridgeResult<UpdateCheckResult> {
+pub async fn check_for_updates(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+) -> BridgeResult<UpdateCheckResult> {
+    require_main(&window)?;
     blocking(&state, |b| Ok(b.check_for_updates())).await
 }
 
@@ -853,7 +930,11 @@ async fn fetch_native_update(
 /// Checks the signed update feed (`plugins.updater.endpoints`). Never fails: problems
 /// come back as `supported: false` (or `available: false`) with a `reason`.
 #[tauri::command]
-pub async fn check_native_update(app: AppHandle) -> BridgeResult<NativeUpdateInfo> {
+pub async fn check_native_update(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> BridgeResult<NativeUpdateInfo> {
+    require_main(&window)?;
     let current = app.package_info().version.to_string();
     Ok(match fetch_native_update(&app).await {
         Err(info) => info,
@@ -886,6 +967,7 @@ pub async fn install_native_update(
     state: State<'_, Backend>,
 ) -> BridgeResult<()> {
     require_main(&window)?;
+    state.inner().ensure_no_active_write_jobs()?;
     let update = match fetch_native_update(&app).await {
         Ok(Some(u)) => u,
         Ok(None) => {
@@ -900,14 +982,18 @@ pub async fn install_native_update(
             ))
         }
     };
+    state.inner().ensure_no_active_write_jobs()?;
     // `download_and_install` verifies the minisign signature before installing.
     update
         .download_and_install(|_, _| {}, || {})
         .await
         .map_err(|e| BridgeError::Engine(format!("The update couldn't be installed: {e}")))?;
-    // Stop scans, jobs and mounts cleanly before relaunching into the new version.
+    // Stop scans, jobs and mounts cleanly and wait for them to flush before relaunching.
     let b = state.inner().clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || b.shutdown()).await;
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        b.shutdown_and_wait(std::time::Duration::from_secs(5))
+    })
+    .await;
     app.restart()
 }
 
@@ -943,11 +1029,13 @@ pub async fn detect_raid_parameters(
 
 #[tauri::command]
 pub async fn get_entry_mapfile_health(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     entry_id: EntryIdArg,
     mapfile_path: Option<String>,
 ) -> BridgeResult<Option<MapfileFileHealthDto>> {
+    require_main_or_preview(&window, &session_id, entry_id.as_str())?;
     blocking(&state, move |b| {
         b.get_entry_mapfile_health(&session_id, entry_id, mapfile_path.as_deref())
     })
@@ -1005,11 +1093,13 @@ pub async fn retry_entry_bad_sectors(
 
 #[tauri::command]
 pub async fn diff_checkpoints(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     baseline_history_id: Option<String>,
     target_history_id: Option<String>,
 ) -> BridgeResult<CheckpointDiffDto> {
+    require_main(&window)?;
     blocking(&state, move |b| {
         b.diff_checkpoints(
             &session_id,
@@ -1022,10 +1112,12 @@ pub async fn diff_checkpoints(
 
 #[tauri::command]
 pub async fn find_perceptual_duplicates(
+    window: tauri::WebviewWindow,
     state: State<'_, Backend>,
     session_id: String,
     max_distance: Option<u32>,
 ) -> BridgeResult<Vec<PerceptualGroupDto>> {
+    require_main(&window)?;
     blocking(&state, move |b| {
         b.find_perceptual_duplicates(&session_id, max_distance)
     })

@@ -145,12 +145,19 @@ fn parse_mish(m: &[u8], data_fork: u64, out: &mut Vec<Chunk>) -> Result<()> {
                 "DMG chunk of {len} bytes exceeds the limit"
             )));
         }
+        let src = add(base, be_u64(c, 24)?)?;
+        let src_len = be_u64(c, 32)?;
+        if kind == DmgChunkKind::Raw && src_len < len {
+            return Err(corrupt(format!(
+                "DMG raw chunk stores {src_len} bytes, expected at least {len}"
+            )));
+        }
         out.push(Chunk {
             kind,
             start,
             len,
-            src: add(base, be_u64(c, 24)?)?,
-            src_len: be_u64(c, 32)?,
+            src,
+            src_len,
         });
     }
     Ok(())
@@ -341,6 +348,12 @@ impl BlockDevice for DmgBlockDevice {
                     match c.kind {
                         DmgChunkKind::Zero | DmgChunkKind::Ignored => dst.fill(0),
                         DmgChunkKind::Raw => {
+                            if add(within, dst.len() as u64)? > c.src_len {
+                                return Err(corrupt(format!(
+                                    "DMG raw chunk read past declared length ({} bytes)",
+                                    c.src_len
+                                )));
+                            }
                             self.inner.read_exact_at(add(c.src, within)?, dst)?;
                         }
                         _ => {
@@ -434,5 +447,52 @@ mod tests {
         for cut in [0usize, 511, 512, 4096, img.len() / 2] {
             assert!(DmgBlockDevice::new(mem(img[..cut].to_vec())).is_err());
         }
+    }
+
+    #[test]
+    fn raw_chunk_with_short_src_len_is_rejected() {
+        let (data, parts) = sample();
+        let img = testgen::dmg(&data, 8, &parts, 48);
+        let koly_at = img.len() - 512;
+        let xml_off =
+            u64::from_be_bytes(img[koly_at + 216..koly_at + 224].try_into().unwrap()) as usize;
+        let xml_len =
+            u64::from_be_bytes(img[koly_at + 224..koly_at + 232].try_into().unwrap()) as usize;
+        let mut root =
+            plist::Value::from_reader_xml(Cursor::new(&img[xml_off..xml_off + xml_len])).unwrap();
+        let blkx = root
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("resource-fork")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("blkx")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        // Part 0 has entry 0 = comment, entry 1 = Raw (8 sectors = 4096 bytes).
+        // Shrink its declared CompressedLength (`src_len`) to 512 bytes.
+        let dict = blkx[0].as_dictionary_mut().unwrap();
+        let mut mish = dict.get("Data").unwrap().as_data().unwrap().to_vec();
+        let raw_entry = 204 + 40;
+        assert_eq!(
+            u32::from_be_bytes(mish[raw_entry..raw_entry + 4].try_into().unwrap()),
+            1
+        );
+        mish[raw_entry + 32..raw_entry + 40].copy_from_slice(&512u64.to_be_bytes());
+        dict.insert("Data".into(), plist::Value::Data(mish));
+
+        let mut new_xml = Vec::new();
+        root.to_writer_xml(&mut new_xml).unwrap();
+        let mut bad = img[..xml_off].to_vec();
+        bad.extend_from_slice(&new_xml);
+        let mut koly = img[koly_at..].to_vec();
+        koly[216..224].copy_from_slice(&(xml_off as u64).to_be_bytes());
+        koly[224..232].copy_from_slice(&(new_xml.len() as u64).to_be_bytes());
+        bad.extend_from_slice(&koly);
+
+        let err = DmgBlockDevice::new(mem(bad)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

@@ -30,6 +30,7 @@ impl<K: PartialEq, V: Clone> LruCache<K, V> {
     }
 
     /// A count-bounded cache (every value weighs nothing).
+    #[cfg(test)]
     pub(super) fn with_entries(max_entries: usize) -> Self {
         Self::new(max_entries, usize::MAX, |_| 0)
     }

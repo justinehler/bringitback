@@ -577,6 +577,8 @@ export interface ViewportRequest {
   onlyDeleted?: boolean;
   /** Only these entries (null: no restriction). */
   onlyIds?: string[] | null;
+  /** Leave out these specific entries (e.g. folded perceptual duplicates). */
+  excludeIds?: string[];
   /** Leave out carved copies of named files and folded duplicates (default true, like every listing). */
   hideDuplicates?: boolean;
   /** Also leave out the extra copies the last content duplicate scan found. */

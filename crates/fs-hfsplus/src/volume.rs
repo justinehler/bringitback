@@ -293,9 +293,10 @@ pub struct Wrapper {
 }
 
 impl Wrapper {
-    /// Parses an HFS master directory block (`'BD'`) that embeds an HFS+ volume.
+    /// Parses an HFS master directory block (`'BD'`) that embeds an HFS+ or HFSX volume.
     pub fn parse(mdb: &[u8]) -> Option<Self> {
-        if be16(mdb, 0)? != SIG_HFS || be16(mdb, 124)? != SIG_HFSPLUS {
+        let embed = be16(mdb, 124)?;
+        if be16(mdb, 0)? != SIG_HFS || (embed != SIG_HFSPLUS && embed != SIG_HFSX) {
             return None;
         }
         let al_blk_size = be32(mdb, 20)?;
@@ -440,6 +441,11 @@ mod tests {
         assert_eq!(w.embed_offset, 16 * 512 + 14 * 4096);
         assert_eq!(w.embed_len, 100 * 4096);
         assert_eq!(w.name, "Wra");
+        // HFSX ('HX') wrappers must also be accepted.
+        mdb[124..126].copy_from_slice(&SIG_HFSX.to_be_bytes());
+        let wx = Wrapper::parse(&mdb).unwrap();
+        assert_eq!(wx.embed_offset, w.embed_offset);
+        assert_eq!(wx.embed_len, w.embed_len);
         mdb[124] = 0;
         assert!(Wrapper::parse(&mdb).is_none());
     }

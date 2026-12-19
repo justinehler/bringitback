@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissions for BringItBack main and pop-out preview windows. File access goes through engine commands, not the fs plugin.",
-  "windows": ["main", "preview-*"],
+  "description": "Permissions for the BringItBack main window. File access goes through engine commands, not the fs plugin.",
+  "windows": ["main"],
   "permissions": [
     "core:default",
     "dialog:allow-open",

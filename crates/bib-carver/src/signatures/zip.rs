@@ -360,7 +360,11 @@ fn parse_central(src: &mut Src<'_>, cd_start: u64, scan: &mut Scan) -> Option<(u
                 cd_end = pos;
             }
             ZIP64_EOCD => {
-                pos = pos.checked_add(12 + src.le64(pos + 4)?)?;
+                let rec_len = 12u64.checked_add(src.le64(pos + 4)?)?;
+                pos = pos.checked_add(rec_len)?;
+                if pos > src.limit() {
+                    return None;
+                }
             }
             ZIP64_LOCATOR => pos += 20,
             EOCD => {
@@ -564,6 +568,56 @@ mod tests {
         // data_start is 55: these wrap to 0, to 14, and to just past the header.
         for csize in [u64::MAX - 54, u64::MAX - 40, u64::MAX - 4, u64::MAX] {
             let d = zip64_wrapping(csize);
+            let head = d[..64].to_vec();
+            let r = with_src(&d, 0, u64::MAX, 0, |src| Zip.detect(&head, src));
+            if let Some(hit) = r {
+                assert!(!hit.size_validated);
+                assert!(hit.size <= d.len() as u64);
+            }
+        }
+    }
+
+    /// A minimal ZIP whose central directory is followed by a ZIP64 EOCD record
+    /// with an attacker-controlled `size_of_zip64_eocd` that overflows `12 + size`.
+    #[test]
+    fn zip64_eocd_size_overflow_terminates() {
+        use crate::source::testing::with_src;
+
+        for z64_size in [u64::MAX - 11, u64::MAX - 10, u64::MAX - 1, u64::MAX] {
+            let mut d = Vec::new();
+            // Local file header for "a.txt" containing "hello".
+            d.extend_from_slice(&LOCAL);
+            d.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            d.extend_from_slice(&0u16.to_le_bytes()); // flags
+            d.extend_from_slice(&0u16.to_le_bytes()); // method: store
+            d.extend_from_slice(&[0u8; 8]); // time, date, crc
+            d.extend_from_slice(&5u32.to_le_bytes()); // compressed size
+            d.extend_from_slice(&5u32.to_le_bytes()); // uncompressed size
+            d.extend_from_slice(&5u16.to_le_bytes()); // name len
+            d.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            d.extend_from_slice(b"a.txt");
+            d.extend_from_slice(b"hello");
+
+            // Central directory header for "a.txt".
+            d.extend_from_slice(&CENTRAL);
+            d.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            d.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            d.extend_from_slice(&0u16.to_le_bytes()); // flags
+            d.extend_from_slice(&0u16.to_le_bytes()); // method
+            d.extend_from_slice(&[0u8; 8]); // time, date, crc
+            d.extend_from_slice(&5u32.to_le_bytes()); // csize
+            d.extend_from_slice(&5u32.to_le_bytes()); // usize
+            d.extend_from_slice(&5u16.to_le_bytes()); // name len
+            d.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            d.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            d.extend_from_slice(&[0u8; 12]); // disk, attrs, local offset
+            d.extend_from_slice(b"a.txt");
+
+            // Hostile ZIP64 EOCD record.
+            d.extend_from_slice(&ZIP64_EOCD);
+            d.extend_from_slice(&z64_size.to_le_bytes());
+            d.extend_from_slice(&[0u8; 64]);
+
             let head = d[..64].to_vec();
             let r = with_src(&d, 0, u64::MAX, 0, |src| Zip.detect(&head, src));
             if let Some(hit) = r {

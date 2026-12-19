@@ -38,6 +38,18 @@ pub fn decode_block(src: &[u8], max_len: usize) -> Result<Vec<u8>> {
 /// that matches can refer back to (linked frame blocks, 64 KiB dictionary). Fails when
 /// `out` would grow beyond `max_total` bytes. Returns the number of bytes appended.
 pub fn decode_block_into(src: &[u8], out: &mut Vec<u8>, max_total: usize) -> Result<usize> {
+    decode_block_with_base(src, out, 0, max_total)
+}
+
+/// Like [`decode_block_into`], but matches may only back-reference bytes at or after
+/// `base` in `out` (preventing linked blocks in a concatenated frame from referencing an
+/// earlier frame's output).
+fn decode_block_with_base(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    base: usize,
+    max_total: usize,
+) -> Result<usize> {
     let start_len = out.len();
     let mut i = 0usize;
     if src.is_empty() {
@@ -66,10 +78,10 @@ pub fn decode_block_into(src: &[u8], out: &mut Vec<u8>, max_total: usize) -> Res
             len = extended(src, &mut i, len, max_total)?;
         }
         let len = len + 4;
-        if offset == 0 || offset > out.len() {
+        let available = out.len().saturating_sub(base);
+        if offset == 0 || offset > available {
             return Err(Error::corrupt(format!(
-                "LZ4 match offset {offset} outside the {} bytes decoded so far",
-                out.len()
+                "LZ4 match offset {offset} outside the {available} bytes decoded so far"
             )));
         }
         if out.len().saturating_add(len) > max_total {
@@ -201,7 +213,7 @@ fn frame(src: &[u8], mut pos: usize, out: &mut Vec<u8>, max_len: usize) -> Resul
             let block = decode_block(data, limit.saturating_sub(out.len()))?;
             out.extend_from_slice(&block);
         } else {
-            decode_block_into(data, out, limit)?;
+            decode_block_with_base(data, out, frame_start, limit)?;
         }
     }
     let produced = (out.len() - frame_start) as u64;
@@ -317,5 +329,49 @@ mod tests {
         }
         // A run that would exceed the bound.
         assert!(decode_block(&[0x1F, b'a', 1, 0, 255, 255, 10], 300).is_err());
+    }
+
+    fn linked_frame(blocks: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
+        // Version 01, linked blocks (independent=0), max block 64 KiB.
+        let desc = [0x40u8, 0x40u8];
+        out.extend_from_slice(&desc);
+        let hc = ((crate::checksum::xxhash32(&desc, 0) >> 8) & 0xFF) as u8;
+        out.push(hc);
+        for b in blocks {
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn linked_blocks_cannot_back_reference_earlier_concatenated_frame() {
+        // Valid intra-frame linked blocks: block 2 references block 1 within the same frame.
+        let b1 = [0x40u8, b'a', b'b', b'c', b'd']; // 4 literals "abcd"
+        let b2 = [0x00u8, 4, 0]; // 0 literals, match offset 4, len 4 -> "abcd"
+        let intra = linked_frame(&[&b1, &b2]);
+        assert_eq!(decode_frame(&intra, 1024).unwrap(), b"abcdabcd");
+
+        // Valid concatenated linked frames where frame 2 only references its own bytes.
+        let f2_ok = [0x10u8, b'z', 1, 0]; // 1 literal 'z', match offset 1, len 4 -> "zzzzz"
+        let mut concat_ok = linked_frame(&[&b1]);
+        concat_ok.extend_from_slice(&linked_frame(&[&f2_ok]));
+        assert_eq!(decode_frame(&concat_ok, 1024).unwrap(), b"abcdzzzzz");
+
+        // Corrupt concatenated linked frames: frame 2 tries to back-reference into frame 1.
+        let mut cross_from_start = linked_frame(&[&b1]);
+        cross_from_start.extend_from_slice(&linked_frame(&[&b2]));
+        let err = decode_frame(&cross_from_start, 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Even after emitting 1 literal in frame 2, offset 2 reaches into frame 1 and fails.
+        let f2_bad = [0x10u8, b'x', 2, 0];
+        let mut cross_past_lit = linked_frame(&[&b1]);
+        cross_past_lit.extend_from_slice(&linked_frame(&[&f2_bad]));
+        let err = decode_frame(&cross_past_lit, 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

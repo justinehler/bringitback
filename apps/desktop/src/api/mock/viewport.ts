@@ -178,7 +178,8 @@ function compile<E extends FsEntry>(ix: ViewportIndex<E>, req: ViewportRequest, 
       return !(SYSTEM_FILES.has(n) || n.startsWith("._") || (e.parentId !== null && system.has(e.parentId)));
     });
   }
-  const exclude = new Set(req.foldDuplicates && folded ? folded : []);
+  const exclude = new Set<string>(req.foldDuplicates && folded ? folded : []);
+  if (req.excludeIds) for (const id of req.excludeIds) exclude.add(id);
   return {
     filtered: tests.length > 0,
     matches: (e) => tests.every((t) => t(e)),

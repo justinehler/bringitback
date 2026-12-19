@@ -15,7 +15,7 @@
 //! [`RecentSession::interrupted`] so the UI can offer to resume it.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -272,16 +272,37 @@ impl RecentSessions {
         };
         let json = serde_json::to_vec_pretty(&idx)?;
         let path = self.index_path();
-        let tmp = self
-            .dir
-            .join(format!(".{INDEX_FILE}.{}.tmp", std::process::id()));
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
+        let mut last_err = None;
+        for _ in 0..8 {
+            let suffix = bib_io::bytes::to_hex(&crate::util::random_bytes::<8>());
+            let tmp = self
+                .dir
+                .join(format!(".{INDEX_FILE}.{}.{suffix}.tmp", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(mut f) => {
+                    let write_res = f
+                        .write_all(&json)
+                        .and_then(|()| f.flush())
+                        .and_then(|()| f.sync_all());
+                    drop(f);
+                    let res = write_res.and_then(|()| std::fs::rename(&tmp, &path));
+                    if let Err(e) = res {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e.into());
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
+        Err(last_err
+            .unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "tmp collision")
+            })
+            .into())
     }
 
     /// `.bibscan` files in the scan folders that `known` does not list.
@@ -623,5 +644,20 @@ mod tests {
         assert!(same_path(&list[0].session_path, &p1));
         assert!(reg.get(&p1).unwrap().is_some());
         assert!(reg.get(&p2).unwrap().is_none());
+    }
+
+    #[test]
+    fn save_cleans_up_temp_file_on_rename_error() {
+        let ws = tempfile::tempdir().unwrap();
+        let reg = RecentSessions::new(ws.path()).unwrap();
+        // Make the destination index path a directory so atomic rename fails.
+        std::fs::create_dir(reg.index_path()).unwrap();
+        assert!(reg.save(&[]).is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(ws.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }

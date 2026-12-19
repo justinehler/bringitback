@@ -1131,6 +1131,9 @@ pub struct ViewportRequest {
     /// Only these entries (`None`: no restriction).
     #[serde(default)]
     pub only_ids: Option<Vec<String>>,
+    /// Additional entries to leave out (e.g. perceptual duplicate copies folded in the UI).
+    #[serde(default)]
+    pub exclude_ids: Vec<String>,
     /// Leave out carved copies of named files and folded duplicates, like every other
     /// listing (default `true`).
     #[serde(default = "yes")]
@@ -1168,6 +1171,7 @@ impl ViewportRequest {
             only_verified: false,
             only_deleted: false,
             only_ids: None,
+            exclude_ids: Vec::new(),
             hide_duplicates: true,
             fold_duplicates: false,
             sort,

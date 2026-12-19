@@ -761,9 +761,13 @@ impl E01BlockDevice {
         let compressed = match e.storage {
             Storage::Compressed => true,
             Storage::Raw => false,
-            // Raw chunks are stored with a 4-byte Adler-32 (or, for the last chunk,
-            // possibly without one); anything else is compressed.
-            Storage::Unknown => stored != want + 4 && stored != want,
+            // Raw chunks are stored with a 4-byte Adler-32 (possibly padded to chunk_size
+            // for a partial final chunk, or without a footer); anything else is compressed.
+            Storage::Unknown => {
+                stored != want.saturating_add(4)
+                    && stored != want
+                    && !(want < self.chunk_size && stored == self.chunk_size.saturating_add(4))
+            }
         };
         if compressed {
             let raw = read_vec(
@@ -789,7 +793,40 @@ impl E01BlockDevice {
                     "EWF chunk {index} stores {stored} bytes, expected {want}"
                 )));
             }
-            read_vec(seg.dev.as_ref(), start, want, MAX_UNIT_BYTES, "EWF chunk")
+            let want_usize =
+                usize::try_from(want).map_err(|_| corrupt("EWF chunk length exceeds usize"))?;
+            if stored >= want.saturating_add(4) {
+                let padded = want < self.chunk_size && stored >= self.chunk_size.saturating_add(4);
+                let read_len = if padded {
+                    self.chunk_size.saturating_add(4)
+                } else {
+                    want.saturating_add(4)
+                };
+                let mut raw = read_vec(
+                    seg.dev.as_ref(),
+                    start,
+                    read_len,
+                    MAX_UNIT_BYTES + 4,
+                    "EWF chunk",
+                )?;
+                let want_ok = le_u32(&raw, want_usize)? == adler32(sub(&raw, 0, want_usize)?);
+                let padded_ok = if padded && !want_ok {
+                    let full = usize::try_from(self.chunk_size)
+                        .map_err(|_| corrupt("EWF chunk length exceeds usize"))?;
+                    le_u32(&raw, full)? == adler32(sub(&raw, 0, full)?)
+                } else {
+                    false
+                };
+                if !want_ok && !padded_ok {
+                    return Err(corrupt(format!(
+                        "EWF chunk {index} Adler-32 checksum mismatch"
+                    )));
+                }
+                raw.truncate(want_usize);
+                Ok(raw)
+            } else {
+                read_vec(seg.dev.as_ref(), start, want, MAX_UNIT_BYTES, "EWF chunk")
+            }
         }
     }
 }
@@ -1104,6 +1141,37 @@ mod tests {
                 storage: Storage::Raw
             }
         );
+    }
+
+    #[test]
+    fn raw_chunk_adler32_corruption_is_rejected() {
+        let spc = 16u32;
+        let cs = spc as usize * 512;
+        // 6 full chunks: testgen stores every 3rd chunk (index 2 in first half) raw + Adler-32.
+        let data = pattern(cs * 6);
+        let seg = testgen::e01(&data, spc, usize::MAX).remove(0);
+        let raw_chunk_slice = &data[2 * cs..3 * cs];
+        let pos = seg.windows(cs).position(|w| w == raw_chunk_slice).unwrap();
+
+        // Flip 1 byte in the raw chunk payload -> read must fail with InvalidData.
+        let mut bad_payload = seg.clone();
+        bad_payload[pos + 123] ^= 0x01;
+        let dev = E01BlockDevice::new(mem(bad_payload)).unwrap();
+        let mut buf = vec![0u8; cs];
+        let err = dev.read_exact_at((2 * cs) as u64, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Flip 1 byte in the trailing 4-byte Adler-32 footer -> read must fail with InvalidData.
+        let mut bad_footer = seg.clone();
+        bad_footer[pos + cs] ^= 0x80;
+        let dev = E01BlockDevice::new(mem(bad_footer)).unwrap();
+        let err = dev.read_exact_at((2 * cs) as u64, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Untouched segment reads cleanly.
+        let good = E01BlockDevice::new(mem(seg)).unwrap();
+        good.read_exact_at((2 * cs) as u64, &mut buf).unwrap();
+        assert_eq!(buf, raw_chunk_slice);
     }
 
     // ------------------------------------------------------------ libewf interop --

@@ -393,11 +393,16 @@ impl Backend {
                 SourceTier::Carved => &[EntrySource::RawCarved][..],
             });
         }
-        let exclude_ids = if req.fold_duplicates && view.xid.is_none() {
+        let mut exclude_ids = if req.fold_duplicates && view.xid.is_none() {
             lock(&h.folded_duplicates).as_ref().clone()
         } else {
             Vec::new()
         };
+        if !req.exclude_ids.is_empty() {
+            exclude_ids.extend(req.exclude_ids.iter().filter_map(|i| local(i)));
+            exclude_ids.sort_unstable();
+            exclude_ids.dedup();
+        }
         Ok(bib_engine::ViewportQuery {
             scope,
             search: req.search.clone().filter(|s| !s.trim().is_empty()),
@@ -457,20 +462,13 @@ impl Backend {
         let view = h.active_view();
         let q = Self::engine_viewport_query(&h, &view, &req)?;
         let creds = h.creds();
-        let (page, rows) = view.with_session(&self.inner, creds.as_ref(), |s| {
-            let page = s.query_viewport(&q)?;
-            let ids: Vec<i64> = page.entries.iter().map(|e| e.id).collect();
-            let rows = s.entries_by_ids(&ids)?;
-            Ok((page, rows))
+        let (page, details) = view.with_session(&self.inner, creds.as_ref(), |s| {
+            Ok(s.query_viewport_with_details(&q)?)
         })?;
-        // `entries_by_ids` doesn't keep the page order.
-        let mut details: HashMap<i64, EntryDetails> =
-            rows.into_iter().map(|(e, d)| (e.id, d)).collect();
         let vol = self.view_vol(&h, &view);
         let mut live = lock(&h.live);
         let mut entries = Vec::with_capacity(page.entries.len());
-        for e in &page.entries {
-            let d = details.remove(&e.id).unwrap_or_default();
+        for (e, d) in page.entries.iter().zip(&details) {
             if let Some(i) = d.fs_meta.get("inode").and_then(serde_json::Value::as_u64) {
                 live.inode_of.insert(e.id, i);
             }
@@ -478,7 +476,7 @@ impl Backend {
                 .parent_id
                 .and_then(|p| live.inode_of.get(&p).copied())
                 .unwrap_or(0);
-            entries.push(fs_entry(e, &d, vol, view.xid, parent));
+            entries.push(fs_entry(e, d, vol, view.xid, parent));
         }
         Ok(ViewportResult {
             total: page.total,
@@ -791,5 +789,82 @@ pub(super) fn remove_session_files(path: &Path) {
         let mut side = path.as_os_str().to_owned();
         side.push(ext);
         let _ = std::fs::remove_file(PathBuf::from(side));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apfs_testgen::{BuilderOptions, ContainerBuilder, Layout, VolumeBuilder};
+
+    #[test]
+    fn viewport_request_exclude_ids_deserializes_camel_case_and_filters_rows() {
+        let parsed: ViewportRequest = serde_json::from_value(serde_json::json!({
+            "scope": { "kind": "all" },
+            "sort": "name",
+            "excludeIds": ["10", "20"]
+        }))
+        .unwrap();
+        assert_eq!(parsed.exclude_ids, vec!["10", "20"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cb = ContainerBuilder::new(BuilderOptions {
+            block_count: 512,
+            ..Default::default()
+        });
+        let mut v = VolumeBuilder::new(&mut cb, "ExclVol", true);
+        v.add_file(&mut cb, "keep.jpg", b"keep-bytes", Layout::Contiguous);
+        v.add_file(&mut cb, "dup.jpg", b"dup-bytes", Layout::Contiguous);
+        cb.commit(&mut [&mut v]);
+        let img = dir.path().join("excl.img");
+        std::fs::write(
+            &img,
+            apfs_testgen::gpt::wrap_in_gpt(cb.bytes(), *b"Excl-Test-000001", *b"Excl-Test-Part01"),
+        )
+        .unwrap();
+
+        let backend = Backend::new(dir.path().join("work"), Arc::new(NullSink))
+            .with_job_delay(Duration::ZERO);
+        let dev = backend.open_disk_image(img.to_str().unwrap()).unwrap();
+        let started = backend
+            .start_scan(StartScanRequest {
+                device_id: dev.id.clone(),
+                partition_id: Some(dev.partitions[0].id.clone()),
+                mode: ScanMode::Quick,
+                auto_name_carved: None,
+                extra_device_ids: None,
+            })
+            .unwrap();
+        let done = backend
+            .wait_for_scan(&started.id, Duration::from_secs(30))
+            .unwrap();
+
+        let all = backend
+            .query_viewport(
+                &done.id,
+                ViewportRequest::new(ViewportScope::All, ViewportSort::Name),
+            )
+            .unwrap();
+        let dup = all
+            .entries
+            .iter()
+            .find(|e| e.name == "dup.jpg")
+            .expect("dup.jpg");
+        let keep = all
+            .entries
+            .iter()
+            .find(|e| e.name == "keep.jpg")
+            .expect("keep.jpg");
+
+        let mut req = ViewportRequest::new(ViewportScope::All, ViewportSort::Name);
+        req.exclude_ids = vec![dup.id.clone()];
+        let filtered = backend.query_viewport(&done.id, req.clone()).unwrap();
+        assert_eq!(filtered.total, all.total - 1);
+        assert!(filtered.entries.iter().any(|e| e.id == keep.id));
+        assert!(!filtered.entries.iter().any(|e| e.id == dup.id));
+
+        let filtered_ids = backend.query_viewport_ids(&done.id, req).unwrap();
+        assert!(filtered_ids.ids.contains(&keep.id));
+        assert!(!filtered_ids.ids.contains(&dup.id));
     }
 }

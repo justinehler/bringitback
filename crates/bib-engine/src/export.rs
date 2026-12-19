@@ -860,7 +860,7 @@ pub fn guard_output_file_for_source_path(
 }
 
 fn guard_output_target(origins: &[SourceOrigin], dest_file: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(dest_file) {
+    let dest_meta = match std::fs::symlink_metadata(dest_file) {
         Ok(m) if m.file_type().is_symlink() => {
             return Err(EngineError::InvalidArgument(format!(
                 "{} is a symbolic link; refusing to write through it",
@@ -873,15 +873,19 @@ fn guard_output_target(origins: &[SourceOrigin], dest_file: &Path) -> Result<()>
                 dest_file.display()
             )))
         }
-        _ => {}
-    }
+        Ok(m) => Some(m),
+        Err(_) => None,
+    };
     let dest_c = canonical_destination(dest_file)?;
+    let dest_c_meta = std::fs::metadata(&dest_c).ok();
     for o in origins {
         let p = match o {
             SourceOrigin::ImageFile(p) | SourceOrigin::RawDevice(p) => p,
             SourceOrigin::Provided(_) => continue,
         };
-        if std::fs::canonicalize(p).is_ok_and(|c| c == dest_c) {
+        if std::fs::canonicalize(p).is_ok_and(|c| c == dest_c)
+            || same_file_identity(p, dest_meta.as_ref(), dest_c_meta.as_ref())
+        {
             return Err(EngineError::SameDevice(format!(
                 "refusing to write over the source {} itself",
                 p.display()
@@ -889,6 +893,32 @@ fn guard_output_target(origins: &[SourceOrigin], dest_file: &Path) -> Result<()>
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn same_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+fn same_file_identity(
+    source: &Path,
+    dest_direct: Option<&std::fs::Metadata>,
+    dest_resolved: Option<&std::fs::Metadata>,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(src_meta) = std::fs::metadata(source) else {
+            return false;
+        };
+        dest_direct.is_some_and(|m| same_inode(&src_meta, m))
+            || dest_resolved.is_some_and(|m| same_inode(&src_meta, m))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (source, dest_direct, dest_resolved);
+        false
+    }
 }
 
 /// How [`open_output_file`] treats an existing file.
@@ -957,6 +987,12 @@ fn check_origin(origin: &SourceOrigin, dest_c: &Path) -> Result<()> {
                         dest_c.display()
                     )));
                 }
+            }
+            if same_file_identity(img, None, std::fs::metadata(dest_c).ok().as_ref()) {
+                return Err(EngineError::SameDevice(format!(
+                    "refusing to write over the source {} itself",
+                    img.display()
+                )));
             }
             Ok(())
         }
@@ -1069,6 +1105,11 @@ fn plan(
                         });
                     }
                 } else if (!opts.deleted_only || child.deleted) && seen.insert(child.id) {
+                    if items.len() >= MAX_ITEMS {
+                        return Err(EngineError::InvalidArgument(
+                            "too many entries to export".into(),
+                        ));
+                    }
                     items.push(Item {
                         entry: child,
                         rel: crel,
@@ -3049,6 +3090,46 @@ mod tests {
             check_destination_for_source_path(Path::new("/no/such/source"), out.path(), false)
                 .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_to_source_image_in_another_dir_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let src_dir = root.path().join("src");
+        let other_dir = root.path().join("other");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let img = src_dir.join("disk.img");
+        std::fs::write(&img, vec![0xABu8; 4096]).unwrap();
+        let link = other_dir.join("alias.img");
+        std::fs::hard_link(&img, &link).unwrap();
+
+        let source = Source::open(&img).unwrap();
+        assert!(matches!(
+            guard_output_file(&source, &link, false),
+            Err(EngineError::SameDevice(_))
+        ));
+        assert!(matches!(
+            guard_output_file(&source, &link, true),
+            Err(EngineError::SameDevice(_))
+        ));
+        assert!(matches!(
+            guard_output_file_for_source_path(&img, &link, false),
+            Err(EngineError::SameDevice(_))
+        ));
+        assert!(matches!(
+            guard_output_file_for_source_path(&img, &link, true),
+            Err(EngineError::SameDevice(_))
+        ));
+        assert!(matches!(
+            check_destination(&source, &link, false),
+            Err(EngineError::SameDevice(_))
+        ));
+        // An unrelated regular file in the other directory is still allowed.
+        let unrelated = other_dir.join("copy.img");
+        std::fs::write(&unrelated, vec![0u8; 4096]).unwrap();
+        assert!(guard_output_file(&source, &unrelated, false).is_ok());
     }
 
     #[test]

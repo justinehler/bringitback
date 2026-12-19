@@ -308,7 +308,6 @@ dependencies = [
  "bib-fs",
  "bib-io",
  "bib-partitions",
- "bib-raid",
  "fs-apfs",
  "fs-bcachefs",
  "fs-btrfs",

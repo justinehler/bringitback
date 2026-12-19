@@ -1478,10 +1478,15 @@ fn build_vg(
                         let cow_is_visible = parsed
                             .get(cow_name)
                             .is_some_and(|c| c.visible == Some(true));
-                        if lv.visible != Some(true) && cow_is_visible {
-                            // Classic LVM2 layout: hidden `snapshot0` (no VISIBLE status)
-                            // points `cow_store` at the visible snapshot LV name. Expose
-                            // under `cow_name` and hide `snapshot0`.
+                        let is_lvm_snapshot_link =
+                            lv.name.strip_prefix("snapshot").is_some_and(|rest| {
+                                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                            });
+                        if (lv.visible != Some(true) || is_lvm_snapshot_link) && cow_is_visible {
+                            // Classic LVM2 layout: internal `snapshot<N>` link LV points
+                            // `cow_store` at the user-named visible snapshot LV (real LVM2
+                            // writes `VISIBLE` on both `snapshot0` and the COW LV). Expose
+                            // under `cow_name` and hide `snapshot<N>`.
                             internal.insert(lv.name.clone());
                             snapshot_aliases.insert(cow_name.clone(), lv.name.clone());
                         } else {
@@ -3002,5 +3007,96 @@ external_origin = "thick_base"
         expected.extend_from_slice(&b0); // block 0 mapped in dm-thin
         expected.extend_from_slice(&thick1); // block 1 falls back to thick_base external_origin!
         assert_eq!(read_all(&**snap.device.as_ref().unwrap()), expected);
+    }
+
+    #[test]
+    fn classic_lvm2_visible_snapshot0_aliases_under_cow_lv_name() {
+        let pv_uuid = "PVSN0111112222333344445555666666";
+        let ext = 16 * 1024usize;
+        let orig0 = pattern(ext, 0x31);
+        let orig1 = pattern(ext, 0x32);
+        let old_chunk0 = pattern(4096, 0x99);
+
+        // Extent 0..2: origin_vol; Extent 2..4: cow_snap (raw COW store)
+        let mut cow = vec![0u8; ext * 2];
+        cow[0..4].copy_from_slice(&DM_SNAP_MAGIC.to_le_bytes());
+        cow[4..8].copy_from_slice(&1u32.to_le_bytes()); // valid
+        cow[8..12].copy_from_slice(&1u32.to_le_bytes()); // version
+        cow[12..16].copy_from_slice(&8u32.to_le_bytes()); // 8 sectors = 4096 B chunk
+                                                          // Chunk 1 (offset 4096): exception table -> old_chunk=0, new_chunk=2
+        cow[4096..4104].copy_from_slice(&0u64.to_le_bytes());
+        cow[4104..4112].copy_from_slice(&2u64.to_le_bytes());
+        // Chunk 2 (offset 8192): saved pre-overwrite data for chunk 0
+        cow[8192..8192 + 4096].copy_from_slice(&old_chunk0);
+
+        let mut pe_data = Vec::new();
+        pe_data.extend_from_slice(&orig0);
+        pe_data.extend_from_slice(&orig1);
+        pe_data.extend_from_slice(&cow);
+
+        // Matches real Linux lvm2 metadata where BOTH `cow_snap` and `snapshot0`
+        // carry `status = ["READ", "WRITE", "VISIBLE"]`.
+        let vg_text = format!(
+            r#"vg_real_snap {{
+id = "VGSN01-1111-2222-3333-4444-5555-666666"
+seqno = 5
+extent_size = 32
+physical_volumes {{
+pv0 {{
+id = "{pv}"
+dev_size = 4096
+pe_start = 2048
+pe_count = 4
+}}
+}}
+logical_volumes {{
+origin_vol {{
+id = "ORIG01-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE", "VISIBLE"]
+segment1 {{
+start_extent = 0
+extent_count = 2
+type = "striped"
+stripe_count = 1
+stripes = ["pv0", 0]
+}}
+}}
+cow_snap {{
+id = "COWS01-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE", "VISIBLE"]
+segment1 {{
+start_extent = 0
+extent_count = 2
+type = "striped"
+stripe_count = 1
+stripes = ["pv0", 2]
+}}
+}}
+snapshot0 {{
+id = "LINK01-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE", "VISIBLE"]
+segment1 {{
+start_extent = 0
+extent_count = 2
+type = "snapshot"
+chunk_size = 8
+origin = "origin_vol"
+cow_store = "cow_snap"
+}}
+}}
+}}
+}}"#,
+            pv = dashed(pv_uuid),
+        );
+
+        let dev = build_pv(pv_uuid, &vg_text, &pe_data);
+        let vgs = assemble_lvm(&[dev]);
+        assert_eq!(vgs.len(), 1);
+        let names: Vec<&str> = vgs[0].lvs.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["origin_vol", "cow_snap"]);
+        let snap = vgs[0].lvs.iter().find(|l| l.name == "cow_snap").unwrap();
+        let got = read_all(&**snap.device.as_ref().unwrap());
+        assert_eq!(&got[..4096], &old_chunk0[..]);
+        assert_eq!(&got[4096..ext], &orig0[4096..]);
     }
 }

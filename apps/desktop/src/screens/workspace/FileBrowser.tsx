@@ -18,6 +18,8 @@ import {
 import {
   displayPath,
   filtersActive,
+  folderCheckState,
+  listingSelectAllState,
   matchingDescendantFiles,
   pathOf,
   roots,
@@ -905,7 +907,8 @@ function ChkRecoveryBanner() {
 
 /* ------------------------------ interactions ----------------------------- */
 
-function useRowInteractions(items: FsEntry[], indexById: ReadonlyMap<string, number>) {
+function useRowInteractions(listing: ListingResult, indexById: ReadonlyMap<string, number>) {
+  const { items } = listing;
   const focusedId = useApp((s) => s.focusedId);
   const focus = useApp((s) => s.focus);
   const toggleSelect = useApp((s) => s.toggleSelect);
@@ -920,9 +923,24 @@ function useRowInteractions(items: FsEntry[], indexById: ReadonlyMap<string, num
   const [ctxMenu, setCtxMenu] = useState<{ entry: FsEntry; x: number; y: number } | null>(null);
 
   const hideDup = effectiveDup.active ? effectiveDup.index.hidden : null;
+  const narrowed = filtersActive(filters) || effectiveDup.active;
+  const folderMatchingIds = useMemo(() => {
+    if (!narrowed || listing.mode !== "folder") return null;
+    const map = new Map<string, string[]>();
+    for (const item of items) {
+      if (item.kind === "folder") {
+        map.set(item.id, matchingDescendantFiles(children, entries, entryMeta, item.id, filters, hideDup));
+      }
+    }
+    return map;
+  }, [narrowed, listing.mode, items, children, entries, entryMeta, filters, hideDup]);
+
   const filesOf = useCallback(
-    (e: FsEntry) => (e.kind === "folder" ? matchingDescendantFiles(children, entries, entryMeta, e.id, filters, hideDup) : [e.id]),
-    [children, entries, entryMeta, filters, hideDup],
+    (e: FsEntry) => {
+      if (e.kind !== "folder") return [e.id];
+      return folderMatchingIds?.get(e.id) ?? matchingDescendantFiles(children, entries, entryMeta, e.id, filters, hideDup);
+    },
+    [folderMatchingIds, children, entries, entryMeta, filters, hideDup],
   );
 
   const onContextMenu = useCallback(
@@ -1001,7 +1019,7 @@ function useRowInteractions(items: FsEntry[], indexById: ReadonlyMap<string, num
     [items, indexById, focusedId, focus, filesOf, toggleSelect, selection, onOpen],
   );
 
-  return { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, selection, toggleSelect };
+  return { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, folderMatchingIds, selection, toggleSelect };
 }
 
 function NestedImageContextMenu({ menu, onClose }: { menu: { entry: FsEntry; x: number; y: number } | null; onClose: () => void }) {
@@ -1125,7 +1143,7 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
   const autoFreezeListing = useApp((s) => s.autoFreezeListing);
-  const { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, selection, toggleSelect } = useRowInteractions(items, indexById);
+  const { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, folderMatchingIds, selection, toggleSelect } = useRowInteractions(listing, indexById);
   const onCheck = useCallback((e: FsEntry, v: boolean) => toggleSelect(filesOf(e), v), [toggleSelect, filesOf]);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const entries = useApp((s) => s.entries);
@@ -1247,25 +1265,10 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
   }, [focusedId, setScrollTop]);
 
   // O(1) when nothing is selected; avoid allocating an N-element array on every scan batch.
-  const { allSelected, someSelected } = useMemo(() => {
-    if (selection.size === 0 || items.length === 0) return { allSelected: false, someSelected: false };
-    let anySel = false;
-    let anyUnsel = false;
-    for (const item of items) {
-      if (item.kind === "file") {
-        if (selection.has(item.id)) anySel = true;
-        else anyUnsel = true;
-      } else {
-        const tot = totals.get(item.id) ?? 0;
-        if (tot === 0) continue;
-        const sel = selected.get(item.id) ?? 0;
-        if (sel > 0) anySel = true;
-        if (sel < tot) anyUnsel = true;
-      }
-      if (anySel && anyUnsel) break;
-    }
-    return { allSelected: anySel && !anyUnsel, someSelected: anySel && anyUnsel };
-  }, [items, selection, totals, selected]);
+  const { allSelected, someSelected } = useMemo(
+    () => listingSelectAllState(items, selection, totals, selected, folderMatchingIds),
+    [items, selection, totals, selected, folderMatchingIds],
+  );
   const showPath = listing.mode === "view";
 
   const header = (key: SortKey, label: string, align: "left" | "right" = "left") => (
@@ -1312,6 +1315,10 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
             const idx = range.start + i;
             const isFolder = e.kind === "folder";
             const total = isFolder ? (totals.get(e.id) ?? 0) : 1;
+            const folderCheck =
+              isFolder && folderMatchingIds
+                ? folderCheckState(total, selected.get(e.id) ?? 0, folderMatchingIds.get(e.id) ?? [], selection)
+                : null;
             return (
               <ListRow
                 key={e.id}
@@ -1320,7 +1327,8 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
                 top={idx * ROW_H + range.offset}
                 focused={focusedId === e.id}
                 total={total}
-                sel={isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0}
+                sel={isFolder ? (folderCheck ? folderCheck.selected : (selected.get(e.id) ?? 0)) : selection.has(e.id) ? 1 : 0}
+                selectableTotal={folderCheck ? folderCheck.selectable : undefined}
                 bytes={isFolder ? (folderBytes.get(e.id) ?? 0) : 0}
                 showPath={showPath}
                 path={showPath ? displayPath(entries, e) : null}
@@ -1351,7 +1359,7 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
   const filters = useApp((s) => s.filters);
   const sort = useApp((s) => s.sort);
   const autoFreezeListing = useApp((s) => s.autoFreezeListing);
-  const { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, selection, toggleSelect } = useRowInteractions(items, indexById);
+  const { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, folderMatchingIds, selection, toggleSelect } = useRowInteractions(listing, indexById);
   const onCheck = useCallback((e: FsEntry, v: boolean) => toggleSelect(filesOf(e), v), [toggleSelect, filesOf]);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const recoveredIds = useApp((s) => s.recoveredIds);
@@ -1503,6 +1511,11 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
             >
               {slice.map((e, i) => {
                 const isFolder = e.kind === "folder";
+                const total = isFolder ? (totals.get(e.id) ?? 0) : 1;
+                const folderCheck =
+                  isFolder && folderMatchingIds
+                    ? folderCheckState(total, selected.get(e.id) ?? 0, folderMatchingIds.get(e.id) ?? [], selection)
+                    : null;
                 return (
                   <GridTile
                     key={e.id}
@@ -1510,8 +1523,9 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
                     idx={start + i}
                     sessionId={session.id}
                     focused={focusedId === e.id}
-                    total={isFolder ? (totals.get(e.id) ?? 0) : 1}
-                    sel={isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0}
+                    total={total}
+                    sel={isFolder ? (folderCheck ? folderCheck.selected : (selected.get(e.id) ?? 0)) : selection.has(e.id) ? 1 : 0}
+                    selectableTotal={folderCheck ? folderCheck.selectable : undefined}
                     bytes={isFolder ? (folderBytes.get(e.id) ?? 0) : 0}
                     copies={isFolder ? undefined : copiesOf?.get(e.id)}
                     recovered={!isFolder && recoveredIds.has(e.id)}

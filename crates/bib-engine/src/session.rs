@@ -3836,6 +3836,67 @@ impl ScanSession {
         })
     }
 
+    /// Like [`ScanSession::query_viewport`], but fetches each row's summary
+    /// [`EntryDetails`] (`fs_meta`, `content_status`, `duplicate_of`, with `extents` left
+    /// empty) in the same SQL query so callers avoid N+1 per-row lookups and extent JSON
+    /// deserialization. `details[i]` corresponds to `page.entries[i]` in exact page order.
+    pub fn query_viewport_with_details(
+        &self,
+        q: &ViewportQuery,
+    ) -> Result<(ViewportPage, Vec<EntryDetails>)> {
+        let mut v = self.view_sql(q)?;
+        let (total, folders): (i64, f64) = self.conn.query_row(
+            &format!(
+                "{}SELECT COUNT(*), TOTAL(kind = 'directory') FROM entries WHERE {}",
+                v.with, v.cond
+            ),
+            v.params(),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let limit = match q.limit {
+            0 => DEFAULT_PAGE,
+            n => n.min(MAX_PAGE),
+        };
+        let li = v.bind(size_to_db(limit));
+        let oi = v.bind(size_to_db(q.offset));
+        let sql = format!(
+            "{}SELECT {ENTRY_COLS}, '[]', fs_meta, \
+             (SELECT c.status FROM content_checks c WHERE c.entry_id = entries.id), \
+             (SELECT d.canonical_id FROM duplicates d WHERE d.entry_id = entries.id) \
+             FROM entries WHERE {} ORDER BY {} LIMIT {li} OFFSET {oi}",
+            v.with, v.cond, v.order
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let mut entries = Vec::new();
+        let mut details = Vec::new();
+        let rows = st.query_map(v.params(), |r| {
+            Ok((
+                row_to_entry(r)?,
+                Self::details_from_row(r, ENTRY_COL_COUNT)?,
+            ))
+        })?;
+        for row in rows {
+            let (entry, detail) = row?;
+            entries.push(entry);
+            details.push(detail);
+        }
+        Ok((
+            ViewportPage {
+                total: db_to_size(total),
+                folder_total: if folders.is_finite() && folders > 0.0 {
+                    folders as u64
+                } else {
+                    0
+                },
+                offset: q.offset,
+                limit,
+                entries,
+                search_indexed: v.search_indexed,
+            },
+            details,
+        ))
+    }
+
     /// Rows matching `q` in total (its offset and limit are ignored).
     pub fn count_viewport(&self, q: &ViewportQuery) -> Result<u64> {
         let v = self.view_sql(q)?;
@@ -5971,5 +6032,77 @@ mod tests {
         assert_eq!(cp_diff.added.len(), 1);
         assert_eq!(cp_diff.added[0].path, "/docs/live_only.txt");
         assert!(cp_diff.modified.is_empty());
+    }
+
+    #[test]
+    fn query_viewport_with_details_matches_entries_and_summary_details_in_order() {
+        let mut s = ScanSession::in_memory().unwrap();
+        let make = |fs_id: u64, name: &str, size: u64, inode: u64| FsEntry {
+            id: fs_id,
+            parent_id: None,
+            name: name.to_string(),
+            path: format!("/{name}"),
+            kind: EntryKind::File,
+            size,
+            created: None,
+            modified: Some(1_700_000_000),
+            accessed: None,
+            deleted: true,
+            source: EntrySource::DeletedFast,
+            health: RecoveryHealth::Intact,
+            extents: vec![bib_fs::ExtentRun {
+                logical_offset: 0,
+                phys_offset: Some(4096 * fs_id),
+                len: size,
+            }],
+            fs_meta: serde_json::json!({ "inode": inode }),
+        };
+        let inserted = s
+            .insert_fs_entries(&[
+                make(1, "z_large.jpg", 9000, 101),
+                make(2, "a_small.jpg", 1000, 102),
+                make(3, "m_mid.jpg", 5000, 103),
+            ])
+            .unwrap();
+        s.set_content_statuses(&[
+            (inserted[0].id, ContentStatus::Verified),
+            (inserted[1].id, ContentStatus::ZeroedTrim),
+        ])
+        .unwrap();
+        s.replace_duplicates(&[(inserted[2].id, inserted[0].id, "dup-group".to_string())])
+            .unwrap();
+
+        let q = ViewportQuery {
+            scope: ViewScope::All,
+            sort: ViewSortKey::Size,
+            descending: true,
+            hide_duplicates: false,
+            offset: 0,
+            limit: 10,
+            ..ViewportQuery::default()
+        };
+        let plain = s.query_viewport(&q).unwrap();
+        let (page, details) = s.query_viewport_with_details(&q).unwrap();
+        assert_eq!(page, plain);
+        assert_eq!(details.len(), 3);
+
+        // Descending by size: z_large (9000), m_mid (5000), a_small (1000).
+        assert_eq!(page.entries[0].name, "z_large.jpg");
+        assert_eq!(details[0].content_status, Some(ContentStatus::Verified));
+        assert_eq!(details[0].duplicate_of, None);
+        assert_eq!(details[0].fs_meta["inode"], 101);
+        assert!(details[0].extents.is_empty());
+
+        assert_eq!(page.entries[1].name, "m_mid.jpg");
+        assert_eq!(details[1].content_status, None);
+        assert_eq!(details[1].duplicate_of, Some(inserted[0].id));
+        assert_eq!(details[1].fs_meta["inode"], 103);
+        assert!(details[1].extents.is_empty());
+
+        assert_eq!(page.entries[2].name, "a_small.jpg");
+        assert_eq!(details[2].content_status, Some(ContentStatus::ZeroedTrim));
+        assert_eq!(details[2].duplicate_of, None);
+        assert_eq!(details[2].fs_meta["inode"], 102);
+        assert!(details[2].extents.is_empty());
     }
 }

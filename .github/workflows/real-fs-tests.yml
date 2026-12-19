@@ -1170,9 +1170,11 @@ jobs:
             Copy-Item $mirrorBin "${lMirror}:\mirror.bin"
             Write-VolumeCache -DriveLetter $lMirror
 
-            # Take virtual disks offline and cleanly detach all 3 VHDXs.
-            Disconnect-VirtualDisk -FriendlyName "BibSimple"
-            Disconnect-VirtualDisk -FriendlyName "BibMirror"
+            # Take virtual disks offline, make pool read-only, and cleanly detach all 3 VHDXs.
+            foreach ($vd in @("BibSimple", "BibMirror")) {
+              Get-VirtualDisk -FriendlyName $vd | Get-Disk | Set-Disk -IsOffline $true
+            }
+            Set-StoragePool -FriendlyName $PoolName -IsReadOnly $true
             Start-Sleep -Milliseconds 500
             foreach ($p in $VhdxPaths) {
               Detach-VhdxSafe $p
@@ -1194,7 +1196,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             foreach ($vd in @("BibSimple", "BibMirror")) {
-              try { Disconnect-VirtualDisk -FriendlyName $vd -ErrorAction SilentlyContinue } catch {}
+              try { Get-VirtualDisk -FriendlyName $vd -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue | Set-Disk -IsOffline $true -ErrorAction SilentlyContinue } catch {}
             }
             foreach ($p in $VhdxPaths) {
               Detach-VhdxSafe $p

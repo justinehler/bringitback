@@ -639,9 +639,10 @@ fn parse_create_table(name: &str, root: u32, sql: &str) -> Option<SqliteTableSch
         ) {
             let du = def.to_ascii_uppercase();
             if let Some(pk) = du.find("PRIMARY KEY")
-                && let (Some(o), Some(c)) = (def[pk..].find('('), def[pk..].find(')'))
+                && let Some(o) = def[pk..].find('(')
+                && let Some(rel_c) = def[pk + o + 1..].find(')')
             {
-                let cols = &def[pk + o + 1..pk + c];
+                let cols = &def[pk + o + 1..pk + o + 1 + rel_c];
                 table_pk = Some(
                     split_top_level(cols)
                         .iter()
@@ -1626,6 +1627,18 @@ mod tests {
             parse_create_table("w", 4, "CREATE TABLE w(a PRIMARY KEY, b) WITHOUT ROWID").is_none()
         );
         assert!(parse_create_table("v", 5, "CREATE VIRTUAL TABLE v USING fts5(a)").is_none());
+    }
+
+    #[test]
+    fn hostile_primary_key_constraint_does_not_panic() {
+        for sql in [
+            "CREATE TABLE t (a INT, PRIMARY KEY) x(",
+            "CREATE TABLE t (a INT, PRIMARY KEY) x()",
+            "CREATE TABLE t (a INT, PRIMARY KEY) x(a))",
+        ] {
+            let t = parse_create_table("t", 2, sql).expect("should parse column a without panic");
+            assert_eq!(t.columns, vec!["a"]);
+        }
     }
 
     #[test]
