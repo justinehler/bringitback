@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Tallenna korjattu kuva",
     "photoRepairedToast": "Korjattiin ”{{name}}”",
     "inspectNestedImage": "Tutki levykuvan sisältöä",
-    "nestedImageOpenedToast": "Sisäkkäinen levykuva ”{{name}}” avattu"
+    "nestedImageOpenedToast": "Sisäkkäinen levykuva ”{{name}}” avattu",
+    "retrySourceDrive": "Lähdeasema",
+    "retrySourceDriveAria": "Alkuperäinen lähdeasema lukukelvottomien sektorien uudelleenlukemiseen",
+    "retryNeedsSourceDrive": "Liitä alkuperäinen lähdeasema erikseen, jotta lukukelvottomia sektoreita voidaan yrittää lukea uudelleen",
+    "retryStart": "Yritä uudelleen"
   },
   "inspector": {
     "fsRecord": "Tiedostojärjestelmätietue",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "Avaa WD-silta asemassa ”{{name}}”",
     "unlockWdBody": "Tämä Western Digital -kotelo salaa sektorit USB-sillan kautta. Anna aseman salasana tai jätä tyhjäksi, jos salasanaa ei ole asetettu.",
     "wdPasswordOptional": "Aseman salasana (jätä tyhjäksi, jos ei ole)",
-    "wdPasswordPlaceholder": "Valinnainen salasana"
+    "wdPasswordPlaceholder": "Valinnainen salasana",
+    "runQuickTriage": "Pikatarkistus",
+    "runQuickTriageTooltip": "Tarkista asema TRIM-tyhjennyksen, vaurioituneiden sektorien, väärennetyn kapasiteetin tai laitteistosalauksen varalta ennen skannausta",
+    "noIssuesFoundToast": "Pikatarkistus ei löytänyt kiireellisiä ongelmia tältä asemalta."
   },
   "chk": {
     "bannerText": "Tältä taltiolta löytyi Windowsin CHKDSK-katkelmia (FOUND.000 / .CHK).",

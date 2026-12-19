@@ -440,7 +440,11 @@
     "saveRepairedPhotoTitle": "Lưu ảnh đã sửa",
     "photoRepairedToast": "Đã sửa “{{name}}”",
     "inspectNestedImage": "Kiểm tra bên trong ảnh đĩa",
-    "nestedImageOpenedToast": "Đã mở ảnh đĩa lồng nhau “{{name}}”"
+    "nestedImageOpenedToast": "Đã mở ảnh đĩa lồng nhau “{{name}}”",
+    "retrySourceDrive": "Ổ đĩa nguồn",
+    "retrySourceDriveAria": "Ổ đĩa nguồn gốc để thử đọc lại các sector không đọc được",
+    "retryNeedsSourceDrive": "Kết nối riêng ổ đĩa nguồn gốc để thử đọc lại các sector không đọc được",
+    "retryStart": "Thử lại"
   },
   "inspector": {
     "fsRecord": "Bản ghi hệ thống tệp",
@@ -1131,7 +1135,10 @@
     "unlockWdTitle": "Mở khóa cầu USB WD trên “{{name}}”",
     "unlockWdBody": "Hộp ổ Western Digital này mã hóa sector qua cầu USB. Nhập mật khẩu ổ đĩa hoặc để trống nếu chưa đặt mật khẩu.",
     "wdPasswordOptional": "Mật khẩu ổ đĩa (để trống nếu không có)",
-    "wdPasswordPlaceholder": "Mật khẩu tùy chọn"
+    "wdPasswordPlaceholder": "Mật khẩu tùy chọn",
+    "runQuickTriage": "Kiểm tra nhanh",
+    "runQuickTriageTooltip": "Kiểm tra ổ đĩa này về xóa TRIM, sector lỗi, dung lượng giả hoặc mã hóa phần cứng trước khi quét",
+    "noIssuesFoundToast": "Kiểm tra nhanh không phát hiện vấn đề khẩn cấp nào trên ổ đĩa này."
   },
   "chk": {
     "bannerText": "Đã tìm thấy các mảnh Windows CHKDSK (FOUND.000 / .CHK) trên ổ đĩa này.",

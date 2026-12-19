@@ -179,6 +179,8 @@ type OpenedMembers = (Vec<(String, OpenedBlock)>, Vec<RaidMemberProbe>);
 /// A device opened as a RAID member or an unlock target.
 pub(super) struct OpenedBlock {
     pub device: Arc<dyn BlockDevice>,
+    /// Additional member devices when this block belongs to a multi-device pool.
+    pub extra_devices: Vec<Arc<dyn BlockDevice>>,
     pub roots: Vec<PathBuf>,
     pub label: String,
     /// Source path + partition (for deterministic ids).
@@ -242,54 +244,54 @@ fn json_strings(v: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Reads the pool membership of a Btrfs / ZFS member disk (`None` for anything else).
-/// The cheap superblock probe runs first; only pool members are mounted.
-fn pool_member(inner: &Inner, dev: &Arc<dyn BlockDevice>) -> Option<PoolMember> {
+/// Extracts Btrfs / ZFS pool membership directly from a superblock / label [`bib_fs::ProbeResult`]
+/// without mounting a single member in isolation (so multi-vdev ZFS RAID-Z and multi-device Btrfs
+/// RAID0/5/6 pools discover and group cleanly even when disk 0 alone cannot open).
+fn pool_member_from_probe(result: &bib_fs::ProbeResult, dev_len: u64) -> Option<PoolMember> {
     use bib_fs::FilesystemKind as F;
-    let probed = inner.registry.best_match(dev.as_ref())?;
-    if !matches!(probed.result.kind, F::Btrfs | F::Zfs) {
+    if !matches!(result.kind, F::Btrfs | F::Zfs) {
         return None;
     }
-    let fs = probed.driver.open(Arc::clone(dev)).ok()?;
-    let info = fs.info();
-    let d = &info.details;
-    let uuid = info.uuid.clone().or(probed.result.uuid.clone())?;
-    let mut warnings = json_strings(d.get("warnings"));
-    match info.kind {
+    let d = &result.details;
+    let uuid = result.uuid.clone()?;
+    let warnings = json_strings(d.get("warnings"));
+    let size = if result.total_bytes > 0 {
+        result.total_bytes
+    } else {
+        dev_len
+    };
+    match result.kind {
         F::Btrfs => {
             let devs = d.get("devices");
-            let num = devs
-                .and_then(|x| x.get("num_devices"))
+            let num = d
+                .get("num_devices")
+                .or_else(|| devs.and_then(|x| x.get("num_devices")))
                 .and_then(serde_json::Value::as_u64);
-            let missing = devs
-                .and_then(|x| x.get("missing"))
-                .and_then(serde_json::Value::as_array)
-                .map_or(0, Vec::len) as u64;
-            let degraded = devs
-                .and_then(|x| x.get("degraded_chunks"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let devid = d.get("devid").and_then(serde_json::Value::as_u64);
+            let devid = d
+                .get("devid")
+                .or_else(|| devs.and_then(|x| x.get("devid")))
+                .and_then(serde_json::Value::as_u64);
             let data_profile = devs
                 .and_then(|x| x.get("profiles"))
                 .and_then(|x| x.get("data"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string);
-            if missing > 0 && degraded > 0 {
-                warnings.insert(
-                    0,
-                    format!(
-                        "{degraded} chunk{} of this filesystem also live on {missing} other \
-                         member disk{}; data stored only there reads as zeros and the files \
-                         touching it are marked damaged.",
-                        if degraded == 1 { "" } else { "s" },
-                        if missing == 1 { "" } else { "s" },
-                    ),
-                );
-            }
+            let sb_damaged = u64::from(
+                d.get("primary_superblock_damaged")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let csum_bad = u64::from(
+                !d.get("checksum_valid")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true),
+            );
+            let degraded = sb_damaged + csum_bad + warnings.len() as u64;
             let mut detail = match (devid, num) {
                 (Some(i), Some(n)) => format!("Btrfs device {i} of {n}"),
-                _ => "Btrfs member device".to_string(),
+                (Some(i), None) => format!("Btrfs device {i}"),
+                (None, Some(n)) => format!("Btrfs member ({n} devices)"),
+                (None, None) => "Btrfs member device".to_string(),
             };
             if let Some(p) = data_profile {
                 detail.push_str(&format!(" · data {p}"));
@@ -297,12 +299,12 @@ fn pool_member(inner: &Inner, dev: &Arc<dyn BlockDevice>) -> Option<PoolMember> 
             Some(PoolMember {
                 kind: VirtualKind::BtrfsPool,
                 uuid,
-                name: info.label.clone().unwrap_or_else(|| "Btrfs pool".into()),
+                name: result.label.clone().unwrap_or_else(|| "Btrfs pool".into()),
                 detail,
                 expected: num,
                 degraded,
                 warnings,
-                size: dev.len(),
+                size,
             })
         }
         _ => {
@@ -320,28 +322,48 @@ fn pool_member(inner: &Inner, dev: &Arc<dyn BlockDevice>) -> Option<PoolMember> 
                 .and_then(|v| v.get("top_level_vdevs"))
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1);
+            let top_id = vdev
+                .and_then(|v| v.get("top_level_vdev"))
+                .and_then(serde_json::Value::as_u64);
             let index = vdev
                 .and_then(|v| v.get("member_index"))
                 .and_then(serde_json::Value::as_u64);
             let detail = match (index, members) {
                 (Some(i), Some(n)) => format!("ZFS {kind} member {} of {n}", i + 1),
+                _ if top > 1 => match top_id {
+                    Some(tid) => format!("ZFS {kind} vdev {} of {top}", tid + 1),
+                    None => format!("ZFS {kind} ({top} vdevs)"),
+                },
                 _ => format!("ZFS {kind} disk"),
             };
-            let expected = members.map(|n| n.saturating_mul(top.max(1)));
-            // The vdev warnings name exactly what this disk alone can't read.
-            let degraded = warnings.len() as u64;
+            let expected = members
+                .map(|n| n.saturating_mul(top.max(1)))
+                .or_else(|| (top > 1).then_some(top));
+            let label_damaged = u64::from(
+                d.get("primary_label_damaged")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let degraded = label_damaged + warnings.len() as u64;
             Some(PoolMember {
                 kind: VirtualKind::ZfsPool,
                 uuid,
-                name: info.label.clone().unwrap_or_else(|| "ZFS pool".into()),
+                name: result.label.clone().unwrap_or_else(|| "ZFS pool".into()),
                 detail,
                 expected,
                 degraded,
                 warnings,
-                size: dev.len(),
+                size,
             })
         }
     }
+}
+
+/// Reads the pool membership of a Btrfs / ZFS member disk (`None` for anything else)
+/// purely from its superblock / label probe, without mounting a single disk alone.
+fn pool_member(inner: &Inner, dev: &Arc<dyn BlockDevice>) -> Option<PoolMember> {
+    let probed = inner.registry.best_match(dev.as_ref())?;
+    pool_member_from_probe(&probed.result, dev.len())
 }
 
 /// A [`PoolGroup`] with each member's own description.
@@ -676,6 +698,7 @@ impl Backend {
         if let Some(v) = self.container_for(id) {
             return Ok(OpenedBlock {
                 device: Arc::clone(&v.device),
+                extra_devices: v.extra_devices.clone(),
                 roots: v.roots.clone(),
                 label: v.name.clone(),
                 key: format!("{VIRTUAL_PREFIX}{}", v.id),
@@ -684,6 +707,7 @@ impl Backend {
         if let Some(v) = self.virtual_by_id(id) {
             return Ok(OpenedBlock {
                 device: Arc::clone(&v.device),
+                extra_devices: v.extra_devices.clone(),
                 roots: v.roots.clone(),
                 label: v.name.clone(),
                 key: format!("{VIRTUAL_PREFIX}{}", v.id),
@@ -698,10 +722,10 @@ impl Backend {
         };
         let r = self.resolve_target(&device_id, partition.as_deref())?;
         let source = self.open_source(&r.source_path)?;
-        let device = match r.target {
-            bib_engine::TargetChoice::Auto => source.auto_target(&self.inner.registry)?.0.device,
-            bib_engine::TargetChoice::WholeDevice => source.target(None)?.device,
-            bib_engine::TargetChoice::Partition(n) => source.target(Some(n))?.device,
+        let target = match r.target {
+            bib_engine::TargetChoice::Auto => source.auto_target(&self.inner.registry)?.0,
+            bib_engine::TargetChoice::WholeDevice => source.target(None)?,
+            bib_engine::TargetChoice::Partition(n) => source.target(Some(n))?,
         };
         let info = self.device_info_cached(&device_id);
         let label = match (&info, &partition) {
@@ -715,7 +739,8 @@ impl Backend {
             (None, _) => display_name(&r.source_path),
         };
         Ok(OpenedBlock {
-            device,
+            device: target.device,
+            extra_devices: target.extra_devices,
             roots: self.source_roots(&r.source_path),
             label,
             key: format!(
@@ -1726,7 +1751,12 @@ impl Backend {
             let mut all = Vec::with_capacity(1 + extra_devices.len());
             all.push(Arc::clone(&device));
             all.extend(extra_devices.iter().cloned());
-            Source::open_multi_pool(all, vpath, &self.inner.registry)?
+            Source::open_multi_pool_with_origins(
+                all,
+                origins_from_roots(&roots),
+                vpath,
+                &self.inner.registry,
+            )?
         };
         let inspected = source.inspect(&self.inner.registry);
         lock(&self.inner.virtuals).insert(
@@ -1769,8 +1799,10 @@ impl Backend {
         let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
         let id = hash_id("vpool", &key_refs);
         let vpath = virtual_path(&id);
-        let source = Source::open_multi_pool(
+        let deduped_roots = dedup_paths(all_roots.into_iter());
+        let source = Source::open_multi_pool_with_origins(
             all_devs,
+            origins_from_roots(&deduped_roots),
             vpath.to_string_lossy().into_owned(),
             &self.inner.registry,
         )?;
@@ -1782,7 +1814,7 @@ impl Backend {
                 name: inspected.descriptor.name.clone(),
                 device: primary_device,
                 extra_devices: extra_devs,
-                roots: dedup_paths(all_roots.into_iter()),
+                roots: deduped_roots,
                 origin: VirtualOrigin::Pool,
                 info: inspected,
                 temp_path: None,
@@ -2119,6 +2151,19 @@ fn candidate_id(kind: VirtualKind, uuid: &str, name: &str) -> String {
     hash_id("vdev", &[&k, uuid, name])
 }
 
+fn origins_from_roots(roots: &[PathBuf]) -> Vec<bib_engine::SourceOrigin> {
+    roots
+        .iter()
+        .map(|p| {
+            if bib_engine::devices::is_raw_device_path(p) {
+                bib_engine::SourceOrigin::RawDevice(p.clone())
+            } else {
+                bib_engine::SourceOrigin::ImageFile(p.clone())
+            }
+        })
+        .collect()
+}
+
 pub(super) fn dedup_paths(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for p in paths {
@@ -2180,17 +2225,27 @@ pub(super) fn source_roots(inner: &Inner, path: &Path) -> Vec<PathBuf> {
 pub(super) fn open_virtual(inner: &Inner, path: &Path) -> Option<BridgeResult<Source>> {
     let s = path.to_string_lossy().into_owned();
     if let Some(id) = s.strip_prefix(VIRTUAL_PREFIX) {
-        let entry = lock(&inner.virtuals)
-            .get(id)
-            .map(|v| (Arc::clone(&v.device), v.extra_devices.clone()));
+        let entry = lock(&inner.virtuals).get(id).map(|v| {
+            (
+                Arc::clone(&v.device),
+                v.extra_devices.clone(),
+                v.roots.clone(),
+            )
+        });
         return Some(match entry {
-            Some((d, extras)) if !extras.is_empty() => {
+            Some((d, extras, roots)) if !extras.is_empty() => {
                 let mut all = Vec::with_capacity(1 + extras.len());
                 all.push(d);
                 all.extend(extras);
-                Source::open_multi_pool(all, s.clone(), &inner.registry).map_err(BridgeError::from)
+                Source::open_multi_pool_with_origins(
+                    all,
+                    origins_from_roots(&roots),
+                    s.clone(),
+                    &inner.registry,
+                )
+                .map_err(BridgeError::from)
             }
-            Some((d, _)) => Source::from_device(s.clone(), d).map_err(BridgeError::from),
+            Some((d, _, _)) => Source::from_device(s.clone(), d).map_err(BridgeError::from),
             None => Err(BridgeError::NotFound(
                 "This virtual drive isn't open: unlock the volume or assemble the array again."
                     .into(),
@@ -2283,5 +2338,62 @@ mod pool_tests {
         let zfs = groups.iter().find(|g| g.uuid == "pool-c").unwrap();
         assert_eq!(zfs.members, vec![3]);
         assert!(zfs.warnings[0].starts_with("1 of 2 member disks found"));
+    }
+
+    #[test]
+    fn pool_member_from_probe_handles_zfs_raidz_and_btrfs_multi_without_single_disk_open() {
+        let zfs_probe = bib_fs::ProbeResult {
+            kind: bib_fs::FilesystemKind::Zfs,
+            confidence: bib_fs::ProbeConfidence::Definite,
+            label: Some("tank".into()),
+            uuid: Some("0123456789abcdef".into()),
+            block_size: 4096,
+            total_bytes: 4 << 30,
+            encrypted: false,
+            encryption_info: None,
+            details: serde_json::json!({
+                "primary_label_damaged": false,
+                "vdev": {
+                    "type": "raidz1",
+                    "top_level_vdev": 0,
+                    "top_level_vdevs": 2,
+                    "member_index": 1,
+                    "members": 3,
+                    "nparity": 1
+                }
+            }),
+        };
+        let zm = pool_member_from_probe(&zfs_probe, 4 << 30).unwrap();
+        assert_eq!(zm.kind, VirtualKind::ZfsPool);
+        assert_eq!(zm.uuid, "0123456789abcdef");
+        assert_eq!(zm.name, "tank");
+        assert_eq!(zm.expected, Some(6));
+        assert_eq!(zm.detail, "ZFS raidz1 member 2 of 3");
+        assert_eq!(zm.degraded, 0);
+
+        let btrfs_probe = bib_fs::ProbeResult {
+            kind: bib_fs::FilesystemKind::Btrfs,
+            confidence: bib_fs::ProbeConfidence::Definite,
+            label: Some("data".into()),
+            uuid: Some("11111111-2222-3333-4444-555555555555".into()),
+            block_size: 4096,
+            total_bytes: 8 << 30,
+            encrypted: false,
+            encryption_info: None,
+            details: serde_json::json!({
+                "num_devices": 4,
+                "devid": 2,
+                "checksum_valid": true,
+                "primary_superblock_damaged": false
+            }),
+        };
+        let bm = pool_member_from_probe(&btrfs_probe, 2 << 30).unwrap();
+        assert_eq!(bm.kind, VirtualKind::BtrfsPool);
+        assert_eq!(bm.uuid, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(bm.name, "data");
+        assert_eq!(bm.expected, Some(4));
+        assert_eq!(bm.detail, "Btrfs device 2 of 4");
+        assert_eq!(bm.size, 8 << 30);
+        assert_eq!(bm.degraded, 0);
     }
 }

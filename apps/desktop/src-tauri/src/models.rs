@@ -2003,6 +2003,10 @@ pub struct CheckpointDiffDto {
     pub added_ids: Vec<i64>,
     pub deleted_ids: Vec<i64>,
     pub modified_ids: Vec<i64>,
+    /// Wire entry ids (matching the baseline view) of entries modified between baseline and
+    /// target so filtering the active baseline checkpoint view includes modified files too.
+    #[serde(default)]
+    pub baseline_modified_ids: Vec<String>,
     pub total_changes: usize,
     pub added: Vec<CheckpointDiffEntryDto>,
     pub deleted: Vec<CheckpointDiffEntryDto>,

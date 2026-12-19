@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Javított fotó mentése",
     "photoRepairedToast": "„{{name}}” megjavítva",
     "inspectNestedImage": "Lemezkép tartalmának vizsgálata",
-    "nestedImageOpenedToast": "Beágyazott lemezkép megnyitva: „{{name}}”"
+    "nestedImageOpenedToast": "Beágyazott lemezkép megnyitva: „{{name}}”",
+    "retrySourceDrive": "Forrásmeghajtó",
+    "retrySourceDriveAria": "Eredeti forrásmeghajtó az olvashatatlan szektorok újrapróbálásához",
+    "retryNeedsSourceDrive": "Csatlakoztassa külön az eredeti forrásmeghajtót az olvashatatlan szektorok újrapróbálásához",
+    "retryStart": "Újrapróbálás"
   },
   "inspector": {
     "fsRecord": "Fájlrendszer-bejegyzés",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "WD-híd feloldása: „{{name}}”",
     "unlockWdBody": "Ez a Western Digital ház az USB-hídon keresztül titkosítja a szektorokat. Adja meg a meghajtó jelszavát, vagy hagyja üresen, ha nincs.",
     "wdPasswordOptional": "Meghajtó jelszava (üres, ha nincs)",
-    "wdPasswordPlaceholder": "Opcionális jelszó"
+    "wdPasswordPlaceholder": "Opcionális jelszó",
+    "runQuickTriage": "Gyors vizsgálat",
+    "runQuickTriageTooltip": "Keresés előtt ellenőrizze a meghajtót TRIM-törlés, hibás szektorok, hamis kapacitás vagy hardveres titkosítás szempontjából",
+    "noIssuesFoundToast": "A gyors vizsgálat nem talált sürgős hibát ezen a meghajtón."
   },
   "chk": {
     "bannerText": "Windows CHKDSK-töredékek (FOUND.000 / .CHK) találhatók ezen a köteten.",

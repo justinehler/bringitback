@@ -8,7 +8,7 @@
 //! - `chkdsk` `FOUND.xxx` / `.CHK` forensic analysis (`analyze_chk_files`)
 //! - Nested virtual disk image inspection (`inspect_nested_image`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,6 +36,8 @@ const MAX_PHOTO_REPAIR_BYTES: u64 = 64 << 20;
 const MAX_NESTED_IMAGE_BYTES: u64 = 512 << 20;
 /// Maximum files extracted for a nested `.sparsebundle` directory.
 const MAX_SPARSEBUNDLE_FILES: usize = 4096;
+/// Maximum directory depth traversed inside a nested `.sparsebundle`.
+const MAX_SPARSEBUNDLE_DEPTH: usize = 8;
 /// Maximum images hashed in a single perceptual duplicate pass.
 const MAX_PERCEPTUAL_IMAGES: usize = 10_000;
 
@@ -109,8 +111,13 @@ fn entry_extents_with_carved(
     Vec::new()
 }
 
-fn convert_diff(diff: CheckpointDiff, view_xid: Option<u64>) -> CheckpointDiffDto {
-    let map_entry = |e: CheckpointDiffEntry| CheckpointDiffEntryDto {
+fn convert_diff(
+    diff: CheckpointDiff,
+    base_xid: Option<u64>,
+    tgt_xid: Option<u64>,
+    baseline_modified_ids: Vec<String>,
+) -> CheckpointDiffDto {
+    let map_entry = |view_xid: Option<u64>, e: CheckpointDiffEntry| CheckpointDiffEntryDto {
         kind: match e.kind {
             CheckpointDiffKind::Added => "added",
             CheckpointDiffKind::Deleted => "deleted",
@@ -132,11 +139,84 @@ fn convert_diff(diff: CheckpointDiff, view_xid: Option<u64>) -> CheckpointDiffDt
         added_ids,
         deleted_ids,
         modified_ids,
+        baseline_modified_ids,
         total_changes,
-        added: diff.added.into_iter().map(map_entry).collect(),
-        deleted: diff.deleted.into_iter().map(map_entry).collect(),
-        modified: diff.modified.into_iter().map(map_entry).collect(),
+        added: diff
+            .added
+            .into_iter()
+            .map(|e| map_entry(tgt_xid, e))
+            .collect(),
+        deleted: diff
+            .deleted
+            .into_iter()
+            .map(|e| map_entry(base_xid, e))
+            .collect(),
+        modified: diff
+            .modified
+            .into_iter()
+            .map(|e| map_entry(tgt_xid, e))
+            .collect(),
     }
+}
+
+struct SparsebundlePlan {
+    dirs: Vec<PathBuf>,
+    files: Vec<(i64, PathBuf)>,
+}
+
+fn collect_sparsebundle_tree<'a>(
+    entries: impl IntoIterator<Item = &'a bib_engine::SessionEntry>,
+    root_id: i64,
+    bundle_dir: &Path,
+) -> BridgeResult<SparsebundlePlan> {
+    let mut children: HashMap<i64, Vec<&bib_engine::SessionEntry>> = HashMap::new();
+    for e in entries {
+        if let Some(pid) = e.parent_id {
+            children.entry(pid).or_default().push(e);
+        }
+    }
+    let mut visited: HashSet<i64> = HashSet::new();
+    visited.insert(root_id);
+    let mut queue: Vec<(i64, PathBuf, usize)> = vec![(root_id, bundle_dir.to_path_buf(), 0)];
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<(i64, PathBuf)> = Vec::new();
+    while let Some((dir_id, dir_path, depth)) = queue.pop() {
+        if depth >= MAX_SPARSEBUNDLE_DEPTH {
+            continue;
+        }
+        if let Some(list) = children.get(&dir_id) {
+            for child in list {
+                let Some(comp) = sanitize_rel_component(&child.name) else {
+                    continue;
+                };
+                let child_path = dir_path.join(comp);
+                if child.kind == EntryKind::Directory {
+                    if !visited.insert(child.id) {
+                        continue;
+                    }
+                    let next_depth = depth + 1;
+                    if next_depth > MAX_SPARSEBUNDLE_DEPTH {
+                        continue;
+                    }
+                    dirs.push(child_path.clone());
+                    queue.push((child.id, child_path, next_depth));
+                } else {
+                    if !visited.insert(child.id) {
+                        continue;
+                    }
+                    files.push((child.id, child_path));
+                    if files.len() > MAX_SPARSEBUNDLE_FILES {
+                        return Err(BridgeError::InvalidInput(
+                            "This .sparsebundle has too many bands for nested inspection; \
+                             recover it to a folder first."
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(SparsebundlePlan { dirs, files })
 }
 
 fn is_heic_bytes(data: &[u8]) -> bool {
@@ -507,6 +587,16 @@ impl Backend {
         mapfile_path: Option<&str>,
         max_retries: Option<u32>,
     ) -> BridgeResult<TargetedRetryResult> {
+        if source_device_id.trim().is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "Choose the original source drive to re-read unreadable sectors from.".into(),
+            ));
+        }
+        if dest_image_path.trim().is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "Retrying unreadable sectors requires a rescued disk image destination.".into(),
+            ));
+        }
         let dest = absolute(dest_image_path)?;
         let map_path = match mapfile_path.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => absolute(p)?,
@@ -517,6 +607,18 @@ impl Backend {
         let h = self.handle(session_id)?;
         let (part_offset, _, extents_list) = self.collect_entry_extents(&h, entry_ids)?;
         let (src_path, _) = self.device_path(source_device_id)?;
+        let same_image = src_path == dest
+            || std::fs::canonicalize(&src_path)
+                .ok()
+                .zip(std::fs::canonicalize(&dest).ok())
+                .is_some_and(|(s, d)| s == d);
+        if same_image {
+            return Err(BridgeError::InvalidInput(
+                "Choose the original source drive rather than the rescued disk image being \
+                 patched."
+                    .into(),
+            ));
+        }
         self.guard_output_file(&src_path, &dest)?;
         self.guard_output_file(&src_path, &map_path)?;
         let source = self.open_source(&src_path)?;
@@ -604,40 +706,70 @@ impl Backend {
         let tgt_id = target_history_id.map(str::trim).filter(|s| !s.is_empty());
         let creds = h.creds();
 
-        // First try in-session history diffing (fast when entries carry history_id metadata).
-        let in_session = h.main.with_session(&self.inner, creds.as_ref(), |s| {
-            Ok(s.diff_history_points(base_id, tgt_id)?)
-        })?;
-        let has_in_session_data = !in_session.added.is_empty()
-            || !in_session.deleted.is_empty()
-            || !in_session.modified.is_empty();
         let base_needs_view =
             base_id.is_some() && Self::find_history_xid(&h, base_id.unwrap_or_default()).is_some();
         let tgt_needs_view =
             tgt_id.is_some() && Self::find_history_xid(&h, tgt_id.unwrap_or_default()).is_some();
 
-        if has_in_session_data || (!base_needs_view && !tgt_needs_view) {
-            return Ok(convert_diff(in_session, None));
+        // Prefer per-checkpoint scanned views when a requested history point maps to a
+        // browsable checkpoint view (`x{xid}-{id}` wire ids match `list_entries` /
+        // `query_viewport` when viewing that checkpoint).
+        if base_needs_view || tgt_needs_view {
+            let views_res = (|| -> BridgeResult<CheckpointDiffDto> {
+                let base_view = self
+                    .resolve_diff_view(&h, base_id)?
+                    .unwrap_or_else(|| Arc::clone(&h.main));
+                let tgt_view = self
+                    .resolve_diff_view(&h, tgt_id)?
+                    .unwrap_or_else(|| Arc::clone(&h.main));
+                let base_sess = EngineSession::open(&base_view.path)?;
+                let tgt_sess = EngineSession::open(&tgt_view.path)?;
+                let mut diff = base_sess.diff_with_session(&tgt_sess)?;
+                if diff.baseline_history_id.is_none() {
+                    diff.baseline_history_id = base_id.map(str::to_string);
+                }
+                if diff.target_history_id.is_none() {
+                    diff.target_history_id = tgt_id.map(str::to_string);
+                }
+                let baseline_modified_ids = if diff.modified.is_empty() {
+                    Vec::new()
+                } else {
+                    tgt_sess
+                        .diff_with_session(&base_sess)?
+                        .modified
+                        .into_iter()
+                        .map(|e| entry_wire_id(base_view.xid, e.entry_id))
+                        .collect()
+                };
+                Ok(convert_diff(
+                    diff,
+                    base_view.xid,
+                    tgt_view.xid,
+                    baseline_modified_ids,
+                ))
+            })();
+            if let Ok(dto) = views_res {
+                return Ok(dto);
+            }
         }
 
-        // Fall back to per-checkpoint scanned views when history points live in separate
-        // `.bibscan` databases (e.g. APFS checkpoints / optical sessions opened on demand).
-        let base_view = self
-            .resolve_diff_view(&h, base_id)?
-            .unwrap_or_else(|| Arc::clone(&h.main));
-        let tgt_view = self
-            .resolve_diff_view(&h, tgt_id)?
-            .unwrap_or_else(|| Arc::clone(&h.main));
-        let base_sess = EngineSession::open(&base_view.path)?;
-        let tgt_sess = EngineSession::open(&tgt_view.path)?;
-        let mut diff = base_sess.diff_with_session(&tgt_sess)?;
-        if diff.baseline_history_id.is_none() {
-            diff.baseline_history_id = base_id.map(str::to_string);
-        }
-        if diff.target_history_id.is_none() {
-            diff.target_history_id = tgt_id.map(str::to_string);
-        }
-        Ok(convert_diff(diff, tgt_view.xid))
+        // Fall back to in-session history diffing (when entries carry history_id metadata
+        // directly in the main session database).
+        let (in_session, baseline_modified_ids) =
+            h.main.with_session(&self.inner, creds.as_ref(), |s| {
+                let diff = s.diff_history_points(base_id, tgt_id)?;
+                let base_mods = if diff.modified.is_empty() {
+                    Vec::new()
+                } else {
+                    s.diff_history_points(tgt_id, base_id)?
+                        .modified
+                        .into_iter()
+                        .map(|e| entry_wire_id(None, e.entry_id))
+                        .collect()
+                };
+                Ok((diff, base_mods))
+            })?;
+        Ok(convert_diff(in_session, None, None, baseline_modified_ids))
     }
 
     /* ---------------------- perceptual image dedup -------------------------- */
@@ -859,6 +991,7 @@ impl Backend {
         let wire_id = entry_wire_id(view.xid, id);
         let vdev_id = hash_id("vnest", &[&h.id, &wire_id]);
         let scratch_dir = self.inner.work_dir.join("nested");
+        self.guard_destination(&h.source_path, &scratch_dir)?;
         std::fs::create_dir_all(&scratch_dir)?;
 
         let creds = h.creds();
@@ -871,6 +1004,7 @@ impl Backend {
                 ));
             }
             let bundle_dir = scratch_dir.join(format!("{vdev_id}.sparsebundle"));
+            self.guard_destination(&h.source_path, &bundle_dir)?;
             if bundle_dir.exists() {
                 let _ = std::fs::remove_dir_all(&bundle_dir);
             }
@@ -897,6 +1031,7 @@ impl Backend {
             }
             let ext = sanitize_nested_ext(&entry.name);
             let out_file = scratch_dir.join(format!("{vdev_id}.{ext}"));
+            self.guard_output_file(&h.source_path, &out_file)?;
             let write_res = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
                 let _io = self.inner.io_priority.enter(&h.source_path);
                 let mut reader = ctx.open_entry_reader(id)?;
@@ -961,42 +1096,15 @@ impl Backend {
     ) -> BridgeResult<()> {
         let creds = h.creds();
         let rows = self.view_rows(h, view)?;
-        let mut children: HashMap<i64, Vec<&bib_engine::SessionEntry>> = HashMap::new();
-        for (e, _) in &rows {
-            if let Some(pid) = e.parent_id {
-                children.entry(pid).or_default().push(e);
-            }
-        }
-        let mut queue: Vec<(i64, PathBuf)> = vec![(root_id, bundle_dir.to_path_buf())];
-        let mut files_to_copy: Vec<(i64, PathBuf)> = Vec::new();
-        while let Some((dir_id, dir_path)) = queue.pop() {
-            if let Some(list) = children.get(&dir_id) {
-                for child in list {
-                    let Some(comp) = sanitize_rel_component(&child.name) else {
-                        continue;
-                    };
-                    let child_path = dir_path.join(comp);
-                    if child.kind == EntryKind::Directory {
-                        std::fs::create_dir_all(&child_path)?;
-                        queue.push((child.id, child_path));
-                    } else {
-                        files_to_copy.push((child.id, child_path));
-                        if files_to_copy.len() > MAX_SPARSEBUNDLE_FILES {
-                            return Err(BridgeError::InvalidInput(
-                                "This .sparsebundle has too many bands for nested inspection; \
-                                 recover it to a folder first."
-                                    .into(),
-                            ));
-                        }
-                    }
-                }
-            }
+        let plan = collect_sparsebundle_tree(rows.iter().map(|(e, _)| e), root_id, bundle_dir)?;
+        for dir_path in plan.dirs {
+            std::fs::create_dir_all(&dir_path)?;
         }
         view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
             let _io = self.inner.io_priority.enter(&h.source_path);
             let mut buf = vec![0u8; 64 * 1024];
             let mut total = 0u64;
-            for (fid, path) in files_to_copy {
+            for (fid, path) in plan.files {
                 let mut reader = ctx.open_entry_reader(fid)?;
                 let mut f = std::fs::File::create(&path)?;
                 loop {
@@ -1019,5 +1127,267 @@ impl Backend {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::NullSink;
+    use apfs_testgen::{BuilderOptions, ContainerBuilder, Layout, VolumeBuilder};
+    use bib_engine::{EntryCategory, SessionEntry};
+    use bib_fs::{EntrySource, RecoveryHealth};
+    use std::time::Duration;
+
+    fn fake_entry(id: i64, parent_id: Option<i64>, name: &str, kind: EntryKind) -> SessionEntry {
+        SessionEntry {
+            id,
+            parent_id,
+            name: name.to_string(),
+            path: format!("/{name}"),
+            kind,
+            category: EntryCategory::Other,
+            extension: None,
+            size: if kind == EntryKind::File { 128 } else { 0 },
+            created: None,
+            modified: Some(1_700_000_000),
+            accessed: None,
+            deleted: false,
+            source: EntrySource::Live,
+            health: RecoveryHealth::Intact,
+            carved: None,
+        }
+    }
+
+    #[test]
+    fn collect_sparsebundle_tree_breaks_cycles_and_caps_depth() {
+        let root_dir = Path::new("/tmp/test.sparsebundle");
+
+        // Cyclic parent_id graph: root (1) -> dirA (2) -> dirB (3) -> dirA (2), plus
+        // self-loop dirC (4 -> 4) and back-edge to root (5 -> 1).
+        let cyclic_rows = vec![
+            fake_entry(1, None, "test.sparsebundle", EntryKind::Directory),
+            fake_entry(2, Some(1), "bands", EntryKind::Directory),
+            fake_entry(3, Some(2), "sub", EntryKind::Directory),
+            // Duplicate child edges creating cycles 3 -> 2 and 3 -> 1.
+            fake_entry(2, Some(3), "bands", EntryKind::Directory),
+            fake_entry(1, Some(3), "root-loop", EntryKind::Directory),
+            fake_entry(4, Some(4), "self-loop", EntryKind::Directory),
+            fake_entry(10, Some(1), "Info.plist", EntryKind::File),
+            fake_entry(11, Some(2), "0", EntryKind::File),
+            fake_entry(12, Some(3), "1", EntryKind::File),
+        ];
+        let plan = collect_sparsebundle_tree(&cyclic_rows, 1, root_dir).unwrap();
+        assert_eq!(plan.dirs.len(), 2);
+        assert_eq!(plan.files.len(), 3);
+
+        // Deep chain exceeding MAX_SPARSEBUNDLE_DEPTH (8).
+        let mut deep_rows = vec![fake_entry(
+            1,
+            None,
+            "deep.sparsebundle",
+            EntryKind::Directory,
+        )];
+        for depth in 1..=15i64 {
+            deep_rows.push(fake_entry(
+                depth + 1,
+                Some(depth),
+                &format!("d{depth}"),
+                EntryKind::Directory,
+            ));
+            deep_rows.push(fake_entry(
+                100 + depth,
+                Some(depth + 1),
+                &format!("f{depth}.bin"),
+                EntryKind::File,
+            ));
+        }
+        let deep_plan = collect_sparsebundle_tree(&deep_rows, 1, root_dir).unwrap();
+        assert!(deep_plan.dirs.len() <= MAX_SPARSEBUNDLE_DEPTH);
+        for (_, p) in &deep_plan.files {
+            let rel = p.strip_prefix(root_dir).unwrap();
+            assert!(
+                rel.components().count() <= MAX_SPARSEBUNDLE_DEPTH,
+                "file path {} exceeded max depth {}",
+                p.display(),
+                MAX_SPARSEBUNDLE_DEPTH
+            );
+        }
+    }
+
+    #[test]
+    fn diff_checkpoints_emits_matching_per_checkpoint_wire_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cb = ContainerBuilder::new(BuilderOptions {
+            block_count: 1024,
+            ..Default::default()
+        });
+        let mut v = VolumeBuilder::new(&mut cb, "DiffVol", true);
+        v.add_file(&mut cb, "same.txt", b"unchanged", Layout::Contiguous);
+        v.add_file(&mut cb, "gone.txt", b"deleted later", Layout::Contiguous);
+        v.add_file(&mut cb, "changed.txt", b"version one", Layout::Contiguous);
+        cb.commit(&mut [&mut v]);
+
+        v.remove(&mut cb, "gone.txt");
+        v.remove(&mut cb, "changed.txt");
+        v.add_file(
+            &mut cb,
+            "changed.txt",
+            b"version two is longer",
+            Layout::Contiguous,
+        );
+        v.add_file(&mut cb, "added.txt", b"brand new file", Layout::Contiguous);
+        cb.commit(&mut [&mut v]);
+
+        let img = dir.path().join("diff-wire.img");
+        std::fs::write(
+            &img,
+            apfs_testgen::gpt::wrap_in_gpt(cb.bytes(), *b"Wire-Diff-000001", *b"Wire-Diff-Part01"),
+        )
+        .unwrap();
+
+        let backend = Backend::new(dir.path().join("work"), Arc::new(NullSink))
+            .with_job_delay(Duration::ZERO);
+        let dev = backend.open_disk_image(img.to_str().unwrap()).unwrap();
+        let started = backend
+            .start_scan(StartScanRequest {
+                device_id: dev.id.clone(),
+                partition_id: Some(dev.partitions[0].id.clone()),
+                mode: ScanMode::Deep,
+                auto_name_carved: None,
+                extra_device_ids: None,
+            })
+            .unwrap();
+        let done = backend
+            .wait_for_scan(&started.id, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(done.state, ScanState::Done);
+        let cp = done
+            .checkpoints
+            .iter()
+            .min_by_key(|c| c.xid)
+            .expect("expected baseline APFS checkpoint");
+        let xid = cp.xid;
+        let baseline_id = cp.history_id.as_deref().expect("history_id");
+
+        // Switch the active view to the baseline checkpoint so `get_entries` and
+        // `query_viewport` emit `x{xid}-{id}` wire IDs.
+        let switched = backend.set_checkpoint(&done.id, Some(xid)).unwrap();
+        assert_eq!(switched.active_checkpoint, Some(xid));
+
+        let diff = backend
+            .diff_checkpoints(&done.id, Some(baseline_id), None)
+            .unwrap();
+        let gone = diff
+            .deleted
+            .iter()
+            .find(|e| e.path.ends_with("gone.txt"))
+            .expect("gone.txt in deleted");
+        let added = diff
+            .added
+            .iter()
+            .find(|e| e.path.ends_with("added.txt"))
+            .expect("added.txt in added");
+        let modified = diff
+            .modified
+            .iter()
+            .find(|e| e.path.ends_with("changed.txt"))
+            .expect("changed.txt in modified");
+
+        let prefix = format!("x{xid}-");
+        assert!(
+            gone.entry_id.starts_with(&prefix),
+            "deleted entry must carry baseline prefix {prefix}: {:?}",
+            gone.entry_id
+        );
+        assert!(
+            !added.entry_id.starts_with('x'),
+            "added entry must carry live wire id: {:?}",
+            added.entry_id
+        );
+        assert!(
+            !modified.entry_id.starts_with('x'),
+            "modified entry must carry live wire id: {:?}",
+            modified.entry_id
+        );
+        assert!(
+            !diff.baseline_modified_ids.is_empty()
+                && diff
+                    .baseline_modified_ids
+                    .iter()
+                    .all(|id| id.starts_with(&prefix)),
+            "baseline_modified_ids must carry baseline prefix {prefix}: {:?}",
+            diff.baseline_modified_ids
+        );
+
+        // Verify emitted baseline wire IDs match `get_entries` AND `query_viewport`
+        // for the active checkpoint view.
+        let cp_entries = backend.get_entries(&done.id).unwrap();
+        let cp_ids: HashSet<String> = cp_entries.into_iter().map(|e| e.id).collect();
+        assert!(cp_ids.contains(&gone.entry_id));
+        for id in &diff.baseline_modified_ids {
+            assert!(cp_ids.contains(id), "missing baseline modified id {id}");
+        }
+
+        let mut req = ViewportRequest::new(ViewportScope::All, ViewportSort::Name);
+        let mut only_ids: Vec<String> = diff.deleted.iter().map(|e| e.entry_id.clone()).collect();
+        only_ids.extend(diff.baseline_modified_ids.iter().cloned());
+        req.only_ids = Some(only_ids);
+        let page = backend.query_viewport(&done.id, req).unwrap();
+        let page_names: HashSet<String> = page.entries.into_iter().map(|e| e.name).collect();
+        assert!(page_names.contains("gone.txt"));
+        assert!(page_names.contains("changed.txt"));
+    }
+
+    #[test]
+    fn inspect_nested_image_refuses_when_work_dir_is_on_scanned_source_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cb = ContainerBuilder::new(BuilderOptions {
+            block_count: 512,
+            ..Default::default()
+        });
+        let mut v = VolumeBuilder::new(&mut cb, "Outer", true);
+        v.add_file(&mut cb, "nested.img", &vec![0u8; 4096], Layout::Contiguous);
+        cb.commit(&mut [&mut v]);
+
+        // Place source.img directly inside work_dir so `work_dir/nested` is guarded.
+        let source_img = dir.path().join("source.img");
+        std::fs::write(
+            &source_img,
+            apfs_testgen::gpt::wrap_in_gpt(cb.bytes(), *b"Nest-Guard-00001", *b"Nest-Guard-Part1"),
+        )
+        .unwrap();
+
+        let backend = Backend::new(dir.path().to_path_buf(), Arc::new(NullSink))
+            .with_job_delay(Duration::ZERO);
+        let dev = backend
+            .open_disk_image(source_img.to_str().unwrap())
+            .unwrap();
+        let started = backend
+            .start_scan(StartScanRequest {
+                device_id: dev.id.clone(),
+                partition_id: Some(dev.partitions[0].id.clone()),
+                mode: ScanMode::Quick,
+                auto_name_carved: None,
+                extra_device_ids: None,
+            })
+            .unwrap();
+        let done = backend
+            .wait_for_scan(&started.id, Duration::from_secs(30))
+            .unwrap();
+        let nested = backend
+            .get_entries(&done.id)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "nested.img")
+            .expect("nested.img entry");
+
+        let err = backend
+            .inspect_nested_image(&done.id, nested.id)
+            .unwrap_err();
+        assert!(
+            matches!(err, BridgeError::SameDevice(_)),
+            "expected SameDevice error when work_dir is in scanned image folder, got {err:?}"
+        );
     }
 }

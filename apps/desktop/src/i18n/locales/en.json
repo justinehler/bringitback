@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Save repaired photo",
     "photoRepairedToast": "Repaired “{{name}}”",
     "inspectNestedImage": "Inspect inside disk image",
-    "nestedImageOpenedToast": "Opened nested disk image “{{name}}”"
+    "nestedImageOpenedToast": "Opened nested disk image “{{name}}”",
+    "retrySourceDrive": "Source drive",
+    "retrySourceDriveAria": "Original source drive to retry unreadable sectors from",
+    "retryNeedsSourceDrive": "Connect the original source drive separately to retry unreadable sectors",
+    "retryStart": "Retry"
   },
   "inspector": {
     "fsRecord": "File-system record",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "Unlock WD bridge on “{{name}}”",
     "unlockWdBody": "This Western Digital enclosure encrypts sectors through its USB bridge. Enter the drive password, or leave blank if no password was set.",
     "wdPasswordOptional": "Drive password (leave blank if none)",
-    "wdPasswordPlaceholder": "Optional password"
+    "wdPasswordPlaceholder": "Optional password",
+    "runQuickTriage": "Quick triage",
+    "runQuickTriageTooltip": "Check this drive for TRIM erasure, failing sectors, fake capacity, or hardware encryption before scanning",
+    "noIssuesFoundToast": "Quick triage found no urgent issues on this drive."
   },
   "chk": {
     "bannerText": "Windows CHKDSK fragments (FOUND.000 / .CHK) were found on this volume.",

@@ -24,7 +24,9 @@ use crate::attr::{namespace_rank, FileName};
 use crate::boot::BootSector;
 use crate::catalog::{merge_file, sequence_matches, FileInfo, RecordLoc};
 use crate::index::{parse_indx_block, INDX_MAGIC};
-use crate::logfile::{parse_logfile, LogFileAnalysis, RCRD_MAGIC, RSTR_MAGIC};
+use crate::logfile::{
+    parse_logfile, parse_logfile_rcrd_pages, LogFileAnalysis, RCRD_MAGIC, RSTR_MAGIC,
+};
 use crate::record::{attr_type, ref_record, MftRecord, ParseOptions, FILE_MAGIC};
 use crate::runs::runs_to_extents;
 use crate::usn::{parse_usn_records, Journal};
@@ -640,13 +642,13 @@ pub fn reconstruct_esd_ntfs(
                     }
                 }
             } else if (magic == RSTR_MAGIC || magic == RCRD_MAGIC)
-                && i.is_multiple_of(4096)
+                && phys.is_multiple_of(4096)
                 && logfile_pages.len() + 4096 <= MAX_SURVIVING_LOGFILE
             {
                 if let Some(page) = chunk.get(i..i + 4096) {
                     logfile_pages.extend_from_slice(page);
                 }
-            } else if i.is_multiple_of(4096)
+            } else if phys.is_multiple_of(4096)
                 && chunk.get(i..i + 16) == Some(&VSS_IDENTIFIER[..])
                 && u32_at(chunk, i + 0x14) == Some(vss_rec_type::CATALOG_BLOCK)
                 && phys.saturating_add(VSS_BLOCK_SIZE) <= vol_len
@@ -660,9 +662,18 @@ pub fn reconstruct_esd_ntfs(
         off = off.saturating_add(take as u64);
     }
 
-    // Parse any surviving $LogFile pages collected.
-    let logfile: Option<LogFileAnalysis> = if logfile_pages.len() >= 12 * 1024 {
-        Some(parse_logfile(&logfile_pages, cs, info.mft_record_size))
+    // Parse any surviving $LogFile pages collected (even when RSTR pages were overwritten
+    // and only 1+ loose RCRD pages survive).
+    let logfile: Option<LogFileAnalysis> = if logfile_pages.len() >= 4096 {
+        if logfile_pages.get(..4) == Some(&RCRD_MAGIC[..]) {
+            Some(parse_logfile_rcrd_pages(
+                &logfile_pages,
+                cs,
+                info.mft_record_size,
+            ))
+        } else {
+            Some(parse_logfile(&logfile_pages, cs, info.mft_record_size))
+        }
     } else {
         None
     };
@@ -1277,5 +1288,75 @@ mod tests {
         assert!(info.backup_ntfs_boot.is_some());
         assert_eq!(info.ntfs_volume_offset, 0);
         assert_eq!(info.cluster_size, 4096);
+    }
+
+    #[test]
+    fn reconstruct_esd_mines_first_surviving_rcrd_pages_without_rstr() {
+        use crate::fixup::protect;
+        use crate::logfile::{op, LFS_RECORD_HEADER_SIZE, LFS_RECORD_TYPE_CLIENT};
+
+        let cs = 4096usize;
+        let vol_bytes = 256 * cs; // 1 MiB synthetic disk
+        let mut img = vec![0u8; vol_bytes];
+
+        // Overwrite first 64 KiB with a FAT32 ESD-USB boot sector + minimal FAT.
+        let bpb = build_fat32_bpb("ESD-USB", 128, 1);
+        img[0..512].copy_from_slice(&bpb);
+        // Place backup NTFS boot sector at end of disk.
+        let ntfs_boot = build_ntfs_boot((vol_bytes / 512 - 1) as u64, 4, 8);
+        img[vol_bytes - 512..vol_bytes].copy_from_slice(&ntfs_boot);
+
+        // Place ONLY ONE surviving $LogFile RCRD page past the overwritten zone (no RSTR!).
+        let mut rcrd = vec![0u8; 4096];
+        rcrd[0..4].copy_from_slice(RCRD_MAGIC);
+        rcrd[4..6].copy_from_slice(&0x28u16.to_le_bytes());
+        rcrd[6..8].copy_from_slice(&9u16.to_le_bytes());
+        rcrd[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+
+        let name = "only_in_first_rcrd.pdf";
+        let mut fn_bytes = vec![0u8; 0x42];
+        fn_bytes[0..8].copy_from_slice(&((1u64 << 48) | 5).to_le_bytes());
+        fn_bytes[0x28..0x30].copy_from_slice(&4096u64.to_le_bytes());
+        fn_bytes[0x30..0x38].copy_from_slice(&4096u64.to_le_bytes());
+        fn_bytes[0x40] = name.encode_utf16().count() as u8;
+        fn_bytes[0x41] = 3;
+        fn_bytes.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+
+        let ie_len = (0x10 + fn_bytes.len() + 7) & !7;
+        let mut ie = vec![0u8; ie_len];
+        ie[0..8].copy_from_slice(&((1u64 << 48) | 88).to_le_bytes());
+        ie[8..10].copy_from_slice(&(ie_len as u16).to_le_bytes());
+        ie[10..12].copy_from_slice(&(fn_bytes.len() as u16).to_le_bytes());
+        ie[0x10..0x10 + fn_bytes.len()].copy_from_slice(&fn_bytes);
+
+        let undo_off = 0x28usize;
+        let pl_len = (undo_off + ie.len() + 7) & !7;
+        let mut pl = vec![0u8; pl_len];
+        pl[0..2].copy_from_slice(&op::DELETE_INDEX_ENTRY_ROOT.to_le_bytes());
+        pl[2..4].copy_from_slice(&op::ADD_INDEX_ENTRY_ROOT.to_le_bytes());
+        pl[4..6].copy_from_slice(&0x28u16.to_le_bytes());
+        pl[8..10].copy_from_slice(&(undo_off as u16).to_le_bytes());
+        pl[10..12].copy_from_slice(&(ie.len() as u16).to_le_bytes());
+        pl[undo_off..undo_off + ie.len()].copy_from_slice(&ie);
+
+        let mut lfs = vec![0u8; LFS_RECORD_HEADER_SIZE + pl.len()];
+        lfs[0..8].copy_from_slice(&0x50_100u64.to_le_bytes());
+        lfs[0x18..0x1C].copy_from_slice(&(pl.len() as u32).to_le_bytes());
+        lfs[0x20..0x24].copy_from_slice(&LFS_RECORD_TYPE_CLIENT.to_le_bytes());
+        lfs[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+        lfs[LFS_RECORD_HEADER_SIZE..].copy_from_slice(&pl);
+
+        rcrd[0x40..0x40 + lfs.len()].copy_from_slice(&lfs);
+        protect(&mut rcrd, 0x0033).unwrap();
+        let rcrd_off = 128 * cs;
+        img[rcrd_off..rcrd_off + 4096].copy_from_slice(&rcrd);
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(img));
+        let info = detect_esd_overwrite(dev.as_ref()).expect("esd detected");
+        let res = reconstruct_esd_ntfs(dev, &info).expect("esd reconstruct");
+        assert!(
+            res.logfile_names_found >= 1,
+            "first surviving RCRD page must be mined even without RSTR"
+        );
     }
 }

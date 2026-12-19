@@ -2123,6 +2123,7 @@ export function createMockBridge(): BibBridge {
       const diff: CheckpointDiff = {
         baselineHistoryId: baselineHistoryId ?? null,
         targetHistoryId: targetHistoryId ?? null,
+        baselineModifiedIds: modified.map((e) => e.entryId),
         added,
         deleted,
         modified,

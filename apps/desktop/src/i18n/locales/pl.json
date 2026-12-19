@@ -512,7 +512,11 @@
     "saveRepairedPhotoTitle": "Zapisz naprawione zdjęcie",
     "photoRepairedToast": "Naprawiono „{{name}}”",
     "inspectNestedImage": "Zajrzyj do obrazu dysku",
-    "nestedImageOpenedToast": "Otwarto zagnieżdżony obraz dysku „{{name}}”"
+    "nestedImageOpenedToast": "Otwarto zagnieżdżony obraz dysku „{{name}}”",
+    "retrySourceDrive": "Dysk źródłowy",
+    "retrySourceDriveAria": "Oryginalny dysk źródłowy do ponownego odczytu nieczytelnych sektorów",
+    "retryNeedsSourceDrive": "Podłącz osobno oryginalny dysk źródłowy, aby ponowić odczyt nieczytelnych sektorów",
+    "retryStart": "Ponów"
   },
   "inspector": {
     "fsRecord": "Rekord systemu plików",
@@ -1254,7 +1258,10 @@
     "unlockWdTitle": "Odblokuj mostek WD na „{{name}}”",
     "unlockWdBody": "Ta obudowa Western Digital szyfruje sektory przez mostek USB. Wpisz hasło dysku lub pozostaw puste, jeśli nie ustawiono hasła.",
     "wdPasswordOptional": "Hasło dysku (puste, jeśli brak)",
-    "wdPasswordPlaceholder": "Opcjonalne hasło"
+    "wdPasswordPlaceholder": "Opcjonalne hasło",
+    "runQuickTriage": "Szybka diagnostyka",
+    "runQuickTriageTooltip": "Przed skanowaniem sprawdź ten dysk pod kątem wyczyszczenia TRIM, uszkodzonych sektorów, fałszywej pojemności lub szyfrowania sprzętowego",
+    "noIssuesFoundToast": "Szybka diagnostyka nie wykryła pilnych problemów na tym dysku."
   },
   "chk": {
     "bannerText": "Na tym woluminie znaleziono fragmenty Windows CHKDSK (FOUND.000 / .CHK).",

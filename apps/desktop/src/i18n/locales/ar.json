@@ -560,7 +560,11 @@
     "saveRepairedPhotoTitle": "حفظ الصورة المُصلَحة",
     "photoRepairedToast": "تم إصلاح «{{name}}»",
     "inspectNestedImage": "فحص محتوى صورة القرص",
-    "nestedImageOpenedToast": "تم فتح صورة القرص المتداخلة «{{name}}»"
+    "nestedImageOpenedToast": "تم فتح صورة القرص المتداخلة «{{name}}»",
+    "retrySourceDrive": "محرك المصدر",
+    "retrySourceDriveAria": "محرك المصدر الأصلي لإعادة قراءة القطاعات غير القابلة للقراءة منه",
+    "retryNeedsSourceDrive": "قم بتوصيل محرك المصدر الأصلي بشكل منفصل لإعادة محاولة قراءة القطاعات غير القابلة للقراءة",
+    "retryStart": "إعادة المحاولة"
   },
   "inspector": {
     "fsRecord": "سجل نظام الملفات",
@@ -1336,7 +1340,10 @@
     "unlockWdTitle": "فتح قفل جسر WD على «{{name}}»",
     "unlockWdBody": "تشفّر حاوية Western Digital هذه القطاعات عبر جسر USB. أدخل كلمة مرور القرص أو اتركها فارغة إذا لم تُعيَّن كلمة مرور.",
     "wdPasswordOptional": "كلمة مرور القرص (اتركها فارغة إن لم توجد)",
-    "wdPasswordPlaceholder": "كلمة مرور اختيارية"
+    "wdPasswordPlaceholder": "كلمة مرور اختيارية",
+    "runQuickTriage": "فحص سريع",
+    "runQuickTriageTooltip": "افحص هذا المحرك بحثاً عن مسح TRIM أو القطاعات التالفة أو السعة المزيفة أو التشفير العتادي قبل الفحص",
+    "noIssuesFoundToast": "لم يعثر الفحص السريع على مشكلات عاجلة في هذا المحرك."
   },
   "chk": {
     "bannerText": "تم العثور على أجزاء Windows CHKDSK (FOUND.000 / .CHK) على وحدة التخزين هذه.",

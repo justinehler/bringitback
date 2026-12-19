@@ -1100,6 +1100,7 @@ export interface CheckpointDiffEntry {
 export interface CheckpointDiff {
   baselineHistoryId?: string | null;
   targetHistoryId?: string | null;
+  baselineModifiedIds?: string[];
   added: CheckpointDiffEntry[];
   deleted: CheckpointDiffEntry[];
   modified: CheckpointDiffEntry[];

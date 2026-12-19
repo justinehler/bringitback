@@ -1,40 +1,56 @@
-//! Superblocks, checkpoints, the object table, directory / file rows and the cluster
-//! allocator.
+//! Superblocks, checkpoints, the container table, the object table, directory / file
+//! rows and the cluster allocator.
 //!
-//! **Superblock** (`SUPB`, block 30; backups in the last metadata blocks of the volume),
-//! after the metadata header: volume GUID (16 bytes), then at +32 the offset and count
-//! of the checkpoint block numbers (`u64` each) and at +40 the offset and size of the
+//! **Superblock** (`SUPB`, block 30; backups near the end of the volume), after the
+//! metadata header: volume GUID (16 bytes), then at +32 the offset and count of the
+//! checkpoint block numbers (`u64` each) and at +40 the offset and size of the
 //! superblock's self reference.
 //!
 //! **Checkpoint** (`CHKP`): at +4 the format version (major, minor `u16`), at +8 the
-//! self-reference offset and size, at +16 the checkpoint sequence number, at +32 the
-//! number of root references followed by their offsets (`u32` each, from the block
-//! start). Root 0 is the object table, root 1 the cluster allocator.
+//! self-reference offset and size, at +16 the checkpoint sequence number.
+//! - ReFS 3.4–3.10: at `0x78` checkpoint flags (`u32`), at `0x90` root count (`u32`,
+//!   typically 13), at `0x94` `count` × `u32` offsets to root block references.
+//! - ReFS 3.11–3.14: when flag `0x0200` is set at `0x78`, `0x94` holds a `u32` offset
+//!   to an indirect root offset table within the checkpoint cluster.
+//! - ReFS 1.x / synthetic layout: at +32 root count (`u32`), at +36 `count` × `u32`
+//!   offsets.
 //!
-//! **Object table** rows: key = object id (high, low `u64`), value = block reference
-//! of the object's table root. Object `0x600` is the root directory, `0x500` the volume
-//! information table (label row `0x0510`).
+//! Root indices in ReFS 3.x checkpoints: `#0` Object Table (`#5` copy 2), `#1` Medium
+//! Allocator, `#7` Container Table (`#8` copy 2, addressed with physical LCNs).
+//!
+//! **Container table** rows (ReFS 3.x): key = container id, value = metadata with CPC
+//! at `+0x18` and physical start LCN at `value[len - 16]` (valid for both 160-byte and
+//! 224-byte row layouts). Translates Virtual LCNs (VLCNs) to Physical LCNs (PLCNs)
+//! using `shift = log2(cpc) + 1` and `mask = cpc - 1`.
+//!
+//! **Object table** rows: key = 16-byte object id (`oid` at `+8`), value = block
+//! reference of the object's table root (at `+0x20` on real ReFS 3.x after the 32-byte
+//! row header, or `+0` in synthetic / 1.x images). Object `0x600` is the root
+//! directory, `0x500` (`0x501` backup) the volume information table (label row
+//! `0x0510`).
 //!
 //! **Directory table** rows: key = `0x0030: u16`, entry type (`1` file, `2`
-//! directory) `: u16`, UTF-16LE name. Directory values: object id (`u64`), reserved
-//! (`u64`), created / modified / changed / accessed (FILETIME) and attributes. File
-//! values: created / modified / changed / accessed, attributes (`u32` + pad), file id,
-//! logical size and allocated size (`u64` each), then an embedded attribute table whose
-//! `$DATA` (`0x80`) row holds size, allocated size, run count and flags (`1` =
-//! resident), followed by resident bytes or `(vcn, lcn, count)` runs of `u64`s
-//! (`lcn = u64::MAX` = sparse).
-//!
-//! **Allocator** rows: key = first cluster and cluster count (`u64` each), value =
-//! flags (`u32`), bitmap length (`u32`) and an LSB-first bitmap (set = in use).
+//! directory) `: u16`, UTF-16LE name.
+//! - Subdirectories carry a 16-byte child object id (`lo` at `+8` on real ReFS 3.x, or
+//!   `+0` in synthetic images), four FILETIME timestamps at `+16`, and attributes at
+//!   `+0x40` (real ReFS `0x10000000`) or `+48` (synthetic).
+//! - Files in real ReFS 3.x embed a File Table B+ tree directly at value offset `0`
+//!   whose index root element holds `$STANDARD_INFORMATION` at `+0x28` (timestamps,
+//!   attributes, logical/allocated sizes, file id at `+0x80`) and whose `$DATA`
+//!   (`0x80`) attribute holds either inline resident bytes (ReFS 3.11–3.14 `< 2 KiB`)
+//!   or an embedded Data Run B+ tree of 24-byte extent descriptors. Synthetic files
+//!   store fixed fields in the first 64 bytes followed by an embedded attribute node at
+//!   offset 64.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bib_fs::tree::fnv64;
 use bib_fs::{BibFsError, BlockBitmap, BlockDevice};
 use bib_io::bytes::{format_uuid, le16, le32, le64, slice, utf16le};
 
-use crate::meta::{read_checked, BlockRef};
-use crate::node::{walk, Node, Row, TreeRows};
+use crate::meta::{checked_header, read_root_block, BlockRef, ContainerMap};
+use crate::node::{walk_mapped, Node, Row, TreeRows};
 use crate::vbr::{Geometry, Vbr};
 
 /// Block number of the primary superblock.
@@ -43,6 +59,8 @@ pub const SUPERBLOCK_BLOCK: u64 = 30;
 pub const ROOT_DIR_OID: u64 = 0x600;
 /// Object id of the volume information table.
 pub const VOLUME_INFO_OID: u64 = 0x500;
+/// Failover copy of the volume information table.
+pub const VOLUME_INFO_OID_DUP: u64 = 0x501;
 /// Key type of file-name rows.
 pub const KEY_FILE_NAME: u16 = 0x0030;
 /// Key type of the volume label row.
@@ -53,6 +71,19 @@ pub const ENTRY_FILE: u16 = 1;
 pub const ENTRY_DIR: u16 = 2;
 /// `$DATA` attribute type.
 pub const ATTR_DATA: u32 = 0x80;
+/// Checkpoint flag word bit (`CHKP+0x78`) enabling the ReFS 3.11–3.14 indirect root
+/// table list at `CHKP+0x94`.
+pub const CHKP_FLAG_INDIRECT_ROOTS: u32 = 0x0200;
+/// Checkpoint root index of the primary Object ID Table.
+pub const ROOT_OBJECT_TABLE: usize = 0;
+/// Checkpoint root index of the Medium / primary Allocator Table.
+pub const ROOT_ALLOCATOR: usize = 1;
+/// Checkpoint root index of the duplicate Object ID Table (ReFS 3.x).
+pub const ROOT_OBJECT_TABLE_DUP: usize = 5;
+/// Checkpoint root index of the primary Container Table (ReFS 3.x, physical LCNs).
+pub const ROOT_CONTAINER_TABLE: usize = 7;
+/// Checkpoint root index of the duplicate Container Table (ReFS 3.x, physical LCNs).
+pub const ROOT_CONTAINER_TABLE_DUP: usize = 8;
 /// Most nodes read per tree.
 pub const MAX_NODES: usize = 1 << 20;
 /// Most runs per file.
@@ -80,23 +111,52 @@ pub struct Checkpoint {
     pub sequence: u64,
     /// Format version.
     pub version: (u16, u16),
-    /// Root references (0 = object table, 1 = allocator).
+    /// Root references (`#0` = object table, `#1` = allocator, `#7`/`#8` = container
+    /// table on ReFS 3.x).
     pub roots: Vec<BlockRef>,
     /// Self-reference checksum verified.
     pub crc_ok: Option<bool>,
 }
 
-fn self_check(b: &[u8], off: usize, g: &Geometry) -> Option<bool> {
-    if off == 0 || off >= b.len() {
+/// Verifies a `SUPB` or `CHKP` self-reference checksum.
+///
+/// On real Windows ReFS 3.x (`ComputeOrVerifySelfChecksumBlock`), `SUPB` and `CHKP`
+/// self-checksums cover a single cluster (`g.cluster`, 4 KiB or 64 KiB) with the
+/// checksum bytes (or full self-descriptor) zeroed. ReFS 1.x and synthetic images cover
+/// the full `g.mblock` buffer with the checksum bytes zeroed.
+fn self_check_block(b: &[u8], off: usize, sref_len: usize, g: &Geometry) -> Option<bool> {
+    if off == 0 || off.checked_add(g.ref_len())? > b.len() {
         return None;
     }
     let r = BlockRef::parse(b, off, g);
-    r.verify(b, Some((r.checksum_at, r.checksum.len())))
+    let clen = usize::try_from(g.cluster).ok().unwrap_or(b.len());
+    if g.v3 && clen <= b.len() && r.checksum_at + r.checksum.len() <= clen {
+        let single = slice(b, 0, clen);
+        match r.verify(single, Some((r.checksum_at, r.checksum.len()))) {
+            Some(true) => return Some(true),
+            None => return None,
+            Some(false) => {}
+        }
+        if sref_len > 0
+            && off.checked_add(sref_len).is_some_and(|e| e <= clen)
+            && r.verify(single, Some((off, sref_len))) == Some(true)
+        {
+            return Some(true);
+        }
+    }
+    if b.len() != clen || !g.v3 {
+        if let Some(res) = r.verify(b, Some((r.checksum_at, r.checksum.len()))) {
+            return Some(res);
+        }
+        return None;
+    }
+    Some(false)
 }
 
 /// Parses the superblock at `block`.
 pub fn read_superblock(dev: &dyn BlockDevice, g: &Geometry, block: u64) -> Option<Superblock> {
-    let (_, b) = read_checked(dev, g, block, b"SUPB")?;
+    let b = read_root_block(dev, g, block)?;
+    let _ = checked_header(&b, g, block, b"SUPB")?;
     let h = g.header_len;
     let mut guid = [0u8; 16];
     guid.copy_from_slice(slice(&b, h, 16).get(..16)?);
@@ -109,33 +169,176 @@ pub fn read_superblock(dev: &dyn BlockDevice, g: &Geometry, block: u64) -> Optio
     if checkpoints.is_empty() {
         return None;
     }
+    let sref_off = le32(&b, h + 40) as usize;
+    let sref_len = le32(&b, h + 44) as usize;
     Some(Superblock {
         block,
         guid,
         checkpoints,
-        crc_ok: self_check(&b, le32(&b, h + 40) as usize, g),
+        crc_ok: self_check_block(&b, sref_off, sref_len, g),
     })
+}
+
+/// Reads `count` `u32` offsets starting at `list_off` (interpreted relative to `base`)
+/// and parses each pointed-to [`BlockRef`], returning `None` if any offset is out of
+/// range or `roots[0]` is zero.
+fn read_offset_list(
+    b: &[u8],
+    list_off: usize,
+    count: usize,
+    base: usize,
+    g: &Geometry,
+) -> Option<Vec<BlockRef>> {
+    if count == 0 || count > 32 {
+        return None;
+    }
+    if list_off.checked_add(count.checked_mul(4)?)? > b.len() {
+        return None;
+    }
+    let mut roots = Vec::with_capacity(count);
+    for i in 0..count {
+        let raw_off = le32(b, list_off + 4 * i) as usize;
+        let ref_off = base.checked_add(raw_off)?;
+        if ref_off < g.header_len || ref_off.checked_add(g.ref_len())? > b.len() {
+            return None;
+        }
+        let r = BlockRef::parse(b, ref_off, g);
+        if r.cksum_type > 8 {
+            return None;
+        }
+        roots.push(r);
+    }
+    if roots.first().is_none_or(|r| r.block() == 0) {
+        return None;
+    }
+    Some(roots)
+}
+
+/// Extracts the root table [`BlockRef`] list from a `CHKP` block across ReFS 1.x,
+/// synthetic 3.x, real ReFS 3.4–3.10 (direct offsets at `0x90`/`0x94`), and real ReFS
+/// 3.11–3.14 (indirect root list via flag `0x0200` at `0x78` and pointer at `0x94`).
+fn parse_checkpoint_roots(b: &[u8], g: &Geometry) -> Option<Vec<BlockRef>> {
+    let o = g.header_len;
+    if g.v3 && b.len() >= 0x98 {
+        let flags = le32(b, 0x78);
+        let cnt90 = le32(b, 0x90) as usize;
+        // 1. ReFS 3.11–3.14 indirect root list (flag 0x0200 at CHKP+0x78).
+        if flags & CHKP_FLAG_INDIRECT_ROOTS != 0 {
+            let ptr = le32(b, 0x94) as usize;
+            if ptr >= 0x98 && ptr.checked_add(4).is_some_and(|e| e <= b.len()) {
+                for base in [0usize, ptr] {
+                    let c0 = le32(b, ptr) as usize;
+                    if (6..=32).contains(&c0) {
+                        if let Some(roots) = read_offset_list(b, ptr + 4, c0, base, g) {
+                            return Some(roots);
+                        }
+                    }
+                    if ptr.checked_add(8).is_some_and(|e| e <= b.len()) {
+                        let c1 = le32(b, ptr + 4) as usize;
+                        if (6..=32).contains(&c1) {
+                            if let Some(roots) = read_offset_list(b, ptr + 8, c1, base, g) {
+                                return Some(roots);
+                            }
+                        }
+                    }
+                    let direct_count = if (6..=32).contains(&cnt90) { cnt90 } else { 13 };
+                    if let Some(roots) = read_offset_list(b, ptr, direct_count, base, g) {
+                        return Some(roots);
+                    }
+                }
+            }
+        }
+        // 2. ReFS 3.4–3.10 direct root list at CHKP+0x90 (count) and CHKP+0x94 (offsets).
+        if (6..=32).contains(&cnt90) {
+            if let Some(roots) = read_offset_list(b, 0x94, cnt90, 0, g) {
+                return Some(roots);
+            }
+        }
+    }
+    // 3. ReFS 1.x and synthetic layout: count at `header + 32`, offsets at `header + 36`.
+    let n = (le32(b, o + 32) as usize).min(32);
+    read_offset_list(b, o + 36, n, 0, g)
 }
 
 /// Parses the checkpoint at `block`.
 pub fn read_checkpoint(dev: &dyn BlockDevice, g: &Geometry, block: u64) -> Option<Checkpoint> {
-    let (h, b) = read_checked(dev, g, block, b"CHKP")?;
+    let b = read_root_block(dev, g, block)?;
+    let h = checked_header(&b, g, block, b"CHKP")?;
     let o = g.header_len;
-    let n = (le32(&b, o + 32) as usize).min(32);
-    let roots: Vec<BlockRef> = (0..n)
-        .map(|i| BlockRef::parse(&b, le32(&b, o + 36 + 4 * i) as usize, g))
-        .collect();
-    if roots.first().is_none_or(|r| r.block() == 0) {
-        return None;
-    }
+    let roots = parse_checkpoint_roots(&b, g)?;
     let seq = le64(&b, o + 16);
+    let sref_off = le32(&b, o + 8) as usize;
+    let sref_len = le32(&b, o + 12) as usize;
     Some(Checkpoint {
         block,
         sequence: if seq == 0 { h.sequence } else { seq },
         version: (le16(&b, o + 4), le16(&b, o + 6)),
         roots,
-        crc_ok: self_check(&b, le32(&b, o + 8) as usize, g),
+        crc_ok: self_check_block(&b, sref_off, sref_len, g),
     })
+}
+
+/// Loads the ReFS 3.x Container Table (`CHKP` roots `#7` / `#8`) for `cp`.
+///
+/// The Container Table itself uses physical LCNs and is walked directly without
+/// translation. For ReFS 1.x or synthetic volumes without a Container Table root, this
+/// returns an empty [`ContainerMap`] (identity translation).
+pub fn load_containers(
+    dev: &dyn BlockDevice,
+    g: &Geometry,
+    container_bytes: u64,
+    cp: &Checkpoint,
+) -> ContainerMap {
+    let mut cmap = ContainerMap::with_geometry(g.cluster, container_bytes);
+    if !g.v3 || cp.roots.len() <= ROOT_CONTAINER_TABLE {
+        return cmap;
+    }
+    let mut t = match cp.roots.get(ROOT_CONTAINER_TABLE) {
+        Some(r) if r.block() != 0 => walk_mapped(dev, g, r, None, MAX_NODES),
+        _ => TreeRows::default(),
+    };
+    if t.rows.is_empty() {
+        if let Some(r) = cp
+            .roots
+            .get(ROOT_CONTAINER_TABLE_DUP)
+            .filter(|r| r.block() != 0)
+        {
+            t = walk_mapped(dev, g, r, None, MAX_NODES);
+        }
+    }
+    let default_cpc = cmap.cpc();
+    for r in &t.rows {
+        let cid = match r.key.len() {
+            4 => u64::from(le32(&r.key, 0)),
+            8 => le64(&r.key, 0),
+            16.. => {
+                let (hi, lo) = (le64(&r.key, 0), le64(&r.key, 8));
+                if hi == 0 && lo != 0 {
+                    lo
+                } else {
+                    hi
+                }
+            }
+            _ => continue,
+        };
+        let v = &r.value;
+        if v.len() < 40 {
+            continue;
+        }
+        // Universal rule across 160-byte (4K/CRC) and 224-byte (64K/SHA-256) rows:
+        // physical start LCN sits at `value[len - 16]` and cluster count at `len - 8`
+        // (and CPC is also stored at `value + 0x18`).
+        let phys_start = le64(v, v.len() - 16);
+        let tail_cpc = le64(v, v.len() - 8);
+        let hdr_cpc = le64(v, 0x18);
+        let hdr_cpc32 = u64::from(le32(v, 0x18));
+        let row_cpc = [tail_cpc, hdr_cpc, hdr_cpc32]
+            .into_iter()
+            .find(|&c| c.is_power_of_two() && (256..=1_048_576).contains(&c))
+            .unwrap_or(default_cpc);
+        cmap.insert(cid, phys_start, row_cpc);
+    }
+    cmap
 }
 
 /// A data run in clusters.
@@ -143,7 +346,7 @@ pub fn read_checkpoint(dev: &dyn BlockDevice, g: &Geometry, block: u64) -> Optio
 pub struct Run {
     /// First cluster within the file.
     pub vcn: u64,
-    /// First cluster on the volume (`None` = sparse).
+    /// First physical cluster on the volume (`None` = sparse).
     pub lcn: Option<u64>,
     /// Clusters.
     pub count: u64,
@@ -222,7 +425,8 @@ impl Entry {
     }
 }
 
-fn parse_data(v: &[u8]) -> Data {
+/// Parses the synthetic `$DATA` attribute payload used by synthetic test images.
+fn parse_synthetic_data(v: &[u8]) -> Data {
     let size = le64(v, 0);
     let n = le32(v, 16) as usize;
     if le32(v, 20) & 1 != 0 {
@@ -247,30 +451,279 @@ fn parse_data(v: &[u8]) -> Data {
     )
 }
 
-/// Parses a directory-table row (`None` for other row types or damage).
-pub fn parse_entry(row: &Row) -> Option<Entry> {
+/// Returns the priority (lower = preferred) if `rk` is an unnamed default `$DATA`
+/// (`0x80`) attribute key inside a real ReFS 3.x embedded File Table.
+fn default_data_key_priority(rk: &[u8]) -> Option<u8> {
+    if rk.len() == 16 && le32(rk, 12) == ATTR_DATA {
+        return Some(0);
+    }
+    if rk.len() == 24 && le32(rk, 12) == ATTR_DATA && le64(rk, 16) == 0 {
+        return Some(1);
+    }
+    if (8..=16).contains(&rk.len()) && le32(rk, 0) == 0 && le32(rk, 4) == ATTR_DATA {
+        return Some(2);
+    }
+    if rk.len() >= 4 && le32(rk, 0) == ATTR_DATA && (rk.len() == 4 || le16(rk, 4) == 0) {
+        return Some(3);
+    }
+    None
+}
+
+/// Extracts resident/inline `$DATA` bytes (ReFS 3.11–3.14 `< 2 KiB` inline files) from
+/// a `$DATA` attribute row value `av`.
+fn parse_inline_data(av: &[u8], size: u64) -> Option<Vec<u8>> {
+    if size == 0 {
+        return Some(Vec::new());
+    }
+    let want = usize::try_from(size).ok()?;
+    if want > av.len() {
+        return None;
+    }
+    // 1. Explicit `(data_offset, data_size)` at `+0x04` and `+0x08`.
+    if av.len() >= 12 {
+        let off = le32(av, 4) as usize;
+        let len = le32(av, 8) as usize;
+        if len == want && off >= 12 && off.checked_add(len).is_some_and(|e| e <= av.len()) {
+            return Some(slice(av, off, len).to_vec());
+        }
+    }
+    // 2. Standalone resident `$DATA` sub-record: `u32` content length followed 20 bytes
+    //    (`+0x14`) later by the inline bytes (e.g. `vd+0x118` length -> `vd+0x12c` data).
+    for len_off in [0x08usize, 0x10, 0x18, 0x20, 0x28, 0x30] {
+        let data_off = len_off + 0x14;
+        if data_off.checked_add(want).is_some_and(|e| e <= av.len())
+            && le32(av, len_off) as usize == want
+            && av.len() - (data_off + want) < 16
+        {
+            return Some(slice(av, data_off, want).to_vec());
+        }
+    }
+    // 3. 40-byte (`0x28`) sub-record header directly preceding inline payload.
+    if 0x28usize.checked_add(want).is_some_and(|e| e <= av.len()) && av.len() - (0x28 + want) < 16 {
+        return Some(slice(av, 0x28, want).to_vec());
+    }
+    // 4. Raw payload at offset 0.
+    if av.len() - want < 16 {
+        return Some(slice(av, 0, want).to_vec());
+    }
+    None
+}
+
+/// Parses a single 24-byte ReFS 3.x extent descriptor row from a Data Run Table.
+fn parse_extent_row(
+    ek: &[u8],
+    ev: &[u8],
+    g: Option<&Geometry>,
+    cmap: Option<&ContainerMap>,
+) -> Option<Run> {
+    if ev.len() < 24 {
+        return None;
+    }
+    let vlcn = le64(ev, 0);
+    let vcn_in_val = u64::from(le32(ev, 0x0C));
+    let count = u64::from(le32(ev, 0x14));
+    if count == 0 {
+        return None;
+    }
+    let vcn = if vcn_in_val != 0 || ek.len() < 4 {
+        vcn_in_val
+    } else if ek.len() >= 8 {
+        let k = le64(ek, 0);
+        if let Some(geo) = g {
+            if k != 0
+                && geo.cluster.is_power_of_two()
+                && (k & (geo.cluster - 1)) == 0
+                && (k / geo.cluster) < (1 << 40)
+            {
+                k / geo.cluster
+            } else {
+                k
+            }
+        } else {
+            k
+        }
+    } else {
+        u64::from(le32(ek, 0))
+    };
+    let lcn = if vlcn == 0 || vlcn == u64::MAX {
+        None
+    } else if let Some(cm) = cmap.filter(|m| !m.is_empty()) {
+        cm.translate(vlcn)
+    } else {
+        Some(vlcn)
+    };
+    Some(Run { vcn, lcn, count })
+}
+
+/// Parses a real ReFS 3.x `$DATA` (`0x80`) attribute row value (non-resident Data Run
+/// Table B+ tree or ReFS 3.11–3.14 inline resident data).
+fn parse_v3_data(
+    av: &[u8],
+    size: &mut u64,
+    alloc: &mut u64,
+    dev: Option<&dyn BlockDevice>,
+    g: Option<&Geometry>,
+    cmap: Option<&ContainerMap>,
+) -> Data {
+    // Try non-resident Data Run Table (embedded B+ tree whose leaves hold 24-byte
+    // extent descriptors).
+    if let Some((dr_node, dr_root)) = Node::parse_with_root(av, 0) {
+        if dr_root.len() >= 0x40 {
+            let dr_alloc = le64(dr_root, 0x30);
+            let dr_size = le64(dr_root, 0x38);
+            if *alloc == 0 && dr_alloc > 0 {
+                *alloc = dr_alloc;
+            }
+            if *size == 0 && dr_size > 0 {
+                *size = dr_size;
+            }
+        }
+        let mut extent_rows: Vec<Row> = Vec::new();
+        if dr_node.level == 0 {
+            extent_rows.extend(dr_node.rows);
+        } else if let (Some(d), Some(geo)) = (dev, g) {
+            for r in &dr_node.rows {
+                if extent_rows.len() >= MAX_RUNS {
+                    break;
+                }
+                let child = BlockRef::parse(&r.value, 0, geo);
+                let t = walk_mapped(d, geo, &child, cmap, MAX_NODES);
+                extent_rows.extend(t.rows);
+            }
+        }
+        let mut runs: Vec<Run> = extent_rows
+            .iter()
+            .take(MAX_RUNS)
+            .filter_map(|r| parse_extent_row(&r.key, &r.value, g, cmap))
+            .collect();
+        if !runs.is_empty() {
+            // ReFS extent rows may be stored out of VCN order.
+            runs.sort_by_key(|r| r.vcn);
+            return Data::Runs(runs);
+        }
+    }
+    // Resident / inline file data (ReFS 3.11–3.14, < 2 KiB, or empty file).
+    if *alloc == 0 {
+        if let Some(bytes) = parse_inline_data(av, *size) {
+            return Data::Resident(bytes);
+        }
+    }
+    if *size == 0 && *alloc == 0 {
+        return Data::Resident(Vec::new());
+    }
+    Data::None
+}
+
+/// Parses a directory-table row with full device/container context so real ReFS 3.x
+/// files (including multi-level extent trees and VLCN-to-PLCN translation) are fully
+/// decoded.
+pub fn parse_entry_full(
+    row: &Row,
+    dev: Option<&dyn BlockDevice>,
+    g: Option<&Geometry>,
+    cmap: Option<&ContainerMap>,
+) -> Option<Entry> {
     let k = &row.key;
     if le16(k, 0) != KEY_FILE_NAME || k.len() < 6 {
         return None;
     }
-    let name = utf16le(slice(k, 4, k.len() - 4));
+    let name = utf16le(slice(k, 4, k.len() - 4))
+        .trim_end_matches('\0')
+        .to_string();
     if name.is_empty() {
         return None;
     }
     let v = &row.value;
     match le16(k, 2) {
-        ENTRY_DIR if v.len() >= 52 => Some(Entry::Dir {
-            name,
-            oid: le64(v, 0),
-            times: times(v, 16),
-            attrs: le32(v, 48),
-        }),
+        ENTRY_DIR if v.len() >= 52 => {
+            let (a, b) = (le64(v, 0), le64(v, 8));
+            let oid = if a == 0 && b != 0 { b } else { a };
+            if oid == 0 {
+                return None;
+            }
+            let attrs = if v.len() >= 0x44 && le32(v, 0x40) != 0 {
+                le32(v, 0x40)
+            } else {
+                le32(v, 48)
+            };
+            Some(Entry::Dir {
+                name,
+                oid,
+                times: times(v, 16),
+                attrs,
+            })
+        }
         ENTRY_FILE if v.len() >= 64 => {
+            // Path 1: Real ReFS 3.x File row (embedded File Table B+ tree at offset 0
+            // whose Index Root Element carries `$STANDARD_INFORMATION` at +0x28).
+            let root_hdr_len = le32(v, 0) as usize;
+            if root_hdr_len >= 0x88 && root_hdr_len < v.len() {
+                if let Some((file_node, root_info)) = Node::parse_with_root(v, 0) {
+                    if root_info.len() >= 0x88 {
+                        let t = times(root_info, 0x28);
+                        let attrs = le32(root_info, 0x48);
+                        let mut size = le64(root_info, 0x58);
+                        let mut alloc = le64(root_info, 0x60);
+                        let raw_fid = le64(root_info, 0x80);
+                        let file_id = if raw_fid != 0 {
+                            raw_fid
+                        } else {
+                            let alt = if root_info.len() >= 0x90 {
+                                le64(root_info, 0x88)
+                            } else {
+                                0
+                            };
+                            if alt != 0 {
+                                alt
+                            } else {
+                                fnv64(&[
+                                    &row.block.to_le_bytes(),
+                                    &(row.offset as u64).to_le_bytes(),
+                                    &row.key,
+                                ])
+                            }
+                        };
+                        let best_data = file_node
+                            .rows
+                            .iter()
+                            .filter_map(|r| default_data_key_priority(&r.key).map(|p| (p, r)))
+                            .min_by_key(|(p, _)| *p)
+                            .or_else(|| {
+                                file_node
+                                    .slack
+                                    .iter()
+                                    .filter_map(|r| {
+                                        default_data_key_priority(&r.key).map(|p| (p, r))
+                                    })
+                                    .min_by_key(|(p, _)| *p)
+                            })
+                            .map(|(_, r)| r);
+                        let data = match best_data {
+                            Some(dr) => {
+                                parse_v3_data(&dr.value, &mut size, &mut alloc, dev, g, cmap)
+                            }
+                            None if size == 0 && alloc == 0 => Data::Resident(Vec::new()),
+                            None => Data::None,
+                        };
+                        return Some(Entry::File {
+                            name,
+                            file_id,
+                            size,
+                            alloc,
+                            times: t,
+                            attrs,
+                            data,
+                        });
+                    }
+                }
+            }
+
+            // Path 2: Synthetic / ReFS 1.x File row (64-byte header + embedded node at 64).
             let mut data = Data::None;
-            if let Some(attrs) = Node::parse(v, 64) {
-                for r in attrs.rows.iter().chain(attrs.slack.iter()) {
+            if let Some(attrs_node) = Node::parse(v, 64) {
+                for r in attrs_node.rows.iter().chain(attrs_node.slack.iter()) {
                     if le32(&r.key, 0) == ATTR_DATA && le16(&r.key, 4) == 0 {
-                        data = parse_data(&r.value);
+                        data = parse_synthetic_data(&r.value);
                         break;
                     }
                 }
@@ -287,6 +740,11 @@ pub fn parse_entry(row: &Row) -> Option<Entry> {
         }
         _ => None,
     }
+}
+
+/// Parses a directory-table row (`None` for other row types or damage).
+pub fn parse_entry(row: &Row) -> Option<Entry> {
+    parse_entry_full(row, None, None, None)
 }
 
 /// Where the superblock in use came from.
@@ -311,19 +769,30 @@ pub struct RefsMeta {
     pub sb_source: SuperblockSource,
     /// Valid checkpoints, newest first.
     pub checkpoints: Vec<Checkpoint>,
+    /// Virtual-to-physical container translation map for the current checkpoint.
+    pub containers: ContainerMap,
     /// Problems found while opening.
     pub warnings: Vec<String>,
 }
 
-/// Superblock candidates: block 30, then the last eight metadata blocks.
+/// Superblock candidates: block 30, then backup blocks near the end of the volume.
 pub fn superblock_candidates(dev_len: u64, g: &Geometry) -> Vec<u64> {
     let units = dev_len / g.unit;
     let per = (g.mblock / g.unit).max(1);
     let mut v = vec![SUPERBLOCK_BLOCK];
     for k in 1..=8 {
         if let Some(b) = units.checked_sub(per * k) {
-            if b > SUPERBLOCK_BLOCK {
+            if b > SUPERBLOCK_BLOCK && !v.contains(&b) {
                 v.push(b);
+            }
+        }
+    }
+    if g.v3 {
+        for k in 1..=4 {
+            if let Some(b) = units.checked_sub(k) {
+                if b > SUPERBLOCK_BLOCK && !v.contains(&b) {
+                    v.push(b);
+                }
             }
         }
     }
@@ -373,12 +842,17 @@ impl RefsMeta {
         }
         let (sb, sb_source, checkpoints) =
             chosen.ok_or_else(|| BibFsError::Corrupt("no usable ReFS superblock".into()))?;
+        let containers = match checkpoints.first() {
+            Some(cp) => load_containers(dev, &geo, vbr.container_bytes, cp),
+            None => ContainerMap::with_geometry(geo.cluster, vbr.container_bytes),
+        };
         Ok(Self {
             vbr,
             geo,
             sb,
             sb_source,
             checkpoints,
+            containers,
             warnings,
         })
     }
@@ -396,14 +870,73 @@ impl RefsMeta {
     /// The volume label of the current checkpoint.
     pub fn label(&self, dev: &dyn BlockDevice) -> Option<String> {
         let cp = self.current()?;
-        let objs = objects(dev, &self.geo, cp).0;
-        let t = walk(dev, &self.geo, objs.get(&VOLUME_INFO_OID)?, MAX_NODES);
-        t.rows
-            .iter()
-            .find(|r| le16(&r.key, 0) == KEY_LABEL)
-            .map(|r| utf16le(&r.value))
-            .filter(|s| !s.is_empty())
+        let objs = objects_mapped(dev, &self.geo, cp, Some(&self.containers)).0;
+        for oid in [VOLUME_INFO_OID, VOLUME_INFO_OID_DUP] {
+            let Some(root) = objs.get(&oid) else {
+                continue;
+            };
+            let t = walk_mapped(dev, &self.geo, root, Some(&self.containers), MAX_NODES);
+            if let Some(lbl) = t
+                .rows
+                .iter()
+                .find(|r| {
+                    le16(&r.key, 0) == KEY_LABEL
+                        || (r.key.len() >= 8 && le64(&r.key, 0) == u64::from(KEY_LABEL))
+                })
+                .map(|r| utf16le(&r.value).trim_end_matches('\0').to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(lbl);
+            }
+        }
+        None
     }
+}
+
+/// The object table of `cp` with container translation: object id → table root, and
+/// the walk statistics.
+pub fn objects_mapped(
+    dev: &dyn BlockDevice,
+    g: &Geometry,
+    cp: &Checkpoint,
+    cmap: Option<&ContainerMap>,
+) -> (HashMap<u64, BlockRef>, TreeRows) {
+    let Some(root) = cp.roots.get(ROOT_OBJECT_TABLE) else {
+        return (HashMap::new(), TreeRows::default());
+    };
+    let mut t = walk_mapped(dev, g, root, cmap, MAX_NODES);
+    if t.rows.is_empty() {
+        if let Some(dup) = cp
+            .roots
+            .get(ROOT_OBJECT_TABLE_DUP)
+            .filter(|r| r.block() != 0)
+        {
+            let t2 = walk_mapped(dev, g, dup, cmap, MAX_NODES);
+            if !t2.rows.is_empty() {
+                t = t2;
+            }
+        }
+    }
+    let map = t
+        .rows
+        .iter()
+        .filter_map(|r| {
+            let oid = if r.key.len() >= 16 {
+                le64(&r.key, 8)
+            } else if r.key.len() >= 8 {
+                le64(&r.key, 0)
+            } else {
+                return None;
+            };
+            let bref = if g.v3 && r.value.len() >= 0x20 + g.ref_len() {
+                BlockRef::parse(&r.value, 0x20, g)
+            } else {
+                BlockRef::parse(&r.value, 0, g)
+            };
+            (bref.block() != 0).then_some((oid, bref))
+        })
+        .collect();
+    (map, t)
 }
 
 /// The object table of `cp`: object id → table root, and the walk statistics.
@@ -412,17 +945,7 @@ pub fn objects(
     g: &Geometry,
     cp: &Checkpoint,
 ) -> (HashMap<u64, BlockRef>, TreeRows) {
-    let Some(root) = cp.roots.first() else {
-        return (HashMap::new(), TreeRows::default());
-    };
-    let t = walk(dev, g, root, MAX_NODES);
-    let map = t
-        .rows
-        .iter()
-        .filter(|r| r.key.len() >= 16)
-        .map(|r| (le64(&r.key, 8), BlockRef::parse(&r.value, 0, g)))
-        .collect();
-    (map, t)
+    objects_mapped(dev, g, cp, None)
 }
 
 /// An opened ReFS volume.
@@ -457,20 +980,63 @@ impl RefsFs {
         self.dev.as_ref()
     }
 
-    /// Walks a tree.
+    /// Translates a Virtual LCN (`vlcn`) to a Physical LCN (`plcn`) using the current
+    /// checkpoint's Container Table (identity if no Container Table is present).
+    pub fn translate_vlcn(&self, vlcn: u64) -> Option<u64> {
+        self.containers.translate(vlcn)
+    }
+
+    /// Loads the Container Table for checkpoint `cp` (reusing the cached map for the
+    /// current checkpoint).
+    pub fn containers_for(&self, cp: &Checkpoint) -> ContainerMap {
+        if self.current().is_some_and(|c| c.block == cp.block) {
+            return self.containers.clone();
+        }
+        load_containers(self.dev(), &self.geo, self.vbr.container_bytes, cp)
+    }
+
+    /// Walks a tree using the current checkpoint's container map.
     pub fn walk(&self, root: &BlockRef) -> TreeRows {
-        walk(self.dev(), &self.geo, root, MAX_NODES)
+        walk_mapped(
+            self.dev(),
+            &self.geo,
+            root,
+            Some(&self.containers),
+            MAX_NODES,
+        )
+    }
+
+    /// Walks a tree using an explicit container map.
+    pub fn walk_with(&self, root: &BlockRef, cmap: &ContainerMap) -> TreeRows {
+        walk_mapped(self.dev(), &self.geo, root, Some(cmap), MAX_NODES)
+    }
+
+    /// Parses a directory-table row with this volume's device and container map.
+    pub fn parse_entry(&self, row: &Row) -> Option<Entry> {
+        parse_entry_full(
+            row,
+            Some(self.dev()),
+            Some(&self.geo),
+            Some(&self.containers),
+        )
+    }
+
+    /// Parses a directory-table row with an explicit container map (e.g. for an older
+    /// checkpoint).
+    pub fn parse_entry_with(&self, row: &Row, cmap: &ContainerMap) -> Option<Entry> {
+        parse_entry_full(row, Some(self.dev()), Some(&self.geo), Some(cmap))
     }
 
     /// The object table of `cp`.
     pub fn objects(&self, cp: &Checkpoint) -> (HashMap<u64, BlockRef>, TreeRows) {
-        objects(self.dev(), &self.geo, cp)
+        let cmap = self.containers_for(cp);
+        objects_mapped(self.dev(), &self.geo, cp, Some(&cmap))
     }
 
     /// Cluster allocation from the current checkpoint's allocator table (clusters no
     /// allocator row covers count as in use).
     pub fn bitmap(&self) -> Result<Option<BlockBitmap>, BibFsError> {
-        let Some(root) = self.current().and_then(|c| c.roots.get(1)) else {
+        let Some(root) = self.current().and_then(|c| c.roots.get(ROOT_ALLOCATOR)) else {
             return Ok(None);
         };
         let t = self.walk(root);
@@ -480,11 +1046,22 @@ impl RefsFs {
         let clusters = self.vbr.total_bytes() / self.geo.cluster;
         let mut bm =
             BlockBitmap::new_bounded(0, self.geo.cluster as u32, clusters, true, self.dev.len())?;
+        let mut applied = 0usize;
         for r in &t.rows {
+            if r.key.len() < 16 || r.value.len() < 8 {
+                continue;
+            }
             let start = le64(&r.key, 0);
             let count = le64(&r.key, 8);
             let len = le32(&r.value, 4) as usize;
+            if len == 0 || 8usize.checked_add(len).is_none_or(|e| e > r.value.len()) {
+                continue;
+            }
             bm.copy_lsb_bytes(start, count, slice(&r.value, 8, len));
+            applied += 1;
+        }
+        if applied == 0 {
+            return Ok(None);
         }
         Ok(Some(bm))
     }

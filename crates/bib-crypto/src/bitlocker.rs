@@ -1002,12 +1002,22 @@ impl BitLockerDevice {
             .any(|&m| m != 0 && off >= m && off < m.saturating_add(METADATA_AREA))
     }
 
+    fn in_relocated_header(&self, off: u64) -> bool {
+        self.volume.header_offset != 0
+            && off >= self.volume.header_offset
+            && off
+                < self
+                    .volume
+                    .header_offset
+                    .saturating_add(self.volume.header_size)
+    }
+
     /// Classifies a single physical sector at `off` as `Some(true)` (encrypted),
     /// `Some(false)` (plaintext), or `None` (ambiguous, e.g. high-entropy compressed data)
     /// using Shannon entropy and common filesystem magic signatures.
     fn classify_sector(&self, off: u64) -> std::io::Result<Option<bool>> {
         let ss = self.volume.bytes_per_sector as usize;
-        if off < self.volume.header_size || self.in_metadata(off) {
+        if off < self.volume.header_size || self.in_metadata(off) || self.in_relocated_header(off) {
             return Ok(None);
         }
         let mut raw = vec![0u8; ss];
@@ -1259,12 +1269,16 @@ impl BlockDevice for BitLockerDevice {
                         )
                     })?;
                     self.inner.read_exact_at(phys, sec)?;
-                    if self.volume.conversion.is_encrypted(phys) {
+                    // Windows BitLocker always encrypts the relocated volume header block
+                    // at `header_offset` before overwriting sector 0 with `-FVE-FS-`, even
+                    // when an interrupted `EncryptingAt(boundary)` has `boundary < header_offset`.
+                    if self.volume.header_offset != 0 || self.volume.conversion.is_encrypted(phys) {
                         self.key.decrypt(sec, phys, ss);
                     }
                 } else if self.in_metadata(off) {
                     sec.fill(0);
-                } else if self.volume.conversion.is_encrypted(off) {
+                } else if self.volume.conversion.is_encrypted(off) || self.in_relocated_header(off)
+                {
                     self.key.decrypt(sec, off, ss);
                 }
             }
@@ -1311,5 +1325,165 @@ mod tests {
             parse_recovery_password("720896-000022-000033-000044-000055-000066-000077-000088")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn interrupted_encrypting_always_decrypts_relocated_volume_header() {
+        use crate::primitives::ccm_seal;
+        use bib_io::MemoryBlockDevice;
+
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * KIB;
+
+        let total = 6 * MIB;
+        let ss = 512usize;
+        let meta = [MIB, 2 * MIB, 3 * MIB];
+        let boundary = (2 * MIB + 128 * KIB) as u64; // boundary < header_offset!
+        let hdr_off = 5 * MIB;
+        let hdr_sectors = 16usize;
+
+        // Build plaintext volume with an NTFS boot sector at 0..512 and distinct patterns
+        // before and after the conversion boundary.
+        let mut plain = vec![0u8; total];
+        plain[..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+        plain[3..11].copy_from_slice(b"NTFS    ");
+        plain[11..13].copy_from_slice(&512u16.to_le_bytes());
+        plain[510] = 0x55;
+        plain[511] = 0xAA;
+        for (i, b) in plain[512..hdr_sectors * ss].iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xFF) as u8;
+        }
+        // Data sector below boundary (encrypted) and above boundary (plaintext).
+        let below_off = 512 * KIB;
+        let above_off = 4 * MIB;
+        plain[below_off..below_off + ss].fill(0x3C);
+        plain[above_off..above_off + ss].fill(0x6A);
+
+        // Relocate original volume header into `hdr_off`.
+        let (head, rest) = plain.split_at_mut(hdr_off);
+        rest[..hdr_sectors * ss].copy_from_slice(&head[..hdr_sectors * ss]);
+
+        // Helper to build FVE entries with ClearKey VMK + AES-XTS-256 FVEK.
+        let make_entry = |etype: u16, vtype: u16, data: &[u8]| {
+            let mut v = Vec::with_capacity(8 + data.len());
+            v.extend_from_slice(&((8 + data.len()) as u16).to_le_bytes());
+            v.extend_from_slice(&etype.to_le_bytes());
+            v.extend_from_slice(&vtype.to_le_bytes());
+            v.extend_from_slice(&1u16.to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let make_key_entry = |alg: u32, key: &[u8]| {
+            let mut v = Vec::with_capacity(4 + key.len());
+            v.extend_from_slice(&alg.to_le_bytes());
+            v.extend_from_slice(key);
+            make_entry(entry_type::PROPERTY, value_type::KEY, &v)
+        };
+        let make_ccm = |etype: u16, k: &Aes, nonce: [u8; 12], pt: &[u8]| {
+            let mut d = nonce.to_vec();
+            d.extend_from_slice(&ccm_seal(k, &nonce, pt));
+            make_entry(etype, value_type::AES_CCM_KEY, &d)
+        };
+
+        let clear = [0x11u8; 32];
+        let vmk = [0x22u8; 32];
+        let fvek = [0x33u8; 64];
+        let method = EncryptionMethod::AesXts256;
+
+        let mut vmk_data = vec![0u8; 28];
+        vmk_data[..16].fill(0xAA);
+        vmk_data[26..28].copy_from_slice(&ProtectorKind::ClearKey.code().to_le_bytes());
+        vmk_data.extend(make_key_entry(0x2000, &clear));
+        let clear_aes = Aes::new(&clear).unwrap();
+        vmk_data.extend(make_ccm(
+            entry_type::PROPERTY,
+            &clear_aes,
+            [0x44; 12],
+            &make_key_entry(0x2000, &vmk),
+        ));
+        let mut ents = make_entry(entry_type::VMK, value_type::VMK, &vmk_data);
+        let vmk_aes = Aes::new(&vmk).unwrap();
+        ents.extend(make_ccm(
+            entry_type::FVEK,
+            &vmk_aes,
+            [0x55; 12],
+            &make_key_entry(method.code(), &fvek),
+        ));
+
+        let mut block = vec![0u8; 64 + 48];
+        block[..8].copy_from_slice(FVE_SIGNATURE);
+        block[10..12].copy_from_slice(&2u16.to_le_bytes());
+        block[12..14].copy_from_slice(&conversion_state::SWITCHING.to_le_bytes());
+        block[14..16].copy_from_slice(&conversion_state::ENCRYPTED.to_le_bytes());
+        block[16..24].copy_from_slice(&boundary.to_le_bytes());
+        block[28..32].copy_from_slice(&(hdr_sectors as u32).to_le_bytes());
+        for (i, m) in meta.iter().enumerate() {
+            block[32 + i * 8..40 + i * 8].copy_from_slice(&(*m as u64).to_le_bytes());
+        }
+        block[56..64].copy_from_slice(&(hdr_off as u64).to_le_bytes());
+        let msize = 48 + ents.len();
+        block[64..68].copy_from_slice(&(msize as u32).to_le_bytes());
+        block[68..72].copy_from_slice(&1u32.to_le_bytes());
+        block[72..76].copy_from_slice(&48u32.to_le_bytes());
+        block[76..80].copy_from_slice(&(msize as u32).to_le_bytes());
+        block[80..96].copy_from_slice(&[0x5A; 16]);
+        block[100..104].copy_from_slice(&method.code().to_le_bytes());
+        block.extend(ents);
+
+        // Encrypt sectors below `boundary` AND ALWAYS encrypt the relocated volume header
+        // block at `hdr_off..hdr_off + hdr_sectors * ss` (exact Windows BitLocker behavior!).
+        let key = SectorKey::new(method, &fvek).unwrap();
+        let mut img = plain.clone();
+        for (i, sec) in img.chunks_mut(ss).enumerate() {
+            let off = (i * ss) as u64;
+            if meta
+                .iter()
+                .any(|&m| (i * ss) >= m && (i * ss) < m + 64 * KIB)
+            {
+                continue;
+            }
+            let in_relocated_hdr = (i * ss) >= hdr_off && (i * ss) < hdr_off + hdr_sectors * ss;
+            if in_relocated_hdr || off < boundary {
+                key.encrypt(sec, off, ss as u64);
+            }
+        }
+        // Overwrite sector 0 with `-FVE-FS-` boot sector and place the FVE metadata copies.
+        img[..hdr_sectors * ss].fill(0);
+        img[..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+        img[3..11].copy_from_slice(FVE_SIGNATURE);
+        img[11..13].copy_from_slice(&512u16.to_le_bytes());
+        img[13] = 8;
+        for (i, m) in meta.iter().enumerate() {
+            img[176 + i * 8..184 + i * 8].copy_from_slice(&(*m as u64).to_le_bytes());
+        }
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        for &m in &meta {
+            img[m..m + block.len()].copy_from_slice(&block);
+        }
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(img));
+        let vol = BitLockerVolume::read(&*dev).unwrap();
+        assert_eq!(vol.conversion.mode, ConversionState::EncryptingAt(boundary));
+        assert!(boundary < vol.header_offset);
+        assert!(!vol.conversion.is_encrypted(vol.header_offset));
+
+        let open = vol.unlock_clear_key(dev).unwrap();
+        // Sector 0 (and entire relocated volume header) must decrypt cleanly to NTFS!
+        let mut boot_out = vec![0u8; hdr_sectors * ss];
+        open.read_exact_at(0, &mut boot_out).unwrap();
+        assert_eq!(&boot_out[3..11], b"NTFS    ");
+        assert_eq!(boot_out, plain[..hdr_sectors * ss]);
+
+        // Below-boundary sector decrypts; above-boundary plaintext passes through untouched.
+        let mut sec_below = vec![0u8; ss];
+        open.read_exact_at(below_off as u64, &mut sec_below)
+            .unwrap();
+        assert_eq!(sec_below, vec![0x3Cu8; ss]);
+
+        let mut sec_above = vec![0u8; ss];
+        open.read_exact_at(above_off as u64, &mut sec_above)
+            .unwrap();
+        assert_eq!(sec_above, vec![0x6Au8; ss]);
     }
 }

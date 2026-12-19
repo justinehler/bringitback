@@ -512,7 +512,11 @@
     "saveRepairedPhotoTitle": "Uložiť opravenú fotku",
     "photoRepairedToast": "Opravené „{{name}}“",
     "inspectNestedImage": "Preskúmať obsah obrazu disku",
-    "nestedImageOpenedToast": "Otvorený vnorený obraz disku „{{name}}“"
+    "nestedImageOpenedToast": "Otvorený vnorený obraz disku „{{name}}“",
+    "retrySourceDrive": "Zdrojový disk",
+    "retrySourceDriveAria": "Pôvodný zdrojový disk na opätovné čítanie nečitateľných sektorov",
+    "retryNeedsSourceDrive": "Pripojte pôvodný zdrojový disk samostatne, aby ste mohli znova skúsiť prečítať nečitateľné sektory",
+    "retryStart": "Skúsiť znova"
   },
   "inspector": {
     "fsRecord": "Záznam súborového systému",
@@ -1254,7 +1258,10 @@
     "unlockWdTitle": "Odomknúť mostík WD na „{{name}}“",
     "unlockWdBody": "Tento box Western Digital šifruje sektory cez USB mostík. Zadajte heslo disku alebo nechajte prázdne, ak heslo nie je nastavené.",
     "wdPasswordOptional": "Heslo disku (prázdne, ak žiadne)",
-    "wdPasswordPlaceholder": "Voliteľné heslo"
+    "wdPasswordPlaceholder": "Voliteľné heslo",
+    "runQuickTriage": "Rýchla kontrola",
+    "runQuickTriageTooltip": "Pred skenovaním skontrolujte disk na vymazanie TRIM, chybné sektory, falošnú kapacitu alebo hardvérové šifrovanie",
+    "noIssuesFoundToast": "Rýchla kontrola nenašla na tomto disku žiadne naliehavé problémy."
   },
   "chk": {
     "bannerText": "Na tomto zväzku sa našli fragmenty Windows CHKDSK (FOUND.000 / .CHK).",

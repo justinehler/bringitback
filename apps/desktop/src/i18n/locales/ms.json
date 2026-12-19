@@ -440,7 +440,11 @@
     "saveRepairedPhotoTitle": "Simpan foto dibaiki",
     "photoRepairedToast": "“{{name}}” dibaiki",
     "inspectNestedImage": "Periksa dalam imej cakera",
-    "nestedImageOpenedToast": "Imej cakera tersarang “{{name}}” dibuka"
+    "nestedImageOpenedToast": "Imej cakera tersarang “{{name}}” dibuka",
+    "retrySourceDrive": "Pemacu sumber",
+    "retrySourceDriveAria": "Pemacu sumber asal untuk mencuba semula sektor tidak boleh dibaca",
+    "retryNeedsSourceDrive": "Sambungkan pemacu sumber asal secara berasingan untuk mencuba semula sektor tidak boleh dibaca",
+    "retryStart": "Cuba semula"
   },
   "inspector": {
     "fsRecord": "Rekod sistem fail",
@@ -1131,7 +1135,10 @@
     "unlockWdTitle": "Buka kunci jambatan WD pada “{{name}}”",
     "unlockWdBody": "Sarung Western Digital ini menyulitkan sektor melalui jambatan USB. Masukkan kata laluan pemacu atau biarkan kosong jika tiada.",
     "wdPasswordOptional": "Kata laluan pemacu (kosongkan jika tiada)",
-    "wdPasswordPlaceholder": "Kata laluan pilihan"
+    "wdPasswordPlaceholder": "Kata laluan pilihan",
+    "runQuickTriage": "Triaj pantas",
+    "runQuickTriageTooltip": "Semak pemacu ini untuk pemadaman TRIM, sektor rosak, kapasiti palsu, atau penyulitan perkakasan sebelum mengimbas",
+    "noIssuesFoundToast": "Triaj pantas tidak menemui isu mendesak pada pemacu ini."
   },
   "chk": {
     "bannerText": "Serpihan Windows CHKDSK (FOUND.000 / .CHK) ditemui pada volum ini.",

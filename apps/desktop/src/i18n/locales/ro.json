@@ -488,7 +488,11 @@
     "saveRepairedPhotoTitle": "Salvează fotografia reparată",
     "photoRepairedToast": "Reparat: «{{name}}»",
     "inspectNestedImage": "Inspectează imaginea de disc",
-    "nestedImageOpenedToast": "Imaginea de disc imbricată «{{name}}» a fost deschisă"
+    "nestedImageOpenedToast": "Imaginea de disc imbricată «{{name}}» a fost deschisă",
+    "retrySourceDrive": "Unitate sursă",
+    "retrySourceDriveAria": "Unitatea sursă originală din care se reîncearcă sectoarele ilizibile",
+    "retryNeedsSourceDrive": "Conectați separat unitatea sursă originală pentru a reîncerca sectoarele ilizibile",
+    "retryStart": "Reîncearcă"
   },
   "inspector": {
     "fsRecord": "Înregistrare sistem de fișiere",
@@ -1213,7 +1217,10 @@
     "unlockWdTitle": "Deblochează puntea WD pe «{{name}}»",
     "unlockWdBody": "Această carcasă Western Digital criptează sectoarele prin puntea USB. Introduceți parola unității sau lăsați gol dacă nu a fost setată.",
     "wdPasswordOptional": "Parola unității (gol dacă nu există)",
-    "wdPasswordPlaceholder": "Parolă opțională"
+    "wdPasswordPlaceholder": "Parolă opțională",
+    "runQuickTriage": "Verificare rapidă",
+    "runQuickTriageTooltip": "Verificați această unitate pentru ștergere TRIM, sectoare defecte, capacitate falsă sau criptare hardware înainte de scanare",
+    "noIssuesFoundToast": "Verificarea rapidă nu a găsit probleme urgente pe această unitate."
   },
   "chk": {
     "bannerText": "Pe acest volum au fost găsite fragmente Windows CHKDSK (FOUND.000 / .CHK).",

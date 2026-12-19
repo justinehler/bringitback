@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "মেরামত করা ছবি সংরক্ষণ করুন",
     "photoRepairedToast": "“{{name}}” মেরামত হয়েছে",
     "inspectNestedImage": "ডিস্ক ইমেজের ভেতর দেখুন",
-    "nestedImageOpenedToast": "ভেতরের ডিস্ক ইমেজ “{{name}}” খোলা হয়েছে"
+    "nestedImageOpenedToast": "ভেতরের ডিস্ক ইমেজ “{{name}}” খোলা হয়েছে",
+    "retrySourceDrive": "উৎস ড্রাইভ",
+    "retrySourceDriveAria": "অপাঠ্য সেক্টরগুলো পুনরায় পড়ার জন্য মূল উৎস ড্রাইভ",
+    "retryNeedsSourceDrive": "অপাঠ্য সেক্টরগুলো পুনরায় চেষ্টা করতে মূল উৎস ড্রাইভ আলাদাভাবে সংযুক্ত করুন",
+    "retryStart": "পুনরায় চেষ্টা"
   },
   "inspector": {
     "fsRecord": "ফাইল-সিস্টেম রেকর্ড",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "“{{name}}”-এ WD ব্রিজ আনলক করুন",
     "unlockWdBody": "এই Western Digital এনক্লোজারটি USB ব্রিজের মাধ্যমে সেক্টর এনক্রিপ্ট করে। ড্রাইভের পাসওয়ার্ড দিন বা পাসওয়ার্ড না থাকলে ফাঁকা রাখুন।",
     "wdPasswordOptional": "ড্রাইভ পাসওয়ার্ড (না থাকলে ফাঁকা রাখুন)",
-    "wdPasswordPlaceholder": "ঐচ্ছিক পাসওয়ার্ড"
+    "wdPasswordPlaceholder": "ঐচ্ছিক পাসওয়ার্ড",
+    "runQuickTriage": "দ্রুত যাচাই",
+    "runQuickTriageTooltip": "স্ক্যান করার আগে TRIM মুছে ফেলা, ত্রুটিপূর্ণ সেক্টর, ভুয়া ক্ষমতা বা হার্ডওয়্যার এনক্রিপশনের জন্য এই ড্রাইভটি পরীক্ষা করুন",
+    "noIssuesFoundToast": "দ্রুত যাচাইয়ে এই ড্রাইভে কোনো জরুরি সমস্যা পাওয়া যায়নি।"
   },
   "chk": {
     "bannerText": "এই ভলিউমে Windows CHKDSK অংশ (FOUND.000 / .CHK) পাওয়া গেছে।",

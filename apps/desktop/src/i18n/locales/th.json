@@ -440,7 +440,11 @@
     "saveRepairedPhotoTitle": "บันทึกรูปภาพที่ซ่อมแซมแล้ว",
     "photoRepairedToast": "ซ่อมแซม “{{name}}” แล้ว",
     "inspectNestedImage": "ตรวจสอบภายในอิมเมจดิสก์",
-    "nestedImageOpenedToast": "เปิดอิมเมจดิสก์ซ้อน “{{name}}” แล้ว"
+    "nestedImageOpenedToast": "เปิดอิมเมจดิสก์ซ้อน “{{name}}” แล้ว",
+    "retrySourceDrive": "ไดรฟ์ต้นทาง",
+    "retrySourceDriveAria": "ไดรฟ์ต้นทางเดิมสำหรับลองอ่านเซกเตอร์ที่อ่านไม่ได้อีกครั้ง",
+    "retryNeedsSourceDrive": "เชื่อมต่อไดรฟ์ต้นทางเดิมแยกต่างหากเพื่อลองอ่านเซกเตอร์ที่อ่านไม่ได้อีกครั้ง",
+    "retryStart": "ลองใหม่"
   },
   "inspector": {
     "fsRecord": "ระเบียนระบบไฟล์",
@@ -1131,7 +1135,10 @@
     "unlockWdTitle": "ปลดล็อกบริดจ์ WD บน “{{name}}”",
     "unlockWdBody": "กล่อง Western Digital นี้เข้ารหัสเซกเตอร์ผ่านบริดจ์ USB ป้อนรหัสผ่านไดรฟ์หรือเว้นว่างไว้หากไม่ได้ตั้งรหัสผ่าน",
     "wdPasswordOptional": "รหัสผ่านไดรฟ์ (เว้นว่างหากไม่มี)",
-    "wdPasswordPlaceholder": "รหัสผ่าน (ไม่บังคับ)"
+    "wdPasswordPlaceholder": "รหัสผ่าน (ไม่บังคับ)",
+    "runQuickTriage": "ตรวจคัดกรองด่วน",
+    "runQuickTriageTooltip": "ตรวจสอบไดรฟ์นี้สำหรับการลบด้วย TRIM เซกเตอร์เสียหาย ความจุปลอม หรือการเข้ารหัสด้วยฮาร์ดแวร์ก่อนสแกน",
+    "noIssuesFoundToast": "การตรวจคัดกรองด่วนไม่พบปัญหาเร่งด่วนบนไดรฟ์นี้"
   },
   "chk": {
     "bannerText": "พบชิ้นส่วน Windows CHKDSK (FOUND.000 / .CHK) บนโวลุ่มนี้",

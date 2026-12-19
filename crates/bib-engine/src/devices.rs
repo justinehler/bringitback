@@ -838,8 +838,25 @@ impl Source {
     /// member devices form a readable pool, then wraps every member with bad-sector
     /// tolerance and caching so [`Source::inspect`] and [`Scanner::run`](crate::Scanner::run)
     /// operate across all member devices via [`FilesystemDriver::open_multi`](bib_fs::FilesystemDriver::open_multi).
+    ///
+    /// When the physical member paths are known, prefer [`Source::open_multi_pool_with_origins`]
+    /// so destination-safety checks refuse to write recovered files onto any member disk or image.
     pub fn open_multi_pool(
         devs: Vec<Arc<dyn BlockDevice>>,
+        label: String,
+        registry: &DriverRegistry,
+    ) -> Result<Self> {
+        Self::open_multi_pool_with_origins(devs, Vec::new(), label, registry)
+    }
+
+    /// Like [`Source::open_multi_pool`], while recording the physical [`SourceOrigin`]s
+    /// backing the pool's member devices so [`check_destination`](crate::export::check_destination)
+    /// and [`guard_output_file`](crate::export::guard_output_file) refuse to write recovered
+    /// data onto any member disk or image file. Nested [`SourceOrigin::Provided`] entries are
+    /// ignored.
+    pub fn open_multi_pool_with_origins(
+        devs: Vec<Arc<dyn BlockDevice>>,
+        origins: impl IntoIterator<Item = SourceOrigin>,
         label: String,
         registry: &DriverRegistry,
     ) -> Result<Self> {
@@ -903,9 +920,13 @@ impl Source {
             bus_type: BusType::Image,
             ..DeviceDescriptor::default()
         };
+        let backing: Vec<SourceOrigin> = origins
+            .into_iter()
+            .filter(|o| !matches!(o, SourceOrigin::Provided(_)))
+            .collect();
         Ok(Self {
             origin: SourceOrigin::Provided(display_name),
-            backing: Vec::new(),
+            backing,
             raw,
             tolerant,
             extra_devices,
@@ -1818,6 +1839,41 @@ pub(crate) mod tests {
 
         // Empty device list is rejected.
         assert!(Source::open_multi_pool(Vec::new(), "empty".into(), &reg).is_err());
+
+        // `open_multi_pool_with_origins` records every physical member origin (filtering out
+        // `Provided`) so `guard_output_file` refuses overwriting any member image.
+        let dir = tempfile::tempdir().unwrap();
+        let img0 = dir.path().join("disk0.img");
+        let img1 = dir.path().join("disk1.img");
+        std::fs::write(&img0, vec![0u8; 4096]).unwrap();
+        std::fs::write(&img1, vec![0u8; 4096]).unwrap();
+        let (devs2, _) = synthetic_btrfs_raid0_2disk();
+        let pool_with_origins = Source::open_multi_pool_with_origins(
+            devs2,
+            vec![
+                SourceOrigin::ImageFile(img0.clone()),
+                SourceOrigin::Provided("ignored".into()),
+                SourceOrigin::ImageFile(img1.clone()),
+            ],
+            "btrfs-raid0-guarded".into(),
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            pool_with_origins.backing(),
+            &[
+                SourceOrigin::ImageFile(img0.clone()),
+                SourceOrigin::ImageFile(img1.clone()),
+            ]
+        );
+        assert!(matches!(
+            crate::guard_output_file(&pool_with_origins, &img0, false),
+            Err(EngineError::SameDevice(_))
+        ));
+        assert!(matches!(
+            crate::guard_output_file(&pool_with_origins, &img1, true),
+            Err(EngineError::SameDevice(_))
+        ));
     }
 
     #[test]

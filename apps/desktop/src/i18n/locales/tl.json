@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "I-save ang inayos na larawan",
     "photoRepairedToast": "Naayos ang “{{name}}”",
     "inspectNestedImage": "Suriin ang loob ng disk image",
-    "nestedImageOpenedToast": "Nabuksan ang naka-nest na disk image na “{{name}}”"
+    "nestedImageOpenedToast": "Nabuksan ang naka-nest na disk image na “{{name}}”",
+    "retrySourceDrive": "Pinagmulang drive",
+    "retrySourceDriveAria": "Orihinal na pinagmulang drive upang subukang basahin muli ang mga hindi mabasang sector",
+    "retryNeedsSourceDrive": "Ikonekta nang hiwalay ang orihinal na pinagmulang drive upang subukan muli ang mga hindi mabasang sector",
+    "retryStart": "Subukan muli"
   },
   "inspector": {
     "fsRecord": "Tala ng file-system",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "I-unlock ang WD bridge sa “{{name}}”",
     "unlockWdBody": "Ine-encrypt ng Western Digital enclosure na ito ang mga sektor sa pamamagitan ng USB bridge. Ilagay ang password ng drive o iwang blangko kung walang password.",
     "wdPasswordOptional": "Password ng drive (iwang blangko kung wala)",
-    "wdPasswordPlaceholder": "Opsyonal na password"
+    "wdPasswordPlaceholder": "Opsyonal na password",
+    "runQuickTriage": "Mabilisang pagsusuri",
+    "runQuickTriageTooltip": "Suriin ang drive na ito para sa pagbubura ng TRIM, sirang sector, pekeng kapasidad, o hardware encryption bago mag-scan",
+    "noIssuesFoundToast": "Walang nakitang agarang isyu ang mabilisang pagsusuri sa drive na ito."
   },
   "chk": {
     "bannerText": "May nakitang mga fragment ng Windows CHKDSK (FOUND.000 / .CHK) sa volume na ito.",

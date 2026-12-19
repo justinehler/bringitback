@@ -1651,10 +1651,7 @@ fn is_dji_telemetry(buf: &[u8]) -> bool {
     {
         return true;
     }
-    if memmem::find(head, b"$GPRMC").is_some() || memmem::find(head, b"DJI.").is_some() {
-        return true;
-    }
-    false
+    memmem::find(head, b"$GPRMC").is_some() || memmem::find(head, b"DJI.").is_some()
 }
 
 /// Parses an `ftyp` (+ optional `free`/`wide` + `mdat`) prefix at the start of

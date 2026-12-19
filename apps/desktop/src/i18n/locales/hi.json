@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "मरम्मत की गई फ़ोटो सहेजें",
     "photoRepairedToast": "“{{name}}” की मरम्मत हो गई",
     "inspectNestedImage": "डिस्क इमेज के भीतर देखें",
-    "nestedImageOpenedToast": "नेस्टेड डिस्क इमेज “{{name}}” खोली गई"
+    "nestedImageOpenedToast": "नेस्टेड डिस्क इमेज “{{name}}” खोली गई",
+    "retrySourceDrive": "स्रोत ड्राइव",
+    "retrySourceDriveAria": "अपाठ्य सेक्टर फिर से पढ़ने के लिए मूल स्रोत ड्राइव",
+    "retryNeedsSourceDrive": "अपाठ्य सेक्टर फिर से पढ़ने का प्रयास करने के लिए मूल स्रोत ड्राइव को अलग से कनेक्ट करें",
+    "retryStart": "पुनः प्रयास करें"
   },
   "inspector": {
     "fsRecord": "फ़ाइल-सिस्टम रिकॉर्ड",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "“{{name}}” पर WD ब्रिज अनलॉक करें",
     "unlockWdBody": "यह Western Digital एनक्लोज़र अपने USB ब्रिज से सेक्टर एन्क्रिप्ट करता है। ड्राइव का पासवर्ड दर्ज करें या पासवर्ड न होने पर खाली छोड़ दें।",
     "wdPasswordOptional": "ड्राइव पासवर्ड (न हो तो खाली छोड़ें)",
-    "wdPasswordPlaceholder": "वैकल्पिक पासवर्ड"
+    "wdPasswordPlaceholder": "वैकल्पिक पासवर्ड",
+    "runQuickTriage": "त्वरित जाँच",
+    "runQuickTriageTooltip": "स्कैन से पहले TRIM इरेज़र, खराब सेक्टर, नकली क्षमता या हार्डवेयर एन्क्रिप्शन के लिए इस ड्राइव की जाँच करें",
+    "noIssuesFoundToast": "त्वरित जाँच में इस ड्राइव पर कोई गंभीर समस्या नहीं मिली।"
   },
   "chk": {
     "bannerText": "इस वॉल्यूम पर Windows CHKDSK खंड (FOUND.000 / .CHK) मिले हैं।",

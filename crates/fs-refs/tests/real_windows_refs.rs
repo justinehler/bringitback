@@ -288,6 +288,12 @@ fn real_windows_refs_vhdx() {
         deep_entries.len(),
         deep_warnings.len()
     );
+    if !fast_warnings.is_empty() {
+        eprintln!("ReFS fast scan warnings: {fast_warnings:#?}");
+    }
+    if !deep_warnings.is_empty() {
+        eprintln!("ReFS deep scan warnings: {deep_warnings:#?}");
+    }
 
     if let Some(m) = manifest {
         if let Some(expected_label) = &m.label {
@@ -303,7 +309,9 @@ fn real_windows_refs_vhdx() {
                     .filter(|e| !e.deleted)
                     .map(|e| e.path.as_str())
                     .collect();
-                panic!("expected live directory {dir} not found; live entries: {live:#?}");
+                panic!(
+                    "expected live directory {dir} not found; live entries: {live:#?}; fast_warnings: {fast_warnings:#?}; deep_warnings: {deep_warnings:#?}"
+                );
             });
             assert_eq!(
                 entry.kind,
@@ -315,14 +323,19 @@ fn real_windows_refs_vhdx() {
         for (path, src) in &m.live_files {
             let expected = std::fs::read(src)
                 .unwrap_or_else(|e| panic!("failed to read host file {}: {e}", src.display()));
-            for (label, entries) in [("fast", &fast_entries), ("deep", &deep_entries)] {
+            for (label, entries, warnings) in [
+                ("fast", &fast_entries, &fast_warnings),
+                ("deep", &deep_entries, &deep_warnings),
+            ] {
                 let entry = find_entry(entries, path, false).unwrap_or_else(|| {
                     let live: Vec<&str> = entries
                         .iter()
                         .filter(|e| !e.deleted)
                         .map(|e| e.path.as_str())
                         .collect();
-                    panic!("live file {path} missing in {label} scan; live entries: {live:#?}");
+                    panic!(
+                        "live file {path} missing in {label} scan; live entries: {live:#?}; warnings: {warnings:#?}"
+                    );
                 });
                 assert_eq!(entry.kind, EntryKind::File, "{path} must be a regular file");
                 assert_eq!(

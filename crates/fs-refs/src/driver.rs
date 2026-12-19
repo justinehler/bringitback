@@ -73,7 +73,9 @@ fn info(fs: &RefsMeta, label: Option<String>) -> ProbeResult {
             "superblock_checksum_valid": fs.sb.crc_ok,
             "checkpoint_sequence": cp.map(|c| c.sequence),
             "checkpoint_checksum_valid": cp.and_then(|c| c.crc_ok),
+            "checkpoint_roots": cp.map(|c| c.roots.len()),
             "checkpoints": fs.checkpoints.len(),
+            "containers": fs.containers.len(),
             "boot_sector": if v.from_backup { "backup" } else { "primary" },
         }),
     }

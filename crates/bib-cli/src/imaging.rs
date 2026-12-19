@@ -495,6 +495,9 @@ pub struct MapfileDomainArgs {
     /// Include only non-finished (bad/untried) ranges of the selected files
     #[arg(long)]
     bad_only: bool,
+    /// Allow writing the domain mapfile onto the source drive (unsafe)
+    #[arg(long)]
+    allow_same_device: bool,
     /// JSON output
     #[arg(long)]
     json: bool,
@@ -703,6 +706,13 @@ struct DomainExportJson {
 
 fn mapfile_domain(a: MapfileDomainArgs) -> CliResult {
     let session = ScanSession::open(&a.session)?;
+    if let Some(meta) = session.scan_meta()? {
+        bib_engine::guard_output_file_for_source_path(
+            Path::new(&meta.source_path),
+            &a.out,
+            a.allow_same_device,
+        )?;
+    }
     let partition_offset = resolve_partition_offset(&session, a.partition_offset)?;
     let overlay = MapfileOverlay::load(&a.mapfile, partition_offset, 512)?;
     let extents_list = extents_for_ids(&session, &a.ids)?;
@@ -714,7 +724,9 @@ fn mapfile_domain(a: MapfileDomainArgs) -> CliResult {
     if let Some(parent) = a.out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&a.out, domain_text.as_bytes())?;
+    let mut out_file = bib_engine::open_output_file(&a.out, bib_engine::OutputMode::Truncate)?;
+    out_file.write_all(domain_text.as_bytes())?;
+    out_file.sync_data()?;
     let report = DomainExportJson {
         session: a.session,
         mapfile: a.mapfile,
@@ -799,4 +811,106 @@ fn mapfile_retry(a: MapfileRetryArgs) -> CliResult {
     } else {
         crate::partial_exit()
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapfile_domain_refuses_symlinks_and_source_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_img = dir.path().join("source.img");
+        let mut disk = vec![0u8; 64 * 1024];
+        // Embed a minimal valid PNG at offset 4096 so carve scan produces at least 1 entry.
+        let png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
+            0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xDE, 0, 0, 0, 0, b'I', b'E',
+            b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        disk[4096..4096 + png.len()].copy_from_slice(png);
+        std::fs::write(&src_img, &disk).unwrap();
+
+        let session_path = dir.path().join("scan.bibscan");
+        let source = Source::open(&src_img).unwrap();
+        let mut session = ScanSession::create(&session_path).unwrap();
+        let cfg = bib_engine::ScanConfig {
+            mode: bib_engine::ScanMode::CarveOnly,
+            ..bib_engine::ScanConfig::default()
+        };
+        bib_engine::Scanner::new(bib_engine::default_registry())
+            .run(&source, &cfg, &mut session, &mut |_| {})
+            .unwrap();
+        let entries = session
+            .query_entries(&SessionFilter {
+                limit: 10,
+                ..SessionFilter::default()
+            })
+            .unwrap();
+        let entry_id = entries.entries[0].id;
+        drop(session);
+
+        let map_path = dir.path().join("rescue.map");
+        let map = ImagingMap::new(disk.len() as u64);
+        map.save(&map_path).unwrap();
+
+        // 1. Refuses overwriting the source image itself even with allow_same_device = true.
+        let err_same = mapfile_domain(MapfileDomainArgs {
+            session: session_path.clone(),
+            mapfile: map_path.clone(),
+            ids: vec![entry_id],
+            out: src_img.clone(),
+            partition_offset: Some(0),
+            bad_only: false,
+            allow_same_device: true,
+            json: true,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err_same, EngineError::SameDevice(_)),
+            "{err_same:?}"
+        );
+
+        // 2. Refuses writing through a symbolic link.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real.map");
+            std::fs::write(&target, b"keep").unwrap();
+            let link = dir.path().join("link.map");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err_link = mapfile_domain(MapfileDomainArgs {
+                session: session_path.clone(),
+                mapfile: map_path.clone(),
+                ids: vec![entry_id],
+                out: link,
+                partition_offset: Some(0),
+                bad_only: false,
+                allow_same_device: true,
+                json: true,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err_link, EngineError::InvalidArgument(_)),
+                "{err_link:?}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        }
+
+        // 3. Succeeds to a safe regular file when --allow-same-device is set.
+        let out_map = dir.path().join("domain.map");
+        let code = mapfile_domain(MapfileDomainArgs {
+            session: session_path,
+            mapfile: map_path,
+            ids: vec![entry_id],
+            out: out_map.clone(),
+            partition_offset: Some(0),
+            bad_only: false,
+            allow_same_device: true,
+            json: true,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!std::fs::read_to_string(&out_map).unwrap().is_empty());
+    }
 }

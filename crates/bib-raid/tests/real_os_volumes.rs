@@ -390,8 +390,8 @@ fn load_spaces_manifest(path: &Path) -> Vec<SpaceExpectation> {
     });
     let mut by_name: BTreeMap<String, SpaceExpectation> = BTreeMap::new();
     for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() || trimmed.trim_start().starts_with('#') {
             continue;
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();
@@ -613,8 +613,8 @@ fn load_lvm_manifest(path: &Path) -> Vec<LvmExpectation> {
         .unwrap_or_else(|e| panic!("failed to read LVM manifest {}: {e}", path.display()));
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() || trimmed.trim_start().starts_with('#') {
             continue;
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();

@@ -440,7 +440,11 @@
     "saveRepairedPhotoTitle": "儲存修復後的照片",
     "photoRepairedToast": "已修復「{{name}}」",
     "inspectNestedImage": "檢視磁碟映像內部",
-    "nestedImageOpenedToast": "已開啟巢狀磁碟映像「{{name}}」"
+    "nestedImageOpenedToast": "已開啟巢狀磁碟映像「{{name}}」",
+    "retrySourceDrive": "來源磁碟機",
+    "retrySourceDriveAria": "用於重新讀取無法讀取磁區的原始來源磁碟機",
+    "retryNeedsSourceDrive": "請單獨連接原始來源磁碟機以重試無法讀取的磁區",
+    "retryStart": "重試"
   },
   "inspector": {
     "fsRecord": "檔案系統記錄",
@@ -1131,7 +1135,10 @@
     "unlockWdTitle": "解鎖「{{name}}」上的 WD 橋接加密",
     "unlockWdBody": "此 Western Digital 外接盒透過 USB 橋接晶片加密磁區。請輸入硬碟密碼；若未設定密碼請留空。",
     "wdPasswordOptional": "硬碟密碼（未設定可留空）",
-    "wdPasswordPlaceholder": "選用密碼"
+    "wdPasswordPlaceholder": "選用密碼",
+    "runQuickTriage": "快速診斷",
+    "runQuickTriageTooltip": "掃描前檢查此磁碟機是否有 TRIM 抹除、故障磁區、偽造容量或硬體加密",
+    "noIssuesFoundToast": "快速診斷未在此磁碟機上發現緊急問題。"
   },
   "chk": {
     "bannerText": "此磁碟區上發現了 Windows CHKDSK 片段（FOUND.000 / .CHK）。",

@@ -1205,7 +1205,6 @@ fn finalize_report(
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use bib_io::checksum::crc32_ieee;
     use bib_io::MemoryBlockDevice;
 
     /// Deterministic high-entropy PRNG stream (xorshift64*).
@@ -1300,20 +1299,25 @@ mod tests {
         sec
     }
 
-    /// Builds a CRC-valid WD JMS538S key sector.
+    /// Builds a valid JMicron JMS538S `"WDv1"` key sector (16-bit LE additive checksum).
     fn make_wd_key_sector(encrypted_size: u64, user_password: bool) -> [u8; 512] {
         let mut sec = [0u8; 512];
         sec[0..4].copy_from_slice(b"WDv1");
         let flags: u16 = if user_password { 0x0001 } else { 0x0000 };
-        sec[4..6].copy_from_slice(&flags.to_le_bytes());
-        sec[6..8].copy_from_slice(&32u16.to_le_bytes()); // AES-256 DEK
-        sec[8..12].copy_from_slice(&512u32.to_le_bytes());
-        sec[12..16].copy_from_slice(&1000u32.to_le_bytes());
-        sec[16..24].copy_from_slice(&encrypted_size.to_le_bytes());
-        // Leave salt_len = 0 (default "WDC." UTF-16LE) and fill wrapped DEK region.
-        sec[64..112].fill(0xA5);
-        let crc = crc32_ieee(&sec[..508]);
-        sec[508..512].copy_from_slice(&crc.to_le_bytes());
+        sec[6..8].copy_from_slice(&flags.to_le_bytes());
+        sec[8..16].copy_from_slice(&(encrypted_size / 512).to_le_bytes());
+        sec[16..20].copy_from_slice(&1000u32.to_le_bytes());
+        sec[20..24].copy_from_slice(&512u32.to_le_bytes());
+        // Leave salt (0x18..0x20) zeroed for default "WDC." UTF-16LE and populate wrapped DEK.
+        sec[0x20..0x50].fill(0xA5);
+        let mut sum: u16 = 0;
+        for (idx, &b) in sec.iter().enumerate() {
+            if idx == 4 || idx == 5 {
+                continue;
+            }
+            sum = sum.wrapping_add(u16::from(b));
+        }
+        sec[4..6].copy_from_slice(&sum.to_le_bytes());
         sec
     }
 

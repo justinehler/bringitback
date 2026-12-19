@@ -265,11 +265,100 @@ struct FormatInspection {
 
 /// Identifies the real file format, optional exact length, and embedded metadata of `data`.
 pub fn identify_format(data: &[u8]) -> (ChkFileFormat, EmbeddedMetadata, Option<usize>) {
-    let insp = inspect_format(data);
+    let insp = inspect_format_with_cluster(data, None);
     (insp.format, insp.meta, insp.exact_len)
 }
 
-fn inspect_format(data: &[u8]) -> FormatInspection {
+fn has_strong_magic_header(data: &[u8]) -> bool {
+    if data.len() < 4 {
+        return false;
+    }
+    if data.get(..3) == Some(&[0xFF, 0xD8, 0xFF])
+        && data
+            .get(3)
+            .is_some_and(|&m| matches!(m, 0xE0..=0xEF | 0xDB | 0xC0 | 0xC2 | 0xFE))
+    {
+        return true;
+    }
+    if data.get(..8) == Some(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return true;
+    }
+    if data.get(..5) == Some(b"%PDF-") {
+        return true;
+    }
+    if data.get(..4) == Some(&[b'P', b'K', 0x03, 0x04]) {
+        return true;
+    }
+    if data.len() >= 12
+        && data.get(4..8) == Some(b"ftyp")
+        && matches!(
+            data.get(8..12).unwrap_or_default(),
+            b"qt  "
+                | b"M4A "
+                | b"M4B "
+                | b"isom"
+                | b"iso2"
+                | b"mp41"
+                | b"mp42"
+                | b"avc1"
+                | b"M4V "
+                | b"3gp4"
+                | b"3gp5"
+        )
+    {
+        return true;
+    }
+    if data.get(..4) == Some(b"fLaC") {
+        return true;
+    }
+    if data.len() >= 12 && data.get(..4) == Some(b"RIFF") && data.get(8..12) == Some(b"WAVE") {
+        return true;
+    }
+    if data.len() >= 10
+        && data.get(..3) == Some(b"ID3")
+        && data.get(3).is_some_and(|&v| matches!(v, 2..=4))
+    {
+        return true;
+    }
+    if data.get(..16) == Some(b"SQLite format 3\0") {
+        return true;
+    }
+    if data.get(..4) == Some(&[0x7F, b'E', b'L', b'F']) {
+        return true;
+    }
+    if data.len() >= 0x40 && data.get(..2) == Some(b"MZ") {
+        if let Some(pe_off) = u32_at(data, 0x3C).and_then(|v| usize::try_from(v).ok()) {
+            if slice(data, pe_off, 4) == Some(b"PE\0\0") {
+                return true;
+            }
+        }
+    }
+    if data.get(..5) == Some(b"{\\rtf") {
+        return true;
+    }
+    false
+}
+
+fn next_cluster_magic_boundary(data: &[u8], start_min: usize, cluster_size: usize) -> usize {
+    if cluster_size == 0 || data.len() <= cluster_size {
+        return data.len();
+    }
+    let mut off = start_min
+        .max(cluster_size)
+        .div_ceil(cluster_size)
+        .saturating_mul(cluster_size);
+    while off < data.len() {
+        if let Some(tail) = data.get(off..) {
+            if has_strong_magic_header(tail) {
+                return off;
+            }
+        }
+        off = off.saturating_add(cluster_size);
+    }
+    data.len()
+}
+
+fn inspect_format_with_cluster(data: &[u8], cluster_size: Option<usize>) -> FormatInspection {
     if data.len() < 4 {
         return FormatInspection {
             format: ChkFileFormat::UNKNOWN,
@@ -314,7 +403,7 @@ fn inspect_format(data: &[u8]) -> FormatInspection {
 
     // PDF: %PDF-
     if data.get(..5) == Some(b"%PDF-") {
-        let (exact_len, meta) = inspect_pdf(data);
+        let (exact_len, meta) = inspect_pdf(data, cluster_size);
         return FormatInspection {
             format: ChkFileFormat {
                 extension: "pdf",
@@ -329,7 +418,7 @@ fn inspect_format(data: &[u8]) -> FormatInspection {
 
     // ZIP / OOXML (DOCX / XLSX / PPTX): PK\x03\x04
     if data.get(..4) == Some(&[b'P', b'K', 0x03, 0x04]) {
-        return inspect_zip_ooxml(data);
+        return inspect_zip_ooxml(data, cluster_size);
     }
 
     // MP4 / MOV / M4A: ISO BMFF `ftyp` box at offset 4.
@@ -778,10 +867,12 @@ fn find_png_end(data: &[u8]) -> Option<usize> {
     None
 }
 
-fn inspect_pdf(data: &[u8]) -> (Option<usize>, EmbeddedMetadata) {
+fn inspect_pdf(data: &[u8], cluster_size: Option<usize>) -> (Option<usize>, EmbeddedMetadata) {
+    let bound = cluster_size.map_or(data.len(), |cs| next_cluster_magic_boundary(data, cs, cs));
+    let search = data.get(..bound).unwrap_or(data);
     let mut meta = EmbeddedMetadata::default();
-    if let Some(pos) = find_subslice(data, b"/Title") {
-        let rest = data.get(pos + 6..).unwrap_or_default();
+    if let Some(pos) = find_subslice(search, b"/Title") {
+        let rest = search.get(pos + 6..).unwrap_or_default();
         let rest = trim_leading_ascii_ws(rest);
         if rest.first() == Some(&b'(') {
             if let Some(end) = rest
@@ -797,10 +888,11 @@ fn inspect_pdf(data: &[u8]) -> (Option<usize>, EmbeddedMetadata) {
             }
         }
     }
-    // Find last `%%EOF` marker (taking optional CR/LF after it).
-    let exact_len = rfind_subslice(data, b"%%EOF").map(|idx| {
+    // Bound end search to the first `%%EOF` marker before the next cluster-aligned magic header
+    // (taking optional CR/LF after it) so concatenated PDFs split cleanly.
+    let exact_len = find_subslice(search, b"%%EOF").map(|idx| {
         let mut end = idx + 5;
-        while end < data.len() && matches!(data.get(end), Some(b'\r' | b'\n')) {
+        while end < search.len() && matches!(search.get(end), Some(b'\r' | b'\n')) {
             end += 1;
         }
         end
@@ -808,7 +900,24 @@ fn inspect_pdf(data: &[u8]) -> (Option<usize>, EmbeddedMetadata) {
     (exact_len, meta)
 }
 
-fn inspect_zip_ooxml(data: &[u8]) -> FormatInspection {
+fn find_first_valid_eocd(data: &[u8], start: usize, bound: usize) -> Option<usize> {
+    let limit = bound.min(data.len());
+    let mut cur = start;
+    while cur + 22 <= limit {
+        let rel = find_subslice(data.get(cur..limit)?, &[b'P', b'K', 0x05, 0x06])?;
+        let eocd = cur + rel;
+        if let Some(comment_len) = u16_at(data, eocd + 20).map(usize::from) {
+            let end = eocd.saturating_add(22).saturating_add(comment_len);
+            if end <= limit {
+                return Some(end);
+            }
+        }
+        cur = eocd + 4;
+    }
+    None
+}
+
+fn inspect_zip_ooxml(data: &[u8], cluster_size: Option<usize>) -> FormatInspection {
     let mut is_docx = false;
     let mut is_xlsx = false;
     let mut is_pptx = false;
@@ -854,12 +963,12 @@ fn inspect_zip_ooxml(data: &[u8]) -> FormatInspection {
         pos = next;
     }
 
-    // Locate EOCD (`PK\x05\x06`) to determine exact ZIP length.
-    let exact_len = rfind_subslice(data, &[b'P', b'K', 0x05, 0x06]).and_then(|eocd| {
-        let comment_len = usize::from(u16_at(data, eocd + 20)?);
-        let end = eocd + 22 + comment_len;
-        (end <= data.len()).then_some(end)
+    // Locate first valid EOCD (`PK\x05\x06`) before the next cluster-aligned magic header
+    // so two concatenated ZIP/OOXML files in one `.CHK` blob split cleanly.
+    let bound = cluster_size.map_or(data.len(), |cs| {
+        next_cluster_magic_boundary(data, pos.max(cs), cs)
     });
+    let exact_len = find_first_valid_eocd(data, pos, bound);
 
     let format = if is_docx {
         ChkFileFormat {
@@ -1052,13 +1161,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).rposition(|w| w == needle)
-}
-
 /// Splits a `.CHK` blob into one or more `(offset, len)` sub-slices by detecting internal
 /// cluster-aligned file headers when `chkdsk` concatenated adjacent cluster chains.
 pub fn split_chk_blob(data: &[u8], cluster_size: u32) -> Vec<(usize, usize)> {
@@ -1067,7 +1169,7 @@ pub fn split_chk_blob(data: &[u8], cluster_size: u32) -> Vec<(usize, usize)> {
     }
     let cs = (cluster_size.max(512) as usize).min(1024 * 1024);
     let mut split_points: Vec<usize> = vec![0];
-    let first_insp = inspect_format(data);
+    let first_insp = inspect_format_with_cluster(data, Some(cs));
     let mut min_next_split = first_insp
         .exact_len
         .map_or(cs, |el| el.div_ceil(cs).saturating_mul(cs).max(cs));
@@ -1076,7 +1178,7 @@ pub fn split_chk_blob(data: &[u8], cluster_size: u32) -> Vec<(usize, usize)> {
     while off < data.len() && split_points.len() < MAX_SLICES_PER_CHK {
         if off >= min_next_split {
             if let Some(tail) = data.get(off..) {
-                let insp = inspect_format(tail);
+                let insp = inspect_format_with_cluster(tail, Some(cs));
                 if insp.strong_header {
                     split_points.push(off);
                     min_next_split = insp.exact_len.map_or(off + cs, |el| {
@@ -1096,7 +1198,7 @@ pub fn split_chk_blob(data: &[u8], cluster_size: u32) -> Vec<(usize, usize)> {
             continue;
         }
         let sub = data.get(start..raw_end).unwrap_or_default();
-        let insp = inspect_format(sub);
+        let insp = inspect_format_with_cluster(sub, Some(cs));
         let final_len = insp.exact_len.map_or(raw_len, |el| el.min(raw_len));
         slices.push((start, final_len));
     }
@@ -1630,5 +1732,45 @@ mod tests {
         assert!(is_chk_file_name("FILE0000.CHK"));
         assert!(is_chk_file_name("file1234.chk"));
         assert!(!is_chk_file_name(".chk"));
+    }
+
+    #[test]
+    fn splits_two_concatenated_pdfs_and_two_concatenated_zips_in_one_chk() {
+        let cs = 4096usize;
+        let pdf1 = minimal_pdf_with_title("First Report");
+        let pdf2 = minimal_pdf_with_title("Second Report");
+        let mut pdf_blob = vec![0u8; 2 * cs];
+        pdf_blob[0..pdf1.len()].copy_from_slice(&pdf1);
+        pdf_blob[cs..cs + pdf2.len()].copy_from_slice(&pdf2);
+
+        let pdf_parts = split_chk_blob(&pdf_blob, cs as u32);
+        assert_eq!(pdf_parts, vec![(0, pdf1.len()), (cs, pdf2.len())]);
+
+        let docx1 = minimal_docx_with_core_title("Alpha Doc", "Alice");
+        let docx2 = minimal_docx_with_core_title("Beta Doc", "Bob");
+        let mut zip_blob = vec![0u8; 2 * cs];
+        zip_blob[0..docx1.len()].copy_from_slice(&docx1);
+        zip_blob[cs..cs + docx2.len()].copy_from_slice(&docx2);
+
+        let zip_parts = split_chk_blob(&zip_blob, cs as u32);
+        assert_eq!(zip_parts, vec![(0, docx1.len()), (cs, docx2.len())]);
+
+        // Also verify all 4 concatenated (2 PDFs + 2 ZIPs in a single .CHK blob) split cleanly!
+        let mut all_blob = vec![0u8; 4 * cs];
+        all_blob[0..pdf1.len()].copy_from_slice(&pdf1);
+        all_blob[cs..cs + pdf2.len()].copy_from_slice(&pdf2);
+        all_blob[2 * cs..2 * cs + docx1.len()].copy_from_slice(&docx1);
+        all_blob[3 * cs..3 * cs + docx2.len()].copy_from_slice(&docx2);
+
+        let all_parts = split_chk_blob(&all_blob, cs as u32);
+        assert_eq!(
+            all_parts,
+            vec![
+                (0, pdf1.len()),
+                (cs, pdf2.len()),
+                (2 * cs, docx1.len()),
+                (3 * cs, docx2.len()),
+            ]
+        );
     }
 }

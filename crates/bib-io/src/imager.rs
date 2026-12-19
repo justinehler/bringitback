@@ -1239,6 +1239,49 @@ fn align_down(x: u64, a: u64) -> u64 {
     x - x % a
 }
 
+/// O(1)-memory iterator yielding sector-aligned sub-ranges `[a, b)` covering `[start, end)`,
+/// either forward (`backward == false`) or in exact reverse order (`backward == true`).
+struct SectorRangeIter {
+    start: u64,
+    end: u64,
+    sector: u64,
+    backward: bool,
+}
+
+impl SectorRangeIter {
+    fn new(start: u64, end: u64, sector: u64, backward: bool) -> Self {
+        Self {
+            start,
+            end,
+            sector: sector.max(1),
+            backward,
+        }
+    }
+}
+
+impl Iterator for SectorRangeIter {
+    type Item = (u64, u64);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.start >= self.end {
+            return None;
+        }
+        if self.backward {
+            let b = self.end;
+            let a = align_down(b - 1, self.sector).max(self.start);
+            self.end = a;
+            Some((a, b))
+        } else {
+            let a = self.start;
+            let b = align_down(a, self.sector)
+                .saturating_add(self.sector)
+                .min(self.end);
+            self.start = b;
+            Some((a, b))
+        }
+    }
+}
+
 // ------------------------------------------------------------------ imager
 
 /// Copies a [`BlockDevice`] to a raw image, rescuing as much as possible around bad
@@ -1430,17 +1473,7 @@ impl DiskImager {
             )?;
             for (start, len) in pending {
                 let end = start.saturating_add(len);
-                let mut sectors = Vec::new();
-                let mut p = start;
-                while p < end {
-                    let next = (align_down(p, sector) + sector).min(end);
-                    sectors.push((p, next));
-                    p = next;
-                }
-                if backward {
-                    sectors.reverse();
-                }
-                for (a, b) in sectors {
+                for (a, b) in SectorRangeIter::new(start, end, sector, backward) {
                     if run.stopped() {
                         cancelled = true;
                         break 'passes;
@@ -2960,5 +2993,104 @@ mod tests {
         assert!(alert.baseline_p50_ms < 50);
         assert!(alert.consecutive_slow >= 5);
         assert!(alert.recent_p99_ms >= 100);
+    }
+
+    #[test]
+    fn retry_ranges_handles_terabyte_range_in_o1_memory_forward_and_backward() {
+        // 1. Verify exact forward/backward symmetry on unaligned boundaries.
+        let fwd: Vec<(u64, u64)> = SectorRangeIter::new(100, 1200, 512, false).collect();
+        let mut rev: Vec<(u64, u64)> = SectorRangeIter::new(100, 1200, 512, true).collect();
+        assert_eq!(fwd, vec![(100, 512), (512, 1024), (1024, 1200)]);
+        rev.reverse();
+        assert_eq!(rev, fwd);
+
+        // 2. Run DiskImager::retry_ranges over a 1 TiB bad range (2^31 sectors, which
+        //    would require >32 GiB and OOM if collected into a Vec) and stop after a few
+        //    reads, proving O(1) memory iteration on both forward (pass 1) and backward
+        //    (pass 2) sweeps.
+        struct HugeSparseDisk {
+            len: u64,
+            stop: Arc<AtomicBool>,
+            stop_after: usize,
+            reads: Mutex<Vec<u64>>,
+        }
+        impl BlockDevice for HugeSparseDisk {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                let mut log = self.reads.lock().unwrap();
+                log.push(offset);
+                if log.len() >= self.stop_after {
+                    self.stop.store(true, Ordering::Relaxed);
+                }
+                buf.fill(0x5A);
+                Ok(buf.len())
+            }
+            fn len(&self) -> u64 {
+                self.len
+            }
+        }
+        struct NullSink(u64);
+        impl Write for NullSink {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                self.0 = self.0.saturating_add(buf.len() as u64);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for NullSink {
+            fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+                self.0 = match pos {
+                    SeekFrom::Start(n) => n,
+                    SeekFrom::End(d) => (1u64 << 40).saturating_add_signed(d),
+                    SeekFrom::Current(d) => self.0.saturating_add_signed(d),
+                };
+                Ok(self.0)
+            }
+        }
+        impl ImageSink for NullSink {}
+
+        let one_tib: u64 = 1 << 40;
+        let stop = Arc::new(AtomicBool::new(false));
+        let dev = HugeSparseDisk {
+            len: one_tib,
+            stop: Arc::clone(&stop),
+            stop_after: 4,
+            reads: Mutex::new(Vec::new()),
+        };
+        let mut map = ImagingMap::from_blocks(
+            one_tib,
+            [MapBlock {
+                pos: 0,
+                size: one_tib,
+                status: BlockStatus::BadSector,
+            }],
+        )
+        .unwrap();
+        let imager = DiskImager::new(ImagingOptions {
+            chunk_size: 4096,
+            sector_size: 512,
+            stop_flag: stop,
+            ..ImagingOptions::default()
+        });
+        let mut sink = NullSink(0);
+        let stats = imager
+            .retry_ranges(&dev, &mut sink, &mut map, &[(0, one_tib)], 2, &mut |_| {})
+            .unwrap();
+        assert!(stats.cancelled);
+        assert_eq!(*dev.reads.lock().unwrap(), vec![0, 512, 1024, 1536]);
+
+        // Also check backward pass behavior on a 1 TiB range via SectorRangeIter directly:
+        let last_three: Vec<(u64, u64)> = SectorRangeIter::new(0, one_tib, 512, true)
+            .take(3)
+            .collect();
+        assert_eq!(
+            last_three,
+            vec![
+                (one_tib - 512, one_tib),
+                (one_tib - 1024, one_tib - 512),
+                (one_tib - 1536, one_tib - 1024),
+            ]
+        );
     }
 }

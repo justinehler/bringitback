@@ -712,6 +712,81 @@ pub fn repair_jpeg_with_reference(
     })
 }
 
+/// Looks up the 4-byte `item_type` (e.g. `b"hvc1"` or `b"grid"`) for `item_id` inside
+/// a HEIF `meta` box's `iinf` child.
+fn heic_item_type(meta_children: &[u8], item_id: u32) -> Option<[u8; 4]> {
+    let iinf = bmff::child(meta_children, b"iinf")?;
+    let entries = match iinf.first()? {
+        0 => iinf.get(6..)?,
+        _ => iinf.get(8..)?,
+    };
+    for b in bmff::boxes(entries) {
+        if &b.typ != b"infe" {
+            continue;
+        }
+        let (id, itype) = match b.payload.first()? {
+            2 => (be16_at(b.payload, 4).map(u32::from)?, b.payload.get(8..12)?),
+            3 => (be32_at(b.payload, 4)?, b.payload.get(10..14)?),
+            _ => continue,
+        };
+        if id == item_id {
+            let arr: [u8; 4] = itype.try_into().ok()?;
+            return Some(arr);
+        }
+    }
+    None
+}
+
+/// Builds clean single-item `hvc1` `meta` child boxes (`hdlr`, optional `dinf`, `pitm`,
+/// `iinf`, `iprp` with `hvcC` and optional `ispe`) for item ID 1. Used when the reference
+/// HEIC's primary item is a tiled `grid` derived image so the repaired raw HEVC payload
+/// is declared as an `hvc1` image item instead of a broken `grid` descriptor.
+fn build_single_hvc1_meta_children(
+    hdlr_payload: &[u8],
+    dinf_payload: Option<&[u8]>,
+    hvcc_payload: &[u8],
+    ispe_payload: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(boxed(b"hdlr", hdlr_payload));
+    if let Some(dinf) = dinf_payload {
+        out.extend(boxed(b"dinf", dinf));
+    }
+    out.extend(full(b"pitm", 0, &1u16.to_be_bytes()));
+
+    let mut infe_body = Vec::with_capacity(9);
+    infe_body.extend_from_slice(&1u16.to_be_bytes()); // item_ID = 1
+    infe_body.extend_from_slice(&0u16.to_be_bytes()); // item_protection_index = 0
+    infe_body.extend_from_slice(b"hvc1"); // item_type
+    infe_body.push(0); // empty null-terminated item_name
+    let infe = full(b"infe", 2 << 24, &infe_body);
+    let mut iinf_body = Vec::with_capacity(2 + infe.len());
+    iinf_body.extend_from_slice(&1u16.to_be_bytes()); // entry_count = 1
+    iinf_body.extend_from_slice(&infe);
+    out.extend(full(b"iinf", 0, &iinf_body));
+
+    let mut ipco_inner = boxed(b"hvcC", hvcc_payload);
+    let mut ipma_body = Vec::with_capacity(12);
+    ipma_body.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+    ipma_body.extend_from_slice(&1u16.to_be_bytes()); // item_ID = 1
+    if let Some(ispe) = ispe_payload {
+        ipco_inner.extend(boxed(b"ispe", ispe));
+        ipma_body.push(2); // association_count = 2
+        ipma_body.push(0x81); // property 1 (hvcC), essential = 1
+        ipma_body.push(0x02); // property 2 (ispe), essential = 0
+    } else {
+        ipma_body.push(1); // association_count = 1
+        ipma_body.push(0x81); // property 1 (hvcC), essential = 1
+    }
+    let ipco = boxed(b"ipco", &ipco_inner);
+    let ipma = full(b"ipma", 0, &ipma_body);
+    let mut iprp_inner = Vec::with_capacity(ipco.len() + ipma.len());
+    iprp_inner.extend_from_slice(&ipco);
+    iprp_inner.extend_from_slice(&ipma);
+    out.extend(boxed(b"iprp", &iprp_inner));
+    out
+}
+
 /// Builds a clean HEIF `iloc` box pointing `item_id` to `(offset, length)`.
 fn build_heic_iloc(item_id: u32, offset: u64, length: u64, wide: bool) -> Vec<u8> {
     let use_v2 = item_id > u32::from(u16::MAX);
@@ -896,7 +971,8 @@ pub fn repair_heic_with_reference(
     })?;
     let nal_len = hvcc.get(21).map_or(4, |b| (b & 3) + 1);
     let nal_len = if nal_len == 3 { 4 } else { nal_len };
-    let dims = bmff::child(ipco, b"ispe").and_then(|ispe| {
+    let ispe = bmff::child(ipco, b"ispe");
+    let dims = ispe.and_then(|ispe| {
         let w = be32_at(ispe, 4)?;
         let h = be32_at(ispe, 8)?;
         (w > 0 && h > 0).then_some((w, h))
@@ -909,16 +985,30 @@ pub fn repair_heic_with_reference(
         )
     })?;
 
-    // Collect non-location child boxes from reference `meta` (keep hdlr, pitm,
-    // iinf, iprp, dinf; drop stale iloc / idat / iref that would reference
-    // offsets from the reference file).
-    let mut kept_meta_children = Vec::with_capacity(meta_children.len());
-    for b in bmff::boxes(meta_children) {
-        if matches!(&b.typ, b"iloc" | b"idat" | b"iref") {
-            continue;
+    // If the reference primary item is a tiled `grid` derived image (standard iPhone/Android
+    // HEIC), pointing that `grid` item directly at raw HEVC NALs produces an invalid file
+    // because decoders expect an 8-byte ImageGrid header + `dimg` tile references.
+    // Synthesize a clean single-item `hvc1` `pitm`/`iinf`/`ipma` referencing `hvcC` & `ispe`.
+    let is_grid_primary = heic_item_type(meta_children, primary_id) == Some(*b"grid");
+    let (effective_primary_id, kept_meta_children) = if is_grid_primary {
+        let dinf = bmff::child(meta_children, b"dinf");
+        (
+            1u32,
+            build_single_hvc1_meta_children(hdlr, dinf, hvcc, ispe),
+        )
+    } else {
+        // Collect non-location child boxes from reference `meta` (keep hdlr, pitm,
+        // iinf, iprp, dinf; drop stale iloc / idat / iref that would reference
+        // offsets from the reference file).
+        let mut kept = Vec::with_capacity(meta_children.len());
+        for b in bmff::boxes(meta_children) {
+            if matches!(&b.typ, b"iloc" | b"idat" | b"iref") {
+                continue;
+            }
+            kept.extend(boxed(&b.typ, b.payload));
         }
-        kept_meta_children.extend(boxed(&b.typ, b.payload));
-    }
+        (primary_id, kept)
+    };
 
     let mdat_box = boxed(b"mdat", &payload);
     let mdat_hdr_len = mdat_box.len() - payload.len();
@@ -926,7 +1016,7 @@ pub fn repair_heic_with_reference(
     let build_meta = |offset: u64, wide: bool| -> Vec<u8> {
         let mut inner = kept_meta_children.clone();
         inner.extend(build_heic_iloc(
-            primary_id,
+            effective_primary_id,
             offset,
             payload.len() as u64,
             wide,
@@ -4706,6 +4796,92 @@ mod tests {
         let ext_offset = be32_at(iloc, 14).unwrap() as usize;
         let ext_length = be32_at(iloc, 18).unwrap() as usize;
         assert_eq!(ext_length, hevc_payload.len());
+        assert_eq!(
+            &repaired[ext_offset..ext_offset + ext_length],
+            &hevc_payload[..]
+        );
+    }
+
+    #[test]
+    fn repair_heic_with_tiled_grid_reference_synthesizes_single_hvc1_item() {
+        // Construct a tiled `grid` reference HEIC (like standard iPhone/Android HEICs):
+        // primary item 49 is type `grid`, tiles 1..=2 are `hvc1`, with `iref` dimg refs.
+        let ftyp = boxed(b"ftyp", b"heic\x00\x00\x00\x00mif1heic");
+        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], b"pict", &[0u8; 13]].concat());
+        let pitm = full(b"pitm", 0, &49u16.to_be_bytes());
+        let infe_tile = full(
+            b"infe",
+            2 << 24,
+            &[&1u16.to_be_bytes()[..], &0u16.to_be_bytes(), b"hvc1", b"\0"].concat(),
+        );
+        let infe_grid = full(
+            b"infe",
+            2 << 24,
+            &[
+                &49u16.to_be_bytes()[..],
+                &0u16.to_be_bytes(),
+                b"grid",
+                b"\0",
+            ]
+            .concat(),
+        );
+        let iinf = full(
+            b"iinf",
+            0,
+            &[&2u16.to_be_bytes()[..], &infe_tile, &infe_grid].concat(),
+        );
+        let mut ispe_body = Vec::new();
+        ispe_body.extend_from_slice(&4032u32.to_be_bytes());
+        ispe_body.extend_from_slice(&3024u32.to_be_bytes());
+        let ispe = full(b"ispe", 0, &ispe_body);
+        let hvcc_box = boxed(b"hvcC", &hvcc(4));
+        let ipco = boxed(b"ipco", &[ispe, hvcc_box].concat());
+        let ipma = full(
+            b"ipma",
+            0,
+            &[0, 0, 0, 2, 0, 1, 2, 0x81, 0x82, 0, 49, 1, 0x01],
+        );
+        let iprp = boxed(b"iprp", &[ipco, ipma].concat());
+        let iref = full(b"iref", 0, &boxed(b"dimg", &[0, 49, 0, 1, 0, 1]));
+        let old_iloc = build_heic_iloc(49, 9999, 8, false);
+        let meta = full(
+            b"meta",
+            0,
+            &[hdlr, pitm, iinf, iprp, iref, old_iloc].concat(),
+        );
+        let ref_heic = [ftyp, meta, boxed(b"mdat", &[0u8; 64])].concat();
+
+        let mut hevc_payload = Vec::new();
+        nal(&mut hevc_payload, &[0x40, 0x01], 16, 1); // VPS
+        nal(&mut hevc_payload, &[0x42, 0x01], 24, 2); // SPS
+        nal(&mut hevc_payload, &[0x44, 0x01], 8, 3); // PPS
+        nal(&mut hevc_payload, &[0x26, 0x01, 0x80], 300, 4); // IDR
+        let broken = boxed(b"mdat", &hevc_payload);
+
+        let mut repaired = Vec::new();
+        let rep = repair_heic_with_reference(&broken, &ref_heic, &mut repaired).unwrap();
+        assert_eq!((rep.width, rep.height), (Some(4032), Some(3024)));
+
+        let out_meta = bmff::child(&repaired, b"meta").unwrap();
+        let out_children = &out_meta[4..];
+        // Primary item must now be item 1 of type `hvc1` (NOT `grid`!).
+        let out_pitm = bmff::child(out_children, b"pitm").unwrap();
+        assert_eq!(be16_at(out_pitm, 4), Some(1));
+        assert_eq!(heic_item_type(out_children, 1), Some(*b"hvc1"));
+        assert!(bmff::child(out_children, b"iref").is_none());
+
+        // `iprp` must contain `ipco` with `hvcC` + `ispe` and `ipma` binding both to item 1.
+        let out_ipco = bmff::path(out_children, &[b"iprp", b"ipco"]).unwrap();
+        assert!(bmff::child(out_ipco, b"hvcC").is_some());
+        assert!(bmff::child(out_ipco, b"ispe").is_some());
+        let out_ipma = bmff::path(out_children, &[b"iprp", b"ipma"]).unwrap();
+        assert_eq!(&out_ipma[4..], &[0, 0, 0, 1, 0, 1, 2, 0x81, 0x02]);
+
+        // `iloc` must point item 1 directly to the exact HEVC NAL payload in `mdat`.
+        let out_iloc = bmff::child(out_children, b"iloc").unwrap();
+        assert_eq!(be16_at(out_iloc, 8), Some(1)); // item_ID = 1
+        let ext_offset = be32_at(out_iloc, 14).unwrap() as usize;
+        let ext_length = be32_at(out_iloc, 18).unwrap() as usize;
         assert_eq!(
             &repaired[ext_offset..ext_offset + ext_length],
             &hevc_payload[..]

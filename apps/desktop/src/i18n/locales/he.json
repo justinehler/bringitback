@@ -488,7 +488,11 @@
     "saveRepairedPhotoTitle": "שמור תמונה מתוקנת",
     "photoRepairedToast": "״{{name}}״ תוקנה",
     "inspectNestedImage": "בדיקת תוכן תמונת הדיסק",
-    "nestedImageOpenedToast": "נפתחה תמונת הדיסק המקוננת ״{{name}}״"
+    "nestedImageOpenedToast": "נפתחה תמונת הדיסק המקוננת ״{{name}}״",
+    "retrySourceDrive": "כונן מקור",
+    "retrySourceDriveAria": "כונן המקור המקורי לניסיון קריאה חוזר של סקטורים בלתי קריאים",
+    "retryNeedsSourceDrive": "חבר את כונן המקור המקורי בנפרד כדי לנסות שוב לקרוא סקטורים בלתי קריאים",
+    "retryStart": "נסה שוב"
   },
   "inspector": {
     "fsRecord": "רשומת מערכת קבצים",
@@ -1213,7 +1217,10 @@
     "unlockWdTitle": "פתיחת גשר WD ב־״{{name}}״",
     "unlockWdBody": "מארז Western Digital זה מצפין סקטורים דרך גשר ה-USB. הזן את סיסמת הכונן או השאר ריק אם לא הוגדרה סיסמה.",
     "wdPasswordOptional": "סיסמת כונן (השאר ריק אם אין)",
-    "wdPasswordPlaceholder": "סיסמה אופציונלית"
+    "wdPasswordPlaceholder": "סיסמה אופציונלית",
+    "runQuickTriage": "בדיקה מהירה",
+    "runQuickTriageTooltip": "בדוק כונן זה לאיתור מחיקת TRIM, סקטורים פגומים, נפח מזויף או הצפנת חומרה לפני הסריקה",
+    "noIssuesFoundToast": "הבדיקה המהירה לא מצאה בעיות דחופות בכונן זה."
   },
   "chk": {
     "bannerText": "נמצאו מקטעי Windows CHKDSK (FOUND.000 / .CHK) בכרך זה.",

@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Guardar foto reparada",
     "photoRepairedToast": "Reparada «{{name}}»",
     "inspectNestedImage": "Inspeccionar dentro de la imagen de disco",
-    "nestedImageOpenedToast": "Imagen de disco anidada abierta: «{{name}}»"
+    "nestedImageOpenedToast": "Imagen de disco anidada abierta: «{{name}}»",
+    "retrySourceDrive": "Unidad de origen",
+    "retrySourceDriveAria": "Unidad de origen original desde la que reintentar los sectores ilegibles",
+    "retryNeedsSourceDrive": "Conecta la unidad de origen original por separado para reintentar los sectores ilegibles",
+    "retryStart": "Reintentar"
   },
   "inspector": {
     "fsRecord": "Registro del sistema de archivos",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "Desbloquear puente WD en «{{name}}»",
     "unlockWdBody": "Esta carcasa Western Digital cifra los sectores a través de su puente USB. Introduce la contraseña del disco o déjala en blanco si no tiene.",
     "wdPasswordOptional": "Contraseña del disco (déjala en blanco si no tiene)",
-    "wdPasswordPlaceholder": "Contraseña opcional"
+    "wdPasswordPlaceholder": "Contraseña opcional",
+    "runQuickTriage": "Triaje rápido",
+    "runQuickTriageTooltip": "Comprueba esta unidad en busca de borrado TRIM, sectores defectuosos, capacidad falsa o cifrado por hardware antes de analizar",
+    "noIssuesFoundToast": "El triaje rápido no encontró problemas urgentes en esta unidad."
   },
   "chk": {
     "bannerText": "Se encontraron fragmentos CHKDSK de Windows (FOUND.000 / .CHK) en este volumen.",

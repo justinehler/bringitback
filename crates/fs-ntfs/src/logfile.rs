@@ -13,7 +13,7 @@
 //! filename, timestamps, file size) and attribute fragments even after an MFT slot has
 //! been reused.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use bib_io::BlockDevice;
 use serde_json::{json, Value};
@@ -490,38 +490,70 @@ pub fn read_logfile(
     )))
 }
 
+/// Parses raw concatenated `$LogFile` `RCRD` pages (e.g. surviving pages carved during
+/// partial-overwrite ESD recovery where the leading `RSTR` restart pages were destroyed).
+pub fn parse_logfile_rcrd_pages(
+    data: &[u8],
+    cluster_size: u32,
+    mft_record_size: u32,
+) -> LogFileAnalysis {
+    parse_logfile_inner(data, cluster_size, mft_record_size, true)
+}
+
 /// Parses raw `$LogFile` stream bytes and extracts transaction metadata, deleted/overwritten
 /// `$FILE_NAME` entries, and attribute fragments.
 pub fn parse_logfile(data: &[u8], cluster_size: u32, mft_record_size: u32) -> LogFileAnalysis {
+    parse_logfile_inner(data, cluster_size, mft_record_size, false)
+}
+
+fn rcrd_page_last_lsn(page: &[u8]) -> u64 {
+    u64_at(page, 0x08)
+        .filter(|&v| v != 0)
+        .or_else(|| u64_at(page, 0x20).filter(|&v| v != 0))
+        .unwrap_or(0)
+}
+
+fn parse_logfile_inner(
+    data: &[u8],
+    cluster_size: u32,
+    mft_record_size: u32,
+    rcrd_only: bool,
+) -> LogFileAnalysis {
     let mut analysis = LogFileAnalysis::default();
     if data.len() < 512 {
         return analysis;
     }
 
-    // 1. Parse primary & secondary RSTR restart pages.
+    // 1. Parse primary & secondary RSTR restart pages (unless explicitly parsing loose RCRD pages).
     let mut best_restart: Option<RestartArea> = None;
-    let probe_stride = detect_restart_page_size(data);
-    for idx in 0..2usize {
-        let start = idx.saturating_mul(probe_stride);
-        let Some(src) = slice(data, start, probe_stride) else {
-            continue;
-        };
-        if src.get(..4) != Some(&RSTR_MAGIC[..]) {
-            continue;
-        }
-        let mut page = src.to_vec();
-        match parse_restart_page(&mut page, idx) {
-            Ok(area) => {
-                if best_restart
-                    .as_ref()
-                    .is_none_or(|cur| area.current_lsn >= cur.current_lsn)
-                {
-                    best_restart = Some(area);
-                }
+    let probe_stride = if rcrd_only {
+        DEFAULT_PAGE_SIZE.min(data.len())
+    } else {
+        detect_restart_page_size(data)
+    };
+    if !rcrd_only {
+        for idx in 0..2usize {
+            let start = idx.saturating_mul(probe_stride);
+            let Some(src) = slice(data, start, probe_stride) else {
+                continue;
+            };
+            if src.get(..4) != Some(&RSTR_MAGIC[..]) {
+                continue;
             }
-            Err(e) => analysis
-                .warnings
-                .push(format!("$LogFile RSTR page {idx} unusable: {e}")),
+            let mut page = src.to_vec();
+            match parse_restart_page(&mut page, idx) {
+                Ok(area) => {
+                    if best_restart
+                        .as_ref()
+                        .is_none_or(|cur| area.current_lsn >= cur.current_lsn)
+                    {
+                        best_restart = Some(area);
+                    }
+                }
+                Err(e) => analysis
+                    .warnings
+                    .push(format!("$LogFile RSTR page {idx} unusable: {e}")),
+            }
         }
     }
 
@@ -541,13 +573,14 @@ pub fn parse_logfile(data: &[u8], cluster_size: u32, mft_record_size: u32) -> Lo
         .clamp(LFS_RECORD_HEADER_SIZE, 128);
     analysis.restart = best_restart;
 
-    // 2. Fix up all RCRD pages.
+    // 2. Fix up all RCRD pages (including pages 0 & 1 when loose RCRD pages are passed
+    // without leading RSTR restart pages).
     let num_pages = data.len() / page_size;
-    if num_pages <= 2 {
+    if num_pages == 0 {
         return analysis;
     }
     let mut fixed_pages: Vec<Option<Vec<u8>>> = vec![None; num_pages];
-    for (p, slot) in fixed_pages.iter_mut().enumerate().skip(2) {
+    for (p, slot) in fixed_pages.iter_mut().enumerate() {
         let Some(src) = slice(data, p * page_size, page_size) else {
             break;
         };
@@ -564,16 +597,49 @@ pub fn parse_logfile(data: &[u8], cluster_size: u32, mft_record_size: u32) -> Lo
         }
     }
 
-    // Determine the circular ring start page: standard NTFS reserves pages 2 & 3 as
-    // tail-copy buffer pages and starts the ring at page 4 when num_pages > 4.
-    let ring_start = if num_pages > 4 { 4 } else { 2 };
+    let leading_rcrd = rcrd_only
+        || fixed_pages.first().and_then(Option::as_ref).is_some()
+        || fixed_pages.get(1).and_then(Option::as_ref).is_some();
+
+    // Determine the circular ring start page: standard NTFS reserves pages 0..2 for RSTR
+    // and pages 2..4 as tail-copy buffer pages, starting the ring at page 4 when num_pages > 4.
+    // Loose carved RCRD buffers without leading RSTR pages start at page 0.
+    let ring_start = if leading_rcrd {
+        0
+    } else if num_pages > 4 {
+        4
+    } else {
+        2
+    };
+
+    // Order pre-ring pages first, then ring pages by ascending `last_lsn` so a wrapped
+    // multi-page record ending on `ring_start` (page 4) is walked from its starting page
+    // before `ring_start` is walked.
+    let mut walk_order: Vec<usize> = Vec::with_capacity(num_pages);
+    for p in 0..ring_start.min(num_pages) {
+        if fixed_pages.get(p).and_then(Option::as_ref).is_some() {
+            walk_order.push(p);
+        }
+    }
+    let mut ring_pages: Vec<(u64, usize)> = (ring_start..num_pages)
+        .filter_map(|p| {
+            let page = fixed_pages.get(p).and_then(Option::as_ref)?;
+            Some((rcrd_page_last_lsn(page), p))
+        })
+        .collect();
+    if ring_pages.iter().any(|(lsn, _)| *lsn > 0) {
+        ring_pages.sort_by_key(|&(lsn, p)| (lsn == 0, lsn, p));
+    }
+    walk_order.extend(ring_pages.into_iter().map(|(_, p)| p));
 
     // Track per-page starting offset (in case a multi-page record continued onto a page).
     let mut page_cursor: Vec<usize> = vec![data_offset; num_pages];
+    let mut visit_count: Vec<u8> = vec![0; num_pages];
+    let mut worklist: VecDeque<usize> = walk_order.into_iter().collect();
     let mut seen_lsns: HashSet<u64> = HashSet::new();
 
     // 3. Walk LFS_RECORD_HEADER chains across RCRD pages.
-    for start_page in 2..num_pages {
+    while let Some(start_page) = worklist.pop_front() {
         if analysis.records_parsed >= MAX_LOG_RECORDS {
             break;
         }
@@ -583,6 +649,12 @@ pub fn parse_logfile(data: &[u8], cluster_size: u32, mft_record_size: u32) -> Lo
             .is_none()
         {
             continue;
+        }
+        if let Some(vc) = visit_count.get_mut(start_page) {
+            if *vc >= 2 {
+                continue;
+            }
+            *vc += 1;
         }
         let mut off = page_cursor.get(start_page).copied().unwrap_or(data_offset);
         let mut page_steps = 0usize;
@@ -654,7 +726,14 @@ pub fn parse_logfile(data: &[u8], cluster_size: u32, mft_record_size: u32) -> Lo
                             *c = page_size;
                         }
                     } else if let Some(c) = page_cursor.get_mut(cur_page) {
-                        *c = align8(end_off).min(page_size);
+                        let next_start = align8(end_off).min(page_size);
+                        *c = next_start;
+                        // If a wrapped record landed on a page we already walked (e.g. when
+                        // `last_lsn` was absent), revisit it from `next_start` so trailing
+                        // records on that page are never dropped.
+                        if next_start < page_size && visit_count.get(cur_page).copied() == Some(1) {
+                            worklist.push_back(cur_page);
+                        }
                     }
                 }
             }
@@ -1219,6 +1298,133 @@ mod tests {
         let r88 = analysis.best_name_for_record(88).unwrap();
         assert_eq!(r88.file_name.name, "spanned_across_pages.jpg");
         assert_eq!(r88.file_name.real_size, 12345);
+    }
+
+    #[test]
+    fn parses_loose_rcrd_pages_without_rstr_header() {
+        let ps = 4096usize;
+        let mut p0 = init_rcrd_page(ps);
+        let mut p1 = init_rcrd_page(ps);
+
+        let fn0 = build_fn_bytes((1u64 << 48) | 5, "surviving_page0.txt", 1024);
+        let ie0 = build_index_entry((1u64 << 48) | 101, &fn0);
+        let pl0 = build_ntfs_log_payload(
+            op::DELETE_INDEX_ENTRY_ROOT,
+            op::ADD_INDEX_ENTRY_ROOT,
+            &[],
+            &ie0,
+            0,
+            0,
+        );
+        let rec0 = build_lfs_record(0x30_100, 1, &pl0);
+        p0[0x40..0x40 + rec0.len()].copy_from_slice(&rec0);
+
+        let fn1 = build_fn_bytes((1u64 << 48) | 5, "surviving_page1.pdf", 2048);
+        let ie1 = build_index_entry((1u64 << 48) | 102, &fn1);
+        let pl1 = build_ntfs_log_payload(
+            op::DELETE_INDEX_ENTRY_ROOT,
+            op::ADD_INDEX_ENTRY_ROOT,
+            &[],
+            &ie1,
+            0,
+            0,
+        );
+        let rec1 = build_lfs_record(0x30_200, 2, &pl1);
+        p1[0x40..0x40 + rec1.len()].copy_from_slice(&rec1);
+
+        protect(&mut p0, 0x0011).unwrap();
+        protect(&mut p1, 0x0012).unwrap();
+
+        let mut loose = Vec::new();
+        loose.extend_from_slice(&p0);
+        loose.extend_from_slice(&p1);
+
+        for analysis in [
+            parse_logfile(&loose, 4096, 1024),
+            parse_logfile_rcrd_pages(&loose, 4096, 1024),
+        ] {
+            assert_eq!(analysis.pages_parsed, 2);
+            assert_eq!(analysis.records_parsed, 2);
+            assert_eq!(
+                analysis.best_name_for_record(101).unwrap().file_name.name,
+                "surviving_page0.txt"
+            );
+            assert_eq!(
+                analysis.best_name_for_record(102).unwrap().file_name.name,
+                "surviving_page1.pdf"
+            );
+        }
+    }
+
+    #[test]
+    fn circular_ring_wrap_from_last_page_onto_ring_start_recovers_trailing_records() {
+        let ps = 4096usize;
+        let total_pages = 6usize;
+
+        for set_last_lsn in [true, false] {
+            let mut log = Vec::new();
+            log.extend_from_slice(&build_rstr_page(ps, 0x40_000, (total_pages * ps) as u64));
+            log.extend_from_slice(&build_rstr_page(ps, 0x40_500, (total_pages * ps) as u64));
+            // Pages 2 & 3: tail-copy buffer (empty).
+            log.extend_from_slice(&vec![0u8; 2 * ps]);
+
+            let mut p4 = init_rcrd_page(ps);
+            let mut p5 = init_rcrd_page(ps);
+            if set_last_lsn {
+                // Page 5 is older (0x40_100), page 4 wrapped around and is newer (0x40_200).
+                p5[0x08..0x10].copy_from_slice(&0x40_100u64.to_le_bytes());
+                p4[0x08..0x10].copy_from_slice(&0x40_200u64.to_le_bytes());
+            }
+
+            // Record A starts on page 5 and wraps onto page 4 (`0x40..`).
+            let fn_a = build_fn_bytes((1u64 << 48) | 5, "wrapped_span.bin", 9000);
+            let ie_a = build_index_entry((1u64 << 48) | 201, &fn_a);
+            let pad_a = vec![0xCCu8; ps - (0x40 + LFS_RECORD_HEADER_SIZE) + 160];
+            let pl_a = build_ntfs_log_payload(
+                op::ADD_INDEX_ENTRY_ROOT,
+                op::DELETE_INDEX_ENTRY_ROOT,
+                &pad_a,
+                &ie_a,
+                0,
+                0,
+            );
+            let rec_a = build_lfs_record(0x40_100, 10, &pl_a);
+            let first_part = ps - 0x40;
+            p5[0x40..ps].copy_from_slice(&rec_a[..first_part]);
+            let rem_a = &rec_a[first_part..];
+            p4[0x40..0x40 + rem_a.len()].copy_from_slice(rem_a);
+
+            // Record B sits on page 4 immediately AFTER Record A's wrapped tail!
+            let fn_b = build_fn_bytes((1u64 << 48) | 5, "after_wrap_on_page4.docx", 4321);
+            let ie_b = build_index_entry((1u64 << 48) | 202, &fn_b);
+            let pl_b = build_ntfs_log_payload(
+                op::DELETE_INDEX_ENTRY_ROOT,
+                op::ADD_INDEX_ENTRY_ROOT,
+                &[],
+                &ie_b,
+                0,
+                0,
+            );
+            let rec_b = build_lfs_record(0x40_200, 11, &pl_b);
+            let off_b = align8(0x40 + rem_a.len());
+            p4[off_b..off_b + rec_b.len()].copy_from_slice(&rec_b);
+
+            protect(&mut p4, 0x0081).unwrap();
+            protect(&mut p5, 0x0082).unwrap();
+            log.extend_from_slice(&p4);
+            log.extend_from_slice(&p5);
+
+            let analysis = parse_logfile(&log, 4096, 1024);
+            assert_eq!(analysis.records_parsed, 2, "set_last_lsn={set_last_lsn}");
+            assert_eq!(
+                analysis.best_name_for_record(201).unwrap().file_name.name,
+                "wrapped_span.bin"
+            );
+            assert_eq!(
+                analysis.best_name_for_record(202).unwrap().file_name.name,
+                "after_wrap_on_page4.docx"
+            );
+        }
     }
 
     #[test]

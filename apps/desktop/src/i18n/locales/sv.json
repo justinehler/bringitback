@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Spara reparerat foto",
     "photoRepairedToast": "Reparerade ”{{name}}”",
     "inspectNestedImage": "Inspektera inuti skivavbild",
-    "nestedImageOpenedToast": "Öppnade inbäddad skivavbild ”{{name}}”"
+    "nestedImageOpenedToast": "Öppnade inbäddad skivavbild ”{{name}}”",
+    "retrySourceDrive": "Källenhet",
+    "retrySourceDriveAria": "Ursprunglig källenhet att försöka läsa oläsbara sektorer från igen",
+    "retryNeedsSourceDrive": "Anslut den ursprungliga källenheten separat för att försöka läsa oläsbara sektorer igen",
+    "retryStart": "Försök igen"
   },
   "inspector": {
     "fsRecord": "Filsystemspost",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "Lås upp WD-brygga på ”{{name}}”",
     "unlockWdBody": "Det här Western Digital-kabinettet krypterar sektorer via sin USB-brygga. Ange enhetens lösenord eller lämna tomt om inget lösenord satts.",
     "wdPasswordOptional": "Enhetslösenord (lämna tomt om inget)",
-    "wdPasswordPlaceholder": "Valfritt lösenord"
+    "wdPasswordPlaceholder": "Valfritt lösenord",
+    "runQuickTriage": "Snabbkontroll",
+    "runQuickTriageTooltip": "Kontrollera enheten för TRIM-radering, trasiga sektorer, falsk kapacitet eller hårdvarukryptering före skanning",
+    "noIssuesFoundToast": "Snabbkontrollen hittade inga akuta problem på den här enheten."
   },
   "chk": {
     "bannerText": "Windows CHKDSK-fragment (FOUND.000 / .CHK) hittades på den här volymen.",

@@ -1798,13 +1798,23 @@ export const useApp = create<State & Actions>((set, get) => {
       try {
         const diff = await bridge().diffCheckpoints(s.id, baselineId, null);
         if (epoch !== sessionEpoch || get().session?.id !== s.id) return;
-        const ids = Array.from(
-          new Set([
-            ...diff.added.map((e) => String(e.entryId)),
-            ...diff.modified.map((e) => String(e.entryId)),
-            ...diff.deleted.map((e) => String(e.entryId)),
-          ]),
-        );
+        // The workspace is currently viewing the baseline checkpoint (`activeCheckpoint`), so
+        // only entries present in that view (`deleted` + `baselineModifiedIds`, tagged `x{xid}-{id}`)
+        // can match its rows.
+        const baselineIds = [
+          ...diff.deleted.map((e) => String(e.entryId)),
+          ...(diff.baselineModifiedIds ?? []).map(String),
+        ];
+        const ids =
+          diff.baselineModifiedIds !== undefined
+            ? Array.from(new Set(baselineIds))
+            : Array.from(
+                new Set([
+                  ...diff.deleted.map((e) => String(e.entryId)),
+                  ...diff.modified.map((e) => String(e.entryId)),
+                  ...diff.added.map((e) => String(e.entryId)),
+                ]),
+              );
         set((st) => ({
           checkpointDiffLoading: false,
           checkpointDiffOnly: true,

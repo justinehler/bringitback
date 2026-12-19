@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Repariertes Foto speichern",
     "photoRepairedToast": "„{{name}}“ repariert",
     "inspectNestedImage": "Im Disk-Image nachsehen",
-    "nestedImageOpenedToast": "Eingebettetes Disk-Image „{{name}}“ geöffnet"
+    "nestedImageOpenedToast": "Eingebettetes Disk-Image „{{name}}“ geöffnet",
+    "retrySourceDrive": "Quelllaufwerk",
+    "retrySourceDriveAria": "Ursprüngliches Quelllaufwerk zum erneuten Lesen unlesbarer Sektoren",
+    "retryNeedsSourceDrive": "Schließen Sie das ursprüngliche Quelllaufwerk separat an, um unlesbare Sektoren erneut zu lesen",
+    "retryStart": "Erneut versuchen"
   },
   "inspector": {
     "fsRecord": "Dateisystemeintrag",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "WD-Bridge auf „{{name}}“ entsperren",
     "unlockWdBody": "Dieses Western-Digital-Gehäuse verschlüsselt Sektoren über seine USB-Bridge. Geben Sie das Laufwerkspasswort ein oder lassen Sie das Feld leer, wenn keines gesetzt wurde.",
     "wdPasswordOptional": "Laufwerkspasswort (leer lassen, falls keines gesetzt)",
-    "wdPasswordPlaceholder": "Optionales Passwort"
+    "wdPasswordPlaceholder": "Optionales Passwort",
+    "runQuickTriage": "Schnellprüfung",
+    "runQuickTriageTooltip": "Prüft dieses Laufwerk vor dem Scan auf TRIM-Löschung, defekte Sektoren, gefälschte Kapazität oder Hardwareverschlüsselung",
+    "noIssuesFoundToast": "Die Schnellprüfung hat keine dringenden Probleme auf diesem Laufwerk gefunden."
   },
   "chk": {
     "bannerText": "Auf diesem Volume wurden Windows-CHKDSK-Fragmente (FOUND.000 / .CHK) gefunden.",

@@ -512,7 +512,11 @@
     "saveRepairedPhotoTitle": "Сохранить исправленное фото",
     "photoRepairedToast": "Исправлено «{{name}}»",
     "inspectNestedImage": "Открыть образ диска внутри",
-    "nestedImageOpenedToast": "Открыт вложенный образ диска «{{name}}»"
+    "nestedImageOpenedToast": "Открыт вложенный образ диска «{{name}}»",
+    "retrySourceDrive": "Исходный диск",
+    "retrySourceDriveAria": "Исходный диск для повторного чтения нечитаемых секторов",
+    "retryNeedsSourceDrive": "Подключите исходный диск отдельно, чтобы повторить чтение нечитаемых секторов",
+    "retryStart": "Повторить"
   },
   "inspector": {
     "fsRecord": "Запись файловой системы",
@@ -1254,7 +1258,10 @@
     "unlockWdTitle": "Разблокировать мост WD на «{{name}}»",
     "unlockWdBody": "Этот корпус Western Digital шифрует секторы через USB-мост. Введите пароль диска или оставьте поле пустым, если пароль не задан.",
     "wdPasswordOptional": "Пароль диска (пусто, если не задан)",
-    "wdPasswordPlaceholder": "Необязательный пароль"
+    "wdPasswordPlaceholder": "Необязательный пароль",
+    "runQuickTriage": "Быстрая проверка",
+    "runQuickTriageTooltip": "Проверить диск на очистку TRIM, сбойные сектора, поддельную ёмкость или аппаратное шифрование перед сканированием",
+    "noIssuesFoundToast": "Быстрая проверка не выявила срочных проблем на этом диске."
   },
   "chk": {
     "bannerText": "На этом томе найдены фрагменты Windows CHKDSK (FOUND.000 / .CHK).",

@@ -317,15 +317,17 @@ fn normalize_exif_date(raw: &str) -> Option<(String, String)> {
     if !(1970..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    if !matches!(bytes[4], b':' | b'-' | b'/') || !matches!(bytes[7], b':' | b'-' | b'/') {
+    if !matches!(bytes.get(4), Some(b':' | b'-' | b'/'))
+        || !matches!(bytes.get(7), Some(b':' | b'-' | b'/'))
+    {
         return None;
     }
     let ym = format!("{y:04}-{m:02}");
-    if s.len() >= 19
+    if let (Some(hh_s), Some(mm_s), Some(ss_s)) = (s.get(11..13), s.get(14..16), s.get(17..19))
         && let (Ok(hh), Ok(mm), Ok(ss)) = (
-            s[11..13].parse::<u32>(),
-            s[14..16].parse::<u32>(),
-            s[17..19].parse::<u32>(),
+            hh_s.parse::<u32>(),
+            mm_s.parse::<u32>(),
+            ss_s.parse::<u32>(),
         )
         && hh <= 23
         && mm <= 59
@@ -1106,16 +1108,18 @@ fn unescape_xml(s: &str) -> String {
 
 fn normalize_iso_date(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.len() >= 10 {
-        let bytes = s.as_bytes();
-        if bytes[4] == b'-'
-            && bytes[7] == b'-'
-            && s[0..4].parse::<u32>().is_ok()
-            && s[5..7].parse::<u32>().is_ok()
-            && s[8..10].parse::<u32>().is_ok()
-        {
-            return Some(s[..10].to_owned());
-        }
+    let prefix = s.get(..10)?;
+    if !prefix.is_ascii() {
+        return None;
+    }
+    let bytes = prefix.as_bytes();
+    if bytes.get(4) == Some(&b'-')
+        && bytes.get(7) == Some(&b'-')
+        && prefix.get(0..4)?.parse::<u32>().is_ok()
+        && prefix.get(5..7)?.parse::<u32>().is_ok()
+        && prefix.get(8..10)?.parse::<u32>().is_ok()
+    {
+        return Some(prefix.to_owned());
     }
     None
 }
@@ -2115,5 +2119,29 @@ mod tests {
         assert_eq!(s.source_tag, "mp4_mvhd");
         assert_eq!(s.date.as_deref(), Some("2024-08-03_110422"));
         assert_eq!(s.camera_or_artist.as_deref(), Some("GoPro"));
+    }
+
+    #[test]
+    fn corrupt_multibyte_utf8_dates_never_panic() {
+        // Valid date prefix followed by multi-byte UTF-8 whose byte indices 11..19 split codepoints.
+        let exif_utf8 = "2024:05:12 \u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}";
+        assert_eq!(
+            normalize_exif_date(exif_utf8),
+            Some(("2024-05-12".to_owned(), "2024-05".to_owned()))
+        );
+        // Multi-byte UTF-8 inside the first 10 bytes of ISO & EXIF dates.
+        assert_eq!(normalize_exif_date("20\u{2603}:05:12 10:20:30"), None);
+        assert_eq!(normalize_iso_date("20\u{00E9}\u{00E9}-05-12"), None);
+        assert_eq!(normalize_iso_date("2024-05-\u{2603}1"), None);
+        assert_eq!(normalize_iso_date("\u{1F4C5}2024-05-12"), None);
+        // Valid ASCII dates still normalize cleanly.
+        assert_eq!(
+            normalize_iso_date("2025-07-01T09:30:00Z"),
+            Some("2025-07-01".to_owned())
+        );
+        assert_eq!(
+            normalize_exif_date("2025:07:01 09:30:00"),
+            Some(("2025-07-01_093000".to_owned(), "2025-07".to_owned()))
+        );
     }
 }

@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "مرمت شدہ تصویر محفوظ کریں",
     "photoRepairedToast": "“{{name}}” مرمت ہو گئی",
     "inspectNestedImage": "ڈسک امیج کے اندر دیکھیں",
-    "nestedImageOpenedToast": "اندرونی ڈسک امیج “{{name}}” کھل گئی"
+    "nestedImageOpenedToast": "اندرونی ڈسک امیج “{{name}}” کھل گئی",
+    "retrySourceDrive": "ماخذ ڈرائیو",
+    "retrySourceDriveAria": "ناقابلِ مطالعہ سیکٹرز دوبارہ پڑھنے کے لیے اصل ماخذ ڈرائیو",
+    "retryNeedsSourceDrive": "ناقابلِ مطالعہ سیکٹرز دوبارہ آزمانے کے لیے اصل ماخذ ڈرائیو کو الگ سے منسلک کریں",
+    "retryStart": "دوبارہ کوشش کریں"
   },
   "inspector": {
     "fsRecord": "فائل سسٹم ریکارڈ",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "“{{name}}” پر WD برج ان لاک کریں",
     "unlockWdBody": "یہ Western Digital انکلوژر اپنے USB برج کے ذریعے سیکٹرز کو انکرپٹ کرتا ہے۔ ڈرائیو کا پاس ورڈ درج کریں یا اگر پاس ورڈ نہیں تو خالی چھوڑ دیں۔",
     "wdPasswordOptional": "ڈرائیو پاس ورڈ (نہ ہو تو خالی چھوڑیں)",
-    "wdPasswordPlaceholder": "اختیاری پاس ورڈ"
+    "wdPasswordPlaceholder": "اختیاری پاس ورڈ",
+    "runQuickTriage": "فوری جانچ",
+    "runQuickTriageTooltip": "اسکین سے پہلے اس ڈرائیو کو TRIM حذف، خراب سیکٹرز، جعلی گنجائش یا ہارڈویئر انکرپشن کے لیے چیک کریں",
+    "noIssuesFoundToast": "فوری جانچ میں اس ڈرائیو پر کوئی ہنگامی مسئلہ نہیں ملا۔"
   },
   "chk": {
     "bannerText": "اس والیوم پر Windows CHKDSK کے ٹکڑے (FOUND.000 / .CHK) ملے ہیں۔",

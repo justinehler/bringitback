@@ -440,7 +440,11 @@
     "saveRepairedPhotoTitle": "Simpan foto yang diperbaiki",
     "photoRepairedToast": "“{{name}}” diperbaiki",
     "inspectNestedImage": "Periksa isi citra disk",
-    "nestedImageOpenedToast": "Citra disk bersarang “{{name}}” dibuka"
+    "nestedImageOpenedToast": "Citra disk bersarang “{{name}}” dibuka",
+    "retrySourceDrive": "Drive sumber",
+    "retrySourceDriveAria": "Drive sumber asli untuk mencoba membaca ulang sektor yang tidak terbaca",
+    "retryNeedsSourceDrive": "Hubungkan drive sumber asli secara terpisah untuk mencoba ulang sektor yang tidak terbaca",
+    "retryStart": "Coba lagi"
   },
   "inspector": {
     "fsRecord": "Catatan sistem file",
@@ -1131,7 +1135,10 @@
     "unlockWdTitle": "Buka kunci jembatan WD pada “{{name}}”",
     "unlockWdBody": "Enclosure Western Digital ini mengenkripsi sektor melalui jembatan USB-nya. Masukkan kata sandi drive atau kosongkan jika tidak diatur.",
     "wdPasswordOptional": "Kata sandi drive (kosongkan jika tidak ada)",
-    "wdPasswordPlaceholder": "Kata sandi opsional"
+    "wdPasswordPlaceholder": "Kata sandi opsional",
+    "runQuickTriage": "Triase cepat",
+    "runQuickTriageTooltip": "Periksa drive ini untuk penghapusan TRIM, sektor rusak, kapasitas palsu, atau enkripsi perangkat keras sebelum memindai",
+    "noIssuesFoundToast": "Triase cepat tidak menemukan masalah mendesak pada drive ini."
   },
   "chk": {
     "bannerText": "Fragmen Windows CHKDSK (FOUND.000 / .CHK) ditemukan pada volume ini.",

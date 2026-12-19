@@ -440,7 +440,11 @@
     "saveRepairedPhotoTitle": "保存修复后的照片",
     "photoRepairedToast": "已修复“{{name}}”",
     "inspectNestedImage": "查看磁盘镜像内部",
-    "nestedImageOpenedToast": "已打开嵌套磁盘镜像“{{name}}”"
+    "nestedImageOpenedToast": "已打开嵌套磁盘镜像“{{name}}”",
+    "retrySourceDrive": "源驱动器",
+    "retrySourceDriveAria": "用于重新读取不可读扇区的原始源驱动器",
+    "retryNeedsSourceDrive": "请单独连接原始源驱动器以重试读取不可读扇区",
+    "retryStart": "重试"
   },
   "inspector": {
     "fsRecord": "文件系统记录",
@@ -1131,7 +1135,10 @@
     "unlockWdTitle": "解锁“{{name}}”上的 WD 桥接加密",
     "unlockWdBody": "此西部数据硬盘盒通过 USB 桥接芯片加密扇区。请输入硬盘密码；如果未设置密码请留空。",
     "wdPasswordOptional": "硬盘密码（未设置可留空）",
-    "wdPasswordPlaceholder": "可选密码"
+    "wdPasswordPlaceholder": "可选密码",
+    "runQuickTriage": "快速诊断",
+    "runQuickTriageTooltip": "扫描前检查此驱动器是否存在 TRIM 擦除、故障扇区、扩容假盘或硬件加密",
+    "noIssuesFoundToast": "快速诊断未在此驱动器上发现紧急问题。"
   },
   "chk": {
     "bannerText": "此卷上发现了 Windows CHKDSK 碎片（FOUND.000 / .CHK）。",

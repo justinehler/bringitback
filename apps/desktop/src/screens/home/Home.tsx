@@ -445,25 +445,13 @@ function DeviceCard({
   const [showSystem, setShowSystem] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [triage, setTriage] = useState<TriageReport | null>(null);
+  const [triaging, setTriaging] = useState(false);
 
   useEffect(() => {
-    // Run lightweight pre-scan triage quietly; stays completely silent on healthy drives.
-    if (device.virtualInfo || device.media === "optical") return;
-    let live = true;
-    void bridge()
-      .runPrescanTriage(device.id, null)
-      .then((report) => {
-        if (live && report && report.findings.length > 0) setTriage(report);
-        else if (live) setTriage(null);
-      })
-      .catch(() => {
-        /* Triage is advisory; keep drive list calm if unavailable. */
-      });
-    return () => {
-      live = false;
-    };
-  }, [device.id, device.virtualInfo, device.media]);
+    setTriage(null);
+  }, [device.id]);
 
+  const canTriage = !device.virtualInfo && device.media !== "optical";
   const isSmr = Boolean(device.isSmr || device.smart?.isSmr);
   const smrReason = device.smrReason ?? device.smart?.smrReason ?? undefined;
   const triageFindings = triage?.findings ?? [];
@@ -500,6 +488,22 @@ function DeviceCard({
     } catch (err) {
       toast(errText(err), "error");
       setRemoving(false);
+    }
+  };
+
+  const runQuickTriage = async () => {
+    if (!canTriage || triaging || busy) return;
+    setTriaging(true);
+    try {
+      const report = await bridge().runPrescanTriage(device.id, null);
+      setTriage(report && report.findings.length > 0 ? report : null);
+      if (!report || report.findings.length === 0) {
+        toast(t("triage.noIssuesFoundToast"), "success");
+      }
+    } catch (err) {
+      toast(errText(err), "error");
+    } finally {
+      setTriaging(false);
     }
   };
 
@@ -559,6 +563,19 @@ function DeviceCard({
                 {t("home.image")}
               </Button>
             )
+          )}
+          {canTriage && (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy || triaging}
+              icon={triaging ? <Spinner size={13} /> : <ShieldCheck size={14} />}
+              aria-label={t("triage.runQuickTriage")}
+              title={t("triage.runQuickTriageTooltip")}
+              onClick={() => void runQuickTriage()}
+            >
+              <span className="hidden lg:inline">{t("triage.runQuickTriage")}</span>
+            </Button>
           )}
           <Button
             size="sm"

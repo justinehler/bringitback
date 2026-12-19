@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Onarılan fotoğrafı kaydet",
     "photoRepairedToast": "“{{name}}” onarıldı",
     "inspectNestedImage": "Disk imajının içini incele",
-    "nestedImageOpenedToast": "İç içe disk imajı açıldı: “{{name}}”"
+    "nestedImageOpenedToast": "İç içe disk imajı açıldı: “{{name}}”",
+    "retrySourceDrive": "Kaynak sürücü",
+    "retrySourceDriveAria": "Okunamayan sektörleri yeniden denemek için özgün kaynak sürücü",
+    "retryNeedsSourceDrive": "Okunamayan sektörleri yeniden denemek için özgün kaynak sürücüyü ayrıca bağlayın",
+    "retryStart": "Yeniden dene"
   },
   "inspector": {
     "fsRecord": "Dosya sistemi kaydı",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "“{{name}}” üzerindeki WD köprüsünün kilidini aç",
     "unlockWdBody": "Bu Western Digital kutusu sektörleri USB köprüsü üzerinden şifreler. Sürücü parolasını girin veya parola ayarlanmadıysa boş bırakın.",
     "wdPasswordOptional": "Sürücü parolası (yoksa boş bırakın)",
-    "wdPasswordPlaceholder": "İsteğe bağlı parola"
+    "wdPasswordPlaceholder": "İsteğe bağlı parola",
+    "runQuickTriage": "Hızlı inceleme",
+    "runQuickTriageTooltip": "Taramadan önce bu sürücüyü TRIM silme, arızalı sektörler, sahte kapasite veya donanım şifrelemesi açısından kontrol edin",
+    "noIssuesFoundToast": "Hızlı inceleme bu sürücüde acil bir sorun bulmadı."
   },
   "chk": {
     "bannerText": "Bu birimde Windows CHKDSK parçaları (FOUND.000 / .CHK) bulundu.",

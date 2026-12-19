@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Enregistrer la photo réparée",
     "photoRepairedToast": "« {{name}} » réparée",
     "inspectNestedImage": "Inspecter l'image disque",
-    "nestedImageOpenedToast": "Image disque imbriquée ouverte : « {{name}} »"
+    "nestedImageOpenedToast": "Image disque imbriquée ouverte : « {{name}} »",
+    "retrySourceDrive": "Disque source",
+    "retrySourceDriveAria": "Disque source d’origine à partir duquel réessayer les secteurs illisibles",
+    "retryNeedsSourceDrive": "Connectez séparément le disque source d’origine pour réessayer les secteurs illisibles",
+    "retryStart": "Réessayer"
   },
   "inspector": {
     "fsRecord": "Entrée du système de fichiers",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "Déverrouiller le pont WD sur « {{name}} »",
     "unlockWdBody": "Ce boîtier Western Digital chiffre les secteurs via son pont USB. Saisissez le mot de passe du disque ou laissez vide si aucun mot de passe n'a été défini.",
     "wdPasswordOptional": "Mot de passe du disque (laisser vide si aucun)",
-    "wdPasswordPlaceholder": "Mot de passe facultatif"
+    "wdPasswordPlaceholder": "Mot de passe facultatif",
+    "runQuickTriage": "Diagnostic rapide",
+    "runQuickTriageTooltip": "Vérifier ce disque pour détecter un effacement TRIM, des secteurs défaillants, une fausse capacité ou un chiffrement matériel avant l’analyse",
+    "noIssuesFoundToast": "Le diagnostic rapide n’a détecté aucun problème urgent sur ce disque."
   },
   "chk": {
     "bannerText": "Des fragments Windows CHKDSK (FOUND.000 / .CHK) ont été trouvés sur ce volume.",

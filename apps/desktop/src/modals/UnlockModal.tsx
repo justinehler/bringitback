@@ -174,7 +174,7 @@ export function UnlockModal() {
   const keyDigits = keyTarget === null ? null : kind === "zfs" ? secret.replace(/[^0-9a-fA-F]/g, "").length : secret.replace(/\D/g, "").length;
   const pimValue = pim.trim() === "" ? null : Number(pim);
   const pimInvalid = pimValue !== null && (!Number.isInteger(pimValue) || pimValue < 0 || pimValue > 2_147_483_647);
-  const canSubmit = !!secret && !busy && !pimInvalid && (keyDigits === null || keyDigits === keyTarget);
+  const canSubmit = (!!secret || kind === "wdBridge") && !busy && !pimInvalid && (keyDigits === null || keyDigits === keyTarget);
 
   const submit = async () => {
     if (!partition || !canSubmit) return;
@@ -303,7 +303,7 @@ export function UnlockModal() {
               spellCheck={false}
               value={secret}
               onChange={(e) => setSecret(method === "recoveryKey" && kind ? formatRecoveryKey(e.target.value, kind) : e.target.value)}
-              placeholder={method === "recoveryKey" ? meta.keyPlaceholder : ""}
+              placeholder={method === "recoveryKey" ? meta.keyPlaceholder : kind === "wdBridge" ? t("triage.wdPasswordPlaceholder") : ""}
               className={
                 method === "recoveryKey"
                   ? "min-w-0 flex-1 bg-transparent font-mono text-[12px] tracking-wide outline-none placeholder:text-subtle"

@@ -34,6 +34,8 @@ pub struct Vbr {
     pub minor: u8,
     pub serial: u64,
     pub checksum: u16,
+    /// Container size in bytes (VBR offset `0x40`, default 64 MiB on ReFS 3.x).
+    pub container_bytes: u64,
     /// Read from the backup copy at the end of the volume.
     pub from_backup: bool,
 }
@@ -44,6 +46,12 @@ impl Vbr {
         if slice(b, 3, 8) != SIGNATURE || slice(b, 16, 4) != b"FSRS" {
             return None;
         }
+        let raw_cb = le64(b, 64);
+        let container_bytes = if raw_cb.is_power_of_two() && (1 << 20..=1 << 34).contains(&raw_cb) {
+            raw_cb
+        } else {
+            64 << 20
+        };
         let v = Self {
             sectors: le64(b, 24),
             bytes_per_sector: le32(b, 32),
@@ -52,6 +60,7 @@ impl Vbr {
             minor: u8_at(b, 41),
             serial: le64(b, 56),
             checksum: le16(b, 22),
+            container_bytes,
             from_backup: false,
         };
         let bps_ok = matches!(v.bytes_per_sector, 512 | 1024 | 2048 | 4096);
@@ -134,5 +143,10 @@ impl Geometry {
     /// bytes).
     pub fn ref_len(&self) -> usize {
         self.ref_blocks * 8 + 16
+    }
+
+    /// Number of addressing units (clusters in 3.x) per metadata block.
+    pub fn clusters_per_block(&self) -> usize {
+        usize::try_from((self.mblock / self.unit.max(1)).max(1)).unwrap_or(1)
     }
 }

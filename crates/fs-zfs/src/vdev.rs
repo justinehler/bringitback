@@ -20,7 +20,7 @@
 //! [`VdevLayout`] is retained for single-disk label inspection and backward
 //! compatibility.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use bib_fs::{BibFsError, BlockDevice};
@@ -1180,6 +1180,10 @@ pub struct PoolTopology {
     pub expected_top_vdevs: u64,
     /// Known top-level vdevs indexed by `vdev_tree.id` (`Dva.vdev`).
     pub top_vdevs: BTreeMap<u64, TopVdev>,
+    /// Highest label `txg` observed per `(pool_guid, top_vdev_id)` so a higher-txg
+    /// member label replaces a stale earlier-seen `vdev_tree` while preserving already
+    /// attached devices.
+    best_txg: HashMap<(Option<u64>, u64), u64>,
 }
 
 /// Checks whether a `vdev_tree` child nvlist (or a nested `replacing`/`spare` child)
@@ -1315,7 +1319,69 @@ impl PoolTopology {
         Self {
             expected_top_vdevs: 1,
             top_vdevs,
+            best_txg: HashMap::new(),
         }
+    }
+
+    /// Inserts `parsed` for `parsed.id`, or replaces the existing `TopVdev` when
+    /// `label_txg` is strictly greater than the highest `txg` previously seen for
+    /// `(pool_guid, parsed.id)`, carrying over any already-attached leaf devices by GUID.
+    fn merge_top_vdev(
+        &mut self,
+        pool_guid: Option<u64>,
+        label_txg: u64,
+        mut parsed: TopVdev,
+    ) -> &mut TopVdev {
+        let top_id = parsed.id;
+        let key = (pool_guid, top_id);
+        let replace = match self.top_vdevs.get(&top_id) {
+            None => true,
+            Some(_) => self
+                .best_txg
+                .get(&key)
+                .copied()
+                .is_none_or(|prev| label_txg > prev),
+        };
+        if replace {
+            if let Some(old) = self.top_vdevs.remove(&top_id) {
+                let mut by_guid: HashMap<u64, Arc<dyn BlockDevice>> = HashMap::new();
+                let mut unkeyed: Option<Arc<dyn BlockDevice>> = None;
+                for m in old.members {
+                    if let Some(d) = m.dev {
+                        if let Some(g) = m.guid {
+                            by_guid.insert(g, d);
+                        } else if unkeyed.is_none() {
+                            unkeyed = Some(d);
+                        }
+                    }
+                }
+                for m in &mut parsed.members {
+                    if let Some(g) = m.guid {
+                        if let Some(d) = by_guid.remove(&g) {
+                            m.dev = Some(d);
+                        }
+                    }
+                }
+                if let Some(d) = unkeyed {
+                    if matches!(parsed.kind, VdevKind::Disk | VdevKind::Other(_)) {
+                        if let Some(first) = parsed.members.first_mut() {
+                            if first.dev.is_none() {
+                                first.dev = Some(d);
+                            }
+                        }
+                    }
+                }
+            }
+            self.best_txg.insert(key, label_txg);
+            self.top_vdevs.insert(top_id, parsed);
+        }
+        self.top_vdevs.entry(top_id).or_insert_with(|| TopVdev {
+            id: top_id,
+            guid: None,
+            kind: VdevKind::Disk,
+            ashift: 9,
+            members: Vec::new(),
+        })
     }
 
     /// Registers a member disk from its decoded label `config` into this topology.
@@ -1357,6 +1423,8 @@ impl PoolTopology {
             return Err("config has no vdev_tree".into());
         };
 
+        let pool_guid = config.u64("pool_guid");
+        let label_txg = config.u64("txg").unwrap_or(0);
         let leaf_guid = config.u64("guid").or_else(|| vt.u64("guid"));
         let top_guid = config.u64("top_guid").or_else(|| vt.u64("guid"));
 
@@ -1371,8 +1439,7 @@ impl PoolTopology {
                 if child_vt.u64("id").is_none() {
                     parsed.id = idx as u64;
                 }
-                let top_id = parsed.id;
-                let entry = self.top_vdevs.entry(top_id).or_insert(parsed);
+                let entry = self.merge_top_vdev(pool_guid, label_txg, parsed);
                 if let Some(lg) = leaf_guid {
                     if let Some(slot) = entry.members.iter_mut().find(|m| m.guid == Some(lg)) {
                         if slot.dev.is_some() {
@@ -1396,7 +1463,7 @@ impl PoolTopology {
 
         let parsed = parse_top_vdev(vt, top_guid, leaf_guid);
         let top_id = parsed.id;
-        let entry = self.top_vdevs.entry(top_id).or_insert(parsed);
+        let entry = self.merge_top_vdev(pool_guid, label_txg, parsed);
 
         // First try matching exact leaf GUID among the top-level vdev's members.
         if let Some(lg) = leaf_guid {
@@ -2035,5 +2102,82 @@ mod tests {
             ..Dva::default()
         };
         assert_eq!(tv.read_verified(&dva, 4096, &verify).unwrap(), payload);
+    }
+
+    #[test]
+    fn higher_txg_member_label_replaces_stale_vdev_tree_preserving_attached_devices() {
+        let make_cfg = |txg: u64, member_guid: u64, child_guids: &[u64]| {
+            let kids: Vec<NvList> = child_guids
+                .iter()
+                .enumerate()
+                .map(|(i, &g)| {
+                    NvList::default()
+                        .with("guid", NvValue::U64(g))
+                        .with("path", NvValue::Str(format!("/dev/sd{i}")))
+                })
+                .collect();
+            let vt = NvList::default()
+                .with("type", NvValue::Str("raidz".into()))
+                .with("id", NvValue::U64(0))
+                .with("ashift", NvValue::U64(9))
+                .with("nparity", NvValue::U64(1))
+                .with("children", NvValue::ListArray(kids));
+            NvList::default()
+                .with("pool_guid", NvValue::U64(0xCAFE_BABE))
+                .with("txg", NvValue::U64(txg))
+                .with("guid", NvValue::U64(member_guid))
+                .with("vdev_children", NvValue::U64(1))
+                .with("vdev_tree", NvValue::List(vt))
+        };
+
+        let dev_a: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(vec![b'A'; 4096]));
+        let dev_b: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(vec![b'B'; 4096]));
+        let dev_c: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(vec![b'C'; 4096]));
+
+        let mut topo = PoolTopology::default();
+        // 1. Stale member label (txg = 100) arrives first with old child order [10, 99, 30].
+        assert_eq!(
+            topo.add_member_from_config(&make_cfg(100, 10, &[10, 99, 30]), Arc::clone(&dev_a)),
+            Ok(true)
+        );
+        // 2. Newer member label (txg = 200) arrives with updated order/replacement [30, 20, 10].
+        assert_eq!(
+            topo.add_member_from_config(&make_cfg(200, 20, &[30, 20, 10]), Arc::clone(&dev_b)),
+            Ok(true)
+        );
+        // 3. Even older label (txg = 50) arrives last and must NOT downgrade the txg=200 tree.
+        assert_eq!(
+            topo.add_member_from_config(&make_cfg(50, 30, &[10, 99, 30]), Arc::clone(&dev_c)),
+            Ok(true)
+        );
+
+        let tv = topo.top_vdevs.get(&0).unwrap();
+        let guids: Vec<Option<u64>> = tv.members.iter().map(|m| m.guid).collect();
+        assert_eq!(guids, vec![Some(30), Some(20), Some(10)]);
+        assert_eq!(tv.attached_count(), 3);
+
+        // Verify each attached device landed in its txg=200 slot (including carried-over dev_a!).
+        let mut b = [0u8; 1];
+        tv.members[0]
+            .dev
+            .as_ref()
+            .unwrap()
+            .read_exact_at(0, &mut b)
+            .unwrap();
+        assert_eq!(b[0], b'C');
+        tv.members[1]
+            .dev
+            .as_ref()
+            .unwrap()
+            .read_exact_at(0, &mut b)
+            .unwrap();
+        assert_eq!(b[0], b'B');
+        tv.members[2]
+            .dev
+            .as_ref()
+            .unwrap()
+            .read_exact_at(0, &mut b)
+            .unwrap();
+        assert_eq!(b[0], b'A');
     }
 }

@@ -242,8 +242,17 @@ impl Backend {
             return self.list_devices();
         }
         // Filesystem-level encryption (APFS FileVault, ZFS native encryption, bcachefs),
-        // else a VeraCrypt guess.
-        let mut fs = match self.inner.registry.open_best(Arc::clone(&block.device)) {
+        // else a VeraCrypt guess. Multi-device pools (e.g. ZFS RAID-Z / multi-vdev) must
+        // open across all member devices so encrypted datasets can be discovered and unlocked.
+        let open_res = if block.extra_devices.is_empty() {
+            self.inner.registry.open_best(Arc::clone(&block.device))
+        } else {
+            let mut all_devs = Vec::with_capacity(1 + block.extra_devices.len());
+            all_devs.push(Arc::clone(&block.device));
+            all_devs.extend(block.extra_devices.iter().cloned());
+            self.inner.registry.open_multi_best(all_devs)
+        };
+        let mut fs = match open_res {
             Ok((_, fs)) if fs.info().encrypted => fs,
             Ok(_) => {
                 return Err(BridgeError::InvalidInput(

@@ -488,7 +488,11 @@
     "saveRepairedPhotoTitle": "Spremi popravljenu fotografiju",
     "photoRepairedToast": "Popravljeno „{{name}}“",
     "inspectNestedImage": "Pregledaj unutar slike diska",
-    "nestedImageOpenedToast": "Otvorena ugniježđena slika diska „{{name}}“"
+    "nestedImageOpenedToast": "Otvorena ugniježđena slika diska „{{name}}“",
+    "retrySourceDrive": "Izvorni pogon",
+    "retrySourceDriveAria": "Izvorni pogon s kojeg se ponovno čitaju nečitljivi sektori",
+    "retryNeedsSourceDrive": "Odvojeno povežite izvorni pogon kako biste ponovno pokušali pročitati nečitljive sektore",
+    "retryStart": "Pokušaj ponovno"
   },
   "inspector": {
     "fsRecord": "Zapis datotečnog sustava",
@@ -1213,7 +1217,10 @@
     "unlockWdTitle": "Otključaj WD most na „{{name}}“",
     "unlockWdBody": "Ovo Western Digital kućište šifrira sektore putem USB mosta. Unesite lozinku diska ili ostavite prazno ako nije postavljena.",
     "wdPasswordOptional": "Lozinka diska (prazno ako nema)",
-    "wdPasswordPlaceholder": "Neobavezna lozinka"
+    "wdPasswordPlaceholder": "Neobavezna lozinka",
+    "runQuickTriage": "Brza provjera",
+    "runQuickTriageTooltip": "Prije skeniranja provjerite ovaj pogon na TRIM brisanje, neispravne sektore, lažni kapacitet ili hardversko šifriranje",
+    "noIssuesFoundToast": "Brza provjera nije pronašla hitne probleme na ovom pogonu."
   },
   "chk": {
     "bannerText": "Na ovom volumenu pronađeni su Windows CHKDSK fragmenti (FOUND.000 / .CHK).",

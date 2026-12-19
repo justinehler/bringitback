@@ -1048,7 +1048,10 @@ fn build_interrupted_bitlocker(
         {
             continue;
         }
-        if actually_encrypted(off) {
+        // Windows BitLocker always encrypts the relocated volume header block at
+        // `hdr_off..hdr_off + hdr_sectors * ss` before writing `-FVE-FS-` at sector 0.
+        let in_relocated_hdr = (i * ss) >= hdr_off && (i * ss) < hdr_off + hdr_sectors * ss;
+        if in_relocated_hdr || actually_encrypted(off) {
             key.encrypt(sec, off, ss as u64);
         }
     }

@@ -298,6 +298,8 @@ function FilePreview({ entry }: { entry: FsEntry }) {
   const [error, setError] = useState<string | null>(null);
   const [mapHealth, setMapHealth] = useState<MapfileFileHealth | null>(null);
   const [retryingBad, setRetryingBad] = useState(false);
+  const [retryPickerOpen, setRetryPickerOpen] = useState(false);
+  const [retrySourceId, setRetrySourceId] = useState("");
   const [exportingMap, setExportingMap] = useState(false);
   const [repairingPhoto, setRepairingPhoto] = useState(false);
   const [inspectingImage, setInspectingImage] = useState(false);
@@ -308,6 +310,7 @@ function FilePreview({ entry }: { entry: FsEntry }) {
     setPayload(null);
     setError(null);
     setMapHealth(null);
+    setRetryPickerOpen(false);
     setNestedDevice(null);
     bridge()
       .getPreview(session.id, entry.id)
@@ -338,21 +341,33 @@ function FilePreview({ entry }: { entry: FsEntry }) {
       entry.contentStatus === "headerMismatch");
   const canInspectNested = isNestedImageName(entry.name);
   const sessionDevice = devices.find((d) => d.id === session.deviceId);
+  const retrySourceDevices = devices
+    .filter(
+      (d) =>
+        d.id !== session.deviceId &&
+        (!d.imagePath || d.imagePath !== sessionDevice?.imagePath),
+    )
+    .sort((a, b) => Number(a.media === "image") - Number(b.media === "image"));
+  const selectedRetrySourceId = retrySourceDevices.some((d) => d.id === retrySourceId)
+    ? retrySourceId
+    : (retrySourceDevices[0]?.id ?? "");
+  const canRetryBadSectors = Boolean(sessionDevice?.imagePath) && retrySourceDevices.length > 0;
 
-  const retryBadSectors = async () => {
-    if (retryingBad) return;
+  const retryBadSectors = async (sourceId: string) => {
+    if (retryingBad || !sourceId || sourceId === session.deviceId || !sessionDevice?.imagePath) return;
     setRetryingBad(true);
     try {
       const res = await bridge().retryEntryBadSectors({
         sessionId: session.id,
         entryIds: [entry.id],
-        sourceDeviceId: session.deviceId,
-        destImagePath: sessionDevice?.imagePath ?? "",
+        sourceDeviceId: sourceId,
+        destImagePath: sessionDevice.imagePath,
         mapfilePath: mapHealth?.mapfilePath ?? null,
         maxRetries: 3,
       });
       const updated = await bridge().getEntryMapfileHealth(session.id, entry.id).catch(() => null);
       if (updated) setMapHealth(updated);
+      setRetryPickerOpen(false);
       toast(
         res.recoveredBytes > 0
           ? t("detail.retriedRecoveredToast", { size: isolateLtr(formatBytes(res.recoveredBytes)) })
@@ -518,13 +533,55 @@ function FilePreview({ entry }: { entry: FsEntry }) {
       />
 
       {mapHealth && mapHealth.badSectorCount > 0 && (
-        <div className="flex flex-wrap gap-2 rounded-[9px] border border-line bg-sunken/50 p-2.5">
-          <Button size="sm" variant="secondary" disabled={retryingBad} icon={retryingBad ? <Spinner size={12} /> : <RefreshCw size={12} />} onClick={() => void retryBadSectors()}>
-            {t("detail.retryBadSectors")}
-          </Button>
-          <Button size="sm" variant="ghost" disabled={exportingMap} icon={exportingMap ? <Spinner size={12} /> : <Download size={12} />} onClick={() => void exportDomainMap()}>
-            {t("detail.exportDomainMap")}
-          </Button>
+        <div className="flex flex-col gap-2 rounded-[9px] border border-line bg-sunken/50 p-2.5">
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={retryingBad || !canRetryBadSectors}
+              title={!canRetryBadSectors ? t("detail.retryNeedsSourceDrive") : undefined}
+              icon={retryingBad ? <Spinner size={12} /> : <RefreshCw size={12} />}
+              onClick={() => setRetryPickerOpen((open) => !open)}
+            >
+              {t("detail.retryBadSectors")}
+            </Button>
+            <Button size="sm" variant="ghost" disabled={exportingMap} icon={exportingMap ? <Spinner size={12} /> : <Download size={12} />} onClick={() => void exportDomainMap()}>
+              {t("detail.exportDomainMap")}
+            </Button>
+          </div>
+          {retryPickerOpen && canRetryBadSectors && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2">
+              <label className="text-[11.5px] font-medium text-muted" htmlFor="retry-source-select">
+                {t("detail.retrySourceDrive")}
+              </label>
+              <select
+                id="retry-source-select"
+                aria-label={t("detail.retrySourceDriveAria")}
+                value={selectedRetrySourceId}
+                disabled={retryingBad}
+                onChange={(e) => setRetrySourceId(e.target.value)}
+                className="h-7 min-w-0 flex-1 rounded-[7px] border border-line-strong bg-surface px-2 text-[12px] outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
+              >
+                {retrySourceDevices.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name} ({d.node || formatBytes(d.size)})
+                  </option>
+                ))}
+              </select>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={retryingBad || !selectedRetrySourceId}
+                icon={retryingBad ? <Spinner size={12} /> : undefined}
+                onClick={() => void retryBadSectors(selectedRetrySourceId)}
+              >
+                {t("detail.retryStart")}
+              </Button>
+              <Button size="sm" variant="ghost" disabled={retryingBad} onClick={() => setRetryPickerOpen(false)}>
+                {t("common.cancel")}
+              </Button>
+            </div>
+          )}
         </div>
       )}
 

@@ -43,7 +43,9 @@ const LEVELS: Array<{ value: ManualLevel; label: string; about: string; min: num
 ];
 
 const KiB = 1024;
-const CHUNKS = [
+const CHUNKS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "4", label: "4 KiB" },
+  { value: "8", label: "8 KiB" },
   { value: "16", label: "16 KiB" },
   { value: "32", label: "32 KiB" },
   { value: "64", label: "64 KiB" },
@@ -51,8 +53,12 @@ const CHUNKS = [
   { value: "256", label: "256 KiB" },
   { value: "512", label: "512 KiB" },
   { value: "1024", label: "1 MiB" },
-] as const;
-type Chunk = (typeof CHUNKS)[number]["value"];
+  { value: "2048", label: "2 MiB" },
+];
+
+function formatChunkLabel(kib: number): string {
+  return kib >= 1024 && kib % 1024 === 0 ? `${kib / 1024} MiB` : `${kib} KiB`;
+}
 
 const PARITY_LAYOUTS = [
   { value: "left-symmetric", label: "Left symmetric (Linux default)" },
@@ -118,7 +124,7 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
 
   // Manual
   const [level, setLevel] = useState<ManualLevel>("raid5");
-  const [chunk, setChunk] = useState<Chunk>("512");
+  const [chunk, setChunk] = useState<string>("512");
   const [layout, setLayout] = useState<string | null>(defaultLayout("raid5"));
   const [members, setMembers] = useState<Array<string | null>>([]);
   const [dataOffset, setDataOffset] = useState<number | null>(null);
@@ -210,8 +216,7 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
     const nextLevel: ManualLevel = c.level === "linear" ? "raid0" : c.level;
     setLevel(nextLevel);
     const kib = Math.round((c.chunkSize || 512 * KiB) / KiB);
-    const matchedChunk = CHUNKS.find((x) => Number(x.value) === kib)?.value ?? "512";
-    setChunk(matchedChunk);
+    setChunk(kib > 0 ? String(kib) : "512");
     const validLayouts = layoutsFor(nextLevel);
     setLayout(c.layout && validLayouts.some((l) => l.value === c.layout) ? c.layout : defaultLayout(nextLevel));
     setDataOffset(c.dataOffset > 0 ? c.dataOffset : null);
@@ -280,6 +285,12 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
     });
 
   const unused = sources.filter((s) => !members.includes(s.id));
+  const chunkOptions = useMemo(() => {
+    if (CHUNKS.some((c) => c.value === chunk)) return CHUNKS;
+    const kib = Number(chunk);
+    if (!Number.isFinite(kib) || kib <= 0) return CHUNKS;
+    return [...CHUNKS, { value: chunk, label: formatChunkLabel(kib) }].sort((a, b) => Number(a.value) - Number(b.value));
+  }, [chunk]);
 
   return (
     <Modal
@@ -448,10 +459,10 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
                   <select
                     aria-label={t("raid.chunkSize")}
                     value={chunk}
-                    onChange={(e) => setChunk(e.target.value as Chunk)}
+                    onChange={(e) => setChunk(e.target.value)}
                     className="h-8 rounded-[7px] border border-line-strong bg-surface px-2 text-[12.5px] outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
                   >
-                    {CHUNKS.map((c) => (
+                    {chunkOptions.map((c) => (
                       <option key={c.value} value={c.value}>
                         {c.value === "512" ? t("raid.linuxDefault", { label: c.label }) : c.label}
                       </option>

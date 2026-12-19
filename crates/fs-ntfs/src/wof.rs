@@ -588,15 +588,15 @@ pub fn decompress_lzx(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
         }
         let block_type = bs.read_bits(3);
         let is_default = bs.read_bits(1);
+        let remaining = expected_len - out.len();
         let block_size = if is_default == 1 {
-            32_768usize
+            32_768usize.min(remaining)
         } else {
             bs.read_bits(16) as usize
         };
-        if block_size == 0 || out.len().saturating_add(block_size) > expected_len {
+        if block_size == 0 || block_size > remaining {
             return Err(corrupt(format!(
-                "LZX invalid block size {block_size} (remaining {})",
-                expected_len - out.len()
+                "LZX invalid block size {block_size} (remaining {remaining})"
             )));
         }
 
@@ -1255,6 +1255,26 @@ mod tests {
             }
             assert_eq!(out, plain);
         }
+    }
+
+    #[test]
+    fn lzx_trailing_sub_32k_chunk_with_default_block_size_clamps_to_remaining() {
+        // WOF/WIM trailing chunks (< 32 KiB) commonly set `is_default = 1` (default 32 KiB
+        // block size) while encoding only `expected_len` bytes.
+        let msg = b"trailing LZX chunk < 32 KiB!";
+        let mut raw_block = LzxWriter::new();
+        raw_block.write_bits(LZX_BLOCK_UNCOMPRESSED, 3);
+        raw_block.write_bits(1, 1); // is_default == 1 (32 KiB default)
+        raw_block.align_uncompressed();
+        raw_block.out.extend_from_slice(&1u32.to_le_bytes());
+        raw_block.out.extend_from_slice(&1u32.to_le_bytes());
+        raw_block.out.extend_from_slice(&1u32.to_le_bytes());
+        raw_block.out.extend_from_slice(msg);
+        if msg.len() % 2 == 1 {
+            raw_block.out.push(0);
+        }
+        let decoded = decompress_lzx(&raw_block.finish(), msg.len()).unwrap();
+        assert_eq!(decoded, msg);
     }
 
     #[test]

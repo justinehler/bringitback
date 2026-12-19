@@ -3720,7 +3720,8 @@ fn deep_pdf(d: &[u8], legacy: PayloadValidation) -> FullValidationReport {
         };
     }
     let has_pages = memchr::memmem::find(d, b"/Pages").is_some();
-    if !has_pages {
+    let has_objstm = memchr::memmem::find(d, b"/ObjStm").is_some();
+    if !has_pages && !has_objstm {
         return FullValidationReport {
             verdict: ValidationVerdict::Corrupt,
             detail: "PDF document missing /Pages object".into(),
@@ -3732,9 +3733,14 @@ fn deep_pdf(d: &[u8], legacy: PayloadValidation) -> FullValidationReport {
 
     // Try to extract page `/Count N` from the `/Pages` object for `decoded_frames`.
     let pages = extract_pdf_page_count(d).unwrap_or(1);
+    let detail = if has_pages {
+        format!("PDF xref + /Root + /Pages + %%EOF verified ({pages} page(s))")
+    } else {
+        format!("PDF xref + /Root + /ObjStm + %%EOF verified ({pages} page(s))")
+    };
     FullValidationReport {
         verdict: ValidationVerdict::Intact,
-        detail: format!("PDF xref + /Root + /Pages + %%EOF verified ({pages} page(s))"),
+        detail,
         legacy,
         dimensions: None,
         decoded_frames: pages,
@@ -4610,5 +4616,27 @@ mod tests {
         // Unsupported extension returns Unverified (not panic/corrupt).
         let unv = validate_payload_deep(&b"some arbitrary text".to_vec(), 0, 19, "xyz");
         assert_eq!(unv.verdict, ValidationVerdict::Unverified);
+    }
+
+    #[test]
+    fn deep_pdf_accepts_pdf15_compressed_objstm_without_plaintext_pages() {
+        // Modern PDF 1.5+ where `/Pages` is stored inside a FlateDecode `/ObjStm` compressed
+        // object stream and the trailer uses a cross-reference stream (`/XRef`).
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Type /ObjStm /N 2 /First 10 /Filter /FlateDecode /Length 12 >>\nstream\ncompressed!!\nendstream\nendobj\n",
+        );
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(
+            b"2 0 obj\n<< /Type /XRef /Size 3 /Root 1 0 R /W [1 2 1] /Length 4 >>\nstream\n\x00\x00\x00\x00\nendstream\nendobj\n",
+        );
+        pdf.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        assert!(memchr::memmem::find(&pdf, b"/Pages").is_none());
+        let rep = validate_payload_deep(&pdf, 0, pdf.len() as u64, "pdf");
+        assert_eq!(rep.verdict, ValidationVerdict::Intact, "{rep:?}");
+        assert!(rep.detail.contains("/ObjStm"), "{rep:?}");
+        assert_eq!(rep.decoded_frames, 1);
     }
 }

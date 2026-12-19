@@ -440,7 +440,11 @@
     "saveRepairedPhotoTitle": "修復した写真を保存",
     "photoRepairedToast": "「{{name}}」を修復しました",
     "inspectNestedImage": "ディスクイメージ内部を検査",
-    "nestedImageOpenedToast": "ネストされたディスクイメージ「{{name}}」を開きました"
+    "nestedImageOpenedToast": "ネストされたディスクイメージ「{{name}}」を開きました",
+    "retrySourceDrive": "元のドライブ",
+    "retrySourceDriveAria": "読み取り不能セクタを再試行する元のドライブ",
+    "retryNeedsSourceDrive": "読み取り不能セクタを再試行するには、元のソースドライブを別途接続してください",
+    "retryStart": "再試行"
   },
   "inspector": {
     "fsRecord": "ファイルシステムレコード",
@@ -1131,7 +1135,10 @@
     "unlockWdTitle": "「{{name}}」の WD ブリッジをロック解除",
     "unlockWdBody": "この Western Digital ケースは USB ブリッジ経由でセクタを暗号化しています。ドライブのパスワードを入力するか、未設定の場合は空欄のままにしてください。",
     "wdPasswordOptional": "ドライブのパスワード（未設定なら空欄）",
-    "wdPasswordPlaceholder": "任意パスワード"
+    "wdPasswordPlaceholder": "任意パスワード",
+    "runQuickTriage": "クイック診断",
+    "runQuickTriageTooltip": "スキャン前に TRIM 消去、不良セクタ、容量偽装、またはハードウェア暗号化の有無を確認します",
+    "noIssuesFoundToast": "クイック診断ではこのドライブに緊急の問題は見つかりませんでした。"
   },
   "chk": {
     "bannerText": "このボリュームで Windows CHKDSK の断片（FOUND.000 / .CHK）が見つかりました。",

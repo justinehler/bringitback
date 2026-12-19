@@ -769,18 +769,44 @@ impl VssOverlayDevice {
             base_len
         };
 
-        // Pre-merge diff tables from snapshot_index (closest to target time) forward to newest.
+        // Pre-merge diff tables from newest store down to `snapshot_index` (closest to target
+        // time), resolving `IS_FORWARDER` indirections and masking `relative_store_offset` to
+        // the 16 KiB `VSS_BLOCK_SIZE` boundary (`!(VSS_BLOCK_SIZE - 1)` = `!0x3FFF`).
+        const REL_OFFSET_MASK: u64 = !(VSS_BLOCK_SIZE - 1);
+        const MAX_FORWARDER_DEPTH: usize = 32;
+
         let mut blocks: BTreeMap<u64, OverlayBlock> = BTreeMap::new();
-        for s in vss.stores.get(snapshot_index..).unwrap_or_default() {
+        for s in vss
+            .stores
+            .get(snapshot_index..)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+        {
+            let mut store_leaves: BTreeMap<u64, OverlayBlock> = BTreeMap::new();
+            let mut store_forwarders: HashMap<u64, Option<u64>> = HashMap::new();
+
             for desc in &s.descriptors {
                 let orig = desc.original_offset;
                 if orig % VSS_BLOCK_SIZE != 0 || orig >= len {
                     continue;
                 }
+                if desc.flags & block_flags::IS_FORWARDER != 0 {
+                    let target = if desc.store_offset != 0 {
+                        Some(desc.store_offset)
+                    } else if desc.relative_store_offset != 0 {
+                        s.resolve_relative_offset(desc.relative_store_offset & REL_OFFSET_MASK)
+                    } else {
+                        None
+                    };
+                    let valid_target = target.filter(|&t| t % VSS_BLOCK_SIZE == 0 && t < len);
+                    store_forwarders.entry(orig).or_insert(valid_target);
+                    continue;
+                }
                 let src_off = if desc.store_offset != 0 {
                     desc.store_offset
                 } else if let Some(resolved) =
-                    s.resolve_relative_offset(desc.relative_store_offset & !0xFFF)
+                    s.resolve_relative_offset(desc.relative_store_offset & REL_OFFSET_MASK)
                 {
                     resolved
                 } else {
@@ -790,10 +816,8 @@ impl VssOverlayDevice {
                     continue;
                 }
                 let is_overlay = desc.flags & block_flags::IS_OVERLAY != 0;
-                match blocks.get_mut(&orig) {
-                    Some(OverlayBlock::Full(_)) => {
-                        // Already completely determined by an earlier store in [snapshot_index..].
-                    }
+                match store_leaves.get_mut(&orig) {
+                    Some(OverlayBlock::Full(_)) => {}
                     Some(OverlayBlock::Sectors(sectors)) => {
                         if !is_overlay {
                             for (bit, slot) in sectors.iter_mut().enumerate() {
@@ -811,7 +835,7 @@ impl VssOverlayDevice {
                     }
                     None => {
                         if !is_overlay {
-                            blocks.insert(orig, OverlayBlock::Full(src_off));
+                            store_leaves.insert(orig, OverlayBlock::Full(src_off));
                         } else {
                             let mut sectors = Box::new([None; 32]);
                             for (bit, slot) in sectors.iter_mut().enumerate() {
@@ -819,10 +843,89 @@ impl VssOverlayDevice {
                                     *slot = Some(src_off + bit as u64 * VSS_SECTOR_SIZE);
                                 }
                             }
-                            blocks.insert(orig, OverlayBlock::Sectors(sectors));
+                            store_leaves.insert(orig, OverlayBlock::Sectors(sectors));
                         }
                     }
                 }
+            }
+
+            // Overlay this store's leaf descriptors on top of newer stores' merged map.
+            for (orig, leaf) in &store_leaves {
+                match leaf {
+                    OverlayBlock::Full(src_off) => {
+                        blocks.insert(*orig, OverlayBlock::Full(*src_off));
+                    }
+                    OverlayBlock::Sectors(new_secs) => match blocks.get_mut(orig) {
+                        None => {
+                            blocks.insert(*orig, OverlayBlock::Sectors(new_secs.clone()));
+                        }
+                        Some(OverlayBlock::Full(old_src)) => {
+                            let old_base = *old_src;
+                            let mut merged = Box::new([None; 32]);
+                            for (bit, slot) in merged.iter_mut().enumerate() {
+                                *slot = new_secs
+                                    .get(bit)
+                                    .copied()
+                                    .flatten()
+                                    .or(Some(old_base + bit as u64 * VSS_SECTOR_SIZE));
+                            }
+                            blocks.insert(*orig, OverlayBlock::Sectors(merged));
+                        }
+                        Some(OverlayBlock::Sectors(old_secs)) => {
+                            for (bit, slot) in old_secs.iter_mut().enumerate() {
+                                if let Some(mapped) = new_secs.get(bit).copied().flatten() {
+                                    *slot = Some(mapped);
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+
+            // Resolve forwarder entries for blocks that do not have a leaf override in this store.
+            let mut resolved_fwd: Vec<(u64, OverlayBlock)> = Vec::new();
+            for (&orig, &initial_target) in &store_forwarders {
+                if store_leaves.contains_key(&orig) {
+                    continue;
+                }
+                let Some(mut target) = initial_target else {
+                    continue;
+                };
+                if target == orig {
+                    // Same-offset forwarder: pass through to newer stores / live volume.
+                    continue;
+                }
+                let mut seen = HashSet::new();
+                seen.insert(orig);
+                let mut hops = 0usize;
+                let mut valid_chain = true;
+                while hops < MAX_FORWARDER_DEPTH {
+                    if !seen.insert(target) {
+                        valid_chain = false;
+                        break;
+                    }
+                    if store_leaves.contains_key(&target) {
+                        break;
+                    }
+                    match store_forwarders.get(&target).copied().flatten() {
+                        Some(next) if next != target => {
+                            target = next;
+                            hops += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if !valid_chain || hops >= MAX_FORWARDER_DEPTH {
+                    continue;
+                }
+                if let Some(resolved) = blocks.get(&target).cloned() {
+                    resolved_fwd.push((orig, resolved));
+                } else if target.saturating_add(VSS_BLOCK_SIZE) <= base_len {
+                    resolved_fwd.push((orig, OverlayBlock::Full(target)));
+                }
+            }
+            for (orig, resolved) in resolved_fwd {
+                blocks.insert(orig, resolved);
             }
         }
 
@@ -1068,5 +1171,139 @@ mod tests {
         assert!(buf.iter().all(|&b| b == b'X'));
         ov1.read_exact_at((4 * bs) as u64, &mut buf).unwrap();
         assert!(buf.iter().all(|&b| b == b'L'));
+    }
+
+    #[test]
+    fn vss_forwarder_resolution_and_16k_relative_offset_mask() {
+        let bs = VSS_BLOCK_SIZE as usize;
+        let vol_size = 16 * bs;
+        let mut img = vec![0u8; vol_size];
+        // Live blocks:
+        // block 1 = 'L', block 2 = 'M', block 3 = 'N', block 4 = 'P'
+        img[bs..2 * bs].fill(b'L');
+        img[2 * bs..3 * bs].fill(b'M');
+        img[3 * bs..4 * bs].fill(b'N');
+        img[4 * bs..5 * bs].fill(b'P');
+        // Store data blocks:
+        // block 8 = 'F' (historical target of forwarded block 2 via block 3)
+        // block 9 = 'S' (newer store override for block 1 via same-offset forwarder)
+        // block 10 = 'R' (resolved via relative_store_offset with low bits 0x2000 set!)
+        img[8 * bs..9 * bs].fill(b'F');
+        img[9 * bs..10 * bs].fill(b'S');
+        img[10 * bs..11 * bs].fill(b'R');
+
+        let dummy_hdr = VssVolumeHeader {
+            version: 2,
+            current_offset: VSS_VOLUME_HEADER_OFFSET,
+            catalog_offset: 0,
+            max_size: 0,
+            volume_guid: [0u8; 16],
+            storage_volume_guid: [0u8; 16],
+        };
+        let store0 = VssStore {
+            store_guid: [1u8; 16],
+            volume_size: vol_size as u64,
+            sequence: 1,
+            flags: 0,
+            creation_time: 100,
+            block_list_offset: 0,
+            store_header_offset: 0,
+            block_range_list_offset: 0,
+            bitmap_offset: 0,
+            ntfs_file_ref: 0,
+            allocated_size: 0,
+            svi_file: None,
+            descriptors: vec![
+                // Same-offset forwarder on block 1 -> must fall through to Store 1 ('S'), NOT read live block 1!
+                VssBlockDescriptor {
+                    original_offset: bs as u64,
+                    relative_store_offset: 0,
+                    store_offset: bs as u64,
+                    flags: block_flags::IS_FORWARDER,
+                    bitmap: 0,
+                },
+                // Redirected forwarder: block 2 -> block 3 (which Store 1 maps to block 8 'F').
+                VssBlockDescriptor {
+                    original_offset: (2 * bs) as u64,
+                    relative_store_offset: 0,
+                    store_offset: (3 * bs) as u64,
+                    flags: block_flags::IS_FORWARDER,
+                    bitmap: 0,
+                },
+                // Relative-offset leaf on block 4 with low 14-bit flags (0x2000) set:
+                // must mask with !(VSS_BLOCK_SIZE - 1) = !0x3FFF to resolve to 0x4000 -> block 10 ('R')!
+                VssBlockDescriptor {
+                    original_offset: (4 * bs) as u64,
+                    relative_store_offset: VSS_BLOCK_SIZE | 0x2000,
+                    store_offset: 0,
+                    flags: 0,
+                    bitmap: 0,
+                },
+            ],
+            block_ranges: vec![VssBlockRange {
+                volume_offset: (9 * bs) as u64,
+                relative_offset: 0,
+                size: (2 * bs) as u64,
+            }],
+            bitmap_blocks_parsed: 0,
+        };
+        let store1 = VssStore {
+            store_guid: [2u8; 16],
+            volume_size: vol_size as u64,
+            sequence: 2,
+            flags: 0,
+            creation_time: 200,
+            block_list_offset: 0,
+            store_header_offset: 0,
+            block_range_list_offset: 0,
+            bitmap_offset: 0,
+            ntfs_file_ref: 0,
+            allocated_size: 0,
+            svi_file: None,
+            descriptors: vec![
+                VssBlockDescriptor {
+                    original_offset: bs as u64,
+                    relative_store_offset: 0,
+                    store_offset: (9 * bs) as u64,
+                    flags: 0,
+                    bitmap: 0,
+                },
+                VssBlockDescriptor {
+                    original_offset: (3 * bs) as u64,
+                    relative_store_offset: 0,
+                    store_offset: (8 * bs) as u64,
+                    flags: 0,
+                    bitmap: 0,
+                },
+            ],
+            block_ranges: Vec::new(),
+            bitmap_blocks_parsed: 0,
+        };
+        let vss = VssVolume {
+            header: dummy_hdr,
+            stores: vec![store0, store1],
+            svi_files: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let base: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(img));
+        let ov0 = VssOverlayDevice::open(base, &vss, 0).unwrap();
+        let mut buf = vec![0u8; bs];
+
+        ov0.read_exact_at(bs as u64, &mut buf).unwrap();
+        assert!(
+            buf.iter().all(|&b| b == b'S'),
+            "same-offset forwarder must fall through to Store 1"
+        );
+        ov0.read_exact_at((2 * bs) as u64, &mut buf).unwrap();
+        assert!(
+            buf.iter().all(|&b| b == b'F'),
+            "forwarder 2 -> 3 must resolve through Store 1's leaf for block 3"
+        );
+        ov0.read_exact_at((4 * bs) as u64, &mut buf).unwrap();
+        assert!(
+            buf.iter().all(|&b| b == b'R'),
+            "relative_store_offset with 0x2000 low bits must mask to 16 KiB boundary"
+        );
     }
 }

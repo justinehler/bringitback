@@ -220,20 +220,21 @@ impl Drop for WebDavServer {
 }
 
 /// Ensures the WebDAV mount path is always a single non-empty token segment like
-/// `/bib-<token>` (never bare `/`).
+/// `/bib-<token>` containing only RFC 3986 unreserved characters (`[A-Za-z0-9._~-]`,
+/// never bare `/`, `.`, or `..`) so it can never inject XML or path metacharacters.
 fn normalize_mount_path(raw: &str) -> String {
     let norm = normalize_export(raw);
     let trimmed = norm.trim_start_matches('/');
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
-        || trimmed == "."
-        || trimmed == ".."
-    {
+    let all_unreserved = trimmed.bytes().all(|b| {
+        matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'-'
+        )
+    });
+    if trimmed.is_empty() || !all_unreserved || trimmed == "." || trimmed == ".." {
         random_export_path()
     } else {
-        norm
+        format!("/{trimmed}")
     }
 }
 
@@ -872,7 +873,7 @@ fn append_propfind_response(
 
     out.push_str("<D:response>");
     out.push_str("<D:href>");
-    out.push_str(&href);
+    xml_escape_into(&href, out);
     out.push_str("</D:href>");
     out.push_str("<D:propstat><D:prop>");
     out.push_str("<D:displayname>");
@@ -1218,12 +1219,15 @@ fn percent_encode_segment(seg: &str, out: &mut String) {
 
 fn build_href(mount_path: &str, segments: &[String], is_dir: bool) -> String {
     let mut out = String::with_capacity(mount_path.len() + segments.len() * 16 + 2);
-    out.push_str(mount_path);
+    for seg in mount_path.split('/').filter(|s| !s.is_empty()) {
+        out.push('/');
+        percent_encode_segment(seg, &mut out);
+    }
     for seg in segments {
         out.push('/');
         percent_encode_segment(seg, &mut out);
     }
-    if is_dir && !out.ends_with('/') {
+    if out.is_empty() || (is_dir && !out.ends_with('/')) {
         out.push('/');
     }
     out
@@ -1946,5 +1950,43 @@ mod tests {
         let addr = server.local_addr();
         drop(server);
         assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
+    }
+
+    #[test]
+    fn mount_path_rejects_xml_metacharacters_and_build_href_percent_encodes_mount_path() {
+        // Safe unreserved characters are preserved.
+        assert_eq!(normalize_mount_path("/bib-test_1.0~ok"), "/bib-test_1.0~ok");
+        assert_eq!(normalize_mount_path("recovery-share"), "/recovery-share");
+
+        // Any XML/URI metacharacter, space, or traversal falls back to a safe random `/bib-...` path.
+        for bad in [
+            "/bib<script>",
+            "/a&b",
+            "/foo\"bar",
+            "/foo'bar",
+            "/foo bar",
+            "/a/b",
+            "/.",
+            "/..",
+            "/",
+            "",
+        ] {
+            let norm = normalize_mount_path(bad);
+            assert!(
+                norm.starts_with("/bib-"),
+                "unsafe mount_path {bad:?} normalized to {norm:?}"
+            );
+            assert!(!norm.contains('<') && !norm.contains('&') && !norm.contains('"'));
+        }
+
+        // Even if `build_href` is called directly with an unnormalized mount path, every
+        // non-unreserved byte is percent-encoded so raw XML characters never appear.
+        let href = build_href(
+            "/evil<tag>&\"'",
+            &["dir 1".to_string(), "a&b.txt".to_string()],
+            false,
+        );
+        assert_eq!(href, "/evil%3Ctag%3E%26%22%27/dir%201/a%26b.txt");
+        assert!(!href.contains('<') && !href.contains('>') && !href.contains('&'));
     }
 }

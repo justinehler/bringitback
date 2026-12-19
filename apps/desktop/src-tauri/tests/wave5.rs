@@ -851,7 +851,9 @@ fn inspect_nested_image_mounts_and_scans_inner_apfs_volume() {
     );
     outer_cb.commit(&mut [&mut outer_v]);
 
-    let outer_path = tmp.path().join("outer.img");
+    let images_dir = tmp.path().join("images");
+    std::fs::create_dir_all(&images_dir).unwrap();
+    let outer_path = images_dir.join("outer.img");
     std::fs::write(
         &outer_path,
         apfs_testgen::gpt::wrap_in_gpt(

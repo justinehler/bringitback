@@ -49,12 +49,14 @@ const CS_BLOCK_DISK_LABEL: u16 = 0x0011;
 const CS_BLOCK_LVF_CRYPTO: u16 = 0x0019;
 /// Core Storage Logical Volume Descriptor block type.
 const CS_BLOCK_LV_DESC: u16 = 0x001A;
-/// Core Storage Logical Volume Segment / Extent Mapping block type.
+/// Core Storage Encryption Context continuation block type (`libfvde` §6.x).
+const CS_BLOCK_LVF_CONTINUATION: u16 = 0x0024;
+/// Core Storage Logical Volume Segment / Extent Mapping block type (`0x0305`, 40-byte entries).
 const CS_BLOCK_LV_EXTENTS: u16 = 0x0305;
-/// Core Storage Physical Volume Data & Metadata Areas block type.
+/// Core Storage Physical Volume Data & Metadata Areas block type (`0x0405`, 48-byte descriptors).
 const CS_BLOCK_PV_AREAS: u16 = 0x0405;
-/// Core Storage Extent / Allocation Base Table block type.
-const CS_BLOCK_EXTENT_BASE: u16 = 0x0505;
+/// Core Storage Sequential Logical-to-Physical Extent Map block type (`0x0505`, 16-byte entries).
+const CS_BLOCK_EXTENT_MAP: u16 = 0x0505;
 
 /// Default Core Storage metadata block size (8 KiB).
 const CS_DEFAULT_META_BLOCK_SIZE: usize = 8192;
@@ -722,13 +724,42 @@ fn parse_uuid_bytes(s: &str) -> Option<[u8; 16]> {
 
 // ---------------------------------------------------------------- Metadata blocks
 
-/// Parsed 64-byte Core Storage metadata block header.
+/// Decodes a 64-bit little-endian Core Storage physical disk address (`cs_disk_addr`):
+/// low 48 bits = PV-relative block number, high 16 bits = 0-based PV index.
+fn decode_cs_disk_addr(raw: u64) -> (u16, u64) {
+    let pv_index = (raw >> 48) as u16;
+    let block_number = raw & 0x0000_FFFF_FFFF_FFFF;
+    (pv_index, block_number)
+}
+
+/// Encodes a 16-byte little-endian AES-XTS tweak from a 64-bit block/sector index.
+fn le_tweak(index: u64) -> [u8; 16] {
+    let mut iv = [0u8; 16];
+    if let Some(lo) = iv.get_mut(..8) {
+        lo.copy_from_slice(&index.to_le_bytes());
+    }
+    iv
+}
+
+/// Parsed 64-byte Core Storage metadata block header (`libfvde` §5.1).
+///
+/// Layout (LE):
+/// - `0x00..0x04`: weak CRC-32C checksum over `0x08..block_size`
+/// - `0x04..0x08`: CRC-32C seed (`0xFFFF_FFFF`)
+/// - `0x08..0x0A`: version (`1`)
+/// - `0x0A..0x0C`: block type
+/// - `0x0C..0x10`: serial number / flags
+/// - `0x10..0x18`: transaction identifier
+/// - `0x18..0x20`: object identifier
+/// - `0x20..0x28`: block number (relative to start of metadata / encrypted metadata)
+/// - `0x28..0x30`: unknown / secondary identifier
+/// - `0x30..0x34`: block size in bytes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CsMetaBlockHeader {
     block_type: u16,
     transaction_id: u64,
-    block_number: u64,
     object_id: u64,
+    block_number: u64,
     block_size: usize,
 }
 
@@ -741,8 +772,8 @@ fn parse_meta_block_header(buf: &[u8]) -> Option<CsMetaBlockHeader> {
     let version = le16(buf, 0x08)?;
     let block_type = le16(buf, 0x0A)?;
     let transaction_id = le64(buf, 0x10)?;
+    let object_id = le64(buf, 0x18)?;
     let block_number = le64(buf, 0x20)?;
-    let object_id = le64(buf, 0x28)?;
     let block_size = le32(buf, 0x30)? as usize;
     if version != 1 || block_size < 64 || block_size > buf.len() {
         return None;
@@ -754,17 +785,29 @@ fn parse_meta_block_header(buf: &[u8]) -> Option<CsMetaBlockHeader> {
     Some(CsMetaBlockHeader {
         block_type,
         transaction_id,
-        block_number,
         object_id,
+        block_number,
         block_size,
     })
 }
 
-/// Attempts to parse `raw` as plaintext first, then decrypts with AES-XTS-128 trying
-/// `(key_data, lvg_uuid)` (per `cryptsetup/fvault2.c`) and `(key_data, pv_uuid)` (per
-/// `libfvde` spec), verifying weak CRC-32C on every candidate.
-fn decode_metadata_block(
+/// Attempts to parse `raw` as plaintext first, then decrypts it with AES-XTS-128 using
+/// real per-block / per-sector tweak derivation relative to the start of the encrypted
+/// metadata region (`rel_byte_off`, `block_index`), trying `(key_data, lvg_uuid)` first
+/// (matching `libfvde_encrypted_metadata.c` and `cryptsetup/lib/fvault2/fvault2.c`) and
+/// `(key_data, pv_uuid)` as a secondary compatibility fallback.
+///
+/// For each tweak key, attempts:
+/// 1. 512-byte sector-indexed XTS (`first_sector = rel_byte_off / 512`, per `libfvde`).
+/// 2. Allocation-block-indexed XTS (`unit = pv_block_size`, `first_unit = rel_byte_off / pv_block_size`, per `fvault2.c`).
+/// 3. Metadata-block-indexed XTS (`unit = raw.len()`, `tweak = le_tweak(block_index)`).
+///
+/// Every candidate must pass the 64-byte header `version == 1` and weak CRC-32C check.
+fn decode_encrypted_metadata_block(
     raw: &[u8],
+    rel_byte_off: u64,
+    block_index: u64,
+    pv_block_size: usize,
     key_data: &[u8; 16],
     lvg_uuid: &[u8; 16],
     pv_uuid: &[u8; 16],
@@ -783,8 +826,47 @@ fn decode_metadata_block(
         let Ok(xts) = Xts::new(&*xts_key) else {
             continue;
         };
+
+        // 1. 512-byte sector-indexed XTS within the encrypted metadata region.
+        if raw.len().is_multiple_of(FV2_SECTOR_SIZE)
+            && rel_byte_off.is_multiple_of(FV2_SECTOR_SIZE as u64)
+        {
+            let first_sector = rel_byte_off / FV2_SECTOR_SIZE as u64;
+            let mut plain = raw.to_vec();
+            if xts
+                .decrypt_units(&mut plain, first_sector, FV2_SECTOR_SIZE)
+                .is_ok()
+            {
+                if let Some(hdr) = parse_meta_block_header(&plain) {
+                    plain.truncate(hdr.block_size);
+                    return Some((hdr, plain));
+                }
+            }
+        }
+
+        // 2. PV allocation-block-indexed XTS (e.g., 4096-byte units).
+        if pv_block_size >= 512
+            && pv_block_size != FV2_SECTOR_SIZE
+            && pv_block_size.is_multiple_of(16)
+            && raw.len().is_multiple_of(pv_block_size)
+            && rel_byte_off.is_multiple_of(pv_block_size as u64)
+        {
+            let first_blk = rel_byte_off / pv_block_size as u64;
+            let mut plain = raw.to_vec();
+            if xts
+                .decrypt_units(&mut plain, first_blk, pv_block_size)
+                .is_ok()
+            {
+                if let Some(hdr) = parse_meta_block_header(&plain) {
+                    plain.truncate(hdr.block_size);
+                    return Some((hdr, plain));
+                }
+            }
+        }
+
+        // 3. Per-metadata-block XTS with 128-bit LE block index as tweak.
         let mut plain = raw.to_vec();
-        xts.process(&mut plain, [0u8; 16], true);
+        xts.process(&mut plain, le_tweak(block_index), true);
         if let Some(hdr) = parse_meta_block_header(&plain) {
             plain.truncate(hdr.block_size);
             return Some((hdr, plain));
@@ -986,28 +1068,50 @@ fn extract_wrapped_keys_from_dict(dict: &plist::Dictionary, out: &mut Vec<Wrappe
         extract_wrapped_keys_from_dict(ctx, out);
     }
 
-    // Collect top-level KEKWrappedVolumeKeyStruct if shared across CryptoUsers.
-    let shared_vek = dict
+    // Collect EVERY `WrappedVolumeKeys` entry indexed by `KeyEncryptingKeyIdent`
+    // (case-insensitive) as well as preserving the complete ordered list for fallback
+    // matching when a user entry omits `KeyEncryptingKeyIdent`.
+    let mut veks_by_ident: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut all_veks: Vec<Vec<u8>> = Vec::new();
+    if let Some(arr) = dict
         .get("WrappedVolumeKeys")
         .and_then(plist::Value::as_array)
-        .and_then(|arr| {
-            arr.iter().find_map(|item| {
-                let d = item.as_dictionary()?;
-                let raw = d
-                    .get("KEKWrappedVolumeKeyStruct")
-                    .or_else(|| d.get("KEKWrappedVolumeKey"))
-                    .and_then(plist_bytes)?;
-                parse_kek_wrapped_vek_struct(&raw)
-            })
-        })
-        .or_else(|| {
-            dict.get("KEKWrappedVolumeKeyStruct")
-                .or_else(|| dict.get("KEKWrappedVolumeKey"))
+    {
+        for item in arr {
+            let Some(d) = item.as_dictionary() else {
+                continue;
+            };
+            let Some(vek) = d
+                .get("KEKWrappedVolumeKeyStruct")
+                .or_else(|| d.get("KEKWrappedVolumeKey"))
                 .and_then(plist_bytes)
                 .and_then(|raw| parse_kek_wrapped_vek_struct(&raw))
-        });
+            else {
+                continue;
+            };
+            if let Some(ident) = plist_str(d, &["KeyEncryptingKeyIdent", "KEKIdent"]) {
+                veks_by_ident
+                    .entry(ident.to_ascii_lowercase())
+                    .or_default()
+                    .push(vek.clone());
+            }
+            if !all_veks.contains(&vek) {
+                all_veks.push(vek);
+            }
+        }
+    }
+    if let Some(top_vek) = dict
+        .get("KEKWrappedVolumeKeyStruct")
+        .or_else(|| dict.get("KEKWrappedVolumeKey"))
+        .and_then(plist_bytes)
+        .and_then(|raw| parse_kek_wrapped_vek_struct(&raw))
+    {
+        if !all_veks.contains(&top_vek) {
+            all_veks.push(top_vek);
+        }
+    }
 
-    for array_key in ["WrappedVolumeKeys", "CryptoUsers"] {
+    for array_key in ["CryptoUsers", "WrappedVolumeKeys"] {
         let Some(arr) = dict.get(array_key).and_then(plist::Value::as_array) else {
             continue;
         };
@@ -1029,33 +1133,66 @@ fn extract_wrapped_keys_from_dict(dict: &plist::Dictionary, out: &mut Vec<Wrappe
             let Some((salt, wrapped_kek, iterations)) = kek_parsed else {
                 continue;
             };
-            let wrapped_vek = d
+
+            // Determine all matching wrapped VEKs for this user slot:
+            // 1. Inline `KEKWrappedVolumeKeyStruct` directly in this dictionary.
+            // 2. Match by `KeyEncryptingKeyIdent` against ALL entries in `WrappedVolumeKeys`.
+            // 3. Fallback (when `KeyEncryptingKeyIdent` is absent): pair with EVERY entry
+            //    in `WrappedVolumeKeys` so multi-user / PRK slots are never dropped.
+            let matched_veks: Vec<Vec<u8>> = if let Some(inline_vek) = d
                 .get("KEKWrappedVolumeKeyStruct")
                 .or_else(|| d.get("KEKWrappedVolumeKey"))
                 .and_then(plist_bytes)
                 .and_then(|raw| parse_kek_wrapped_vek_struct(&raw))
-                .or_else(|| shared_vek.clone());
-            let Some(wrapped_vek) = wrapped_vek else {
-                continue;
+            {
+                vec![inline_vek]
+            } else if let Some(ident) = plist_str(d, &["KeyEncryptingKeyIdent", "KEKIdent"]) {
+                let key = ident.to_ascii_lowercase();
+                if let Some(veks) = veks_by_ident.get(&key) {
+                    veks.clone()
+                } else {
+                    all_veks.clone()
+                }
+            } else {
+                all_veks.clone()
             };
+
+            if matched_veks.is_empty() {
+                continue;
+            }
+
             let user_uuid = plist_str(d, &["UserIdent", "UUID", "UserUUID"])
                 .unwrap_or_default()
                 .to_string();
-            let user_type = plist_str(d, &["UserType"]).unwrap_or_default();
-            let is_recovery_key = user_type.eq_ignore_ascii_case("recovery")
-                || user_type.eq_ignore_ascii_case("prk")
+            let user_type_str = plist_str(d, &["UserType"]).unwrap_or_default();
+            let user_type_int = d.get("UserType").and_then(plist_u64).unwrap_or(0);
+            let is_recovery_key = user_type_str.eq_ignore_ascii_case("recovery")
+                || user_type_str.eq_ignore_ascii_case("prk")
+                || user_type_int == 0x1002_0001
+                || user_type_int == 0x1002_0002
                 || d.get("IsRecoveryKey")
                     .and_then(plist::Value::as_boolean)
                     .unwrap_or(false)
                 || user_uuid.eq_ignore_ascii_case("EBC6C064-0000-11AA-AA11-00306543ECAC");
-            out.push(WrappedVolumeKey {
-                user_uuid,
-                is_recovery_key,
-                iterations,
-                salt,
-                wrapped_kek,
-                wrapped_vek,
-            });
+
+            for wrapped_vek in matched_veks {
+                let duplicate = out.iter().any(|existing| {
+                    existing.iterations == iterations
+                        && existing.salt == salt
+                        && existing.wrapped_kek == wrapped_kek
+                        && existing.wrapped_vek == wrapped_vek
+                });
+                if !duplicate {
+                    out.push(WrappedVolumeKey {
+                        user_uuid: user_uuid.clone(),
+                        is_recovery_key,
+                        iterations,
+                        salt: salt.clone(),
+                        wrapped_kek: wrapped_kek.clone(),
+                        wrapped_vek,
+                    });
+                }
+            }
         }
     }
 }
@@ -1143,6 +1280,13 @@ impl FileVault2Device {
         vek: &[u8; 16],
         lv_family_uuid: &[u8; 16],
     ) -> Result<Self> {
+        let len = inner.len();
+        if len == 0 || !len.is_multiple_of(FV2_SECTOR_SIZE as u64) {
+            return Err(RaidError::InvalidGeometry(format!(
+                "FileVault 2 volume length ({len} bytes) is not a non-zero multiple of the \
+                 {FV2_SECTOR_SIZE}-byte AES-XTS sector size"
+            )));
+        }
         let tweak_hash = Zeroizing::new(sha256_parts(&[vek, lv_family_uuid]));
         let mut xts_key = Zeroizing::new([0u8; 32]);
         let (k1, k2) = xts_key.split_at_mut(16);
@@ -1152,7 +1296,6 @@ impl FileVault2Device {
         }
         let xts = Xts::new(&*xts_key)
             .map_err(|e| RaidError::Corrupt(format!("FileVault 2 XTS init: {e}")))?;
-        let len = inner.len();
         Ok(Self { inner, xts, len })
     }
 }
@@ -1175,12 +1318,15 @@ impl BlockDevice for FileVault2Device {
             let batch_bytes = batch_sectors * FV2_SECTOR_SIZE;
             let sector_off = first_sector * FV2_SECTOR_SIZE as u64;
 
-            let mut tmp = Zeroizing::new(vec![0u8; batch_bytes]);
-            let avail = self.inner.len().saturating_sub(sector_off) as usize;
-            let to_read = batch_bytes.min(avail);
-            if let Some(slice) = tmp.get_mut(..to_read) {
-                self.inner.read_exact_at(sector_off, slice)?;
+            if sector_off.saturating_add(batch_bytes as u64) > self.len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "FileVault 2 sub-sector trailing read beyond whole 512-byte sectors",
+                ));
             }
+
+            let mut tmp = Zeroizing::new(vec![0u8; batch_bytes]);
+            self.inner.read_exact_at(sector_off, &mut tmp)?;
             self.xts
                 .decrypt_units(&mut tmp, first_sector, FV2_SECTOR_SIZE)
                 .map_err(|e| std::io::Error::other(format!("FileVault 2 XTS decrypt: {e}")))?;
@@ -1232,16 +1378,43 @@ pub fn unlock_corestorage_lv(
     let candidates = credential.candidate_passwords();
     let mut budget_left = CS_PBKDF2_BUDGET;
 
-    // Sort cheap slots first so fast recovery/test keys are tried before expensive slots.
-    let mut order: Vec<&WrappedVolumeKey> = keys.iter().collect();
-    order.sort_by_key(|k| k.iterations);
+    struct KekSlotGroup<'a> {
+        iterations: u32,
+        salt: &'a [u8],
+        wrapped_kek: &'a [u8],
+        wrapped_veks: Vec<&'a [u8]>,
+    }
 
-    for slot in order {
+    // Group slots sharing identical `(iterations, salt, wrapped_kek)` so PBKDF2 runs at
+    // most once per distinct KEK slot while still trying EVERY matching `wrapped_vek`.
+    let mut groups: Vec<KekSlotGroup<'_>> = Vec::new();
+    for slot in keys {
         if slot.iterations == 0 || slot.iterations > MAX_PBKDF2_ITERATIONS {
             continue;
         }
+        if let Some(group) = groups.iter_mut().find(|g| {
+            g.iterations == slot.iterations
+                && g.salt == slot.salt.as_slice()
+                && g.wrapped_kek == slot.wrapped_kek.as_slice()
+        }) {
+            if !group.wrapped_veks.contains(&slot.wrapped_vek.as_slice()) {
+                group.wrapped_veks.push(slot.wrapped_vek.as_slice());
+            }
+        } else {
+            groups.push(KekSlotGroup {
+                iterations: slot.iterations,
+                salt: slot.salt.as_slice(),
+                wrapped_kek: slot.wrapped_kek.as_slice(),
+                wrapped_veks: vec![slot.wrapped_vek.as_slice()],
+            });
+        }
+    }
+    // Sort cheap slots first so fast recovery/test keys are tried before expensive slots.
+    groups.sort_by_key(|g| g.iterations);
+
+    for group in groups {
         for pw in &candidates {
-            let cost = u64::from(slot.iterations);
+            let cost = u64::from(group.iterations);
             let Some(rem) = budget_left.checked_sub(cost) else {
                 return Err(RaidError::Unsupported(
                     "Core Storage PBKDF2 key-derivation budget exhausted".into(),
@@ -1252,29 +1425,30 @@ pub fn unlock_corestorage_lv(
             let mut derived = Zeroizing::new([0u8; 16]);
             if pbkdf2_sha256(
                 pw.as_bytes(),
-                &slot.salt,
-                u64::from(slot.iterations),
+                group.salt,
+                u64::from(group.iterations),
                 &mut *derived,
             )
             .is_err()
             {
                 continue;
             }
-            let Ok(Some(kek)) = aes_key_unwrap(&*derived, &slot.wrapped_kek) else {
+            let Ok(Some(kek)) = aes_key_unwrap(&*derived, group.wrapped_kek) else {
                 continue;
             };
-            let Ok(Some(vek_vec)) = aes_key_unwrap(&kek, &slot.wrapped_vek) else {
-                continue;
-            };
-            let mut vek = Zeroizing::new([0u8; 16]);
-            let Some(v16) = vek_vec.get(..16) else {
-                continue;
-            };
-            if vek_vec.len() != 16 {
-                continue;
+            for wrapped_vek in &group.wrapped_veks {
+                let Ok(Some(vek_vec)) = aes_key_unwrap(&kek, wrapped_vek) else {
+                    continue;
+                };
+                if vek_vec.len() != 16 {
+                    continue;
+                }
+                let mut vek = Zeroizing::new([0u8; 16]);
+                if let Some(v16) = vek_vec.get(..16) {
+                    vek.copy_from_slice(v16);
+                    return FileVault2Device::from_vek(lv_dev, &vek, &family_uuid_raw);
+                }
             }
-            vek.copy_from_slice(v16);
-            return FileVault2Device::from_vek(lv_dev, &vek, &family_uuid_raw);
         }
     }
 
@@ -1370,7 +1544,8 @@ impl AssembledCoreStorage {
 
 #[derive(Debug, Clone)]
 struct ParsedLvInfo {
-    lv_index: u32,
+    lv_object_id: u64,
+    extent_block_object_id: u64,
     lv_uuid: String,
     lv_name: String,
     lv_family_uuid: String,
@@ -1378,13 +1553,48 @@ struct ParsedLvInfo {
     encrypted: bool,
 }
 
+/// Decoded `0x0011` Disk Label + Volume Group Descriptor (`libfvde` §5.2 & §5.2.2).
 #[derive(Debug, Clone)]
-struct RawExtentEntry {
+struct ParsedDiskLabel0011 {
+    /// Volume Group XML plist dictionary (from `xml_plist_offset` / `xml_plist_size`).
+    plist: plist::Dictionary,
+    /// Encryption state from VGD offset `0x00` (`0` = unencrypted, `1` = encrypted, `2` = decrypting).
+    encryption_state: u64,
+    /// Encrypted metadata region size in PV allocation blocks (VGD offset `0x08`).
+    encrypted_metadata_blocks: u64,
+    /// Primary encrypted metadata location `(pv_index, block_number)` (VGD offset `0x20`, 48b blk + 16b pv_idx).
+    primary_enc_meta: Option<(u16, u64)>,
+    /// Secondary encrypted metadata location `(pv_index, block_number)` (VGD offset `0x28`, 48b blk + 16b pv_idx).
+    secondary_enc_meta: Option<(u16, u64)>,
+}
+
+/// One decoded 40-byte entry from metadata block `0x0305` (`libfvde` §6.x).
+#[derive(Debug, Clone, Copy)]
+struct Extent0305Entry {
+    block_object_id: u64,
     logical_block: u64,
     block_count: u64,
     pv_index: u16,
-    area_index: u16,
-    lv_index: u32,
+    physical_block: u64,
+}
+
+/// One decoded 48-byte data area descriptor from metadata block `0x0405` (`libfvde` §6.x).
+#[derive(Debug, Clone, Copy)]
+struct DataArea0405Entry {
+    pv_index: u16,
+    physical_block: u64,
+    block_count: u64,
+    area_object_id: u64,
+    copy_number: u64,
+    logical_block: u64,
+}
+
+/// One decoded 16-byte sequential extent entry from metadata block `0x0505` (`libfvde` §6.x).
+#[derive(Debug, Clone, Copy)]
+struct Extent0505Entry {
+    logical_block: u64,
+    block_count: u64,
+    pv_index: u16,
     physical_block: u64,
 }
 
@@ -1454,22 +1664,71 @@ fn resolve_corestorage_pv(
     Some((pv, slice))
 }
 
-fn parse_disk_label_plist(blk: &[u8]) -> Option<plist::Dictionary> {
-    // Per spec §2.5: 0xA4 = xml_plist_offset (4B LE), 0xA8 = xml_plist_size (4B LE).
-    if let (Some(off), Some(size)) = (le32(blk, 0xA4), le32(blk, 0xA8)) {
-        let off = off as usize;
-        let size = size as usize;
-        if off >= 0x40 && size > 0 {
-            if let Some(xml) = blk.get(off..off.saturating_add(size)) {
-                if let Ok(val) = plist::Value::from_reader_xml(std::io::Cursor::new(xml)) {
-                    if let Some(d) = val.into_dictionary() {
-                        return Some(d);
-                    }
+/// Parses a `0x0011` Disk Label + Volume Group Descriptor (`libfvde` §5.2 & §5.2.2).
+///
+/// Exact binary offsets (relative to payload start `0x40` / absolute block offset):
+/// - `payload + 0x00` (block `0x40`, 4B LE): total metadata size in bytes
+/// - `payload + 0x04` (block `0x44`, 4B LE): version / flags (`3`)
+/// - `payload + 0x9C` (block `0xDC`, 4B LE): `volume_groups_descriptor_offset` (relative to block start)
+/// - `payload + 0xA0` (block `0xE0`, 4B LE): `xml_plist_offset` (relative to block start)
+/// - `payload + 0xA4` (block `0xE4`, 4B LE): `xml_plist_size`
+///
+/// Volume Group Descriptor at `volume_groups_descriptor_offset` (`libfvde` §5.2.2):
+/// - `vgd + 0x00` (8B LE): encryption state (`0` = unencrypted, `1` = encrypted, `2` = decrypting)
+/// - `vgd + 0x08` (8B LE): encrypted metadata size in PV allocation blocks
+/// - `vgd + 0x20` (8B LE `cs_disk_addr`): primary encrypted metadata `(pv_index: 16b, block_number: 48b)`
+/// - `vgd + 0x28` (8B LE `cs_disk_addr`): secondary encrypted metadata `(pv_index: 16b, block_number: 48b)`
+fn parse_disk_label_0011(label_region: &[u8]) -> ParsedDiskLabel0011 {
+    let payload = label_region.get(0x40..).unwrap_or_default();
+    let vgd_off = le32(payload, 0x9C).unwrap_or(0) as usize;
+    let xml_off = le32(payload, 0xA0).unwrap_or(0) as usize;
+    let xml_size = le32(payload, 0xA4).unwrap_or(0) as usize;
+
+    let mut encryption_state = 0u64;
+    let mut encrypted_metadata_blocks = 0u64;
+    let mut primary_enc_meta = None;
+    let mut secondary_enc_meta = None;
+
+    if vgd_off >= 0x40 {
+        if let Some(vgd) = label_region.get(vgd_off..vgd_off.saturating_add(48)) {
+            encryption_state = le64(vgd, 0x00).unwrap_or(0);
+            encrypted_metadata_blocks = le64(vgd, 0x08).unwrap_or(0);
+            if let Some(raw_pri) = le64(vgd, 0x20) {
+                let (pv_idx, blk) = decode_cs_disk_addr(raw_pri);
+                if blk > 0 {
+                    primary_enc_meta = Some((pv_idx, blk));
+                }
+            }
+            if let Some(raw_sec) = le64(vgd, 0x28) {
+                let (pv_idx, blk) = decode_cs_disk_addr(raw_sec);
+                if blk > 0 {
+                    secondary_enc_meta = Some((pv_idx, blk));
                 }
             }
         }
     }
-    extract_xml_plist(blk.get(0x40..).unwrap_or_default())
+
+    let plist = if xml_off >= 0x40 && xml_size > 0 {
+        label_region
+            .get(xml_off..xml_off.saturating_add(xml_size))
+            .and_then(|xml| {
+                plist::Value::from_reader_xml(std::io::Cursor::new(xml))
+                    .ok()
+                    .and_then(plist::Value::into_dictionary)
+            })
+            .or_else(|| extract_xml_plist(label_region.get(0x40..).unwrap_or_default()))
+            .unwrap_or_default()
+    } else {
+        extract_xml_plist(label_region.get(0x40..).unwrap_or_default()).unwrap_or_default()
+    };
+
+    ParsedDiskLabel0011 {
+        plist,
+        encryption_state,
+        encrypted_metadata_blocks,
+        primary_enc_meta,
+        secondary_enc_meta,
+    }
 }
 
 fn parse_pv_uuid_order(dict: &plist::Dictionary) -> Vec<String> {
@@ -1526,10 +1785,11 @@ fn parse_lvs_from_disk_label(dict: &plist::Dictionary) -> Vec<ParsedLvInfo> {
     if let Some(arr) = val.as_array() {
         for (i, item) in arr.iter().enumerate() {
             if let Some(d) = item.as_dictionary() {
-                out.push(lv_info_from_dict(d, i as u32));
+                out.push(lv_info_from_dict(d, i as u64));
             } else if let Some(uuid) = item.as_string() {
                 out.push(ParsedLvInfo {
-                    lv_index: i as u32,
+                    lv_object_id: i as u64,
+                    extent_block_object_id: 0,
                     lv_uuid: uuid.to_ascii_lowercase(),
                     lv_name: String::new(),
                     lv_family_uuid: String::new(),
@@ -1541,7 +1801,7 @@ fn parse_lvs_from_disk_label(dict: &plist::Dictionary) -> Vec<ParsedLvInfo> {
     } else if let Some(d) = val.as_dictionary() {
         for (i, (k, item)) in d.iter().enumerate() {
             if let Some(sub) = item.as_dictionary() {
-                let mut info = lv_info_from_dict(sub, i as u32);
+                let mut info = lv_info_from_dict(sub, i as u64);
                 if info.lv_uuid.is_empty() {
                     info.lv_uuid = k.to_ascii_lowercase();
                 }
@@ -1552,7 +1812,7 @@ fn parse_lvs_from_disk_label(dict: &plist::Dictionary) -> Vec<ParsedLvInfo> {
     out
 }
 
-fn lv_info_from_dict(d: &plist::Dictionary, default_idx: u32) -> ParsedLvInfo {
+fn lv_info_from_dict(d: &plist::Dictionary, default_obj_id: u64) -> ParsedLvInfo {
     let lv_uuid = plist_str(
         d,
         &["com.apple.corestorage.lv.uuid", "LogicalVolumeUUID", "UUID"],
@@ -1582,14 +1842,14 @@ fn lv_info_from_dict(d: &plist::Dictionary, default_idx: u32) -> ParsedLvInfo {
         .or_else(|| d.get("Encrypted"))
         .and_then(plist::Value::as_boolean)
         .unwrap_or(false);
-    let lv_index = d
+    let lv_object_id = d
         .get("com.apple.corestorage.lv.index")
         .or_else(|| d.get("LVIndex"))
         .and_then(plist_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(default_idx);
+        .unwrap_or(default_obj_id);
     ParsedLvInfo {
-        lv_index,
+        lv_object_id,
+        extent_block_object_id: 0,
         lv_uuid,
         lv_name,
         lv_family_uuid,
@@ -1598,7 +1858,168 @@ fn lv_info_from_dict(d: &plist::Dictionary, default_idx: u32) -> ParsedLvInfo {
     }
 }
 
-fn parse_0305_extents(payload: &[u8]) -> Vec<RawExtentEntry> {
+/// Parses metadata block type `0x0019` (LVF encryption context, `libfvde` §6.x),
+/// optionally concatenating `0x0024` continuation block payloads for the same `object_id`.
+///
+/// Binary layout after 64-byte header (`payload = block[0x40..]`):
+/// - If `"LVFwiped"` appears in the block, returns `Ok(None)` (system volume wiped context).
+/// - `payload + 0x00` (8B LE): unknown / reserved
+/// - `payload + 0x08..`: optional `(xml_offset, xml_size)` or XML plist payload (possibly
+///   continuing into `0x0024` blocks).
+enum Lvf0019Outcome {
+    Wiped,
+    Context(plist::Dictionary),
+    Empty,
+}
+
+fn parse_0019_lvf_crypto(plain: &[u8], continuations: &[&[u8]]) -> Lvf0019Outcome {
+    if plain.windows(8).any(|w| w == b"LVFwiped") {
+        return Lvf0019Outcome::Wiped;
+    }
+    let Some(payload) = plain.get(0x40..) else {
+        return Lvf0019Outcome::Empty;
+    };
+    if payload.len() < 8 {
+        return Lvf0019Outcome::Empty;
+    }
+    // Check explicit (xml_offset, xml_size) at payload + 0x08 / + 0x0C if present and valid.
+    if continuations.is_empty() {
+        if let (Some(off), Some(sz)) = (le32(payload, 0x08), le32(payload, 0x0C)) {
+            let off = off as usize;
+            let sz = sz as usize;
+            if off >= 0x10 && sz > 0 {
+                if let Some(slice) = payload.get(off..off.saturating_add(sz)) {
+                    if let Ok(val) = plist::Value::from_reader_xml(std::io::Cursor::new(slice)) {
+                        if let Some(d) = val.into_dictionary() {
+                            return Lvf0019Outcome::Context(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let body = payload.get(0x08..).unwrap_or_default();
+    if continuations.is_empty() {
+        if let Some(d) = extract_xml_plist(body) {
+            return Lvf0019Outcome::Context(d);
+        }
+        return Lvf0019Outcome::Empty;
+    }
+    let mut combined = Vec::with_capacity(
+        body.len()
+            .saturating_add(continuations.iter().map(|c| c.len()).sum()),
+    );
+    combined.extend_from_slice(body);
+    for cont in continuations {
+        if let Some(cp) = cont.get(0x40..) {
+            combined.extend_from_slice(cp);
+        }
+    }
+    match extract_xml_plist(&combined) {
+        Some(d) => Lvf0019Outcome::Context(d),
+        None => Lvf0019Outcome::Empty,
+    }
+}
+
+/// Parses metadata block type `0x001a` (Logical Volume descriptor, `libfvde` §6.x /
+/// `libfvde_encrypted_metadata_read_type_0x001a`).
+///
+/// Binary layout after 64-byte header (`payload = block[0x40..]`):
+/// - `payload + 0x00` (8B LE): `lv_object_id` (object identifier of the logical volume)
+/// - `payload + 0x08` (8B LE): `extent_block_object_id` (object identifier of the `0x0305` / `0x0505` block)
+/// - `payload + 0x10` (16B): `lv_uuid` (raw RFC 4122 big-endian UUID)
+/// - `payload + 0x20` (16B): `lv_family_uuid` (raw RFC 4122 big-endian UUID)
+/// - `payload + 0x30` (8B LE): `lv_size` (logical volume size in bytes)
+/// - `payload + 0x38` (4B LE): `flags` (`bit 0` = encrypted)
+/// - `payload + 0x3C` (4B LE): `xml_plist_size` (optional embedded XML plist at `payload + 0x40..`)
+fn parse_001a_lv_desc(hdr_obj_id: u64, payload: &[u8]) -> Option<ParsedLvInfo> {
+    if payload.len() < 0x38 {
+        return None;
+    }
+    let lv_object_id = le64(payload, 0x00)
+        .filter(|&id| id != 0)
+        .unwrap_or(hdr_obj_id);
+    let extent_block_object_id = le64(payload, 0x08).unwrap_or(0);
+    let lv_uuid_raw = array::<16>(payload, 0x10)?;
+    let lv_family_uuid_raw = array::<16>(payload, 0x20)?;
+    let lv_size = le64(payload, 0x30)?;
+    let flags = le32(payload, 0x38).unwrap_or(0);
+    let xml_size = le32(payload, 0x3C).unwrap_or(0) as usize;
+
+    let mut lv_uuid = if lv_uuid_raw != [0u8; 16] {
+        uuid_text(&lv_uuid_raw)
+    } else {
+        String::new()
+    };
+    let mut lv_family_uuid = if lv_family_uuid_raw != [0u8; 16] {
+        uuid_text(&lv_family_uuid_raw)
+    } else {
+        String::new()
+    };
+    let mut lv_name = String::new();
+    let mut final_size = lv_size;
+    let mut encrypted = (flags & 1) != 0;
+
+    // Optional embedded XML plist tail (at payload + 0x40..) for friendly name / extra attributes.
+    let tail_dict = if xml_size > 0 {
+        payload
+            .get(0x40..0x40usize.saturating_add(xml_size))
+            .and_then(|xml| {
+                plist::Value::from_reader_xml(std::io::Cursor::new(xml))
+                    .ok()
+                    .and_then(plist::Value::into_dictionary)
+            })
+            .or_else(|| extract_xml_plist(payload.get(0x40..).unwrap_or_default()))
+    } else {
+        extract_xml_plist(payload.get(0x40..).unwrap_or_default())
+    };
+    if let Some(d) = tail_dict {
+        let extra = lv_info_from_dict(&d, lv_object_id);
+        if lv_uuid.is_empty() && !extra.lv_uuid.is_empty() {
+            lv_uuid = extra.lv_uuid;
+        }
+        if lv_family_uuid.is_empty() && !extra.lv_family_uuid.is_empty() {
+            lv_family_uuid = extra.lv_family_uuid;
+        }
+        if !extra.lv_name.is_empty() {
+            lv_name = extra.lv_name;
+        }
+        if final_size == 0 && extra.lv_size > 0 {
+            final_size = extra.lv_size;
+        }
+        encrypted |= extra.encrypted;
+    }
+
+    if lv_uuid.is_empty() && final_size == 0 && extent_block_object_id == 0 {
+        return None;
+    }
+
+    Some(ParsedLvInfo {
+        lv_object_id,
+        extent_block_object_id,
+        lv_uuid,
+        lv_name,
+        lv_family_uuid,
+        lv_size: final_size,
+        encrypted,
+    })
+}
+
+/// Parses metadata block type `0x0305` (Logical Volume extent map, `libfvde` §6.x).
+///
+/// Binary layout after 64-byte header (`payload = block[0x40..]`):
+/// - `payload + 0x00` (4B LE): `entry_count`
+/// - `payload + 0x04` (4B LE): reserved / unknown (`0`)
+/// - `payload + 0x08`: array of **40-byte entries**:
+///   - `+0x00` (8B LE): unknown / empty
+///   - `+0x08` (8B LE): `logical_block`
+///   - `+0x10` (4B LE): `block_count`
+///   - `+0x14` (4B LE): flags (`0`, `0x00400000`, ...)
+///   - `+0x18` (4B LE): unknown
+///   - `+0x1C` (4B LE): unknown
+///   - `+0x20` (8B LE `cs_disk_addr`): low 48b = `physical_block`, high 16b = `pv_index`
+fn parse_0305_extents(block_object_id: u64, payload: &[u8]) -> Vec<Extent0305Entry> {
+    const ENTRY_SIZE: usize = 40;
     let Some(count) = le32(payload, 0x00) else {
         return Vec::new();
     };
@@ -1606,109 +2027,145 @@ fn parse_0305_extents(payload: &[u8]) -> Vec<RawExtentEntry> {
     let mut out = Vec::with_capacity(count.min(256));
     let mut off = 0x08usize;
     for _ in 0..count {
-        let Some(entry) = payload.get(off..off.saturating_add(32)) else {
+        let Some(entry) = payload.get(off..off.saturating_add(ENTRY_SIZE)) else {
+            break;
+        };
+        let (Some(logical_block), Some(block_count), Some(raw_disk_addr)) =
+            (le64(entry, 0x08), le32(entry, 0x10), le64(entry, 0x20))
+        else {
+            break;
+        };
+        let (pv_index, physical_block) = decode_cs_disk_addr(raw_disk_addr);
+        if block_count > 0 {
+            out.push(Extent0305Entry {
+                block_object_id,
+                logical_block,
+                block_count: u64::from(block_count),
+                pv_index,
+                physical_block,
+            });
+        }
+        off += ENTRY_SIZE;
+    }
+    out
+}
+
+/// Parses metadata block type `0x0405` (Physical Volume data & metadata area descriptors,
+/// `libfvde` §6.x).
+///
+/// Binary layout after 64-byte header (`payload = block[0x40..]`):
+/// - `payload + 0x00` (4B LE): `entry_count`
+/// - `payload + 0x04` (4B LE): reserved / unknown (`0`)
+/// - `payload + 0x08`: array of **48-byte Data Area Descriptors**:
+///   - `+0x00` (8B LE `cs_disk_addr`): low 48b = `physical_block`, high 16b = `pv_index`
+///   - `+0x08` (8B LE): `block_count`
+///   - `+0x10` (8B LE): `area_object_id` (LV object id or predefined data area id)
+///   - `+0x18` (8B LE): `copy_number` (`0` = primary)
+///   - `+0x20` (8B LE): unknown / empty
+///   - `+0x28` (8B LE): `logical_block` (`0xFFFF_FFFF_FFFF_FFFE` / `-2` for non-LV areas)
+fn parse_0405_pv_areas(payload: &[u8]) -> Vec<DataArea0405Entry> {
+    const ENTRY_SIZE: usize = 48;
+    let Some(count) = le32(payload, 0x00) else {
+        return Vec::new();
+    };
+    let count = (count as usize).min(CS_MAX_AREAS);
+    let mut out = Vec::with_capacity(count.min(256));
+    let mut off = 0x08usize;
+    for _ in 0..count {
+        let Some(entry) = payload.get(off..off.saturating_add(ENTRY_SIZE)) else {
             break;
         };
         let (
-            Some(logical_block),
+            Some(raw_disk_addr),
             Some(block_count),
-            Some(pv_index),
-            Some(area_index),
-            Some(lv_index),
-            Some(physical_block),
+            Some(area_object_id),
+            Some(copy_number),
+            Some(logical_block),
         ) = (
             le64(entry, 0x00),
             le64(entry, 0x08),
-            le16(entry, 0x10),
-            le16(entry, 0x12),
-            le32(entry, 0x14),
+            le64(entry, 0x10),
             le64(entry, 0x18),
+            le64(entry, 0x28),
         )
         else {
             break;
         };
+        let (pv_index, physical_block) = decode_cs_disk_addr(raw_disk_addr);
         if block_count > 0 {
-            out.push(RawExtentEntry {
-                logical_block,
-                block_count,
+            out.push(DataArea0405Entry {
                 pv_index,
-                area_index,
-                lv_index,
                 physical_block,
+                block_count,
+                area_object_id,
+                copy_number,
+                logical_block,
             });
         }
-        off += 32;
+        off += ENTRY_SIZE;
     }
     out
 }
 
-fn parse_0405_pv_areas(payload: &[u8]) -> BTreeMap<(u16, u16), u64> {
-    let mut out = BTreeMap::new();
+/// Parses metadata block type `0x0505` (Logical-to-physical sequential extent map for
+/// encrypted system volumes, `libfvde` §6.x).
+///
+/// Binary layout after 64-byte header (`payload = block[0x40..]`):
+/// - `payload + 0x00` (4B LE): `entry_count`
+/// - `payload + 0x04` (4B LE): reserved / unknown (`0`)
+/// - `payload + 0x08`: array of **16-byte entries**:
+///   - `+0x00` (8B LE): `block_count` (size as number of blocks)
+///   - `+0x08` (8B LE `cs_disk_addr`): low 48b = `physical_block`, high 16b = `pv_index`
+fn parse_0505_extent_map(payload: &[u8], next_logical_block: &mut u64) -> Vec<Extent0505Entry> {
+    const ENTRY_SIZE: usize = 16;
     let Some(count) = le32(payload, 0x00) else {
-        return out;
+        return Vec::new();
     };
-    let count = (count as usize).min(CS_MAX_AREAS);
+    let count = (count as usize).min(CS_MAX_EXTENTS);
+    let mut out = Vec::with_capacity(count.min(256));
     let mut off = 0x08usize;
     for _ in 0..count {
-        let Some(entry) = payload.get(off..off.saturating_add(24)) else {
+        let Some(entry) = payload.get(off..off.saturating_add(ENTRY_SIZE)) else {
             break;
         };
-        let (Some(pv_index), Some(area_type), Some(area_index), Some(start_block)) = (
-            le16(entry, 0x00),
-            le16(entry, 0x02),
-            le32(entry, 0x04),
-            le64(entry, 0x08),
-        ) else {
-            break;
-        };
-        if area_type == 0 {
-            if let Ok(ai) = u16::try_from(area_index) {
-                out.insert((pv_index, ai), start_block);
-            }
-        }
-        off += 24;
-    }
-    out
-}
-
-fn parse_0505_base_table(payload: &[u8]) -> BTreeMap<(u16, u16), u64> {
-    let mut out = BTreeMap::new();
-    let Some(count) = le32(payload, 0x00) else {
-        return out;
-    };
-    let count = (count as usize).min(CS_MAX_AREAS);
-    let mut off = 0x08usize;
-    for _ in 0..count {
-        let Some(entry) = payload.get(off..off.saturating_add(16)) else {
-            break;
-        };
-        let (Some(pv_index), Some(area_index), Some(base_block)) =
-            (le16(entry, 0x00), le16(entry, 0x02), le64(entry, 0x08))
+        let (Some(block_count), Some(raw_disk_addr)) = (le64(entry, 0x00), le64(entry, 0x08))
         else {
             break;
         };
-        out.insert((pv_index, area_index), base_block);
-        off += 16;
+        let (pv_index, physical_block) = decode_cs_disk_addr(raw_disk_addr);
+        if block_count > 0 {
+            let lb = *next_logical_block;
+            let Some(next) = lb.checked_add(block_count) else {
+                break;
+            };
+            *next_logical_block = next;
+            out.push(Extent0505Entry {
+                logical_block: lb,
+                block_count,
+                pv_index,
+                physical_block,
+            });
+        }
+        off += ENTRY_SIZE;
     }
     out
 }
 
 type DecodedMetaBlock = (CsMetaBlockHeader, Vec<u8>);
-type MetaBlockMap = BTreeMap<(u16, u64), DecodedMetaBlock>;
+/// Keyed by `(block_type, object_id, block_number)` so multi-block objects keep all
+/// blocks while newer transactions replace older versions of the same block.
+type MetaBlockMap = BTreeMap<(u16, u64, u64), DecodedMetaBlock>;
 type PvGroupMap = BTreeMap<String, Vec<(CoreStoragePv, Arc<dyn BlockDevice>)>>;
 
-/// Scans all metadata regions on a Core Storage PV and returns the freshest decoded
-/// `(block_type, object_id) -> (header, full_plaintext_block)` map.
-fn scan_pv_metadata_blocks(
+/// Finds the freshest `0x0011` Disk Label across the 4 metadata copies on a Core Storage PV,
+/// returning `(header, full_label_region_bytes, byte_offset_on_pv)`.
+fn find_freshest_disk_label(
     dev: &dyn BlockDevice,
     pv: &CoreStoragePv,
-) -> (Option<DecodedMetaBlock>, MetaBlockMap) {
-    let lvg_uuid = parse_uuid_bytes(&pv.lvg_uuid).unwrap_or([0u8; 16]);
-    let pv_uuid = parse_uuid_bytes(&pv.pv_uuid).unwrap_or([0u8; 16]);
+) -> Option<(CsMetaBlockHeader, Vec<u8>, u64)> {
     let bs = u64::from(pv.block_size);
     let meta_size = (pv.metadata_size as usize).clamp(pv.block_size as usize, CS_MAX_METADATA_SCAN);
-
-    let mut best_label: Option<(CsMetaBlockHeader, Vec<u8>, u64)> = None;
+    let mut best: Option<(CsMetaBlockHeader, Vec<u8>, u64)> = None;
     let mut seen_offsets = BTreeSet::new();
 
     for &blk_no in &pv.metadata_blocks {
@@ -1727,82 +2184,90 @@ fn scan_pv_metadata_blocks(
         let Ok(raw) = read_vec(dev, byte_off, probe_len) else {
             continue;
         };
-        if let Some((hdr, plain)) =
-            decode_metadata_block(&raw, &pv.encryption_key_data, &lvg_uuid, &pv_uuid)
-        {
-            if hdr.block_type == CS_BLOCK_DISK_LABEL
-                && best_label
-                    .as_ref()
-                    .is_none_or(|(b, _, _)| hdr.transaction_id > b.transaction_id)
-            {
-                best_label = Some((hdr, plain, byte_off));
-            }
-        }
-    }
-
-    let mut blocks: BTreeMap<(u16, u64), (CsMetaBlockHeader, Vec<u8>)> = BTreeMap::new();
-    let Some((label_hdr, label_plain, label_off)) = best_label else {
-        return (None, blocks);
-    };
-
-    // Determine metadata scan ranges: primary region starting at label_off, plus any
-    // explicit encrypted metadata offset referenced in the 0x0011 plist.
-    let step = label_hdr
-        .block_size
-        .clamp(pv.block_size as usize, CS_MAX_META_BLOCK_SIZE);
-    let mut scan_regions: Vec<(u64, usize)> = vec![(label_off, meta_size)];
-    if let Some(dict) = parse_disk_label_plist(&label_plain) {
-        let enc_blk = dict
-            .get("com.apple.corestorage.lvg.encryptedMetadataBlock")
-            .or_else(|| dict.get("EncryptedMetadataBlock"))
-            .and_then(plist_u64);
-        let enc_sz = dict
-            .get("com.apple.corestorage.lvg.encryptedMetadataSize")
-            .or_else(|| dict.get("EncryptedMetadataSize"))
-            .and_then(plist_u64)
-            .map_or(meta_size, |s| (s as usize).min(CS_MAX_METADATA_SCAN));
-        if let Some(b) = enc_blk {
-            if let Some(off) = b.checked_mul(bs) {
-                if off != label_off && off < dev.len() {
-                    scan_regions.push((off, enc_sz));
-                }
-            }
-        }
-    }
-
-    for (region_start, region_len) in scan_regions {
-        let avail = dev.len().saturating_sub(region_start) as usize;
-        let len = region_len.min(avail).min(CS_MAX_METADATA_SCAN);
-        let Ok(buf) = read_vec(dev, region_start, len) else {
+        let Some(hdr) = parse_meta_block_header(&raw) else {
             continue;
         };
-        let mut pos = 0usize;
-        while pos + step <= buf.len() {
-            let Some(chunk) = buf.get(pos..pos + step) else {
-                break;
-            };
-            if let Some((hdr, plain)) =
-                decode_metadata_block(chunk, &pv.encryption_key_data, &lvg_uuid, &pv_uuid)
-            {
-                let key = (hdr.block_type, hdr.object_id);
-                let replace = blocks
-                    .get(&key)
-                    .is_none_or(|(prev, _)| hdr.transaction_id > prev.transaction_id);
-                if replace {
-                    blocks.insert(key, (hdr, plain));
-                }
-            }
-            pos += step;
+        if hdr.block_type != CS_BLOCK_DISK_LABEL {
+            continue;
         }
+        if best
+            .as_ref()
+            .is_some_and(|(b, _, _)| hdr.transaction_id <= b.transaction_id)
+        {
+            continue;
+        }
+        // Read full `metadata_size` bytes from `0x0011` payload offset 0 so that Volume
+        // Group Descriptor and XML plist offsets past the first 8 KiB block are available.
+        let declared_size = le32(&raw, 0x40)
+            .map(|s| s as usize)
+            .unwrap_or(hdr.block_size)
+            .clamp(hdr.block_size, meta_size.min(CS_MAX_METADATA_SCAN));
+        let full_len = declared_size.min((dev.len() - byte_off) as usize);
+        let full = if full_len > raw.len() {
+            read_vec(dev, byte_off, full_len).unwrap_or(raw)
+        } else {
+            raw.get(..full_len).unwrap_or(&raw).to_vec()
+        };
+        best = Some((hdr, full, byte_off));
     }
-
-    (Some((label_hdr, label_plain)), blocks)
+    best
 }
 
-/// Groups Core Storage physical volumes in `devs` by `volume_group_uuid`, decodes the
-/// encrypted metadata blocks (`0x0011`, `0x0019`, `0x001a`, `0x0305`, `0x0405`, `0x0505`),
-/// stitches multi-PV Fusion Drive segment maps, exposes unencrypted logical volumes as
-/// readable devices, and reports FileVault 2 encrypted volumes with [`AssembledCoreStorage::unlock`].
+/// Decrypts and scans a single Core Storage encrypted metadata region starting at
+/// `region_start` (byte offset on `dev`) for `region_len` bytes, using real per-block /
+/// per-sector AES-XTS-128 tweaks relative to the start of the encrypted metadata region.
+fn scan_encrypted_metadata_region(
+    dev: &dyn BlockDevice,
+    pv: &CoreStoragePv,
+    region_start: u64,
+    region_len: usize,
+    meta_block_step: usize,
+    out: &mut MetaBlockMap,
+) {
+    if region_start >= dev.len() || region_len == 0 || meta_block_step < 64 {
+        return;
+    }
+    let lvg_uuid = parse_uuid_bytes(&pv.lvg_uuid).unwrap_or([0u8; 16]);
+    let pv_uuid = parse_uuid_bytes(&pv.pv_uuid).unwrap_or([0u8; 16]);
+    let avail = dev.len().saturating_sub(region_start) as usize;
+    let len = region_len.min(avail).min(CS_MAX_METADATA_SCAN);
+    let Ok(buf) = read_vec(dev, region_start, len) else {
+        return;
+    };
+    let mut pos = 0usize;
+    let mut block_idx = 0u64;
+    while pos + meta_block_step <= buf.len() {
+        let Some(chunk) = buf.get(pos..pos + meta_block_step) else {
+            break;
+        };
+        if let Some((hdr, plain)) = decode_encrypted_metadata_block(
+            chunk,
+            pos as u64,
+            block_idx,
+            pv.block_size as usize,
+            &pv.encryption_key_data,
+            &lvg_uuid,
+            &pv_uuid,
+        ) {
+            let key = (hdr.block_type, hdr.object_id, hdr.block_number);
+            let replace = out
+                .get(&key)
+                .is_none_or(|(prev, _)| hdr.transaction_id > prev.transaction_id);
+            if replace {
+                out.insert(key, (hdr, plain));
+            }
+        }
+        pos += meta_block_step;
+        block_idx += 1;
+    }
+}
+
+/// Groups Core Storage physical volumes in `devs` by `volume_group_uuid`, parses the
+/// `0x0011` Disk Label & Volume Group Descriptor binary offsets, decrypts the AES-XTS-128
+/// encrypted metadata blocks (`0x0019`, `0x001a`, `0x0305`, `0x0405`, `0x0505`) with
+/// per-block tweaks, stitches multi-PV Fusion Drive segment maps, exposes unencrypted
+/// logical volumes as readable devices, and reports FileVault 2 encrypted volumes with
+/// [`AssembledCoreStorage::unlock`].
 pub fn assemble_corestorage(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledCoreStorage> {
     let mut groups: PvGroupMap = BTreeMap::new();
     for dev in devs {
@@ -1829,72 +2294,136 @@ pub fn assemble_corestorage(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledCoreS
             }
         }
 
-        // Scan metadata across all present PVs and keep the highest transaction_id blocks.
-        let mut best_label: Option<(CsMetaBlockHeader, Vec<u8>)> = None;
-        let mut merged_blocks: BTreeMap<(u16, u64), (CsMetaBlockHeader, Vec<u8>)> = BTreeMap::new();
-        let mut block_size = pvs.first().map_or(4096, |(p, _)| p.block_size);
-
-        for (pv, dev) in &pvs {
-            block_size = pv.block_size;
-            let (label, blocks) = scan_pv_metadata_blocks(&**dev, pv);
-            if let Some((lh, lp)) = label {
-                if best_label
-                    .as_ref()
-                    .is_none_or(|(prev, _)| lh.transaction_id > prev.transaction_id)
-                {
-                    best_label = Some((lh, lp));
-                }
-            }
-            for (k, (hdr, plain)) in blocks {
-                let replace = merged_blocks
-                    .get(&k)
-                    .is_none_or(|(prev, _)| hdr.transaction_id > prev.transaction_id);
-                if replace {
-                    merged_blocks.insert(k, (hdr, plain));
+        // Validate cross-PV `block_size` consistency (never silently overwrite with last PV).
+        let block_size = pvs
+            .iter()
+            .find(|(p, _)| p.checksum_ok)
+            .or_else(|| pvs.first())
+            .map_or(4096, |(p, _)| p.block_size);
+        let mut block_size_mismatch: Option<String> = None;
+        for (pv, _) in &pvs {
+            if pv.block_size != block_size {
+                let msg = format!(
+                    "PV {} block_size ({}) disagrees with LVG block_size ({block_size})",
+                    pv.pv_uuid, pv.block_size
+                );
+                group_warnings.push(msg.clone());
+                if block_size_mismatch.is_none() {
+                    block_size_mismatch = Some(msg);
                 }
             }
         }
 
-        let Some((_, label_plain)) = best_label else {
+        // Locate the freshest `0x0011` Disk Label across all present PVs.
+        let mut best_label: Option<(CsMetaBlockHeader, Vec<u8>, u64, usize)> = None;
+        for (i, (pv, dev)) in pvs.iter().enumerate() {
+            if let Some((lh, lp, loff)) = find_freshest_disk_label(&**dev, pv) {
+                if best_label
+                    .as_ref()
+                    .is_none_or(|(prev, _, _, _)| lh.transaction_id > prev.transaction_id)
+                {
+                    best_label = Some((lh, lp, loff, i));
+                }
+            }
+        }
+
+        let Some((label_hdr, label_region, _label_off, label_pv_pos)) = best_label else {
             continue;
         };
-        let label_dict = parse_disk_label_plist(&label_plain).unwrap_or_default();
+        let disk_label = parse_disk_label_0011(&label_region);
+        let label_dict = &disk_label.plist;
 
-        let lvg_name = plist_str(&label_dict, &["com.apple.corestorage.lvg.name", "Name"])
+        let lvg_name = plist_str(label_dict, &["com.apple.corestorage.lvg.name", "Name"])
             .unwrap_or_default()
             .to_string();
-        let effective_lvg_uuid =
-            plist_str(&label_dict, &["com.apple.corestorage.lvg.uuid", "UUID"])
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_else(|| lvg_uuid.clone());
+        let effective_lvg_uuid = plist_str(label_dict, &["com.apple.corestorage.lvg.uuid", "UUID"])
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| lvg_uuid.clone());
 
         // Map PV UUIDs to 0-based `pv_index`.
-        let mut pv_order = parse_pv_uuid_order(&label_dict);
+        let mut pv_order = parse_pv_uuid_order(label_dict);
         if pv_order.is_empty() {
             pv_order = pvs
                 .iter()
                 .map(|(p, _)| p.pv_uuid.to_ascii_lowercase())
                 .collect();
         }
-        let mut pv_by_uuid: BTreeMap<String, Arc<dyn BlockDevice>> = BTreeMap::new();
+        let mut pv_by_uuid: BTreeMap<String, (&CoreStoragePv, Arc<dyn BlockDevice>)> =
+            BTreeMap::new();
         for (pv, dev) in &pvs {
-            pv_by_uuid.insert(pv.pv_uuid.to_ascii_lowercase(), dev.clone());
+            pv_by_uuid.insert(pv.pv_uuid.to_ascii_lowercase(), (pv, dev.clone()));
         }
         let mut pv_slots: Vec<Option<Arc<dyn BlockDevice>>> = Vec::with_capacity(pv_order.len());
+        let mut pv_meta_slots: Vec<Option<&CoreStoragePv>> = Vec::with_capacity(pv_order.len());
         let mut missing_pvs = Vec::new();
         for u in &pv_order {
-            if let Some(d) = pv_by_uuid.get(u) {
+            if let Some((pv, d)) = pv_by_uuid.get(u) {
                 pv_slots.push(Some(d.clone()));
+                pv_meta_slots.push(Some(*pv));
             } else {
                 pv_slots.push(None);
+                pv_meta_slots.push(None);
                 missing_pvs.push(u.clone());
                 group_warnings.push(format!("physical volume {u} is missing from LVG"));
             }
         }
 
-        // Collect wrapped encryption keys from Disk Label (if inline) and 0x0019 blocks.
+        // Decrypt and scan encrypted metadata regions pointed to by the `0x0011` binary
+        // Volume Group Descriptor (primary & secondary copies, supporting multi-PV placement).
+        let meta_step = label_hdr
+            .block_size
+            .clamp(block_size as usize, CS_MAX_META_BLOCK_SIZE);
+        let mut merged_blocks: MetaBlockMap = BTreeMap::new();
+        let mut scanned_regions: BTreeSet<(usize, u64)> = BTreeSet::new();
+
+        for target in [disk_label.primary_enc_meta, disk_label.secondary_enc_meta]
+            .into_iter()
+            .flatten()
+        {
+            let (pv_idx, start_blk) = target;
+            let slot_idx = usize::from(pv_idx);
+            let target_pv_dev: Option<(&CoreStoragePv, &dyn BlockDevice)> = pv_meta_slots
+                .get(slot_idx)
+                .copied()
+                .flatten()
+                .zip(pv_slots.get(slot_idx).and_then(Option::as_deref))
+                .or_else(|| {
+                    if pv_idx == 0 {
+                        pvs.get(label_pv_pos).map(|(p, d)| (p, &**d))
+                    } else {
+                        None
+                    }
+                });
+            let Some((tpv, tdev)) = target_pv_dev else {
+                continue;
+            };
+            let tbs = u64::from(tpv.block_size);
+            let Some(region_start) = start_blk.checked_mul(tbs) else {
+                continue;
+            };
+            let region_len = if disk_label.encrypted_metadata_blocks > 0 {
+                disk_label
+                    .encrypted_metadata_blocks
+                    .saturating_mul(tbs)
+                    .min(CS_MAX_METADATA_SCAN as u64) as usize
+            } else {
+                (tpv.metadata_size as usize).clamp(meta_step, CS_MAX_METADATA_SCAN)
+            };
+            if scanned_regions.insert((slot_idx, region_start)) {
+                scan_encrypted_metadata_region(
+                    tdev,
+                    tpv,
+                    region_start,
+                    region_len,
+                    meta_step,
+                    &mut merged_blocks,
+                );
+            }
+        }
+
+        // Collect wrapped encryption keys from Disk Label (if inline) and `0x0019` (+ `0x0024`) blocks.
         let mut wrapped_keys = Vec::new();
-        extract_wrapped_keys_from_dict(&label_dict, &mut wrapped_keys);
+        extract_wrapped_keys_from_dict(label_dict, &mut wrapped_keys);
         if let Some(lvfs) = label_dict
             .get("com.apple.corestorage.lvg.logicalVolumeFamilies")
             .or_else(|| label_dict.get("LogicalVolumeFamilies"))
@@ -1915,66 +2444,79 @@ pub fn assemble_corestorage(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledCoreS
         }
 
         let mut lvf_wiped = false;
-        for ((btype, _), (_, plain)) in &merged_blocks {
-            if *btype == CS_BLOCK_LVF_CRYPTO {
-                let payload = plain.get(0x40..).unwrap_or_default();
-                if payload.windows(8).any(|w| w == b"LVFwiped") {
+        for ((btype, obj_id, _), (_, plain)) in &merged_blocks {
+            if *btype != CS_BLOCK_LVF_CRYPTO {
+                continue;
+            }
+            let continuations: Vec<&[u8]> = merged_blocks
+                .iter()
+                .filter(|((ct, coid, _), _)| *ct == CS_BLOCK_LVF_CONTINUATION && *coid == *obj_id)
+                .map(|(_, (_, cp))| cp.as_slice())
+                .collect();
+            match parse_0019_lvf_crypto(plain, &continuations) {
+                Lvf0019Outcome::Wiped => {
                     lvf_wiped = true;
                     group_warnings.push(
                         "FileVault 2 encryption context (0x0019) is wiped (\"LVFwiped\"): \
                          supply external EncryptedRoot.plist.wipekey to unlock"
                             .into(),
                     );
-                } else if let Some(d) = extract_xml_plist(payload) {
+                }
+                Lvf0019Outcome::Context(d) => {
                     extract_wrapped_keys_from_dict(&d, &mut wrapped_keys);
                 }
+                Lvf0019Outcome::Empty => {}
             }
         }
 
-        // Collect PV data area base offsets (0x0405 and 0x0505).
-        let mut pv_base_offsets: BTreeMap<(u16, u16), u64> = BTreeMap::new();
-        for ((btype, _), (_, plain)) in &merged_blocks {
+        // Parse real `0x0305` (40B extent entries), `0x0405` (48B PV data area descriptors),
+        // and `0x0505` (16B sequential extent entries).
+        let mut extents_0305: Vec<Extent0305Entry> = Vec::new();
+        let mut areas_0405: Vec<DataArea0405Entry> = Vec::new();
+        let mut extents_0505_by_obj: BTreeMap<u64, Vec<Extent0505Entry>> = BTreeMap::new();
+        let mut next_lb_0505: BTreeMap<u64, u64> = BTreeMap::new();
+
+        for ((btype, obj_id, _), (_, plain)) in &merged_blocks {
             let payload = plain.get(0x40..).unwrap_or_default();
-            if *btype == CS_BLOCK_PV_AREAS {
-                for (k, v) in parse_0405_pv_areas(payload) {
-                    pv_base_offsets.entry(k).or_insert(v);
+            match *btype {
+                CS_BLOCK_LV_EXTENTS => {
+                    extents_0305.extend(parse_0305_extents(*obj_id, payload));
                 }
-            }
-        }
-        // 0x0505 takes precedence over 0x0405 if both define the same (pv_index, area_index).
-        for ((btype, _), (_, plain)) in &merged_blocks {
-            let payload = plain.get(0x40..).unwrap_or_default();
-            if *btype == CS_BLOCK_EXTENT_BASE {
-                for (k, v) in parse_0505_base_table(payload) {
-                    pv_base_offsets.insert(k, v);
+                CS_BLOCK_PV_AREAS => {
+                    areas_0405.extend(parse_0405_pv_areas(payload));
                 }
+                CS_BLOCK_EXTENT_MAP => {
+                    let cursor = next_lb_0505.entry(*obj_id).or_insert(0);
+                    let entries = parse_0505_extent_map(payload, cursor);
+                    extents_0505_by_obj
+                        .entry(*obj_id)
+                        .or_default()
+                        .extend(entries);
+                }
+                _ => {}
             }
         }
 
-        // Collect all 0x0305 extent entries.
-        let mut raw_extents = Vec::new();
-        for ((btype, _), (_, plain)) in &merged_blocks {
-            if *btype == CS_BLOCK_LV_EXTENTS {
-                let payload = plain.get(0x40..).unwrap_or_default();
-                raw_extents.extend(parse_0305_extents(payload));
-            }
-        }
-
-        // Collect LV descriptors from Disk Label + 0x001a blocks.
-        let mut lvs = parse_lvs_from_disk_label(&label_dict);
-        for ((btype, obj_id), (_, plain)) in &merged_blocks {
+        // Collect LV descriptors from Disk Label + real binary `0x001a` blocks.
+        let mut lvs = parse_lvs_from_disk_label(label_dict);
+        for ((btype, obj_id, _), (_, plain)) in &merged_blocks {
             if *btype != CS_BLOCK_LV_DESC {
                 continue;
             }
             let payload = plain.get(0x40..).unwrap_or_default();
-            let Some(d) = extract_xml_plist(payload) else {
+            let Some(info) = parse_001a_lv_desc(*obj_id, payload) else {
                 continue;
             };
-            let info = lv_info_from_dict(&d, (*obj_id).min(u64::from(u32::MAX)) as u32);
             if let Some(existing) = lvs
                 .iter_mut()
                 .find(|lv| !info.lv_uuid.is_empty() && lv.lv_uuid == info.lv_uuid)
             {
+                if existing.lv_object_id == 0 || info.lv_object_id != 0 {
+                    existing.lv_object_id = info.lv_object_id;
+                }
+                if info.extent_block_object_id != 0 {
+                    existing.extent_block_object_id = info.extent_block_object_id;
+                }
                 if !info.lv_name.is_empty() {
                     existing.lv_name = info.lv_name;
                 }
@@ -1989,14 +2531,19 @@ pub fn assemble_corestorage(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledCoreS
                 lvs.push(info);
             }
         }
-        if lvs.is_empty() && !raw_extents.is_empty() {
+        let has_any_extents =
+            !extents_0305.is_empty() || !extents_0505_by_obj.is_empty() || !areas_0405.is_empty();
+        if lvs.is_empty() && has_any_extents {
             lvs.push(ParsedLvInfo {
-                lv_index: 0,
+                lv_object_id: 0,
+                extent_block_object_id: 0,
                 lv_uuid: effective_lvg_uuid.clone(),
                 lv_name: lvg_name.clone(),
                 lv_family_uuid: String::new(),
                 lv_size: 0,
-                encrypted: !wrapped_keys.is_empty() || lvf_wiped,
+                encrypted: disk_label.encryption_state == 1
+                    || !wrapped_keys.is_empty()
+                    || lvf_wiped,
             });
         }
 
@@ -2004,26 +2551,73 @@ pub fn assemble_corestorage(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledCoreS
         for lv in lvs {
             let mut segments = Vec::new();
             let mut max_end_blocks = 0u64;
-            for e in &raw_extents {
-                if multi_lv && e.lv_index != lv.lv_index {
+
+            // Priority 1: `0x0305` logical-to-physical extent map (matched by `extent_block_object_id`
+            // from `0x001a` against the `0x0305` block's `object_id` at header `0x18`).
+            for e in &extents_0305 {
+                let matches = if lv.extent_block_object_id != 0 {
+                    e.block_object_id == lv.extent_block_object_id
+                } else {
+                    !multi_lv || e.block_object_id == lv.lv_object_id
+                };
+                if !matches {
                     continue;
                 }
-                let base = pv_base_offsets
-                    .get(&(e.pv_index, e.area_index))
-                    .copied()
-                    .or_else(|| pv_base_offsets.get(&(e.pv_index, 0)).copied())
-                    .unwrap_or(0);
-                let Some(phys) = base.checked_add(e.physical_block) else {
-                    continue;
-                };
                 max_end_blocks = max_end_blocks.max(e.logical_block.saturating_add(e.block_count));
                 segments.push(CsSegment {
                     logical_block: e.logical_block,
                     block_count: e.block_count,
                     pv_index: e.pv_index,
-                    physical_block: phys,
+                    physical_block: e.physical_block,
                 });
             }
+
+            // Priority 2: `0x0505` sequential logical-to-physical extent map (system volumes).
+            if segments.is_empty() {
+                for (&obj_id, entries) in &extents_0505_by_obj {
+                    let matches = if lv.extent_block_object_id != 0 {
+                        obj_id == lv.extent_block_object_id || obj_id == lv.lv_object_id
+                    } else {
+                        !multi_lv || obj_id == lv.lv_object_id
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    for e in entries {
+                        max_end_blocks =
+                            max_end_blocks.max(e.logical_block.saturating_add(e.block_count));
+                        segments.push(CsSegment {
+                            logical_block: e.logical_block,
+                            block_count: e.block_count,
+                            pv_index: e.pv_index,
+                            physical_block: e.physical_block,
+                        });
+                    }
+                }
+            }
+
+            // Priority 3: `0x0405` LV data area descriptors (primary copy `copy_number == 0`,
+            // matching `area_object_id == lv.lv_object_id`, excluding sentinel logical blocks).
+            if segments.is_empty() {
+                const NON_LV_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFFE;
+                for a in &areas_0405 {
+                    if a.copy_number != 0
+                        || a.logical_block >= NON_LV_SENTINEL
+                        || (lv.lv_object_id != 0 && a.area_object_id != lv.lv_object_id)
+                    {
+                        continue;
+                    }
+                    max_end_blocks =
+                        max_end_blocks.max(a.logical_block.saturating_add(a.block_count));
+                    segments.push(CsSegment {
+                        logical_block: a.logical_block,
+                        block_count: a.block_count,
+                        pv_index: a.pv_index,
+                        physical_block: a.physical_block,
+                    });
+                }
+            }
+
             segments.sort_by_key(|s| s.logical_block);
 
             let bs = u64::from(block_size);
@@ -2033,24 +2627,33 @@ pub fn assemble_corestorage(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledCoreS
             } else {
                 inferred_size
             };
-            let encrypted = lv.encrypted || !wrapped_keys.is_empty() || lvf_wiped;
+            let encrypted = lv.encrypted
+                || disk_label.encryption_state == 1
+                || !wrapped_keys.is_empty()
+                || lvf_wiped;
 
-            let map = CoreStorageMap {
-                block_size: bs,
-                lv_size,
-                extents: segments
-                    .iter()
-                    .map(|s| CoreStorageExtent {
-                        logical_block: s.logical_block,
-                        block_count: s.block_count,
-                        pv_index: s.pv_index,
-                        physical_block: s.physical_block,
-                    })
-                    .collect(),
+            let raw_dev = if let Some(ref mismatch) = block_size_mismatch {
+                Err(format!(
+                    "Core Storage LVG rejected due to inconsistent PV block sizes: {mismatch}"
+                ))
+            } else {
+                let map = CoreStorageMap {
+                    block_size: bs,
+                    lv_size,
+                    extents: segments
+                        .iter()
+                        .map(|s| CoreStorageExtent {
+                            logical_block: s.logical_block,
+                            block_count: s.block_count,
+                            pv_index: s.pv_index,
+                            physical_block: s.physical_block,
+                        })
+                        .collect(),
+                };
+                open_corestorage_lv(&map, &pv_slots)
+                    .map(|d| Arc::new(d) as Arc<dyn BlockDevice>)
+                    .map_err(|e| e.to_string())
             };
-            let raw_dev = open_corestorage_lv(&map, &pv_slots)
-                .map(|d| Arc::new(d) as Arc<dyn BlockDevice>)
-                .map_err(|e| e.to_string());
 
             let (device, raw_lv_device) = if encrypted {
                 match raw_dev {
@@ -2156,85 +2759,183 @@ mod tests {
         h
     }
 
+    fn encode_cs_disk_addr(pv_index: u16, block_number: u64) -> u64 {
+        (u64::from(pv_index) << 48) | (block_number & 0x0000_FFFF_FFFF_FFFF)
+    }
+
+    /// Encryption mode for Core Storage encrypted metadata test fixtures.
+    #[derive(Clone, Copy)]
+    enum EncMetaTweakMode {
+        /// 512-byte sector-indexed XTS within the encrypted metadata region (`libfvde`).
+        Sector512,
+        /// 4096-byte allocation-block-indexed XTS (`fvault2.c`).
+        Block4096,
+        /// Per-metadata-block 8192-byte XTS with 128-bit LE block index as tweak.
+        MetaBlockIndex,
+    }
+
     fn build_meta_block(
         block_type: u16,
         tx_id: u64,
-        block_number: u64,
         object_id: u64,
+        block_number: u64,
         payload: &[u8],
-        encrypt_with: Option<(&[u8; 16], &[u8; 16])>,
+        encrypt_with: Option<(&[u8; 16], &[u8; 16], EncMetaTweakMode, u64)>,
     ) -> Vec<u8> {
         let mut blk = vec![0u8; CS_DEFAULT_META_BLOCK_SIZE];
         blk[0x04..0x08].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         blk[0x08..0x0A].copy_from_slice(&1u16.to_le_bytes());
         blk[0x0A..0x0C].copy_from_slice(&block_type.to_le_bytes());
         blk[0x10..0x18].copy_from_slice(&tx_id.to_le_bytes());
+        // Real `libfvde` §5.1 offset: `object_id` at 0x18, `block_number` at 0x20.
+        // Put a distinct sentinel at 0x28 to ensure 0x18 (and NOT 0x28) is parsed!
+        blk[0x18..0x20].copy_from_slice(&object_id.to_le_bytes());
         blk[0x20..0x28].copy_from_slice(&block_number.to_le_bytes());
-        blk[0x28..0x30].copy_from_slice(&object_id.to_le_bytes());
+        blk[0x28..0x30].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
         blk[0x30..0x34].copy_from_slice(&(CS_DEFAULT_META_BLOCK_SIZE as u32).to_le_bytes());
         blk[0x40..0x40 + payload.len()].copy_from_slice(payload);
         let crc = core_storage_crc32c(0xFFFF_FFFF, &blk[0x08..]);
         blk[0x00..0x04].copy_from_slice(&crc.to_le_bytes());
-        if let Some((k1, k2)) = encrypt_with {
+        if let Some((k1, k2, mode, block_idx)) = encrypt_with {
             let mut key = [0u8; 32];
             key[..16].copy_from_slice(k1);
             key[16..].copy_from_slice(k2);
             let xts = Xts::new(&key).unwrap();
-            xts.process(&mut blk, [0u8; 16], false);
+            let rel_byte_off = block_idx * CS_DEFAULT_META_BLOCK_SIZE as u64;
+            match mode {
+                EncMetaTweakMode::Sector512 => {
+                    xts.encrypt_units(&mut blk, rel_byte_off / 512, 512)
+                        .unwrap();
+                }
+                EncMetaTweakMode::Block4096 => {
+                    xts.encrypt_units(&mut blk, rel_byte_off / 4096, 4096)
+                        .unwrap();
+                }
+                EncMetaTweakMode::MetaBlockIndex => {
+                    xts.process(&mut blk, le_tweak(block_idx), false);
+                }
+            }
         }
         blk
     }
 
-    fn build_disk_label_block(tx_id: u64, xml: &[u8]) -> Vec<u8> {
-        let mut payload = vec![0u8; 0x80 + xml.len()];
-        let xml_off = 0xC0u32; // block offset = 0x40 + 0x80
-        payload[0x00..0x04].copy_from_slice(&(64 * KIB as u32).to_le_bytes());
+    /// Builds a real `libfvde` §5.2 & §5.2.2 `0x0011` Disk Label + Volume Group Descriptor.
+    fn build_disk_label_block(
+        tx_id: u64,
+        encryption_state: u64,
+        enc_meta_blocks: u64,
+        primary_enc_meta: (u16, u64),
+        secondary_enc_meta: Option<(u16, u64)>,
+        xml: &[u8],
+    ) -> Vec<u8> {
+        let vgd_block_off = 0x100usize; // inside block after 0x0011 binary header (0x40..0xEC)
+        let xml_block_off = 0x180usize; // right after the 48-byte VGD
+        let payload_len = (xml_block_off - 0x40) + xml.len();
+        let mut payload = vec![0u8; payload_len];
+        payload[0x00..0x04].copy_from_slice(&(CS_DEFAULT_META_BLOCK_SIZE as u32).to_le_bytes());
         payload[0x04..0x08].copy_from_slice(&3u32.to_le_bytes());
-        payload[0x60..0x64].copy_from_slice(&0x40u32.to_le_bytes()); // block offset 0xA0
-        payload[0x64..0x68].copy_from_slice(&xml_off.to_le_bytes()); // block offset 0xA4
-        payload[0x68..0x6C].copy_from_slice(&(xml.len() as u32).to_le_bytes()); // block offset 0xA8
-        payload[0x80..0x80 + xml.len()].copy_from_slice(xml);
-        build_meta_block(CS_BLOCK_DISK_LABEL, tx_id, 0, 1, &payload, None)
+        // Real `libfvde` §5.2 offsets (relative to payload start 0x40):
+        //   0x9C (block 0xDC) = volume_groups_descriptor_offset
+        //   0xA0 (block 0xE0) = xml_plist_offset
+        //   0xA4 (block 0xE4) = xml_plist_size
+        //   0xA8 (block 0xE8) = xml_plist_size copy
+        payload[0x9C..0xA0].copy_from_slice(&(vgd_block_off as u32).to_le_bytes());
+        payload[0xA0..0xA4].copy_from_slice(&(xml_block_off as u32).to_le_bytes());
+        payload[0xA4..0xA8].copy_from_slice(&(xml.len() as u32).to_le_bytes());
+        payload[0xA8..0xAC].copy_from_slice(&(xml.len() as u32).to_le_bytes());
+
+        // Real `libfvde` §5.2.2 Volume Group Descriptor at `vgd_block_off`:
+        let vgd = vgd_block_off - 0x40;
+        payload[vgd..vgd + 8].copy_from_slice(&encryption_state.to_le_bytes());
+        payload[vgd + 0x08..vgd + 0x10].copy_from_slice(&enc_meta_blocks.to_le_bytes());
+        payload[vgd + 0x20..vgd + 0x28].copy_from_slice(
+            &encode_cs_disk_addr(primary_enc_meta.0, primary_enc_meta.1).to_le_bytes(),
+        );
+        if let Some((sec_pv, sec_blk)) = secondary_enc_meta {
+            payload[vgd + 0x28..vgd + 0x30]
+                .copy_from_slice(&encode_cs_disk_addr(sec_pv, sec_blk).to_le_bytes());
+        }
+
+        let xml_rel = xml_block_off - 0x40;
+        payload[xml_rel..xml_rel + xml.len()].copy_from_slice(xml);
+        build_meta_block(CS_BLOCK_DISK_LABEL, tx_id, 1, 0, &payload, None)
     }
 
-    fn encode_0305(entries: &[(u64, u64, u16, u16, u32, u64)]) -> Vec<u8> {
-        let mut p = Vec::with_capacity(8 + entries.len() * 32);
+    /// Encodes a real `libfvde` `0x0019` LVF encryption context payload (8B header + XML).
+    fn encode_0019(xml: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 8 + xml.len()];
+        p[8..].copy_from_slice(xml);
+        p
+    }
+
+    /// Encodes a real `libfvde` `0x001a` binary Logical Volume descriptor payload.
+    fn encode_001a(
+        lv_object_id: u64,
+        extent_block_object_id: u64,
+        lv_uuid: [u8; 16],
+        lv_family_uuid: [u8; 16],
+        lv_size: u64,
+        encrypted: bool,
+        optional_name_xml: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let xml = optional_name_xml.unwrap_or(&[]);
+        let mut p = vec![0u8; 0x40 + xml.len()];
+        p[0x00..0x08].copy_from_slice(&lv_object_id.to_le_bytes());
+        p[0x08..0x10].copy_from_slice(&extent_block_object_id.to_le_bytes());
+        p[0x10..0x20].copy_from_slice(&lv_uuid);
+        p[0x20..0x30].copy_from_slice(&lv_family_uuid);
+        p[0x30..0x38].copy_from_slice(&lv_size.to_le_bytes());
+        p[0x38..0x3C].copy_from_slice(&(u32::from(encrypted)).to_le_bytes());
+        p[0x3C..0x40].copy_from_slice(&(xml.len() as u32).to_le_bytes());
+        p[0x40..0x40 + xml.len()].copy_from_slice(xml);
+        p
+    }
+
+    /// Encodes real `libfvde` `0x0305` 40-byte extent entries:
+    /// `(logical_block, block_count, pv_index, physical_block)`.
+    fn encode_0305(entries: &[(u64, u32, u16, u64)]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(8 + entries.len() * 40);
         p.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         p.extend_from_slice(&0u32.to_le_bytes());
-        for &(lb, cnt, pv, area, lvi, pb) in entries {
-            p.extend_from_slice(&lb.to_le_bytes());
-            p.extend_from_slice(&cnt.to_le_bytes());
-            p.extend_from_slice(&pv.to_le_bytes());
-            p.extend_from_slice(&area.to_le_bytes());
-            p.extend_from_slice(&lvi.to_le_bytes());
-            p.extend_from_slice(&pb.to_le_bytes());
+        for &(lb, cnt, pv_idx, pb) in entries {
+            p.extend_from_slice(&0u64.to_le_bytes()); // +0x00 unknown
+            p.extend_from_slice(&lb.to_le_bytes()); // +0x08 logical_block
+            p.extend_from_slice(&cnt.to_le_bytes()); // +0x10 block_count
+            p.extend_from_slice(&0u32.to_le_bytes()); // +0x14 flags
+            p.extend_from_slice(&0u64.to_le_bytes()); // +0x18..0x20 unknown
+            p.extend_from_slice(&encode_cs_disk_addr(pv_idx, pb).to_le_bytes());
+            // +0x20 cs_disk_addr
         }
         p
     }
 
-    fn encode_0405(areas: &[(u16, u16, u32, u64, u64)]) -> Vec<u8> {
-        let mut p = Vec::with_capacity(8 + areas.len() * 24);
+    /// Encodes real `libfvde` `0x0405` 48-byte data area descriptors:
+    /// `(pv_index, physical_block, block_count, area_object_id, copy_number, logical_block)`.
+    fn encode_0405(areas: &[(u16, u64, u64, u64, u64, u64)]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(8 + areas.len() * 48);
         p.extend_from_slice(&(areas.len() as u32).to_le_bytes());
         p.extend_from_slice(&0u32.to_le_bytes());
-        for &(pv, atype, aidx, start, count) in areas {
-            p.extend_from_slice(&pv.to_le_bytes());
-            p.extend_from_slice(&atype.to_le_bytes());
-            p.extend_from_slice(&aidx.to_le_bytes());
-            p.extend_from_slice(&start.to_le_bytes());
-            p.extend_from_slice(&count.to_le_bytes());
+        for &(pv_idx, pb, cnt, obj_id, copy_no, lb) in areas {
+            p.extend_from_slice(&encode_cs_disk_addr(pv_idx, pb).to_le_bytes()); // +0x00
+            p.extend_from_slice(&cnt.to_le_bytes()); // +0x08
+            p.extend_from_slice(&obj_id.to_le_bytes()); // +0x10
+            p.extend_from_slice(&copy_no.to_le_bytes()); // +0x18
+            p.extend_from_slice(&0u64.to_le_bytes()); // +0x20
+            p.extend_from_slice(&lb.to_le_bytes()); // +0x28
         }
         p
     }
 
-    fn encode_0505(bases: &[(u16, u16, u64)]) -> Vec<u8> {
-        let mut p = Vec::with_capacity(8 + bases.len() * 16);
-        p.extend_from_slice(&(bases.len() as u32).to_le_bytes());
+    /// Encodes real `libfvde` `0x0505` 16-byte sequential extent entries:
+    /// `(block_count, pv_index, physical_block)`.
+    fn encode_0505(entries: &[(u64, u16, u64)]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(8 + entries.len() * 16);
+        p.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         p.extend_from_slice(&0u32.to_le_bytes());
-        for &(pv, aidx, base) in bases {
-            p.extend_from_slice(&pv.to_le_bytes());
-            p.extend_from_slice(&aidx.to_le_bytes());
-            p.extend_from_slice(&0u32.to_le_bytes());
-            p.extend_from_slice(&base.to_le_bytes());
+        for &(cnt, pv_idx, pb) in entries {
+            p.extend_from_slice(&cnt.to_le_bytes()); // +0x00 block_count
+            p.extend_from_slice(&encode_cs_disk_addr(pv_idx, pb).to_le_bytes());
+            // +0x08 cs_disk_addr
         }
         p
     }
@@ -2319,15 +3020,55 @@ mod tests {
     }
 
     #[test]
+    fn corestorage_header_object_id_at_0x18_and_nonzero_xts_tweak() {
+        let key_data = [0x42; 16];
+        let lvg_uuid = [0x9A; 16];
+        let pv_uuid = [0x55; 16];
+
+        // Block at index 2 (relative byte offset = 16 KiB, 512B sector index = 32):
+        let blk = build_meta_block(
+            CS_BLOCK_LV_EXTENTS,
+            7,
+            0x1234_5678,
+            2,
+            &encode_0305(&[(0, 16, 0, 64)]),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::Sector512, 2)),
+        );
+        // Must NOT decode at block_idx 0 (proving non-zero per-block XTS tweak is enforced!).
+        assert!(
+            decode_encrypted_metadata_block(&blk, 0, 0, 4096, &key_data, &lvg_uuid, &pv_uuid)
+                .is_none()
+        );
+
+        // Decodes cleanly at its true offset (rel_byte_off = 16384, block_idx = 2) with
+        // object_id read from 0x18 (0x1234_5678, NOT the 0xDEAD_BEEF_CAFE_BABE at 0x28!).
+        let (hdr, _plain) = decode_encrypted_metadata_block(
+            &blk,
+            2 * CS_DEFAULT_META_BLOCK_SIZE as u64,
+            2,
+            4096,
+            &key_data,
+            &lvg_uuid,
+            &pv_uuid,
+        )
+        .unwrap();
+        assert_eq!(hdr.block_type, CS_BLOCK_LV_EXTENTS);
+        assert_eq!(hdr.transaction_id, 7);
+        assert_eq!(hdr.object_id, 0x1234_5678);
+        assert_eq!(hdr.block_number, 2);
+    }
+
+    #[test]
     fn corestorage_unencrypted_single_pv_roundtrip() {
         let pv_uuid = [0xA1; 16];
         let lvg_uuid = [0xB1; 16];
         let lv_uuid = [0xC1; 16];
         let key_data = [0xD1; 16];
         let bs = 4096usize;
-        let meta_start_blk = 2u64; // byte offset 8 KiB
+        let label_start_blk = 2u64; // byte offset 8 KiB
+        let enc_meta_start_blk = 16u64; // byte offset 64 KiB (referenced via real 0x0011 VGD!)
+        let enc_meta_blocks = 12u64; // 48 KiB (6 x 8 KiB metadata blocks)
         let meta_size = 64 * KIB as u32;
-        let data_base_blk = 32u64; // byte offset 128 KiB
         let lv_blocks = 48u64;
         let payload = pattern(lv_blocks as usize * bs, 901);
 
@@ -2339,13 +3080,13 @@ mod tests {
             img.len() as u64,
             bs as u32,
             meta_size,
-            [meta_start_blk, 0, 0, 0],
+            [label_start_blk, 0, 0, 0],
         );
         img[..512].copy_from_slice(&hdr);
         let tail = img.len() - 512;
         img[tail..].copy_from_slice(&hdr);
 
-        // Write Disk Label (0x0011) plist.
+        // Disk Label (0x0011) with real binary VGD pointing to `enc_meta_start_blk` on PV 0.
         let mut lvg_d = plist::Dictionary::new();
         lvg_d.insert(
             "com.apple.corestorage.lvg.name".into(),
@@ -2359,62 +3100,65 @@ mod tests {
             "PhysicalVolumes".into(),
             plist::Value::Array(vec![uuid_text(&pv_uuid).into()]),
         );
-        let label_blk = build_disk_label_block(5, &plist_to_xml(lvg_d));
+        let label_blk = build_disk_label_block(
+            5,
+            0,
+            enc_meta_blocks,
+            (0, enc_meta_start_blk),
+            None,
+            &plist_to_xml(lvg_d),
+        );
 
-        // Encrypted 0x001a LV descriptor (also verify pv_uuid tweak-key compatibility here!).
-        let mut lv_d = plist::Dictionary::new();
-        lv_d.insert(
-            "com.apple.corestorage.lv.uuid".into(),
-            uuid_text(&lv_uuid).into(),
-        );
-        lv_d.insert("com.apple.corestorage.lv.name".into(), "MacOSData".into());
-        lv_d.insert(
-            "com.apple.corestorage.lv.size".into(),
-            plist::Value::Integer((lv_blocks * bs as u64).into()),
-        );
-        lv_d.insert(
-            "com.apple.corestorage.lv.encrypted".into(),
-            plist::Value::Boolean(false),
-        );
+        // Real binary 0x001a LV descriptor linking to 0x0305 object_id = 0x3050.
+        let mut name_d = plist::Dictionary::new();
+        name_d.insert("com.apple.corestorage.lv.name".into(), "MacOSData".into());
         let blk_1a = build_meta_block(
             CS_BLOCK_LV_DESC,
             5,
-            1,
-            10,
-            &plist_to_xml(lv_d),
-            Some((&key_data, &pv_uuid)),
+            0x1A01,
+            0,
+            &encode_001a(
+                0x1A01,
+                0x3050,
+                lv_uuid,
+                [0u8; 16],
+                lv_blocks * bs as u64,
+                false,
+                Some(&plist_to_xml(name_d)),
+            ),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::Sector512, 0)),
         );
+        // Real 48-byte 0x0405 PV data area descriptor (block_idx = 1, non-zero XTS tweak!).
         let blk_0405 = build_meta_block(
             CS_BLOCK_PV_AREAS,
             5,
-            2,
-            11,
-            &encode_0405(&[(0, 0, 0, data_base_blk, 200)]),
-            Some((&key_data, &lvg_uuid)),
+            0x4050,
+            1,
+            &encode_0405(&[(0, 48, 200, 0x1A01, 0, 0xFFFF_FFFF_FFFF_FFFE)]),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::Sector512, 1)),
         );
+        // Real 40-byte 0x0305 extent map (block_idx = 2, non-zero XTS tweak!), object_id = 0x3050!
         let blk_0305 = build_meta_block(
             CS_BLOCK_LV_EXTENTS,
             5,
-            3,
-            12,
-            &encode_0305(&[(0, 20, 0, 0, 0, 0), (20, 28, 0, 0, 0, 40)]),
-            Some((&key_data, &lvg_uuid)),
+            0x3050,
+            2,
+            &encode_0305(&[(0, 20, 0, 48), (20, 28, 0, 88)]),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::Sector512, 2)),
         );
 
-        let m = meta_start_blk as usize * bs;
-        img[m..m + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&label_blk);
-        img[m + CS_DEFAULT_META_BLOCK_SIZE..m + 2 * CS_DEFAULT_META_BLOCK_SIZE]
-            .copy_from_slice(&blk_1a);
-        img[m + 2 * CS_DEFAULT_META_BLOCK_SIZE..m + 3 * CS_DEFAULT_META_BLOCK_SIZE]
+        let l = label_start_blk as usize * bs;
+        img[l..l + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&label_blk);
+        let em = enc_meta_start_blk as usize * bs;
+        img[em..em + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&blk_1a);
+        img[em + CS_DEFAULT_META_BLOCK_SIZE..em + 2 * CS_DEFAULT_META_BLOCK_SIZE]
             .copy_from_slice(&blk_0405);
-        img[m + 3 * CS_DEFAULT_META_BLOCK_SIZE..m + 4 * CS_DEFAULT_META_BLOCK_SIZE]
+        img[em + 2 * CS_DEFAULT_META_BLOCK_SIZE..em + 3 * CS_DEFAULT_META_BLOCK_SIZE]
             .copy_from_slice(&blk_0305);
 
-        // Place payload into physical blocks (relative to data_base_blk).
-        let p0 = data_base_blk as usize * bs;
-        img[p0..p0 + 20 * bs].copy_from_slice(&payload[..20 * bs]);
-        let p1 = (data_base_blk as usize + 40) * bs;
-        img[p1..p1 + 28 * bs].copy_from_slice(&payload[20 * bs..]);
+        // Place payload at PV-relative physical blocks 48..68 and 88..116.
+        img[48 * bs..68 * bs].copy_from_slice(&payload[..20 * bs]);
+        img[88 * bs..116 * bs].copy_from_slice(&payload[20 * bs..]);
 
         let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(img));
         let assembled = assemble_corestorage(&[dev]);
@@ -2423,20 +3167,23 @@ mod tests {
         assert!(!lv.encrypted);
         assert_eq!(lv.lvg_name, "Macintosh HD");
         assert_eq!(lv.lv_name, "MacOSData");
+        assert_eq!(lv.lv_uuid, uuid_text(&lv_uuid));
         assert_eq!(lv.segments.len(), 2);
         let readable = lv.device.as_ref().unwrap();
         assert_eq!(read_ragged(&**readable), payload);
     }
 
     #[test]
-    fn corestorage_unencrypted_fusion_drive_two_pvs() {
+    fn corestorage_unencrypted_fusion_drive_two_pvs_via_0505() {
         let ssd_uuid = [0x01; 16];
         let hdd_uuid = [0x02; 16];
         let lvg_uuid = [0x77; 16];
         let lv_uuid = [0x88; 16];
         let key_data = [0x99; 16];
         let bs = 4096usize;
-        let meta_blk = 2u64;
+        let label_blk_no = 2u64;
+        let enc_meta_blk_no = 12u64;
+        let enc_meta_blocks = 8u64;
         let meta_size = 64 * KIB as u32;
         let lv_blocks = 128u64; // 512 KiB
         let payload = pattern(lv_blocks as usize * bs, 902);
@@ -2450,7 +3197,7 @@ mod tests {
             ssd.len() as u64,
             bs as u32,
             meta_size,
-            [meta_blk, 0, 0, 0],
+            [label_blk_no, 0, 0, 0],
         );
         ssd[..512].copy_from_slice(&ssd_hdr);
         let hdd_hdr = build_pv_header(
@@ -2460,7 +3207,7 @@ mod tests {
             hdd.len() as u64,
             bs as u32,
             meta_size,
-            [meta_blk, 0, 0, 0],
+            [label_blk_no, 0, 0, 0],
         );
         hdd[..512].copy_from_slice(&hdd_hdr);
 
@@ -2480,69 +3227,68 @@ mod tests {
                 uuid_text(&hdd_uuid).into(),
             ]),
         );
-        let label_blk = build_disk_label_block(9, &plist_to_xml(lvg_d));
+        // Primary encrypted metadata lives on PV 0 (SSD), secondary on PV 1 (HDD).
+        let label_blk = build_disk_label_block(
+            9,
+            0,
+            enc_meta_blocks,
+            (0, enc_meta_blk_no),
+            Some((1, enc_meta_blk_no)),
+            &plist_to_xml(lvg_d),
+        );
 
-        let mut lv_d = plist::Dictionary::new();
-        lv_d.insert(
-            "com.apple.corestorage.lv.uuid".into(),
-            uuid_text(&lv_uuid).into(),
-        );
-        lv_d.insert("com.apple.corestorage.lv.name".into(), "FusionLV".into());
-        lv_d.insert(
-            "com.apple.corestorage.lv.size".into(),
-            plist::Value::Integer((lv_blocks * bs as u64).into()),
-        );
+        let mut name_d = plist::Dictionary::new();
+        name_d.insert("com.apple.corestorage.lv.name".into(), "FusionLV".into());
+        // Test 4096-byte allocation-block-indexed XTS (fvault2.c style) across blocks 0 & 1!
         let blk_1a = build_meta_block(
             CS_BLOCK_LV_DESC,
             9,
-            1,
-            10,
-            &plist_to_xml(lv_d),
-            Some((&key_data, &lvg_uuid)),
+            0x1A02,
+            0,
+            &encode_001a(
+                0x1A02,
+                0x5050,
+                lv_uuid,
+                [0u8; 16],
+                lv_blocks * bs as u64,
+                false,
+                Some(&plist_to_xml(name_d)),
+            ),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::Block4096, 0)),
         );
-        // Base offsets via 0x0505: PV 0 (SSD) base = 32, PV 1 (HDD) base = 64.
-        let blk_0505 = build_meta_block(
-            CS_BLOCK_EXTENT_BASE,
-            9,
-            2,
-            11,
-            &encode_0505(&[(0, 0, 32), (1, 0, 64)]),
-            Some((&key_data, &lvg_uuid)),
-        );
-        // Interleaved extents across SSD (pv 0) and HDD (pv 1).
-        let extents = [
-            (0u64, 32u64, 0u16, 0u16, 0u32, 0u64), // SSD: phys 32..64
-            (32, 48, 1, 0, 0, 10),                 // HDD: phys 74..122
-            (80, 16, 0, 0, 0, 50),                 // SSD: phys 82..98
-            (96, 32, 1, 0, 0, 100),                // HDD: phys 164..196
+        // Real 16-byte `0x0505` sequential extent entries spanning SSD (pv 0) and HDD (pv 1).
+        let extents_0505 = [
+            (32u64, 0u16, 32u64),  // lb 0..32   -> SSD phys 32..64
+            (48u64, 1u16, 74u64),  // lb 32..80  -> HDD phys 74..122
+            (16u64, 0u16, 82u64),  // lb 80..96  -> SSD phys 82..98
+            (32u64, 1u16, 164u64), // lb 96..128 -> HDD phys 164..196
         ];
-        let blk_0305 = build_meta_block(
-            CS_BLOCK_LV_EXTENTS,
+        let blk_0505 = build_meta_block(
+            CS_BLOCK_EXTENT_MAP,
             9,
-            3,
-            12,
-            &encode_0305(&extents),
-            Some((&key_data, &lvg_uuid)),
+            0x5050,
+            1,
+            &encode_0505(&extents_0505),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::Block4096, 1)),
         );
 
-        let m = meta_blk as usize * bs;
+        let l = label_blk_no as usize * bs;
+        let em = enc_meta_blk_no as usize * bs;
         for disk in [&mut ssd, &mut hdd] {
-            disk[m..m + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&label_blk);
-            disk[m + CS_DEFAULT_META_BLOCK_SIZE..m + 2 * CS_DEFAULT_META_BLOCK_SIZE]
-                .copy_from_slice(&blk_1a);
-            disk[m + 2 * CS_DEFAULT_META_BLOCK_SIZE..m + 3 * CS_DEFAULT_META_BLOCK_SIZE]
+            disk[l..l + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&label_blk);
+            disk[em..em + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&blk_1a);
+            disk[em + CS_DEFAULT_META_BLOCK_SIZE..em + 2 * CS_DEFAULT_META_BLOCK_SIZE]
                 .copy_from_slice(&blk_0505);
-            disk[m + 3 * CS_DEFAULT_META_BLOCK_SIZE..m + 4 * CS_DEFAULT_META_BLOCK_SIZE]
-                .copy_from_slice(&blk_0305);
         }
 
-        // Write extent data to SSD and HDD.
-        for &(lb, cnt, pv_idx, _, _, rel_pb) in &extents {
-            let base = if pv_idx == 0 { 32u64 } else { 64u64 };
+        // Write extent data to SSD and HDD at their PV-relative physical blocks.
+        let mut lb = 0u64;
+        for &(cnt, pv_idx, pb) in &extents_0505 {
             let src = &payload[lb as usize * bs..(lb + cnt) as usize * bs];
             let dst_disk = if pv_idx == 0 { &mut ssd } else { &mut hdd };
-            let o = (base + rel_pb) as usize * bs;
+            let o = pb as usize * bs;
             dst_disk[o..o + src.len()].copy_from_slice(src);
+            lb += cnt;
         }
 
         // Supply HDD before SSD to confirm PV-UUID ordering works regardless of input order!
@@ -2555,12 +3301,13 @@ mod tests {
         assert!(!lv.encrypted);
         assert!(lv.missing_pvs.is_empty());
         assert_eq!(lv.lvg_name, "Fusion Drive");
+        assert_eq!(lv.lv_name, "FusionLV");
         assert_eq!(lv.segments.len(), 4);
         assert_eq!(read_ragged(&**lv.device.as_ref().unwrap()), payload);
     }
 
     #[test]
-    fn corestorage_filevault2_passphrase_and_recovery_key_roundtrip() {
+    fn corestorage_filevault2_multi_user_kek_ident_and_recovery_key_roundtrip() {
         let ssd_uuid = [0x31; 16];
         let hdd_uuid = [0x32; 16];
         let lvg_uuid = [0x44; 16];
@@ -2568,7 +3315,9 @@ mod tests {
         let family_uuid = [0x66; 16];
         let key_data = [0xAA; 16];
         let bs = 4096usize;
-        let meta_blk = 2u64;
+        let label_blk_no = 2u64;
+        let enc_meta_blk_no = 12u64;
+        let enc_meta_blocks = 12u64;
         let meta_size = 64 * KIB as u32;
         let lv_blocks = 64u64; // 256 KiB
 
@@ -2577,11 +3326,15 @@ mod tests {
             0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED,
             0xFE, 0x0F,
         ];
-        let kek_user: [u8; 16] = [0x5A; 16];
+        // Three distinct KEKs: User 1, User 2 (2nd WrappedVolumeKeys slot!), and PRK (3rd slot!).
+        let kek_user1: [u8; 16] = [0x5A; 16];
+        let kek_user2: [u8; 16] = [0x7C; 16];
         let kek_prk: [u8; 16] = [0xA5; 16];
-        let salt_user: [u8; 16] = [0x12; 16];
+        let salt_user1: [u8; 16] = [0x12; 16];
+        let salt_user2: [u8; 16] = [0x23; 16];
         let salt_prk: [u8; 16] = [0x34; 16];
-        let passphrase = "correct-horse-battery-staple";
+        let pw_user1 = "first-user-passphrase";
+        let pw_user2 = "second-user-correct-horse-battery-staple";
         let prk = "ABCD-1234-EFGH-5678-IJKL-9012";
 
         // Encrypt logical volume with AES-XTS-128 using logical 512-byte sector tweaks:
@@ -2603,7 +3356,7 @@ mod tests {
             ssd.len() as u64,
             bs as u32,
             meta_size,
-            [meta_blk, 0, 0, 0],
+            [label_blk_no, 0, 0, 0],
         );
         ssd[..512].copy_from_slice(&ssd_hdr);
         let hdd_hdr = build_pv_header(
@@ -2613,7 +3366,7 @@ mod tests {
             hdd.len() as u64,
             bs as u32,
             meta_size,
-            [meta_blk, 0, 0, 0],
+            [label_blk_no, 0, 0, 0],
         );
         hdd[..512].copy_from_slice(&hdd_hdr);
 
@@ -2633,54 +3386,91 @@ mod tests {
                 uuid_text(&hdd_uuid).into(),
             ]),
         );
-        let label_blk = build_disk_label_block(15, &plist_to_xml(lvg_d));
-
-        // Block 0x0019: LVF encryption context with BOTH passphrase and recovery key slots.
-        let mut slot_user = plist::Dictionary::new();
-        slot_user.insert(
-            "UserIdent".into(),
-            "11111111-1111-1111-1111-111111111111".into(),
-        );
-        slot_user.insert(
-            "PassphraseWrappedKEKStruct".into(),
-            plist::Value::Data(build_passphrase_wrapped_kek(
-                passphrase.as_bytes(),
-                &salt_user,
-                1000,
-                &kek_user,
-            )),
-        );
-        slot_user.insert(
-            "KEKWrappedVolumeKeyStruct".into(),
-            plist::Value::Data(build_kek_wrapped_vek(&kek_user, &vek)),
+        let label_blk = build_disk_label_block(
+            15,
+            1, // encryption_state = 1 (encrypted)
+            enc_meta_blocks,
+            (0, enc_meta_blk_no),
+            None,
+            &plist_to_xml(lvg_d),
         );
 
-        let mut slot_prk = plist::Dictionary::new();
-        slot_prk.insert(
-            "UserIdent".into(),
-            "EBC6C064-0000-11AA-AA11-00306543ECAC".into(),
-        );
-        slot_prk.insert("UserType".into(), "Recovery".into());
-        slot_prk.insert(
-            "PassphraseWrappedKEKStruct".into(),
-            plist::Value::Data(build_passphrase_wrapped_kek(
-                prk.as_bytes(),
-                &salt_prk,
-                1500,
-                &kek_prk,
-            )),
-        );
-        slot_prk.insert(
-            "KEKWrappedVolumeKeyStruct".into(),
-            plist::Value::Data(build_kek_wrapped_vek(&kek_prk, &vek)),
-        );
+        // Real macOS FileVault 2 split layout: `CryptoUsers` references `WrappedVolumeKeys`
+        // via `KeyEncryptingKeyIdent`! All three entries use DIFFERENT KEKs so the 2nd user
+        // and 3rd PRK slot MUST match their own `WrappedVolumeKeys` entry (not entry 0!).
+        let kek_id_1 = "AAAA0001-0000-1111-2222-000000000001";
+        let kek_id_2 = "AAAA0002-0000-1111-2222-000000000002";
+        let kek_id_prk = "AAAA0003-0000-1111-2222-000000000003";
+
+        let make_user = |uid: &str,
+                         kek_ident: &str,
+                         pw: &[u8],
+                         salt: &[u8; 16],
+                         iters: u32,
+                         kek: &[u8; 16],
+                         user_type: Option<&str>| {
+            let mut d = plist::Dictionary::new();
+            d.insert("UserIdent".into(), uid.into());
+            d.insert("KeyEncryptingKeyIdent".into(), kek_ident.into());
+            if let Some(ut) = user_type {
+                d.insert("UserType".into(), ut.into());
+            }
+            d.insert(
+                "PassphraseWrappedKEKStruct".into(),
+                plist::Value::Data(build_passphrase_wrapped_kek(pw, salt, iters, kek)),
+            );
+            plist::Value::Dictionary(d)
+        };
+        let make_wvk = |kek_ident: &str, kek: &[u8; 16]| {
+            let mut d = plist::Dictionary::new();
+            d.insert("KeyEncryptingKeyIdent".into(), kek_ident.into());
+            d.insert(
+                "KEKWrappedVolumeKeyStruct".into(),
+                plist::Value::Data(build_kek_wrapped_vek(kek, &vek)),
+            );
+            plist::Value::Dictionary(d)
+        };
 
         let mut ctx_inner = plist::Dictionary::new();
         ctx_inner.insert(
+            "CryptoUsers".into(),
+            plist::Value::Array(vec![
+                make_user(
+                    "11111111-1111-1111-1111-111111111111",
+                    kek_id_1,
+                    pw_user1.as_bytes(),
+                    &salt_user1,
+                    1000,
+                    &kek_user1,
+                    None,
+                ),
+                make_user(
+                    "22222222-2222-2222-2222-222222222222",
+                    kek_id_2,
+                    pw_user2.as_bytes(),
+                    &salt_user2,
+                    1200,
+                    &kek_user2,
+                    None,
+                ),
+                make_user(
+                    "EBC6C064-0000-11AA-AA11-00306543ECAC",
+                    kek_id_prk,
+                    prk.as_bytes(),
+                    &salt_prk,
+                    1500,
+                    &kek_prk,
+                    Some("Recovery"),
+                ),
+            ]),
+        );
+        // Deliberately order WrappedVolumeKeys with user 1 first, user 2 second, PRK third!
+        ctx_inner.insert(
             "WrappedVolumeKeys".into(),
             plist::Value::Array(vec![
-                plist::Value::Dictionary(slot_user),
-                plist::Value::Dictionary(slot_prk),
+                make_wvk(kek_id_1, &kek_user1),
+                make_wvk(kek_id_2, &kek_user2),
+                make_wvk(kek_id_prk, &kek_prk),
             ]),
         );
         let mut ctx_outer = plist::Dictionary::new();
@@ -2689,78 +3479,59 @@ mod tests {
             plist::Value::Dictionary(ctx_inner),
         );
         let ctx_xml = plist_to_xml(ctx_outer);
+
+        // Encrypted metadata blocks 0, 1, 2 with real per-sector XTS tweaks!
         let blk_19 = build_meta_block(
             CS_BLOCK_LVF_CRYPTO,
             15,
-            1,
-            20,
-            &ctx_xml,
-            Some((&key_data, &lvg_uuid)),
+            0x1900,
+            0,
+            &encode_0019(&ctx_xml),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::Sector512, 0)),
         );
-
-        // Block 0x001a: LV Descriptor naming familyUUID.
-        let mut lv_d = plist::Dictionary::new();
-        lv_d.insert(
-            "com.apple.corestorage.lv.uuid".into(),
-            uuid_text(&lv_uuid).into(),
-        );
-        lv_d.insert(
+        let mut lv_name_d = plist::Dictionary::new();
+        lv_name_d.insert(
             "com.apple.corestorage.lv.name".into(),
             "FileVault2-Fusion".into(),
-        );
-        lv_d.insert(
-            "com.apple.corestorage.lv.familyUUID".into(),
-            uuid_text(&family_uuid).into(),
-        );
-        lv_d.insert(
-            "com.apple.corestorage.lv.size".into(),
-            plist::Value::Integer((lv_blocks * bs as u64).into()),
-        );
-        lv_d.insert(
-            "com.apple.corestorage.lv.encrypted".into(),
-            plist::Value::Boolean(true),
         );
         let blk_1a = build_meta_block(
             CS_BLOCK_LV_DESC,
             15,
-            2,
-            21,
-            &plist_to_xml(lv_d),
-            Some((&key_data, &lvg_uuid)),
+            0x1A10,
+            1,
+            &encode_001a(
+                0x1A10,
+                0x3055,
+                lv_uuid,
+                family_uuid,
+                lv_blocks * bs as u64,
+                true,
+                Some(&plist_to_xml(lv_name_d)),
+            ),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::Sector512, 1)),
         );
-        let blk_0505 = build_meta_block(
-            CS_BLOCK_EXTENT_BASE,
-            15,
-            3,
-            22,
-            &encode_0505(&[(0, 0, 32), (1, 0, 32)]),
-            Some((&key_data, &lvg_uuid)),
-        );
-        // Split encrypted payload across PV 0 (SSD) and PV 1 (HDD).
-        let extents = [(0u64, 24u64, 0u16, 0u16, 0u32, 0u64), (24, 40, 1, 0, 0, 16)];
+        // Split encrypted payload across PV 0 (SSD phys 32..56) and PV 1 (HDD phys 48..88).
         let blk_0305 = build_meta_block(
             CS_BLOCK_LV_EXTENTS,
             15,
-            4,
-            23,
-            &encode_0305(&extents),
-            Some((&key_data, &lvg_uuid)),
+            0x3055,
+            2,
+            &encode_0305(&[(0, 24, 0, 32), (24, 40, 1, 48)]),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::Sector512, 2)),
         );
 
-        let m = meta_blk as usize * bs;
-        ssd[m..m + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&label_blk);
-        ssd[m + CS_DEFAULT_META_BLOCK_SIZE..m + 2 * CS_DEFAULT_META_BLOCK_SIZE]
-            .copy_from_slice(&blk_19);
-        ssd[m + 2 * CS_DEFAULT_META_BLOCK_SIZE..m + 3 * CS_DEFAULT_META_BLOCK_SIZE]
+        let l = label_blk_no as usize * bs;
+        ssd[l..l + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&label_blk);
+        let em = enc_meta_blk_no as usize * bs;
+        ssd[em..em + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&blk_19);
+        ssd[em + CS_DEFAULT_META_BLOCK_SIZE..em + 2 * CS_DEFAULT_META_BLOCK_SIZE]
             .copy_from_slice(&blk_1a);
-        ssd[m + 3 * CS_DEFAULT_META_BLOCK_SIZE..m + 4 * CS_DEFAULT_META_BLOCK_SIZE]
-            .copy_from_slice(&blk_0505);
-        ssd[m + 4 * CS_DEFAULT_META_BLOCK_SIZE..m + 5 * CS_DEFAULT_META_BLOCK_SIZE]
+        ssd[em + 2 * CS_DEFAULT_META_BLOCK_SIZE..em + 3 * CS_DEFAULT_META_BLOCK_SIZE]
             .copy_from_slice(&blk_0305);
 
         // Place encrypted chunks on SSD and HDD.
         ssd[32 * bs..(32 + 24) * bs].copy_from_slice(&ciphertext[..24 * bs]);
-        hdd[(32 + 16) * bs..(32 + 16 + 40) * bs].copy_from_slice(&ciphertext[24 * bs..]);
+        hdd[48 * bs..(48 + 40) * bs].copy_from_slice(&ciphertext[24 * bs..]);
 
         let ssd_dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(ssd));
         let hdd_dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(hdd));
@@ -2771,21 +3542,22 @@ mod tests {
         let lv = &assembled[0];
         assert!(lv.encrypted);
         assert!(lv.device.is_err());
-        assert_eq!(lv.wrapped_keys().len(), 2);
-        assert!(lv.wrapped_keys()[1].is_recovery_key);
+        assert_eq!(lv.lv_family_uuid, uuid_text(&family_uuid));
+        assert_eq!(lv.wrapped_keys().len(), 3);
+        assert!(lv.wrapped_keys()[2].is_recovery_key);
 
         // Wrong passphrase must fail cleanly.
         assert!(lv
             .unlock(&CoreStorageCredential::passphrase("wrong-password"))
             .is_err());
 
-        // Correct user passphrase unlocks and matches plaintext byte-for-byte across both PVs!
-        let unlocked_pw = lv
-            .unlock(&CoreStorageCredential::passphrase(passphrase))
+        // 2nd user slot (distinct KEK matched via KeyEncryptingKeyIdent!) unlocks byte-for-byte!
+        let unlocked_u2 = lv
+            .unlock(&CoreStorageCredential::passphrase(pw_user2))
             .unwrap();
-        assert_eq!(read_ragged(&*unlocked_pw), plaintext);
+        assert_eq!(read_ragged(&*unlocked_u2), plaintext);
 
-        // Personal Recovery Key (both canonical and lowercase without hyphens) unlocks too!
+        // 3rd slot: Personal Recovery Key (lowercase without hyphens) unlocks too!
         let unlocked_prk = lv
             .unlock(&CoreStorageCredential::recovery_key(
                 "abcd1234efgh5678ijkl9012",
@@ -2793,7 +3565,7 @@ mod tests {
             .unwrap();
         assert_eq!(read_ragged(&*unlocked_prk), plaintext);
 
-        // External EncryptedRoot.plist.wipekey decryption round-trip.
+        // External EncryptedRoot.plist.wipekey decryption round-trip (unlocking via 2nd user!).
         let mut wipekey_enc = ctx_xml.clone();
         while !wipekey_enc.len().is_multiple_of(16) {
             wipekey_enc.push(0);
@@ -2804,10 +3576,123 @@ mod tests {
             .unwrap()
             .process(&mut wipekey_enc, [0u8; 16], false);
         let wk_slots = decrypt_wipekey_plist(&wipekey_enc, &pv).unwrap();
-        assert_eq!(wk_slots.len(), 2);
+        assert_eq!(wk_slots.len(), 3);
         let unlocked_wk = lv
-            .unlock_with_keys(&wk_slots, &CoreStorageCredential::passphrase(passphrase))
+            .unlock_with_keys(&wk_slots, &CoreStorageCredential::passphrase(pw_user2))
             .unwrap();
         assert_eq!(read_ragged(&*unlocked_wk), plaintext);
+    }
+
+    #[test]
+    fn corestorage_rejects_mismatched_pv_block_sizes() {
+        let pv0_uuid = [0xE1; 16];
+        let pv1_uuid = [0xE2; 16];
+        let lvg_uuid = [0xE3; 16];
+        let lv_uuid = [0xE4; 16];
+        let key_data = [0xE5; 16];
+
+        let mut d0 = vec![0u8; MIB];
+        let mut d1 = vec![0u8; MIB];
+        // PV 0 declares block_size = 4096; PV 1 declares mismatched block_size = 8192!
+        let h0 = build_pv_header(
+            pv0_uuid,
+            lvg_uuid,
+            key_data,
+            d0.len() as u64,
+            4096,
+            64 * KIB as u32,
+            [2, 0, 0, 0],
+        );
+        d0[..512].copy_from_slice(&h0);
+        let h1 = build_pv_header(
+            pv1_uuid,
+            lvg_uuid,
+            key_data,
+            d1.len() as u64,
+            8192,
+            64 * KIB as u32,
+            [2, 0, 0, 0],
+        );
+        d1[..512].copy_from_slice(&h1);
+
+        let mut lvg_d = plist::Dictionary::new();
+        lvg_d.insert(
+            "PhysicalVolumes".into(),
+            plist::Value::Array(vec![
+                uuid_text(&pv0_uuid).into(),
+                uuid_text(&pv1_uuid).into(),
+            ]),
+        );
+        let label = build_disk_label_block(3, 0, 8, (0, 12), None, &plist_to_xml(lvg_d));
+        let blk_1a = build_meta_block(
+            CS_BLOCK_LV_DESC,
+            3,
+            10,
+            0,
+            &encode_001a(10, 11, lv_uuid, [0u8; 16], 16 * 4096, false, None),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::MetaBlockIndex, 0)),
+        );
+        let blk_0305 = build_meta_block(
+            CS_BLOCK_LV_EXTENTS,
+            3,
+            11,
+            1,
+            &encode_0305(&[(0, 8, 0, 32), (8, 8, 1, 32)]),
+            Some((&key_data, &lvg_uuid, EncMetaTweakMode::MetaBlockIndex, 1)),
+        );
+        d0[2 * 4096..2 * 4096 + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&label);
+        d0[12 * 4096..12 * 4096 + CS_DEFAULT_META_BLOCK_SIZE].copy_from_slice(&blk_1a);
+        d0[12 * 4096 + CS_DEFAULT_META_BLOCK_SIZE..12 * 4096 + 2 * CS_DEFAULT_META_BLOCK_SIZE]
+            .copy_from_slice(&blk_0305);
+
+        let assembled = assemble_corestorage(&[
+            Arc::new(MemoryBlockDevice::new(d0)),
+            Arc::new(MemoryBlockDevice::new(d1)),
+        ]);
+        assert_eq!(assembled.len(), 1);
+        let lv = &assembled[0];
+        assert_eq!(lv.block_size, 4096);
+        assert!(lv.device.is_err());
+        assert!(lv
+            .warnings
+            .iter()
+            .any(|w| w.contains("block_size (8192) disagrees with LVG block_size (4096)")));
+    }
+
+    #[test]
+    fn filevault2_rejects_sub_sector_trailing_lengths() {
+        let family_uuid = [0x66; 16];
+        let vek = [0x11; 16];
+        let kek = [0x22; 16];
+        let salt = [0x33; 16];
+        let pw = "passphrase";
+        let (parsed_salt, wrapped_kek, iters) = parse_passphrase_wrapped_kek_struct(
+            &build_passphrase_wrapped_kek(pw.as_bytes(), &salt, 100, &kek),
+            None,
+        )
+        .unwrap();
+        let wrapped_vek = parse_kek_wrapped_vek_struct(&build_kek_wrapped_vek(&kek, &vek)).unwrap();
+        let slot = WrappedVolumeKey {
+            user_uuid: String::new(),
+            is_recovery_key: false,
+            iterations: iters,
+            salt: parsed_salt,
+            wrapped_kek,
+            wrapped_vek,
+        };
+
+        for bad_len in [0usize, 256, 4096 + 100] {
+            let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(vec![0xAA; bad_len]));
+            let res = unlock_corestorage_lv(
+                dev,
+                &uuid_text(&family_uuid),
+                std::slice::from_ref(&slot),
+                &CoreStorageCredential::passphrase(pw),
+            );
+            assert!(
+                matches!(res, Err(RaidError::InvalidGeometry(_))),
+                "expected InvalidGeometry for bad_len={bad_len}, got {res:?}"
+            );
+        }
     }
 }

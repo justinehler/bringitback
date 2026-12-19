@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Запази поправената снимка",
     "photoRepairedToast": "Поправено „{{name}}“",
     "inspectNestedImage": "Преглед на дисковия образ",
-    "nestedImageOpenedToast": "Отворен е вложен дисков образ „{{name}}“"
+    "nestedImageOpenedToast": "Отворен е вложен дисков образ „{{name}}“",
+    "retrySourceDrive": "Изходен диск",
+    "retrySourceDriveAria": "Оригинален изходен диск за повторен опит за четене на нечетими сектори",
+    "retryNeedsSourceDrive": "Свържете оригиналния изходен диск отделно, за да опитате отново да прочетете нечетимите сектори",
+    "retryStart": "Опитай отново"
   },
   "inspector": {
     "fsRecord": "Запис на файловата система",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "Отключване на WD мост за „{{name}}“",
     "unlockWdBody": "Тази кутия Western Digital криптира секторите чрез USB моста си. Въведете паролата на диска или оставете празно, ако няма.",
     "wdPasswordOptional": "Парола на диска (празно, ако няма)",
-    "wdPasswordPlaceholder": "Незадължителна парола"
+    "wdPasswordPlaceholder": "Незадължителна парола",
+    "runQuickTriage": "Бърза диагностика",
+    "runQuickTriageTooltip": "Проверете този диск за TRIM изтриване, повредени сектори, фалшив капацитет или хардуерно криптиране преди сканиране",
+    "noIssuesFoundToast": "Бързата диагностика не откри спешни проблеми на този диск."
   },
   "chk": {
     "bannerText": "На този том са открити фрагменти от Windows CHKDSK (FOUND.000 / .CHK).",

@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Lagre reparert bilde",
     "photoRepairedToast": "Reparerte «{{name}}»",
     "inspectNestedImage": "Inspiser inne i diskbilde",
-    "nestedImageOpenedToast": "Åpnet innebygd diskbilde «{{name}}»"
+    "nestedImageOpenedToast": "Åpnet innebygd diskbilde «{{name}}»",
+    "retrySourceDrive": "Kildedisk",
+    "retrySourceDriveAria": "Opprinnelig kildedisk for å prøve uleselige sektorer på nytt fra",
+    "retryNeedsSourceDrive": "Koble til den opprinnelige kildedisken separat for å prøve uleselige sektorer på nytt",
+    "retryStart": "Prøv på nytt"
   },
   "inspector": {
     "fsRecord": "Filsystempost",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "Lås opp WD-bro på «{{name}}»",
     "unlockWdBody": "Dette Western Digital-kabinettet krypterer sektorer via USB-broen. Skriv inn diskpassordet, eller la det stå tomt hvis intet passord er satt.",
     "wdPasswordOptional": "Diskpassord (la stå tomt hvis ingen)",
-    "wdPasswordPlaceholder": "Valgfritt passord"
+    "wdPasswordPlaceholder": "Valgfritt passord",
+    "runQuickTriage": "Hurtigsjekk",
+    "runQuickTriageTooltip": "Sjekk denne disken for TRIM-sletting, feilende sektorer, falsk kapasitet eller maskinvarekryptering før skanning",
+    "noIssuesFoundToast": "Hurtigsjekken fant ingen akutte problemer på denne disken."
   },
   "chk": {
     "bannerText": "Windows CHKDSK-fragmenter (FOUND.000 / .CHK) ble funnet på dette volumet.",

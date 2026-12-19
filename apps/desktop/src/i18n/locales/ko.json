@@ -440,7 +440,11 @@
     "saveRepairedPhotoTitle": "복구된 사진 저장",
     "photoRepairedToast": "“{{name}}” 복구됨",
     "inspectNestedImage": "디스크 이미지 내부 검사",
-    "nestedImageOpenedToast": "중첩 디스크 이미지 “{{name}}” 열림"
+    "nestedImageOpenedToast": "중첩 디스크 이미지 “{{name}}” 열림",
+    "retrySourceDrive": "원본 드라이브",
+    "retrySourceDriveAria": "읽을 수 없는 섹터를 다시 시도할 원본 드라이브",
+    "retryNeedsSourceDrive": "읽을 수 없는 섹터를 다시 시도하려면 원본 드라이브를 별도로 연결하세요",
+    "retryStart": "다시 시도"
   },
   "inspector": {
     "fsRecord": "파일 시스템 레코드",
@@ -1131,7 +1135,10 @@
     "unlockWdTitle": "“{{name}}”의 WD 브리지 잠금 해제",
     "unlockWdBody": "이 Western Digital 외장 케이스는 USB 브리지를 통해 섹터를 암호화합니다. 드라이브 암호를 입력하거나 암호가 없으면 비워 두세요.",
     "wdPasswordOptional": "드라이브 암호(없으면 비워 두기)",
-    "wdPasswordPlaceholder": "선택 암호"
+    "wdPasswordPlaceholder": "선택 암호",
+    "runQuickTriage": "빠른 진단",
+    "runQuickTriageTooltip": "스캔 전에 TRIM 삭제, 불량 섹터, 위조 용량 또는 하드웨어 암호화 여부를 확인합니다",
+    "noIssuesFoundToast": "빠른 진단에서 이 드라이브에 긴급한 문제가 발견되지 않았습니다."
   },
   "chk": {
     "bannerText": "이 볼륨에서 Windows CHKDSK 조각(FOUND.000 / .CHK)이 발견되었습니다.",

@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Herstelde foto opslaan",
     "photoRepairedToast": "“{{name}}” hersteld",
     "inspectNestedImage": "In schijfimage kijken",
-    "nestedImageOpenedToast": "Geneste schijfimage “{{name}}” geopend"
+    "nestedImageOpenedToast": "Geneste schijfimage “{{name}}” geopend",
+    "retrySourceDrive": "Bronschijf",
+    "retrySourceDriveAria": "Oorspronkelijke bronschijf om onleesbare sectoren opnieuw van te lezen",
+    "retryNeedsSourceDrive": "Sluit de oorspronkelijke bronschijf afzonderlijk aan om onleesbare sectoren opnieuw te proberen",
+    "retryStart": "Opnieuw proberen"
   },
   "inspector": {
     "fsRecord": "Bestandssysteemrecord",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "WD-bridge op “{{name}}” ontgrendelen",
     "unlockWdBody": "Deze Western Digital-behuizing versleutelt sectoren via de USB-bridge. Voer het schijfwachtwoord in of laat leeg als er geen wachtwoord is ingesteld.",
     "wdPasswordOptional": "Schijfwachtwoord (leeg laten indien geen)",
-    "wdPasswordPlaceholder": "Optioneel wachtwoord"
+    "wdPasswordPlaceholder": "Optioneel wachtwoord",
+    "runQuickTriage": "Snelle controle",
+    "runQuickTriageTooltip": "Controleer deze schijf vóór het scannen op TRIM-wissing, defecte sectoren, valse capaciteit of hardwareversleuteling",
+    "noIssuesFoundToast": "De snelle controle heeft geen dringende problemen op deze schijf gevonden."
   },
   "chk": {
     "bannerText": "Er zijn Windows CHKDSK-fragmenten (FOUND.000 / .CHK) gevonden op dit volume.",

@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "Desa la foto reparada",
     "photoRepairedToast": "S'ha reparat «{{name}}»",
     "inspectNestedImage": "Inspecciona dins de la imatge de disc",
-    "nestedImageOpenedToast": "Imatge de disc imbricada oberta: «{{name}}»"
+    "nestedImageOpenedToast": "Imatge de disc imbricada oberta: «{{name}}»",
+    "retrySourceDrive": "Unitat d’origen",
+    "retrySourceDriveAria": "Unitat d’origen original des d’on reintentar els sectors il·legibles",
+    "retryNeedsSourceDrive": "Connecteu la unitat d’origen original per separat per reintentar els sectors il·legibles",
+    "retryStart": "Reintenta"
   },
   "inspector": {
     "fsRecord": "Registre del sistema de fitxers",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "Desbloqueja el pont WD a «{{name}}»",
     "unlockWdBody": "Aquesta carcassa Western Digital xifra els sectors mitjançant el pont USB. Introdueix la contrasenya del disc o deixa-ho en blanc si no n'hi ha.",
     "wdPasswordOptional": "Contrasenya del disc (en blanc si no n'hi ha)",
-    "wdPasswordPlaceholder": "Contrasenya opcional"
+    "wdPasswordPlaceholder": "Contrasenya opcional",
+    "runQuickTriage": "Triatge ràpid",
+    "runQuickTriageTooltip": "Comprova aquesta unitat per detectar esborrat TRIM, sectors defectuosos, capacitat falsa o xifratge de maquinari abans d’escanejar",
+    "noIssuesFoundToast": "El triatge ràpid no ha trobat problemes urgents en aquesta unitat."
   },
   "chk": {
     "bannerText": "S'han trobat fragments CHKDSK de Windows (FOUND.000 / .CHK) en aquest volum.",

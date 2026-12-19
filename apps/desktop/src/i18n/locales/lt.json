@@ -512,7 +512,11 @@
     "saveRepairedPhotoTitle": "Išsaugoti pataisytą nuotrauką",
     "photoRepairedToast": "Pataisyta „{{name}}“",
     "inspectNestedImage": "Peržiūrėti disko atvaizdo vidų",
-    "nestedImageOpenedToast": "Atidarytas įdėtasis disko atvaizdas „{{name}}“"
+    "nestedImageOpenedToast": "Atidarytas įdėtasis disko atvaizdas „{{name}}“",
+    "retrySourceDrive": "Šaltinio diskas",
+    "retrySourceDriveAria": "Originalus šaltinio diskas neįskaitomiems sektoriams pakartotinai nuskaityti",
+    "retryNeedsSourceDrive": "Prijunkite originalų šaltinio diską atskirai, kad galėtumėte pakartotinai nuskaityti neįskaitomus sektorius",
+    "retryStart": "Bandyti dar kartą"
   },
   "inspector": {
     "fsRecord": "Failų sistemos įrašas",
@@ -1254,7 +1258,10 @@
     "unlockWdTitle": "Atrakinti WD tiltą „{{name}}“",
     "unlockWdBody": "Šis Western Digital dėklas šifruoja sektorius per USB tiltą. Įveskite disko slaptažodį arba palikite tuščią, jei jis nenustatytas.",
     "wdPasswordOptional": "Disko slaptažodis (palikite tuščią, jei nėra)",
-    "wdPasswordPlaceholder": "Neprivalomas slaptažodis"
+    "wdPasswordPlaceholder": "Neprivalomas slaptažodis",
+    "runQuickTriage": "Greitoji patikra",
+    "runQuickTriageTooltip": "Prieš nuskaitymą patikrinkite diską dėl TRIM ištrynimo, gendančių sektorių, suklastotos talpos ar aparatinio šifravimo",
+    "noIssuesFoundToast": "Greitoji patikra šiame diske skubių problemų nerado."
   },
   "chk": {
     "bannerText": "Šiame tome rasta Windows CHKDSK fragmentų (FOUND.000 / .CHK).",

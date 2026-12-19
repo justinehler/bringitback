@@ -1382,6 +1382,7 @@ jobs:
           MNT_NFS=""
           echo "REAL MACOS SPARSE & NFS SUITE PASSED"
       - name: Run real macOS encrypted DMG & sparsebundle tests (bib-crypto)
+        timeout-minutes: 10
         shell: bash
         run: |
           set -euo pipefail
@@ -1405,8 +1406,49 @@ jobs:
               f.write(d[:n])
           PY
 
+          # Attach an encrypted DMG / sparsebundle read-only via -stdinpass (NUL-terminated per
+          # `man hdiutil`) and dd the decrypted whole-disk device to a raw oracle file. Avoids
+          # `hdiutil convert -stdinpass`, which treats -stdinpass as the *output* passphrase and
+          # hangs waiting interactively for the source passphrase.
+          dump_plain_oracle() {
+            local img="$1"
+            local out="$2"
+            local plist="$WORK/attach.plist"
+            printf '%s\0' "$PASS" | hdiutil attach \
+              -stdinpass \
+              -nomount \
+              -readonly \
+              -noverify \
+              -plist \
+              "$img" > "$plist"
+            local disk
+            disk="$(python3 - "$plist" <<'PY'
+          import plistlib, re, sys
+          with open(sys.argv[1], "rb") as f:
+              data = plistlib.load(f)
+          entities = data.get("system-entities", [])
+          devs = [e.get("dev-entry", "") for e in entities if e.get("dev-entry")]
+          whole = [d for d in devs if re.fullmatch(r"/dev/disk\d+", d)]
+          assert whole, f"no whole-disk dev-entry in attach plist: {entities!r}"
+          print(whole[0])
+          PY
+          )"
+            DEV="$disk"
+            local raw_disk="${disk/\/dev\/disk/\/dev\/rdisk}"
+            if ! dd if="$raw_disk" of="$out" bs=1m 2>/dev/null; then
+              dd if="$disk" of="$out" bs=1m 2>/dev/null
+            fi
+            for _ in 1 2 3 4 5; do
+              if hdiutil detach -quiet "$disk" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            hdiutil detach -quiet -force "$disk" >/dev/null 2>&1 || true
+            DEV=""
+            rm -f "$plist"
+          }
+
           echo "==> Creating real AES-256 encrypted UDIF .dmg (HFS+)"
-          printf '%s' "$PASS" | hdiutil create \
+          printf '%s\0' "$PASS" | hdiutil create \
             -srcfolder "$WORK/src" \
             -fs HFS+ \
             -volname BIB_ENCDMG \
@@ -1414,14 +1456,10 @@ jobs:
             -encryption AES-256 \
             -stdinpass \
             "$WORK/encrypted.dmg"
-          printf '%s' "$PASS" | hdiutil convert \
-            -stdinpass \
-            "$WORK/encrypted.dmg" \
-            -format UDTO \
-            -o "$WORK/dmg-plain"
+          dump_plain_oracle "$WORK/encrypted.dmg" "$WORK/dmg-plain.cdr"
 
           echo "==> Creating real AES-256 encrypted .sparsebundle (APFS)"
-          printf '%s' "$PASS" | hdiutil create \
+          printf '%s\0' "$PASS" | hdiutil create \
             -size 32m \
             -layout GPTSPUD \
             -fs APFS \
@@ -1431,7 +1469,7 @@ jobs:
             -stdinpass \
             "$WORK/encrypted.sparsebundle"
           mkdir -p "$WORK/mnt-sb"
-          printf '%s' "$PASS" | hdiutil attach \
+          printf '%s\0' "$PASS" | hdiutil attach \
             -stdinpass \
             -nobrowse \
             -noautoopen \
@@ -1448,11 +1486,7 @@ jobs:
           done
           hdiutil detach -quiet -force "$WORK/mnt-sb" >/dev/null 2>&1 || true
           DEV=""
-          printf '%s' "$PASS" | hdiutil convert \
-            -stdinpass \
-            "$WORK/encrypted.sparsebundle" \
-            -format UDTO \
-            -o "$WORK/sb-plain"
+          dump_plain_oracle "$WORK/encrypted.sparsebundle" "$WORK/sb-plain.cdr"
 
           BIB_REAL_MACOS_ENC_DMG="$WORK/encrypted.dmg" \
           BIB_REAL_MACOS_DMG_PLAIN="$WORK/dmg-plain.cdr" \

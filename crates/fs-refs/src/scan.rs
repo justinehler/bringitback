@@ -28,9 +28,9 @@ use bib_fs::{
 };
 use serde_json::{json, Map};
 
-use crate::meta::{read_vec, BlockRef, Header};
+use crate::meta::{read_vec, BlockRef, ContainerMap, Header};
 use crate::node::{Node, Row};
-use crate::volume::{parse_entry, Checkpoint, Data, Entry, RefsFs, Times, ROOT_DIR_OID};
+use crate::volume::{Checkpoint, Data, Entry, RefsFs, Times, ROOT_DIR_OID};
 
 /// Id tag of directories (by object id).
 pub const TAG_DIR: u64 = 1 << 60;
@@ -211,6 +211,7 @@ struct Walk {
 fn walk_tree(
     fs: &RefsFs,
     objects: &HashMap<u64, BlockRef>,
+    cmap: &ContainerMap,
     opts: &ScanOptions,
 ) -> Result<Walk, BibFsError> {
     let mut w = Walk::default();
@@ -226,12 +227,14 @@ fn walk_tree(
         let Some(root) = objects.get(&oid) else {
             continue;
         };
-        let t = fs.walk(root);
+        let t = fs.walk_with(root, cmap);
         w.damaged += t.damaged;
         w.bad_checksums += t.bad_checksums;
         w.blocks.extend(t.blocks.iter().copied());
         for row in &t.rows {
-            let Some(e) = parse_entry(row) else { continue };
+            let Some(e) = fs.parse_entry_with(row, cmap) else {
+                continue;
+            };
             if let Entry::Dir { oid: child, .. } = &e {
                 if depth < MAX_DEPTH && w.dirs.insert(*child) {
                     queue.push_back((*child, depth + 1));
@@ -273,7 +276,7 @@ pub fn scan_current(
             ot.damaged, ot.bad_checksums
         ));
     }
-    let w = walk_tree(fs, &objects, opts)?;
+    let w = walk_tree(fs, &objects, &fs.containers, opts)?;
     if !w.root_ok {
         em.warn("root directory table missing from the object table");
     }
@@ -304,11 +307,15 @@ pub fn scan_current(
     ts.flush(bm, opts, em, false)?;
 
     // Older checkpoints' object tables (deleted directories may still be listed).
-    let olds: Vec<(&Checkpoint, HashMap<u64, BlockRef>)> = fs
+    let olds: Vec<(&Checkpoint, ContainerMap, HashMap<u64, BlockRef>)> = fs
         .checkpoints
         .iter()
         .skip(1)
-        .map(|c| (c, fs.objects(c).0))
+        .map(|c| {
+            let cm = fs.containers_for(c);
+            let (objs, _) = crate::volume::objects_mapped(fs.dev(), &fs.geo, c, Some(&cm));
+            (c, cm, objs)
+        })
         .collect();
 
     em.phase("deleted entries");
@@ -324,7 +331,9 @@ pub fn scan_current(
             em.warn("entry limit reached; remaining deleted rows skipped");
             break;
         }
-        let Some(e) = parse_entry(&row) else { continue };
+        let Some(e) = fs.parse_entry(&row) else {
+            continue;
+        };
         let i = ident(&e);
         if live.contains(&i) || !recovered.insert(i) {
             continue;
@@ -333,11 +342,12 @@ pub fn scan_current(
         let mut item = entry_item(fs, &e, id, parent, true, EntrySource::DeletedFast);
         item.meta.insert("node_block".into(), json!(row.block));
         if let Entry::Dir { oid, .. } = &e {
-            let table = objects
-                .get(oid)
-                .or_else(|| olds.iter().find_map(|(_, o)| o.get(oid)));
-            if let Some(t) = table.filter(|_| depth < MAX_DEPTH && listed.insert(*oid)) {
-                let rows = fs.walk(t);
+            let table = objects.get(oid).map(|t| (t, &fs.containers)).or_else(|| {
+                olds.iter()
+                    .find_map(|(_, cm, o)| o.get(oid).map(|t| (t, cm)))
+            });
+            if let Some((t, cm)) = table.filter(|_| depth < MAX_DEPTH && listed.insert(*oid)) {
+                let rows = fs.walk_with(t, cm);
                 for r in rows.rows.into_iter().chain(rows.slack) {
                     pending.push_back((Some(id), r, depth + 1));
                 }
@@ -354,9 +364,9 @@ pub fn scan_current(
         return ts.flush(bm, opts, em, true);
     }
     let mut known_blocks = w.blocks.clone();
-    for (cp, objs) in &olds {
+    for (cp, cm, objs) in &olds {
         em.phase(&format!("checkpoint {}", cp.sequence));
-        let ow = walk_tree(fs, objs, opts)?;
+        let ow = walk_tree(fs, objs, cm, opts)?;
         known_blocks.extend(ow.blocks.iter().copied());
         let old_live: HashSet<Ident> = ow.found.iter().map(|f| ident(&f.entry)).collect();
         for f in &ow.found {
@@ -456,7 +466,8 @@ impl RefsHunt<'_, '_> {
             return;
         }
         let h = Header::parse(b, &g);
-        if h.block != block || (g.v3 && &h.signature != b"MSB+") {
+        let block_ok = h.block == block || (g.v3 && self.fs.translate_vlcn(h.block) == Some(block));
+        if !block_ok || (g.v3 && &h.signature != b"MSB+") {
             return;
         }
         let Some(node) = Node::parse(b, g.header_len) else {
@@ -470,7 +481,9 @@ impl RefsHunt<'_, '_> {
         let mut items = Vec::new();
         for mut row in node.rows.into_iter().chain(node.slack) {
             row.block = block;
-            let Some(e) = parse_entry(&row) else { continue };
+            let Some(e) = self.fs.parse_entry(&row) else {
+                continue;
+            };
             let i = ident(&e);
             if self.live.contains(&i) || !self.recovered.insert(i) {
                 continue;
@@ -584,7 +597,7 @@ pub fn scan_checkpoint(
 ) -> Result<(), BibFsError> {
     em.phase("live tree");
     let live: HashSet<Ident> = match fs.current() {
-        Some(c) => walk_tree(fs, &fs.objects(c).0, opts)?
+        Some(c) => walk_tree(fs, &fs.objects(c).0, &fs.containers, opts)?
             .found
             .iter()
             .map(|f| ident(&f.entry))
@@ -592,7 +605,9 @@ pub fn scan_checkpoint(
         None => HashSet::new(),
     };
     em.phase(&format!("checkpoint {}", cp.sequence));
-    let ow = walk_tree(fs, &fs.objects(cp).0, opts)?;
+    let cp_cmap = fs.containers_for(cp);
+    let (cp_objs, _) = crate::volume::objects_mapped(fs.dev(), &fs.geo, cp, Some(&cp_cmap));
+    let ow = walk_tree(fs, &cp_objs, &cp_cmap, opts)?;
     let old_live: HashSet<Ident> = ow.found.iter().map(|f| ident(&f.entry)).collect();
     let mut items = Vec::new();
     for f in &ow.found {

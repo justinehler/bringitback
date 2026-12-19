@@ -12,9 +12,10 @@
 //! * `thin-pool` + `thin` volumes (including thin snapshots and external origins),
 //!   parsing the Linux kernel `dm-thin` on-disk superblock and two-level `dm-btree`.
 //! * `raid0`, `raid0_meta`, `raid1`, `raid4`, `raid5` (`raid5_la`, `raid5_ra`,
-//!   `raid5_ls`, `raid5_rs`), `raid6` (`raid6_zr`, `raid6_nr`, `raid6_nc`, `raid6_ls_6`,
-//!   `raid6_rs_6`, `raid6_la_6`, `raid6_ra_6`, `raid6_n_6`), `raid10`, and `mirror`
-//!   (including degraded arrays with missing member PVs).
+//!   `raid5_ls`, `raid5_rs`), `raid6` (`raid6_zr`, `raid6_nr`, `raid6_nc`, `raid6_n_6`),
+//!   `raid10`, and `mirror` (including degraded arrays with missing member PVs).
+//!   Fixed-last-Q RAID6 takeover layouts (`raid6_ls_6`, `raid6_rs_6`, `raid6_la_6`,
+//!   `raid6_ra_6`) return an explicit unsupported error instead of mis-mapping data.
 //! * `snapshot` (classic LVM COW snapshots via the `dm-snap` persistent exception store).
 //! * `cache` (exposes the origin LV, warning when `writeback` mode may hold un-flushed
 //!   dirty blocks in the cache pool).
@@ -1063,9 +1064,12 @@ pub struct LvSegment {
     /// Referenced data/pool sub-LV name (`pool` for `thin-pool`, `data` for `cache-pool`, `cache_pool` for `cache`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_lv: Option<String>,
-    /// Referenced origin LV name (`origin` for `snapshot`/`cache`, `external_origin` for `thin`).
+    /// Referenced origin LV name (`origin` for `snapshot`/`cache`/`thin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_lv: Option<String>,
+    /// Referenced external origin LV name (`external_origin` for `thin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_origin_lv: Option<String>,
     /// Referenced COW store LV name (`cow_store` for `snapshot`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cow_store_lv: Option<String>,
@@ -1258,10 +1262,9 @@ fn parse_lvm_raid_kind(kind: &str) -> Option<(RaidLevel, ParityLayout)> {
         "raid5_la" => (RaidLevel::Raid5, ParityLayout::LeftAsymmetric),
         "raid5_ra" => (RaidLevel::Raid5, ParityLayout::RightAsymmetric),
         "raid5_rs" => (RaidLevel::Raid5, ParityLayout::RightSymmetric),
-        "raid6" | "raid6_zr" | "raid6_ls_6" => (RaidLevel::Raid6, ParityLayout::LeftSymmetric),
-        "raid6_nr" | "raid6_rs_6" => (RaidLevel::Raid6, ParityLayout::RightSymmetric),
-        "raid6_nc" | "raid6_la_6" => (RaidLevel::Raid6, ParityLayout::LeftAsymmetric),
-        "raid6_ra_6" => (RaidLevel::Raid6, ParityLayout::RightAsymmetric),
+        "raid6" | "raid6_zr" => (RaidLevel::Raid6, ParityLayout::LeftSymmetric),
+        "raid6_nr" => (RaidLevel::Raid6, ParityLayout::RightSymmetric),
+        "raid6_nc" => (RaidLevel::Raid6, ParityLayout::LeftAsymmetric),
         "raid6_n_6" => (RaidLevel::Raid6, ParityLayout::ParityLast),
         "raid10" => (RaidLevel::Raid10, ParityLayout::LeftSymmetric),
         _ => return None,
@@ -1338,7 +1341,8 @@ fn parse_lv_section(lv_name: &str, lv: &ConfigValue) -> ParsedLv {
         let pool_lv = sref("pool")
             .or_else(|| sref("data"))
             .or_else(|| sref("cache_pool"));
-        let origin_lv = sref("origin").or_else(|| sref("external_origin"));
+        let origin_lv = sref("origin");
+        let external_origin_lv = sref("external_origin");
 
         segments.push(LvSegment {
             start_extent: num("start_extent").unwrap_or(0),
@@ -1354,6 +1358,7 @@ fn parse_lv_section(lv_name: &str, lv: &ConfigValue) -> ParsedLv {
             metadata_lv: sref("metadata"),
             pool_lv,
             origin_lv,
+            external_origin_lv,
             cow_store_lv: sref("cow_store"),
             cache_mode: sref("cache_mode"),
             mirror_log_lv: sref("mirror_log"),
@@ -1481,6 +1486,11 @@ fn build_vg(
                             // Direct snapshot LV layout: expose `lv.name`, hide `cow_store`.
                             internal.insert(cow_name.clone());
                         }
+                    }
+                }
+                "raid6_ls_6" | "raid6_rs_6" | "raid6_la_6" | "raid6_ra_6" => {
+                    for r in &seg.sub_lvs {
+                        internal.insert(r.pv.clone());
                     }
                 }
                 k if parse_lvm_raid_kind(k).is_some() => {
@@ -1746,15 +1756,17 @@ fn map_lv(
                 if tdata.all_missing {
                     return Err(format!("thin-pool data LV {tdata_name:?} is missing"));
                 }
-                // External origin is optional (thin snapshots use `origin` as a hint only
-                // because their mappings are already copied/shared in the dm-thin B-tree).
-                let external_origin = if seg.origin_lv.is_some()
-                    && seg.origin_lv.as_deref().is_some_and(|o| {
+                // External origin is optional: thin snapshots may carry both `origin` (another
+                // thin LV whose mappings are already copied/shared in the dm-thin B-tree) and
+                // `external_origin` (a read-only thick LV backing unmapped blocks).
+                let ext_orig_name = seg.external_origin_lv.as_deref().or_else(|| {
+                    seg.origin_lv.as_deref().filter(|o| {
                         parsed
-                            .get(o)
+                            .get(*o)
                             .is_some_and(|olv| !olv.segments.iter().any(|os| os.kind == "thin"))
-                    }) {
-                    let orig_name = seg.origin_lv.as_deref().unwrap_or("");
+                    })
+                });
+                let external_origin = if let Some(orig_name) = ext_orig_name {
                     match resolve_lv(
                         orig_name,
                         parsed,
@@ -1924,6 +1936,12 @@ fn map_lv(
                     dev: Some(origin.dev),
                     physical: 0,
                 });
+            }
+            "raid6_ls_6" | "raid6_rs_6" | "raid6_la_6" | "raid6_ra_6" => {
+                return Err(format!(
+                    "segment type {} (fixed-last-Q RAID6 takeover layout) is not supported",
+                    seg.kind
+                ));
             }
             k if parse_lvm_raid_kind(k).is_some() => {
                 let Some((level, parity)) = parse_lvm_raid_kind(k) else {
@@ -2773,5 +2791,214 @@ origin = "fast_corig"
             Arc::new(MemoryBlockDevice::new(cow)),
         )
         .is_err());
+    }
+
+    #[test]
+    fn raid6_takeover_layouts_return_unsupported_error() {
+        for takeover in ["raid6_ls_6", "raid6_rs_6", "raid6_la_6", "raid6_ra_6"] {
+            assert!(
+                parse_lvm_raid_kind(takeover).is_none(),
+                "{takeover} must not map to a rotating-Q RAID6 layout"
+            );
+            let pv_uuid = "R6TK0011112222333344445555666677";
+            let vg_text = format!(
+                r#"vg_takeover {{
+id = "VGTK00-1111-2222-3333-4444-5555-666666"
+seqno = 1
+extent_size = 128
+physical_volumes {{
+pv0 {{
+id = "{pv}"
+pe_start = 2048
+pe_count = 4
+}}
+}}
+logical_volumes {{
+bad_r6 {{
+id = "LVTK00-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE", "VISIBLE"]
+segment1 {{
+start_extent = 0
+extent_count = 2
+type = "{takeover}"
+stripe_size = 128
+device_count = 4
+raids = ["r_0", 0, "r_1", 0, "r_2", 0, "r_3", 0]
+}}
+}}
+}}
+}}"#,
+                pv = dashed(pv_uuid),
+            );
+            let dev = build_pv(pv_uuid, &vg_text, &vec![0u8; 4 * 64 * KIB]);
+            let vgs = assemble_lvm(&[dev]);
+            assert_eq!(vgs.len(), 1);
+            let lv = vgs[0]
+                .lvs
+                .iter()
+                .find(|l| l.name == "bad_r6")
+                .expect("bad_r6 LV present");
+            let err = lv.device.as_ref().unwrap_err();
+            assert!(
+                err.contains("not supported") && err.contains(takeover),
+                "unexpected error for {takeover}: {err}"
+            );
+        }
+        // True fixed-P/Q `raid6_n_6` and rotating-Q variants remain supported.
+        assert_eq!(
+            parse_lvm_raid_kind("raid6_n_6"),
+            Some((RaidLevel::Raid6, ParityLayout::ParityLast))
+        );
+        assert_eq!(
+            parse_lvm_raid_kind("raid6_zr"),
+            Some((RaidLevel::Raid6, ParityLayout::LeftSymmetric))
+        );
+    }
+
+    #[test]
+    fn thin_snapshot_with_both_origin_and_external_origin_reads_thick_backing() {
+        let chunk = 64 * KIB;
+        // Extent 0: pool0_tmeta (64 KiB)
+        // Extent 1: pool0_tdata (64 KiB, 1 data block)
+        // Extent 2..4: thick_base (128 KiB, 2 chunks)
+        let mut tmeta = vec![0u8; chunk];
+        let b0 = pattern(chunk, 91);
+        let thick0 = pattern(chunk, 41);
+        let thick1 = pattern(chunk, 42);
+
+        // Device 1 (thin_base) and Device 2 (thin_snap) both map ONLY virtual block 0 -> data block 0.
+        // Virtual block 1 is unmapped in dm-thin and MUST fall back to `thick_base` (`external_origin`)!
+        let mut leaf_val = [0u8; 8];
+        leaf_val.copy_from_slice(&(0u64 << 24).to_le_bytes()); // data_block 0
+        write_btree_node(&mut tmeta, 2, DM_BTREE_LEAF_NODE, 252, 8, &[(0, &leaf_val)]);
+        write_btree_node(
+            &mut tmeta,
+            1,
+            DM_BTREE_LEAF_NODE,
+            252,
+            8,
+            &[(1, &2u64.to_le_bytes()), (2, &2u64.to_le_bytes())],
+        );
+        write_thin_superblock(
+            &mut tmeta,
+            1,
+            0,
+            (chunk / 512) as u32,
+            (chunk / DM_THIN_METADATA_BLOCK_SIZE) as u64,
+        );
+
+        let mut pe_data = Vec::new();
+        pe_data.extend_from_slice(&tmeta);
+        pe_data.extend_from_slice(&b0);
+        pe_data.extend_from_slice(&thick0);
+        pe_data.extend_from_slice(&thick1);
+
+        let pv_uuid = "THEX0011112222333344445555666677";
+        let vg_text = format!(
+            r#"vg_thin_ext {{
+id = "VGEX00-1111-2222-3333-4444-5555-666666"
+seqno = 1
+extent_size = 128
+physical_volumes {{
+pv0 {{
+id = "{pv}"
+pe_start = 2048
+pe_count = 4
+}}
+}}
+logical_volumes {{
+pool0_tmeta {{
+id = "TMEX00-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE"]
+segment1 {{
+start_extent = 0
+extent_count = 1
+type = "striped"
+stripe_count = 1
+stripes = ["pv0", 0]
+}}
+}}
+pool0_tdata {{
+id = "TDEX00-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE"]
+segment1 {{
+start_extent = 0
+extent_count = 1
+type = "striped"
+stripe_count = 1
+stripes = ["pv0", 1]
+}}
+}}
+pool0 {{
+id = "TPEX00-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE"]
+segment1 {{
+start_extent = 0
+extent_count = 1
+type = "thin-pool"
+metadata = "pool0_tmeta"
+pool = "pool0_tdata"
+chunk_size = 128
+}}
+}}
+thick_base {{
+id = "TKEX00-1111-2222-3333-4444-5555-666666"
+status = ["READ", "VISIBLE"]
+segment1 {{
+start_extent = 0
+extent_count = 2
+type = "striped"
+stripe_count = 1
+stripes = ["pv0", 2]
+}}
+}}
+thin_base {{
+id = "TBEX00-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE", "VISIBLE"]
+segment1 {{
+start_extent = 0
+extent_count = 2
+type = "thin"
+thin_pool = "pool0"
+device_id = 1
+external_origin = "thick_base"
+}}
+}}
+thin_snap {{
+id = "TSEX00-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE", "VISIBLE"]
+segment1 {{
+start_extent = 0
+extent_count = 2
+type = "thin"
+thin_pool = "pool0"
+device_id = 2
+origin = "thin_base"
+external_origin = "thick_base"
+}}
+}}
+}}
+}}"#,
+            pv = dashed(pv_uuid),
+        );
+
+        let dev = build_pv(pv_uuid, &vg_text, &pe_data);
+        let vgs = assemble_lvm(&[dev]);
+        assert_eq!(vgs.len(), 1);
+        let snap = vgs[0]
+            .lvs
+            .iter()
+            .find(|l| l.name == "thin_snap")
+            .expect("thin_snap LV");
+        assert_eq!(snap.segments[0].origin_lv.as_deref(), Some("thin_base"));
+        assert_eq!(
+            snap.segments[0].external_origin_lv.as_deref(),
+            Some("thick_base")
+        );
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&b0); // block 0 mapped in dm-thin
+        expected.extend_from_slice(&thick1); // block 1 falls back to thick_base external_origin!
+        assert_eq!(read_all(&**snap.device.as_ref().unwrap()), expected);
     }
 }

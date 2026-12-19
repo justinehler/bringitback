@@ -512,7 +512,11 @@
     "saveRepairedPhotoTitle": "Зберегти виправлене фото",
     "photoRepairedToast": "Виправлено «{{name}}»",
     "inspectNestedImage": "Оглянути образ диска всередині",
-    "nestedImageOpenedToast": "Відкрито вкладений образ диска «{{name}}»"
+    "nestedImageOpenedToast": "Відкрито вкладений образ диска «{{name}}»",
+    "retrySourceDrive": "Вихідний диск",
+    "retrySourceDriveAria": "Оригінальний вихідний диск для повторного читання нечитабельних секторів",
+    "retryNeedsSourceDrive": "Підключіть оригінальний вихідний диск окремо, щоб повторити читання нечитабельних секторів",
+    "retryStart": "Повторити"
   },
   "inspector": {
     "fsRecord": "Запис файлової системи",
@@ -1254,7 +1258,10 @@
     "unlockWdTitle": "Розблокувати міст WD на «{{name}}»",
     "unlockWdBody": "Цей корпус Western Digital шифрує сектори через USB-міст. Введіть пароль диска або залиште порожнім, якщо пароль не встановлено.",
     "wdPasswordOptional": "Пароль диска (порожньо, якщо немає)",
-    "wdPasswordPlaceholder": "Необов'язковий пароль"
+    "wdPasswordPlaceholder": "Необов'язковий пароль",
+    "runQuickTriage": "Швидка перевірка",
+    "runQuickTriageTooltip": "Перевірити диск на очищення TRIM, пошкоджені сектори, підроблену ємність або апаратне шифрування перед скануванням",
+    "noIssuesFoundToast": "Швидка перевірка не виявила термінових проблем на цьому диску."
   },
   "chk": {
     "bannerText": "На цьому томі знайдено фрагменти Windows CHKDSK (FOUND.000 / .CHK).",

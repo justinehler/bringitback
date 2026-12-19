@@ -464,7 +464,11 @@
     "saveRepairedPhotoTitle": "ذخیره عکس تعمیرشده",
     "photoRepairedToast": "«{{name}}» تعمیر شد",
     "inspectNestedImage": "بررسی درون ایمیج دیسک",
-    "nestedImageOpenedToast": "ایمیج دیسک تودرتو «{{name}}» باز شد"
+    "nestedImageOpenedToast": "ایمیج دیسک تودرتو «{{name}}» باز شد",
+    "retrySourceDrive": "درایو مبدأ",
+    "retrySourceDriveAria": "درایو مبدأ اصلی برای تلاش مجدد جهت خواندن سکتورهای ناخوانا",
+    "retryNeedsSourceDrive": "برای تلاش مجدد خواندن سکتورهای ناخوانا، درایو مبدأ اصلی را جداگانه متصل کنید",
+    "retryStart": "تلاش مجدد"
   },
   "inspector": {
     "fsRecord": "رکورد سیستم فایل",
@@ -1172,7 +1176,10 @@
     "unlockWdTitle": "باز کردن پل WD در «{{name}}»",
     "unlockWdBody": "این محفظه Western Digital سکتورها را از طریق پل USB رمزگذاری می‌کند. رمز عبور دیسک را وارد کنید یا اگر رمزی تنظیم نشده خالی بگذارید.",
     "wdPasswordOptional": "رمز دیسک (در صورت نبود خالی بگذارید)",
-    "wdPasswordPlaceholder": "رمز اختیاری"
+    "wdPasswordPlaceholder": "رمز اختیاری",
+    "runQuickTriage": "ارزیابی سریع",
+    "runQuickTriageTooltip": "پیش از اسکن، این درایو را از نظر پاک‌سازی TRIM، سکتورهای خراب، ظرفیت جعلی یا رمزنگاری سخت‌افزاری بررسی کنید",
+    "noIssuesFoundToast": "ارزیابی سریع مشکل فوری در این درایو پیدا نکرد."
   },
   "chk": {
     "bannerText": "قطعات Windows CHKDSK (FOUND.000 / .CHK) در این درایو پیدا شد.",

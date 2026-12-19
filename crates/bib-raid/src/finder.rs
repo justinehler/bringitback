@@ -625,6 +625,37 @@ fn raid6_row(layout: ParityLayout, n: usize, stripe: u64) -> (usize, usize, Vec<
     (p, q, order)
 }
 
+/// Builds a sorted, deduplicated list of stripe/chunk indices covering both the start
+/// of `[0, total)` and evenly spread positions across the entire range so sparse arrays
+/// whose non-zero data begins well past `data_offset` are reliably sampled across all
+/// rotating parity slots.
+fn sample_indices(total: u64, max_samples: usize) -> Vec<u64> {
+    if total == 0 || max_samples == 0 {
+        return Vec::new();
+    }
+    let budget = max_samples.saturating_mul(4).max(max_samples);
+    if total <= budget as u64 {
+        return (0..total).collect();
+    }
+    let mut idxs = Vec::with_capacity(budget);
+    let head = (max_samples / 2).max(1) as u64;
+    for i in 0..head.min(total) {
+        idxs.push(i);
+    }
+    let spread_count = (budget - idxs.len()).max(1) as u64;
+    let start = head.min(total);
+    let span = total - start;
+    let bucket = (span / spread_count).max(1);
+    for k in 0..spread_count {
+        let base = start + k.saturating_mul(span) / spread_count;
+        let s = (base + (k % bucket)).min(total - 1);
+        idxs.push(s);
+    }
+    idxs.sort_unstable();
+    idxs.dedup();
+    idxs
+}
+
 /// Order-independent RAID 6 pre-scan: on a true RAID 6 stripe, `XOR(all N members) == Q`!
 ///
 /// Returns `(p_match_rate, non_zero_stripes, observed_q_by_stripe)` where each entry in
@@ -641,7 +672,6 @@ fn raid6_prescan(
     if total_stripes == 0 {
         return (0.0, 0, Vec::new());
     }
-    let sample_stripes = total_stripes.min(max_stripes as u64);
     let win = (stripe_size as usize).min(512);
     let mut non_zero = 0usize;
     let mut matched = 0usize;
@@ -649,7 +679,7 @@ fn raid6_prescan(
     let mut bufs: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; win]).collect();
     let mut xall = vec![0u8; win];
 
-    for s in 0..sample_stripes {
+    for s in sample_indices(total_stripes, max_stripes) {
         let off = data_offset + s * stripe_size;
         let mut ok = true;
         let mut any_nz = false;
@@ -668,21 +698,26 @@ fn raid6_prescan(
             continue;
         }
         non_zero += 1;
-        // If `xall == 0` it looks like RAID 5 (unless Q happened to be zero too).
-        // Check which physical member equals `xall` (the Q disk!).
-        let mut q_hits = Vec::new();
-        for (idx, b) in bufs.iter().enumerate() {
-            if b == &xall {
-                q_hits.push(idx);
-            }
-        }
-        if !q_hits.is_empty() {
-            matched += 1;
-            if q_hits.len() == 1 && !is_all_zero(&xall) {
-                if let Some(&q_idx) = q_hits.first() {
-                    observed_q.push((s, q_idx));
+        // Ignore trivial `xall == 0` matches: on a RAID 5 array with sparse zero chunks,
+        // `XOR(all N) == 0` equals any zero member chunk and would false-score as RAID 6.
+        if !is_all_zero(&xall) {
+            let mut q_hits = Vec::new();
+            for (idx, b) in bufs.iter().enumerate() {
+                if b == &xall {
+                    q_hits.push(idx);
                 }
             }
+            if !q_hits.is_empty() {
+                matched += 1;
+                if q_hits.len() == 1 {
+                    if let Some(&q_idx) = q_hits.first() {
+                        observed_q.push((s, q_idx));
+                    }
+                }
+            }
+        }
+        if non_zero >= max_stripes {
+            break;
         }
     }
     if non_zero == 0 {
@@ -707,7 +742,6 @@ fn raid6_verify_pq(
     if total_stripes == 0 {
         return (0.0, 0);
     }
-    let sample_stripes = total_stripes.min(max_stripes as u64);
     let win = (stripe_size as usize).min(512);
     let mut bufs: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; win]).collect();
     let mut calc_p = vec![0u8; win];
@@ -715,7 +749,7 @@ fn raid6_verify_pq(
     let mut non_zero = 0usize;
     let mut matched = 0usize;
 
-    for s in 0..sample_stripes {
+    for s in sample_indices(total_stripes, max_stripes) {
         let off = data_offset + s * stripe_size;
         let mut ok = true;
         let mut any_nz = false;
@@ -756,6 +790,9 @@ fn raid6_verify_pq(
         } else if non_zero >= 3 && matched == 0 {
             // Early exit on obvious mismatch.
             return (0.0, non_zero);
+        }
+        if non_zero >= max_stripes {
+            break;
         }
     }
     if non_zero == 0 {
@@ -924,14 +961,13 @@ fn raid10_mirror_match_rate(
     } else {
         (array_chunks * copies).div_ceil(n) / u64::from(layout.far)
     };
-    let sample_chunks = array_chunks.min(max_chunks as u64);
     let win = (stripe_size as usize).min(512);
     let mut buf_a = vec![0u8; win];
     let mut buf_b = vec![0u8; win];
     let mut non_zero = 0usize;
     let mut matched = 0usize;
 
-    for chunk in 0..sample_chunks {
+    for chunk in sample_indices(array_chunks, max_chunks) {
         let c = chunk * u64::from(layout.near);
         let mut dev = c % n;
         let mut base = c / n;
@@ -995,6 +1031,9 @@ fn raid10_mirror_match_rate(
             matched += 1;
         } else if non_zero >= 3 && matched == 0 {
             return (0.0, non_zero);
+        }
+        if non_zero >= max_chunks {
+            break;
         }
     }
     if non_zero == 0 {
@@ -2399,5 +2438,111 @@ mod tests {
             zero_res.is_empty(),
             "expected no candidates on blank disks: {zero_res:#?}"
         );
+    }
+
+    #[test]
+    fn raid6_prescan_rejects_sparse_raid5_and_samples_across_sparse_raid6_and_raid10() {
+        let chunk = 4 * K;
+
+        // 1. 4-disk RAID 5 where 1 data chunk per stripe is all zeros (sparse zero chunk):
+        //    `XOR(all 4) == 0` matches the zero disk, which must NOT false-score as RAID 6!
+        let mut r5_logical = vec![0u8; 3 * 16 * chunk];
+        for stripe in 0..16 {
+            let base = stripe * 3 * chunk;
+            for (i, b) in r5_logical[base..base + chunk].iter_mut().enumerate() {
+                *b = ((stripe * 17 + i) & 0xFF) as u8 | 1;
+            }
+            for (i, b) in r5_logical[base + chunk..base + 2 * chunk]
+                .iter_mut()
+                .enumerate()
+            {
+                *b = ((stripe * 31 + i + 5) & 0xFF) as u8 | 1;
+            }
+            // Third data chunk in each stripe stays all-zero!
+        }
+        let r5_raw = encode_raid5(ParityLayout::LeftSymmetric, 4, chunk, &r5_logical);
+        let r5_devs: Vec<Arc<dyn BlockDevice>> = r5_raw
+            .into_iter()
+            .map(|d| Arc::new(MemoryBlockDevice::new(d)) as Arc<dyn BlockDevice>)
+            .collect();
+        let avail5 = r5_devs[0].len();
+        let (pre_rate, pre_nz, observed_q) = raid6_prescan(&r5_devs, 0, avail5, chunk as u64, 32);
+        assert!(pre_nz > 0);
+        assert_eq!(
+            pre_rate, 0.0,
+            "sparse RAID 5 must not false-score as RAID 6"
+        );
+        assert!(observed_q.is_empty());
+
+        // 2. Sparse RAID 6 where the first 80 stripes (> max_stripes = 16) are all zeros and
+        //    non-zero data lives only in the second half of the disk.
+        let total_stripes = 160usize;
+        let mut r6_logical = vec![0u8; 2 * total_stripes * chunk];
+        for stripe in 90..total_stripes {
+            let base = stripe * 2 * chunk;
+            for (i, b) in r6_logical[base..base + 2 * chunk].iter_mut().enumerate() {
+                *b = ((stripe * 29 + i * 7 + 3) & 0xFF) as u8 | 1;
+            }
+        }
+        let r6_raw = encode_raid6(ParityLayout::LeftSymmetric, 4, chunk, &r6_logical);
+        let r6_devs: Vec<Arc<dyn BlockDevice>> = r6_raw
+            .into_iter()
+            .map(|d| Arc::new(MemoryBlockDevice::new(d)) as Arc<dyn BlockDevice>)
+            .collect();
+        let avail6 = r6_devs[0].len();
+        let (r6_pre, r6_nz, r6_q) = raid6_prescan(&r6_devs, 0, avail6, chunk as u64, 16);
+        assert!(
+            r6_nz >= 8,
+            "expected spread samples to find non-zero stripes"
+        );
+        assert!(
+            r6_pre > 0.99,
+            "expected 100% RAID6 prescan match, got {r6_pre}"
+        );
+        assert!(!r6_q.is_empty());
+        let (pq_rate, pq_nz) = raid6_verify_pq(
+            &r6_devs,
+            0,
+            avail6,
+            chunk as u64,
+            ParityLayout::LeftSymmetric,
+            &[0, 1, 2, 3],
+            16,
+        );
+        assert!(pq_nz >= 8);
+        assert!(pq_rate > 0.99);
+
+        // 3. Sparse RAID 10 where the first 80 array chunks (> max_chunks = 16) are all zeros.
+        let mut r10_logical = vec![0u8; 160 * chunk];
+        for c in 90..160 {
+            let base = c * chunk;
+            for (i, b) in r10_logical[base..base + chunk].iter_mut().enumerate() {
+                *b = ((c * 13 + i * 3 + 1) & 0xFF) as u8 | 1;
+            }
+        }
+        let r10_raw = encode_raid10_near2(4, chunk, &r10_logical);
+        let r10_devs: Vec<Arc<dyn BlockDevice>> = r10_raw
+            .into_iter()
+            .map(|d| Arc::new(MemoryBlockDevice::new(d)) as Arc<dyn BlockDevice>)
+            .collect();
+        let avail10 = r10_devs[0].len();
+        let (m_rate, m_nz) = raid10_mirror_match_rate(
+            &r10_devs,
+            0,
+            avail10,
+            chunk as u64,
+            Raid10Layout {
+                near: 2,
+                far: 1,
+                offset: false,
+            },
+            &[0, 1, 2, 3],
+            16,
+        );
+        assert!(
+            m_nz >= 8,
+            "expected spread samples to find non-zero RAID10 chunks"
+        );
+        assert!(m_rate > 0.99);
     }
 }

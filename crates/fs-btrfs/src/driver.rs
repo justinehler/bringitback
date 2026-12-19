@@ -161,6 +161,8 @@ impl FilesystemDriver for BtrfsDriver {
                 "checksum_valid": chosen.csum == Verify::Ok,
                 "primary_superblock_damaged": chosen.mirror != 0,
                 "nodesize": sb.nodesize,
+                "num_devices": sb.num_devices,
+                "devid": sb.dev_item.devid,
             }),
         })
     }
@@ -2317,5 +2319,33 @@ mod tests {
         }
         assert_eq!(visited, 100_000);
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn probe_exposes_num_devices_and_devid_for_pool_discovery() {
+        use crate::checksum::{compute, CsumType};
+        use crate::structs::{MAGIC, SUPER_INFO_OFFSET, SUPER_INFO_SIZE};
+
+        let mut img = vec![0u8; 128 * 1024];
+        let sb_off = SUPER_INFO_OFFSET as usize;
+        let sb = &mut img[sb_off..sb_off + SUPER_INFO_SIZE];
+        sb[0x20..0x30].copy_from_slice(&[0xAB; 16]); // fsid
+        sb[0x30..0x38].copy_from_slice(&SUPER_INFO_OFFSET.to_le_bytes()); // bytenr
+        sb[0x40..0x48].copy_from_slice(&MAGIC);
+        sb[0x48..0x50].copy_from_slice(&7u64.to_le_bytes()); // generation
+        sb[0x70..0x78].copy_from_slice(&(128 * 1024u64).to_le_bytes()); // total_bytes
+        sb[0x88..0x90].copy_from_slice(&3u64.to_le_bytes()); // num_devices = 3
+        sb[0x90..0x94].copy_from_slice(&4096u32.to_le_bytes()); // sectorsize
+        sb[0x94..0x98].copy_from_slice(&16384u32.to_le_bytes()); // nodesize
+        sb[0x9c..0xa0].copy_from_slice(&4096u32.to_le_bytes()); // stripesize
+        sb[0xc4..0xc6].copy_from_slice(&0u16.to_le_bytes()); // crc32c
+        sb[0xc9..0xd1].copy_from_slice(&2u64.to_le_bytes()); // dev_item.devid = 2
+        let csum = compute(CsumType::Crc32c, &sb[0x20..]).unwrap();
+        sb[0..32].copy_from_slice(&csum);
+
+        let dev = bib_io::MemoryBlockDevice::new(img);
+        let probe = BtrfsDriver::new().probe(&dev).unwrap();
+        assert_eq!(probe.details["num_devices"].as_u64(), Some(3));
+        assert_eq!(probe.details["devid"].as_u64(), Some(2));
     }
 }
