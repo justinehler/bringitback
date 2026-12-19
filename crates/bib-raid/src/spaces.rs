@@ -2101,6 +2101,26 @@ pub fn read_pool_metadata(dev: &Arc<dyn BlockDevice>) -> Option<StoragePoolMetad
     best
 }
 
+/// Reads the raw reassembled `SDBB` records for the highest-generation `SDBC` on `dev`.
+#[doc(hidden)]
+pub fn read_raw_sdbb_records_for_device(dev: &Arc<dyn BlockDevice>) -> Vec<Vec<u8>> {
+    for part_dev in resolve_member_partitions(dev) {
+        let Some(header) = read_spacedb_header_direct(&*part_dev) else {
+            continue;
+        };
+        let mut sdbcs = scan_sdbc_headers(&*part_dev, &header, &header.pool_guid_raw);
+        sdbcs.sort_by_key(|a| std::cmp::Reverse((a.checksum_ok, a.generation)));
+        if let Some(sdbc) = sdbcs.first() {
+            let mut w = Vec::new();
+            let (recs, _) = read_sdbb_records(&*part_dev, sdbc, &mut w);
+            if !recs.is_empty() {
+                return recs;
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Scans `devs` for Windows Storage Spaces members (either partition slices or whole GPT
 /// disks — inspecting all Storage Spaces partitions per disk), ranks `SDBC` headers by
 /// descending 64-bit command serial number (falling back to the next healthy member if the

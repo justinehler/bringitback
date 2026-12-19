@@ -367,16 +367,16 @@ impl EncrcdsaHeader {
         };
 
         // Validate PKCS#7 padding in constant-ish time; invalid padding means wrong password.
-        // Modern macOS `hdiutil` (`0x80000001` AES-192-CBC) may append a 4- or 8-byte
-        // trailer (e.g. `"CKIE"` / flags) after the `aes_key || hmac_key` pair before
-        // PKCS#7 padding, so accept 4-byte-aligned unpadded lengths >= `aes_len + 20`
-        // matching the ciphertext blob size (48 B -> AES-128, 64 B -> AES-256).
+        // Modern macOS `hdiutil` (`0x80000001` AES-192-CBC) appends a 5-byte `"CKIE\0"`
+        // magic trailer after `aes_key || hmac_key` before PKCS#7 padding (41 bytes ->
+        // 48-byte ciphertext for AES-128; 57 bytes -> 64-byte ciphertext for AES-256),
+        // while legacy v1/v2 `3DES-EDE-CBC` keyblobs omit the trailer (36 or 52 bytes).
         let unpadded = pkcs7_unpad(&pt, block_len).ok_or(CryptoError::WrongCredentials)?;
         let (aes_len, hmac_len) = match unpadded.len() {
             36 => (16usize, 20usize), // AES-128 + HMAC-SHA1
             52 => (32usize, 20usize), // AES-256 + HMAC-SHA1
-            40 | 44 if pt.len() == 48 => (16usize, 20usize),
-            56 | 60 if pt.len() == 64 => (32usize, 20usize),
+            41 if unpadded.get(36..41) == Some(b"CKIE\0") => (16usize, 20usize),
+            57 if unpadded.get(52..57) == Some(b"CKIE\0") => (32usize, 20usize),
             _ => return Err(CryptoError::WrongCredentials),
         };
         let aes = Aes::new(
@@ -1631,5 +1631,42 @@ mod tests {
         let mut got = vec![0u8; plain.len()];
         open.read_exact_at(0, &mut got).unwrap();
         assert_eq!(got, plain);
+    }
+
+    #[test]
+    fn encrypted_dmg_v2_real_macos15_ckie_keyblob_unwrap() {
+        // Real macOS 15 `hdiutil` AES-256 sparsebundle token `pwheader` (`0x80000001`,
+        // AES-192-CBC, 8-byte zero-padded IV, 57-byte plaintext = 32B AES-256 key ||
+        // 20B HMAC-SHA1 key || "CKIE\0" + 7 bytes of 0x07 PKCS#7 padding).
+        let hdr = EncrcdsaHeader {
+            version: 2,
+            uuid: "2477adfc-53c9-496b-93cd-679236503b76".to_string(),
+            block_size: 4096,
+            data_offset: 0,
+            data_size: 4096,
+            kdf_algorithm: 103,
+            kdf_iteration_count: 263_157,
+            kdf_salt: vec![
+                0xd1, 0x30, 0xb3, 0x02, 0xbd, 0x36, 0xfc, 0x81, 0x1b, 0xaa, 0x0e, 0x93, 0xc8, 0x1c,
+                0xf0, 0x0c, 0xd1, 0x99, 0xe4, 0xb9,
+            ],
+            blob_enc_iv: vec![0xa3, 0x65, 0x37, 0x35, 0xb7, 0xd7, 0xe2, 0x58],
+            blob_enc_key_bits: 192,
+            blob_enc_algorithm: ENCRCDSA_ALG_APPLE_AES,
+            encrypted_keyblob: vec![
+                0x02, 0xb6, 0x89, 0xf9, 0x9b, 0xca, 0x52, 0x54, 0x4c, 0x62, 0xfe, 0xa1, 0x25, 0x0c,
+                0xa4, 0x3d, 0xad, 0x22, 0x75, 0x2b, 0xeb, 0xc2, 0x9d, 0x9e, 0x5c, 0xb2, 0x4b, 0x38,
+                0x0c, 0xee, 0x7e, 0x97, 0x02, 0x55, 0x50, 0xf2, 0x8d, 0x7f, 0xcc, 0x0a, 0xf6, 0x0c,
+                0xaa, 0x79, 0x0f, 0xe8, 0x64, 0xae, 0x72, 0xd5, 0x8e, 0x57, 0x7b, 0x3f, 0xd4, 0xe7,
+                0xd5, 0xec, 0x76, 0x22, 0xe6, 0x7b, 0xb7, 0xba,
+            ],
+        };
+
+        assert!(matches!(
+            hdr.unwrap_keys(b"wrong-passphrase-for-bringitback"),
+            Err(CryptoError::WrongCredentials)
+        ));
+        let keys = hdr.unwrap_keys(b"bringitback-real-macos-aes256").unwrap();
+        assert_eq!(keys.key_bits(), 256);
     }
 }

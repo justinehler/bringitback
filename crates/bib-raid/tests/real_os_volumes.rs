@@ -533,6 +533,21 @@ fn real_windows_storage_spaces_pool() {
                     for ex in meta.extents.iter().take(12) {
                         eprintln!("    EXTENT {ex:?}");
                     }
+                    if meta.spaces.is_empty() || meta.extents.is_empty() {
+                        let raw_recs = bib_raid::spaces::read_raw_sdbb_records_for_device(d);
+                        let mut t3 = 0usize;
+                        let mut t4 = 0usize;
+                        for (idx, r) in raw_recs.iter().enumerate() {
+                            let ty = r.first().copied().unwrap_or(0);
+                            if ty == 3 && t3 < 4 {
+                                t3 += 1;
+                                eprintln!("    RAW T3[{idx}] len={}: {:02x?}", r.len(), r);
+                            } else if ty == 4 && t4 < 10 {
+                                t4 += 1;
+                                eprintln!("    RAW T4[{idx}] len={}: {:02x?}", r.len(), r);
+                            }
+                        }
+                    }
                 }
             }
         }

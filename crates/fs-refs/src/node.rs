@@ -126,12 +126,14 @@ fn parse_node_at(b: &[u8], n: usize) -> Option<Node> {
         flags,
         ..Node::default()
     };
+    let mut offsets = Vec::with_capacity(count.min(256));
     for i in 0..count {
         // Low 16 bits hold the row offset (upper 16 bits may be 0xFFFF or flags).
         let o = usize::from(le16(b, n + is + 4 * i));
         if !used.insert(o) {
             continue;
         }
+        offsets.push(o);
         let Some(r) = parse_row(b, n, o, lo, hi) else {
             continue;
         };
@@ -140,6 +142,33 @@ fn parse_node_at(b: &[u8], n: usize) -> Option<Node> {
         } else {
             node.rows.push(r);
         }
+    }
+    // ReFS 3.x compact Data Run Table leaf nodes (`flags & 0x08 != 0`, e.g. `0x0e`)
+    // store raw 24-byte extent descriptors directly at each index offset without a
+    // 16-byte `RowHeader`. When standard row parsing yields no non-empty rows, expose
+    // each 24-byte descriptor as a keyless row value for `parse_extent_row`.
+    if level == 0
+        && (flags & 0x08) != 0
+        && !offsets.is_empty()
+        && node
+            .rows
+            .iter()
+            .all(|r| r.key.is_empty() && r.value.is_empty())
+        && offsets
+            .iter()
+            .all(|&o| o >= ds && o.checked_add(24).is_some_and(|e| e <= de))
+    {
+        node.rows.clear();
+        for o in offsets {
+            node.rows.push(Row {
+                key: Vec::new(),
+                value: slice(b, n + o, 24).to_vec(),
+                flags: 0,
+                offset: o,
+                block: 0,
+            });
+        }
+        return Some(node);
     }
     // Walk the data area for rows no index entry references.
     let mut o = ds;
