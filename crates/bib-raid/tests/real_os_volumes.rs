@@ -596,17 +596,28 @@ fn real_windows_storage_spaces_pool() {
             .device
             .as_ref()
             .unwrap_or_else(|e| panic!("Storage Space {} failed to open: {e}", exp.space_name));
-        if list_partitions(dev.as_ref()).is_empty()
-            && !read_exact_opt(dev.as_ref(), 0, 512).is_some_and(|b| &b[3..11] == b"NTFS    ")
-        {
+        let parts = list_partitions(dev.as_ref());
+        let has_ntfs = read_exact_opt(dev.as_ref(), 0, 512)
+            .is_some_and(|b| &b[3..11] == b"NTFS    ")
+            || parts.iter().any(|&(off, _)| {
+                read_exact_opt(dev.as_ref(), off, 512).is_some_and(|b| &b[3..11] == b"NTFS    ")
+            });
+        if !has_ntfs {
             eprintln!(
-                "  SPACES OFFSET DIAG space={:?} id={} len={} head0={:02x?} head512={:02x?}",
+                "  SPACES OFFSET DIAG space={:?} id={} len={} parts={parts:x?} head0={:02x?} head512={:02x?} head4096={:02x?}",
                 sp.space_name,
                 sp.space.space_id,
                 dev.len(),
                 read_exact_opt(dev.as_ref(), 0, 32),
                 read_exact_opt(dev.as_ref(), 512, 32),
+                read_exact_opt(dev.as_ref(), 4096, 32),
             );
+            for &(off, len) in &parts {
+                eprintln!(
+                    "    PART off={off:#x} len={len:#x} head={:02x?}",
+                    read_exact_opt(dev.as_ref(), off, 32)
+                );
+            }
             if let Some(meta) = bib_raid::spaces::read_pool_metadata(&devs[0]) {
                 eprintln!("  SPACES ALL EXTENTS (count={}):", meta.extents.len());
                 for ex in &meta.extents {
@@ -614,17 +625,28 @@ fn real_windows_storage_spaces_pool() {
                 }
             }
             for (di, d) in devs.iter().enumerate() {
-                let mut hits = Vec::new();
+                let mut efi_hits = Vec::new();
+                let mut ntfs_hits = Vec::new();
                 let mut off = 0u64;
-                while off + 0x208 <= d.len() {
+                while off + 0x1008 <= d.len() {
+                    if let Some(b) = read_exact_opt(d.as_ref(), off, 16) {
+                        if &b[3..11] == b"NTFS    " {
+                            ntfs_hits.push(format!("{off:#x}"));
+                        }
+                    }
                     if let Some(sig) = read_exact_opt(d.as_ref(), off + 0x200, 8) {
                         if sig == b"EFI PART" {
-                            hits.push(format!("{off:#x}"));
+                            efi_hits.push(format!("{off:#x}(512)"));
+                        }
+                    }
+                    if let Some(sig) = read_exact_opt(d.as_ref(), off + 0x1000, 8) {
+                        if sig == b"EFI PART" {
+                            efi_hits.push(format!("{off:#x}(4096)"));
                         }
                     }
                     off += 1 << 20; // 1 MiB stride
                 }
-                eprintln!("  DISK[{di}] EFI PART hits (1 MiB stride): {hits:?}");
+                eprintln!("  DISK[{di}] EFI={efi_hits:?} NTFS={ntfs_hits:?}");
             }
         }
         verify_space_files(dev, exp, "healthy-3-disks");
