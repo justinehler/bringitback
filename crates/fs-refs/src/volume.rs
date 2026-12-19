@@ -584,40 +584,52 @@ fn parse_v3_data(
     cmap: Option<&ContainerMap>,
 ) -> Data {
     // Try non-resident Data Run Table (embedded B+ tree whose leaves hold 24-byte
-    // extent descriptors).
-    if let Some((dr_node, dr_root)) = Node::parse_with_root(av, 0) {
-        if dr_root.len() >= 0x40 {
-            let dr_alloc = le64(dr_root, 0x30);
-            let dr_size = le64(dr_root, 0x38);
-            if *alloc == 0 && dr_alloc > 0 {
-                *alloc = dr_alloc;
-            }
-            if *size == 0 && dr_size > 0 {
-                *size = dr_size;
-            }
+    // extent descriptors), both at offset 0 and after the ReFS 3.14 12-byte attribute
+    // wrapper (`av[0x08]` = descriptor offset, typically `0x0C`).
+    let mut table_offsets = [0usize, 0usize];
+    let mut table_count = 1usize;
+    if av.len() >= 12 {
+        let desc_off = le32(av, 0x08) as usize;
+        if desc_off >= 8 && desc_off < av.len() && desc_off != 0 {
+            table_offsets[1] = desc_off;
+            table_count = 2;
         }
-        let mut extent_rows: Vec<Row> = Vec::new();
-        if dr_node.level == 0 {
-            extent_rows.extend(dr_node.rows);
-        } else if let (Some(d), Some(geo)) = (dev, g) {
-            for r in &dr_node.rows {
-                if extent_rows.len() >= MAX_RUNS {
-                    break;
+    }
+    for start_off in table_offsets.into_iter().take(table_count) {
+        if let Some((dr_node, dr_root)) = Node::parse_with_root(av, start_off) {
+            if dr_root.len() >= 0x40 {
+                let dr_alloc = le64(dr_root, 0x30);
+                let dr_size = le64(dr_root, 0x38);
+                if *alloc == 0 && dr_alloc > 0 {
+                    *alloc = dr_alloc;
                 }
-                let child = BlockRef::parse(&r.value, 0, geo);
-                let t = walk_mapped(d, geo, &child, cmap, MAX_NODES);
-                extent_rows.extend(t.rows);
+                if *size == 0 && dr_size > 0 {
+                    *size = dr_size;
+                }
             }
-        }
-        let mut runs: Vec<Run> = extent_rows
-            .iter()
-            .take(MAX_RUNS)
-            .filter_map(|r| parse_extent_row(&r.key, &r.value, g, cmap))
-            .collect();
-        if !runs.is_empty() {
-            // ReFS extent rows may be stored out of VCN order.
-            runs.sort_by_key(|r| r.vcn);
-            return Data::Runs(runs);
+            let mut extent_rows: Vec<Row> = Vec::new();
+            if dr_node.level == 0 {
+                extent_rows.extend(dr_node.rows);
+            } else if let (Some(d), Some(geo)) = (dev, g) {
+                for r in &dr_node.rows {
+                    if extent_rows.len() >= MAX_RUNS {
+                        break;
+                    }
+                    let child = BlockRef::parse(&r.value, 0, geo);
+                    let t = walk_mapped(d, geo, &child, cmap, MAX_NODES);
+                    extent_rows.extend(t.rows);
+                }
+            }
+            let mut runs: Vec<Run> = extent_rows
+                .iter()
+                .take(MAX_RUNS)
+                .filter_map(|r| parse_extent_row(&r.key, &r.value, g, cmap))
+                .collect();
+            if !runs.is_empty() {
+                // ReFS extent rows may be stored out of VCN order.
+                runs.sort_by_key(|r| r.vcn);
+                return Data::Runs(runs);
+            }
         }
     }
     // Resident / inline file data (ReFS 3.11–3.14, < 2 KiB, or empty file).

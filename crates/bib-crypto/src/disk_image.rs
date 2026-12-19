@@ -322,29 +322,6 @@ impl EncrcdsaHeader {
                 tdes.cbc_decrypt(iv, &mut pt);
                 8usize
             }
-            ENCRCDSA_ALG_APPLE_AES
-                if self.blob_enc_key_bits == 192 && self.blob_enc_iv.len() == 8 =>
-            {
-                if !pt.len().is_multiple_of(8) {
-                    return Err(CryptoError::Corrupt(
-                        "invalid 3DES keyblob parameters".into(),
-                    ));
-                }
-                let dk = pbkdf2(
-                    HashAlg::Sha1,
-                    passphrase,
-                    &self.kdf_salt,
-                    self.kdf_iteration_count,
-                    24,
-                )?;
-                let mut iv = [0u8; 8];
-                if let Some(src) = self.blob_enc_iv.get(..8) {
-                    iv.copy_from_slice(src);
-                }
-                let tdes = TripleDes::new(&dk)?;
-                tdes.cbc_decrypt(iv, &mut pt);
-                8usize
-            }
             ENCRCDSA_ALG_AES | ENCRCDSA_ALG_APPLE_AES => {
                 let key_len = match self.blob_enc_key_bits {
                     128 => 16usize,
@@ -356,7 +333,10 @@ impl EncrcdsaHeader {
                         )))
                     }
                 };
-                if !pt.len().is_multiple_of(16) || self.blob_enc_iv.len() < 16 {
+                // Modern macOS `hdiutil` (`0x80000001`, AES-192-CBC) writes an 8-byte
+                // `blob_enc_iv_size` into the 32-byte zero-padded IV slot, so accept
+                // IVs of 8..=32 bytes and zero-pad short IVs to the 16-byte AES block.
+                if !pt.len().is_multiple_of(16) || self.blob_enc_iv.len() < 8 {
                     return Err(CryptoError::Corrupt(
                         "invalid AES keyblob parameters".into(),
                     ));
@@ -369,8 +349,11 @@ impl EncrcdsaHeader {
                     key_len,
                 )?;
                 let mut iv = [0u8; 16];
-                if let Some(src) = self.blob_enc_iv.get(..16) {
-                    iv.copy_from_slice(src);
+                let iv_take = self.blob_enc_iv.len().min(16);
+                if let (Some(dst), Some(src)) =
+                    (iv.get_mut(..iv_take), self.blob_enc_iv.get(..iv_take))
+                {
+                    dst.copy_from_slice(src);
                 }
                 let aes = Aes::new(&dk)?;
                 cbc_decrypt(&aes, iv, &mut pt);

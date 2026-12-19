@@ -28,7 +28,7 @@ pub enum RaidCmd {
     Detect(DetectArgs),
     /// Assemble an array or volume (automatically, or from manual parameters) and
     /// inspect it or copy it to an image
-    Assemble(AssembleArgs),
+    Assemble(Box<AssembleArgs>),
 }
 
 #[derive(Args)]
@@ -194,7 +194,7 @@ pub fn raid(cmd: RaidCmd) -> CliResult {
     match cmd {
         RaidCmd::Probe(a) => probe(a),
         RaidCmd::Detect(a) => detect(a),
-        RaidCmd::Assemble(a) => assemble(a),
+        RaidCmd::Assemble(a) => assemble(*a),
     }
 }
 

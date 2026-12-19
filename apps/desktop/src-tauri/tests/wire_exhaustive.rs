@@ -474,6 +474,7 @@ fn typescript_viewport_requests_deserialize_with_their_defaults() {
         "onlyVerified": true,
         "onlyDeleted": true,
         "onlyIds": ["e7", "x3-9"],
+        "excludeIds": ["e9"],
         "hideDuplicates": false,
         "foldDuplicates": true,
         "sort": "source",
@@ -508,6 +509,7 @@ fn typescript_viewport_requests_deserialize_with_their_defaults() {
         r.only_ids.as_deref(),
         Some(&["e7".to_string(), "x3-9".into()][..])
     );
+    assert_eq!(r.exclude_ids, ["e9"]);
     assert_eq!(r.sort, ViewportSort::Source);
     let r: ViewportRequest = serde_json::from_value(serde_json::json!({
         "scope": {"kind": "subtree", "rootId": "x2-5"},

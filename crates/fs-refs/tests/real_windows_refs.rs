@@ -366,24 +366,34 @@ fn real_windows_refs_vhdx() {
                 assert_eq!(entry.kind, EntryKind::File, "{path} must be a regular file");
                 let actual = read_all_entry(fs.as_ref(), entry);
                 if entry.size != expected.len() as u64 || actual != expected {
+                    eprintln!(
+                        "  MISMATCH {path}: size={} expected={} extents={:?} meta={}",
+                        entry.size,
+                        expected.len(),
+                        entry.extents,
+                        entry.fs_meta
+                    );
                     if let Ok(rfs) = fs_refs::volume::RefsFs::open(vol.clone()) {
                         if let Some(cur) = rfs.current() {
                             let (objs, _) = rfs.objects(cur);
-                            if let Some(root_ref) = objs.get(&0x600) {
-                                let t = rfs.walk_with(root_ref, &rfs.containers);
+                            let fname = path.rsplit('/').next().unwrap_or(path);
+                            for (oid, obj_ref) in &objs {
+                                if *oid < 0x600 {
+                                    continue;
+                                }
+                                let t = rfs.walk_with(obj_ref, &rfs.containers);
                                 for (idx, r) in t.rows.iter().enumerate() {
-                                    if r.key.len() >= 4
-                                        && r.key[0] == 0x30
-                                        && r.key[1] == 0x00
-                                        && r.key[2] == 0x01
-                                        && r.key[3] == 0x00
+                                    if let Some(fs_refs::volume::Entry::File { name, .. }) =
+                                        rfs.parse_entry_with(r, &rfs.containers)
                                     {
-                                        eprintln!(
-                                            "  FILE ROW[{idx}] flags=0x{:04x} val_len={} val={:02x?}",
-                                            r.flags,
-                                            r.value.len(),
-                                            &r.value[..r.value.len().min(360)]
-                                        );
+                                        if name.eq_ignore_ascii_case(fname) {
+                                            eprintln!(
+                                                "  MATCHED ROW oid=0x{oid:x} idx={idx} flags=0x{:04x} val_len={} val={:02x?}",
+                                                r.flags,
+                                                r.value.len(),
+                                                &r.value[..r.value.len().min(512)]
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -396,9 +406,22 @@ fn real_windows_refs_vhdx() {
                     "size mismatch for {path} ({label})"
                 );
                 assert_eq!(
-                    actual, expected,
-                    "byte-for-byte mismatch for {path} ({label})"
+                    actual.len(),
+                    expected.len(),
+                    "read length mismatch for {path} ({label})"
                 );
+                if actual != expected {
+                    let first_diff = actual
+                        .iter()
+                        .zip(&expected)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    panic!(
+                        "byte-for-byte mismatch for {path} ({label}) at offset {first_diff}: got={:02x?} expected={:02x?}",
+                        &actual[first_diff..actual.len().min(first_diff + 32)],
+                        &expected[first_diff..expected.len().min(first_diff + 32)]
+                    );
+                }
             }
             eprintln!(
                 "  OK [ReFS live]: {path} ({} bytes verified)",

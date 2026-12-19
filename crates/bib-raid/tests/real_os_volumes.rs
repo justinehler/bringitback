@@ -495,6 +495,33 @@ fn real_windows_storage_spaces_pool() {
 
     // 1. Healthy full-pool assembly (all 3 VHDXs present).
     let spaces = assemble_storage_spaces(&devs);
+    if spaces.is_empty() {
+        for (i, d) in devs.iter().enumerate() {
+            let hdr = bib_raid::spaces::read_spacedb_header(d.as_ref());
+            eprintln!("  SPACES DIAG disk[{i}] len={} header={hdr:?}", d.len());
+            if i == 0 {
+                // Scan first 32 MiB of disk 0 at 512-byte steps for SPACEDB/SDBC/SDBB.
+                let scan_len = d.len().min(32 * 1024 * 1024) as usize;
+                let mut buf = vec![0u8; scan_len];
+                if d.read_exact_at(0, &mut buf).is_ok() {
+                    let mut hits = 0usize;
+                    let mut pos = 0usize;
+                    while pos + 80 <= buf.len() && hits < 16 {
+                        let tag = &buf[pos..pos + 4];
+                        if tag == b"SPAC" || tag == b"SDBC" || tag == b"SDBB" {
+                            eprintln!(
+                                "  SPACES DIAG hit at 0x{pos:x} tag={:?} bytes={:02x?}",
+                                String::from_utf8_lossy(&buf[pos..pos + 8]),
+                                &buf[pos..pos + 80]
+                            );
+                            hits += 1;
+                        }
+                        pos += 512;
+                    }
+                }
+            }
+        }
+    }
     assert!(
         !spaces.is_empty(),
         "assemble_storage_spaces returned no virtual disks"
