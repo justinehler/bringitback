@@ -466,6 +466,12 @@ fn default_data_key_priority(rk: &[u8]) -> Option<u8> {
     if rk.len() >= 4 && le32(rk, 0) == ATTR_DATA && (rk.len() == 4 || le16(rk, 4) == 0) {
         return Some(3);
     }
+    // Real Windows ReFS 3.14 non-resident `$DATA` attribute rows carry a 40-byte key:
+    // `rk[8..12] == 0x8000_0002`, `le16(rk, 12) == 0x0080` (`ATTR_DATA`), with stream
+    // kind at `rk[16..24]` (`0x1000` for the embedded Data Run Table B+ tree).
+    if rk.len() >= 24 && le32(rk, 8) == 0x8000_0002 && u32::from(le16(rk, 12)) == ATTR_DATA {
+        return Some(if le64(rk, 16) == 0x1000 { 4 } else { 5 });
+    }
     None
 }
 
@@ -708,28 +714,50 @@ pub fn parse_entry_full(
                                 &row.key,
                             ])
                         };
-                        let best_data = file_node
-                            .rows
-                            .iter()
-                            .filter_map(|r| default_data_key_priority(&r.key).map(|p| (p, r)))
-                            .min_by_key(|(p, _)| *p)
-                            .or_else(|| {
-                                file_node
-                                    .slack
-                                    .iter()
-                                    .filter_map(|r| {
-                                        default_data_key_priority(&r.key).map(|p| (p, r))
-                                    })
-                                    .min_by_key(|(p, _)| *p)
-                            })
-                            .map(|(_, r)| r);
-                        let data = match best_data {
-                            Some(dr) => {
-                                parse_v3_data(&dr.value, &mut size, &mut alloc, dev, g, cmap)
+                        // Collect all candidate `$DATA` rows (live first, then slack),
+                        // preferring lower key priority and larger values so ReFS 3.14
+                        // multi-row `$DATA` attributes (40-byte stream metadata + 248-byte
+                        // embedded Data Run Table) try the extent tree first.
+                        let mut data_candidates: Vec<(u8, u8, std::cmp::Reverse<usize>, &Row)> =
+                            file_node
+                                .rows
+                                .iter()
+                                .filter_map(|r| {
+                                    default_data_key_priority(&r.key)
+                                        .map(|p| (0u8, p, std::cmp::Reverse(r.value.len()), r))
+                                })
+                                .chain(file_node.slack.iter().filter_map(|r| {
+                                    default_data_key_priority(&r.key)
+                                        .map(|p| (1u8, p, std::cmp::Reverse(r.value.len()), r))
+                                }))
+                                .collect();
+                        data_candidates.sort_by_key(|(is_slack, prio, rev_len, _)| {
+                            (*is_slack, *prio, *rev_len)
+                        });
+                        let mut data = Data::None;
+                        for (_, _, _, dr) in data_candidates {
+                            let parsed =
+                                parse_v3_data(&dr.value, &mut size, &mut alloc, dev, g, cmap);
+                            match parsed {
+                                Data::Runs(ref runs) if !runs.is_empty() => {
+                                    data = parsed;
+                                    break;
+                                }
+                                Data::Resident(ref bytes) if !bytes.is_empty() => {
+                                    data = parsed;
+                                    break;
+                                }
+                                Data::Resident(_) => {
+                                    if matches!(data, Data::None) {
+                                        data = parsed;
+                                    }
+                                }
+                                Data::Runs(_) | Data::None => {}
                             }
-                            None if size == 0 && alloc == 0 => Data::Resident(Vec::new()),
-                            None => Data::None,
-                        };
+                        }
+                        if matches!(data, Data::None) && size == 0 && alloc == 0 {
+                            data = Data::Resident(Vec::new());
+                        }
                         return Some(Entry::File {
                             name,
                             file_id,

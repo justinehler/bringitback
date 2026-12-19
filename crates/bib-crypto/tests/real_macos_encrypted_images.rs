@@ -318,8 +318,32 @@ fn real_macos_encrypted_sparsebundle() {
         "expected WrongCredentials for bad passphrase, got {wrong:?}"
     );
 
-    let decrypted = EncryptedSparsebundleDevice::open(&sb_path, passphrase.as_bytes())
-        .expect("EncryptedSparsebundleDevice::open must unlock real macOS AES-256 sparsebundle");
+    let decrypted = match EncryptedSparsebundleDevice::open(&sb_path, passphrase.as_bytes()) {
+        Ok(d) => d,
+        Err(e) => {
+            if let Ok(tok) = std::fs::read(sb_path.join("token")) {
+                eprintln!(
+                    "  SB TOKEN DIAG len={} kdf_salt_len={} iters={} alg=0x{:x} bits={} iv_len={} blob_len={} head[0..128]={:02x?}",
+                    tok.len(),
+                    info.token.kdf_salt.len(),
+                    info.token.kdf_iteration_count,
+                    info.token.blob_enc_algorithm,
+                    info.token.blob_enc_key_bits,
+                    info.token.blob_enc_iv.len(),
+                    info.token.encrypted_keyblob.len(),
+                    &tok[..tok.len().min(128)]
+                );
+                // Also dump the raw pwheader region around where kdf_algorithm=103 sits.
+                if let Some(pos) = tok.windows(4).position(|w| w == [0, 0, 0, 103]) {
+                    let end = (pos + 176).min(tok.len());
+                    eprintln!("  SB TOKEN PWHEADER @0x{pos:x}: {:02x?}", &tok[pos..end]);
+                }
+            }
+            panic!(
+                "EncryptedSparsebundleDevice::open must unlock real macOS AES-256 sparsebundle: {e:?}"
+            );
+        }
+    };
     assert_eq!(decrypted.len(), info.size);
 
     assert_contains_macos_filesystem(&decrypted, "encrypted sparsebundle");

@@ -424,15 +424,30 @@ fn spacedb_candidate_offsets(dev_len: u64) -> Vec<u64> {
     out
 }
 
+/// Resolves the byte offset of `pool_guid` inside a `SPACEDB ` header from the
+/// big-endian `u16` at `+0x08` (version/paragraph indicator).
+///
+/// Windows 8/2012 (`1` -> `0x10`) and Windows 8.1/2012 R2 (`2` -> `0x20`) match
+/// `val * 0x10`; Windows 10/11 and Server 2016–2025 write version `3` at `+0x08`
+/// while keeping `pool_guid` at `0x20` and `disk_guid` at `0x30` (after an 8-byte
+/// sequence and 8-byte FILETIME at `0x10..0x20`).
+fn spacedb_guid_offset(ver_or_para: usize) -> Option<usize> {
+    match ver_or_para {
+        1 => Some(0x10),
+        2 | 3 => Some(0x20),
+        p => p.checked_mul(0x10),
+    }
+}
+
 fn parse_spacedb_header_at(dev: &dyn BlockDevice, offset: u64) -> Option<SpaceDbHeader> {
     let prefix = read_vec(dev, offset, 16).ok()?;
     if prefix.get(..8)? != SPACEDB_SIGNATURE {
         return None;
     }
-    let guid_para = usize::from(be16(&prefix, 0x08)?);
+    let ver_or_para = usize::from(be16(&prefix, 0x08)?);
     let struct_len = be16(&prefix, 0x0A)?;
     let stored_crc = be32(&prefix, 0x0C)?;
-    let guid_off = guid_para.checked_mul(0x10)?;
+    let guid_off = spacedb_guid_offset(ver_or_para)?;
     let len = usize::from(struct_len);
     if guid_off < 0x10 || len > 4096 || guid_off.checked_add(0x20)? > len {
         return None;
@@ -463,12 +478,10 @@ fn extract_spacedb_hint_offsets(dev: &dyn BlockDevice, hdr: &SpaceDbHeader) -> V
     let Ok(full) = read_vec(dev, hdr.header_offset, len) else {
         return hints;
     };
-    let Some(guid_para) = be16(&full, 0x08).map(usize::from) else {
+    let Some(ver_or_para) = be16(&full, 0x08).map(usize::from) else {
         return hints;
     };
-    let Some(tail_start) = guid_para
-        .checked_mul(0x10)
-        .and_then(|g| g.checked_add(0x20))
+    let Some(tail_start) = spacedb_guid_offset(ver_or_para).and_then(|g| g.checked_add(0x20))
     else {
         return hints;
     };
@@ -655,7 +668,16 @@ fn parse_sdbc_at(dev: &dyn BlockDevice, offset: u64) -> Option<SdbcHeader> {
     let v2 = be32(&full, guid_off.checked_add(0x18)?)?;
     let command_serial_v3 = be64(&full, guid_off.checked_add(0x28)?)?;
     let command_serial_v4 = be64(&full, guid_off.checked_add(0x30)?)?;
-    let sdbb_crc32 = be32(&full, guid_off.checked_add(0x3C)?)?;
+    let ts_or_zero = be32(&full, guid_off.checked_add(0x38)?)?;
+    let raw_v5 = be32(&full, guid_off.checked_add(0x3C)?)?;
+    // Modern Windows `spaceport.sys` stores a 64-bit Windows FILETIME at
+    // `guid_off + 0x38..0x40` (high 32-bit word in ~0x01B0_0000..=0x0250_0000 for
+    // years 1990–2080) instead of a standalone 32-bit SDBB CRC-32 at `guid_off + 0x3C`.
+    let sdbb_crc32 = if (0x01B0_0000..=0x0250_0000).contains(&ts_or_zero) {
+        0
+    } else {
+        raw_v5
+    };
     let generation = command_serial_v3.max(command_serial_v4);
 
     // Resolve SDBB start offset: prefer V1 * 0x40 (64-byte SDBB block units relative to
@@ -835,19 +857,19 @@ fn read_sdbb_records(
 ) -> (Vec<Vec<u8>>, bool) {
     let avail = dev.len().saturating_sub(sdbc.sdbb_offset);
     let max_blocks = (avail / SDBB_BLOCK_SIZE as u64).min(MAX_SDBB_BLOCKS as u64) as usize;
-    let count = if sdbc.sdbb_block_count > 0 {
+    let initial_count = if sdbc.sdbb_block_count > 0 {
         (sdbc.sdbb_block_count as usize).min(max_blocks)
     } else {
         max_blocks
     };
-    if count == 0 {
+    if initial_count == 0 {
         return (Vec::new(), false);
     }
-    let Some(read_len) = count.checked_mul(SDBB_BLOCK_SIZE) else {
+    let Some(read_len) = initial_count.checked_mul(SDBB_BLOCK_SIZE) else {
         warnings.push("SDBB table byte length overflow".into());
         return (Vec::new(), false);
     };
-    let Ok(raw) = read_vec(dev, sdbc.sdbb_offset, read_len) else {
+    let Ok(mut raw) = read_vec(dev, sdbc.sdbb_offset, read_len) else {
         warnings.push(format!(
             "failed to read SDBB region at offset {:#x}",
             sdbc.sdbb_offset
@@ -857,7 +879,7 @@ fn read_sdbb_records(
 
     // Verify SDBB CRC-32 (`V5`) when populated by the SDBC header.
     let sdbb_checksum_ok = if sdbc.sdbb_crc32 != 0 && sdbc.sdbb_block_count > 0 {
-        let full_read = count == sdbc.sdbb_block_count as usize;
+        let full_read = initial_count == sdbc.sdbb_block_count as usize;
         let ok = full_read && crc32_ieee(&raw) == sdbc.sdbb_crc32;
         if !ok {
             warnings.push(format!(
@@ -867,6 +889,39 @@ fn read_sdbb_records(
         }
         ok
     } else {
+        // On modern Windows Server / Windows 10–11, `SDBC+0x28` may report only the
+        // first page's block count (`0x3f = 63`) while active `SDBB` blocks continue
+        // contiguously into subsequent 4 KiB pages. Keep reading contiguous `SDBB`
+        // blocks until a non-`SDBB` block is encountered (up to `MAX_SDBB_BLOCKS`).
+        let mut total_blocks = initial_count;
+        const EXTEND_CHUNK_BLOCKS: usize = 256; // 16 KiB per probe
+        while total_blocks < max_blocks {
+            let next_off = sdbc
+                .sdbb_offset
+                .saturating_add((total_blocks as u64) * (SDBB_BLOCK_SIZE as u64));
+            let take_blocks = (max_blocks - total_blocks).min(EXTEND_CHUNK_BLOCKS);
+            let Ok(chunk) = read_vec(dev, next_off, take_blocks * SDBB_BLOCK_SIZE) else {
+                break;
+            };
+            let mut contiguous = 0usize;
+            for blk in chunk.as_chunks::<SDBB_BLOCK_SIZE>().0 {
+                if blk.get(..4) == Some(SDBB_SIGNATURE.as_slice()) {
+                    contiguous += 1;
+                } else {
+                    break;
+                }
+            }
+            if contiguous == 0 {
+                break;
+            }
+            if let Some(slice) = chunk.get(..contiguous * SDBB_BLOCK_SIZE) {
+                raw.extend_from_slice(slice);
+            }
+            total_blocks += contiguous;
+            if contiguous < take_blocks {
+                break;
+            }
+        }
         true
     };
 
@@ -1095,8 +1150,25 @@ fn parse_sdbb_record(raw: &[u8], out: &mut DecodedRecords, warnings: &mut Vec<St
     let Some(total_len_u32) = be32(raw, 0x04) else {
         return;
     };
-    let effective_len = if total_len_u32 >= 8 && (total_len_u32 as usize) <= raw.len() {
-        total_len_u32 as usize
+    // In real Windows `spaceport.sys`, `L1` at `+0x04` is the body length after the
+    // 8-byte record header (`8 + L1` total bytes), whereas some tools/fixtures encode
+    // inclusive total length (`L1`). If `8 + L1` fits in `raw` and bytes `[L1..8+L1]`
+    // contain non-zero data, treat `L1` as body length.
+    let l1 = total_len_u32 as usize;
+    let effective_len = if let Some(with_hdr) = l1.checked_add(8) {
+        if with_hdr <= raw.len()
+            && raw
+                .get(l1..with_hdr)
+                .is_some_and(|tail| tail.iter().any(|&b| b != 0))
+        {
+            with_hdr
+        } else if l1 >= 8 && l1 <= raw.len() {
+            l1
+        } else {
+            raw.len()
+        }
+    } else if l1 >= 8 && l1 <= raw.len() {
+        l1
     } else {
         raw.len()
     };
@@ -1997,6 +2069,36 @@ impl ProbedMember {
 
 fn metadata_has_records(meta: &StoragePoolMetadata) -> bool {
     meta.pool.is_some() || !meta.drives.is_empty() || !meta.spaces.is_empty()
+}
+
+/// Reads the highest-generation [`StoragePoolMetadata`] found on a single Storage Spaces
+/// member device (partition slice or whole GPT disk).
+pub fn read_pool_metadata(dev: &Arc<dyn BlockDevice>) -> Option<StoragePoolMetadata> {
+    let mut best: Option<StoragePoolMetadata> = None;
+    for part_dev in resolve_member_partitions(dev) {
+        let Some(header) = read_spacedb_header_direct(&*part_dev) else {
+            continue;
+        };
+        let mut sdbcs = scan_sdbc_headers(&*part_dev, &header, &header.pool_guid_raw);
+        sdbcs.sort_by_key(|a| std::cmp::Reverse((a.checksum_ok, a.generation)));
+        for sdbc in &sdbcs {
+            let meta = read_sdbb_database(&*part_dev, sdbc);
+            if metadata_has_records(&meta) {
+                let replace = best.as_ref().is_none_or(|prev| {
+                    (sdbc.checksum_ok && meta.sdbb_checksum_ok, sdbc.generation)
+                        > (
+                            prev.sdbc.checksum_ok && prev.sdbb_checksum_ok,
+                            prev.sdbc.generation,
+                        )
+                });
+                if replace {
+                    best = Some(meta);
+                }
+                break;
+            }
+        }
+    }
+    best
 }
 
 /// Scans `devs` for Windows Storage Spaces members (either partition slices or whole GPT

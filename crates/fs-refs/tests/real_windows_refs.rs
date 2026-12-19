@@ -391,7 +391,7 @@ fn real_windows_refs_vhdx() {
                                                 "  MATCHED ROW oid=0x{oid:x} idx={idx} flags=0x{:04x} val_len={} val={:02x?}",
                                                 r.flags,
                                                 r.value.len(),
-                                                &r.value[..r.value.len().min(512)]
+                                                &r.value[..r.value.len().min(1024)]
                                             );
                                         }
                                     }

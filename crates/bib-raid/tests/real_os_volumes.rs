@@ -495,28 +495,43 @@ fn real_windows_storage_spaces_pool() {
 
     // 1. Healthy full-pool assembly (all 3 VHDXs present).
     let spaces = assemble_storage_spaces(&devs);
-    if spaces.is_empty() {
+    if spaces.is_empty()
+        || !expectations.iter().all(|e| {
+            spaces
+                .iter()
+                .any(|s| s.space_name.eq_ignore_ascii_case(&e.space_name))
+        })
+    {
         for (i, d) in devs.iter().enumerate() {
             let hdr = bib_raid::spaces::read_spacedb_header(d.as_ref());
             eprintln!("  SPACES DIAG disk[{i}] len={} header={hdr:?}", d.len());
             if i == 0 {
-                // Scan first 32 MiB of disk 0 at 512-byte steps for SPACEDB/SDBC/SDBB.
-                let scan_len = d.len().min(32 * 1024 * 1024) as usize;
-                let mut buf = vec![0u8; scan_len];
-                if d.read_exact_at(0, &mut buf).is_ok() {
-                    let mut hits = 0usize;
-                    let mut pos = 0usize;
-                    while pos + 80 <= buf.len() && hits < 16 {
-                        let tag = &buf[pos..pos + 4];
-                        if tag == b"SPAC" || tag == b"SDBC" || tag == b"SDBB" {
-                            eprintln!(
-                                "  SPACES DIAG hit at 0x{pos:x} tag={:?} bytes={:02x?}",
-                                String::from_utf8_lossy(&buf[pos..pos + 8]),
-                                &buf[pos..pos + 80]
-                            );
-                            hits += 1;
-                        }
-                        pos += 512;
+                // Dump parsed SDBB database summary from disk 0's Storage Spaces partition.
+                if let Some(meta) = bib_raid::spaces::read_pool_metadata(d) {
+                    eprintln!(
+                        "  SPACES META sdbc_off=0x{:x} gen={} sdbb_off=0x{:x} cnt={} ok={} pool={:?} drives={} spaces={} extents={} warnings={:?}",
+                        meta.sdbc.offset,
+                        meta.sdbc.generation,
+                        meta.sdbc.sdbb_offset,
+                        meta.sdbc.sdbb_block_count,
+                        meta.sdbb_checksum_ok,
+                        meta.pool.as_ref().map(|p| (&p.friendly_name, p.slab_size)),
+                        meta.drives.len(),
+                        meta.spaces.len(),
+                        meta.extents.len(),
+                        meta.warnings
+                    );
+                    for dr in &meta.drives {
+                        eprintln!(
+                            "    DRIVE id={} guid={} cap={} status={} name={:?}",
+                            dr.drive_id, dr.drive_guid, dr.capacity, dr.status, dr.friendly_name
+                        );
+                    }
+                    for sp in &meta.spaces {
+                        eprintln!("    SPACE id={} name={:?} resil={:?} cols={} copies={} size={} slab={} il={}", sp.space_id, sp.friendly_name, sp.resiliency, sp.column_count, sp.copy_count, sp.virtual_size, sp.slab_size, sp.interleave);
+                    }
+                    for ex in meta.extents.iter().take(12) {
+                        eprintln!("    EXTENT {ex:?}");
                     }
                 }
             }

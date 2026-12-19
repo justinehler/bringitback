@@ -367,10 +367,16 @@ impl EncrcdsaHeader {
         };
 
         // Validate PKCS#7 padding in constant-ish time; invalid padding means wrong password.
+        // Modern macOS `hdiutil` (`0x80000001` AES-192-CBC) may append a 4- or 8-byte
+        // trailer (e.g. `"CKIE"` / flags) after the `aes_key || hmac_key` pair before
+        // PKCS#7 padding, so accept 4-byte-aligned unpadded lengths >= `aes_len + 20`
+        // matching the ciphertext blob size (48 B -> AES-128, 64 B -> AES-256).
         let unpadded = pkcs7_unpad(&pt, block_len).ok_or(CryptoError::WrongCredentials)?;
         let (aes_len, hmac_len) = match unpadded.len() {
             36 => (16usize, 20usize), // AES-128 + HMAC-SHA1
             52 => (32usize, 20usize), // AES-256 + HMAC-SHA1
+            40 | 44 if pt.len() == 48 => (16usize, 20usize),
+            56 | 60 if pt.len() == 64 => (32usize, 20usize),
             _ => return Err(CryptoError::WrongCredentials),
         };
         let aes = Aes::new(
