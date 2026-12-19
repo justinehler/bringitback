@@ -1018,6 +1018,7 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Work
           }
       - name: Run real Windows Storage Spaces VHDX Pool integration test (bib-raid)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -1201,6 +1202,7 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Work
           }
       - name: Run Windows loopback WebDAV server smoke test
+        if: ${{ !cancelled() }}
         run: cargo test -p bib-engine --lib webdav -- --nocapture
 
   macos-kernel-fs:

@@ -333,10 +333,7 @@ fn has_strong_magic_header(data: &[u8]) -> bool {
             }
         }
     }
-    if data.get(..5) == Some(b"{\\rtf") {
-        return true;
-    }
-    false
+    data.get(..5) == Some(b"{\\rtf")
 }
 
 fn next_cluster_magic_boundary(data: &[u8], start_min: usize, cluster_size: usize) -> usize {

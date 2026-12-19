@@ -276,7 +276,7 @@ fn real_windows_refs_vhdx() {
     );
 
     let fs = RefsDriver
-        .open(vol)
+        .open(vol.clone())
         .expect("RefsDriver::open must open real Windows ReFS volume");
 
     let (fast_entries, fast_warnings) = scan_entries(fs.as_ref(), ScanMode::FastOnly);
@@ -328,6 +328,32 @@ fn real_windows_refs_vhdx() {
                 ("deep", &deep_entries, &deep_warnings),
             ] {
                 let entry = find_entry(entries, path, false).unwrap_or_else(|| {
+                    if let Ok(rfs) = fs_refs::volume::RefsFs::open(vol.clone()) {
+                        if let Some(cur) = rfs.current() {
+                            let (objs, _) = rfs.objects(cur);
+                            if let Some(root_ref) = objs.get(&0x600) {
+                                let t = rfs.walk_with(root_ref, &rfs.containers);
+                                for (idx, r) in t.rows.iter().enumerate() {
+                                    eprintln!(
+                                        "  ROOT ROW[{idx}] flags=0x{:04x} key_len={} val_len={} key={:02x?}",
+                                        r.flags,
+                                        r.key.len(),
+                                        r.value.len(),
+                                        &r.key[..r.key.len().min(32)]
+                                    );
+                                }
+                                for (idx, r) in t.slack.iter().enumerate() {
+                                    eprintln!(
+                                        "  ROOT SLACK[{idx}] flags=0x{:04x} key_len={} val_len={} key={:02x?}",
+                                        r.flags,
+                                        r.key.len(),
+                                        r.value.len(),
+                                        &r.key[..r.key.len().min(32)]
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let live: Vec<&str> = entries
                         .iter()
                         .filter(|e| !e.deleted)

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bib_crypto::disk_image::{
-    probe_encrypted_dmg, probe_encrypted_sparsebundle, EncryptedDmgDevice,
+    probe_encrypted_dmg, probe_encrypted_sparsebundle, EncrcdsaHeader, EncryptedDmgDevice,
     EncryptedSparsebundleDevice,
 };
 use bib_crypto::{probe_encrypted_container, ContainerKind, CryptoError};
@@ -220,7 +220,18 @@ fn real_macos_encrypted_dmg() {
     );
 
     // Probe both directly and through the top-level container probe.
-    let hdr = probe_encrypted_dmg(raw.as_ref())
+    let hdr = match EncrcdsaHeader::read(raw.as_ref()) {
+        Ok(h) => h,
+        Err(e) => {
+            let mut head = vec![0u8; raw.len().min(256) as usize];
+            let _ = raw.read_exact_at(0, &mut head);
+            panic!(
+                "EncrcdsaHeader::read failed on real macOS DMG: {e:?}; head[0..128]={:02x?}",
+                &head[..head.len().min(128)]
+            );
+        }
+    };
+    let _ = probe_encrypted_dmg(raw.as_ref())
         .expect("probe_encrypted_dmg must recognize real macOS AES-256 DMG");
     assert_eq!(hdr.version, 2, "expected encrcdsa v2");
     assert!(hdr.block_size >= 512 && hdr.data_size > 0);

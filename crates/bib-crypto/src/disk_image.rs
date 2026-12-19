@@ -39,10 +39,16 @@ use crate::util::{be32, be64, read_vec};
 /// Magic bytes at offset 0 of an Apple encrypted disk image v2 (`encrcdsa`).
 pub const ENCRCDSA_MAGIC: &[u8; 8] = b"encrcdsa";
 
-/// Minimum byte length of an `encrcdsa` v2 header up to `encrypted_keyblob`.
-const ENCRCDSA_MIN_HEADER: usize = 784;
+/// Minimum byte length of an `encrcdsa` v2 header with compact (`0x60`) pwheader.
+const ENCRCDSA_MIN_COMPACT_HEADER: usize = 200;
+/// Offset of `cencrypted_v2_pwheader` in compact `encrcdsa` v2 (`vfdecrypt` / `hdiutil`).
+const ENCRCDSA_PW_OFF_COMPACT: usize = 96;
+/// Offset of `cencrypted_v2_pwheader` in extended `encrcdsa` v2 (`0x260` filler / `dmg2john`).
+const ENCRCDSA_PW_OFF_EXTENDED: usize = 680;
 /// Maximum `encrypted_keyblob_size` accepted from disk.
-const ENCRCDSA_MAX_KEYBLOB: usize = 128;
+const ENCRCDSA_MAX_KEYBLOB: usize = 256;
+/// Maximum bytes read when probing an `encrcdsa` v2 header (covers 4 KiB header + keybags).
+const ENCRCDSA_PROBE_READ: usize = 4096;
 /// Maximum `block_size` accepted from disk (16 MiB).
 const ENCRCDSA_MAX_BLOCK_SIZE: u32 = 16 * 1024 * 1024;
 /// CSSM algorithm ID for PBKDF2-HMAC-SHA1 (`CSSM_ALGID_PKCS5_PBKDF2`).
@@ -103,61 +109,51 @@ fn format_be_uuid(b: &[u8]) -> String {
 }
 
 impl EncrcdsaHeader {
-    /// Parses an `encrcdsa` v2 header from raw bytes (at least 784 bytes + keyblob).
-    pub fn parse(buf: &[u8]) -> Result<Self> {
-        if buf.get(..8) != Some(ENCRCDSA_MAGIC) {
-            return Err(CryptoError::NotEncrypted);
-        }
+    /// Parses a `cencrypted_v2_pwheader` block at byte offset `off` inside `buf`.
+    fn parse_pwheader_at(
+        buf: &[u8],
+        off: usize,
+        version: u32,
+        uuid: String,
+        block_size: u32,
+        data_size: u64,
+        data_offset: u64,
+    ) -> Result<Self> {
         let bad = |m: &str| CryptoError::Corrupt(format!("encrcdsa header: {m}"));
-        if buf.len() < ENCRCDSA_MIN_HEADER {
-            return Err(bad("truncated header"));
+        if buf.len() < off + 104 {
+            return Err(bad("truncated pwheader"));
         }
-        let version = be32(buf, 8).ok_or_else(|| bad("version"))?;
-        if version != 2 {
-            return Err(CryptoError::Unsupported(format!(
-                "encrcdsa version {version} (only version 2 is supported)"
-            )));
-        }
-        let uuid = format_be_uuid(buf.get(36..52).ok_or_else(|| bad("uuid"))?);
-        let block_size = be32(buf, 52).ok_or_else(|| bad("block_size"))?;
-        if block_size == 0 || !block_size.is_multiple_of(16) || block_size > ENCRCDSA_MAX_BLOCK_SIZE
-        {
-            return Err(bad("invalid block_size"));
-        }
-        let data_size = be64(buf, 56).ok_or_else(|| bad("data_size"))?;
-        let data_offset = be64(buf, 64).ok_or_else(|| bad("data_offset"))?;
-
-        let kdf_algorithm = be32(buf, 680).ok_or_else(|| bad("kdf_algorithm"))?;
+        let kdf_algorithm = be32(buf, off).ok_or_else(|| bad("kdf_algorithm"))?;
         if kdf_algorithm != ENCRCDSA_KDF_PBKDF2_SHA1 {
             return Err(CryptoError::Unsupported(format!(
                 "encrcdsa KDF algorithm {kdf_algorithm}"
             )));
         }
-        let kdf_iteration_count = be32(buf, 688).ok_or_else(|| bad("kdf_iteration_count"))?;
+        let kdf_iteration_count = be32(buf, off + 8).ok_or_else(|| bad("kdf_iteration_count"))?;
         if kdf_iteration_count == 0 || kdf_iteration_count > MAX_PBKDF2_ITERATIONS {
             return Err(bad("kdf_iteration_count out of range"));
         }
-        let kdf_salt_len = be32(buf, 692).ok_or_else(|| bad("kdf_salt_len"))? as usize;
+        let kdf_salt_len = be32(buf, off + 12).ok_or_else(|| bad("kdf_salt_len"))? as usize;
         if kdf_salt_len == 0 || kdf_salt_len > 32 {
             return Err(bad("kdf_salt_len out of range"));
         }
         let kdf_salt = buf
-            .get(696..696 + kdf_salt_len)
+            .get(off + 16..off + 16 + kdf_salt_len)
             .ok_or_else(|| bad("kdf_salt"))?
             .to_vec();
 
-        let blob_iv_size = be32(buf, 728).ok_or_else(|| bad("blob_enc_iv_size"))? as usize;
+        let blob_iv_size = be32(buf, off + 48).ok_or_else(|| bad("blob_enc_iv_size"))? as usize;
         if blob_iv_size == 0 || blob_iv_size > 32 {
             return Err(bad("blob_enc_iv_size out of range"));
         }
         let blob_enc_iv = buf
-            .get(732..732 + blob_iv_size)
+            .get(off + 52..off + 52 + blob_iv_size)
             .ok_or_else(|| bad("blob_enc_iv"))?
             .to_vec();
-        let blob_enc_key_bits = be32(buf, 764).ok_or_else(|| bad("blob_enc_key_bits"))?;
-        let blob_enc_algorithm = be32(buf, 768).ok_or_else(|| bad("blob_enc_algorithm"))?;
-        let blob_enc_padding = be32(buf, 772).ok_or_else(|| bad("blob_enc_padding"))?;
-        let blob_enc_mode = be32(buf, 776).ok_or_else(|| bad("blob_enc_mode"))?;
+        let blob_enc_key_bits = be32(buf, off + 84).ok_or_else(|| bad("blob_enc_key_bits"))?;
+        let blob_enc_algorithm = be32(buf, off + 88).ok_or_else(|| bad("blob_enc_algorithm"))?;
+        let blob_enc_padding = be32(buf, off + 92).ok_or_else(|| bad("blob_enc_padding"))?;
+        let blob_enc_mode = be32(buf, off + 96).ok_or_else(|| bad("blob_enc_mode"))?;
         if blob_enc_padding != ENCRCDSA_PADDING_PKCS7 {
             return Err(CryptoError::Unsupported(format!(
                 "encrcdsa keyblob padding {blob_enc_padding}"
@@ -168,12 +164,12 @@ impl EncrcdsaHeader {
                 "encrcdsa keyblob mode {blob_enc_mode}"
             )));
         }
-        let blob_size = be32(buf, 780).ok_or_else(|| bad("encrypted_keyblob_size"))? as usize;
+        let blob_size = be32(buf, off + 100).ok_or_else(|| bad("encrypted_keyblob_size"))? as usize;
         if blob_size == 0 || blob_size > ENCRCDSA_MAX_KEYBLOB {
             return Err(bad("encrypted_keyblob_size out of range"));
         }
         let encrypted_keyblob = buf
-            .get(784..784 + blob_size)
+            .get(off + 104..off + 104 + blob_size)
             .ok_or_else(|| bad("truncated encrypted_keyblob"))?
             .to_vec();
 
@@ -193,11 +189,101 @@ impl EncrcdsaHeader {
         })
     }
 
+    /// Parses an `encrcdsa` v2 header from raw bytes.
+    ///
+    /// Supports both the compact `cencrypted_v2_pwheader` offset (`0x60` / 96 bytes,
+    /// `vfdecrypt` / `hdiutil`) and the extended offset (`0x2A8` / 680 bytes), as well as
+    /// modern macOS multi-key `keycount` descriptors pointing to a password key slot.
+    pub fn parse(buf: &[u8]) -> Result<Self> {
+        if buf.get(..8) != Some(ENCRCDSA_MAGIC) {
+            return Err(CryptoError::NotEncrypted);
+        }
+        let bad = |m: &str| CryptoError::Corrupt(format!("encrcdsa header: {m}"));
+        if buf.len() < ENCRCDSA_MIN_COMPACT_HEADER {
+            return Err(bad("truncated header"));
+        }
+        let version = be32(buf, 8).ok_or_else(|| bad("version"))?;
+        if version != 2 {
+            return Err(CryptoError::Unsupported(format!(
+                "encrcdsa version {version} (only version 2 is supported)"
+            )));
+        }
+        let uuid = format_be_uuid(buf.get(36..52).ok_or_else(|| bad("uuid"))?);
+        let block_size = be32(buf, 52).ok_or_else(|| bad("block_size"))?;
+        if block_size == 0 || !block_size.is_multiple_of(16) || block_size > ENCRCDSA_MAX_BLOCK_SIZE
+        {
+            return Err(bad("invalid block_size"));
+        }
+        let data_size = be64(buf, 56).ok_or_else(|| bad("data_size"))?;
+        let data_offset = be64(buf, 64).ok_or_else(|| bad("data_offset"))?;
+
+        // Build candidate pwheader offsets:
+        // 1. Extended `0x2A8` (680) — standard `filler1[0x260]` layout
+        // 2. Compact `0x60` (96) — `filler1[0x18]` layout
+        // 3. Modern macOS key-header table: `keycount` at `0x48` or `0x60` with
+        //    `{ key_type: u32, key_offset: u32, key_len: u32 }` entries (type 1 = password)
+        // 4. `0x400` (1024) fallback
+        let mut candidates: Vec<usize> = Vec::with_capacity(8);
+        candidates.push(ENCRCDSA_PW_OFF_EXTENDED);
+        candidates.push(ENCRCDSA_PW_OFF_COMPACT);
+        // Check Apple key-table descriptors at offset 0x60 (keycount, then 12-byte or 16-byte entries)
+        for &tbl_off in &[0x48usize, 0x60usize] {
+            if let Some(kc) = be32(buf, tbl_off) {
+                if (1..=8).contains(&kc) {
+                    for entry_stride in [12usize, 16usize] {
+                        for k in 0..kc as usize {
+                            let eoff = tbl_off + 4 + k * entry_stride;
+                            if let (Some(ktype), Some(koff)) =
+                                (be32(buf, eoff), be32(buf, eoff + 4))
+                            {
+                                let koff = koff as usize;
+                                if ktype == 1 && koff >= 72 && koff + 104 <= buf.len() {
+                                    candidates.push(koff);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        candidates.push(0x400);
+        // Also scan 4-byte-aligned offsets inside the header for CSSM_ALGID_PKCS5_PBKDF2 (103)
+        // followed by PRNG=0, salt_len in 1..=32, and padding=7/mode=6.
+        let scan_end = buf.len().saturating_sub(104).min(ENCRCDSA_PROBE_READ);
+        let mut pos = 72usize;
+        while pos <= scan_end {
+            if be32(buf, pos) == Some(ENCRCDSA_KDF_PBKDF2_SHA1)
+                && be32(buf, pos + 4) == Some(0)
+                && be32(buf, pos + 92) == Some(ENCRCDSA_PADDING_PKCS7)
+                && be32(buf, pos + 96) == Some(ENCRCDSA_MODE_CBC)
+                && !candidates.contains(&pos)
+            {
+                candidates.push(pos);
+            }
+            pos += 4;
+        }
+
+        let mut last_err = bad("no valid encrcdsa password key header found");
+        for off in candidates {
+            match Self::parse_pwheader_at(
+                buf,
+                off,
+                version,
+                uuid.clone(),
+                block_size,
+                data_size,
+                data_offset,
+            ) {
+                Ok(hdr) => return Ok(hdr),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
     /// Reads an `encrcdsa` v2 header from the start of `dev`.
     pub fn read(dev: &dyn BlockDevice) -> Result<Self> {
-        let len = dev
-            .len()
-            .min((ENCRCDSA_MIN_HEADER + ENCRCDSA_MAX_KEYBLOB) as u64) as usize;
+        let len = dev.len().min(ENCRCDSA_PROBE_READ as u64) as usize;
         if len < 8 {
             return Err(CryptoError::NotEncrypted);
         }

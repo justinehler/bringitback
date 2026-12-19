@@ -1478,8 +1478,10 @@ fn build_vg(
                         let cow_is_visible = parsed
                             .get(cow_name)
                             .is_some_and(|c| c.visible == Some(true));
-                        if lv.visible == Some(false) && cow_is_visible {
-                            // Classic LVM2 layout: expose under `cow_name`, hide `snapshot0`.
+                        if lv.visible != Some(true) && cow_is_visible {
+                            // Classic LVM2 layout: hidden `snapshot0` (no VISIBLE status)
+                            // points `cow_store` at the visible snapshot LV name. Expose
+                            // under `cow_name` and hide `snapshot0`.
                             internal.insert(lv.name.clone());
                             snapshot_aliases.insert(cow_name.clone(), lv.name.clone());
                         } else {
