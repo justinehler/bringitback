@@ -366,6 +366,8 @@ impl Setup {
                 device_id: device_id.to_string(),
                 partition_id: partition_id.map(str::to_string),
                 mode,
+                auto_name_carved: None,
+                extra_device_ids: None,
             })
             .unwrap();
         let done = self
@@ -735,6 +737,9 @@ fn md_mirror_auto_assembles_and_manual_raid0_reassembles() {
             skip_size: None,
             reverse: None,
             optical_profile: None,
+            min_read_rate_bps: None,
+            slow_read_timeout_ms: None,
+            pause_on_latency_cliff: None,
         })
         .unwrap();
     let fin = wait_job(&s.sink.imaging, |p: &ImagingProgress| {
@@ -938,6 +943,9 @@ fn multi_pass_imager_reports_phases_and_honours_the_map() {
         skip_size: Some(1 << 20),
         reverse: Some(true),
         optical_profile: None,
+        min_read_rate_bps: None,
+        slow_read_timeout_ms: None,
+        pause_on_latency_cliff: None,
     };
     let job = b.create_disk_image(req.clone()).unwrap();
     let fin = wait_job(&s.sink.imaging, |p: &ImagingProgress| {
@@ -1138,6 +1146,7 @@ fn video_reassembly_runs_and_reports_no_clips_on_a_photo_volume() {
             device_id: Some(dev.id.clone()),
             partition_id: Some(dev.partitions[0].id.clone()),
             cluster_size: None,
+            reference_path: None,
         })
         .unwrap();
     let fin = wait_job(&s.sink.video, |p: &VideoRebuildProgress| {

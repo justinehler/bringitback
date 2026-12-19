@@ -184,7 +184,9 @@
     "opticalSessions_other": "{{count}} 个区段",
     "opticalDataTracks_other": "{{count}} 条数据轨道",
     "opticalAudioTracks_other": "{{count}} 条音频轨道",
-    "opticalTracks_other": "{{count}} 条音轨"
+    "opticalTracks_other": "{{count}} 条音轨",
+    "autoNameCarved": "自动命名雕刻文件",
+    "autoNameCarvedDesc": "使用内嵌的 EXIF、ID3 和文档元数据为原始雕刻文件自动命名。"
   },
   "sidebar": {
     "files": "文件",
@@ -323,7 +325,12 @@
     "emptyNoCheckpoints": "未找到更早的检查点",
     "selectedSummary": "已选择 {{count}} 项",
     "overwrittenCount": "{{count}} 个已覆盖",
-    "clearSelection": "取消选择"
+    "clearSelection": "取消选择",
+    "groupSimilarPhotos": "分组相似照片",
+    "groupSimilarPhotosDesc": "折叠视觉上高度相似的照片（缩略图和重新保存的副本），保留最高质量版本。",
+    "lookingForSimilarPhotos": "正在查找视觉相似的照片…",
+    "similarPhotosGrouped": "已分组相似照片",
+    "similarPhotosSummary_other": "{{count}} 个相似照片副本"
   },
   "checkpoints": {
     "latestMerged": "最新（合并检查点）",
@@ -336,7 +343,11 @@
     "recoverableCount": "{{count}} 个可恢复",
     "sessionsAndTrees": "区段与目录树",
     "session": "区段",
-    "alternateTree": "备用目录树"
+    "alternateTree": "备用目录树",
+    "shadowCopy": "卷影副本",
+    "onlyChanges": "仅显示更改",
+    "onlyChangesTooltip": "仅显示自该时间点以来新增、删除或修改的文件",
+    "diffSummary": "+{{added}} 新增 · {{modified}} 修改 · -{{deleted}} 删除"
   },
   "detail": {
     "fileDetailsAria": "文件详情",
@@ -414,7 +425,22 @@
     "pause": "暂停",
     "mute": "静音",
     "unmute": "取消静音",
-    "seek": "跳转"
+    "seek": "跳转",
+    "mapfileIntegrity": "镜像完整性",
+    "mapfileClean": "100% 完整",
+    "mapfileBadSectors_other": "{{count}} 个不可读扇区",
+    "retryBadSectors": "重试不可读扇区",
+    "exportDomainMap": "导出域映射文件",
+    "exportDomainMapTitle": "导出 ddrescue 域映射文件",
+    "domainMapSavedToast": "域映射文件已保存。",
+    "retriedRecoveredToast": "从先前不可读的扇区中恢复了 {{size}}。",
+    "retriedNoChangeToast": "重试未能读取到更多扇区。",
+    "repairWithReferencePhoto": "使用参考照片修复",
+    "pickReferencePhotoTitle": "选择同一相机拍摄的完好照片",
+    "saveRepairedPhotoTitle": "保存修复后的照片",
+    "photoRepairedToast": "已修复“{{name}}”",
+    "inspectNestedImage": "查看磁盘镜像内部",
+    "nestedImageOpenedToast": "已打开嵌套磁盘镜像“{{name}}”"
   },
   "inspector": {
     "fsRecord": "文件系统记录",
@@ -767,7 +793,15 @@
     "stoppedNoMap": "已停止。部分镜像不完整，请删除或重新开始。",
     "isoImageDesc": "ISO 镜像 (.iso)，标准 2048 字节扇区副本，可被 BringItBack 及光盘工具读取。",
     "opticalProfileTitle": "已应用光盘救援默认设置",
-    "opticalProfileBody": "使用 2048 字节扇区、针对径向划痕的 1 MiB 跳过步长以及 2 次重试，保存为 .iso 镜像。严重划痕可能导致光驱在单个扇区重试数秒。"
+    "opticalProfileBody": "使用 2048 字节扇区、针对径向划痕的 1 MiB 跳过步长以及 2 次重试，保存为 .iso 镜像。严重划痕可能导致光驱在单个扇区重试数秒。",
+    "minReadRate": "跳过慢速读取",
+    "minReadRateDesc": "跳过低于此读取速率的区域，优先抢救健康区域。",
+    "off": "关闭",
+    "pauseOnLatencyCliff": "延迟骤增时自动暂停",
+    "pauseOnLatencyCliffDesc": "当读取延迟突然飙升时自动暂停镜像，以保护故障硬盘。",
+    "latencyCliffTitle": "硬盘读取延迟骤增——已暂停镜像以保护硬盘",
+    "latencyCliffBody": "基准读取耗时 {{baseline}} ms；最近飙升至 {{recent}} ms（连续 {{count}} 次慢速读取）。",
+    "skippedSlowBytes": "已跳过 {{size}} 极慢扇区（已记录在映射文件中，稍后可重试）。"
   },
   "partitions": {
     "title": "查找丢失分区",
@@ -873,7 +907,14 @@
     "kindZfsPoolAbout": "由一个或多个 vdevs 构建的 ZFS 存储池。",
     "zfsPoolNote": "数据集将显示为卷。加密的数据集在扫描前需要输入密码短语或原始密钥。",
     "btrfsPoolNote": "除非数据已镜像（RAID1、RAID1C3、RAID10），否则需要所有设备。",
-    "poolDegradedNote": "部分存储池成员缺失；仍可扫描已连接磁盘上的可读数据。"
+    "poolDegradedNote": "部分存储池成员缺失；仍可扫描已连接磁盘上的可读数据。",
+    "autoDetectLayout": "自动检测阵列布局",
+    "autoDetectLayoutTooltip": "分析原始条带以估算 RAID 级别、条带大小、偏移量和磁盘顺序",
+    "detectingLayout": "正在检测…",
+    "detectedLayoutsHeading": "检测到的 RAID 布局",
+    "dataOffsetLabel": "偏移 {{offset}}",
+    "layoutDetectedToast": "检测到布局：{{summary}}",
+    "noLayoutDetected": "未能自动检测到匹配的 RAID 条带布局。"
   },
   "rawSearch": {
     "title": "原始搜索",
@@ -953,7 +994,11 @@
     "savedClipToast": "已保存 {{name}} ({{size}})",
     "savedPartialClipToast": "已保存 {{name}} — 部分内容缺失",
     "cssEncrypted": "CSS 加密",
-    "cssEncryptedTooltip": "检测到商业 DVD 防拷贝保护 (CSS)。BringItBack 不会绕过加密。"
+    "cssEncryptedTooltip": "检测到商业 DVD 防拷贝保护 (CSS)。BringItBack 不会绕过加密。",
+    "referenceVideo": "同相机参考视频",
+    "referenceVideoDesc": "有助于重建缺少 moov 索引的碎片视频并保留音轨。",
+    "pickReferenceTitle": "选择同一相机拍摄的完好视频",
+    "audioFrames_other": "{{count}} 个音频帧"
   },
   "actions": {
     "openedImageToast": "已以只读方式打开 {{name}}",
@@ -1075,6 +1120,35 @@
     "mountedToast": "扫描已以只读方式挂载。",
     "stoppedToast": "挂载已停止。",
     "copyFailed": "无法复制命令，请手动选中并复制。",
-    "error": "无法挂载扫描"
+    "error": "无法挂载扫描",
+    "introWindows": "通过本地只读 WebDAV 挂载在文件资源管理器中浏览此扫描的文件。无法写入任何内容。",
+    "manualHintWindows": "在命令提示符或 PowerShell 中运行此命令以映射只读盘符。"
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "叠瓦式磁记录（SMR）硬盘——后台垃圾回收可能会清除已删除的扇区。",
+    "unlockWdDrive": "解锁 WD 硬盘",
+    "unlockWdTitle": "解锁“{{name}}”上的 WD 桥接加密",
+    "unlockWdBody": "此西部数据硬盘盒通过 USB 桥接芯片加密扇区。请输入硬盘密码；如果未设置密码请留空。",
+    "wdPasswordOptional": "硬盘密码（未设置可留空）",
+    "wdPasswordPlaceholder": "可选密码"
+  },
+  "chk": {
+    "bannerText": "此卷上发现了 Windows CHKDSK 碎片（FOUND.000 / .CHK）。",
+    "identifyAndSplit": "识别并拆分 .CHK 文件",
+    "analyzing": "正在分析…",
+    "modalTitle": "已识别的 .CHK 文件",
+    "noResults": "在 .CHK 碎片中未找到可识别的文件头。",
+    "resultsSummary_other": "在 .CHK 碎片中识别出 {{count}} 个可恢复文件。"
+  },
+  "verify": {
+    "verdictLabel": "深度验证",
+    "dimensions": "尺寸",
+    "intact": "完整",
+    "repairable": "可修复",
+    "truncated": "截断",
+    "corrupt": "损坏",
+    "trimZeroed": "已被 TRIM 清零",
+    "unverified": "未验证"
   }
 }

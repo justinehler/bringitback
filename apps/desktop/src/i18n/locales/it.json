@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} traccia audio",
     "opticalAudioTracks_other": "{{count}} tracce audio",
     "opticalTracks_one": "{{count}} traccia",
-    "opticalTracks_other": "{{count}} tracce"
+    "opticalTracks_other": "{{count}} tracce",
+    "autoNameCarved": "Nomina automaticamente i file estratti",
+    "autoNameCarvedDesc": "Usa i metadati EXIF, ID3 e dei documenti incorporati per assegnare automaticamente un nome ai file estratti."
   },
   "sidebar": {
     "files": "File",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Nessun checkpoint precedente trovato",
     "selectedSummary": "{{count}} selezionati",
     "overwrittenCount": "{{count}} sovrascritti",
-    "clearSelection": "Deseleziona tutto"
+    "clearSelection": "Deseleziona tutto",
+    "groupSimilarPhotos": "Raggruppa foto simili",
+    "groupSimilarPhotosDesc": "Nasconde foto visivamente quasi identiche (miniature e copie risalvate), mantenendo la copia migliore.",
+    "lookingForSimilarPhotos": "Ricerca di foto visivamente simili…",
+    "similarPhotosGrouped": "Foto simili raggruppate",
+    "similarPhotosSummary_one": "{{count}} copia di foto simile",
+    "similarPhotosSummary_other": "{{count}} copie di foto simili"
   },
   "checkpoints": {
     "latestMerged": "Più recente (checkpoint uniti)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} recuperabili",
     "sessionsAndTrees": "Sessioni e alberi",
     "session": "Sessione",
-    "alternateTree": "Albero alternativo"
+    "alternateTree": "Albero alternativo",
+    "shadowCopy": "Copia shadow",
+    "onlyChanges": "Solo modifiche",
+    "onlyChangesTooltip": "Mostra solo i file aggiunti, eliminati o modificati da questo punto nel tempo",
+    "diffSummary": "+{{added}} aggiunti · {{modified}} modificati · -{{deleted}} eliminati"
   },
   "detail": {
     "fileDetailsAria": "Dettagli file",
@@ -436,7 +448,23 @@
     "pause": "Pausa",
     "mute": "Disattiva audio",
     "unmute": "Attiva audio",
-    "seek": "Sposta"
+    "seek": "Sposta",
+    "mapfileIntegrity": "Integrità dell'immagine",
+    "mapfileClean": "100% integra",
+    "mapfileBadSectors_one": "{{count}} settore illeggibile",
+    "mapfileBadSectors_other": "{{count}} settori illeggibili",
+    "retryBadSectors": "Riprova settori illeggibili",
+    "exportDomainMap": "Esporta mappa dominio",
+    "exportDomainMapTitle": "Esporta mappa dominio ddrescue",
+    "domainMapSavedToast": "Mappa dominio salvata.",
+    "retriedRecoveredToast": "Recuperati {{size}} da settori precedentemente illeggibili.",
+    "retriedNoChangeToast": "Nessun settore aggiuntivo leggibile al nuovo tentativo.",
+    "repairWithReferencePhoto": "Ripara con foto di riferimento",
+    "pickReferencePhotoTitle": "Scegli una foto integra della stessa fotocamera",
+    "saveRepairedPhotoTitle": "Salva foto riparata",
+    "photoRepairedToast": "Riparata «{{name}}»",
+    "inspectNestedImage": "Ispeziona immagine disco",
+    "nestedImageOpenedToast": "Immagine disco nidificata aperta: «{{name}}»"
   },
   "inspector": {
     "fsRecord": "Record del file system",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Interrotto. L’immagine parziale è incompleta; eliminala o ricomincia.",
     "isoImageDesc": "Immagine ISO (.iso), copia standard a settori da 2048 byte leggibile da BringItBack e dagli strumenti per dischi.",
     "opticalProfileTitle": "Impostazioni di recupero ottico applicate",
-    "opticalProfileBody": "Usa settori da 2048 byte, salto di 1 MiB per graffi radiali e 2 passaggi di tentativo salvati come immagine .iso. Graffi gravi possono far sì che l'unità riprovi per diversi secondi per settore."
+    "opticalProfileBody": "Usa settori da 2048 byte, salto di 1 MiB per graffi radiali e 2 passaggi di tentativo salvati come immagine .iso. Graffi gravi possono far sì che l'unità riprovi per diversi secondi per settore.",
+    "minReadRate": "Salta letture lente",
+    "minReadRateDesc": "Salta le aree sotto questa velocità per salvare prima le zone sane.",
+    "off": "Disattivo",
+    "pauseOnLatencyCliff": "Pausa automatica su picco di latenza",
+    "pauseOnLatencyCliffDesc": "Mette in pausa automaticamente l'immagine se i tempi di lettura aumentano bruscamente per proteggere il disco.",
+    "latencyCliffTitle": "Picco improvviso di latenza di lettura — creazione immagine in pausa per proteggere il disco",
+    "latencyCliffBody": "Le letture base richiedevano {{baseline}} ms; le recenti sono salite a {{recent}} ms ({{count}} letture lente consecutive).",
+    "skippedSlowBytes": "Saltati {{size}} di settori molto lenti (salvati nel file map per riprovare in seguito)."
   },
   "partitions": {
     "title": "Trova partizioni perse",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "Un pool di archiviazione ZFS formato da uno o più vdev.",
     "zfsPoolNote": "I dataset appaiono come volumi. I dataset crittografati richiedono la passphrase o la chiave raw prima della scansione.",
     "btrfsPoolNote": "Ogni dispositivo è necessario a meno che i dati non siano in mirroring (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Mancano alcuni membri del pool; i dati leggibili sui dischi collegati possono comunque essere scansionati."
+    "poolDegradedNote": "Mancano alcuni membri del pool; i dati leggibili sui dischi collegati possono comunque essere scansionati.",
+    "autoDetectLayout": "Rileva layout automaticamente",
+    "autoDetectLayoutTooltip": "Analizza gli stripe grezzi per stimare livello RAID, dimensione chunk, offset e ordine dei dischi",
+    "detectingLayout": "Rilevamento…",
+    "detectedLayoutsHeading": "Layout RAID rilevati",
+    "dataOffsetLabel": "Offset {{offset}}",
+    "layoutDetectedToast": "Layout rilevato: {{summary}}",
+    "noLayoutDetected": "Nessun layout RAID corrispondente rilevato automaticamente."
   },
   "rawSearch": {
     "title": "Ricerca grezza",
@@ -980,7 +1023,12 @@
     "savedClipToast": "Salvato {{name}} ({{size}})",
     "savedPartialClipToast": "Salvato {{name}} — mancavano alcune parti",
     "cssEncrypted": "Crittografato CSS",
-    "cssEncryptedTooltip": "È stata rilevata la protezione anticopia commerciale per DVD (CSS). BringItBack non aggira la crittografia."
+    "cssEncryptedTooltip": "È stata rilevata la protezione anticopia commerciale per DVD (CSS). BringItBack non aggira la crittografia.",
+    "referenceVideo": "Video di riferimento della stessa fotocamera",
+    "referenceVideoDesc": "Aiuta a ricostruire clip frammentati senza indice moov e a preservare le tracce audio.",
+    "pickReferenceTitle": "Scegli un video integro della stessa fotocamera",
+    "audioFrames_one": "{{count}} fotogramma audio",
+    "audioFrames_other": "{{count}} fotogrammi audio"
   },
   "actions": {
     "openedImageToast": "Aperto {{name}} in sola lettura",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Scansione montata in sola lettura.",
     "stoppedToast": "Montaggio interrotto.",
     "copyFailed": "Impossibile copiare il comando. Selezionalo e copialo manualmente.",
-    "error": "Impossibile montare la scansione"
+    "error": "Impossibile montare la scansione",
+    "introWindows": "Sfoglia i file di questa scansione in Esplora file tramite un montaggio WebDAV locale in sola lettura. Non è possibile scrivere nulla.",
+    "manualHintWindows": "Esegui questo comando nel Prompt dei comandi o in PowerShell per assegnare una lettera di unità in sola lettura."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Disco SMR (Shingled Magnetic Recording): la pulizia in background può cancellare i settori eliminati.",
+    "unlockWdDrive": "Sblocca unità WD",
+    "unlockWdTitle": "Sblocca bridge WD su «{{name}}»",
+    "unlockWdBody": "Questo box Western Digital cifra i settori tramite il bridge USB. Inserisci la password del disco oppure lascia vuoto se non è stata impostata.",
+    "wdPasswordOptional": "Password del disco (lascia vuoto se assente)",
+    "wdPasswordPlaceholder": "Password facoltativa"
+  },
+  "chk": {
+    "bannerText": "Su questo volume sono stati trovati frammenti Windows CHKDSK (FOUND.000 / .CHK).",
+    "identifyAndSplit": "Identifica e dividi file .CHK",
+    "analyzing": "Analisi…",
+    "modalTitle": "File .CHK identificati",
+    "noResults": "Nessuna intestazione di file riconoscibile trovata nei frammenti .CHK.",
+    "resultsSummary_one": "Identificato {{count}} file recuperabile nei frammenti .CHK.",
+    "resultsSummary_other": "Identificati {{count}} file recuperabili nei frammenti .CHK."
+  },
+  "verify": {
+    "verdictLabel": "Verifica",
+    "dimensions": "Dimensioni",
+    "intact": "Integro",
+    "repairable": "Riparabile",
+    "truncated": "Troncato",
+    "corrupt": "Corrotto",
+    "trimZeroed": "Azzerato da TRIM",
+    "unverified": "Non verificato"
   }
 }

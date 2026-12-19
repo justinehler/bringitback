@@ -748,6 +748,8 @@ fn suite1_lock_convoy_and_priority_inversion() {
                 device_id: dev.id.clone(),
                 partition_id: Some(part.id.clone()),
                 mode: ScanMode::Quick,
+                auto_name_carved: None,
+                extra_device_ids: None,
             })
             .unwrap();
         let done = backend
@@ -843,6 +845,8 @@ fn suite1_lock_convoy_and_priority_inversion() {
                 device_id: dev2.id.clone(),
                 partition_id: Some(part2.id.clone()),
                 mode: ScanMode::Deep,
+                auto_name_carved: None,
+                extra_device_ids: None,
             })
             .unwrap();
         // Wait for deleted_photo.jpg to appear while scan may still be running (or pause it)
@@ -898,6 +902,8 @@ fn suite2_sqlite_wal_contention_during_deep_scan() {
             device_id: dev.id.clone(),
             partition_id: Some(part.id.clone()),
             mode: ScanMode::Deep,
+            auto_name_carved: None,
+            extra_device_ids: None,
         })
         .unwrap();
 
@@ -1133,6 +1139,8 @@ fn suite3_t0_startup_and_lifecycle_chaos() {
                         device_id: did,
                         partition_id: Some(pid),
                         mode,
+                        auto_name_carved: None,
+                        extra_device_ids: None,
                     })
                 }));
             }
@@ -1247,6 +1255,8 @@ fn suite3_t0_startup_and_lifecycle_chaos() {
                 device_id: dev.id.clone(),
                 partition_id: Some(part.id.clone()),
                 mode: ScanMode::Deep,
+                auto_name_carved: None,
+                extra_device_ids: None,
             })
             .unwrap();
         std::thread::sleep(Duration::from_millis(80));
@@ -1331,6 +1341,8 @@ fn suite3_t0_startup_and_lifecycle_chaos() {
                 device_id: dev.id.clone(),
                 partition_id: Some(part.id.clone()),
                 mode: ScanMode::Deep,
+                auto_name_carved: None,
+                extra_device_ids: None,
             })
             .unwrap();
         let t_cancel0 = Instant::now();
@@ -1389,6 +1401,8 @@ fn suite4_preview_latency_under_slow_drive_and_thumb_storm() {
             device_id: dev.id.clone(),
             partition_id: Some(part.id.clone()),
             mode: ScanMode::Deep,
+            auto_name_carved: None,
+            extra_device_ids: None,
         })
         .unwrap();
 
@@ -1738,6 +1752,8 @@ fn suite5_concurrent_recovery_dedup_checkpoints_and_multisession() {
                 device_id: dev.id.clone(),
                 partition_id: Some(part.id.clone()),
                 mode: ScanMode::Deep,
+                auto_name_carved: None,
+                extra_device_ids: None,
             })
             .unwrap();
 
@@ -1962,6 +1978,8 @@ fn suite5_concurrent_recovery_dedup_checkpoints_and_multisession() {
                     device_id: dev.id,
                     partition_id: Some(part.id),
                     mode: ScanMode::Deep,
+                    auto_name_carved: None,
+                    extra_device_ids: None,
                 })
                 .unwrap();
             session_ids.push(sess.id);

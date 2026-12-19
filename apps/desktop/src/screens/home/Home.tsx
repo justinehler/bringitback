@@ -21,8 +21,8 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { bridge, type DeviceInfo, type OpticalSummary, type PartitionInfo, type RecentSessionInfo } from "@/api/bridge";
-import { Button, Callout, FsPill, IconButton, Spinner, Tag, cx } from "@/components/ui";
+import { bridge, type DeviceInfo, type OpticalSummary, type PartitionInfo, type RecentSessionInfo, type TriageFinding, type TriageReport } from "@/api/bridge";
+import { Button, Callout, Checkbox, FsPill, IconButton, Modal, Spinner, Tag, cx } from "@/components/ui";
 import { DeviceIcon } from "@/components/common";
 import { FS_LABEL, encryptionLabel, formatBytes, formatCount, formatRelativeTime, isolateLtr } from "@/lib/format";
 import { PartitionScanModal } from "@/modals/PartitionScanModal";
@@ -58,6 +58,9 @@ export function Home() {
 
   const [raidOpen, setRaidOpen] = useState(false);
   const [partScan, setPartScan] = useState<{ deviceId: string | null } | null>(null);
+  const [wdUnlockDevice, setWdUnlockDevice] = useState<DeviceInfo | null>(null);
+  const autoNameCarved = useApp((s) => s.autoNameCarved);
+  const setAutoNameCarved = useApp((s) => s.setAutoNameCarved);
 
   useEffect(() => {
     const onOpenTool = (e: Event) => {
@@ -82,7 +85,15 @@ export function Home() {
   const physical = devices.filter((d) => d.media !== "image" && !d.virtualInfo);
   const openedImages = devices.filter((d) => d.media === "image" && d.imagePath != null && !d.virtualInfo);
   const systemImages = devices.filter((d) => d.media === "image" && d.imagePath == null && !d.virtualInfo);
-  const card = (d: DeviceInfo) => <DeviceCard key={d.id} device={d} onDeepScan={requestDeepScan} onFindPartitions={findPartitions} />;
+  const card = (d: DeviceInfo) => (
+    <DeviceCard
+      key={d.id}
+      device={d}
+      onDeepScan={requestDeepScan}
+      onFindPartitions={findPartitions}
+      onUnlockWd={setWdUnlockDevice}
+    />
+  );
 
   const recent = useRecentSessions();
   const hasResumable = recent.items.some((r) => r.resumable && (r.status === "interrupted" || r.status === "paused"));
@@ -150,14 +161,21 @@ export function Home() {
 
         {!hasResumable && recentSection && <div className="mt-7">{recentSection}</div>}
 
-        <p className="mt-7 flex items-center gap-2 text-[12px] text-subtle">
-          <ShieldCheck size={14} className="shrink-0 text-intact" />
-          {t("home.readOnlyNote")}
-        </p>
+        <div className="mt-7 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 text-[12px] text-subtle">
+          <p className="flex items-center gap-2">
+            <ShieldCheck size={14} className="shrink-0 text-intact" />
+            {t("home.readOnlyNote")}
+          </p>
+          <label className="inline-flex cursor-default items-center gap-2 text-[12px] text-muted" title={t("home.autoNameCarvedDesc")}>
+            <Checkbox checked={autoNameCarved} onChange={setAutoNameCarved} label={t("home.autoNameCarved")} />
+            <span>{t("home.autoNameCarved")}</span>
+          </label>
+        </div>
       </div>
 
       <RaidModal open={raidOpen} onClose={() => setRaidOpen(false)} />
       <PartitionScanModal open={partScan !== null} deviceId={partScan?.deviceId ?? null} onClose={() => setPartScan(null)} />
+      <WdBridgeUnlockModal device={wdUnlockDevice} onClose={() => setWdUnlockDevice(null)} />
     </div>
   );
 }
@@ -408,7 +426,17 @@ function formatOpticalSummary(s: OpticalSummary, t: TFunction): string | null {
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
-function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceInfo; onDeepScan: DeepScanRequest; onFindPartitions: (deviceId: string) => void }) {
+function DeviceCard({
+  device,
+  onDeepScan,
+  onFindPartitions,
+  onUnlockWd,
+}: {
+  device: DeviceInfo;
+  onDeepScan: DeepScanRequest;
+  onFindPartitions: (deviceId: string) => void;
+  onUnlockWd: (device: DeviceInfo) => void;
+}) {
   const { t } = useTranslation();
   const startingTarget = useApp((s) => s.startingScanTarget);
   const setImagerOpen = useApp((s) => s.setImagerOpen);
@@ -416,6 +444,29 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
   const toast = useApp((s) => s.toast);
   const [showSystem, setShowSystem] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [triage, setTriage] = useState<TriageReport | null>(null);
+
+  useEffect(() => {
+    // Run lightweight pre-scan triage quietly; stays completely silent on healthy drives.
+    if (device.virtualInfo || device.media === "optical") return;
+    let live = true;
+    void bridge()
+      .runPrescanTriage(device.id, null)
+      .then((report) => {
+        if (live && report && report.findings.length > 0) setTriage(report);
+        else if (live) setTriage(null);
+      })
+      .catch(() => {
+        /* Triage is advisory; keep drive list calm if unavailable. */
+      });
+    return () => {
+      live = false;
+    };
+  }, [device.id, device.virtualInfo, device.media]);
+
+  const isSmr = Boolean(device.isSmr || device.smart?.isSmr);
+  const smrReason = device.smrReason ?? device.smart?.smrReason ?? undefined;
+  const triageFindings = triage?.findings ?? [];
 
   const virtual = device.virtualInfo;
   const visiblePartitions = device.partitions.filter((p) => p.role !== "System");
@@ -476,6 +527,11 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
               </span>
             )}
             {device.smart?.recommendImageFirst && <Tag tone="caution">{device.smart.status === "failing" ? t("home.driveFailing") : t("home.smartWarning")}</Tag>}
+            {isSmr && (
+              <span title={smrReason ?? t("triage.smrTooltip")}>
+                <Tag tone="caution">{t("triage.smrBadge")}</Tag>
+              </span>
+            )}
             {device.trim.enabled && <Tag tone="caution">{t("home.trimOn")}</Tag>}
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
@@ -528,12 +584,23 @@ function DeviceCard({ device, onDeepScan, onFindPartitions }: { device: DeviceIn
         </div>
       </div>
 
-      {(device.advisories.length > 0 || (virtual && virtual.warnings.length > 0)) && (
+      {(device.advisories.length > 0 || (virtual && virtual.warnings.length > 0) || triageFindings.length > 0) && (
         <div className="flex flex-col gap-2 px-4 pb-3">
           {virtual?.warnings.map((w) => (
             <Callout key={w} tone="caution" icon={<ShieldAlert size={15} />} title={t("home.arrayIncomplete")}>
               {w}
             </Callout>
+          ))}
+          {triageFindings.map((f) => (
+            <TriageBanner
+              key={f.code}
+              finding={f}
+              device={device}
+              busy={busy}
+              onImageFirst={() => setImagerOpen(true, device.id)}
+              onFindPartitions={() => onFindPartitions(device.id)}
+              onUnlockWd={() => onUnlockWd(device)}
+            />
           ))}
           {device.advisories.map((a) => (
             <Callout
@@ -691,5 +758,135 @@ function PartitionRow({ device, partition: p, last, onDeepScan }: { device: Devi
         </div>
       )}
     </div>
+  );
+}
+
+/* ----------------------------- Pre-scan triage ---------------------------- */
+
+function TriageBanner({
+  finding,
+  device,
+  busy,
+  onImageFirst,
+  onFindPartitions,
+  onUnlockWd,
+}: {
+  finding: TriageFinding;
+  device: DeviceInfo;
+  busy: boolean;
+  onImageFirst: () => void;
+  onFindPartitions: () => void;
+  onUnlockWd: () => void;
+}) {
+  const { t } = useTranslation();
+  const tone = finding.severity === "critical" ? "danger" : finding.severity === "warning" ? "caution" : "info";
+  const icon = finding.severity === "info" ? <Info size={15} /> : <ShieldAlert size={15} />;
+
+  let action: React.ReactNode = undefined;
+  if (finding.code === "wd_bridge_encrypted") {
+    action = (
+      <Button size="sm" variant="secondary" disabled={busy} icon={<Lock size={13} />} onClick={onUnlockWd}>
+        {t("triage.unlockWdDrive")}
+      </Button>
+    );
+  } else if ((finding.code === "smr_drive" || finding.code === "latency_cliff" || finding.code === "smart_failing") && device.media !== "image") {
+    action = (
+      <Button size="sm" variant="secondary" disabled={busy} icon={<HardDriveDownload size={13} />} onClick={onImageFirst}>
+        {t("home.imageFirst")}
+      </Button>
+    );
+  } else if (finding.code === "interrupted_partition_move") {
+    action = (
+      <Button size="sm" variant="secondary" disabled={busy} icon={<SearchCheck size={13} />} onClick={onFindPartitions}>
+        {t("home.findLostPartitions")}
+      </Button>
+    );
+  }
+
+  return (
+    <Callout tone={tone} icon={icon} title={finding.title} action={action}>
+      <span>{finding.detail}</span>
+      {finding.recommendation && <span className="mt-0.5 block text-fg/80">{finding.recommendation}</span>}
+    </Callout>
+  );
+}
+
+function WdBridgeUnlockModal({ device, onClose }: { device: DeviceInfo | null; onClose: () => void }) {
+  const { t } = useTranslation();
+  const refreshDevices = useApp((s) => s.refreshDevices);
+  const toast = useApp((s) => s.toast);
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPassword("");
+    setError(null);
+    setBusy(false);
+  }, [device?.id]);
+
+  const submit = async () => {
+    if (!device || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await bridge().unlockWdBridge(device.id, password.trim() || null);
+      await refreshDevices();
+      toast(t("unlock.unlockedToast", { name: device.name }), "success");
+      setPassword("");
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={device !== null}
+      onClose={onClose}
+      dismissable={!busy}
+      width={440}
+      icon={<Lock size={16} className="text-partial" />}
+      title={t("triage.unlockWdTitle", { name: device?.name ?? "" })}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={busy}>
+            {t("common.cancel")}
+          </Button>
+          <Button variant="primary" onClick={() => void submit()} disabled={busy} icon={busy ? <Spinner size={13} /> : undefined}>
+            {busy ? t("unlock.unlocking") : t("unlock.unlock")}
+          </Button>
+        </>
+      }
+    >
+      <form
+        className="flex flex-col gap-3.5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <p className="text-[12.5px] text-muted">{t("triage.unlockWdBody")}</p>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-[12px] font-medium">{t("triage.wdPasswordOptional")}</span>
+          <input
+            type="password"
+            data-autofocus
+            autoComplete="off"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder={t("triage.wdPasswordPlaceholder")}
+            className="h-9 rounded-[8px] border border-line-strong bg-surface px-2.5 text-[13px] outline-none placeholder:text-subtle focus:border-accent focus:ring-2 focus:ring-accent/20"
+          />
+          {error && (
+            <span role="alert" className="text-[12px] text-overwritten">
+              {error}
+            </span>
+          )}
+        </label>
+      </form>
+    </Modal>
   );
 }

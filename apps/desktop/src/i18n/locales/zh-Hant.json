@@ -184,7 +184,9 @@
     "opticalSessions_other": "{{count}} 個區段",
     "opticalDataTracks_other": "{{count}} 條資料軌",
     "opticalAudioTracks_other": "{{count}} 條音訊軌",
-    "opticalTracks_other": "{{count}} 條音軌"
+    "opticalTracks_other": "{{count}} 條音軌",
+    "autoNameCarved": "自動命名雕刻檔案",
+    "autoNameCarvedDesc": "使用內嵌的 EXIF、ID3 與文件詮釋資料為原始雕刻檔案自動命名。"
   },
   "sidebar": {
     "files": "檔案",
@@ -323,7 +325,12 @@
     "emptyNoCheckpoints": "未找到更早的檢查點",
     "selectedSummary": "已選取 {{count}} 項",
     "overwrittenCount": "{{count}} 個已覆寫",
-    "clearSelection": "清除選取"
+    "clearSelection": "清除選取",
+    "groupSimilarPhotos": "群組相似照片",
+    "groupSimilarPhotosDesc": "收合視覺上極為相似的照片（縮圖與重新儲存的副本），保留最高畫質版本。",
+    "lookingForSimilarPhotos": "正在尋找視覺相似的照片…",
+    "similarPhotosGrouped": "已群組相似照片",
+    "similarPhotosSummary_other": "{{count}} 個相似照片副本"
   },
   "checkpoints": {
     "latestMerged": "最新（合併檢查點）",
@@ -336,7 +343,11 @@
     "recoverableCount": "{{count}} 個可復原",
     "sessionsAndTrees": "區段與目錄樹",
     "session": "區段",
-    "alternateTree": "備用目錄樹"
+    "alternateTree": "備用目錄樹",
+    "shadowCopy": "陰影複製",
+    "onlyChanges": "僅顯示變更",
+    "onlyChangesTooltip": "僅顯示自此時間點以來新增、刪除或修改的檔案",
+    "diffSummary": "+{{added}} 新增 · {{modified}} 修改 · -{{deleted}} 刪除"
   },
   "detail": {
     "fileDetailsAria": "檔案詳細資訊",
@@ -414,7 +425,22 @@
     "pause": "暫停",
     "mute": "靜音",
     "unmute": "取消靜音",
-    "seek": "跳轉"
+    "seek": "跳轉",
+    "mapfileIntegrity": "映像完整性",
+    "mapfileClean": "100% 完整",
+    "mapfileBadSectors_other": "{{count}} 個無法讀取磁區",
+    "retryBadSectors": "重試無法讀取磁區",
+    "exportDomainMap": "匯出網域對應檔",
+    "exportDomainMapTitle": "匯出 ddrescue 網域對應檔",
+    "domainMapSavedToast": "網域對應檔已儲存。",
+    "retriedRecoveredToast": "已從先前無法讀取的磁區中復原 {{size}}。",
+    "retriedNoChangeToast": "重試後無法讀取更多磁區。",
+    "repairWithReferencePhoto": "使用參考照片修復",
+    "pickReferencePhotoTitle": "選擇同一相機拍攝的完好照片",
+    "saveRepairedPhotoTitle": "儲存修復後的照片",
+    "photoRepairedToast": "已修復「{{name}}」",
+    "inspectNestedImage": "檢視磁碟映像內部",
+    "nestedImageOpenedToast": "已開啟巢狀磁碟映像「{{name}}」"
   },
   "inspector": {
     "fsRecord": "檔案系統記錄",
@@ -767,7 +793,15 @@
     "stoppedNoMap": "已停止。部分映像不完整，請將其刪除或重新開始。",
     "isoImageDesc": "ISO 映像檔 (.iso)，標準 2048 位元組磁區副本，可由 BringItBack 與光碟工具讀取。",
     "opticalProfileTitle": "已套用光碟救援預設設定",
-    "opticalProfileBody": "使用 2048 位元組磁區、針對放射狀刮痕的 1 MiB 跳過步長與 2 次重試，並儲存為 .iso 映像檔。嚴重刮痕可能會使光碟機在單一磁區重試數秒。"
+    "opticalProfileBody": "使用 2048 位元組磁區、針對放射狀刮痕的 1 MiB 跳過步長與 2 次重試，並儲存為 .iso 映像檔。嚴重刮痕可能會使光碟機在單一磁區重試數秒。",
+    "minReadRate": "略過慢速讀取",
+    "minReadRateDesc": "略過低於此讀取速率的區域，優先搶救健康區域。",
+    "off": "關閉",
+    "pauseOnLatencyCliff": "延遲驟增時自動暫停",
+    "pauseOnLatencyCliffDesc": "當讀取延遲突然飆升時自動暫停映像，以保護故障硬碟。",
+    "latencyCliffTitle": "硬碟讀取延遲驟增——已暫停映像以保護硬碟",
+    "latencyCliffBody": "基準讀取耗時 {{baseline}} ms；近期飆升至 {{recent}} ms（連續 {{count}} 次慢速讀取）。",
+    "skippedSlowBytes": "已略過 {{size}} 極慢磁區（已記錄於對應檔，稍後可重試）。"
   },
   "partitions": {
     "title": "尋找遺失分割區",
@@ -873,7 +907,14 @@
     "kindZfsPoolAbout": "由一個或多個 vdevs 建構的 ZFS 儲存池。",
     "zfsPoolNote": "資料集會顯示為磁碟區。加密的資料集在掃描前需要輸入密碼片語或原始金鑰。",
     "btrfsPoolNote": "除非資料已鏡像（RAID1、RAID1C3、RAID10），否則需要所有裝置。",
-    "poolDegradedNote": "部分儲存池成員遺失；仍可掃描已連接磁碟上的可讀資料。"
+    "poolDegradedNote": "部分儲存池成員遺失；仍可掃描已連接磁碟上的可讀資料。",
+    "autoDetectLayout": "自動偵測陣列配置",
+    "autoDetectLayoutTooltip": "檢查原始條帶以估算 RAID 層級、區塊大小、位移與磁碟順序",
+    "detectingLayout": "正在偵測…",
+    "detectedLayoutsHeading": "偵測到的 RAID 配置",
+    "dataOffsetLabel": "位移 {{offset}}",
+    "layoutDetectedToast": "偵測到配置：{{summary}}",
+    "noLayoutDetected": "無法自動偵測到相符的 RAID 條帶配置。"
   },
   "rawSearch": {
     "title": "原始搜尋",
@@ -953,7 +994,11 @@
     "savedClipToast": "已儲存 {{name}} ({{size}})",
     "savedPartialClipToast": "已儲存 {{name}} — 部分內容遺失",
     "cssEncrypted": "CSS 加密",
-    "cssEncryptedTooltip": "偵測到商業 DVD 防拷保護 (CSS)。BringItBack 不會略過加密。"
+    "cssEncryptedTooltip": "偵測到商業 DVD 防拷保護 (CSS)。BringItBack 不會略過加密。",
+    "referenceVideo": "同相機參考影片",
+    "referenceVideoDesc": "有助於重建缺少 moov 索引的片段影片並保留音軌。",
+    "pickReferenceTitle": "選擇同一相機拍攝的完好影片",
+    "audioFrames_other": "{{count}} 個音訊影格"
   },
   "actions": {
     "openedImageToast": "已以唯讀方式開啟 {{name}}",
@@ -1075,6 +1120,35 @@
     "mountedToast": "掃描已以唯讀方式掛載。",
     "stoppedToast": "掛載已停止。",
     "copyFailed": "無法複製指令，請手動選取並複製。",
-    "error": "無法掛載掃描"
+    "error": "無法掛載掃描",
+    "introWindows": "透過本機唯讀 WebDAV 掛載在檔案總管中瀏覽此掃描的檔案。無法寫入任何內容。",
+    "manualHintWindows": "在命令提示字元或 PowerShell 中執行此指令以對應唯讀磁碟機代號。"
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "疊瓦式磁記錄（SMR）硬碟——背景垃圾回收可能會清除已刪除的磁區。",
+    "unlockWdDrive": "解鎖 WD 硬碟",
+    "unlockWdTitle": "解鎖「{{name}}」上的 WD 橋接加密",
+    "unlockWdBody": "此 Western Digital 外接盒透過 USB 橋接晶片加密磁區。請輸入硬碟密碼；若未設定密碼請留空。",
+    "wdPasswordOptional": "硬碟密碼（未設定可留空）",
+    "wdPasswordPlaceholder": "選用密碼"
+  },
+  "chk": {
+    "bannerText": "此磁碟區上發現了 Windows CHKDSK 片段（FOUND.000 / .CHK）。",
+    "identifyAndSplit": "辨識並拆分 .CHK 檔案",
+    "analyzing": "正在分析…",
+    "modalTitle": "已辨識的 .CHK 檔案",
+    "noResults": "在 .CHK 片段中找不到可辨識的檔案標頭。",
+    "resultsSummary_other": "在 .CHK 片段中辨識出 {{count}} 個可復原檔案。"
+  },
+  "verify": {
+    "verdictLabel": "深度驗證",
+    "dimensions": "尺寸",
+    "intact": "完整",
+    "repairable": "可修復",
+    "truncated": "截斷",
+    "corrupt": "損毀",
+    "trimZeroed": "已由 TRIM 歸零",
+    "unverified": "未驗證"
   }
 }

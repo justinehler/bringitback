@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} Audiospur",
     "opticalAudioTracks_other": "{{count}} Audiospuren",
     "opticalTracks_one": "{{count}} Spur",
-    "opticalTracks_other": "{{count}} Spuren"
+    "opticalTracks_other": "{{count}} Spuren",
+    "autoNameCarved": "Rohdateien automatisch benennen",
+    "autoNameCarvedDesc": "Verwendet eingebettete EXIF-, ID3- und Dokumentmetadaten, um per Carving gefundene Dateien automatisch zu benennen."
   },
   "sidebar": {
     "files": "Dateien",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Keine älteren Prüfpunkte gefunden",
     "selectedSummary": "{{count}} ausgewählt",
     "overwrittenCount": "{{count}} überschrieben",
-    "clearSelection": "Auswahl aufheben"
+    "clearSelection": "Auswahl aufheben",
+    "groupSimilarPhotos": "Ähnliche Fotos gruppieren",
+    "groupSimilarPhotosDesc": "Blendet visuell nahezu identische Fotos (Vorschaubilder und erneut gespeicherte Kopien) aus und behält die beste Qualität.",
+    "lookingForSimilarPhotos": "Suche nach visuell ähnlichen Fotos…",
+    "similarPhotosGrouped": "Ähnliche Fotos gruppiert",
+    "similarPhotosSummary_one": "{{count}} ähnliche Fotokopie",
+    "similarPhotosSummary_other": "{{count}} ähnliche Fotokopien"
   },
   "checkpoints": {
     "latestMerged": "Aktuell (zusammengeführte Prüfpunkte)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} wiederherstellbar",
     "sessionsAndTrees": "Sitzungen & Bäume",
     "session": "Sitzung",
-    "alternateTree": "Alternativer Baum"
+    "alternateTree": "Alternativer Baum",
+    "shadowCopy": "Schattenkopie",
+    "onlyChanges": "Nur Änderungen",
+    "onlyChangesTooltip": "Nur Dateien anzeigen, die seit diesem Zeitpunkt hinzugefügt, gelöscht oder geändert wurden",
+    "diffSummary": "+{{added}} hinzugefügt · {{modified}} geändert · -{{deleted}} gelöscht"
   },
   "detail": {
     "fileDetailsAria": "Dateidetails",
@@ -436,7 +448,23 @@
     "pause": "Pause",
     "mute": "Stumm",
     "unmute": "Ton ein",
-    "seek": "Suchen"
+    "seek": "Suchen",
+    "mapfileIntegrity": "Abbild-Integrität",
+    "mapfileClean": "100 % fehlerfrei",
+    "mapfileBadSectors_one": "{{count}} unlesbarer Sektor",
+    "mapfileBadSectors_other": "{{count}} unlesbare Sektoren",
+    "retryBadSectors": "Unlesbare Sektoren erneut lesen",
+    "exportDomainMap": "Domain-Map exportieren",
+    "exportDomainMapTitle": "ddrescue-Domain-Map exportieren",
+    "domainMapSavedToast": "Domain-Map gespeichert.",
+    "retriedRecoveredToast": "{{size}} aus zuvor unlesbaren Sektoren wiederhergestellt.",
+    "retriedNoChangeToast": "Beim erneuten Versuch konnten keine weiteren Sektoren gelesen werden.",
+    "repairWithReferencePhoto": "Mit Referenzfoto reparieren",
+    "pickReferencePhotoTitle": "Intaktes Foto derselben Kamera wählen",
+    "saveRepairedPhotoTitle": "Repariertes Foto speichern",
+    "photoRepairedToast": "„{{name}}“ repariert",
+    "inspectNestedImage": "Im Disk-Image nachsehen",
+    "nestedImageOpenedToast": "Eingebettetes Disk-Image „{{name}}“ geöffnet"
   },
   "inspector": {
     "fsRecord": "Dateisystemeintrag",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Gestoppt. Das Teilabbild ist unvollständig; löschen Sie es oder starten Sie neu.",
     "isoImageDesc": "ISO-Abbild (.iso), Standardkopie mit 2048-Byte-Sektoren, lesbar von BringItBack und Disc-Programmen.",
     "opticalProfileTitle": "Standardwerte für optische Disc-Rettung aktiv",
-    "opticalProfileBody": "Verwendet 2048-Byte-Sektoren, 1 MiB Überspringen bei radialen Kratzern und 2 Wiederholungsdurchläufe als .iso-Abbild. Starke Kratzer können dazu führen, dass das Laufwerk mehrere Sekunden pro Sektor erneut liest."
+    "opticalProfileBody": "Verwendet 2048-Byte-Sektoren, 1 MiB Überspringen bei radialen Kratzern und 2 Wiederholungsdurchläufe als .iso-Abbild. Starke Kratzer können dazu führen, dass das Laufwerk mehrere Sekunden pro Sektor erneut liest.",
+    "minReadRate": "Langsame Bereiche überspringen",
+    "minReadRateDesc": "Überspringt Bereiche unter dieser Leserate, damit gesunde Bereiche zuerst gesichert werden.",
+    "off": "Aus",
+    "pauseOnLatencyCliff": "Auto-Pause bei Latenzsprung",
+    "pauseOnLatencyCliffDesc": "Pausiert das Abbild automatisch bei stark ansteigenden Lesezeiten, um ein geschwächtes Laufwerk zu schonen.",
+    "latencyCliffTitle": "Leselatenz stark angestiegen — Abbild zum Schutz des Laufwerks pausiert",
+    "latencyCliffBody": "Normale Lesevorgänge dauerten {{baseline}} ms; zuletzt stiegen sie auf {{recent}} ms ({{count}} langsame Zugriffe in Folge).",
+    "skippedSlowBytes": "{{size}} sehr langsamer Sektoren übersprungen (in der Map-Datei für später vermerkt)."
   },
   "partitions": {
     "title": "Verlorene Partitionen suchen",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "Ein ZFS-Speicherpool aus einem oder mehreren Vdevs.",
     "zfsPoolNote": "Datasets erscheinen als Volumes. Verschlüsselte Datasets fragen vor dem Scannen nach ihrer Passphrase oder ihrem Rohschlüssel.",
     "btrfsPoolNote": "Jedes Gerät wird benötigt, sofern die Daten nicht gespiegelt sind (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Einige Pool-Mitglieder fehlen; lesbare Daten auf angeschlossenen Laufwerken können weiterhin gescannt werden."
+    "poolDegradedNote": "Einige Pool-Mitglieder fehlen; lesbare Daten auf angeschlossenen Laufwerken können weiterhin gescannt werden.",
+    "autoDetectLayout": "Layout automatisch erkennen",
+    "autoDetectLayoutTooltip": "Untersucht Roh-Stripes, um RAID-Level, Blockgröße, Offset und Laufwerksreihenfolge zu schätzen",
+    "detectingLayout": "Wird erkannt…",
+    "detectedLayoutsHeading": "Erkannte RAID-Layouts",
+    "dataOffsetLabel": "Offset {{offset}}",
+    "layoutDetectedToast": "Erkanntes Layout: {{summary}}",
+    "noLayoutDetected": "Kein passendes RAID-Stripe-Layout automatisch erkannt."
   },
   "rawSearch": {
     "title": "Rohsuche",
@@ -980,7 +1023,12 @@
     "savedClipToast": "{{name}} gespeichert ({{size}})",
     "savedPartialClipToast": "{{name}} gespeichert — einige Teile fehlten",
     "cssEncrypted": "CSS-verschlüsselt",
-    "cssEncryptedTooltip": "Kommerzieller DVD-Kopierschutz (CSS) wurde erkannt. BringItBack umgeht keine Verschlüsselung."
+    "cssEncryptedTooltip": "Kommerzieller DVD-Kopierschutz (CSS) wurde erkannt. BringItBack umgeht keine Verschlüsselung.",
+    "referenceVideo": "Referenzvideo derselben Kamera",
+    "referenceVideoDesc": "Hilft beim Wiederherstellen fragmentierter Clips ohne moov-Index und beim Erhalt von Audiospuren.",
+    "pickReferenceTitle": "Intaktes Video derselben Kamera wählen",
+    "audioFrames_one": "{{count}} Audio-Frame",
+    "audioFrames_other": "{{count}} Audio-Frames"
   },
   "actions": {
     "openedImageToast": "{{name}} schreibgeschützt geöffnet",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Scan schreibgeschützt eingehängt.",
     "stoppedToast": "Einhängen beendet.",
     "copyFailed": "Befehl konnte nicht kopiert werden. Markiere und kopiere ihn stattdessen manuell.",
-    "error": "Scan konnte nicht eingehängt werden"
+    "error": "Scan konnte nicht eingehängt werden",
+    "introWindows": "Durchsuchen Sie die Dateien dieses Scans im Datei-Explorer über ein lokales schreibgeschütztes WebDAV-Laufwerk. Es kann nichts geschrieben werden.",
+    "manualHintWindows": "Führen Sie dies in der Eingabeaufforderung oder PowerShell aus, um einen schreibgeschützten Laufwerksbuchstaben zuzuweisen."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR-Festplatte (Shingled Magnetic Recording) — Hintergrund-Bereinigung kann gelöschte Sektoren dauerhaft überschreiben.",
+    "unlockWdDrive": "WD-Laufwerk entsperren",
+    "unlockWdTitle": "WD-Bridge auf „{{name}}“ entsperren",
+    "unlockWdBody": "Dieses Western-Digital-Gehäuse verschlüsselt Sektoren über seine USB-Bridge. Geben Sie das Laufwerkspasswort ein oder lassen Sie das Feld leer, wenn keines gesetzt wurde.",
+    "wdPasswordOptional": "Laufwerkspasswort (leer lassen, falls keines gesetzt)",
+    "wdPasswordPlaceholder": "Optionales Passwort"
+  },
+  "chk": {
+    "bannerText": "Auf diesem Volume wurden Windows-CHKDSK-Fragmente (FOUND.000 / .CHK) gefunden.",
+    "identifyAndSplit": ".CHK-Dateien erkennen & aufteilen",
+    "analyzing": "Wird analysiert…",
+    "modalTitle": "Erkannte .CHK-Dateien",
+    "noResults": "In den .CHK-Fragmenten wurden keine erkennbaren Dateiheader gefunden.",
+    "resultsSummary_one": "{{count}} wiederherstellbare Datei in .CHK-Fragmenten erkannt.",
+    "resultsSummary_other": "{{count}} wiederherstellbare Dateien in .CHK-Fragmenten erkannt."
+  },
+  "verify": {
+    "verdictLabel": "Überprüfung",
+    "dimensions": "Abmessungen",
+    "intact": "Intakt",
+    "repairable": "Reparierbar",
+    "truncated": "Abgeschnitten",
+    "corrupt": "Beschädigt",
+    "trimZeroed": "Durch TRIM genullt",
+    "unverified": "Ungeprüft"
   }
 }

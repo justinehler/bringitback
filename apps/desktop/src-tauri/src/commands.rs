@@ -910,3 +910,197 @@ pub async fn install_native_update(
     let _ = tauri::async_runtime::spawn_blocking(move || b.shutdown()).await;
     app.restart()
 }
+
+/* --------------------- Wave 5 specialized commands ----------------------- */
+
+#[tauri::command]
+pub async fn run_prescan_triage(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    device_id: String,
+    partition_id: Option<String>,
+) -> BridgeResult<TriageReportDto> {
+    require_main(&window)?;
+    blocking(&state, move |b| {
+        b.run_prescan_triage(&device_id, partition_id.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn detect_raid_parameters(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    device_ids: Vec<String>,
+    max_results: Option<usize>,
+) -> BridgeResult<Vec<RaidCandidateDto>> {
+    require_main(&window)?;
+    blocking(&state, move |b| {
+        b.detect_raid_parameters(&device_ids, max_results)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_entry_mapfile_health(
+    state: State<'_, Backend>,
+    session_id: String,
+    entry_id: EntryIdArg,
+    mapfile_path: Option<String>,
+) -> BridgeResult<Option<MapfileFileHealthDto>> {
+    blocking(&state, move |b| {
+        b.get_entry_mapfile_health(&session_id, entry_id, mapfile_path.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn export_entry_domain_map(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+    entry_ids: Vec<EntryIdArg>,
+    out_path: String,
+    bad_only: Option<bool>,
+    mapfile_path: Option<String>,
+) -> BridgeResult<DomainMapExportResult> {
+    require_main(&window)?;
+    blocking(&state, move |b| {
+        b.export_entry_domain_map(
+            &session_id,
+            &entry_ids,
+            &out_path,
+            bad_only.unwrap_or(false),
+            mapfile_path.as_deref(),
+        )
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn retry_entry_bad_sectors(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+    entry_ids: Vec<EntryIdArg>,
+    source_device_id: String,
+    dest_image_path: String,
+    mapfile_path: Option<String>,
+    max_retries: Option<u32>,
+) -> BridgeResult<TargetedRetryResult> {
+    require_main(&window)?;
+    blocking(&state, move |b| {
+        b.retry_entry_bad_sectors(
+            &session_id,
+            &entry_ids,
+            &source_device_id,
+            &dest_image_path,
+            mapfile_path.as_deref(),
+            max_retries,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn diff_checkpoints(
+    state: State<'_, Backend>,
+    session_id: String,
+    baseline_history_id: Option<String>,
+    target_history_id: Option<String>,
+) -> BridgeResult<CheckpointDiffDto> {
+    blocking(&state, move |b| {
+        b.diff_checkpoints(
+            &session_id,
+            baseline_history_id.as_deref(),
+            target_history_id.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn find_perceptual_duplicates(
+    state: State<'_, Backend>,
+    session_id: String,
+    max_distance: Option<u32>,
+) -> BridgeResult<Vec<PerceptualGroupDto>> {
+    blocking(&state, move |b| {
+        b.find_perceptual_duplicates(&session_id, max_distance)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn repair_photo_with_reference(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+    entry_id: EntryIdArg,
+    reference_path: String,
+    out_path: String,
+) -> BridgeResult<PhotoRepairDto> {
+    require_main(&window)?;
+    blocking(&state, move |b| {
+        b.repair_photo_with_reference(&session_id, entry_id, &reference_path, &out_path)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn analyze_chk_files(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    device_id: String,
+    partition_id: Option<String>,
+) -> BridgeResult<Vec<ChkEntryDto>> {
+    require_main(&window)?;
+    blocking(&state, move |b| {
+        b.analyze_chk_files(&device_id, partition_id.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn inspect_nested_image(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    session_id: String,
+    entry_id: EntryIdArg,
+) -> BridgeResult<DeviceInfo> {
+    require_main(&window)?;
+    blocking(&state, move |b| {
+        b.inspect_nested_image(&session_id, entry_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unlock_corestorage(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    volume_id: String,
+    passphrase: Option<String>,
+    recovery_key: Option<String>,
+) -> BridgeResult<DeviceInfo> {
+    require_main(&window)?;
+    blocking(&state, move |b| {
+        b.unlock_corestorage(&volume_id, passphrase.as_deref(), recovery_key.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unlock_wd_bridge(
+    window: tauri::WebviewWindow,
+    state: State<'_, Backend>,
+    device_id: String,
+    password: Option<String>,
+) -> BridgeResult<DeviceInfo> {
+    require_main(&window)?;
+    blocking(&state, move |b| {
+        b.unlock_wd_bridge(&device_id, password.as_deref())
+    })
+    .await
+}

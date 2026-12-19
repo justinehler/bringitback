@@ -24,7 +24,9 @@ When exporting into a folder that already has files, or when a scan contains two
 - **Skip (`skip`):** Leaves the existing file untouched and skips the new copy.
 - **Overwrite (`overwrite`):** Replaces the existing file on disk.
 
-Pass `--full-paths` on the CLI (or keep folder structure in the desktop app) to recreate the original directory hierarchy inside your destination folder.
+Pass `--full-paths` on the CLI (or keep folder structure in the desktop app) to recreate the original directory hierarchy inside your destination folder — including virtual metadata folders (`Photos/2024-07`, `Audio/Artist`, `Documents/Author`, `Videos/2024-08`) when carved files were scanned with `--auto-name`.
+
+Before exporting a large recovery, you can filter out **Overwritten** and **TRIM-Zeroed** entries (using `--verify` full-decode validation) and trim redundant copies with exact SHA-256 deduplication (`bib dedup`) or perceptual photo near-duplicate grouping (`bib dedup --perceptual`).
 
 ## SHA-256 verification manifests
 
@@ -81,3 +83,5 @@ Useful `bib diff-backup` flags:
 - `-o <dir>` — Export missing files directly (supports `--manifest`, `--resume`, and `--allow-same-device`).
 - `-n <limit>` — Number of missing files to print (default `20`).
 - `--json` — Machine-readable diff and export report on `stdout`.
+
+> **Tip:** Looking to compare two history points *on the same drive* (such as an offline Windows VSS shadow copy or APFS snapshot vs. the live tree) instead of an external backup folder? Use **Checkpoint Diff** (`bib diff session.bibscan --from <id>` or the **Only changes** toggle in `CheckpointBar`).

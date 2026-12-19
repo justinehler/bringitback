@@ -184,7 +184,9 @@
     "opticalSessions_other": "세션 {{count}}개",
     "opticalDataTracks_other": "데이터 트랙 {{count}}개",
     "opticalAudioTracks_other": "오디오 트랙 {{count}}개",
-    "opticalTracks_other": "트랙 {{count}}개"
+    "opticalTracks_other": "트랙 {{count}}개",
+    "autoNameCarved": "카빙된 파일 자동 이름 지정",
+    "autoNameCarvedDesc": "내장된 EXIF, ID3 및 문서 메타데이터를 사용해 원시 카빙 파일의 이름을 자동으로 지정합니다."
   },
   "sidebar": {
     "files": "파일",
@@ -323,7 +325,12 @@
     "emptyNoCheckpoints": "이전 체크포인트를 찾을 수 없음",
     "selectedSummary": "{{count}}개 선택됨",
     "overwrittenCount": "{{count}}개 덮어쓰여짐",
-    "clearSelection": "선택 해제"
+    "clearSelection": "선택 해제",
+    "groupSimilarPhotos": "유사한 사진 묶기",
+    "groupSimilarPhotosDesc": "시각적으로 거의 동일한 사진(썸네일 및 재저장 복사본)을 접고 최고 화질 복사본만 유지합니다.",
+    "lookingForSimilarPhotos": "유사한 사진 찾는 중…",
+    "similarPhotosGrouped": "유사한 사진 묶임",
+    "similarPhotosSummary_other": "유사한 사진 복사본 {{count}}개"
   },
   "checkpoints": {
     "latestMerged": "최신 (병합된 체크포인트)",
@@ -336,7 +343,11 @@
     "recoverableCount": "{{count}}개 복구 가능",
     "sessionsAndTrees": "세션 및 트리",
     "session": "세션",
-    "alternateTree": "대체 트리"
+    "alternateTree": "대체 트리",
+    "shadowCopy": "섀도 복사본",
+    "onlyChanges": "변경 사항만",
+    "onlyChangesTooltip": "이 시점 이후 추가, 삭제 또는 수정된 파일만 표시",
+    "diffSummary": "+{{added}} 추가 · {{modified}} 수정 · -{{deleted}} 삭제"
   },
   "detail": {
     "fileDetailsAria": "파일 세부 정보",
@@ -414,7 +425,22 @@
     "pause": "일시 정지",
     "mute": "음소거",
     "unmute": "음소거 해제",
-    "seek": "탐색"
+    "seek": "탐색",
+    "mapfileIntegrity": "이미지 무결성",
+    "mapfileClean": "100% 정상",
+    "mapfileBadSectors_other": "읽을 수 없는 섹터 {{count}}개",
+    "retryBadSectors": "읽을 수 없는 섹터 다시 시도",
+    "exportDomainMap": "도메인 맵 내보내기",
+    "exportDomainMapTitle": "ddrescue 도메인 맵 내보내기",
+    "domainMapSavedToast": "도메인 맵을 저장했습니다.",
+    "retriedRecoveredToast": "이전에 읽을 수 없던 섹터에서 {{size}}를 복구했습니다.",
+    "retriedNoChangeToast": "재시도에서 추가로 읽은 섹터가 없습니다.",
+    "repairWithReferencePhoto": "참조 사진으로 복구",
+    "pickReferencePhotoTitle": "같은 카메라로 찍은 정상 사진 선택",
+    "saveRepairedPhotoTitle": "복구된 사진 저장",
+    "photoRepairedToast": "“{{name}}” 복구됨",
+    "inspectNestedImage": "디스크 이미지 내부 검사",
+    "nestedImageOpenedToast": "중첩 디스크 이미지 “{{name}}” 열림"
   },
   "inspector": {
     "fsRecord": "파일 시스템 레코드",
@@ -767,7 +793,15 @@
     "stoppedNoMap": "중지됨. 부분 이미지가 불완전합니다. 삭제하거나 다시 시작하세요.",
     "isoImageDesc": "ISO 이미지(.iso), BringItBack 및 디스크 도구에서 읽을 수 있는 표준 2048바이트 섹터 복사본입니다.",
     "opticalProfileTitle": "광학 디스크 복구 기본값이 적용됨",
-    "opticalProfileBody": "2048바이트 섹터, 방사형 스크래치용 1 MiB 건너뛰기 및 2회 재시도를 사용해 .iso 이미지로 저장합니다. 심한 스크래치가 있으면 드라이브가 섹터당 몇 초씩 재시도할 수 있습니다."
+    "opticalProfileBody": "2048바이트 섹터, 방사형 스크래치용 1 MiB 건너뛰기 및 2회 재시도를 사용해 .iso 이미지로 저장합니다. 심한 스크래치가 있으면 드라이브가 섹터당 몇 초씩 재시도할 수 있습니다.",
+    "minReadRate": "느린 읽기 건너뛰기",
+    "minReadRateDesc": "이 속도보다 느린 영역을 건너뛰어 정상 영역을 먼저 구조합니다.",
+    "off": "끔",
+    "pauseOnLatencyCliff": "지연 급증 시 자동 일시 중지",
+    "pauseOnLatencyCliffDesc": "읽기 시간이 급격히 늘어나면 드라이브를 보호하기 위해 이미지 생성을 자동으로 멈춥니다.",
+    "latencyCliffTitle": "드라이브 읽기 지연이 급증했습니다 — 드라이브 보호를 위해 일시 중지됨",
+    "latencyCliffBody": "기준 읽기는 {{baseline}} ms였으나 최근 {{recent}} ms로 급증했습니다(연속 {{count}}회 느린 읽기).",
+    "skippedSlowBytes": "매우 느린 섹터 {{size}}를 건너뛰었습니다(나중에 다시 시도할 수 있도록 맵 파일에 저장됨)."
   },
   "partitions": {
     "title": "유실된 파티션 찾기",
@@ -873,7 +907,14 @@
     "kindZfsPoolAbout": "하나 이상의 vdevs로 구성된 ZFS 스토리지 풀입니다.",
     "zfsPoolNote": "데이터셋이 볼륨으로 표시됩니다. 암호화된 데이터셋은 스캔 전에 암호 문구 또는 원시 키를 입력해야 합니다.",
     "btrfsPoolNote": "데이터가 미러링(RAID1, RAID1C3, RAID10)되지 않은 경우 모든 장치가 필요합니다.",
-    "poolDegradedNote": "일부 풀 구성원이 누락되었습니다. 연결된 디스크의 읽을 수 있는 데이터는 계속 스캔할 수 있습니다."
+    "poolDegradedNote": "일부 풀 구성원이 누락되었습니다. 연결된 디스크의 읽을 수 있는 데이터는 계속 스캔할 수 있습니다.",
+    "autoDetectLayout": "레이아웃 자동 감지",
+    "autoDetectLayoutTooltip": "원시 스트라이프를 분석해 RAID 레벨, 청크 크기, 오프셋 및 디스크 순서를 추정합니다",
+    "detectingLayout": "감지 중…",
+    "detectedLayoutsHeading": "감지된 RAID 레이아웃",
+    "dataOffsetLabel": "오프셋 {{offset}}",
+    "layoutDetectedToast": "감지된 레이아웃: {{summary}}",
+    "noLayoutDetected": "일치하는 RAID 스트라이프 레이아웃을 자동으로 찾지 못했습니다."
   },
   "rawSearch": {
     "title": "원시 검색",
@@ -953,7 +994,11 @@
     "savedClipToast": "{{name}} ({{size}}) 저장됨",
     "savedPartialClipToast": "{{name}} 저장됨 — 일부 누락됨",
     "cssEncrypted": "CSS 암호화됨",
-    "cssEncryptedTooltip": "상용 DVD 복사 방지(CSS)가 감지되었습니다. BringItBack은 암호화를 우회하지 않습니다."
+    "cssEncryptedTooltip": "상용 DVD 복사 방지(CSS)가 감지되었습니다. BringItBack은 암호화를 우회하지 않습니다.",
+    "referenceVideo": "같은 카메라의 참조 동영상",
+    "referenceVideoDesc": "moov 인덱스가 없는 조각난 클립을 재구성하고 오디오 트랙을 보존하는 데 도움이 됩니다.",
+    "pickReferenceTitle": "같은 카메라로 찍은 정상 동영상 선택",
+    "audioFrames_other": "오디오 프레임 {{count}}개"
   },
   "actions": {
     "openedImageToast": "{{name}}을(를) 읽기 전용으로 열었습니다",
@@ -1075,6 +1120,35 @@
     "mountedToast": "스캔을 읽기 전용으로 마운트했습니다.",
     "stoppedToast": "마운트가 중지되었습니다.",
     "copyFailed": "명령을 복사할 수 없습니다. 직접 선택하여 복사하세요.",
-    "error": "스캔을 마운트할 수 없습니다"
+    "error": "스캔을 마운트할 수 없습니다",
+    "introWindows": "로컬 읽기 전용 WebDAV 마운트를 통해 파일 탐색기에서 이 스캔 파일을 둘러봅니다. 아무것도 쓸 수 없습니다.",
+    "manualHintWindows": "읽기 전용 드라이브 문자를 연결하려면 명령 프롬프트 또는 PowerShell에서 실행하세요."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR(기와식 자기 기록) 드라이브 — 백그라운드 정리 작업이 삭제된 섹터를 지울 수 있습니다.",
+    "unlockWdDrive": "WD 드라이브 잠금 해제",
+    "unlockWdTitle": "“{{name}}”의 WD 브리지 잠금 해제",
+    "unlockWdBody": "이 Western Digital 외장 케이스는 USB 브리지를 통해 섹터를 암호화합니다. 드라이브 암호를 입력하거나 암호가 없으면 비워 두세요.",
+    "wdPasswordOptional": "드라이브 암호(없으면 비워 두기)",
+    "wdPasswordPlaceholder": "선택 암호"
+  },
+  "chk": {
+    "bannerText": "이 볼륨에서 Windows CHKDSK 조각(FOUND.000 / .CHK)이 발견되었습니다.",
+    "identifyAndSplit": ".CHK 파일 식별 및 분할",
+    "analyzing": "분석 중…",
+    "modalTitle": "식별된 .CHK 파일",
+    "noResults": ".CHK 조각에서 인식 가능한 파일 헤더를 찾지 못했습니다.",
+    "resultsSummary_other": ".CHK 조각에서 복구 가능한 파일 {{count}}개를 식별했습니다."
+  },
+  "verify": {
+    "verdictLabel": "검증 결과",
+    "dimensions": "해상도",
+    "intact": "정상",
+    "repairable": "복구 가능",
+    "truncated": "잘림",
+    "corrupt": "손상됨",
+    "trimZeroed": "TRIM으로 0 처리됨",
+    "unverified": "미검증"
   }
 }

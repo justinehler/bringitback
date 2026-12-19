@@ -22,7 +22,7 @@
 
 <p>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-555555?style=flat-square"></a>
-  <img alt="Status: prerelease" src="https://img.shields.io/badge/status-prerelease-e09f3e?style=flat-square">
+  <a href="https://github.com/justinehler/bringitback/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/justinehler/bringitback?label=release&color=2ea44f"></a>
 </p>
 
 </div>
@@ -38,19 +38,19 @@ Good free file recovery software is surprisingly hard to find. Most desktop reco
 The filesystem formats and recovery techniques are public; what was missing was putting in the work to wrap a fast, capable recovery engine in a clean desktop app that's straightforward to use. BringItBack exists to fill that gap — free, open-source, and strictly read-only.
 
 - **Strictly read-only:** Source drives and disk images are never modified. Recovery refuses to write back to the source drive, supports resumable exports, and can generate a SHA-256 verification manifest.
-- **Desktop app & CLI:** Browse recovered folders as they stream in, preview photos, camera RAWs, videos, archives, Office docs, and SQLite tables before recovering, or script everything with the `bib` CLI.
-- **Built for real failures:** Includes `ddrescue`-style multi-pass disk imaging with resumable mapfiles, lost partition scanning, snapshot/checkpoint time travel, software RAID assembly, encrypted volume unlock, and a read-only virtual mount.
-- **Upfront about drive health:** Checks SMART status, flags TRIM-zeroed SSD blocks and encrypted volumes early, and verifies recovered payloads so you know what's actually intact.
+- **Desktop app & CLI:** Browse recovered folders as they stream in, compare checkpoints and snapshots with Checkpoint Diff, preview photos, camera RAWs, videos, archives, Office docs, and SQLite tables (or inspect nested disk images directly), or script everything with the `bib` CLI.
+- **Built for real failures:** Includes 60-second pre-scan triage, `ddrescue`-style multi-pass imaging with slow-read skipping, latency-cliff auto-pause, mapfile-to-file health attribution and targeted sector retry, lost partition scanning and interrupted partition-move stitching, software RAID assembly with automated geometry detection, encrypted volume unlock, and driver-free read-only virtual mount (loopback NFSv3 on macOS/Linux, loopback WebDAV on Windows).
+- **Upfront about drive health & recoverability:** Checks SMART status, flags TRIM-zeroed SSDs, `SD_ERASE` / capacity-spoofed SD cards, SMR drives, OneDrive cloud stubs, and encrypted volumes early, and runs full-decode verification on carved and deleted payloads so you know what is intact, repairable, truncated, or zeroed.
 
 ## Supported Formats
 
 | Category | Supported formats |
 | --- | --- |
-| **Filesystems** | APFS (plain + FileVault), HFS+ / HFSX, Classic HFS, NTFS, FAT12 / FAT16 / FAT32, exFAT, ReFS, ext2 / ext3 / ext4, Btrfs, XFS, ZFS, F2FS, bcachefs, ReiserFS, JFS, UFS1 / UFS2, UDF (1.02–2.60 incl. VAT & Sparing), ISO 9660 (Joliet, Rock Ridge, multi-session & UDF bridge), Audio CD (CD-DA `.wav`) |
-| **Encryption** | Apple FileVault (APFS), LUKS1 / LUKS2 (PBKDF2 + Argon2id), BitLocker (passphrase + 48-digit recovery key), VeraCrypt / TrueCrypt, native ZFS & bcachefs |
-| **Multi-disk & RAID** | Linux `mdadm` RAID 0 / 1 / 4 / 5 / 6 / 10 (including degraded parity rebuilds), Linux LVM2, Btrfs multi-device & RAID profiles, ZFS multi-vdev/mirror/RAID-Z, AppleRAID / Core Storage, Windows LDM / Storage Spaces |
-| **Disk images & partitions** | Raw / split, GPT (including deleted partition recovery), MBR / EBR, APM, Optical TOC, QCOW2, VHD / VHDX, VMDK, Apple `.dmg` / `.sparsebundle` / `.sparseimage`, VirtualBox `.vdi`, forensic `.E01` / `.aff4`, optical `.iso` / `.bin`+`.cue` / `.ccd`+`.img` / `.nrg` |
-| **Raw carving** | 60+ built-in signatures (photos, camera RAWs, video/audio incl. MPEG-1/2 PS `.mpg`/`.vob`/`.vro` camcorder discs, Office/PDF, archives, creative projects, email, SQLite) + custom TOML rules |
+| **Filesystems** | APFS (plain + FileVault), HFS+ / HFSX (incl. Core Storage FileVault 2), Classic HFS, NTFS (incl. `$UsnJrnl`/`$LogFile` mining, CompactOS/WOF decompression, offline VSS shadow copies, `ESD-USB` partial-overwrite reconstruction, `chkdsk` `FOUND.000`/`.CHK` recovery, OneDrive stub detection), FAT12 / FAT16 / FAT32, exFAT, ReFS, ext2 / ext3 / ext4, Btrfs, XFS, ZFS, F2FS, bcachefs, ReiserFS, JFS, UFS1 / UFS2, UDF (1.02–2.60 incl. VAT & Sparing), ISO 9660 (Joliet, Rock Ridge, multi-session & UDF bridge), Audio CD (CD-DA `.wav`) |
+| **Encryption** | Apple FileVault (APFS & Core Storage HFS+), LUKS1 / LUKS2 (PBKDF2 + Argon2id), BitLocker (passphrase, 48-digit recovery key & interrupted conversion boundary stitching), VeraCrypt / TrueCrypt, Western Digital USB-bridge hardware decryption (`JMS538S`, `INIC-1607E`, `SW6316`, `OXUF934DS`, `JMS567`/XTS), encrypted Apple `.dmg` (`encrcdsa`) & `.sparsebundle`, encrypted QCOW2-LUKS, native ZFS & bcachefs |
+| **Multi-disk & RAID** | Linux `mdadm` RAID 0 / 1 / 4 / 5 / 6 / 10 (degraded parity rebuilds + automated RAID parameter finder), Linux LVM2 (`linear`, `striped`, `zero`, `thin-pool`/`thin`, `raid`, `mirror`, `snapshot`, `cache`), multi-device Btrfs (`SINGLE`/`DUP`/`RAID0`/`RAID1`/`RAID1C3`/`RAID1C4`/`RAID10`/`RAID5`/`RAID6` with P+Q rebuild & `CSUM_TREE` healing), multi-vdev ZFS (stripe, mirror, RAID-Z1/Z2/Z3 with GF(2^8) degraded & bitrot healing), AppleRAID & auto-assembled Core Storage (incl. Fusion Drive), Windows LDM & auto-assembled Storage Spaces (`SPACEDB` Simple/Mirror/Single & Dual Parity + thin slabs) |
+| **Disk images & partitions** | Raw / split, GPT (incl. backup GPT & deleted partition recovery), MBR / EBR, APM, Optical TOC, interrupted partition move/resize stitching, QCOW2 / VHDX / VMDK (incl. differencing/snapshot parent chains), VHD, Apple `.dmg` / `.sparsebundle` / `.sparseimage` (plain & encrypted), VirtualBox `.vdi`, forensic `.E01` / `.aff4`, optical `.iso` / `.bin`+`.cue` / `.ccd`+`.img` / `.nrg` |
+| **Carving, dedup & repair** | 60+ built-in signatures + custom TOML rules, full-decode payload verification, metadata auto-naming (EXIF, ID3/Vorbis/MP4, OOXML/ODF, PDF), exact SHA-256 & perceptual (`dHash`/`pHash`) photo deduplication, audio-preserving MP4/MOV repair, missing-`moov` fragmented camera video reassembly (GoPro, DJI, Insta360, Sony, Canon) & legacy MPEG-1/2 camcorder clips, reference-guided JPEG & HEIC repair, SQLite deleted-row carving |
 
 ## CLI Quick Start
 
@@ -58,11 +58,13 @@ Full command reference, `--json` output guide, man pages, and shell completions 
 
 ```sh
 bib devices --smart
+bib triage /path/to/disk.img
 bib inspect /path/to/disk.img
-bib scan -m deep --verify -s session.bibscan /path/to/disk.img
+bib scan -m full --verify --auto-name -s session.bibscan /path/to/disk.img
 bib list session.bibscan --deleted-only
 bib recover session.bibscan --deleted-only --manifest -o /other-drive/recovered
 bib mount session.bibscan /tmp/recovered-readonly
+bib raid detect disk0.img disk1.img disk2.img
 bib search /path/to/disk.img "invoice-2026" -i
 ```
 

@@ -56,7 +56,7 @@
       "title": "Scan modes & sessions",
       "category": "scanning-recovery",
       "order": 1,
-      "summary": "How Quick, Deep, Full, and Carved scans differ, how live streaming and checkpoints work, and how to pause and resume .bibscan sessions."
+      "summary": "How Quick, Deep, Full, and Carved scans differ, how live streaming, checkpoints/VSS, Checkpoint Diff, full-decode verification, and carved auto-naming work, and how to resume .bibscan sessions."
     },
     {
       "slug": "browsing-previews-timeline",
@@ -64,7 +64,7 @@
       "title": "Browsing, previews & timeline",
       "category": "scanning-recovery",
       "order": 2,
-      "summary": "How to filter scan results, narrow files by date with the Timeline scrubber, and inspect inline previews before recovering."
+      "summary": "How to filter scan results, compare checkpoints, narrow files by date with the Timeline scrubber, preview files and nested disk images, repair media, and deduplicate exact or visually similar photos."
     },
     {
       "slug": "safe-export-and-backup-diff",
@@ -80,7 +80,7 @@
       "title": "Virtual read-only mount",
       "category": "scanning-recovery",
       "order": 4,
-      "summary": "Browse a scan session directly in Finder or your Linux file manager as a read-only folder — without copying everything to another drive first."
+      "summary": "Browse a scan session directly in Finder, Linux file managers, or Windows File Explorer as a read-only folder via loopback NFSv3 or driver-free loopback WebDAV."
     },
     {
       "slug": "supported-formats",
@@ -88,7 +88,7 @@
       "title": "Supported formats & custom carving",
       "category": "scanning-recovery",
       "order": 5,
-      "summary": "Complete list of filesystems, disk image containers, encryption schemes, RAID layouts, built-in carving signatures, and custom TOML carving rules."
+      "summary": "Complete list of filesystems, VM differencing chains and encrypted disk images, encryption schemes, RAID/pool layouts, built-in carving signatures, and custom TOML rules."
     },
     {
       "slug": "failing-drives-and-imaging",
@@ -96,7 +96,7 @@
       "title": "Failing drives & disk imaging",
       "category": "damaged-encrypted",
       "order": 1,
-      "summary": "How to spot a failing drive with S.M.A.R.T. checks and clone it safely using BringItBack's multi-pass ddrescue-style disk imager before scanning."
+      "summary": "60-second pre-scan triage, S.M.A.R.T. checks, multi-pass ddrescue-style imaging with slow-read skipping and latency-cliff pause, and mapfile-to-file health attribution and targeted retry."
     },
     {
       "slug": "lost-partitions",
@@ -104,7 +104,7 @@
       "title": "Lost & formatted partitions",
       "category": "damaged-encrypted",
       "order": 2,
-      "summary": "How BringItBack recovers missing or deleted partitions across GPT, MBR/EBR, and APM tables, and how to use Smart vs. Deep signature scanning."
+      "summary": "Recover missing partitions across GPT, MBR/EBR, and APM tables, stitch interrupted partition moves, reconstruct ESD-USB partial overwrites, and recover chkdsk FOUND.000/.CHK files."
     },
     {
       "slug": "encrypted-volumes",
@@ -112,7 +112,7 @@
       "title": "Encrypted volumes",
       "category": "damaged-encrypted",
       "order": 3,
-      "summary": "How BringItBack unlocks FileVault, BitLocker, LUKS1/2, VeraCrypt/TrueCrypt, native ZFS, and native bcachefs volumes strictly read-only."
+      "summary": "Read-only unlock for FileVault (APFS & Core Storage), BitLocker (incl. interrupted conversion), LUKS1/2, VeraCrypt/TrueCrypt, WD USB-bridge enclosures, encrypted disk images, and native ZFS/bcachefs."
     },
     {
       "slug": "raid-and-pools",
@@ -120,7 +120,7 @@
       "title": "Software RAID & multi-disk pools",
       "category": "damaged-encrypted",
       "order": 4,
-      "summary": "How to probe and assemble Linux mdadm, LVM2, AppleRAID/Core Storage, Windows LDM/Storage Spaces, Btrfs multi-device, and ZFS multi-vdev pools read-only."
+      "summary": "Probe, auto-detect wiped RAID geometry, and assemble mdadm, full LVM2, AppleRAID/Core Storage, Windows LDM/Storage Spaces, multi-device Btrfs, and multi-vdev ZFS pools read-only."
     },
     {
       "slug": "cli",
@@ -136,7 +136,7 @@
       "title": "Troubleshooting & FAQ",
       "category": "cli-troubleshooting",
       "order": 2,
-      "summary": "Answers to common recovery issues: TRIM-zeroed SSD files, Partial/Overwritten health indicators, permission denied errors, locked drives, and exporting diagnostics or HTML reports."
+      "summary": "Answers to common recovery issues: TRIM-zeroed SSDs, SD_ERASE and counterfeit SD cards, OneDrive stubs, verification verdicts, permissions, locked/WD-bridge drives, and HTML reports."
     },
     {
       "slug": "architecture",

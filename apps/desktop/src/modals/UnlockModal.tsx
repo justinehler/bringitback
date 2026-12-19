@@ -95,6 +95,22 @@ const KIND_META: Record<Kind, KindMeta> = {
     keyPlaceholder: "",
     keyHintKey: "",
   },
+  coreStorage: {
+    name: "CoreStorage",
+    aboutKey: "unlock.filevaultAbout",
+    passwordKey: "unlock.password",
+    keyLabelKey: "unlock.personalRecoveryKey",
+    keyPlaceholder: "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX",
+    keyHintKey: "unlock.filevaultKeyHint",
+  },
+  wdBridge: {
+    name: "WD USB Bridge",
+    aboutKey: "triage.unlockWdBody",
+    passwordKey: "unlock.password",
+    keyLabelKey: "unlock.recoveryKey",
+    keyPlaceholder: "",
+    keyHintKey: "",
+  },
 };
 
 export function UnlockModal() {
@@ -103,14 +119,15 @@ export function UnlockModal() {
   const openUnlock = useApp((s) => s.openUnlock);
   const devices = useApp((s) => s.devices);
   const setDevices = useApp((s) => s.setDevices);
+  const refreshDevices = useApp((s) => s.refreshDevices);
   const toast = useApp((s) => s.toast);
   const mode = useApp((s) => s.mode);
   const partition = devices.flatMap((d) => d.partitions).find((p) => p.id === pid);
   const enc = partition?.encryption ?? null;
   const kind = enc?.kind;
   const meta: KindMeta = (kind && KIND_META[kind]) || GENERIC_META;
-  // LUKS, VeraCrypt and bcachefs only take a passphrase, whatever the header claims.
-  const passphraseOnly = kind === "luks" || kind === "veracrypt" || kind === "bcachefs";
+  // LUKS, VeraCrypt, bcachefs and WD USB bridges only take a passphrase/password.
+  const passphraseOnly = kind === "luks" || kind === "veracrypt" || kind === "bcachefs" || kind === "wdBridge";
   const accepts: Method[] = passphraseOnly ? ["password"] : enc?.accepts.length ? enc.accepts : ["password"];
   const isVeraCrypt = kind === "veracrypt";
   const showPim = isVeraCrypt && enc?.supportsPim !== false;
@@ -164,14 +181,27 @@ export function UnlockModal() {
     setBusy(true);
     setError(null);
     try {
-      const next = await bridge().unlockVolume({
-        partitionId: partition.id,
-        method,
-        secret,
-        pim: showPim && pimValue ? pimValue : null,
-        hidden: showHidden && hidden ? true : null,
-      });
-      setDevices(next);
+      const isCoreStorage = kind === "coreStorage" || enc?.scheme?.toLowerCase().includes("corestorage");
+      if (isCoreStorage) {
+        await bridge().unlockCoreStorage(
+          partition.id,
+          method === "password" ? secret : null,
+          method === "recoveryKey" ? secret : null,
+        );
+        await refreshDevices();
+      } else if (kind === "wdBridge") {
+        await bridge().unlockWdBridge(partition.deviceId, secret || null);
+        await refreshDevices();
+      } else {
+        const next = await bridge().unlockVolume({
+          partitionId: partition.id,
+          method,
+          secret,
+          pim: showPim && pimValue ? pimValue : null,
+          hidden: showHidden && hidden ? true : null,
+        });
+        setDevices(next);
+      }
       toast(hidden ? t("unlock.unlockedHiddenToast", { name: partition.name }) : t("unlock.unlockedToast", { name: partition.name }), "success");
       close();
     } catch (err) {

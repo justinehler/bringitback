@@ -56,7 +56,7 @@ pub enum BusKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
 pub enum EncryptionKind {
     Filevault,
     Bitlocker,
@@ -66,6 +66,10 @@ pub enum EncryptionKind {
     Zfs,
     /// bcachefs ChaCha20/Poly1305 encryption.
     Bcachefs,
+    /// Apple Core Storage FileVault 2 logical volume encryption.
+    CoreStorage,
+    /// Western Digital USB-to-SATA hardware bridge encryption.
+    WdBridge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +201,10 @@ pub struct SmartInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_on_hours: Option<u64>,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_smr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smr_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +245,12 @@ pub struct DeviceInfo {
     /// Optical disc session and track summary, when the source carries an optical TOC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optical_summary: Option<OpticalSummary>,
+    /// `true` when the drive is detected as Drive-Managed or Host-Managed SMR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_smr: Option<bool>,
+    /// Plain-language explanation of why the drive was identified as SMR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smr_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +327,7 @@ pub enum CheckpointKind {
     Snapshot,
     Session,
     Tree,
+    Vss,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,6 +547,40 @@ pub enum EntryKind {
     Folder,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_written: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_transplanted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables_injected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_frames_recovered: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FsEntry {
@@ -554,6 +603,8 @@ pub struct FsEntry {
     pub meta: FsMeta,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifyResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -847,6 +898,24 @@ pub struct ImagingRequest {
     /// Use the optical disc rescue profile (64 KiB chunks, 2048-byte sectors, 1 MiB skip, 2 retries).
     #[serde(default)]
     pub optical_profile: Option<bool>,
+    /// Minimum acceptable read rate in bytes/sec during Pass 1/2 before skipping slow areas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_read_rate_bps: Option<u64>,
+    /// Single-read timeout in milliseconds above which a copying chunk triggers skip-ahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_read_timeout_ms: Option<u64>,
+    /// Pause imaging cleanly when a read-latency cliff is detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_on_latency_cliff: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencyCliffInfo {
+    pub baseline_p50_ms: u64,
+    pub recent_p99_ms: u64,
+    pub consecutive_slow: u32,
+    pub recommendation: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -882,6 +951,10 @@ pub struct ImagingProgress {
     pub read_rate_bps: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mapfile_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_cliff: Option<LatencyCliffInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_slow_bytes: Option<u64>,
 }
 
 /// Unlock secrets are never logged or serialized back out (`Debug` is redacted).
@@ -917,6 +990,12 @@ pub struct StartScanRequest {
     pub device_id: String,
     pub partition_id: Option<String>,
     pub mode: ScanMode,
+    /// Derive human-readable filenames for carved hits from embedded metadata (EXIF, ID3, PDF, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_name_carved: Option<bool>,
+    /// Additional member device/partition ids for multi-device ZFS/Btrfs pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_device_ids: Option<Vec<String>>,
 }
 
 /// Emitted on `bib://scan/<session id>`.
@@ -1455,6 +1534,9 @@ pub struct VideoReassemblyRequest {
     /// File-system cluster size if known (default: try common sizes).
     #[serde(default)]
     pub cluster_size: Option<u64>,
+    /// Optional healthy same-camera reference video for missing-`moov` reassembly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1486,9 +1568,12 @@ pub struct ReassembledClip {
     /// `true` when an MPEG-2 DVD clip carries CSS scrambling.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub css_encrypted: bool,
-    /// Audio codec detected inside the clip (`ac3`, `mp2`, `lpcm`, `dts`), if any.
+    /// Audio codec detected inside the clip (`ac3`, `mp2`, `lpcm`, `dts`, `AAC`, ...), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_codec: Option<String>,
+    /// Number of interleaved audio frames recovered for an unfinalized clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_frames_recovered: Option<u64>,
 }
 
 /// Emitted on `bib://videorebuild/<job id>`.
@@ -1729,4 +1814,243 @@ pub struct NativeUpdateInfo {
     pub notes: Option<String>,
     /// Why updates aren't supported, or why the check failed.
     pub reason: Option<String>,
+}
+
+/* ------------------------------------------------------------------------ */
+/* Wave 5 specialized IPC models                                             */
+/* ------------------------------------------------------------------------ */
+
+/// Wire entry identifier that accepts either a numeric session row id (`42`) or a wire
+/// entry id string (`"42"`, `"x3-42"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryIdArg(pub String);
+
+impl EntryIdArg {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<i64> for EntryIdArg {
+    fn from(id: i64) -> Self {
+        Self(id.to_string())
+    }
+}
+
+impl From<String> for EntryIdArg {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for EntryIdArg {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+impl Serialize for EntryIdArg {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for EntryIdArg {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = EntryIdArg;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an entry id string or integer")
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(EntryIdArg(v.to_string()))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(EntryIdArg(v.to_string()))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(EntryIdArg(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(EntryIdArg(v))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageFindingDto {
+    pub code: String,
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+    pub recommendation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageSampleStatsDto {
+    pub samples_taken: usize,
+    pub zero_fraction: f32,
+    pub ff_fraction: f32,
+    pub mean_entropy: f32,
+    pub read_errors: usize,
+    pub p50_ms: u64,
+    pub p99_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WdBridgeSummaryDto {
+    pub chipset: String,
+    pub cipher_mode: String,
+    pub password_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageReportDto {
+    pub severity: String,
+    pub recommended_action: String,
+    pub elapsed_ms: u64,
+    pub findings: Vec<TriageFindingDto>,
+    pub sample_stats: TriageSampleStatsDto,
+    pub has_interrupted_move: bool,
+    pub has_esd_overwrite: bool,
+    pub has_wd_bridge: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_cliff: Option<LatencyCliffInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wd_bridge: Option<WdBridgeSummaryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RaidCandidateDto {
+    pub level: RaidLevelWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity_layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    pub stripe_size: u64,
+    pub chunk_size: u64,
+    pub data_offset: u64,
+    pub disk_order: Vec<usize>,
+    pub member_order: Vec<Option<String>>,
+    pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity_match_rate: Option<f32>,
+    pub fs_signature_hits: Vec<String>,
+    pub continuity_score: f32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapfileFileHealthDto {
+    pub mapfile_path: String,
+    pub total_bytes: u64,
+    pub finished_bytes: u64,
+    pub bad_bytes: u64,
+    pub non_tried_bytes: u64,
+    pub bad_sector_count: u64,
+    pub bad_ranges: Vec<(u64, u64)>,
+    pub is_clean: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainMapExportResult {
+    pub path: String,
+    pub range_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetedRetryResult {
+    pub rescued_bytes: u64,
+    pub bad_bytes: u64,
+    pub retried_bytes: u64,
+    pub recovered_bytes: u64,
+    pub remaining_bad_bytes: u64,
+    pub remaining_bad_sectors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapfile_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDiffEntryDto {
+    pub kind: String,
+    pub path: String,
+    pub entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDiffDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_history_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_history_id: Option<String>,
+    pub added_ids: Vec<i64>,
+    pub deleted_ids: Vec<i64>,
+    pub modified_ids: Vec<i64>,
+    pub total_changes: usize,
+    pub added: Vec<CheckpointDiffEntryDto>,
+    pub deleted: Vec<CheckpointDiffEntryDto>,
+    pub modified: Vec<CheckpointDiffEntryDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerceptualGroupDto {
+    pub primary_id: String,
+    pub duplicate_ids: Vec<String>,
+    pub max_distance: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoRepairDto {
+    pub ok: bool,
+    pub out_path: String,
+    pub format: String,
+    pub actions: Vec<String>,
+    pub bytes_written: u64,
+    pub header_transplanted: bool,
+    pub tables_injected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChkEntryDto {
+    pub source_file: String,
+    pub source_chk_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_entry_id: Option<String>,
+    pub sub_index: usize,
+    pub format: String,
+    pub extension: String,
+    pub suggested_name: String,
+    pub proposed_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_path: Option<String>,
+    pub offset: u64,
+    pub slice_offset: u64,
+    pub size: u64,
+    pub slice_len: u64,
+    pub confidence: f32,
+    pub match_reasons: Vec<String>,
 }

@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} аудио пътека",
     "opticalAudioTracks_other": "{{count}} аудио пътеки",
     "opticalTracks_one": "{{count}} пътека",
-    "opticalTracks_other": "{{count}} пътеки"
+    "opticalTracks_other": "{{count}} пътеки",
+    "autoNameCarved": "Автоматично именуване на извлечени файлове",
+    "autoNameCarvedDesc": "Използва вградени EXIF, ID3 и документни метаданни за автоматично именуване на сурови файлове."
   },
   "sidebar": {
     "files": "Файлове",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Няма намерени по-стари контролни точки",
     "selectedSummary": "{{count}} избрани",
     "overwrittenCount": "{{count}} презаписани",
-    "clearSelection": "Изчисти избора"
+    "clearSelection": "Изчисти избора",
+    "groupSimilarPhotos": "Групирай сходни снимки",
+    "groupSimilarPhotosDesc": "Свива визуално почти еднакви снимки (миниатюри и презаписани копия), като запазва най-качествената.",
+    "lookingForSimilarPhotos": "Търсене на визуално сходни снимки…",
+    "similarPhotosGrouped": "Сходните снимки са групирани",
+    "similarPhotosSummary_one": "{{count}} сходно копие на снимка",
+    "similarPhotosSummary_other": "{{count}} сходни копия на снимки"
   },
   "checkpoints": {
     "latestMerged": "Последно (обединени контролни точки)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} възстановими",
     "sessionsAndTrees": "Сесии и дървета",
     "session": "Сесия",
-    "alternateTree": "Алтернативно дърво"
+    "alternateTree": "Алтернативно дърво",
+    "shadowCopy": "Сянка (VSS)",
+    "onlyChanges": "Само промени",
+    "onlyChangesTooltip": "Покажи само файловете, добавени, изтрити или променени от този момент",
+    "diffSummary": "+{{added}} добавени · {{modified}} променени · -{{deleted}} изтрити"
   },
   "detail": {
     "fileDetailsAria": "Подробности за файла",
@@ -436,7 +448,23 @@
     "pause": "Пауза",
     "mute": "Заглуши",
     "unmute": "Включи звука",
-    "seek": "Превърти"
+    "seek": "Превърти",
+    "mapfileIntegrity": "Цялост на образа",
+    "mapfileClean": "100% чист",
+    "mapfileBadSectors_one": "{{count}} нечетим сектор",
+    "mapfileBadSectors_other": "{{count}} нечетими сектора",
+    "retryBadSectors": "Повтори нечетимите сектори",
+    "exportDomainMap": "Експортирай карта на областта",
+    "exportDomainMapTitle": "Експортиране на ddrescue карта на областта",
+    "domainMapSavedToast": "Картата на областта е запазена.",
+    "retriedRecoveredToast": "Възстановени са {{size}} от преди това нечетими сектори.",
+    "retriedNoChangeToast": "Не бяха прочетени допълнителни сектори при повторението.",
+    "repairWithReferencePhoto": "Поправи с примерна снимка",
+    "pickReferencePhotoTitle": "Изберете здрава снимка от същия фотоапарат",
+    "saveRepairedPhotoTitle": "Запази поправената снимка",
+    "photoRepairedToast": "Поправено „{{name}}“",
+    "inspectNestedImage": "Преглед на дисковия образ",
+    "nestedImageOpenedToast": "Отворен е вложен дисков образ „{{name}}“"
   },
   "inspector": {
     "fsRecord": "Запис на файловата система",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Спряно. Частичният образ е непълен; изтрийте го или започнете отначало.",
     "isoImageDesc": "ISO образ (.iso), стандартно копие със сектори от 2048 байта, четимо от BringItBack и дискови инструменти.",
     "opticalProfileTitle": "Приложени са настройки за спасяване на оптичен диск",
-    "opticalProfileBody": "Използва сектори от 2048 байта, прескачане на 1 MiB при радиални драскотини и 2 повторни опита, запазени като .iso образ. Тежките драскотини може да накарат устройството да повтаря опита по няколко секунди на сектор."
+    "opticalProfileBody": "Използва сектори от 2048 байта, прескачане на 1 MiB при радиални драскотини и 2 повторни опита, запазени като .iso образ. Тежките драскотини може да накарат устройството да повтаря опита по няколко секунди на сектор.",
+    "minReadRate": "Пропускане на бавно четене",
+    "minReadRateDesc": "Пропуска области под тази скорост, за да спаси първо здравите зони.",
+    "off": "Изкл.",
+    "pauseOnLatencyCliff": "Автопауза при скок на закъснението",
+    "pauseOnLatencyCliffDesc": "Автоматично поставя на пауза при рязък скок във времето за четене, за да предпази диска.",
+    "latencyCliffTitle": "Закъснението при четене скочи рязко — образът е поставен на пауза за защита на диска",
+    "latencyCliffBody": "Нормалните четения отнемаха {{baseline}} ms; последните скочиха на {{recent}} ms ({{count}} бавни четения подред).",
+    "skippedSlowBytes": "Пропуснати са {{size}} много бавни сектори (запазени в картата за по-късно)."
   },
   "partitions": {
     "title": "Намери изгубени дялове",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "ZFS пул за съхранение, изграден от един или повече vdev.",
     "zfsPoolNote": "Наборите от данни се показват като томове. Шифрованите набори искат парола или суров ключ преди сканиране.",
     "btrfsPoolNote": "Необходими са всички устройства, освен ако данните не са огледални (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Липсват някои членове на пула; четливите данни на свързаните дискове все още могат да бъдат сканирани."
+    "poolDegradedNote": "Липсват някои членове на пула; четливите данни на свързаните дискове все още могат да бъдат сканирани.",
+    "autoDetectLayout": "Автоматично разпознаване на подредбата",
+    "autoDetectLayoutTooltip": "Преглежда суровите ленти, за да оцени нивото на RAID, размера на блока, отместването и реда на дисковете",
+    "detectingLayout": "Разпознаване…",
+    "detectedLayoutsHeading": "Разпознати RAID подредби",
+    "dataOffsetLabel": "Отместване {{offset}}",
+    "layoutDetectedToast": "Разпозната подредба: {{summary}}",
+    "noLayoutDetected": "Не беше автоматично разпозната подходяща RAID подредба."
   },
   "rawSearch": {
     "title": "Сурово търсене",
@@ -980,7 +1023,12 @@
     "savedClipToast": "Запазено {{name}} ({{size}})",
     "savedPartialClipToast": "Запазено {{name}} — някои части липсваха",
     "cssEncrypted": "CSS криптиран",
-    "cssEncryptedTooltip": "Открита е търговска DVD защита срещу копиране (CSS). BringItBack не заобикаля криптирането."
+    "cssEncryptedTooltip": "Открита е търговска DVD защита срещу копиране (CSS). BringItBack не заобикаля криптирането.",
+    "referenceVideo": "Примерно видео от същата камера",
+    "referenceVideoDesc": "Помага за възстановяване на фрагментирани клипове без moov индекс и запазване на звука.",
+    "pickReferenceTitle": "Изберете здраво видео от същата камера",
+    "audioFrames_one": "{{count}} аудио кадър",
+    "audioFrames_other": "{{count}} аудио кадъра"
   },
   "actions": {
     "openedImageToast": "Отворено {{name}} само за четене",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Сканирането е монтирано само за четене.",
     "stoppedToast": "Монтирането е спряно.",
     "copyFailed": "Командата не можа да бъде копирана. Маркирайте я и я копирайте ръчно.",
-    "error": "Сканирането не можа да бъде монтирано"
+    "error": "Сканирането не можа да бъде монтирано",
+    "introWindows": "Разглеждайте файловете от това сканиране във File Explorer чрез локално WebDAV монтиране само за четене. Нищо не може да бъде записано.",
+    "manualHintWindows": "Изпълнете това в Command Prompt или PowerShell, за да свържете буква на устройство само за четене."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR диск (Shingled Magnetic Recording) — фоновото почистване може да изтрие изтритите сектори.",
+    "unlockWdDrive": "Отключи WD диска",
+    "unlockWdTitle": "Отключване на WD мост за „{{name}}“",
+    "unlockWdBody": "Тази кутия Western Digital криптира секторите чрез USB моста си. Въведете паролата на диска или оставете празно, ако няма.",
+    "wdPasswordOptional": "Парола на диска (празно, ако няма)",
+    "wdPasswordPlaceholder": "Незадължителна парола"
+  },
+  "chk": {
+    "bannerText": "На този том са открити фрагменти от Windows CHKDSK (FOUND.000 / .CHK).",
+    "identifyAndSplit": "Разпознай и раздели .CHK файлове",
+    "analyzing": "Анализиране…",
+    "modalTitle": "Разпознати .CHK файлове",
+    "noResults": "Не са открити разпознаваеми заглавки на файлове във фрагментите .CHK.",
+    "resultsSummary_one": "Разпознат е {{count}} възстановим файл във фрагментите .CHK.",
+    "resultsSummary_other": "Разпознати са {{count}} възстановими файла във фрагментите .CHK."
+  },
+  "verify": {
+    "verdictLabel": "Проверка",
+    "dimensions": "Размери",
+    "intact": "Цял",
+    "repairable": "Поправим",
+    "truncated": "Отрязан",
+    "corrupt": "Повреден",
+    "trimZeroed": "Нулиран (TRIM)",
+    "unverified": "Непроверен"
   }
 }

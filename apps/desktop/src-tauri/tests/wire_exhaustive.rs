@@ -430,7 +430,7 @@ fn string_enums_match_the_typescript_unions() {
         literals(&ts.interface("ScanPhase")["key"].1)
     );
     assert_eq!(
-        literals_of!(CheckpointKind: Checkpoint, Snapshot, Session, Tree),
+        literals_of!(CheckpointKind: Checkpoint, Snapshot, Session, Tree, Vss),
         literals(&ts.interface("CheckpointInfo")["kind"].1)
     );
     assert_eq!(
@@ -672,6 +672,8 @@ fn scanned_values_serialize_to_exactly_the_declared_typescript_fields() {
             device_id: dev.id.clone(),
             partition_id: Some(dev.partitions[0].id.clone()),
             mode: ScanMode::Deep,
+            auto_name_carved: None,
+            extra_device_ids: None,
         })
         .unwrap();
     let session = b

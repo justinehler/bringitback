@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} audio track",
     "opticalAudioTracks_other": "{{count}} audio tracks",
     "opticalTracks_one": "{{count}} track",
-    "opticalTracks_other": "{{count}} tracks"
+    "opticalTracks_other": "{{count}} tracks",
+    "autoNameCarved": "Auto-name carved files",
+    "autoNameCarvedDesc": "Use embedded EXIF, ID3, and document metadata to name carved files automatically."
   },
   "sidebar": {
     "files": "Files",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "No older checkpoints found",
     "selectedSummary": "{{count}} selected",
     "overwrittenCount": "{{count}} overwritten",
-    "clearSelection": "Clear selection"
+    "clearSelection": "Clear selection",
+    "groupSimilarPhotos": "Group similar photos",
+    "groupSimilarPhotosDesc": "Fold visually near-duplicate photos (thumbnails and re-saved copies), keeping the highest-quality copy.",
+    "lookingForSimilarPhotos": "Looking for visually similar photos…",
+    "similarPhotosGrouped": "Similar photos grouped",
+    "similarPhotosSummary_one": "{{count}} similar photo copy",
+    "similarPhotosSummary_other": "{{count}} similar photo copies"
   },
   "checkpoints": {
     "latestMerged": "Latest (merged checkpoints)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} recoverable",
     "sessionsAndTrees": "Sessions & trees",
     "session": "Session",
-    "alternateTree": "Alternate tree"
+    "alternateTree": "Alternate tree",
+    "shadowCopy": "Shadow Copy",
+    "onlyChanges": "Only changes",
+    "onlyChangesTooltip": "Show only files added, deleted, or modified since this point in time",
+    "diffSummary": "+{{added}} added · {{modified}} modified · -{{deleted}} deleted"
   },
   "detail": {
     "fileDetailsAria": "File details",
@@ -436,7 +448,23 @@
     "pause": "Pause",
     "mute": "Mute",
     "unmute": "Unmute",
-    "seek": "Seek"
+    "seek": "Seek",
+    "mapfileIntegrity": "Image integrity",
+    "mapfileClean": "100% clean",
+    "mapfileBadSectors_one": "{{count}} unreadable sector",
+    "mapfileBadSectors_other": "{{count}} unreadable sectors",
+    "retryBadSectors": "Retry unreadable sectors",
+    "exportDomainMap": "Export domain map",
+    "exportDomainMapTitle": "Export ddrescue domain map",
+    "domainMapSavedToast": "Domain map saved.",
+    "retriedRecoveredToast": "Recovered {{size}} from previously unreadable sectors.",
+    "retriedNoChangeToast": "No additional sectors could be read on retry.",
+    "repairWithReferencePhoto": "Repair with reference photo",
+    "pickReferencePhotoTitle": "Choose a healthy photo from the same camera",
+    "saveRepairedPhotoTitle": "Save repaired photo",
+    "photoRepairedToast": "Repaired “{{name}}”",
+    "inspectNestedImage": "Inspect inside disk image",
+    "nestedImageOpenedToast": "Opened nested disk image “{{name}}”"
   },
   "inspector": {
     "fsRecord": "File-system record",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Stopped. The partial image is incomplete; delete it or start again.",
     "isoImageDesc": "ISO image (.iso), standard 2048-byte sector copy readable by BringItBack and disc tools.",
     "opticalProfileTitle": "Optical disc rescue defaults applied",
-    "opticalProfileBody": "Uses 2048-byte sectors, 1 MiB skip-ahead for radial scratches, and 2 retry passes saved as an .iso image. Severe scratches can cause the drive to retry for several seconds per sector."
+    "opticalProfileBody": "Uses 2048-byte sectors, 1 MiB skip-ahead for radial scratches, and 2 retry passes saved as an .iso image. Severe scratches can cause the drive to retry for several seconds per sector.",
+    "minReadRate": "Slow-read skip",
+    "minReadRateDesc": "Skip areas that fall below this read rate so healthy regions are rescued first.",
+    "off": "Off",
+    "pauseOnLatencyCliff": "Auto-pause on latency cliff",
+    "pauseOnLatencyCliffDesc": "Pause imaging automatically if read times spike sharply to protect a struggling drive.",
+    "latencyCliffTitle": "Drive read latency spiked sharply — imaging paused to protect the drive",
+    "latencyCliffBody": "Baseline reads took {{baseline}} ms; recent reads spiked to {{recent}} ms ({{count}} slow reads in a row).",
+    "skippedSlowBytes": "Skipped {{size}} of very slow sectors (saved in the map file to revisit later)."
   },
   "partitions": {
     "title": "Find lost partitions",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "A ZFS storage pool built from one or more vdevs.",
     "zfsPoolNote": "Datasets appear as volumes. Encrypted datasets ask for their passphrase or raw key before scanning.",
     "btrfsPoolNote": "Every device is needed unless the data is mirrored (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Some pool members are missing; readable data on attached disks can still be scanned."
+    "poolDegradedNote": "Some pool members are missing; readable data on attached disks can still be scanned.",
+    "autoDetectLayout": "Auto-detect layout",
+    "autoDetectLayoutTooltip": "Inspect raw stripes to estimate RAID level, chunk size, offset, and disk order",
+    "detectingLayout": "Detecting…",
+    "detectedLayoutsHeading": "Detected RAID layouts",
+    "dataOffsetLabel": "Offset {{offset}}",
+    "layoutDetectedToast": "Detected layout: {{summary}}",
+    "noLayoutDetected": "No matching RAID stripe layout was detected automatically."
   },
   "rawSearch": {
     "title": "Raw search",
@@ -980,7 +1023,12 @@
     "savedClipToast": "Saved {{name}} ({{size}})",
     "savedPartialClipToast": "Saved {{name}} — some parts were missing",
     "cssEncrypted": "CSS encrypted",
-    "cssEncryptedTooltip": "Commercial DVD copy protection (CSS) was detected. BringItBack does not bypass encryption."
+    "cssEncryptedTooltip": "Commercial DVD copy protection (CSS) was detected. BringItBack does not bypass encryption.",
+    "referenceVideo": "Reference video from same camera",
+    "referenceVideoDesc": "Helps rebuild fragmented clips missing their moov index and preserve audio tracks.",
+    "pickReferenceTitle": "Choose a healthy video from the same camera",
+    "audioFrames_one": "{{count}} audio frame",
+    "audioFrames_other": "{{count}} audio frames"
   },
   "actions": {
     "openedImageToast": "Opened {{name}} read-only",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Scan mounted read-only.",
     "stoppedToast": "Mount stopped.",
     "copyFailed": "Couldn't copy the command. Select it and copy it instead.",
-    "error": "Couldn't mount the scan"
+    "error": "Couldn't mount the scan",
+    "introWindows": "Browse this scan's files in File Explorer over a local read-only WebDAV mount. Nothing can be written to it.",
+    "manualHintWindows": "Run this in Command Prompt or PowerShell to map a read-only drive letter."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Shingled Magnetic Recording drive — background garbage collection may erase deleted sectors.",
+    "unlockWdDrive": "Unlock WD drive",
+    "unlockWdTitle": "Unlock WD bridge on “{{name}}”",
+    "unlockWdBody": "This Western Digital enclosure encrypts sectors through its USB bridge. Enter the drive password, or leave blank if no password was set.",
+    "wdPasswordOptional": "Drive password (leave blank if none)",
+    "wdPasswordPlaceholder": "Optional password"
+  },
+  "chk": {
+    "bannerText": "Windows CHKDSK fragments (FOUND.000 / .CHK) were found on this volume.",
+    "identifyAndSplit": "Identify & split .CHK files",
+    "analyzing": "Analysing…",
+    "modalTitle": "Identified .CHK files",
+    "noResults": "No recognisable file headers were found inside the .CHK fragments.",
+    "resultsSummary_one": "Identified {{count}} recoverable file inside .CHK fragments.",
+    "resultsSummary_other": "Identified {{count}} recoverable files inside .CHK fragments."
+  },
+  "verify": {
+    "verdictLabel": "Verification",
+    "dimensions": "Dimensions",
+    "intact": "Intact",
+    "repairable": "Repairable",
+    "truncated": "Truncated",
+    "corrupt": "Corrupt",
+    "trimZeroed": "TRIM-Zeroed",
+    "unverified": "Unverified"
   }
 }

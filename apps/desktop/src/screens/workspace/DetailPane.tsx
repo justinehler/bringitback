@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertTriangle, ExternalLink, FileX2, MousePointerClick, ShieldAlert, X } from "lucide-react";
-import { bridge, type FsEntry, type PreviewPayload } from "@/api/bridge";
-import { Button, Callout, HealthBadge, IconButton, Segmented, Spinner } from "@/components/ui";
+import { AlertTriangle, CheckCircle2, Disc3, Download, ExternalLink, FileX2, MousePointerClick, RefreshCw, ShieldAlert, Wrench, X } from "lucide-react";
+import { bridge, type DeviceInfo, type FsEntry, type MapfileFileHealth, type NestedImageInfo, type PreviewPayload, type VerifyVerdict } from "@/api/bridge";
+import { Button, Callout, HealthBadge, IconButton, Segmented, Spinner, Tag } from "@/components/ui";
 import { EntryIcon } from "@/components/common";
-import { formatBytes, formatCount, formatDateTime } from "@/lib/format";
+import { formatBytes, formatCount, formatDateTime, isolateLtr } from "@/lib/format";
+import { getRevealLabel } from "@/lib/platform";
 import { descendantFiles, displayPath, useFolderSelection } from "@/state/derived";
 import { useApp } from "@/state/store";
 import { sourceLabel } from "./FileBrowser";
@@ -254,36 +255,181 @@ function FolderSummary({ entry }: { entry: FsEntry }) {
   );
 }
 
+const NESTED_IMAGE_RE = /\.(vhdx|vmdk|qcow2|dmg|sparsebundle|iso|img)$/i;
+const REPAIRABLE_PHOTO_RE = /\.(jpe?g|heic)$/i;
+
+export function isNestedImageName(name: string): boolean {
+  return NESTED_IMAGE_RE.test(name);
+}
+
+function unwrapNestedDevice(res: DeviceInfo | NestedImageInfo): DeviceInfo {
+  return "device" in res ? res.device : res;
+}
+
+function verdictMeta(verdict: VerifyVerdict): { key: string; tone: "accent" | "caution" | "neutral" | "active" } {
+  switch (verdict) {
+    case "intact":
+      return { key: "verify.intact", tone: "active" };
+    case "repairable":
+      return { key: "verify.repairable", tone: "caution" };
+    case "truncated":
+      return { key: "verify.truncated", tone: "caution" };
+    case "corrupt":
+      return { key: "verify.corrupt", tone: "caution" };
+    case "trim_zeroed":
+      return { key: "verify.trimZeroed", tone: "neutral" };
+    case "unverified":
+    default:
+      return { key: "verify.unverified", tone: "neutral" };
+  }
+}
+
 function FilePreview({ entry }: { entry: FsEntry }) {
   const { t } = useTranslation();
   const session = useApp((s) => s.session)!;
+  const devices = useApp((s) => s.devices);
+  const refreshDevices = useApp((s) => s.refreshDevices);
+  const startScan = useApp((s) => s.startScan);
+  const toast = useApp((s) => s.toast);
   const setRecoveryOpen = useApp((s) => s.setRecoveryOpen);
   const selected = useApp((s) => s.selection.has(entry.id));
   const toggleSelect = useApp((s) => s.toggleSelect);
   const [payload, setPayload] = useState<PreviewPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [mapHealth, setMapHealth] = useState<MapfileFileHealth | null>(null);
+  const [retryingBad, setRetryingBad] = useState(false);
+  const [exportingMap, setExportingMap] = useState(false);
+  const [repairingPhoto, setRepairingPhoto] = useState(false);
+  const [inspectingImage, setInspectingImage] = useState(false);
+  const [nestedDevice, setNestedDevice] = useState<DeviceInfo | null>(null);
 
   useEffect(() => {
     let live = true;
     setPayload(null);
     setError(null);
+    setMapHealth(null);
+    setNestedDevice(null);
     bridge()
       .getPreview(session.id, entry.id)
       .then((p) => live && setPayload(p))
       .catch((err: unknown) => live && setError(err instanceof Error ? err.message : String(err)));
+    void bridge()
+      .getEntryMapfileHealth(session.id, entry.id)
+      .then((h) => {
+        if (live) setMapHealth(h);
+      })
+      .catch(() => {
+        /* Mapfile overlay is strictly optional when no .mapfile exists. */
+      });
     return () => {
       live = false;
     };
   }, [session.id, entry.id]);
 
   const pct = Math.round(entry.recoverable * 100);
+  const verify = entry.verify ?? null;
+  const verdict = verify?.verdict ?? null;
+  const canReferenceRepair =
+    REPAIRABLE_PHOTO_RE.test(entry.name) &&
+    (verdict === "repairable" ||
+      verdict === "truncated" ||
+      verdict === "corrupt" ||
+      entry.health === "partial" ||
+      entry.contentStatus === "headerMismatch");
+  const canInspectNested = isNestedImageName(entry.name);
+  const sessionDevice = devices.find((d) => d.id === session.deviceId);
+
+  const retryBadSectors = async () => {
+    if (retryingBad) return;
+    setRetryingBad(true);
+    try {
+      const res = await bridge().retryEntryBadSectors({
+        sessionId: session.id,
+        entryIds: [entry.id],
+        sourceDeviceId: session.deviceId,
+        destImagePath: sessionDevice?.imagePath ?? "",
+        mapfilePath: mapHealth?.mapfilePath ?? null,
+        maxRetries: 3,
+      });
+      const updated = await bridge().getEntryMapfileHealth(session.id, entry.id).catch(() => null);
+      if (updated) setMapHealth(updated);
+      toast(
+        res.recoveredBytes > 0
+          ? t("detail.retriedRecoveredToast", { size: isolateLtr(formatBytes(res.recoveredBytes)) })
+          : t("detail.retriedNoChangeToast"),
+        res.recoveredBytes > 0 ? "success" : "neutral",
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setRetryingBad(false);
+    }
+  };
+
+  const exportDomainMap = async () => {
+    if (exportingMap) return;
+    setExportingMap(true);
+    try {
+      const outPath = await bridge().pickSaveFile(t("detail.exportDomainMapTitle"), `${entry.name}.domain.map`, ["map"]);
+      if (!outPath) return;
+      const saved = await bridge().exportEntryDomainMap(session.id, [entry.id], outPath, true, mapHealth?.mapfilePath ?? null);
+      const savedPath = typeof saved === "string" ? saved : saved.path;
+      toast(t("detail.domainMapSavedToast"), "success", {
+        label: getRevealLabel(),
+        run: () => void bridge().revealPath(savedPath).catch(() => undefined),
+      });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setExportingMap(false);
+    }
+  };
+
+  const repairPhoto = async () => {
+    if (repairingPhoto) return;
+    setRepairingPhoto(true);
+    try {
+      const refPath = await bridge().pickReferencePhoto(t("detail.pickReferencePhotoTitle"));
+      if (!refPath) return;
+      const ext = entry.name.split(".").pop()?.toLowerCase() || "jpg";
+      const defaultOut = entry.name.replace(/\.[^.]+$/, `.repaired.${ext}`);
+      const outPath = await bridge().pickSaveFile(t("detail.saveRepairedPhotoTitle"), defaultOut, [ext]);
+      if (!outPath) return;
+      const res = await bridge().repairPhotoWithReference(session.id, entry.id, refPath, outPath);
+      const writtenPath = res.outPath ?? outPath;
+      toast(t("detail.photoRepairedToast", { name: entry.name }), "success", {
+        label: getRevealLabel(),
+        run: () => void bridge().revealPath(writtenPath).catch(() => undefined),
+      });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setRepairingPhoto(false);
+    }
+  };
+
+  const inspectNested = async () => {
+    if (inspectingImage) return;
+    setInspectingImage(true);
+    try {
+      const res = await bridge().inspectNestedImage(session.id, entry.id);
+      const dev = unwrapNestedDevice(res);
+      setNestedDevice(dev);
+      await refreshDevices();
+      toast(t("detail.nestedImageOpenedToast", { name: dev.name }), "success");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setInspectingImage(false);
+    }
+  };
 
   return (
     <div className="flex flex-col gap-4">
       {entry.health === "partial" && (
         <Callout tone="caution" icon={<AlertTriangle size={15} />} title={t("detail.partiallyOverwritten", { percent: pct })} />
       )}
-      {entry.contentStatus === "zeroedTrim" ? (
+      {entry.contentStatus === "zeroedTrim" || verdict === "trim_zeroed" ? (
         <Callout tone="danger" icon={<ShieldAlert size={15} />} title={t("detail.zeroedByTrimTitle")}>
           {t("detail.zeroedByTrimBody")}
         </Callout>
@@ -296,6 +442,12 @@ function FilePreview({ entry }: { entry: FsEntry }) {
           {t("detail.headerMismatchBody")}
         </Callout>
       ) : null}
+
+      {verify?.repairHint && (
+        <Callout tone={verdict === "corrupt" ? "danger" : "caution"} icon={<Wrench size={15} />} title={t(verdictMeta(verdict ?? "repairable").key)}>
+          {verify.repairHint}
+        </Callout>
+      )}
 
       {error ? (
         <div className="rounded-[9px] border border-line px-4 py-6 text-center text-[12.5px] text-muted">{error}</div>
@@ -327,6 +479,36 @@ function FilePreview({ entry }: { entry: FsEntry }) {
       <Facts
         rows={[
           [t("detail.status"), <HealthBadge key="h" health={entry.health} contentStatus={entry.contentStatus} />],
+          ...(verdict
+            ? ([
+                [
+                  t("verify.verdictLabel"),
+                  <Tag key="v" tone={verdictMeta(verdict).tone}>
+                    {t(verdictMeta(verdict).key)}
+                  </Tag>,
+                ],
+              ] as Array<[string, React.ReactNode]>)
+            : []),
+          ...(verify?.dimensions
+            ? ([[t("verify.dimensions"), `${verify.dimensions[0]} × ${verify.dimensions[1]}`]] as Array<[string, React.ReactNode]>)
+            : []),
+          ...(mapHealth
+            ? ([
+                [
+                  t("detail.mapfileIntegrity"),
+                  mapHealth.isClean && mapHealth.badSectorCount === 0 ? (
+                    <span key="mf" className="inline-flex h-5 items-center gap-1 rounded-full bg-intact-soft px-2 text-[11.5px] font-medium text-intact">
+                      <CheckCircle2 size={11} />
+                      {t("detail.mapfileClean")}
+                    </span>
+                  ) : (
+                    <Tag key="mf" tone="caution" icon={<AlertTriangle size={10.5} />}>
+                      {t("detail.mapfileBadSectors", { count: mapHealth.badSectorCount })}
+                    </Tag>
+                  ),
+                ],
+              ] as Array<[string, React.ReactNode]>)
+            : []),
           [t("detail.size"), formatBytes(entry.size)],
           [t("detail.modified"), formatDateTime(entry.modified)],
           ...(entry.created && entry.created !== entry.modified ? ([[t("detail.created"), formatDateTime(entry.created)]] as Array<[string, React.ReactNode]>) : []),
@@ -335,7 +517,46 @@ function FilePreview({ entry }: { entry: FsEntry }) {
         ]}
       />
 
-      <div className="flex gap-2">
+      {mapHealth && mapHealth.badSectorCount > 0 && (
+        <div className="flex flex-wrap gap-2 rounded-[9px] border border-line bg-sunken/50 p-2.5">
+          <Button size="sm" variant="secondary" disabled={retryingBad} icon={retryingBad ? <Spinner size={12} /> : <RefreshCw size={12} />} onClick={() => void retryBadSectors()}>
+            {t("detail.retryBadSectors")}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={exportingMap} icon={exportingMap ? <Spinner size={12} /> : <Download size={12} />} onClick={() => void exportDomainMap()}>
+            {t("detail.exportDomainMap")}
+          </Button>
+        </div>
+      )}
+
+      {nestedDevice && (
+        <div className="flex flex-col gap-2 rounded-[9px] border border-line bg-sunken/50 p-3">
+          <div className="flex items-center justify-between gap-2 text-[12px] font-semibold text-fg">
+            <span className="flex items-center gap-1.5 truncate">
+              <Disc3 size={13} className="shrink-0 text-accent" />
+              <span className="truncate">{nestedDevice.name}</span>
+            </span>
+            <span className="shrink-0 font-mono text-[11px] font-normal text-subtle">{t("common.partitionCount", { count: nestedDevice.partitions.length })}</span>
+          </div>
+          {nestedDevice.partitions.length > 0 ? (
+            <div className="flex flex-col gap-1.5">
+              {nestedDevice.partitions.map((p) => (
+                <div key={p.id} className="flex items-center justify-between gap-2 rounded-[7px] border border-line bg-surface px-2.5 py-1.5 text-[12px]">
+                  <span className="min-w-0 truncate font-medium">{p.name}</span>
+                  <Button size="sm" variant="secondary" onClick={() => void startScan(nestedDevice.id, p.id, "quick")}>
+                    {t("partitions.scanNow")}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <Button size="sm" variant="secondary" onClick={() => void startScan(nestedDevice.id, null, "deep")}>
+              {t("home.scanWholeDisk")}
+            </Button>
+          )}
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-2">
         <Button
           variant="primary"
           className="!bg-brand hover:!bg-brand-hover disabled:!bg-line-strong"
@@ -345,6 +566,16 @@ function FilePreview({ entry }: { entry: FsEntry }) {
           {t("topBar.recover")}
         </Button>
         <Button onClick={() => toggleSelect([entry.id], !selected)}>{selected ? t("detail.deselect") : t("detail.select")}</Button>
+        {canReferenceRepair && (
+          <Button variant="secondary" disabled={repairingPhoto} icon={repairingPhoto ? <Spinner size={12} /> : <Wrench size={13} />} onClick={() => void repairPhoto()}>
+            {t("detail.repairWithReferencePhoto")}
+          </Button>
+        )}
+        {canInspectNested && (
+          <Button variant="secondary" disabled={inspectingImage} icon={inspectingImage ? <Spinner size={12} /> : <Disc3 size={13} />} onClick={() => void inspectNested()}>
+            {t("detail.inspectNestedImage")}
+          </Button>
+        )}
       </div>
     </div>
   );

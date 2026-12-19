@@ -184,7 +184,9 @@
     "opticalSessions_other": "{{count}} セッション",
     "opticalDataTracks_other": "データトラック {{count}}",
     "opticalAudioTracks_other": "オーディオトラック {{count}}",
-    "opticalTracks_other": "{{count}} トラック"
+    "opticalTracks_other": "{{count}} トラック",
+    "autoNameCarved": "カービングしたファイルを自動命名",
+    "autoNameCarvedDesc": "埋め込まれた EXIF、ID3、文書メタデータを使って復元ファイルに自動で名前を付けます。"
   },
   "sidebar": {
     "files": "ファイル",
@@ -323,7 +325,12 @@
     "emptyNoCheckpoints": "古いチェックポイントは見つかりませんでした",
     "selectedSummary": "{{count}} 件選択中",
     "overwrittenCount": "{{count}} 件上書き済み",
-    "clearSelection": "選択を解除"
+    "clearSelection": "選択を解除",
+    "groupSimilarPhotos": "類似写真をまとめる",
+    "groupSimilarPhotosDesc": "視覚的にほぼ同一の写真（サムネイルや再保存コピー）をまとめ、最高品質のコピーを残します。",
+    "lookingForSimilarPhotos": "類似写真を検索中…",
+    "similarPhotosGrouped": "類似写真をまとめました",
+    "similarPhotosSummary_other": "{{count}} 件の類似写真コピー"
   },
   "checkpoints": {
     "latestMerged": "最新（統合チェックポイント）",
@@ -336,7 +343,11 @@
     "recoverableCount": "{{count}} 件復元可能",
     "sessionsAndTrees": "セッションとツリー",
     "session": "セッション",
-    "alternateTree": "代替ツリー"
+    "alternateTree": "代替ツリー",
+    "shadowCopy": "シャドウコピー",
+    "onlyChanges": "変更のみ",
+    "onlyChangesTooltip": "この時点以降に追加・削除・変更されたファイルのみ表示",
+    "diffSummary": "+{{added}} 追加 · {{modified}} 変更 · -{{deleted}} 削除"
   },
   "detail": {
     "fileDetailsAria": "ファイル詳細",
@@ -414,7 +425,22 @@
     "pause": "一時停止",
     "mute": "ミュート",
     "unmute": "ミュート解除",
-    "seek": "シーク"
+    "seek": "シーク",
+    "mapfileIntegrity": "イメージの整合性",
+    "mapfileClean": "100% 正常",
+    "mapfileBadSectors_other": "{{count}} 個の読み取り不能セクタ",
+    "retryBadSectors": "読み取り不能セクタを再試行",
+    "exportDomainMap": "ドメインマップを書き出す",
+    "exportDomainMapTitle": "ddrescue ドメインマップを書き出す",
+    "domainMapSavedToast": "ドメインマップを保存しました。",
+    "retriedRecoveredToast": "以前読み取れなかったセクタから {{size}} を回復しました。",
+    "retriedNoChangeToast": "再試行で追加のセクタを読み取ることはできませんでした。",
+    "repairWithReferencePhoto": "参照写真で修復",
+    "pickReferencePhotoTitle": "同じカメラで撮影した正常な写真を選択",
+    "saveRepairedPhotoTitle": "修復した写真を保存",
+    "photoRepairedToast": "「{{name}}」を修復しました",
+    "inspectNestedImage": "ディスクイメージ内部を検査",
+    "nestedImageOpenedToast": "ネストされたディスクイメージ「{{name}}」を開きました"
   },
   "inspector": {
     "fsRecord": "ファイルシステムレコード",
@@ -767,7 +793,15 @@
     "stoppedNoMap": "停止しました。部分的なイメージは不完全です。削除するか最初からやり直してください。",
     "isoImageDesc": "ISO イメージ (.iso)。BringItBack やディスクツールで読み取れる標準の 2048 バイトセクターコピーです。",
     "opticalProfileTitle": "光学ディスク復旧の既定値を適用しました",
-    "opticalProfileBody": "2048 バイトセクター、放射状の傷に対する 1 MiB スキップ、および 2 回のリトライを使用して .iso イメージとして保存します。深い傷がある場合、ドライブが 1 セクターごとに数秒間リトライすることがあります。"
+    "opticalProfileBody": "2048 バイトセクター、放射状の傷に対する 1 MiB スキップ、および 2 回のリトライを使用して .iso イメージとして保存します。深い傷がある場合、ドライブが 1 セクターごとに数秒間リトライすることがあります。",
+    "minReadRate": "低速読み取りをスキップ",
+    "minReadRateDesc": "この速度を下回る領域をスキップし、正常な領域を優先的に救出します。",
+    "off": "オフ",
+    "pauseOnLatencyCliff": "遅延急増時に自動一時停止",
+    "pauseOnLatencyCliffDesc": "読み取り時間が急激に悪化した場合、ドライブ保護のためイメージ作成を自動停止します。",
+    "latencyCliffTitle": "読み取り遅延が急増しました — ドライブ保護のためイメージ作成を一時停止しました",
+    "latencyCliffBody": "通常読み取りは {{baseline}} ms でしたが、直近で {{recent}} ms に急増しました（{{count}} 回連続で低速）。",
+    "skippedSlowBytes": "極端に低速なセクタ {{size}} をスキップしました（後で再試行できるようマップに保存）。"
   },
   "partitions": {
     "title": "紛失パーティションを検索",
@@ -873,7 +907,14 @@
     "kindZfsPoolAbout": "1 つ以上の vdevs から構築された ZFS ストレージプール。",
     "zfsPoolNote": "データセットはボリュームとして表示されます。暗号化されたデータセットはスキャン前にパスフレーズまたは Raw キーの入力が必要です。",
     "btrfsPoolNote": "データがミラーリング（RAID1、RAID1C3、RAID10）されていない限り、すべてのデバイスが必要です。",
-    "poolDegradedNote": "プールの構成メンバーが一部欠けています。接続されているディスク上の読み取り可能なデータは引き続きスキャンできます。"
+    "poolDegradedNote": "プールの構成メンバーが一部欠けています。接続されているディスク上の読み取り可能なデータは引き続きスキャンできます。",
+    "autoDetectLayout": "レイアウトを自動検出",
+    "autoDetectLayoutTooltip": "生のストライプを解析して RAID レベル、チャンクサイズ、オフセット、ディスク順を推定します",
+    "detectingLayout": "検出中…",
+    "detectedLayoutsHeading": "検出された RAID レイアウト",
+    "dataOffsetLabel": "オフセット {{offset}}",
+    "layoutDetectedToast": "レイアウトを検出しました: {{summary}}",
+    "noLayoutDetected": "一致する RAID ストライプレイアウトは自動検出されませんでした。"
   },
   "rawSearch": {
     "title": "生データ検索",
@@ -953,7 +994,11 @@
     "savedClipToast": "{{name}} ({{size}}) を保存しました",
     "savedPartialClipToast": "{{name}} を保存しました — 一部欠落あり",
     "cssEncrypted": "CSS 暗号化",
-    "cssEncryptedTooltip": "市販 DVD のコピー保護 (CSS) が検出されました。BringItBack は暗号化を解除しません。"
+    "cssEncryptedTooltip": "市販 DVD のコピー保護 (CSS) が検出されました。BringItBack は暗号化を解除しません。",
+    "referenceVideo": "同じカメラの参照動画",
+    "referenceVideoDesc": "moov インデックスが欠落した断片動画の再構築と音声トラックの保持に役立ちます。",
+    "pickReferenceTitle": "同じカメラで撮影した正常な動画を選択",
+    "audioFrames_other": "{{count}} 音声フレーム"
   },
   "actions": {
     "openedImageToast": "{{name}} を読み取り専用で開きました",
@@ -1075,6 +1120,35 @@
     "mountedToast": "スキャンを読み取り専用でマウントしました。",
     "stoppedToast": "マウントを停止しました。",
     "copyFailed": "コマンドをコピーできませんでした。選択して手動でコピーしてください。",
-    "error": "スキャンをマウントできませんでした"
+    "error": "スキャンをマウントできませんでした",
+    "introWindows": "ローカルの読み取り専用 WebDAV マウント経由でエクスプローラーからスキャン結果を参照します。書き込みは一切行われません。",
+    "manualHintWindows": "コマンドプロンプトまたは PowerShell で実行し、読み取り専用ドライブ文字を割り当ててください。"
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR（瓦書き磁気記録）ドライブ — バックグラウンドのガベージコレクションで削除済みセクタが消去される場合があります。",
+    "unlockWdDrive": "WD ドライブのロック解除",
+    "unlockWdTitle": "「{{name}}」の WD ブリッジをロック解除",
+    "unlockWdBody": "この Western Digital ケースは USB ブリッジ経由でセクタを暗号化しています。ドライブのパスワードを入力するか、未設定の場合は空欄のままにしてください。",
+    "wdPasswordOptional": "ドライブのパスワード（未設定なら空欄）",
+    "wdPasswordPlaceholder": "任意パスワード"
+  },
+  "chk": {
+    "bannerText": "このボリュームで Windows CHKDSK の断片（FOUND.000 / .CHK）が見つかりました。",
+    "identifyAndSplit": ".CHK ファイルを識別して分割",
+    "analyzing": "解析中…",
+    "modalTitle": "識別された .CHK ファイル",
+    "noResults": ".CHK 断片内に認識可能なファイルヘッダーは見つかりませんでした。",
+    "resultsSummary_other": ".CHK 断片内から復元可能なファイルを {{count}} 件識別しました。"
+  },
+  "verify": {
+    "verdictLabel": "検証結果",
+    "dimensions": "解像度",
+    "intact": "正常",
+    "repairable": "修復可能",
+    "truncated": "途中で途切れ",
+    "corrupt": "破損",
+    "trimZeroed": "TRIM でゼロ化",
+    "unverified": "未検証"
   }
 }

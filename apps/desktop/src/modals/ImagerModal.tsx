@@ -14,6 +14,20 @@ const MiB = 1024 * 1024;
 type SkipSize = "1" | "64" | "256" | "0";
 const SKIP_BYTES: Record<SkipSize, number> = { "1": MiB, "64": 64 * MiB, "256": 256 * MiB, "0": 0 };
 
+type MinReadRate = "0" | "256k" | "1m" | "5m";
+const MIN_RATE_BPS: Record<MinReadRate, number | null> = {
+  "0": null,
+  "256k": 256 * 1024,
+  "1m": MiB,
+  "5m": 5 * MiB,
+};
+const SLOW_TIMEOUT_MS: Record<MinReadRate, number | null> = {
+  "0": null,
+  "256k": 3000,
+  "1m": 2000,
+  "5m": 1500,
+};
+
 const PHASE_META: Record<ImagingPhase, { labelKey: string; tone: string; explainKey: string }> = {
   copying: {
     labelKey: "imager.phaseCopying",
@@ -59,6 +73,8 @@ export function ImagerModal() {
   const [skipBad, setSkipBad] = useState(true);
   const [retries, setRetries] = useState<"0" | "1" | "2" | "3" | "4" | "5">("1");
   const [skipSize, setSkipSize] = useState<SkipSize>("64");
+  const [minReadRate, setMinReadRate] = useState<MinReadRate>("0");
+  const [pauseOnLatencyCliff, setPauseOnLatencyCliff] = useState(true);
   const [reverse, setReverse] = useState(false);
   const [mapfile, setMapfile] = useState("");
   const [optionsOpen, setOptionsOpen] = useState(false);
@@ -75,7 +91,14 @@ export function ImagerModal() {
   const failingDrive = !!device?.smart && (device.smart.status === "failing" || device.smart.status === "warning" || device.smart.recommendImageFirst);
   const defaultRetries = isOptical ? "2" : "1";
   const defaultSkipSize: SkipSize = isOptical ? "1" : "64";
-  const customised = mapfile.trim() !== "" || retries !== defaultRetries || skipSize !== defaultSkipSize || reverse || !skipBad;
+  const customised =
+    mapfile.trim() !== "" ||
+    retries !== defaultRetries ||
+    skipSize !== defaultSkipSize ||
+    minReadRate !== "0" ||
+    !pauseOnLatencyCliff ||
+    reverse ||
+    !skipBad;
 
   const job = useBackgroundJob<ImagingProgress, []>({
     open,
@@ -92,6 +115,9 @@ export function ImagerModal() {
         skipSize: SKIP_BYTES[skipSize],
         reverse,
         opticalProfile: isOptical ? true : null,
+        minReadRateBps: MIN_RATE_BPS[minReadRate],
+        slowReadTimeoutMs: SLOW_TIMEOUT_MS[minReadRate],
+        pauseOnLatencyCliff,
       }),
     subscribe: (jobId, cb) => bridge().onImagingProgress(jobId, cb),
     cancelJob: (jobId) => bridge().cancelJob(jobId),
@@ -134,6 +160,8 @@ export function ImagerModal() {
       setSkipBad(true);
       setRetries(optical ? "2" : "1");
       setSkipSize(optical ? "1" : "64");
+      setMinReadRate("0");
+      setPauseOnLatencyCliff(true);
       setReverse(false);
       setDest(null);
       job.reset();
@@ -397,6 +425,32 @@ export function ImagerModal() {
                   />
                 </div>
 
+                <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+                  <div className="min-w-0">
+                    <div className="text-[13px] text-fg">{t("imager.minReadRate")}</div>
+                    <div className="mt-0.5 text-[12px] leading-snug text-muted">{t("imager.minReadRateDesc")}</div>
+                  </div>
+                  <Segmented
+                    label={t("imager.minReadRate")}
+                    size="sm"
+                    value={minReadRate}
+                    onChange={setMinReadRate}
+                    options={[
+                      { value: "0", label: t("imager.off") },
+                      { value: "256k", label: "256 KB/s" },
+                      { value: "1m", label: "1 MB/s" },
+                      { value: "5m", label: "5 MB/s" },
+                    ]}
+                  />
+                </div>
+
+                <Switch
+                  checked={pauseOnLatencyCliff}
+                  onChange={setPauseOnLatencyCliff}
+                  label={t("imager.pauseOnLatencyCliff")}
+                  description={t("imager.pauseOnLatencyCliffDesc")}
+                />
+
                 <Switch checked={reverse} onChange={setReverse} label={t("imager.readBackward")} description={t("imager.readBackwardDesc")} />
               </div>
             )}
@@ -486,6 +540,25 @@ function RescueProgress({ progress: p, retries }: { progress: ImagingProgress; r
           </div>
         )}
       </div>
+
+      {p.latencyCliff && (
+        <Callout tone="caution" icon={<AlertTriangle size={16} />} title={t("imager.latencyCliffTitle")}>
+          <span>
+            {t("imager.latencyCliffBody", {
+              baseline: formatCount(p.latencyCliff.baselineP50Ms),
+              recent: formatCount(p.latencyCliff.recentP99Ms),
+              count: p.latencyCliff.consecutiveSlow,
+            })}
+          </span>
+          {p.latencyCliff.recommendation && <span className="mt-0.5 block text-fg/80">{p.latencyCliff.recommendation}</span>}
+        </Callout>
+      )}
+
+      {p.skippedSlowBytes && p.skippedSlowBytes > 0 ? (
+        <p className="text-[12px] text-muted">
+          {t("imager.skippedSlowBytes", { size: isolateLtr(formatBytes(p.skippedSlowBytes)) })}
+        </p>
+      ) : null}
 
       {done && p.badBytes > 0 && (
         <Callout tone="caution" icon={<AlertTriangle size={16} />} title={t("imager.unreadableTitle", { size: isolateLtr(formatBytes(p.badBytes)) })}>

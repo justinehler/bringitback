@@ -247,7 +247,9 @@
     "opticalTracks_one": "{{count}} takelis",
     "opticalTracks_few": "{{count}} takeliai",
     "opticalTracks_many": "{{count}} takelio",
-    "opticalTracks_other": "{{count}} takelių"
+    "opticalTracks_other": "{{count}} takelių",
+    "autoNameCarved": "Automatiškai pavadinti iškirptus failus",
+    "autoNameCarvedDesc": "Naudoti įterptuosius EXIF, ID3 ir dokumentų metaduomenis neapdorotiems failams automatiškai pavadinti."
   },
   "sidebar": {
     "files": "Failai",
@@ -389,7 +391,15 @@
     "emptyNoCheckpoints": "Senesnių kontrolinių taškų nerasta",
     "selectedSummary": "Pasirinkta: {{count}}",
     "overwrittenCount": "perrašyta: {{count}}",
-    "clearSelection": "Atšaukti pasirinkimą"
+    "clearSelection": "Atšaukti pasirinkimą",
+    "groupSimilarPhotos": "Grupuoti panašias nuotraukas",
+    "groupSimilarPhotosDesc": "Suskleidžia vizualiai beveik identiškas nuotraukas (miniatiūras ir pakartotinai išsaugotas kopijas), paliekant geriausią kokybę.",
+    "lookingForSimilarPhotos": "Ieškoma vizualiai panašių nuotraukų…",
+    "similarPhotosGrouped": "Panašios nuotraukos sugrupuotos",
+    "similarPhotosSummary_one": "{{count}} panaši nuotraukos kopija",
+    "similarPhotosSummary_few": "{{count}} panašios nuotraukų kopijos",
+    "similarPhotosSummary_many": "{{count}} panašių nuotraukų kopijų",
+    "similarPhotosSummary_other": "{{count}} panašių nuotraukų kopijų"
   },
   "checkpoints": {
     "latestMerged": "Naujausi (sujungti kontroliniai taškai)",
@@ -402,7 +412,11 @@
     "recoverableCount": "galima atkurti: {{count}}",
     "sessionsAndTrees": "Seansai ir medžiai",
     "session": "Seansas",
-    "alternateTree": "Alternatyvus medis"
+    "alternateTree": "Alternatyvus medis",
+    "shadowCopy": "Šešėlinė kopija",
+    "onlyChanges": "Tik pakeitimai",
+    "onlyChangesTooltip": "Rodyti tik failus, pridėtus, ištrintus arba pakeistus nuo šio momento",
+    "diffSummary": "+{{added}} pridėta · {{modified}} pakeista · -{{deleted}} ištrinta"
   },
   "detail": {
     "fileDetailsAria": "Failo informacija",
@@ -480,7 +494,25 @@
     "pause": "Pristabdyti",
     "mute": "Nutildyti",
     "unmute": "Įjungti garsą",
-    "seek": "Peršokti"
+    "seek": "Peršokti",
+    "mapfileIntegrity": "Atvaizdo vientisumas",
+    "mapfileClean": "100 % švarus",
+    "mapfileBadSectors_one": "{{count}} nenuskaitomas sektorius",
+    "mapfileBadSectors_few": "{{count}} nenuskaitomi sektoriai",
+    "mapfileBadSectors_many": "{{count}} nenuskaitomų sektorių",
+    "mapfileBadSectors_other": "{{count}} nenuskaitomų sektorių",
+    "retryBadSectors": "Pakartoti nenuskaitomus sektorius",
+    "exportDomainMap": "Eksportuoti srities žemėlapį",
+    "exportDomainMapTitle": "Eksportuoti ddrescue srities žemėlapį",
+    "domainMapSavedToast": "Srities žemėlapis išsaugotas.",
+    "retriedRecoveredToast": "Atkurta {{size}} iš anksčiau nenuskaitomų sektorių.",
+    "retriedNoChangeToast": "Pakartojus nepavyko nuskaityti papildomų sektorių.",
+    "repairWithReferencePhoto": "Taisyti naudojant pavyzdinę nuotrauką",
+    "pickReferencePhotoTitle": "Pasirinkite sveiką nuotrauką iš to paties fotoaparato",
+    "saveRepairedPhotoTitle": "Išsaugoti pataisytą nuotrauką",
+    "photoRepairedToast": "Pataisyta „{{name}}“",
+    "inspectNestedImage": "Peržiūrėti disko atvaizdo vidų",
+    "nestedImageOpenedToast": "Atidarytas įdėtasis disko atvaizdas „{{name}}“"
   },
   "inspector": {
     "fsRecord": "Failų sistemos įrašas",
@@ -848,7 +880,15 @@
     "stoppedNoMap": "Sustabdyta. Dalinis atvaizdas nepilnas; ištrinkite jį arba pradėkite iš naujo.",
     "isoImageDesc": "ISO atvaizdas (.iso), standartinė 2048 baitų sektorių kopija, skaitoma BringItBack ir diskų įrankiais.",
     "opticalProfileTitle": "Pritaikyti optinių diskų gelbėjimo numatytieji nustatymai",
-    "opticalProfileBody": "Naudojami 2048 baitų sektoriai, 1 MiB praleidimas radialiniams įbrėžimams ir 2 pakartotiniai bandymai, išsaugomi kaip .iso atvaizdas. Dėl gilių įbrėžimų įrenginys gali bandyti skaityti sektorių kelias sekundes."
+    "opticalProfileBody": "Naudojami 2048 baitų sektoriai, 1 MiB praleidimas radialiniams įbrėžimams ir 2 pakartotiniai bandymai, išsaugomi kaip .iso atvaizdas. Dėl gilių įbrėžimų įrenginys gali bandyti skaityti sektorių kelias sekundes.",
+    "minReadRate": "Praleisti lėtą skaitymą",
+    "minReadRateDesc": "Praleidžia vietas, lėtesnes už šį greitį, kad pirmiausia būtų išsaugotos sveikos sritys.",
+    "off": "Išjungta",
+    "pauseOnLatencyCliff": "Automatinė pauzė esant delsos šuoliui",
+    "pauseOnLatencyCliffDesc": "Automatiškai pristabdo atvaizdo kūrimą staigiai pailgėjus skaitymo laikui, kad apsaugotų diską.",
+    "latencyCliffTitle": "Skaitymo delsa staigiai šoktelėjo — atvaizdo kūrimas pristabdytas diskui apsaugoti",
+    "latencyCliffBody": "Įprasti skaitymai truko {{baseline}} ms; pastarieji šoktelėjo iki {{recent}} ms ({{count}} lėti skaitymai iš eilės).",
+    "skippedSlowBytes": "Praleista {{size}} labai lėtų sektorių (išsaugota žemėlapio faile vėlesniam kartui)."
   },
   "partitions": {
     "title": "Rasti prarastus skaidinius",
@@ -954,7 +994,14 @@
     "kindZfsPoolAbout": "ZFS saugyklos telkinys, sudarytas iš vieno ar kelių vdev.",
     "zfsPoolNote": "Duomenų rinkiniai rodomi kaip tomai. Prieš nuskaitant užšifruotus rinkinius reikės slaptafrazės arba neapdoroto rakto.",
     "btrfsPoolNote": "Reikalingi visi įrenginiai, nebent duomenys dubliuojami (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Trūksta kai kurių telkinio narių; skaitomus duomenis prijungtuose diskuose vis dar galima nuskaityti."
+    "poolDegradedNote": "Trūksta kai kurių telkinio narių; skaitomus duomenis prijungtuose diskuose vis dar galima nuskaityti.",
+    "autoDetectLayout": "Automatiškai aptikti išdėstymą",
+    "autoDetectLayoutTooltip": "Patikrina neapdorotas juostas, kad įvertintų RAID lygį, bloko dydį, poslinkį ir diskų tvarką",
+    "detectingLayout": "Aptinkama…",
+    "detectedLayoutsHeading": "Aptikti RAID išdėstymai",
+    "dataOffsetLabel": "Poslinkis {{offset}}",
+    "layoutDetectedToast": "Aptiktas išdėstymas: {{summary}}",
+    "noLayoutDetected": "Atitinkančio RAID išdėstymo automatiškai aptikti nepavyko."
   },
   "rawSearch": {
     "title": "Baitų paieška",
@@ -1034,7 +1081,14 @@
     "savedClipToast": "Išsaugota {{name}} ({{size}})",
     "savedPartialClipToast": "Išsaugota {{name}} — trūko kai kurių dalių",
     "cssEncrypted": "Užšifruota CSS",
-    "cssEncryptedTooltip": "Aptikta komercinė DVD kopijavimo apsauga (CSS). BringItBack neapeina šifravimo."
+    "cssEncryptedTooltip": "Aptikta komercinė DVD kopijavimo apsauga (CSS). BringItBack neapeina šifravimo.",
+    "referenceVideo": "Pavyzdinis vaizdo įrašas iš tos pačios kameros",
+    "referenceVideoDesc": "Padeda atkurti suskaidytus klipus be moov rodyklės ir išsaugoti garso takelius.",
+    "pickReferenceTitle": "Pasirinkite sveiką vaizdo įrašą iš tos pačios kameros",
+    "audioFrames_one": "{{count}} garso kadras",
+    "audioFrames_few": "{{count}} garso kadrai",
+    "audioFrames_many": "{{count}} garso kadrų",
+    "audioFrames_other": "{{count}} garso kadrų"
   },
   "actions": {
     "openedImageToast": "Atidaryta {{name}} tik skaitymo režimu",
@@ -1189,6 +1243,38 @@
     "mountedToast": "Nuskaitymas prijungtas tik skaitymui.",
     "stoppedToast": "Prijungimas sustabdytas.",
     "copyFailed": "Nepavyko nukopijuoti komandos. Pažymėkite ją ir nukopijuokite rankiniu būdu.",
-    "error": "Nepavyko prijungti nuskaitymo"
+    "error": "Nepavyko prijungti nuskaitymo",
+    "introWindows": "Naršykite šio nuskaitymo failus File Explorer per vietinį tik skaitymo WebDAV prijungimą. Į jį nieko negalima įrašyti.",
+    "manualHintWindows": "Paleiskite tai Command Prompt arba PowerShell, kad priskirtumėte tik skaitymo disko raidę."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR diskas (Shingled Magnetic Recording) — foninis valymas gali ištrinti pašalintus sektorius.",
+    "unlockWdDrive": "Atrakinti WD diską",
+    "unlockWdTitle": "Atrakinti WD tiltą „{{name}}“",
+    "unlockWdBody": "Šis Western Digital dėklas šifruoja sektorius per USB tiltą. Įveskite disko slaptažodį arba palikite tuščią, jei jis nenustatytas.",
+    "wdPasswordOptional": "Disko slaptažodis (palikite tuščią, jei nėra)",
+    "wdPasswordPlaceholder": "Neprivalomas slaptažodis"
+  },
+  "chk": {
+    "bannerText": "Šiame tome rasta Windows CHKDSK fragmentų (FOUND.000 / .CHK).",
+    "identifyAndSplit": "Atpažinti ir atskirti .CHK failus",
+    "analyzing": "Analizuojama…",
+    "modalTitle": "Atpažinti .CHK failai",
+    "noResults": ".CHK fragmentuose nerasta atpažįstamų failų antraščių.",
+    "resultsSummary_one": ".CHK fragmentuose atpažintas {{count}} atkuriamas failas.",
+    "resultsSummary_few": ".CHK fragmentuose atpažinti {{count}} atkuriami failai.",
+    "resultsSummary_many": ".CHK fragmentuose atpažinta {{count}} atkuriamų failų.",
+    "resultsSummary_other": ".CHK fragmentuose atpažinta {{count}} atkuriamų failų."
+  },
+  "verify": {
+    "verdictLabel": "Patikra",
+    "dimensions": "Matmenys",
+    "intact": "Sveikas",
+    "repairable": "Taisytinas",
+    "truncated": "Sutrumpintas",
+    "corrupt": "Pažeistas",
+    "trimZeroed": "Išvalytas TRIM",
+    "unverified": "Nepatikrintas"
   }
 }

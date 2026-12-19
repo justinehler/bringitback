@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} ses izi",
     "opticalAudioTracks_other": "{{count}} ses izi",
     "opticalTracks_one": "{{count}} parça",
-    "opticalTracks_other": "{{count}} parça"
+    "opticalTracks_other": "{{count}} parça",
+    "autoNameCarved": "Kurtarılan ham dosyaları otomatik adlandır",
+    "autoNameCarvedDesc": "Gömülü EXIF, ID3 ve belge üst verilerini kullanarak ham tarama dosyalarını otomatik adlandırır."
   },
   "sidebar": {
     "files": "Dosyalar",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Daha eski denetim noktası bulunamadı",
     "selectedSummary": "{{count}} seçili",
     "overwrittenCount": "{{count}} üzerine yazılmış",
-    "clearSelection": "Seçimi temizle"
+    "clearSelection": "Seçimi temizle",
+    "groupSimilarPhotos": "Benzer fotoğrafları grupla",
+    "groupSimilarPhotosDesc": "Görsel olarak neredeyse aynı fotoğrafları (küçük resimler ve yeniden kaydedilen kopyalar) katlayarak en kaliteli kopyayı tutar.",
+    "lookingForSimilarPhotos": "Görsel olarak benzer fotoğraflar aranıyor…",
+    "similarPhotosGrouped": "Benzer fotoğraflar gruplandı",
+    "similarPhotosSummary_one": "{{count}} benzer fotoğraf kopyası",
+    "similarPhotosSummary_other": "{{count}} benzer fotoğraf kopyası"
   },
   "checkpoints": {
     "latestMerged": "En son (birleştirilmiş denetim noktaları)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} kurtarılabilir",
     "sessionsAndTrees": "Oturumlar ve ağaçlar",
     "session": "Oturum",
-    "alternateTree": "Alternatif ağaç"
+    "alternateTree": "Alternatif ağaç",
+    "shadowCopy": "Gölge Kopya",
+    "onlyChanges": "Yalnızca değişiklikler",
+    "onlyChangesTooltip": "Yalnızca bu noktadan sonra eklenen, silinen veya değiştirilen dosyaları göster",
+    "diffSummary": "+{{added}} eklendi · {{modified}} değişti · -{{deleted}} silindi"
   },
   "detail": {
     "fileDetailsAria": "Dosya ayrıntıları",
@@ -436,7 +448,23 @@
     "pause": "Duraklat",
     "mute": "Sesi kapat",
     "unmute": "Sesi aç",
-    "seek": "Sar"
+    "seek": "Sar",
+    "mapfileIntegrity": "İmaj bütünlüğü",
+    "mapfileClean": "%100 temiz",
+    "mapfileBadSectors_one": "{{count}} okunamayan sektör",
+    "mapfileBadSectors_other": "{{count}} okunamayan sektör",
+    "retryBadSectors": "Okunamayan sektörleri yeniden dene",
+    "exportDomainMap": "Etki alanı haritasını dışa aktar",
+    "exportDomainMapTitle": "ddrescue etki alanı haritasını dışa aktar",
+    "domainMapSavedToast": "Etki alanı haritası kaydedildi.",
+    "retriedRecoveredToast": "Daha önce okunamayan sektörlerden {{size}} kurtarıldı.",
+    "retriedNoChangeToast": "Yeniden denemede ek sektör okunamadı.",
+    "repairWithReferencePhoto": "Referans fotoğrafla onar",
+    "pickReferencePhotoTitle": "Aynı kameradan sağlam bir fotoğraf seçin",
+    "saveRepairedPhotoTitle": "Onarılan fotoğrafı kaydet",
+    "photoRepairedToast": "“{{name}}” onarıldı",
+    "inspectNestedImage": "Disk imajının içini incele",
+    "nestedImageOpenedToast": "İç içe disk imajı açıldı: “{{name}}”"
   },
   "inspector": {
     "fsRecord": "Dosya sistemi kaydı",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Durduruldu. Kısmi görüntü eksik; silin veya baştan başlayın.",
     "isoImageDesc": "ISO kalıbı (.iso), BringItBack ve disk araçları tarafından okunabilen standart 2048 baytlık sektör kopyası.",
     "opticalProfileTitle": "Optik disk kurtarma varsayılanları uygulandı",
-    "opticalProfileBody": "2048 baytlık sektörler, radyal çizikler için 1 MiB atlama ve .iso kalıbı olarak kaydedilen 2 yeniden deneme geçişi kullanır. Derin çizikler sürücünün sektör başına birkaç saniye yeniden denemesine yol açabilir."
+    "opticalProfileBody": "2048 baytlık sektörler, radyal çizikler için 1 MiB atlama ve .iso kalıbı olarak kaydedilen 2 yeniden deneme geçişi kullanır. Derin çizikler sürücünün sektör başına birkaç saniye yeniden denemesine yol açabilir.",
+    "minReadRate": "Yavaş okuma atlama",
+    "minReadRateDesc": "Önce sağlam bölgeleri kurtarmak için bu hızın altına düşen alanları atlar.",
+    "off": "Kapalı",
+    "pauseOnLatencyCliff": "Gecikme sıçramasında otomatik duraklat",
+    "pauseOnLatencyCliffDesc": "Zorlanan bir diski korumak için okuma süreleri aniden yükselirse imaj almayı otomatik duraklatır.",
+    "latencyCliffTitle": "Disk okuma gecikmesi aniden yükseldi — diski korumak için imaj duraklatıldı",
+    "latencyCliffBody": "Normal okumalar {{baseline}} ms sürdü; son okumalar {{recent}} ms değerine sıçradı (üst üste {{count}} yavaş okuma).",
+    "skippedSlowBytes": "Çok yavaş sektörlerden {{size}} atlandı (sonra tekrar denemek üzere harita dosyasına kaydedildi)."
   },
   "partitions": {
     "title": "Kayıp bölümleri bul",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "Bir veya daha fazla vdev’den oluşan ZFS depolama havuzu.",
     "zfsPoolNote": "Veri kümeleri birim olarak görünür. Şifreli veri kümeleri taramadan önce parola veya ham anahtar ister.",
     "btrfsPoolNote": "Veriler yansıtılmadığı sürece (RAID1, RAID1C3, RAID10) tüm cihazlar gereklidir.",
-    "poolDegradedNote": "Bazı havuz üyeleri eksik; bağlı disklerdeki okunabilir veriler yine de taranabilir."
+    "poolDegradedNote": "Bazı havuz üyeleri eksik; bağlı disklerdeki okunabilir veriler yine de taranabilir.",
+    "autoDetectLayout": "Düzeni otomatik algıla",
+    "autoDetectLayoutTooltip": "RAID düzeyi, blok boyutu, ofset ve disk sırasını tahmin etmek için ham şeritleri inceler",
+    "detectingLayout": "Algılanıyor…",
+    "detectedLayoutsHeading": "Algılanan RAID düzenleri",
+    "dataOffsetLabel": "Ofset {{offset}}",
+    "layoutDetectedToast": "Algılanan düzen: {{summary}}",
+    "noLayoutDetected": "Eşleşen bir RAID düzeni otomatik olarak algılanamadı."
   },
   "rawSearch": {
     "title": "Ham arama",
@@ -980,7 +1023,12 @@
     "savedClipToast": "{{name}} ({{size}}) kaydedildi",
     "savedPartialClipToast": "{{name}} kaydedildi — bazı parçalar eksikti",
     "cssEncrypted": "CSS şifreli",
-    "cssEncryptedTooltip": "Ticari DVD kopya koruması (CSS) algılandı. BringItBack şifrelemeyi atlamaz."
+    "cssEncryptedTooltip": "Ticari DVD kopya koruması (CSS) algılandı. BringItBack şifrelemeyi atlamaz.",
+    "referenceVideo": "Aynı kameradan referans video",
+    "referenceVideoDesc": "moov dizini eksik parçalı klipleri yeniden oluşturmaya ve ses parçalarını korumaya yardımcı olur.",
+    "pickReferenceTitle": "Aynı kameradan sağlam bir video seçin",
+    "audioFrames_one": "{{count}} ses karesi",
+    "audioFrames_other": "{{count}} ses karesi"
   },
   "actions": {
     "openedImageToast": "{{name}} salt okunur olarak açıldı",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Tarama salt okunur olarak bağlandı.",
     "stoppedToast": "Bağlama durduruldu.",
     "copyFailed": "Komut kopyalanamadı. Bunun yerine seçip kopyalayın.",
-    "error": "Tarama bağlanamadı"
+    "error": "Tarama bağlanamadı",
+    "introWindows": "Bu taramanın dosyalarına yerel salt okunur WebDAV bağlaması üzerinden Dosya Gezgini'nde göz atın. Hiçbir veri yazılamaz.",
+    "manualHintWindows": "Salt okunur sürücü harfi eşlemek için bunu Komut İstemi veya PowerShell'de çalıştırın."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR (Shingled Magnetic Recording) sürücü — arka plan temizliği silinen sektörleri yok edebilir.",
+    "unlockWdDrive": "WD sürücünün kilidini aç",
+    "unlockWdTitle": "“{{name}}” üzerindeki WD köprüsünün kilidini aç",
+    "unlockWdBody": "Bu Western Digital kutusu sektörleri USB köprüsü üzerinden şifreler. Sürücü parolasını girin veya parola ayarlanmadıysa boş bırakın.",
+    "wdPasswordOptional": "Sürücü parolası (yoksa boş bırakın)",
+    "wdPasswordPlaceholder": "İsteğe bağlı parola"
+  },
+  "chk": {
+    "bannerText": "Bu birimde Windows CHKDSK parçaları (FOUND.000 / .CHK) bulundu.",
+    "identifyAndSplit": ".CHK dosyalarını tanımla ve ayır",
+    "analyzing": "Analiz ediliyor…",
+    "modalTitle": "Tanımlanan .CHK dosyaları",
+    "noResults": ".CHK parçalarının içinde tanınabilir dosya başlığı bulunamadı.",
+    "resultsSummary_one": ".CHK parçalarında kurtarılabilir {{count}} dosya tanımlandı.",
+    "resultsSummary_other": ".CHK parçalarında kurtarılabilir {{count}} dosya tanımlandı."
+  },
+  "verify": {
+    "verdictLabel": "Doğrulama",
+    "dimensions": "Boyutlar",
+    "intact": "Sağlam",
+    "repairable": "Onarılabilir",
+    "truncated": "Kesilmiş",
+    "corrupt": "Bozuk",
+    "trimZeroed": "TRIM ile sıfırlanmış",
+    "unverified": "Doğrulanmadı"
   }
 }

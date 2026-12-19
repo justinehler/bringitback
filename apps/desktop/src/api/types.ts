@@ -31,7 +31,7 @@ export type FilesystemKind =
 export type MediaKind = "ssd" | "hdd" | "flash" | "optical" | "image";
 export type BusKind = "usb" | "thunderbolt" | "nvme" | "sata" | "sd" | "image";
 
-export type EncryptionKind = "filevault" | "bitlocker" | "luks" | "veracrypt" | "zfs" | "bcachefs";
+export type EncryptionKind = "filevault" | "bitlocker" | "luks" | "veracrypt" | "zfs" | "bcachefs" | "coreStorage" | "wdBridge";
 
 export interface EncryptionInfo {
   kind: EncryptionKind;
@@ -93,6 +93,8 @@ export interface SmartInfo {
   temperatureC?: number;
   powerOnHours?: number;
   summary: string;
+  isSmr?: boolean;
+  smrReason?: string | null;
 }
 
 export interface OpticalSummary {
@@ -125,6 +127,10 @@ export interface DeviceInfo {
   virtualInfo?: VirtualDeviceInfo;
   /** Set for optical drives and multi-session / cue-sheet optical disc images. */
   opticalSummary?: OpticalSummary;
+  /** True when the drive is detected as Drive-Managed or Host-Managed SMR. */
+  isSmr?: boolean;
+  /** Plain-language explanation of why the drive was identified as SMR. */
+  smrReason?: string | null;
 }
 
 export type VirtualKind =
@@ -155,10 +161,21 @@ export interface ScanPhase {
   label: string;
 }
 
+export interface ScanRequest {
+  deviceId: string;
+  /** null scans the whole device (raw carve across partitions). */
+  partitionId: string | null;
+  mode: ScanMode;
+  /** Automatically name carved files from embedded metadata (EXIF, ID3, PDF title, etc.). */
+  autoNameCarved?: boolean;
+  /** Extra device ids for multi-device pools or stitched partitions. */
+  extraDeviceIds?: string[];
+}
+
 export interface CheckpointInfo {
   xid: number;
   timestamp: string;
-  kind: "checkpoint" | "snapshot" | "session" | "tree";
+  kind: "checkpoint" | "snapshot" | "session" | "tree" | "vss";
   /** Snapshot, session, or alternate tree name (e.g. a Time Machine snapshot, "Session 1", or "ISO 9660 (bridge)"). */
   name?: string;
   /** Optional stable history identifier for non-xid trees/sessions. */
@@ -232,6 +249,26 @@ export type FsMeta =
 
 export type ContentStatus = "verified" | "headerMismatch" | "zeroedTrim" | "unreadable";
 
+export type VerifyVerdict = "intact" | "repairable" | "truncated" | "corrupt" | "trim_zeroed" | "unverified";
+
+export interface VerifyResult {
+  verdict?: VerifyVerdict;
+  repairHint?: string | null;
+  dimensions?: [number, number] | null;
+}
+
+export interface RepairResult {
+  outPath?: string;
+  bytesWritten?: number;
+  actions?: string[];
+  headerTransplanted?: boolean;
+  tablesInjected?: boolean;
+  width?: number | null;
+  height?: number | null;
+  audioCodec?: string | null;
+  audioFramesRecovered?: number;
+}
+
 export type PreviewKind = "image" | "text" | "pdf" | "video" | "audio" | "none";
 
 export interface FsEntry {
@@ -255,6 +292,8 @@ export interface FsEntry {
   meta: FsMeta;
   /** Media duration where known from metadata. */
   durationSec?: number;
+  /** Optional deep content verification details when verified. */
+  verify?: VerifyResult | null;
 }
 
 export interface HistoryPoint {
@@ -420,6 +459,19 @@ export interface ImagingRequest {
   reverse?: boolean | null;
   /** Apply optical disc rescue defaults (2048-byte sector alignment and scratch skip-ahead). */
   opticalProfile?: boolean | null;
+  /** Minimum acceptable read rate in bytes/sec before skipping slow sectors. */
+  minReadRateBps?: number | null;
+  /** Per-read timeout in milliseconds before treating a sector as slow. */
+  slowReadTimeoutMs?: number | null;
+  /** Automatically pause imaging if read latency spikes sharply (latency cliff). */
+  pauseOnLatencyCliff?: boolean;
+}
+
+export interface LatencyCliffAlert {
+  baselineP50Ms: number;
+  recentP99Ms: number;
+  consecutiveSlow: number;
+  recommendation: string;
 }
 
 export type ImagingPhase = "copying" | "trimming" | "splitting" | "retrying" | "done";
@@ -445,6 +497,10 @@ export interface ImagingProgress {
   readRateBps: number;
   /** The rescue map kept for resuming (absent after a clean run without an explicit map). */
   mapfilePath?: string;
+  /** Active latency-cliff alert if drive read latency spiked sharply during imaging. */
+  latencyCliff?: LatencyCliffAlert | null;
+  /** Total bytes skipped due to slow-read threshold. */
+  skippedSlowBytes?: number;
 }
 
 export interface UnlockRequest {
@@ -740,6 +796,8 @@ export interface VideoReassemblyRequest {
   partitionId?: string | null;
   /** File-system cluster size if known (default: try common sizes). */
   clusterSize?: number | null;
+  /** Optional healthy reference video from the same camera for missing-moov / audio repair. */
+  referencePath?: string | null;
 }
 
 export interface ReassembledClip {
@@ -749,6 +807,7 @@ export interface ReassembledClip {
   brand: string;
   codec?: string;
   audioCodec?: string;
+  audioFramesRecovered?: number;
   cssEncrypted?: boolean;
   width?: number;
   height?: number;
@@ -925,6 +984,150 @@ export interface BackupDiffProgress {
   /** The backup had more files than the walk limit. */
   walkTruncated: boolean;
   error?: string;
+}
+
+/* ------------------------- Wave 5 specialized IPC ------------------------- */
+
+export type TriageSeverity = "info" | "warning" | "critical";
+
+export type TriageAction =
+  | "proceed"
+  | "image_first"
+  | "stop_consult_lab"
+  | "check_cloud_backup"
+  | "unlock_encryption"
+  | "use_specialized_recovery";
+
+export type TriageCode =
+  | "trim_zeroed"
+  | "sd_erase_zeroed"
+  | "fake_capacity_card"
+  | "high_entropy_encrypted"
+  | "wd_bridge_encrypted"
+  | "smr_drive"
+  | "latency_cliff"
+  | "smart_failing"
+  | "interrupted_partition_move"
+  | "esd_usb_overwrite"
+  | "onedrive_cloud_stubs"
+  | "zero_byte_device";
+
+export interface TriageFinding {
+  code: TriageCode;
+  severity: TriageSeverity;
+  title: string;
+  detail: string;
+  recommendation: string;
+}
+
+export interface TriageSampleStats {
+  samplesTaken: number;
+  zeroFraction: number;
+  ffFraction: number;
+  meanEntropy: number;
+  readErrors: number;
+  p50Ms: number;
+  p99Ms: number;
+}
+
+export interface TriageReport {
+  findings: TriageFinding[];
+  severity: TriageSeverity;
+  recommendedAction: TriageAction;
+  elapsedMs: number;
+  sampleStats?: TriageSampleStats;
+  latencyCliff?: LatencyCliffAlert | null;
+  wdBridge?: { chipset?: string; cipherMode?: string; passwordRequired?: boolean } | null;
+}
+
+export interface DetectedRaidCandidate {
+  level: RaidLevel;
+  chunkSize: number;
+  layout?: string | null;
+  diskOrder: number[];
+  memberOrder: Array<string | null>;
+  dataOffset: number;
+  confidence: number;
+  parityMatchRate?: number | null;
+  fsSignatureHits: string[];
+  continuityScore: number;
+  summary: string;
+}
+
+export interface MapfileFileHealth {
+  mapfilePath?: string;
+  totalBytes: number;
+  finishedBytes: number;
+  badBytes: number;
+  nonTriedBytes: number;
+  badSectorCount: number;
+  badRanges: Array<[number, number]>;
+  isClean: boolean;
+}
+
+export interface DomainMapExportResult {
+  path: string;
+  rangeCount: number;
+}
+
+export interface RetryEntryBadSectorsRequest {
+  sessionId: string;
+  entryIds: string[];
+  sourceDeviceId: string;
+  destImagePath: string;
+  mapfilePath?: string | null;
+  maxRetries?: number | null;
+}
+
+export interface RetryEntryBadSectorsResult {
+  retriedBytes: number;
+  recoveredBytes: number;
+  remainingBadBytes: number;
+  remainingBadSectors: number;
+  mapfilePath?: string | null;
+}
+
+export type CheckpointDiffKind = "added" | "deleted" | "modified";
+
+export interface CheckpointDiffEntry {
+  kind: CheckpointDiffKind;
+  path: string;
+  entryId: string;
+  baselineSize?: number | null;
+  currentSize?: number | null;
+}
+
+export interface CheckpointDiff {
+  baselineHistoryId?: string | null;
+  targetHistoryId?: string | null;
+  added: CheckpointDiffEntry[];
+  deleted: CheckpointDiffEntry[];
+  modified: CheckpointDiffEntry[];
+}
+
+export interface PerceptualDuplicateGroup {
+  primaryId: string;
+  duplicateIds: string[];
+  maxDistance: number;
+}
+
+export interface RecoveredChkEntry {
+  sourceChkPath: string;
+  sourceEntryId?: string | null;
+  sliceOffset: number;
+  sliceLen: number;
+  format: string;
+  extension: string;
+  proposedName: string;
+  proposedPath?: string | null;
+  confidence: number;
+  matchReasons: string[];
+}
+
+export interface NestedImageInfo {
+  device: DeviceInfo;
+  format?: string;
+  warnings?: string[];
 }
 
 export type Unsubscribe = () => void;

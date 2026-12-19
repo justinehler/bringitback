@@ -261,6 +261,7 @@ pub(super) struct ScanHandle {
     pub(super) source_label: String,
     pub(super) mode: ScanMode,
     pub(super) engine_mode: bib_engine::ScanMode,
+    pub(super) auto_name_carved: bool,
     pub(super) creds: Mutex<Option<UnlockCredentials>>,
     pub(super) main: Arc<View>,
     pub(super) views: Mutex<BTreeMap<u64, Arc<View>>>,
@@ -371,23 +372,51 @@ impl Backend {
         }
 
         let resolved = self.resolve_target(&req.device_id, req.partition_id.as_deref())?;
-        let (path, is_image) = (resolved.source_path.clone(), resolved.is_image);
+        let (mut path, is_image) = (resolved.source_path.clone(), resolved.is_image);
+        let mut resolved_target = resolved.target;
         // Fail fast on permissions or missing partition without running slow drive
         // enumeration or synchronous APFS checkpoint walks on the UI-blocking thread.
-        let source = self.open_source(&path)?;
-        let target = match resolved.target {
+        let mut source = self.open_source(&path)?;
+        let mut target = match resolved_target {
             TargetChoice::Auto => source.auto_target(&self.inner.registry)?.0,
             _ => source.target(resolved.part)?,
         };
+        if let Some(extra_ids) = req
+            .extra_device_ids
+            .as_deref()
+            .filter(|ids| !ids.is_empty())
+        {
+            let primary_key = format!("{}#{:?}", path.to_string_lossy(), resolved.part);
+            let pool_path = self.register_scan_pool(
+                Arc::clone(&target.device),
+                self.source_roots(&path),
+                &primary_key,
+                extra_ids,
+            )?;
+            source = self.open_source(&pool_path)?;
+            target = source.target(None)?;
+            path = pool_path;
+            resolved_target = TargetChoice::WholeDevice;
+        }
         let target_len = target.spec.len_bytes;
         let device = self.device_info_cached(&req.device_id);
         let partition = device
             .as_ref()
             .zip(req.partition_id.as_ref())
             .and_then(|(d, pid)| d.partitions.iter().find(|p| &p.id == pid).cloned());
-        let fs = partition
+        let probed_multi = target
+            .is_multi_device()
+            .then(|| {
+                source
+                    .auto_target(&self.inner.registry)
+                    .ok()
+                    .and_then(|(_, m)| m)
+            })
+            .flatten();
+        let fs = probed_multi
             .as_ref()
-            .map(|p| p.fs)
+            .map(|m| convert::fs_kind(m.result.kind))
+            .or_else(|| partition.as_ref().map(|p| p.fs))
             .or_else(|| {
                 is_image
                     .then(|| self.inner.registry.best_match(target.device.as_ref()))
@@ -396,6 +425,7 @@ impl Backend {
             })
             .unwrap_or(FilesystemKind::Unknown);
         let has_fs = fs != FilesystemKind::Unknown
+            || probed_multi.is_some()
             || self
                 .inner
                 .registry
@@ -426,10 +456,11 @@ impl Backend {
             device_id: req.device_id.clone(),
             partition_id: req.partition_id.clone(),
             source_path: path,
-            target: resolved.target,
+            target: resolved_target,
             source_label,
             mode: req.mode,
             engine_mode,
+            auto_name_carved: req.auto_name_carved.unwrap_or(false),
             creds: Mutex::new(creds),
             main: Arc::new(View::new(None, session_path.clone())),
             views: Mutex::new(BTreeMap::new()),
@@ -602,6 +633,7 @@ impl Backend {
             carve_text: false,
             skip_live_extents: true,
             custom_rules: self.compiled_rules(),
+            auto_name_carved: h.auto_name_carved,
         };
         let scanner = Scanner::new(self.inner.registry.clone());
         let summary = scanner.run(&source, &config, &mut session, &mut |ev| {
@@ -686,15 +718,33 @@ impl Backend {
                     self.inner.read_raw_optical_sector(lba, buf)
                 }
             }
-            let stoppable: Arc<dyn BlockDevice> = Arc::new(StoppableDevice {
-                inner: Arc::clone(&target.device),
-                stop: Arc::clone(stop),
-            });
-            let history: Vec<EngineHistory> = self
-                .inner
-                .registry
-                .best_match(stoppable.as_ref())
-                .and_then(|m| m.driver.open(Arc::clone(&stoppable)).ok())
+            let opened_fs = if target.is_multi_device() {
+                let all_stoppable: Vec<Arc<dyn BlockDevice>> = target
+                    .all_devices()
+                    .into_iter()
+                    .map(|inner| {
+                        Arc::new(StoppableDevice {
+                            inner,
+                            stop: Arc::clone(stop),
+                        }) as Arc<dyn BlockDevice>
+                    })
+                    .collect();
+                self.inner
+                    .registry
+                    .open_multi_best(all_stoppable)
+                    .ok()
+                    .map(|(_, fs)| fs)
+            } else {
+                let stoppable: Arc<dyn BlockDevice> = Arc::new(StoppableDevice {
+                    inner: Arc::clone(&target.device),
+                    stop: Arc::clone(stop),
+                });
+                self.inner
+                    .registry
+                    .best_match(stoppable.as_ref())
+                    .and_then(|m| m.driver.open(Arc::clone(&stoppable)).ok())
+            };
+            let history: Vec<EngineHistory> = opened_fs
                 .and_then(|fs| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fs.history_points()))
                         .ok()
@@ -1447,6 +1497,7 @@ impl Backend {
                 _ => ScanMode::Deep,
             },
             engine_mode: meta.mode,
+            auto_name_carved: false,
             creds: Mutex::new(lock(&self.inner.unlocked).get(&pid).cloned()),
             main: Arc::new(View::new(None, canonical)),
             views: Mutex::new(BTreeMap::new()),

@@ -28,6 +28,8 @@ export function SettingsModal() {
   const setLanguage = useApp((s) => s.setLanguage);
   const autoCheckUpdates = useApp((s) => s.autoCheckUpdates);
   const setAutoCheckUpdates = useApp((s) => s.setAutoCheckUpdates);
+  const autoNameCarved = useApp((s) => s.autoNameCarved);
+  const setAutoNameCarved = useApp((s) => s.setAutoNameCarved);
   const availableUpdate = useApp((s) => s.availableUpdate);
   const setAvailableUpdate = useApp((s) => s.setAvailableUpdate);
   const toast = useApp((s) => s.toast);
@@ -215,6 +217,12 @@ export function SettingsModal() {
         </Section>
 
         <Section title={t("settings.advancedTools")}>
+          <Switch
+            checked={autoNameCarved}
+            onChange={setAutoNameCarved}
+            label={t("home.autoNameCarved")}
+            description={t("home.autoNameCarvedDesc")}
+          />
           <Row label={t("settings.customRules")} description={t("settings.customRulesDesc")}>
             <Button size="sm" icon={<FileCode2 size={13} />} onClick={openCustomRules}>
               {t("settings.openEllipsis")}

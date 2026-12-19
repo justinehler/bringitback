@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} lydspor",
     "opticalAudioTracks_other": "{{count}} lydspor",
     "opticalTracks_one": "{{count}} spor",
-    "opticalTracks_other": "{{count}} spor"
+    "opticalTracks_other": "{{count}} spor",
+    "autoNameCarved": "Navngiv udskårne filer automatisk",
+    "autoNameCarvedDesc": "Brug indlejrede EXIF-, ID3- og dokumentmetadata til automatisk at navngive udskårne filer."
   },
   "sidebar": {
     "files": "Filer",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Ingen ældre kontrolpunkter fundet",
     "selectedSummary": "{{count}} valgt",
     "overwrittenCount": "{{count}} overskrevet",
-    "clearSelection": "Ryd markering"
+    "clearSelection": "Ryd markering",
+    "groupSimilarPhotos": "Gruppér lignende fotos",
+    "groupSimilarPhotosDesc": "Fold visuelt næsten identiske fotos (miniaturer og gengemte kopier) sammen og behold kopien i højest kvalitet.",
+    "lookingForSimilarPhotos": "Leder efter visuelt lignende fotos…",
+    "similarPhotosGrouped": "Lignende fotos grupperet",
+    "similarPhotosSummary_one": "{{count}} lignende fotokopi",
+    "similarPhotosSummary_other": "{{count}} lignende fotokopier"
   },
   "checkpoints": {
     "latestMerged": "Seneste (sammenlagte kontrolpunkter)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} gendannelige",
     "sessionsAndTrees": "Sessioner og træer",
     "session": "Session",
-    "alternateTree": "Alternativt træ"
+    "alternateTree": "Alternativt træ",
+    "shadowCopy": "Skyggekopi",
+    "onlyChanges": "Kun ændringer",
+    "onlyChangesTooltip": "Vis kun filer, der er tilføjet, slettet eller ændret siden dette tidspunkt",
+    "diffSummary": "+{{added}} tilføjet · {{modified}} ændret · -{{deleted}} slettet"
   },
   "detail": {
     "fileDetailsAria": "Fildetaljer",
@@ -436,7 +448,23 @@
     "pause": "Pause",
     "mute": "Slå lyd fra",
     "unmute": "Slå lyd til",
-    "seek": "Spol"
+    "seek": "Spol",
+    "mapfileIntegrity": "Image-integritet",
+    "mapfileClean": "100 % ren",
+    "mapfileBadSectors_one": "{{count}} ulæselig sektor",
+    "mapfileBadSectors_other": "{{count}} ulæselige sektorer",
+    "retryBadSectors": "Prøv ulæselige sektorer igen",
+    "exportDomainMap": "Eksportér domænekort",
+    "exportDomainMapTitle": "Eksportér ddrescue-domænekort",
+    "domainMapSavedToast": "Domænekort gemt.",
+    "retriedRecoveredToast": "Gendannede {{size}} fra tidligere ulæselige sektorer.",
+    "retriedNoChangeToast": "Ingen yderligere sektorer kunne læses ved nyt forsøg.",
+    "repairWithReferencePhoto": "Reparér med referencefoto",
+    "pickReferencePhotoTitle": "Vælg et intakt foto fra samme kamera",
+    "saveRepairedPhotoTitle": "Gem repareret foto",
+    "photoRepairedToast": "Reparerede “{{name}}”",
+    "inspectNestedImage": "Inspicér inde i diskimage",
+    "nestedImageOpenedToast": "Åbnede indlejret diskimage “{{name}}”"
   },
   "inspector": {
     "fsRecord": "Filsystempost",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Stoppet. Det delvise billede er ufuldstændigt; slet det, eller start forfra.",
     "isoImageDesc": "ISO-afbildning (.iso), standardkopi med 2048-byte-sektorer, der kan læses af BringItBack og diskværktøjer.",
     "opticalProfileTitle": "Standarder for optisk diskredning anvendt",
-    "opticalProfileBody": "Bruger 2048-byte-sektorer, 1 MiB spring ved radiale ridser og 2 genforsøg gemt som en .iso-afbildning. Alvorlige ridser kan få drevet til at prøve igen i flere sekunder pr. sektor."
+    "opticalProfileBody": "Bruger 2048-byte-sektorer, 1 MiB spring ved radiale ridser og 2 genforsøg gemt som en .iso-afbildning. Alvorlige ridser kan få drevet til at prøve igen i flere sekunder pr. sektor.",
+    "minReadRate": "Spring langsom læsning over",
+    "minReadRateDesc": "Spring områder under denne læsehastighed over, så sunde dele reddes først.",
+    "off": "Fra",
+    "pauseOnLatencyCliff": "Autopause ved latenstop",
+    "pauseOnLatencyCliffDesc": "Sæt automatisk kopieringen på pause, hvis læsetiden stiger brat for at skåne et svagt drev.",
+    "latencyCliffTitle": "Læselatensen steg kraftigt — billedoprettelse sat på pause for at beskytte drevet",
+    "latencyCliffBody": "Normale læsninger tog {{baseline}} ms; seneste steg til {{recent}} ms ({{count}} langsomme læsninger i træk).",
+    "skippedSlowBytes": "Sprang {{size}} meget langsomme sektorer over (gemt i kortfilen til senere)."
   },
   "partitions": {
     "title": "Find tabte partitioner",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "En ZFS-lagerpool opbygget af en eller flere vdevs.",
     "zfsPoolNote": "Datasæt vises som diskenheder. Krypterede datasæt beder om adgangssætning eller rå nøgle før scanning.",
     "btrfsPoolNote": "Alle enheder er nødvendige, medmindre data er spejlet (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Nogle pool-medlemmer mangler; læsbare data på tilsluttede diske kan stadig scannes."
+    "poolDegradedNote": "Nogle pool-medlemmer mangler; læsbare data på tilsluttede diske kan stadig scannes.",
+    "autoDetectLayout": "Registrer layout automatisk",
+    "autoDetectLayoutTooltip": "Undersøg rå stripes for at estimere RAID-niveau, blokstørrelse, offset og diskrækkefølge",
+    "detectingLayout": "Registrerer…",
+    "detectedLayoutsHeading": "Registrerede RAID-layouts",
+    "dataOffsetLabel": "Offset {{offset}}",
+    "layoutDetectedToast": "Registreret layout: {{summary}}",
+    "noLayoutDetected": "Intet matchende RAID-layout blev registreret automatisk."
   },
   "rawSearch": {
     "title": "Råsøgning",
@@ -980,7 +1023,12 @@
     "savedClipToast": "Gemte {{name}} ({{size}})",
     "savedPartialClipToast": "Gemte {{name}} — nogle dele manglede",
     "cssEncrypted": "CSS-krypteret",
-    "cssEncryptedTooltip": "Kommerciel DVD-kopibeskyttelse (CSS) blev registreret. BringItBack omgår ikke kryptering."
+    "cssEncryptedTooltip": "Kommerciel DVD-kopibeskyttelse (CSS) blev registreret. BringItBack omgår ikke kryptering.",
+    "referenceVideo": "Referencevideo fra samme kamera",
+    "referenceVideoDesc": "Hjælper med at genskabe fragmenterede klip uden moov-indeks og bevare lydspor.",
+    "pickReferenceTitle": "Vælg en intakt video fra samme kamera",
+    "audioFrames_one": "{{count}} lydramme",
+    "audioFrames_other": "{{count}} lydrammer"
   },
   "actions": {
     "openedImageToast": "Åbnede {{name}} skrivebeskyttet",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Scanning monteret skrivebeskyttet.",
     "stoppedToast": "Montering stoppet.",
     "copyFailed": "Kunne ikke kopiere kommandoen. Markér og kopiér den i stedet.",
-    "error": "Kunne ikke montere scanningen"
+    "error": "Kunne ikke montere scanningen",
+    "introWindows": "Gennemse filerne i Stifinder via en lokal skrivebeskyttet WebDAV-montering. Intet kan skrives til den.",
+    "manualHintWindows": "Kør dette i Kommandoprompt eller PowerShell for at tilknytte et skrivebeskyttet drevbogstav."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR-drev (Shingled Magnetic Recording) — baggrundsoprydning kan slette fjernede sektorer.",
+    "unlockWdDrive": "Lås WD-drev op",
+    "unlockWdTitle": "Lås WD-bro op på “{{name}}”",
+    "unlockWdBody": "Dette Western Digital-kabinet krypterer sektorer gennem sin USB-bro. Indtast drevets adgangskode, eller lad feltet være tomt, hvis der ikke er sat nogen.",
+    "wdPasswordOptional": "Drevadgangskode (lad være tom, hvis ingen)",
+    "wdPasswordPlaceholder": "Valgfri adgangskode"
+  },
+  "chk": {
+    "bannerText": "Windows CHKDSK-fragmenter (FOUND.000 / .CHK) blev fundet på dette volumen.",
+    "identifyAndSplit": "Identificer og opdel .CHK-filer",
+    "analyzing": "Analyserer…",
+    "modalTitle": "Identificerede .CHK-filer",
+    "noResults": "Ingen genkendelige filheadere blev fundet i .CHK-fragmenterne.",
+    "resultsSummary_one": "Identificerede {{count}} gendannelig fil i .CHK-fragmenter.",
+    "resultsSummary_other": "Identificerede {{count}} gendannelige filer i .CHK-fragmenter."
+  },
+  "verify": {
+    "verdictLabel": "Verifikation",
+    "dimensions": "Dimensioner",
+    "intact": "Intakt",
+    "repairable": "Reparerbar",
+    "truncated": "Afkortet",
+    "corrupt": "Beskadiget",
+    "trimZeroed": "Nulstillet af TRIM",
+    "unverified": "Ikke verificeret"
   }
 }

@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} pista d'àudio",
     "opticalAudioTracks_other": "{{count}} pistes d'àudio",
     "opticalTracks_one": "{{count}} pista",
-    "opticalTracks_other": "{{count}} pistes"
+    "opticalTracks_other": "{{count}} pistes",
+    "autoNameCarved": "Anomena automàticament els fitxers extrets",
+    "autoNameCarvedDesc": "Utilitza les metadades EXIF, ID3 i de documents incrustades per anomenar automàticament els fitxers extrets."
   },
   "sidebar": {
     "files": "Fitxers",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "No s'han trobat punts de control anteriors",
     "selectedSummary": "{{count}} seleccionats",
     "overwrittenCount": "{{count}} sobreescrits",
-    "clearSelection": "Netejar selecció"
+    "clearSelection": "Netejar selecció",
+    "groupSimilarPhotos": "Agrupa fotos similars",
+    "groupSimilarPhotosDesc": "Agrupa fotos visualment gairebé idèntiques (miniatures i còpies desades de nou), conservant la de més qualitat.",
+    "lookingForSimilarPhotos": "S'estan cercant fotos visualment similars…",
+    "similarPhotosGrouped": "Fotos similars agrupades",
+    "similarPhotosSummary_one": "{{count}} còpia de foto similar",
+    "similarPhotosSummary_other": "{{count}} còpies de fotos similars"
   },
   "checkpoints": {
     "latestMerged": "Més recent (punts de control combinats)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} recuperables",
     "sessionsAndTrees": "Sessions i arbres",
     "session": "Sessió",
-    "alternateTree": "Arbre alternatiu"
+    "alternateTree": "Arbre alternatiu",
+    "shadowCopy": "Còpia instantània",
+    "onlyChanges": "Només canvis",
+    "onlyChangesTooltip": "Mostra només els fitxers afegits, suprimits o modificats des d'aquest punt en el temps",
+    "diffSummary": "+{{added}} afegits · {{modified}} modificats · -{{deleted}} suprimits"
   },
   "detail": {
     "fileDetailsAria": "Detalls del fitxer",
@@ -436,7 +448,23 @@
     "pause": "Pausar",
     "mute": "Silenciar",
     "unmute": "Activar so",
-    "seek": "Desplaçar"
+    "seek": "Desplaçar",
+    "mapfileIntegrity": "Integritat de la imatge",
+    "mapfileClean": "100 % neta",
+    "mapfileBadSectors_one": "{{count}} sector il·legible",
+    "mapfileBadSectors_other": "{{count}} sectors il·legibles",
+    "retryBadSectors": "Reintenta els sectors il·legibles",
+    "exportDomainMap": "Exporta el mapa de domini",
+    "exportDomainMapTitle": "Exporta el mapa de domini de ddrescue",
+    "domainMapSavedToast": "Mapa de domini desat.",
+    "retriedRecoveredToast": "S'han recuperat {{size}} de sectors abans il·legibles.",
+    "retriedNoChangeToast": "No s'han pogut llegir sectors addicionals en reintentar.",
+    "repairWithReferencePhoto": "Repara amb foto de referència",
+    "pickReferencePhotoTitle": "Tria una foto sana de la mateixa càmera",
+    "saveRepairedPhotoTitle": "Desa la foto reparada",
+    "photoRepairedToast": "S'ha reparat «{{name}}»",
+    "inspectNestedImage": "Inspecciona dins de la imatge de disc",
+    "nestedImageOpenedToast": "Imatge de disc imbricada oberta: «{{name}}»"
   },
   "inspector": {
     "fsRecord": "Registre del sistema de fitxers",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Aturat. La imatge parcial és incompleta; suprimiu-la o torneu a començar.",
     "isoImageDesc": "Imatge ISO (.iso), còpia estàndard de sectors de 2048 bytes llegible per BringItBack i eines de disc.",
     "opticalProfileTitle": "Valors predeterminats de rescat òptic aplicats",
-    "opticalProfileBody": "Utilitza sectors de 2048 bytes, salt d'1 MiB per a ratllades radials i 2 passades de reintent desades com a imatge .iso. Les ratllades greus poden fer que la unitat reintenti durant diversos segons per sector."
+    "opticalProfileBody": "Utilitza sectors de 2048 bytes, salt d'1 MiB per a ratllades radials i 2 passades de reintent desades com a imatge .iso. Les ratllades greus poden fer que la unitat reintenti durant diversos segons per sector.",
+    "minReadRate": "Omet lectures lentes",
+    "minReadRateDesc": "Omet les zones per sota d'aquesta velocitat per rescatar primer les regions sanes.",
+    "off": "Desactivat",
+    "pauseOnLatencyCliff": "Pausa automàtica en pic de latència",
+    "pauseOnLatencyCliffDesc": "Pausa automàticament la imatge si els temps de lectura pugen bruscament per protegir un disc feble.",
+    "latencyCliffTitle": "La latència de lectura ha pujat bruscament — imatge en pausa per protegir el disc",
+    "latencyCliffBody": "Les lectures base trigaven {{baseline}} ms; les recents han pujat a {{recent}} ms ({{count}} lectures lentes seguides).",
+    "skippedSlowBytes": "S'han omès {{size}} de sectors molt lents (desats al fitxer de mapa per revisar-los després)."
   },
   "partitions": {
     "title": "Cercar particions perdudes",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "Un pool d'emmagatzematge ZFS format per un o més vdevs.",
     "zfsPoolNote": "Els conjunts de dades apareixen com a volums. Els conjunts xifrats demanen la frase de pas o la clau en brut abans d'escanejar.",
     "btrfsPoolNote": "Calen tots els dispositius tret que les dades estiguin reflectides (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Falten alguns membres del pool; encara es poden escanejar les dades llegibles dels discs connectats."
+    "poolDegradedNote": "Falten alguns membres del pool; encara es poden escanejar les dades llegibles dels discs connectats.",
+    "autoDetectLayout": "Detecta la disposició automàticament",
+    "autoDetectLayoutTooltip": "Inspecciona les franges en brut per estimar el nivell RAID, la mida del bloc, el desplaçament i l'ordre dels discs",
+    "detectingLayout": "S'està detectant…",
+    "detectedLayoutsHeading": "Disposicions RAID detectades",
+    "dataOffsetLabel": "Desplaçament {{offset}}",
+    "layoutDetectedToast": "Disposició detectada: {{summary}}",
+    "noLayoutDetected": "No s'ha detectat automàticament cap disposició RAID coincident."
   },
   "rawSearch": {
     "title": "Cerca en brut",
@@ -980,7 +1023,12 @@
     "savedClipToast": "S'ha desat {{name}} ({{size}})",
     "savedPartialClipToast": "S'ha desat {{name}} — faltaven algunes parts",
     "cssEncrypted": "Xifrat CSS",
-    "cssEncryptedTooltip": "S'ha detectat protecció anticòpia comercial de DVD (CSS). BringItBack no eludeix el xifratge."
+    "cssEncryptedTooltip": "S'ha detectat protecció anticòpia comercial de DVD (CSS). BringItBack no eludeix el xifratge.",
+    "referenceVideo": "Vídeo de referència de la mateixa càmera",
+    "referenceVideoDesc": "Ajuda a reconstruir clips fragmentats sense índex moov i a preservar les pistes d'àudio.",
+    "pickReferenceTitle": "Tria un vídeo sa de la mateixa càmera",
+    "audioFrames_one": "{{count}} fotograma d'àudio",
+    "audioFrames_other": "{{count}} fotogrames d'àudio"
   },
   "actions": {
     "openedImageToast": "S'ha obert {{name}} en només lectura",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Escaneig muntat només de lectura.",
     "stoppedToast": "Muntatge aturat.",
     "copyFailed": "No s'ha pogut copiar l'ordre. Seleccioneu-la i copieu-la manualment.",
-    "error": "No s'ha pogut muntar l'escaneig"
+    "error": "No s'ha pogut muntar l'escaneig",
+    "introWindows": "Explora els fitxers d'aquesta anàlisi a l'Explorador de fitxers mitjançant un muntatge WebDAV local de només lectura. No s'hi pot escriure res.",
+    "manualHintWindows": "Executa això al Símbol del sistema o PowerShell per assignar una lletra d'unitat de només lectura."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Disc SMR (Shingled Magnetic Recording): la neteja en segon pla pot esborrar sectors eliminats.",
+    "unlockWdDrive": "Desbloqueja la unitat WD",
+    "unlockWdTitle": "Desbloqueja el pont WD a «{{name}}»",
+    "unlockWdBody": "Aquesta carcassa Western Digital xifra els sectors mitjançant el pont USB. Introdueix la contrasenya del disc o deixa-ho en blanc si no n'hi ha.",
+    "wdPasswordOptional": "Contrasenya del disc (en blanc si no n'hi ha)",
+    "wdPasswordPlaceholder": "Contrasenya opcional"
+  },
+  "chk": {
+    "bannerText": "S'han trobat fragments CHKDSK de Windows (FOUND.000 / .CHK) en aquest volum.",
+    "identifyAndSplit": "Identifica i divideix fitxers .CHK",
+    "analyzing": "S'està analitzant…",
+    "modalTitle": "Fitxers .CHK identificats",
+    "noResults": "No s'ha trobat cap capçalera de fitxer reconeixible dins dels fragments .CHK.",
+    "resultsSummary_one": "S'ha identificat {{count}} fitxer recuperable dins dels fragments .CHK.",
+    "resultsSummary_other": "S'han identificat {{count}} fitxers recuperables dins dels fragments .CHK."
+  },
+  "verify": {
+    "verdictLabel": "Verificació",
+    "dimensions": "Dimensions",
+    "intact": "Intacte",
+    "repairable": "Reparable",
+    "truncated": "Truncat",
+    "corrupt": "Corrupte",
+    "trimZeroed": "Esborrat per TRIM",
+    "unverified": "No verificat"
   }
 }

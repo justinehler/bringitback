@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Check, Copy, FolderOpen, HardDriveUpload, Info, Lock, X } from "lucide-react";
 import { bridge, type MountStatus } from "@/api/bridge";
 import { Button, Callout, IconButton, Modal, Spinner, Switch, Tag } from "@/components/ui";
+import { isWindows } from "@/lib/platform";
 import { useApp } from "@/state/store";
 
 const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -173,37 +174,41 @@ function MountModalInner({ sessionId }: { sessionId: string }) {
                 <pre dir="ltr" className="scroll-quiet max-h-32 overflow-auto rounded-[8px] border border-line bg-sunken/60 px-3 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-fg" data-selectable>
                   {active.manualCommand}
                 </pre>
-                <p className="text-[11.5px] text-subtle">{t("mount.manualHint")}</p>
+                <p className="text-[11.5px] text-subtle">{isWindows ? t("mount.manualHintWindows") : t("mount.manualHint")}</p>
               </section>
             )}
           </>
         ) : (
           <>
-            <p className="text-[12.5px] text-muted">{t("mount.intro")}</p>
-            <section className="flex flex-col gap-1.5">
-              <h3 className="text-[12.5px] font-semibold">
-                {t("mount.mountAt")} <span className="font-normal text-subtle">({t("common.optional")})</span>
-              </h3>
-              <div className="flex min-w-0 items-center gap-2">
-                <Button size="sm" icon={<FolderOpen size={13} />} onClick={() => void pick()}>
-                  {mountpoint ? t("mount.changeFolder") : t("mount.chooseFolder")}
-                </Button>
-                {mountpoint && (
-                  <>
-                    <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" dir="ltr" title={mountpoint}>
-                      {mountpoint}
-                    </span>
-                    <IconButton size="sm" label={t("mount.clearFolder")} onClick={() => setMountpoint(null)}>
-                      <X size={13} />
-                    </IconButton>
-                  </>
-                )}
-              </div>
-              <p className="text-[11.5px] leading-snug text-subtle">{mountpoint ? t("mount.folderHint") : t("mount.noFolderHint")}</p>
-            </section>
-            <div className="border-t border-line pt-3.5">
-              <Switch checked={allowOther} onChange={setAllowOther} label={t("mount.allowOther")} description={t("mount.allowOtherDesc")} />
-            </div>
+            <p className="text-[12.5px] text-muted">{isWindows ? t("mount.introWindows") : t("mount.intro")}</p>
+            {!isWindows && (
+              <>
+                <section className="flex flex-col gap-1.5">
+                  <h3 className="text-[12.5px] font-semibold">
+                    {t("mount.mountAt")} <span className="font-normal text-subtle">({t("common.optional")})</span>
+                  </h3>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Button size="sm" icon={<FolderOpen size={13} />} onClick={() => void pick()}>
+                      {mountpoint ? t("mount.changeFolder") : t("mount.chooseFolder")}
+                    </Button>
+                    {mountpoint && (
+                      <>
+                        <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" dir="ltr" title={mountpoint}>
+                          {mountpoint}
+                        </span>
+                        <IconButton size="sm" label={t("mount.clearFolder")} onClick={() => setMountpoint(null)}>
+                          <X size={13} />
+                        </IconButton>
+                      </>
+                    )}
+                  </div>
+                  <p className="text-[11.5px] leading-snug text-subtle">{mountpoint ? t("mount.folderHint") : t("mount.noFolderHint")}</p>
+                </section>
+                <div className="border-t border-line pt-3.5">
+                  <Switch checked={allowOther} onChange={setAllowOther} label={t("mount.allowOther")} description={t("mount.allowOtherDesc")} />
+                </div>
+              </>
+            )}
           </>
         )}
       </div>

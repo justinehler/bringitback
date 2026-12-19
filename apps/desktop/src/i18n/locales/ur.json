@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} آڈیو ٹریک",
     "opticalAudioTracks_other": "{{count}} آڈیو ٹریکس",
     "opticalTracks_one": "{{count}} ٹریک",
-    "opticalTracks_other": "{{count}} ٹریکس"
+    "opticalTracks_other": "{{count}} ٹریکس",
+    "autoNameCarved": "نکالی گئی فائلوں کو خودکار نام دیں",
+    "autoNameCarvedDesc": "گہری اسکین فائلوں کو خودکار نام دینے کے لیے EXIF، ID3 اور دستاویز کا میٹا ڈیٹا استعمال کریں۔"
   },
   "sidebar": {
     "files": "فائلیں",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "کوئی پرانا چیک پوائنٹ نہیں ملا",
     "selectedSummary": "{{count}} منتخب",
     "overwrittenCount": "{{count}} اوور رائٹ شدہ",
-    "clearSelection": "انتخاب صاف کریں"
+    "clearSelection": "انتخاب صاف کریں",
+    "groupSimilarPhotos": "ملتی جلتی تصاویر گروپ کریں",
+    "groupSimilarPhotosDesc": "بصری طور پر تقریباً ایک جیسی تصاویر (تھمب نیلز اور دوبارہ محفوظ شدہ کاپیاں) سمیٹتا ہے اور بہترین کاپی رکھتا ہے۔",
+    "lookingForSimilarPhotos": "ملتی جلتی تصاویر تلاش کی جا رہی ہیں…",
+    "similarPhotosGrouped": "ملتی جلتی تصاویر گروپ ہو گئیں",
+    "similarPhotosSummary_one": "{{count}} ملتی جلتی تصویر کی کاپی",
+    "similarPhotosSummary_other": "{{count}} ملتی جلتی تصاویر کی کاپیاں"
   },
   "checkpoints": {
     "latestMerged": "تازہ ترین (ضم شدہ چیک پوائنٹس)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} قابلِ بحالی",
     "sessionsAndTrees": "سیشنز اور ٹریز",
     "session": "سیشن",
-    "alternateTree": "متبادل ٹری"
+    "alternateTree": "متبادل ٹری",
+    "shadowCopy": "شیڈو کاپی",
+    "onlyChanges": "صرف تبدیلیاں",
+    "onlyChangesTooltip": "صرف وہ فائلیں دکھائیں جو اس وقت کے بعد شامل، حذف یا تبدیل ہوئیں",
+    "diffSummary": "+{{added}} شامل · {{modified}} تبدیل · -{{deleted}} حذف"
   },
   "detail": {
     "fileDetailsAria": "فائل کی تفصیلات",
@@ -436,7 +448,23 @@
     "pause": "روکیں",
     "mute": "خاموش کریں",
     "unmute": "آواز چالو کریں",
-    "seek": "آگے پیچھے کریں"
+    "seek": "آگے پیچھے کریں",
+    "mapfileIntegrity": "امیج کی سالمیت",
+    "mapfileClean": "100% درست",
+    "mapfileBadSectors_one": "{{count}} ناقابلِ خواندگی سیکٹر",
+    "mapfileBadSectors_other": "{{count}} ناقابلِ خواندگی سیکٹرز",
+    "retryBadSectors": "ناقابلِ خواندگی سیکٹرز دوبارہ آزمائیں",
+    "exportDomainMap": "ڈومین میپ برآمد کریں",
+    "exportDomainMapTitle": "ddrescue ڈومین میپ برآمد کریں",
+    "domainMapSavedToast": "ڈومین میپ محفوظ ہو گیا۔",
+    "retriedRecoveredToast": "پہلے ناقابلِ خواندگی سیکٹرز سے {{size}} بحال ہوا۔",
+    "retriedNoChangeToast": "دوبارہ کوشش میں مزید سیکٹرز نہیں پڑھے جا سکے۔",
+    "repairWithReferencePhoto": "حوالہ تصویر سے مرمت کریں",
+    "pickReferencePhotoTitle": "اسی کیمرے کی ایک درست تصویر منتخب کریں",
+    "saveRepairedPhotoTitle": "مرمت شدہ تصویر محفوظ کریں",
+    "photoRepairedToast": "“{{name}}” مرمت ہو گئی",
+    "inspectNestedImage": "ڈسک امیج کے اندر دیکھیں",
+    "nestedImageOpenedToast": "اندرونی ڈسک امیج “{{name}}” کھل گئی"
   },
   "inspector": {
     "fsRecord": "فائل سسٹم ریکارڈ",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "رک گیا۔ جزوی امیج نامکمل ہے؛ اسے حذف کریں یا دوبارہ شروع کریں۔",
     "isoImageDesc": "ISO امیج (.iso)، معیاری 2048 بائٹ سیکٹر کاپی جو BringItBack اور ڈسک ٹولز میں پڑھی جا سکتی ہے۔",
     "opticalProfileTitle": "آپٹیکل ڈسک ریسکیو کی طے شدہ ترتیبات لاگو ہو گئیں",
-    "opticalProfileBody": "2048 بائٹ سیکٹرز، ریڈیل خراشوں کے لیے 1 MiB اسکیپ اور .iso امیج کے طور پر محفوظ کردہ 2 ری ٹرائی پاسز استعمال کرتا ہے۔ گہری خراشوں پر ڈرائیو فی سیکٹر کئی سیکنڈ تک دوبارہ کوشش کر سکتی ہے۔"
+    "opticalProfileBody": "2048 بائٹ سیکٹرز، ریڈیل خراشوں کے لیے 1 MiB اسکیپ اور .iso امیج کے طور پر محفوظ کردہ 2 ری ٹرائی پاسز استعمال کرتا ہے۔ گہری خراشوں پر ڈرائیو فی سیکٹر کئی سیکنڈ تک دوبارہ کوشش کر سکتی ہے۔",
+    "minReadRate": "سست ریڈ چھوڑیں",
+    "minReadRateDesc": "اس رفتار سے سست حصوں کو چھوڑ دیتا ہے تاکہ پہلے صحت مند حصے محفوظ ہوں۔",
+    "off": "بند",
+    "pauseOnLatencyCliff": "تاخیر میں اچھال پر خودکار وقفہ",
+    "pauseOnLatencyCliffDesc": "اگر پڑھنے کا وقت اچانک بڑھ جائے تو ڈرائیو کی حفاظت کے لیے امیجنگ خودکار رک جاتی ہے۔",
+    "latencyCliffTitle": "ڈرائیو کی ریڈ تاخیر اچانک بڑھ گئی — ڈرائیو کی حفاظت کے لیے امیجنگ روک دی گئی",
+    "latencyCliffBody": "عام ریڈ {{baseline}} ملی سیکنڈ تھے؛ حالیہ ریڈ {{recent}} ملی سیکنڈ تک پہنچ گئے (مسلسل {{count}} سست ریڈ)۔",
+    "skippedSlowBytes": "انتہائی سست سیکٹرز کا {{size}} چھوڑا گیا (بعد میں دوبارہ کوشش کے لیے میپ فائل میں محفوظ)۔"
   },
   "partitions": {
     "title": "گمشدہ پارٹیشنز تلاش کریں",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "ایک یا زیادہ vdevs سے بنایا گیا ZFS اسٹوریج پول۔",
     "zfsPoolNote": "ڈیٹاسیٹس والیومز کے طور پر ظاہر ہوتے ہیں۔ انکرپٹڈ ڈیٹاسیٹس اسکین سے پہلے اپنا پاس فریز یا را کی مانگتے ہیں۔",
     "btrfsPoolNote": "جب تک ڈیٹا مرر نہ ہو (RAID1، RAID1C3، RAID10)، ہر آلہ درکار ہے۔",
-    "poolDegradedNote": "پول کے کچھ ارکان غائب ہیں؛ منسلک ڈسکس پر موجود قابلِ مطالعہ ڈیٹا اب بھی اسکین کیا جا سکتا ہے۔"
+    "poolDegradedNote": "پول کے کچھ ارکان غائب ہیں؛ منسلک ڈسکس پر موجود قابلِ مطالعہ ڈیٹا اب بھی اسکین کیا جا سکتا ہے۔",
+    "autoDetectLayout": "لے آؤٹ خودکار معلوم کریں",
+    "autoDetectLayoutTooltip": "RAID لیول، بلاک سائز، آفسیٹ اور ڈسک ترتیب کا اندازہ لگانے کے لیے خام پٹیاں جانچتا ہے",
+    "detectingLayout": "تلاش جاری ہے…",
+    "detectedLayoutsHeading": "ملے ہوئے RAID لے آؤٹس",
+    "dataOffsetLabel": "آفسیٹ {{offset}}",
+    "layoutDetectedToast": "لے آؤٹ ملا: {{summary}}",
+    "noLayoutDetected": "کوئی مطابقت رکھنے والا RAID لے آؤٹ خودکار طور پر نہیں ملا۔"
   },
   "rawSearch": {
     "title": "را تلاش",
@@ -980,7 +1023,12 @@
     "savedClipToast": "{{name}} محفوظ ہو گئی ({{size}})",
     "savedPartialClipToast": "{{name}} محفوظ ہو گئی — کچھ حصے غائب تھے",
     "cssEncrypted": "CSS انکرپٹڈ",
-    "cssEncryptedTooltip": "کمرشل DVD کاپی پروٹیکشن (CSS) کا پتہ چلا ہے۔ BringItBack انکرپشن کو بائی پاس نہیں کرتا۔"
+    "cssEncryptedTooltip": "کمرشل DVD کاپی پروٹیکشن (CSS) کا پتہ چلا ہے۔ BringItBack انکرپشن کو بائی پاس نہیں کرتا۔",
+    "referenceVideo": "اسی کیمرے کی حوالہ ویڈیو",
+    "referenceVideoDesc": "moov انڈیکس کے بغیر بکھری ہوئی ویڈیوز دوبارہ بنانے اور آڈیو محفوظ رکھنے میں مدد کرتی ہے۔",
+    "pickReferenceTitle": "اسی کیمرے کی ایک درست ویڈیو منتخب کریں",
+    "audioFrames_one": "{{count}} آڈیو فریم",
+    "audioFrames_other": "{{count}} آڈیو فریمز"
   },
   "actions": {
     "openedImageToast": "{{name}} صرف پڑھنے کے لیے کھولی گئی",
@@ -1113,6 +1161,36 @@
     "mountedToast": "اسکین صرف پڑھنے کے لیے ماؤنٹ ہو گیا۔",
     "stoppedToast": "ماؤنٹ روک دیا گیا۔",
     "copyFailed": "کمانڈ کاپی نہیں ہو سکی۔ اس کے بجائے اسے منتخب کر کے کاپی کریں۔",
-    "error": "اسکین ماؤنٹ نہیں ہو سکا"
+    "error": "اسکین ماؤنٹ نہیں ہو سکا",
+    "introWindows": "مقامی صرف پڑھنے کے لیے WebDAV ماؤنٹ کے ذریعے File Explorer میں اس اسکین کی فائلیں دیکھیں۔ اس پر کچھ نہیں لکھا جا سکتا۔",
+    "manualHintWindows": "صرف پڑھنے والا ڈرائیو لیٹر جوڑنے کے لیے اسے Command Prompt یا PowerShell میں چلائیں۔"
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR ڈرائیو — پس منظر صفائی حذف شدہ سیکٹرز کو مٹا سکتی ہے۔",
+    "unlockWdDrive": "WD ڈرائیو ان لاک کریں",
+    "unlockWdTitle": "“{{name}}” پر WD برج ان لاک کریں",
+    "unlockWdBody": "یہ Western Digital انکلوژر اپنے USB برج کے ذریعے سیکٹرز کو انکرپٹ کرتا ہے۔ ڈرائیو کا پاس ورڈ درج کریں یا اگر پاس ورڈ نہیں تو خالی چھوڑ دیں۔",
+    "wdPasswordOptional": "ڈرائیو پاس ورڈ (نہ ہو تو خالی چھوڑیں)",
+    "wdPasswordPlaceholder": "اختیاری پاس ورڈ"
+  },
+  "chk": {
+    "bannerText": "اس والیوم پر Windows CHKDSK کے ٹکڑے (FOUND.000 / .CHK) ملے ہیں۔",
+    "identifyAndSplit": ".CHK فائلیں شناخت اور الگ کریں",
+    "analyzing": "تجزیہ جاری ہے…",
+    "modalTitle": "شناخت شدہ .CHK فائلیں",
+    "noResults": ".CHK ٹکڑوں میں کوئی قابل شناخت فائل ہیڈر نہیں ملا۔",
+    "resultsSummary_one": ".CHK ٹکڑوں میں {{count}} قابل بحالی فائل شناخت ہوئی۔",
+    "resultsSummary_other": ".CHK ٹکڑوں میں {{count}} قابل بحالی فائلیں شناخت ہوئیں۔"
+  },
+  "verify": {
+    "verdictLabel": "تصدیق",
+    "dimensions": "ابعاد",
+    "intact": "درست",
+    "repairable": "قابلِ مرمت",
+    "truncated": "ادھورا",
+    "corrupt": "خراب",
+    "trimZeroed": "TRIM سے مٹایا گیا",
+    "unverified": "غیر تصدیق شدہ"
   }
 }

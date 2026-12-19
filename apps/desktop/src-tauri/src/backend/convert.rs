@@ -225,6 +225,8 @@ pub fn encryption_scheme(kind: EncryptionKind) -> &'static str {
         EncryptionKind::Veracrypt => "VeraCrypt",
         EncryptionKind::Zfs => "ZFS Native",
         EncryptionKind::Bcachefs => "bcachefs",
+        EncryptionKind::CoreStorage => "Core Storage",
+        EncryptionKind::WdBridge => "WD Bridge",
     }
 }
 
@@ -321,6 +323,9 @@ pub fn container_scheme(k: bib_crypto::ContainerKind) -> &'static str {
         bib_crypto::ContainerKind::Luks1 => "LUKS1",
         bib_crypto::ContainerKind::Luks2 => "LUKS2",
         bib_crypto::ContainerKind::BitLocker => "BitLocker",
+        bib_crypto::ContainerKind::WdBridge => "WD Bridge",
+        bib_crypto::ContainerKind::EncryptedDmg => "Encrypted DMG",
+        bib_crypto::ContainerKind::EncryptedQcow2 => "Encrypted QCOW2",
         _ => "VeraCrypt",
     }
 }
@@ -332,11 +337,15 @@ pub fn container_encryption(
 ) -> EncryptionInfo {
     use bib_crypto::ContainerKind as C;
     let (kind, accepts) = match info.kind {
-        C::Luks1 | C::Luks2 => (EncryptionKind::Luks, vec![UnlockMethod::Password]),
+        C::Luks1 | C::Luks2 | C::EncryptedQcow2 => {
+            (EncryptionKind::Luks, vec![UnlockMethod::Password])
+        }
         C::BitLocker => (
             EncryptionKind::Bitlocker,
             vec![UnlockMethod::Password, UnlockMethod::RecoveryKey],
         ),
+        C::WdBridge => (EncryptionKind::WdBridge, vec![UnlockMethod::Password]),
+        C::EncryptedDmg => (EncryptionKind::Filevault, vec![UnlockMethod::Password]),
         _ => (EncryptionKind::Veracrypt, vec![UnlockMethod::Password]),
     };
     let veracrypt = kind == EncryptionKind::Veracrypt;
@@ -473,7 +482,10 @@ pub fn smart_info(h: &SmartHealth) -> Option<SmartInfo> {
         IoSmartStatus::Failing => WireSmartStatus::Failing,
         IoSmartStatus::Unknown => WireSmartStatus::Unknown,
     };
-    if status == WireSmartStatus::Unknown && h.temperature_c.is_none() && h.power_on_hours.is_none()
+    if status == WireSmartStatus::Unknown
+        && h.temperature_c.is_none()
+        && h.power_on_hours.is_none()
+        && !h.is_smr
     {
         return None;
     }
@@ -483,6 +495,8 @@ pub fn smart_info(h: &SmartHealth) -> Option<SmartInfo> {
         temperature_c: h.temperature_c,
         power_on_hours: h.power_on_hours,
         summary: h.summary.clone(),
+        is_smr: h.is_smr.then_some(true),
+        smr_reason: h.smr_reason.clone(),
     })
 }
 
@@ -506,6 +520,15 @@ pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> Dev
     }
     if is_system {
         advisories.push(system_advisory());
+    }
+    let smr_reason = d.detect_smr(effective_smart);
+    let is_smr = smr_reason.is_some().then_some(true);
+    let mut wire_smart = effective_smart.and_then(smart_info);
+    if let (Some(ref mut si), Some(ref reason)) = (&mut wire_smart, &smr_reason) {
+        if si.is_smr.is_none() {
+            si.is_smr = Some(true);
+            si.smr_reason = Some(reason.clone());
+        }
     }
     DeviceInfo {
         id: d.id.clone(),
@@ -532,12 +555,14 @@ pub fn physical_device(d: &DeviceDescriptor, smart: Option<&SmartHealth>) -> Dev
             supported: d.is_ssd && !d.is_optical,
             enabled: d.trim_likely && !d.is_optical,
         },
-        smart: effective_smart.and_then(smart_info),
+        smart: wire_smart,
         partitions,
         advisories,
         image_path: None,
         virtual_info: None,
         optical_summary: None,
+        is_smr,
+        smr_reason,
     }
 }
 
@@ -766,10 +791,18 @@ pub fn checkpoint_kind(k: HistoryKind) -> CheckpointKind {
 /// volume timestamps) serialize an empty timestamp (`""`) instead of fabricating a scan
 /// start time.
 pub fn checkpoint_info(h: &EngineHistory, recoverable_count: u64) -> CheckpointInfo {
+    let kind = if h.kind == HistoryKind::Snapshot
+        && (h.id.to_ascii_lowercase().starts_with("vss")
+            || h.label.to_ascii_lowercase().contains("shadow"))
+    {
+        CheckpointKind::Vss
+    } else {
+        checkpoint_kind(h.kind)
+    };
     CheckpointInfo {
         xid: h.sequence,
         timestamp: h.timestamp.map(iso_ms).unwrap_or_default(),
-        kind: checkpoint_kind(h.kind),
+        kind,
         name: (!h.label.trim().is_empty()).then(|| h.label.clone()),
         file_count: h.entry_count.unwrap_or(0),
         recoverable_count,
@@ -869,6 +902,8 @@ pub fn image_device(
                 optical_format_label(std::path::Path::new(&info.path)),
             )
         }),
+        is_smr: None,
+        smr_reason: None,
     }
 }
 
@@ -1311,6 +1346,7 @@ pub fn fs_entry(
         preview: preview_kind(e.kind, e.extension.as_deref()),
         meta: fs_meta(e, d, vol, parent_inode),
         duration_sec: u64_of(&d.fs_meta, "duration_ms").map(|ms| ms as f64 / 1000.0),
+        verify: None,
     }
 }
 

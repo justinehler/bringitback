@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}}টি অডিও ট্র্যাক",
     "opticalAudioTracks_other": "{{count}}টি অডিও ট্র্যাক",
     "opticalTracks_one": "{{count}}টি ট্র্যাক",
-    "opticalTracks_other": "{{count}}টি ট্র্যাক"
+    "opticalTracks_other": "{{count}}টি ট্র্যাক",
+    "autoNameCarved": "কার্ভ করা ফাইলের স্বয়ংক্রিয় নামকরণ",
+    "autoNameCarvedDesc": "র-স্ক্যান ফাইলের স্বয়ংক্রিয় নাম দিতে এমবেডেড EXIF, ID3 এবং ডকুমেন্ট মেটাডেটা ব্যবহার করুন।"
   },
   "sidebar": {
     "files": "ফাইল",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "কোনো পুরনো চেকপয়েন্ট পাওয়া যায়নি",
     "selectedSummary": "{{count}}টি নির্বাচিত",
     "overwrittenCount": "{{count}}টি ওভাররাইট করা",
-    "clearSelection": "নির্বাচন মুছুন"
+    "clearSelection": "নির্বাচন মুছুন",
+    "groupSimilarPhotos": "একই রকম ছবি গ্রুপ করুন",
+    "groupSimilarPhotosDesc": "প্রায় একই দেখতে ছবি (থাম্বনেইল ও পুনরায় সংরক্ষিত কপি) ভাঁজ করে সর্বোচ্চ মানের কপিটি রাখে।",
+    "lookingForSimilarPhotos": "একই রকম ছবি খোঁজা হচ্ছে…",
+    "similarPhotosGrouped": "একই রকম ছবি গ্রুপ করা হয়েছে",
+    "similarPhotosSummary_one": "{{count}}টি একই রকম ছবির কপি",
+    "similarPhotosSummary_other": "{{count}}টি একই রকম ছবির কপি"
   },
   "checkpoints": {
     "latestMerged": "সর্বশেষ (একত্রিত চেকপয়েন্ট)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}}টি রিকভারযোগ্য",
     "sessionsAndTrees": "সেশন ও ট্রি",
     "session": "সেশন",
-    "alternateTree": "বিকল্প ট্রি"
+    "alternateTree": "বিকল্প ট্রি",
+    "shadowCopy": "শ্যাডো কপি",
+    "onlyChanges": "শুধু পরিবর্তন",
+    "onlyChangesTooltip": "এই সময়ের পরে যোগ, মুছে ফেলা বা পরিবর্তিত ফাইলগুলোই শুধু দেখান",
+    "diffSummary": "+{{added}} যোগ · {{modified}} পরিবর্তিত · -{{deleted}} মুছে ফেলা"
   },
   "detail": {
     "fileDetailsAria": "ফাইলের বিবরণ",
@@ -436,7 +448,23 @@
     "pause": "বিরতি",
     "mute": "নিঃশব্দ",
     "unmute": "সশব্দ",
-    "seek": "টেনে নিন"
+    "seek": "টেনে নিন",
+    "mapfileIntegrity": "ইমেজ অখণ্ডতা",
+    "mapfileClean": "১০০% নিখুঁত",
+    "mapfileBadSectors_one": "{{count}}টি অপাঠ্য সেক্টর",
+    "mapfileBadSectors_other": "{{count}}টি অপাঠ্য সেক্টর",
+    "retryBadSectors": "অপাঠ্য সেক্টর পুনরায় চেষ্টা করুন",
+    "exportDomainMap": "ডোমেইন ম্যাপ রপ্তানি করুন",
+    "exportDomainMapTitle": "ddrescue ডোমেইন ম্যাপ রপ্তানি করুন",
+    "domainMapSavedToast": "ডোমেইন ম্যাপ সংরক্ষিত হয়েছে।",
+    "retriedRecoveredToast": "আগে অপাঠ্য সেক্টর থেকে {{size}} উদ্ধার হয়েছে।",
+    "retriedNoChangeToast": "পুনরায় চেষ্টায় অতিরিক্ত কোনো সেক্টর পড়া যায়নি।",
+    "repairWithReferencePhoto": "রেফারেন্স ছবি দিয়ে মেরামত করুন",
+    "pickReferencePhotoTitle": "একই ক্যামেরার একটি ভালো ছবি বেছে নিন",
+    "saveRepairedPhotoTitle": "মেরামত করা ছবি সংরক্ষণ করুন",
+    "photoRepairedToast": "“{{name}}” মেরামত হয়েছে",
+    "inspectNestedImage": "ডিস্ক ইমেজের ভেতর দেখুন",
+    "nestedImageOpenedToast": "ভেতরের ডিস্ক ইমেজ “{{name}}” খোলা হয়েছে"
   },
   "inspector": {
     "fsRecord": "ফাইল-সিস্টেম রেকর্ড",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "থামানো হয়েছে। আংশিক ইমেজটি অসম্পূর্ণ; এটি মুছে ফেলুন বা আবার শুরু করুন।",
     "isoImageDesc": "ISO ইমেজ (.iso), স্ট্যান্ডার্ড 2048-বাইট সেক্টর কপি যা BringItBack এবং ডিস্ক টুল দিয়ে পড়া যায়।",
     "opticalProfileTitle": "অপটিক্যাল ডিস্ক উদ্ধারের ডিফল্ট প্রয়োগ করা হয়েছে",
-    "opticalProfileBody": "2048-বাইট সেক্টর, রেডিয়াল আঁচড়ের জন্য 1 MiB স্কিপ-অ্যাহেড এবং .iso ইমেজ হিসেবে সংরক্ষিত 2টি পুনঃচেষ্টা পাস ব্যবহার করে। গভীর আঁচড় থাকলে ড্রাইভ প্রতি সেক্টরে কয়েক সেকেন্ড পুনঃচেষ্টা করতে পারে।"
+    "opticalProfileBody": "2048-বাইট সেক্টর, রেডিয়াল আঁচড়ের জন্য 1 MiB স্কিপ-অ্যাহেড এবং .iso ইমেজ হিসেবে সংরক্ষিত 2টি পুনঃচেষ্টা পাস ব্যবহার করে। গভীর আঁচড় থাকলে ড্রাইভ প্রতি সেক্টরে কয়েক সেকেন্ড পুনঃচেষ্টা করতে পারে।",
+    "minReadRate": "ধীর রিড এড়িয়ে যান",
+    "minReadRateDesc": "সুস্থ অংশগুলো আগে বাঁচাতে এই গতির নিচের এলাকা এড়িয়ে যায়।",
+    "off": "বন্ধ",
+    "pauseOnLatencyCliff": "বিলম্ব বাড়লে স্বয়ংক্রিয় বিরতি",
+    "pauseOnLatencyCliffDesc": "পড়ার সময় হঠাৎ বেড়ে গেলে ড্রাইভ বাঁচাতে ইমেজিং স্বয়ংক্রিয়ভাবে থামায়।",
+    "latencyCliffTitle": "ড্রাইভের রিড বিলম্ব হঠাৎ বেড়ে গেছে — ড্রাইভ বাঁচাতে ইমেজিং থামানো হয়েছে",
+    "latencyCliffBody": "স্বাভাবিক রিডে {{baseline}} ms লেগেছে; সাম্প্রতিক রিড {{recent}} ms-এ উঠেছে (টানা {{count}}টি ধীর রিড)।",
+    "skippedSlowBytes": "খুব ধীর সেক্টরের {{size}} এড়িয়ে যাওয়া হয়েছে (পরে চেষ্টার জন্য ম্যাপ ফাইলে সংরক্ষিত)।"
   },
   "partitions": {
     "title": "হারানো পার্টিশন খুঁজুন",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "এক বা একাধিক vdevs নিয়ে গঠিত একটি ZFS স্টোরেজ পুল।",
     "zfsPoolNote": "ডেটাসেটগুলো ভলিউম হিসেবে দেখায়। এনক্রিপ্ট করা ডেটাসেট স্ক্যানের আগে পাসফ্রেজ বা র' কী চায়।",
     "btrfsPoolNote": "ডেটা মিরর করা না থাকলে (RAID1, RAID1C3, RAID10) প্রতিটি ডিভাইস প্রয়োজন।",
-    "poolDegradedNote": "পুলের কিছু সদস্য অনুপস্থিত; সংযুক্ত ডিস্কগুলোর পাঠযোগ্য ডেটা এখনো স্ক্যান করা যাবে।"
+    "poolDegradedNote": "পুলের কিছু সদস্য অনুপস্থিত; সংযুক্ত ডিস্কগুলোর পাঠযোগ্য ডেটা এখনো স্ক্যান করা যাবে।",
+    "autoDetectLayout": "লেআউট স্বয়ংক্রিয় শনাক্ত করুন",
+    "autoDetectLayoutTooltip": "RAID লেভেল, চাঙ্ক সাইজ, অফসেট এবং ডিস্কের ক্রম অনুমান করতে র-স্ট্রাইপ পরীক্ষা করে",
+    "detectingLayout": "শনাক্ত করা হচ্ছে…",
+    "detectedLayoutsHeading": "শনাক্ত করা RAID লেআউট",
+    "dataOffsetLabel": "অফসেট {{offset}}",
+    "layoutDetectedToast": "লেআউট শনাক্ত হয়েছে: {{summary}}",
+    "noLayoutDetected": "স্বয়ংক্রিয়ভাবে কোনো মিল থাকা RAID লেআউট পাওয়া যায়নি।"
   },
   "rawSearch": {
     "title": "র অনুসন্ধান",
@@ -980,7 +1023,12 @@
     "savedClipToast": "{{name}} সংরক্ষিত হয়েছে ({{size}})",
     "savedPartialClipToast": "{{name}} সংরক্ষিত হয়েছে — কিছু অংশ অনুপস্থিত ছিল",
     "cssEncrypted": "CSS এনক্রিপ্ট করা",
-    "cssEncryptedTooltip": "বাণিজ্যিক DVD কপি সুরক্ষা (CSS) শনাক্ত হয়েছে। BringItBack এনক্রিপশন বাইপাস করে না।"
+    "cssEncryptedTooltip": "বাণিজ্যিক DVD কপি সুরক্ষা (CSS) শনাক্ত হয়েছে। BringItBack এনক্রিপশন বাইপাস করে না।",
+    "referenceVideo": "একই ক্যামেরার রেফারেন্স ভিডিও",
+    "referenceVideoDesc": "moov ইনডেক্সহীন খণ্ডিত ক্লিপ পুনর্গঠন ও অডিও ট্র্যাক রাখতে সাহায্য করে।",
+    "pickReferenceTitle": "একই ক্যামেরার একটি ভালো ভিডিও বেছে নিন",
+    "audioFrames_one": "{{count}}টি অডিও ফ্রেম",
+    "audioFrames_other": "{{count}}টি অডিও ফ্রেম"
   },
   "actions": {
     "openedImageToast": "{{name}} শুধুমাত্র পাঠযোগ্য হিসেবে খোলা হয়েছে",
@@ -1113,6 +1161,36 @@
     "mountedToast": "স্ক্যানটি শুধুমাত্র পাঠযোগ্য হিসেবে মাউন্ট হয়েছে।",
     "stoppedToast": "মাউন্ট বন্ধ করা হয়েছে।",
     "copyFailed": "কমান্ডটি কপি করা যায়নি। এর বদলে এটি নির্বাচন করে কপি করুন।",
-    "error": "স্ক্যানটি মাউন্ট করা যায়নি"
+    "error": "স্ক্যানটি মাউন্ট করা যায়নি",
+    "introWindows": "স্থানীয় রিড-অনলি WebDAV মাউন্টের মাধ্যমে File Explorer-এ এই স্ক্যানের ফাইলগুলো দেখুন। এতে কিছু লেখা যাবে না।",
+    "manualHintWindows": "রিড-অনলি ড্রাইভ লেটার যুক্ত করতে Command Prompt বা PowerShell-এ এটি চালান।"
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR ড্রাইভ — ব্যাকগ্রাউন্ড ক্লিনআপ মুছে ফেলা সেক্টর মুছে ফেলতে পারে।",
+    "unlockWdDrive": "WD ড্রাইভ আনলক করুন",
+    "unlockWdTitle": "“{{name}}”-এ WD ব্রিজ আনলক করুন",
+    "unlockWdBody": "এই Western Digital এনক্লোজারটি USB ব্রিজের মাধ্যমে সেক্টর এনক্রিপ্ট করে। ড্রাইভের পাসওয়ার্ড দিন বা পাসওয়ার্ড না থাকলে ফাঁকা রাখুন।",
+    "wdPasswordOptional": "ড্রাইভ পাসওয়ার্ড (না থাকলে ফাঁকা রাখুন)",
+    "wdPasswordPlaceholder": "ঐচ্ছিক পাসওয়ার্ড"
+  },
+  "chk": {
+    "bannerText": "এই ভলিউমে Windows CHKDSK অংশ (FOUND.000 / .CHK) পাওয়া গেছে।",
+    "identifyAndSplit": ".CHK ফাইল শনাক্ত ও বিভক্ত করুন",
+    "analyzing": "বিশ্লেষণ করা হচ্ছে…",
+    "modalTitle": "শনাক্ত করা .CHK ফাইল",
+    "noResults": ".CHK অংশগুলোর ভেতর কোনো চেনা ফাইল হেডার পাওয়া যায়নি।",
+    "resultsSummary_one": ".CHK অংশে {{count}}টি পুনরুদ্ধারযোগ্য ফাইল শনাক্ত হয়েছে।",
+    "resultsSummary_other": ".CHK অংশে {{count}}টি পুনরুদ্ধারযোগ্য ফাইল শনাক্ত হয়েছে।"
+  },
+  "verify": {
+    "verdictLabel": "যাচাইকরণ",
+    "dimensions": "মাত্রা",
+    "intact": "অক্ষত",
+    "repairable": "মেরামতযোগ্য",
+    "truncated": "অসম্পূর্ণ",
+    "corrupt": "ক্ষতিগ্রস্ত",
+    "trimZeroed": "TRIM দ্বারা শূন্য",
+    "unverified": "অযাচাইকৃত"
   }
 }

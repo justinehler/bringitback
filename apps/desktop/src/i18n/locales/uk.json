@@ -247,7 +247,9 @@
     "opticalTracks_one": "{{count}} доріжка",
     "opticalTracks_few": "{{count}} доріжки",
     "opticalTracks_many": "{{count}} доріжок",
-    "opticalTracks_other": "{{count}} доріжки"
+    "opticalTracks_other": "{{count}} доріжки",
+    "autoNameCarved": "Автоіменування знайдених за сигнатурами файлів",
+    "autoNameCarvedDesc": "Використовувати вбудовані метадані EXIF, ID3 та документів для автоматичного іменування файлів."
   },
   "sidebar": {
     "files": "Файли",
@@ -389,7 +391,15 @@
     "emptyNoCheckpoints": "Старіших контрольних точок не знайдено",
     "selectedSummary": "Вибрано: {{count}}",
     "overwrittenCount": "перезаписано: {{count}}",
-    "clearSelection": "Зняти вибір"
+    "clearSelection": "Зняти вибір",
+    "groupSimilarPhotos": "Групувати схожі фото",
+    "groupSimilarPhotosDesc": "Згортає візуально майже однакові фото (мініатюри та перезбережені копії), залишаючи найкращу якість.",
+    "lookingForSimilarPhotos": "Пошук візуально схожих фото…",
+    "similarPhotosGrouped": "Схожі фото згруповано",
+    "similarPhotosSummary_one": "{{count}} схожа копія фото",
+    "similarPhotosSummary_few": "{{count}} схожі копії фото",
+    "similarPhotosSummary_many": "{{count}} схожих копій фото",
+    "similarPhotosSummary_other": "{{count}} схожих копій фото"
   },
   "checkpoints": {
     "latestMerged": "Останні (об'єднані точки)",
@@ -402,7 +412,11 @@
     "recoverableCount": "можна відновити: {{count}}",
     "sessionsAndTrees": "Сесії та дерева",
     "session": "Сесія",
-    "alternateTree": "Альтернативне дерево"
+    "alternateTree": "Альтернативне дерево",
+    "shadowCopy": "Тіньова копія",
+    "onlyChanges": "Лише зміни",
+    "onlyChangesTooltip": "Показати лише файли, додані, видалені або змінені з цього моменту",
+    "diffSummary": "+{{added}} дод. · {{modified}} змін. · -{{deleted}} видал."
   },
   "detail": {
     "fileDetailsAria": "Відомості про файл",
@@ -480,7 +494,25 @@
     "pause": "Пауза",
     "mute": "Вимкнути звук",
     "unmute": "Увімкнути звук",
-    "seek": "Перемотка"
+    "seek": "Перемотка",
+    "mapfileIntegrity": "Цілісність образу",
+    "mapfileClean": "100% чистий",
+    "mapfileBadSectors_one": "{{count}} нечитабельний сектор",
+    "mapfileBadSectors_few": "{{count}} нечитабельні сектори",
+    "mapfileBadSectors_many": "{{count}} нечитабельних секторів",
+    "mapfileBadSectors_other": "{{count}} нечитабельних секторів",
+    "retryBadSectors": "Повторити нечитабельні сектори",
+    "exportDomainMap": "Експортувати карту області",
+    "exportDomainMapTitle": "Експортувати карту області ddrescue",
+    "domainMapSavedToast": "Карту області збережено.",
+    "retriedRecoveredToast": "Відновлено {{size}} із раніше нечитабельних секторів.",
+    "retriedNoChangeToast": "Під час повторної спроби додаткових секторів прочитати не вдалося.",
+    "repairWithReferencePhoto": "Відновити за зразком фото",
+    "pickReferencePhotoTitle": "Виберіть справне фото з тієї ж камери",
+    "saveRepairedPhotoTitle": "Зберегти виправлене фото",
+    "photoRepairedToast": "Виправлено «{{name}}»",
+    "inspectNestedImage": "Оглянути образ диска всередині",
+    "nestedImageOpenedToast": "Відкрито вкладений образ диска «{{name}}»"
   },
   "inspector": {
     "fsRecord": "Запис файлової системи",
@@ -848,7 +880,15 @@
     "stoppedNoMap": "Зупинено. Частковий образ неповний — видаліть його або почніть спочатку.",
     "isoImageDesc": "Образ ISO (.iso) — стандартна посекторна копія (2048 байтів), зрозуміла BringItBack та дисковим утилітам.",
     "opticalProfileTitle": "Застосовано параметри порятунку оптичних дисків",
-    "opticalProfileBody": "Використовуються сектори 2048 байтів, пропуск 1 МіБ для радіальних подряпин і 2 повторні проходи зі збереженням у файл .iso. За глибоких подряпин привід може повторювати читання сектора по кілька секунд."
+    "opticalProfileBody": "Використовуються сектори 2048 байтів, пропуск 1 МіБ для радіальних подряпин і 2 повторні проходи зі збереженням у файл .iso. За глибоких подряпин привід може повторювати читання сектора по кілька секунд.",
+    "minReadRate": "Пропуск повільного читання",
+    "minReadRateDesc": "Пропускати ділянки повільніші за цю швидкість, щоб спершу врятувати справні області.",
+    "off": "Вимк.",
+    "pauseOnLatencyCliff": "Автопауза при стрибку затримки",
+    "pauseOnLatencyCliffDesc": "Автоматично призупиняти створення образу при різкому зростанні часу читання для захисту диска.",
+    "latencyCliffTitle": "Затримка читання різко зросла — створення образу призупинено для захисту диска",
+    "latencyCliffBody": "Базове читання тривало {{baseline}} мс; останні зросли до {{recent}} мс ({{count}} повільних читань поспіль).",
+    "skippedSlowBytes": "Пропущено {{size}} дуже повільних секторів (збережено в карті для повтору пізніше)."
   },
   "partitions": {
     "title": "Пошук втрачених розділів",
@@ -954,7 +994,14 @@
     "kindZfsPoolAbout": "Пул сховища ZFS, зібраний з одного або кількох vdev.",
     "zfsPoolNote": "Датасети відображаються як томи. Для зашифрованих датасетів перед скануванням знадобиться кодова фраза або сирий ключ.",
     "btrfsPoolNote": "Потрібні всі пристрої, якщо дані не дзеркалюються (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Деякі диски пулу відсутні; читабельні дані на підключених дисках усе ще можна просканувати."
+    "poolDegradedNote": "Деякі диски пулу відсутні; читабельні дані на підключених дисках усе ще можна просканувати.",
+    "autoDetectLayout": "Визначити схему автоматично",
+    "autoDetectLayoutTooltip": "Аналізує сирі смуги для оцінки рівня RAID, розміру блока, зміщення та порядку дисків",
+    "detectingLayout": "Визначення…",
+    "detectedLayoutsHeading": "Виявлені схеми RAID",
+    "dataOffsetLabel": "Зміщення {{offset}}",
+    "layoutDetectedToast": "Виявлено схему: {{summary}}",
+    "noLayoutDetected": "Відповідну схему RAID автоматично не виявлено."
   },
   "rawSearch": {
     "title": "Пошук за байтами",
@@ -1034,7 +1081,14 @@
     "savedClipToast": "Збережено {{name}} ({{size}})",
     "savedPartialClipToast": "Збережено {{name}} — деякі частини відсутні",
     "cssEncrypted": "Шифрування CSS",
-    "cssEncryptedTooltip": "Виявлено комерційний захист DVD від копіювання (CSS). BringItBack не обходить шифрування."
+    "cssEncryptedTooltip": "Виявлено комерційний захист DVD від копіювання (CSS). BringItBack не обходить шифрування.",
+    "referenceVideo": "Еталонне відео з тієї ж камери",
+    "referenceVideoDesc": "Допомагає зібрати фрагментовані кліпи без індексу moov та зберегти аудіодоріжки.",
+    "pickReferenceTitle": "Виберіть справне відео з тієї ж камери",
+    "audioFrames_one": "{{count}} аудіокадр",
+    "audioFrames_few": "{{count}} аудіокадри",
+    "audioFrames_many": "{{count}} аудіокадрів",
+    "audioFrames_other": "{{count}} аудіокадрів"
   },
   "actions": {
     "openedImageToast": "Відкрито {{name}} лише для читання",
@@ -1189,6 +1243,38 @@
     "mountedToast": "Скан змонтовано лише для читання.",
     "stoppedToast": "Монтування зупинено.",
     "copyFailed": "Не вдалося скопіювати команду. Виділіть і скопіюйте її вручну.",
-    "error": "Не вдалося змонтувати скан"
+    "error": "Не вдалося змонтувати скан",
+    "introWindows": "Переглядайте файли цього сканування у Провіднику через локальне підключення WebDAV лише для читання. Запис неможливий.",
+    "manualHintWindows": "Виконайте цю команду в Командному рядку або PowerShell, щоб підключити літеру диска лише для читання."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Диск SMR (черепичний запис) — фонове очищення може стерти видалені сектори.",
+    "unlockWdDrive": "Розблокувати диск WD",
+    "unlockWdTitle": "Розблокувати міст WD на «{{name}}»",
+    "unlockWdBody": "Цей корпус Western Digital шифрує сектори через USB-міст. Введіть пароль диска або залиште порожнім, якщо пароль не встановлено.",
+    "wdPasswordOptional": "Пароль диска (порожньо, якщо немає)",
+    "wdPasswordPlaceholder": "Необов'язковий пароль"
+  },
+  "chk": {
+    "bannerText": "На цьому томі знайдено фрагменти Windows CHKDSK (FOUND.000 / .CHK).",
+    "identifyAndSplit": "Розпізнати та розділити файли .CHK",
+    "analyzing": "Аналіз…",
+    "modalTitle": "Розпізнані файли .CHK",
+    "noResults": "Усередині фрагментів .CHK не знайдено розпізнаваних заголовків файлів.",
+    "resultsSummary_one": "У фрагментах .CHK знайдено {{count}} відновлюваний файл.",
+    "resultsSummary_few": "У фрагментах .CHK знайдено {{count}} відновлювані файли.",
+    "resultsSummary_many": "У фрагментах .CHK знайдено {{count}} відновлюваних файлів.",
+    "resultsSummary_other": "У фрагментах .CHK знайдено {{count}} відновлюваних файлів."
+  },
+  "verify": {
+    "verdictLabel": "Перевірка",
+    "dimensions": "Розміри",
+    "intact": "Цілий",
+    "repairable": "Відновлюваний",
+    "truncated": "Обрізаний",
+    "corrupt": "Пошкоджений",
+    "trimZeroed": "Обнулено TRIM",
+    "unverified": "Не перевірено"
   }
 }

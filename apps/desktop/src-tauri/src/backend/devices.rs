@@ -88,14 +88,20 @@ impl Backend {
                         continue;
                     }
                 }
-                to_query.push(d.path.clone());
+                to_query.push((d.path.clone(), d.name.clone()));
             }
         }
         if !to_query.is_empty() {
             let fetched: Vec<(String, SmartHealth)> = std::thread::scope(|s| {
                 let handles: Vec<_> = to_query
                     .iter()
-                    .map(|path| s.spawn(move || (path.clone(), read_smart_health(path))))
+                    .map(|(path, model)| {
+                        s.spawn(move || {
+                            let mut health = read_smart_health(path);
+                            health.enrich_smr(model);
+                            (path.clone(), health)
+                        })
+                    })
                     .collect();
                 handles.into_iter().filter_map(|h| h.join().ok()).collect()
             });

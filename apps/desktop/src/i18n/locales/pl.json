@@ -247,7 +247,9 @@
     "opticalTracks_one": "{{count}} ścieżka",
     "opticalTracks_few": "{{count}} ścieżki",
     "opticalTracks_many": "{{count}} ścieżek",
-    "opticalTracks_other": "{{count}} ścieżki"
+    "opticalTracks_other": "{{count}} ścieżki",
+    "autoNameCarved": "Automatyczne nazywanie plików z carvingu",
+    "autoNameCarvedDesc": "Używaj osadzonych metadanych EXIF, ID3 i dokumentów do automatycznego nazywania plików odzyskanych bez systemu plików."
   },
   "sidebar": {
     "files": "Pliki",
@@ -389,7 +391,15 @@
     "emptyNoCheckpoints": "Nie znaleziono starszych punktów kontrolnych",
     "selectedSummary": "Zaznaczono: {{count}}",
     "overwrittenCount": "{{count}} nadpisanych",
-    "clearSelection": "Wyczyść zaznaczenie"
+    "clearSelection": "Wyczyść zaznaczenie",
+    "groupSimilarPhotos": "Grupuj podobne zdjęcia",
+    "groupSimilarPhotosDesc": "Ukrywa wizualnie niemal identyczne zdjęcia (miniatury i ponownie zapisane kopie), zachowując najlepszą jakość.",
+    "lookingForSimilarPhotos": "Szukanie wizualnie podobnych zdjęć…",
+    "similarPhotosGrouped": "Podobne zdjęcia zgrupowane",
+    "similarPhotosSummary_one": "{{count}} podobna kopia zdjęcia",
+    "similarPhotosSummary_few": "{{count}} podobne kopie zdjęć",
+    "similarPhotosSummary_many": "{{count}} podobnych kopii zdjęć",
+    "similarPhotosSummary_other": "{{count}} podobnych kopii zdjęć"
   },
   "checkpoints": {
     "latestMerged": "Najnowszy (połączone punkty kontrolne)",
@@ -402,7 +412,11 @@
     "recoverableCount": "{{count}} do odzyskania",
     "sessionsAndTrees": "Sesje i drzewa",
     "session": "Sesja",
-    "alternateTree": "Alternatywne drzewo"
+    "alternateTree": "Alternatywne drzewo",
+    "shadowCopy": "Kopia w tle",
+    "onlyChanges": "Tylko zmiany",
+    "onlyChangesTooltip": "Pokaż tylko pliki dodane, usunięte lub zmodyfikowane od tego momentu",
+    "diffSummary": "+{{added}} dodane · {{modified}} zmienione · -{{deleted}} usunięte"
   },
   "detail": {
     "fileDetailsAria": "Szczegóły pliku",
@@ -480,7 +494,25 @@
     "pause": "Pauza",
     "mute": "Wycisz",
     "unmute": "Wyłącz wyciszenie",
-    "seek": "Przewiń"
+    "seek": "Przewiń",
+    "mapfileIntegrity": "Integralność obrazu",
+    "mapfileClean": "100% czysty",
+    "mapfileBadSectors_one": "{{count}} nieczytelny sektor",
+    "mapfileBadSectors_few": "{{count}} nieczytelne sektory",
+    "mapfileBadSectors_many": "{{count}} nieczytelnych sektorów",
+    "mapfileBadSectors_other": "{{count}} nieczytelnych sektorów",
+    "retryBadSectors": "Ponów nieczytelne sektory",
+    "exportDomainMap": "Eksportuj mapę domeny",
+    "exportDomainMapTitle": "Eksportuj mapę domeny ddrescue",
+    "domainMapSavedToast": "Mapa domeny zapisana.",
+    "retriedRecoveredToast": "Odzyskano {{size}} z wcześniej nieczytelnych sektorów.",
+    "retriedNoChangeToast": "Nie udało się odczytać dodatkowych sektorów podczas ponownej próby.",
+    "repairWithReferencePhoto": "Napraw ze zdjęciem wzorcowym",
+    "pickReferencePhotoTitle": "Wybierz sprawne zdjęcie z tego samego aparatu",
+    "saveRepairedPhotoTitle": "Zapisz naprawione zdjęcie",
+    "photoRepairedToast": "Naprawiono „{{name}}”",
+    "inspectNestedImage": "Zajrzyj do obrazu dysku",
+    "nestedImageOpenedToast": "Otwarto zagnieżdżony obraz dysku „{{name}}”"
   },
   "inspector": {
     "fsRecord": "Rekord systemu plików",
@@ -848,7 +880,15 @@
     "stoppedNoMap": "Zatrzymano. Częściowy obraz jest niekompletny; usuń go lub zacznij od nowa.",
     "isoImageDesc": "Obraz ISO (.iso), standardowa kopia sektorów 2048 B czytelna dla BringItBack i narzędzi dyskowych.",
     "opticalProfileTitle": "Zastosowano ustawienia ratowania płyt optycznych",
-    "opticalProfileBody": "Używa sektorów 2048 B, przeskoku 1 MiB dla rys promieniowych oraz 2 przebiegów ponawiania zapisywanych jako obraz .iso. Głębokie rysy mogą powodować wielosekundowe próby odczytu jednego sektora przez napęd."
+    "opticalProfileBody": "Używa sektorów 2048 B, przeskoku 1 MiB dla rys promieniowych oraz 2 przebiegów ponawiania zapisywanych jako obraz .iso. Głębokie rysy mogą powodować wielosekundowe próby odczytu jednego sektora przez napęd.",
+    "minReadRate": "Pomijanie wolnych odczytów",
+    "minReadRateDesc": "Pomija obszary poniżej tej prędkości, aby najpierw uratować zdrowe fragmenty.",
+    "off": "Wył.",
+    "pauseOnLatencyCliff": "Autopauza przy skoku opóźnień",
+    "pauseOnLatencyCliffDesc": "Automatycznie wstrzymuje tworzenie obrazu, gdy czasy odczytu gwałtownie wzrosną, chroniąc słaby dysk.",
+    "latencyCliffTitle": "Opóźnienia odczytu gwałtownie wzrosły — tworzenie obrazu wstrzymane dla ochrony dysku",
+    "latencyCliffBody": "Bazowe odczyty trwały {{baseline}} ms; ostatnie wzrosły do {{recent}} ms ({{count}} wolnych odczytów z rzędu).",
+    "skippedSlowBytes": "Pominięto {{size}} bardzo wolnych sektorów (zapisano w pliku mapy do ponowienia później)."
   },
   "partitions": {
     "title": "Znajdź utracone partycje",
@@ -954,7 +994,14 @@
     "kindZfsPoolAbout": "Pula pamięci masowej ZFS zbudowana z jednego lub więcej urządzeń vdev.",
     "zfsPoolNote": "Zbiory danych wyświetlają się jako woluminy. Zaszyfrowane zbiory przed skanowaniem proszą o hasło lub klucz surowy.",
     "btrfsPoolNote": "Wymagane są wszystkie urządzenia, chyba że dane są dublowane (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Brakuje niektórych członków puli; czytelne dane na podłączonych dyskach nadal można przeskanować."
+    "poolDegradedNote": "Brakuje niektórych członków puli; czytelne dane na podłączonych dyskach nadal można przeskanować.",
+    "autoDetectLayout": "Wykryj układ automatycznie",
+    "autoDetectLayoutTooltip": "Analizuje surowe paski, aby oszacować poziom RAID, rozmiar bloku, przesunięcie i kolejność dysków",
+    "detectingLayout": "Wykrywanie…",
+    "detectedLayoutsHeading": "Wykryte układy RAID",
+    "dataOffsetLabel": "Przesunięcie {{offset}}",
+    "layoutDetectedToast": "Wykryto układ: {{summary}}",
+    "noLayoutDetected": "Nie wykryto automatycznie pasującego układu RAID."
   },
   "rawSearch": {
     "title": "Surowe wyszukiwanie",
@@ -1034,7 +1081,14 @@
     "savedClipToast": "Zapisano {{name}} ({{size}})",
     "savedPartialClipToast": "Zapisano {{name}} — brakowało niektórych części",
     "cssEncrypted": "Zaszyfrowane CSS",
-    "cssEncryptedTooltip": "Wykryto komercyjne zabezpieczenie DVD (CSS). BringItBack nie omija szyfrowania."
+    "cssEncryptedTooltip": "Wykryto komercyjne zabezpieczenie DVD (CSS). BringItBack nie omija szyfrowania.",
+    "referenceVideo": "Wideo wzorcowe z tego samego aparatu",
+    "referenceVideoDesc": "Pomaga odbudować pofragmentowane klipy bez indeksu moov i zachować ścieżki audio.",
+    "pickReferenceTitle": "Wybierz sprawne wideo z tego samego aparatu",
+    "audioFrames_one": "{{count}} ramka audio",
+    "audioFrames_few": "{{count}} ramki audio",
+    "audioFrames_many": "{{count}} ramek audio",
+    "audioFrames_other": "{{count}} ramek audio"
   },
   "actions": {
     "openedImageToast": "Otwarto {{name}} tylko do odczytu",
@@ -1189,6 +1243,38 @@
     "mountedToast": "Skan zamontowany tylko do odczytu.",
     "stoppedToast": "Montowanie zatrzymane.",
     "copyFailed": "Nie udało się skopiować polecenia. Zaznacz je i skopiuj ręcznie.",
-    "error": "Nie udało się zamontować skanu"
+    "error": "Nie udało się zamontować skanu",
+    "introWindows": "Przeglądaj pliki z tego skanowania w Eksploratorze plików przez lokalne montowanie WebDAV tylko do odczytu. Nic nie może zostać zapisane.",
+    "manualHintWindows": "Uruchom to w Wierszu polecenia lub PowerShell, aby zamapować literę dysku tylko do odczytu."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Dysk SMR (Shingled Magnetic Recording) — porządkowanie w tle może wymazać usunięte sektory.",
+    "unlockWdDrive": "Odblokuj dysk WD",
+    "unlockWdTitle": "Odblokuj mostek WD na „{{name}}”",
+    "unlockWdBody": "Ta obudowa Western Digital szyfruje sektory przez mostek USB. Wpisz hasło dysku lub pozostaw puste, jeśli nie ustawiono hasła.",
+    "wdPasswordOptional": "Hasło dysku (puste, jeśli brak)",
+    "wdPasswordPlaceholder": "Opcjonalne hasło"
+  },
+  "chk": {
+    "bannerText": "Na tym woluminie znaleziono fragmenty Windows CHKDSK (FOUND.000 / .CHK).",
+    "identifyAndSplit": "Rozpoznaj i podziel pliki .CHK",
+    "analyzing": "Analizowanie…",
+    "modalTitle": "Rozpoznane pliki .CHK",
+    "noResults": "Nie znaleziono rozpoznawalnych nagłówków plików w fragmentach .CHK.",
+    "resultsSummary_one": "Rozpoznano {{count}} plik możliwy do odzyskania w fragmentach .CHK.",
+    "resultsSummary_few": "Rozpoznano {{count}} pliki możliwe do odzyskania w fragmentach .CHK.",
+    "resultsSummary_many": "Rozpoznano {{count}} plików możliwych do odzyskania w fragmentach .CHK.",
+    "resultsSummary_other": "Rozpoznano {{count}} plików możliwych do odzyskania w fragmentach .CHK."
+  },
+  "verify": {
+    "verdictLabel": "Weryfikacja",
+    "dimensions": "Wymiary",
+    "intact": "Nienaruszony",
+    "repairable": "Do naprawy",
+    "truncated": "Obcięty",
+    "corrupt": "Uszkodzony",
+    "trimZeroed": "Wyzerowany (TRIM)",
+    "unverified": "Niezweryfikowany"
   }
 }

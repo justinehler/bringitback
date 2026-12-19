@@ -10,10 +10,13 @@
 import type {
   AssembleArrayRequest,
   BackupDiffProgress,
+  CheckpointDiff,
   CustomRulesState,
   DestinationCheck,
   DestinationInfo,
+  DetectedRaidCandidate,
   DeviceInfo,
+  DomainMapExportResult,
   DuplicateScanProgress,
   EntriesPage,
   ExportedClipInfo,
@@ -25,19 +28,27 @@ import type {
   ImagingRequest,
   JobInfo,
   JobKind,
+  MapfileFileHealth,
   MountStatus,
   NativeUpdateInfo,
+  NestedImageInfo,
   PartitionScanProgress,
+  PerceptualDuplicateGroup,
   PreviewPayload,
   RaidCandidateInfo,
   RawSearchProgress,
   RawSearchRequest,
   RecentSessionInfo,
+  RecoveredChkEntry,
   RecoveryPlan,
   RecoveryProgress,
+  RepairResult,
+  RetryEntryBadSectorsRequest,
+  RetryEntryBadSectorsResult,
   ScanEvent,
-  ScanMode,
+  ScanRequest,
   ScanSession,
+  TriageReport,
   UnlockRequest,
   Unsubscribe,
   UpdateCheckResult,
@@ -57,12 +68,7 @@ import { BridgeError } from "./types";
 export type * from "./types";
 export { BridgeError } from "./types";
 
-export interface StartScanRequest {
-  deviceId: string;
-  /** null scans the whole device (raw carve across partitions). */
-  partitionId: string | null;
-  mode: ScanMode;
-}
+export type StartScanRequest = ScanRequest;
 
 export interface BibBridge {
   readonly mode: "tauri" | "mock";
@@ -210,6 +216,25 @@ export interface BibBridge {
   openExternalUrl(url: string): Promise<void>;
   /** Writes the sanitized diagnostics report. With no path, shows a save dialog; resolves the path or null. */
   exportDiagnostics(path?: string): Promise<string | null>;
+
+  // Wave 5 contextual triage, RAID finder, mapfile rescue, checkpoint diff, perceptual dedup, photo repair, CHK, nested images, unlocks
+  runPrescanTriage(deviceId: string, partitionId?: string | null): Promise<TriageReport>;
+  detectRaidParameters(deviceIds: string[], maxResults?: number | null): Promise<DetectedRaidCandidate[]>;
+  getEntryMapfileHealth(sessionId: string, entryId: string, mapfilePath?: string | null): Promise<MapfileFileHealth | null>;
+  exportEntryDomainMap(sessionId: string, entryIds: string[], outPath: string, badOnly?: boolean, mapfilePath?: string | null): Promise<DomainMapExportResult>;
+  retryEntryBadSectors(req: RetryEntryBadSectorsRequest): Promise<RetryEntryBadSectorsResult>;
+  diffCheckpoints(sessionId: string, baselineHistoryId?: string | null, targetHistoryId?: string | null): Promise<CheckpointDiff>;
+  findPerceptualDuplicates(sessionId: string, maxDistance?: number | null): Promise<PerceptualDuplicateGroup[]>;
+  repairPhotoWithReference(sessionId: string, entryId: string, referencePath: string, outPath: string): Promise<RepairResult>;
+  analyzeChkFiles(deviceId: string, partitionId?: string | null): Promise<RecoveredChkEntry[]>;
+  inspectNestedImage(sessionId: string, entryId: string): Promise<DeviceInfo | NestedImageInfo>;
+  unlockCoreStorage(volumeId: string, passphrase?: string | null, recoveryKey?: string | null): Promise<DeviceInfo>;
+  unlockWdBridge(deviceId: string, password?: string | null): Promise<DeviceInfo>;
+
+  // Helper file pickers (native dialogs in Tauri, simulated paths in mock)
+  pickReferencePhoto(dialogTitle: string): Promise<string | null>;
+  pickReferenceVideo(dialogTitle: string): Promise<string | null>;
+  pickSaveFile(dialogTitle: string, defaultName: string, extensions: string[]): Promise<string | null>;
 }
 
 declare global {
@@ -470,6 +495,79 @@ async function createTauriBridge(): Promise<BibBridge> {
       if (!dest) return null;
       await call("export_diagnostics", { path: dest });
       return dest;
+    },
+
+    runPrescanTriage: (deviceId, partitionId) =>
+      call("run_prescan_triage", { deviceId, partitionId: partitionId ?? null }),
+    detectRaidParameters: (deviceIds, maxResults) =>
+      call("detect_raid_parameters", { deviceIds, maxResults: maxResults ?? null }),
+    getEntryMapfileHealth: (sessionId, entryId, mapfilePath) =>
+      call("get_entry_mapfile_health", { sessionId, entryId, mapfilePath: mapfilePath ?? null }),
+    exportEntryDomainMap: (sessionId, entryIds, outPath, badOnly, mapfilePath) =>
+      call("export_entry_domain_map", {
+        sessionId,
+        entryIds,
+        outPath,
+        badOnly: badOnly ?? false,
+        mapfilePath: mapfilePath ?? null,
+      }),
+    retryEntryBadSectors: (req) =>
+      call("retry_entry_bad_sectors", {
+        sessionId: req.sessionId,
+        entryIds: req.entryIds,
+        sourceDeviceId: req.sourceDeviceId,
+        destImagePath: req.destImagePath,
+        mapfilePath: req.mapfilePath ?? null,
+        maxRetries: req.maxRetries ?? null,
+      }),
+    diffCheckpoints: (sessionId, baselineHistoryId, targetHistoryId) =>
+      call("diff_checkpoints", {
+        sessionId,
+        baselineHistoryId: baselineHistoryId ?? null,
+        targetHistoryId: targetHistoryId ?? null,
+      }),
+    findPerceptualDuplicates: (sessionId, maxDistance) =>
+      call("find_perceptual_duplicates", { sessionId, maxDistance: maxDistance ?? null }),
+    repairPhotoWithReference: (sessionId, entryId, referencePath, outPath) =>
+      call("repair_photo_with_reference", { sessionId, entryId, referencePath, outPath }),
+    analyzeChkFiles: (deviceId, partitionId) =>
+      call("analyze_chk_files", { deviceId, partitionId: partitionId ?? null }),
+    inspectNestedImage: (sessionId, entryId) =>
+      call("inspect_nested_image", { sessionId, entryId }),
+    unlockCoreStorage: (volumeId, passphrase, recoveryKey) =>
+      call("unlock_corestorage", {
+        volumeId,
+        passphrase: passphrase ?? null,
+        recoveryKey: recoveryKey ?? null,
+      }),
+    unlockWdBridge: (deviceId, password) =>
+      call("unlock_wd_bridge", { deviceId, password: password ?? null }),
+
+    async pickReferencePhoto(dialogTitle) {
+      const chosen = await dialog.open({
+        title: dialogTitle,
+        multiple: false,
+        directory: false,
+        filters: [{ name: "Photos", extensions: ["jpg", "JPG", "jpeg", "JPEG", "heic", "HEIC"] }],
+      });
+      return typeof chosen === "string" ? chosen : null;
+    },
+    async pickReferenceVideo(dialogTitle) {
+      const chosen = await dialog.open({
+        title: dialogTitle,
+        multiple: false,
+        directory: false,
+        filters: [{ name: "Videos", extensions: ["mp4", "MP4", "mov", "MOV", "m4v", "M4V", "insv", "INSV"] }],
+      });
+      return typeof chosen === "string" ? chosen : null;
+    },
+    async pickSaveFile(dialogTitle, defaultName, extensions) {
+      const chosen = await dialog.save({
+        title: dialogTitle,
+        defaultPath: defaultName,
+        filters: extensions.length ? [{ name: extensions[0]!.toUpperCase(), extensions }] : undefined,
+      });
+      return chosen || null;
     },
   };
 }

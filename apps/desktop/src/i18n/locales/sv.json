@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} ljudspår",
     "opticalAudioTracks_other": "{{count}} ljudspår",
     "opticalTracks_one": "{{count}} spår",
-    "opticalTracks_other": "{{count}} spår"
+    "opticalTracks_other": "{{count}} spår",
+    "autoNameCarved": "Namnge råfiler automatiskt",
+    "autoNameCarvedDesc": "Använd inbäddad EXIF-, ID3- och dokumentmetadata för att namnge skulpterade filer automatiskt."
   },
   "sidebar": {
     "files": "Filer",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Inga äldre kontrollpunkter hittades",
     "selectedSummary": "{{count}} markerade",
     "overwrittenCount": "{{count}} överskrivna",
-    "clearSelection": "Rensa markering"
+    "clearSelection": "Rensa markering",
+    "groupSimilarPhotos": "Gruppera liknande foton",
+    "groupSimilarPhotosDesc": "Dölj visuellt nästan identiska foton (miniatyrer och omsparade kopior) och behåll kopian med högst kvalitet.",
+    "lookingForSimilarPhotos": "Letar efter visuellt liknande foton…",
+    "similarPhotosGrouped": "Liknande foton grupperade",
+    "similarPhotosSummary_one": "{{count}} liknande fotokopia",
+    "similarPhotosSummary_other": "{{count}} liknande fotokopior"
   },
   "checkpoints": {
     "latestMerged": "Senaste (sammanslagna kontrollpunkter)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} återställningsbara",
     "sessionsAndTrees": "Sessioner och träd",
     "session": "Session",
-    "alternateTree": "Alternativt träd"
+    "alternateTree": "Alternativt träd",
+    "shadowCopy": "Skuggkopia",
+    "onlyChanges": "Endast ändringar",
+    "onlyChangesTooltip": "Visa endast filer som lagts till, tagits bort eller ändrats sedan denna tidpunkt",
+    "diffSummary": "+{{added}} tillagda · {{modified}} ändrade · -{{deleted}} borttagna"
   },
   "detail": {
     "fileDetailsAria": "Fildetaljer",
@@ -436,7 +448,23 @@
     "pause": "Pausa",
     "mute": "Stäng av ljud",
     "unmute": "Slå på ljud",
-    "seek": "Spola"
+    "seek": "Spola",
+    "mapfileIntegrity": "Avbildsintegritet",
+    "mapfileClean": "100 % felfri",
+    "mapfileBadSectors_one": "{{count}} oläsbar sektor",
+    "mapfileBadSectors_other": "{{count}} oläsbara sektorer",
+    "retryBadSectors": "Försök igen på oläsbara sektorer",
+    "exportDomainMap": "Exportera domänkarta",
+    "exportDomainMapTitle": "Exportera ddrescue-domänkarta",
+    "domainMapSavedToast": "Domänkarta sparad.",
+    "retriedRecoveredToast": "Återställde {{size}} från tidigare oläsbara sektorer.",
+    "retriedNoChangeToast": "Inga fler sektorer kunde läsas vid nytt försök.",
+    "repairWithReferencePhoto": "Reparera med referensfoto",
+    "pickReferencePhotoTitle": "Välj ett helt foto från samma kamera",
+    "saveRepairedPhotoTitle": "Spara reparerat foto",
+    "photoRepairedToast": "Reparerade ”{{name}}”",
+    "inspectNestedImage": "Inspektera inuti skivavbild",
+    "nestedImageOpenedToast": "Öppnade inbäddad skivavbild ”{{name}}”"
   },
   "inspector": {
     "fsRecord": "Filsystemspost",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Stoppad. Den delvisa avbilden är ofullständig; radera den eller börja om.",
     "isoImageDesc": "ISO-avbildning (.iso), standardkopia med 2048-byte-sektorer läsbar av BringItBack och skivverktyg.",
     "opticalProfileTitle": "Standardinställningar för optisk skivräddning tillämpade",
-    "opticalProfileBody": "Använder 2048-byte-sektorer, 1 MiB hopp vid radiella repor och 2 nya försök sparade som en .iso-avbildning. Djupa repor kan få enheten att försöka igen i flera sekunder per sektor."
+    "opticalProfileBody": "Använder 2048-byte-sektorer, 1 MiB hopp vid radiella repor och 2 nya försök sparade som en .iso-avbildning. Djupa repor kan få enheten att försöka igen i flera sekunder per sektor.",
+    "minReadRate": "Hoppa över långsamma läsningar",
+    "minReadRateDesc": "Hoppa över områden under denna läshastighet så att friska delar räddas först.",
+    "off": "Av",
+    "pauseOnLatencyCliff": "Autopaus vid latensspik",
+    "pauseOnLatencyCliffDesc": "Pausa avbildningen automatiskt om lästiderna plötsligt rusar för att skydda en svag enhet.",
+    "latencyCliffTitle": "Läslatensen ökade kraftigt — avbildningen pausades för att skydda disken",
+    "latencyCliffBody": "Normala läsningar tog {{baseline}} ms; senaste steg till {{recent}} ms ({{count}} långsamma läsningar i rad).",
+    "skippedSlowBytes": "Hoppade över {{size}} mycket långsamma sektorer (sparade i kartfilen för senare)."
   },
   "partitions": {
     "title": "Hitta förlorade partitioner",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "En ZFS-lagringspool uppbyggd av en eller flera vdevs.",
     "zfsPoolNote": "Dataset visas som volymer. Krypterade dataset frågar efter lösenfras eller rå nyckel före skanning.",
     "btrfsPoolNote": "Alla enheter krävs om inte data är speglade (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Vissa poolmedlemmar saknas; läsbara data på anslutna diskar kan fortfarande skannas."
+    "poolDegradedNote": "Vissa poolmedlemmar saknas; läsbara data på anslutna diskar kan fortfarande skannas.",
+    "autoDetectLayout": "Identifiera layout automatiskt",
+    "autoDetectLayoutTooltip": "Inspektera råa stripes för att uppskatta RAID-nivå, blockstorlek, förskjutning och diskordning",
+    "detectingLayout": "Identifierar…",
+    "detectedLayoutsHeading": "Identifierade RAID-layouter",
+    "dataOffsetLabel": "Förskjutning {{offset}}",
+    "layoutDetectedToast": "Identifierad layout: {{summary}}",
+    "noLayoutDetected": "Ingen matchande RAID-layout kunde identifieras automatiskt."
   },
   "rawSearch": {
     "title": "Råsökning",
@@ -980,7 +1023,12 @@
     "savedClipToast": "Sparade {{name}} ({{size}})",
     "savedPartialClipToast": "Sparade {{name}} — vissa delar saknades",
     "cssEncrypted": "CSS-krypterad",
-    "cssEncryptedTooltip": "Kommersiellt DVD-kopieringsskydd (CSS) upptäcktes. BringItBack kringgår inte kryptering."
+    "cssEncryptedTooltip": "Kommersiellt DVD-kopieringsskydd (CSS) upptäcktes. BringItBack kringgår inte kryptering.",
+    "referenceVideo": "Referensvideo från samma kamera",
+    "referenceVideoDesc": "Hjälper till att återskapa fragmenterade klipp utan moov-index och bevara ljudspår.",
+    "pickReferenceTitle": "Välj en hel video från samma kamera",
+    "audioFrames_one": "{{count}} ljudram",
+    "audioFrames_other": "{{count}} ljudramar"
   },
   "actions": {
     "openedImageToast": "Öppnade {{name}} skrivskyddat",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Skanningen monterades skrivskyddat.",
     "stoppedToast": "Monteringen stoppades.",
     "copyFailed": "Kunde inte kopiera kommandot. Markera och kopiera det manuellt.",
-    "error": "Kunde inte montera skanningen"
+    "error": "Kunde inte montera skanningen",
+    "introWindows": "Bläddra bland filerna i Utforskaren via en lokal skrivskyddad WebDAV-montering. Ingenting kan skrivas dit.",
+    "manualHintWindows": "Kör detta i Kommandotolken eller PowerShell för att mappa en skrivskyddad enhetsbokstav."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR-hårddisk (Shingled Magnetic Recording) — bakgrundsrensning kan radera borttagna sektorer.",
+    "unlockWdDrive": "Lås upp WD-enhet",
+    "unlockWdTitle": "Lås upp WD-brygga på ”{{name}}”",
+    "unlockWdBody": "Det här Western Digital-kabinettet krypterar sektorer via sin USB-brygga. Ange enhetens lösenord eller lämna tomt om inget lösenord satts.",
+    "wdPasswordOptional": "Enhetslösenord (lämna tomt om inget)",
+    "wdPasswordPlaceholder": "Valfritt lösenord"
+  },
+  "chk": {
+    "bannerText": "Windows CHKDSK-fragment (FOUND.000 / .CHK) hittades på den här volymen.",
+    "identifyAndSplit": "Identifiera och dela .CHK-filer",
+    "analyzing": "Analyserar…",
+    "modalTitle": "Identifierade .CHK-filer",
+    "noResults": "Inga igenkännbara filhuvuden hittades i .CHK-fragmenten.",
+    "resultsSummary_one": "Identifierade {{count}} återställningsbar fil i .CHK-fragment.",
+    "resultsSummary_other": "Identifierade {{count}} återställningsbara filer i .CHK-fragment."
+  },
+  "verify": {
+    "verdictLabel": "Verifiering",
+    "dimensions": "Dimensioner",
+    "intact": "Intakt",
+    "repairable": "Reparerbar",
+    "truncated": "Avhuggen",
+    "corrupt": "Skadad",
+    "trimZeroed": "Nollställd av TRIM",
+    "unverified": "Overifierad"
   }
 }

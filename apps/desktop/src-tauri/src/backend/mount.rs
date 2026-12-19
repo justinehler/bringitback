@@ -1,9 +1,11 @@
-//! Virtual read-only mount: a scan served over loopback NFSv3 ([`bib_engine::mount`]).
+//! Virtual read-only mount: a scan served over loopback NFSv3 (macOS/Linux) or
+//! loopback read-only WebDAV (Windows) via [`bib_engine::mount`].
 //!
 //! One server per scan session, listening on `127.0.0.1:<ephemeral port>` and answering
-//! only read procedures. When the UI names a folder, the operating system's NFS client
-//! is asked to mount it there (macOS `mount_nfs`, Linux `mount -t nfs`); when that needs
-//! administrator rights (Linux, unless the app runs as root) or there is no folder yet,
+//! only read procedures. When the UI names a folder (macOS/Linux) or drive letter
+//! (Windows), the operating system's client is asked to mount it there (macOS `mount_nfs`,
+//! Linux `mount -t nfs`, Windows `net use` + WebClient); when that needs administrator
+//! rights (Linux, unless the app runs as root) or there is no folder/drive letter yet,
 //! the server keeps running and the exact command to mount it by hand comes back.
 //!
 //! Servers stop with [`Backend::unmount_session`], when their scan is closed, when the
@@ -19,7 +21,9 @@ use bib_engine::{
 };
 use bib_io::BlockDevice;
 
-use super::{absolute, lock, Backend, InteractiveBlockDevice};
+#[cfg(not(target_os = "windows"))]
+use super::absolute;
+use super::{lock, Backend, InteractiveBlockDevice};
 use crate::error::{BridgeError, BridgeResult};
 use crate::models::MountStatus;
 
@@ -60,9 +64,9 @@ fn current_owner(_work_dir: &Path) -> Option<(u32, u32)> {
     None
 }
 
-/// `true` when the app can run `mount` itself: always on macOS (users may mount NFS on
-/// folders they own), only as root on Linux, never elsewhere.
-#[cfg(target_os = "macos")]
+/// `true` when the app can run `mount` / `net use` itself: always on macOS and Windows,
+/// only as root on Linux, never elsewhere.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn can_mount_directly() -> bool {
     true
 }
@@ -74,7 +78,7 @@ fn can_mount_directly() -> bool {
     std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn can_mount_directly() -> bool {
     false
 }
@@ -113,7 +117,7 @@ fn manual_command(handle: &MountHandle, mountpoint: &Path, create_dir: bool) -> 
         line.insert(0, "sudo".into());
     }
     let mount = line.join(" ");
-    Some(if create_dir {
+    Some(if create_dir && !cfg!(target_os = "windows") {
         format!(
             "mkdir -p {} && {mount}",
             shell_quote(&mountpoint.to_string_lossy())
@@ -139,6 +143,7 @@ fn mount_options(owner: Option<(u32, u32)>) -> MountOptions {
 
 /// Checks (or creates) the folder to mount at: it must be an empty folder so mounting
 /// never hides files.
+#[cfg(not(target_os = "windows"))]
 fn prepare_mountpoint(mp: &Path) -> BridgeResult<()> {
     match std::fs::symlink_metadata(mp) {
         Ok(m) if m.file_type().is_symlink() => Err(BridgeError::InvalidInput(format!(
@@ -179,11 +184,23 @@ impl Backend {
         allow_other: bool,
     ) -> BridgeResult<MountStatus> {
         let h = self.handle(session_id)?;
-        let mp = mountpoint
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(absolute)
-            .transpose()?;
+        let mp = {
+            #[cfg(target_os = "windows")]
+            {
+                mountpoint
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(PathBuf::from)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                mountpoint
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(absolute)
+                    .transpose()?
+            }
+        };
         if let Some(cur) = self.get_mount_status(session_id) {
             let same_place = cur.mountpoint.as_deref().map(Path::new) == mp.as_deref();
             if cur.active && same_place && (cur.mounted || mp.is_none()) {
@@ -191,6 +208,7 @@ impl Backend {
             }
             self.stop_mount(session_id, true)?;
         }
+        #[cfg(not(target_os = "windows"))]
         if let Some(mp) = &mp {
             // Never create (or mount onto) a folder on the drive being recovered: check
             // the destination before `prepare_mountpoint` may create it.
@@ -231,23 +249,35 @@ impl Backend {
             note: None,
         };
         let mut mounted_at = None;
-        let supported = cfg!(any(target_os = "macos", target_os = "linux"));
+        let supported = cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows"
+        ));
         match &mp {
             _ if !supported => {
                 status.note = Some(
-                    "The read-only server is running, but this system's NFS client can't \
+                    "The read-only server is running, but this system's mount client can't \
                      connect to it. Recover the files instead."
                         .into(),
                 );
             }
             None => {
-                let suggested = suggested_mountpoint(&h.source_label);
+                let suggested = if cfg!(target_os = "windows") {
+                    PathBuf::from("*")
+                } else {
+                    suggested_mountpoint(&h.source_label)
+                };
                 status.manual_command = manual_command(&handle, &suggested, true);
-                status.note = Some(
+                status.note = Some(if cfg!(target_os = "windows") {
+                    "The read-only loopback WebDAV server is running. Choose a drive letter \
+                     (such as Z: or *) to map it, or run the command to map it yourself."
+                        .into()
+                } else {
                     "The read-only server is running. Choose an empty folder to mount it, or \
                      run the command to mount it yourself."
-                        .into(),
-                );
+                        .into()
+                });
             }
             Some(mp) if !can_mount_directly() => {
                 status.manual_command = manual_command(&handle, mp, false);
@@ -257,27 +287,58 @@ impl Backend {
                         .into(),
                 );
             }
-            Some(mp) => match bib_engine::mount::mount(&handle, mp) {
-                Ok(()) => {
-                    status.mounted = true;
-                    status.note = Some(format!(
-                        "Mounted read-only at {}. Nothing can be written to it.",
-                        mp.display()
-                    ));
-                    mounted_at = Some(mp.clone());
-                }
-                Err(e) => {
-                    status.manual_command = manual_command(&handle, mp, false);
-                    let mut why = e.to_string();
-                    if why.chars().count() > 240 {
-                        why = why.chars().take(240).collect::<String>() + "…";
+            Some(mp) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let spec = mp.to_string_lossy();
+                    let drive =
+                        (!spec.trim().is_empty() && spec.trim() != "*").then_some(spec.trim());
+                    match handle.mount_drive(drive) {
+                        Ok(assigned) => {
+                            status.mounted = true;
+                            status.mountpoint = Some(assigned.clone());
+                            status.note = Some(format!(
+                                "Mounted read-only as {assigned} via loopback WebDAV. Nothing can \
+                                 be written to it."
+                            ));
+                            mounted_at = Some(PathBuf::from(assigned));
+                        }
+                        Err(e) => {
+                            status.manual_command = manual_command(&handle, mp, false);
+                            let mut why = e.to_string();
+                            if why.chars().count() > 240 {
+                                why = why.chars().take(240).collect::<String>() + "…";
+                            }
+                            status.note = Some(format!(
+                                "Windows didn't map the drive ({why}). The read-only WebDAV \
+                                 server is running: run the command in a terminal to map it."
+                            ));
+                        }
                     }
-                    status.note = Some(format!(
-                        "The system didn't mount it ({why}). The read-only server is \
-                         running: run the command in a terminal to mount it."
-                    ));
                 }
-            },
+                #[cfg(not(target_os = "windows"))]
+                match bib_engine::mount::mount(&handle, mp) {
+                    Ok(()) => {
+                        status.mounted = true;
+                        status.note = Some(format!(
+                            "Mounted read-only at {}. Nothing can be written to it.",
+                            mp.display()
+                        ));
+                        mounted_at = Some(mp.clone());
+                    }
+                    Err(e) => {
+                        status.manual_command = manual_command(&handle, mp, false);
+                        let mut why = e.to_string();
+                        if why.chars().count() > 240 {
+                            why = why.chars().take(240).collect::<String>() + "…";
+                        }
+                        status.note = Some(format!(
+                            "The system didn't mount it ({why}). The read-only server is \
+                             running: run the command in a terminal to mount it."
+                        ));
+                    }
+                }
+            }
         }
 
         lock(&self.inner.mounts).insert(

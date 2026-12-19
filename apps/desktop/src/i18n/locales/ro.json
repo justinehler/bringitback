@@ -226,7 +226,9 @@
     "opticalAudioTracks_other": "{{count}} de piste audio",
     "opticalTracks_one": "{{count}} pistă",
     "opticalTracks_few": "{{count}} piste",
-    "opticalTracks_other": "{{count}} de piste"
+    "opticalTracks_other": "{{count}} de piste",
+    "autoNameCarved": "Denumește automat fișierele extrase",
+    "autoNameCarvedDesc": "Folosește metadatele EXIF, ID3 și ale documentelor încorporate pentru a denumi automat fișierele recuperate brut."
   },
   "sidebar": {
     "files": "Fișiere",
@@ -367,7 +369,14 @@
     "emptyNoCheckpoints": "Nu s-au găsit puncte de control mai vechi",
     "selectedSummary": "{{count}} selectate",
     "overwrittenCount": "{{count}} suprascrise",
-    "clearSelection": "Golește selecția"
+    "clearSelection": "Golește selecția",
+    "groupSimilarPhotos": "Grupează fotografiile similare",
+    "groupSimilarPhotosDesc": "Restrânge fotografiile vizual aproape identice (miniaturi și copii resalvate), păstrând cea mai bună calitate.",
+    "lookingForSimilarPhotos": "Se caută fotografii vizual similare…",
+    "similarPhotosGrouped": "Fotografii similare grupate",
+    "similarPhotosSummary_one": "{{count}} copie de fotografie similară",
+    "similarPhotosSummary_few": "{{count}} copii de fotografii similare",
+    "similarPhotosSummary_other": "{{count}} de copii de fotografii similare"
   },
   "checkpoints": {
     "latestMerged": "Cel mai recent (puncte de control îmbinate)",
@@ -380,7 +389,11 @@
     "recoverableCount": "{{count}} recuperabile",
     "sessionsAndTrees": "Sesiuni și arbori",
     "session": "Sesiune",
-    "alternateTree": "Arbore alternativ"
+    "alternateTree": "Arbore alternativ",
+    "shadowCopy": "Copie Shadow",
+    "onlyChanges": "Doar modificări",
+    "onlyChangesTooltip": "Afișează doar fișierele adăugate, șterse sau modificate de la acest moment",
+    "diffSummary": "+{{added}} adăugate · {{modified}} modificate · -{{deleted}} șterse"
   },
   "detail": {
     "fileDetailsAria": "Detalii fișier",
@@ -458,7 +471,24 @@
     "pause": "Pauză",
     "mute": "Fără sonor",
     "unmute": "Cu sonor",
-    "seek": "Derulează"
+    "seek": "Derulează",
+    "mapfileIntegrity": "Integritatea imaginii",
+    "mapfileClean": "100% curată",
+    "mapfileBadSectors_one": "{{count}} sector ilizibil",
+    "mapfileBadSectors_few": "{{count}} sectoare ilizibile",
+    "mapfileBadSectors_other": "{{count}} de sectoare ilizibile",
+    "retryBadSectors": "Reîncearcă sectoarele ilizibile",
+    "exportDomainMap": "Exportă harta de domeniu",
+    "exportDomainMapTitle": "Exportă harta de domeniu ddrescue",
+    "domainMapSavedToast": "Harta de domeniu a fost salvată.",
+    "retriedRecoveredToast": "S-au recuperat {{size}} din sectoare anterior ilizibile.",
+    "retriedNoChangeToast": "Nu s-au putut citi sectoare suplimentare la reîncercare.",
+    "repairWithReferencePhoto": "Repară cu fotografie de referință",
+    "pickReferencePhotoTitle": "Alegeți o fotografie intactă de la aceeași cameră",
+    "saveRepairedPhotoTitle": "Salvează fotografia reparată",
+    "photoRepairedToast": "Reparat: «{{name}}»",
+    "inspectNestedImage": "Inspectează imaginea de disc",
+    "nestedImageOpenedToast": "Imaginea de disc imbricată «{{name}}» a fost deschisă"
   },
   "inspector": {
     "fsRecord": "Înregistrare sistem de fișiere",
@@ -821,7 +851,15 @@
     "stoppedNoMap": "Oprit. Imaginea parțială este incompletă; șterge-o sau începe din nou.",
     "isoImageDesc": "Imagine ISO (.iso), copie standard cu sectoare de 2048 octeți, citibilă de BringItBack și instrumente de disc.",
     "opticalProfileTitle": "Setări implicite pentru recuperare optică aplicate",
-    "opticalProfileBody": "Folosește sectoare de 2048 octeți, salt de 1 MiB pentru zgârieturi radiale și 2 treceri de reîncercare salvate ca imagine .iso. Zgârieturile adânci pot face unitatea să reîncerce câteva secunde per sector."
+    "opticalProfileBody": "Folosește sectoare de 2048 octeți, salt de 1 MiB pentru zgârieturi radiale și 2 treceri de reîncercare salvate ca imagine .iso. Zgârieturile adânci pot face unitatea să reîncerce câteva secunde per sector.",
+    "minReadRate": "Sari citirile lente",
+    "minReadRateDesc": "Sare zonele sub această rată de citire pentru a salva mai întâi zonele sănătoase.",
+    "off": "Oprit",
+    "pauseOnLatencyCliff": "Pauză automată la vârf de latență",
+    "pauseOnLatencyCliffDesc": "Pune automat pe pauză crearea imaginii dacă timpii de citire cresc brusc pentru a proteja discul.",
+    "latencyCliffTitle": "Latența de citire a crescut brusc — imaginea a fost pusă pe pauză pentru protecția discului",
+    "latencyCliffBody": "Citirile de bază durau {{baseline}} ms; cele recente au urcat la {{recent}} ms ({{count}} citiri lente consecutive).",
+    "skippedSlowBytes": "S-au sărit {{size}} de sectoare foarte lente (salvate în harta de recuperare pentru mai târziu)."
   },
   "partitions": {
     "title": "Găsește partiții pierdute",
@@ -927,7 +965,14 @@
     "kindZfsPoolAbout": "Un pool de stocare ZFS construit din unul sau mai multe vdev-uri.",
     "zfsPoolNote": "Seturile de date apar ca volume. Seturile criptate cer fraza de acces sau cheia brută înainte de scanare.",
     "btrfsPoolNote": "Sunt necesare toate dispozitivele, cu excepția cazului în care datele sunt oglindite (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Lipsesc unii membri ai pool-ului; datele lizibile de pe discurile conectate pot fi încă scanate."
+    "poolDegradedNote": "Lipsesc unii membri ai pool-ului; datele lizibile de pe discurile conectate pot fi încă scanate.",
+    "autoDetectLayout": "Detectează automat structura",
+    "autoDetectLayoutTooltip": "Inspectează benzile brute pentru a estima nivelul RAID, dimensiunea blocului, offset-ul și ordinea discurilor",
+    "detectingLayout": "Se detectează…",
+    "detectedLayoutsHeading": "Structuri RAID detectate",
+    "dataOffsetLabel": "Offset {{offset}}",
+    "layoutDetectedToast": "Structură detectată: {{summary}}",
+    "noLayoutDetected": "Nu a fost detectată automat nicio structură RAID potrivită."
   },
   "rawSearch": {
     "title": "Căutare brută",
@@ -1007,7 +1052,13 @@
     "savedClipToast": "S-a salvat {{name}} ({{size}})",
     "savedPartialClipToast": "S-a salvat {{name}} — unele părți au lipsit",
     "cssEncrypted": "Criptat CSS",
-    "cssEncryptedTooltip": "A fost detectată protecția comercială anticopiere DVD (CSS). BringItBack nu ocolește criptarea."
+    "cssEncryptedTooltip": "A fost detectată protecția comercială anticopiere DVD (CSS). BringItBack nu ocolește criptarea.",
+    "referenceVideo": "Video de referință de la aceeași cameră",
+    "referenceVideoDesc": "Ajută la reconstruirea clipurilor fragmentate fără index moov și la păstrarea pistelor audio.",
+    "pickReferenceTitle": "Alegeți un video intact de la aceeași cameră",
+    "audioFrames_one": "{{count}} cadru audio",
+    "audioFrames_few": "{{count}} cadre audio",
+    "audioFrames_other": "{{count}} de cadre audio"
   },
   "actions": {
     "openedImageToast": "S-a deschis {{name}} doar în citire",
@@ -1151,6 +1202,37 @@
     "mountedToast": "Scanare montată doar-citire.",
     "stoppedToast": "Montare oprită.",
     "copyFailed": "Comanda nu a putut fi copiată. Selecteaz-o și copiaz-o manual.",
-    "error": "Scanarea nu a putut fi montată"
+    "error": "Scanarea nu a putut fi montată",
+    "introWindows": "Răsfoiți fișierele acestei scanări în File Explorer printr-o montare locală WebDAV doar pentru citire. Nimic nu poate fi scris.",
+    "manualHintWindows": "Rulați aceasta în Command Prompt sau PowerShell pentru a atribui o literă de unitate doar pentru citire."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Unitate SMR (Shingled Magnetic Recording) — curățarea în fundal poate șterge sectoarele eliberate.",
+    "unlockWdDrive": "Deblochează unitatea WD",
+    "unlockWdTitle": "Deblochează puntea WD pe «{{name}}»",
+    "unlockWdBody": "Această carcasă Western Digital criptează sectoarele prin puntea USB. Introduceți parola unității sau lăsați gol dacă nu a fost setată.",
+    "wdPasswordOptional": "Parola unității (gol dacă nu există)",
+    "wdPasswordPlaceholder": "Parolă opțională"
+  },
+  "chk": {
+    "bannerText": "Pe acest volum au fost găsite fragmente Windows CHKDSK (FOUND.000 / .CHK).",
+    "identifyAndSplit": "Identifică și separă fișierele .CHK",
+    "analyzing": "Se analizează…",
+    "modalTitle": "Fișiere .CHK identificate",
+    "noResults": "Nu s-au găsit antete recunoscibile în fragmentele .CHK.",
+    "resultsSummary_one": "A fost identificat {{count}} fișier recuperabil în fragmentele .CHK.",
+    "resultsSummary_few": "Au fost identificate {{count}} fișiere recuperabile în fragmentele .CHK.",
+    "resultsSummary_other": "Au fost identificate {{count}} de fișiere recuperabile în fragmentele .CHK."
+  },
+  "verify": {
+    "verdictLabel": "Verificare",
+    "dimensions": "Dimensiuni",
+    "intact": "Intact",
+    "repairable": "Reparabil",
+    "truncated": "Trunchiat",
+    "corrupt": "Corupt",
+    "trimZeroed": "Șters prin TRIM",
+    "unverified": "Neverificat"
   }
 }

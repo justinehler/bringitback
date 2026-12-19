@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} audiotrack",
     "opticalAudioTracks_other": "{{count}} audiotracks",
     "opticalTracks_one": "{{count}} track",
-    "opticalTracks_other": "{{count}} tracks"
+    "opticalTracks_other": "{{count}} tracks",
+    "autoNameCarved": "Gecarvde bestanden automatisch benoemen",
+    "autoNameCarvedDesc": "Gebruik ingesloten EXIF-, ID3- en documentmetadata om gecarvde bestanden automatisch een naam te geven."
   },
   "sidebar": {
     "files": "Bestanden",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Geen oudere controlepunten gevonden",
     "selectedSummary": "{{count}} geselecteerd",
     "overwrittenCount": "{{count}} overschreven",
-    "clearSelection": "Selectie wissen"
+    "clearSelection": "Selectie wissen",
+    "groupSimilarPhotos": "Vergelijkbare foto's groeperen",
+    "groupSimilarPhotosDesc": "Vouw visueel bijna identieke foto's samen (miniaturen en opnieuw opgeslagen kopieën) en behoud de hoogste kwaliteit.",
+    "lookingForSimilarPhotos": "Zoeken naar vergelijkbare foto's…",
+    "similarPhotosGrouped": "Vergelijkbare foto's gegroepeerd",
+    "similarPhotosSummary_one": "{{count}} vergelijkbare fotokopie",
+    "similarPhotosSummary_other": "{{count}} vergelijkbare fotokopieën"
   },
   "checkpoints": {
     "latestMerged": "Nieuwste (samengevoegde controlepunten)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} herstelbaar",
     "sessionsAndTrees": "Sessies en structuren",
     "session": "Sessie",
-    "alternateTree": "Alternatieve structuur"
+    "alternateTree": "Alternatieve structuur",
+    "shadowCopy": "Schaduwkopie",
+    "onlyChanges": "Alleen wijzigingen",
+    "onlyChangesTooltip": "Toon alleen bestanden die sinds dit tijdstip zijn toegevoegd, verwijderd of gewijzigd",
+    "diffSummary": "+{{added}} toegevoegd · {{modified}} gewijzigd · -{{deleted}} verwijderd"
   },
   "detail": {
     "fileDetailsAria": "Bestandsdetails",
@@ -436,7 +448,23 @@
     "pause": "Pauzeren",
     "mute": "Dempen",
     "unmute": "Dempen opheffen",
-    "seek": "Zoeken"
+    "seek": "Zoeken",
+    "mapfileIntegrity": "Image-integriteit",
+    "mapfileClean": "100% schoon",
+    "mapfileBadSectors_one": "{{count}} onleesbare sector",
+    "mapfileBadSectors_other": "{{count}} onleesbare sectoren",
+    "retryBadSectors": "Onleesbare sectoren opnieuw proberen",
+    "exportDomainMap": "Domeinkaart exporteren",
+    "exportDomainMapTitle": "ddrescue-domeinkaart exporteren",
+    "domainMapSavedToast": "Domeinkaart opgeslagen.",
+    "retriedRecoveredToast": "{{size}} hersteld uit eerder onleesbare sectoren.",
+    "retriedNoChangeToast": "Geen extra sectoren kunnen lezen bij opnieuw proberen.",
+    "repairWithReferencePhoto": "Herstellen met referentiefoto",
+    "pickReferencePhotoTitle": "Kies een onbeschadigde foto van dezelfde camera",
+    "saveRepairedPhotoTitle": "Herstelde foto opslaan",
+    "photoRepairedToast": "“{{name}}” hersteld",
+    "inspectNestedImage": "In schijfimage kijken",
+    "nestedImageOpenedToast": "Geneste schijfimage “{{name}}” geopend"
   },
   "inspector": {
     "fsRecord": "Bestandssysteemrecord",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Gestopt. De gedeeltelijke kopie is onvolledig; verwijder deze of begin opnieuw.",
     "isoImageDesc": "ISO-image (.iso), standaard kopie met 2048-byte sectoren, leesbaar door BringItBack en schijfhulpmiddelen.",
     "opticalProfileTitle": "Standaardinstellingen voor optische schijf toegepast",
-    "opticalProfileBody": "Gebruikt 2048-byte sectoren, 1 MiB overslaan bij radiale krassen en 2 herhaalpogingen opgeslagen als .iso-image. Diepe krassen kunnen ertoe leiden dat het station meerdere seconden per sector opnieuw probeert."
+    "opticalProfileBody": "Gebruikt 2048-byte sectoren, 1 MiB overslaan bij radiale krassen en 2 herhaalpogingen opgeslagen als .iso-image. Diepe krassen kunnen ertoe leiden dat het station meerdere seconden per sector opnieuw probeert.",
+    "minReadRate": "Trage sectoren overslaan",
+    "minReadRateDesc": "Sla gebieden onder deze leessnelheid over zodat gezonde delen eerst worden gered.",
+    "off": "Uit",
+    "pauseOnLatencyCliff": "Auto-pauze bij latentiepiek",
+    "pauseOnLatencyCliffDesc": "Pauzeer het maken van de image automatisch als leestijden plotseling pieken om de schijf te sparen.",
+    "latencyCliffTitle": "Leeslatentie schoot omhoog — image gepauzeerd om de schijf te beschermen",
+    "latencyCliffBody": "Normale leesacties duurden {{baseline}} ms; recente piekten naar {{recent}} ms ({{count}} trage leesacties op rij).",
+    "skippedSlowBytes": "{{size}} aan zeer trage sectoren overgeslagen (bewaard in het map-bestand voor later)."
   },
   "partitions": {
     "title": "Verloren partities zoeken",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "Een ZFS-opslagpool opgebouwd uit een of meer vdevs.",
     "zfsPoolNote": "Datasets worden weergegeven als volumes. Voor versleutelde datasets wordt vóór het scannen om de wachtwoordzin of ruwe sleutel gevraagd.",
     "btrfsPoolNote": "Elke schijf is nodig, tenzij de gegevens zijn gespiegeld (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Enkele leden van de pool ontbreken; leesbare gegevens op aangesloten schijven kunnen nog worden gescand."
+    "poolDegradedNote": "Enkele leden van de pool ontbreken; leesbare gegevens op aangesloten schijven kunnen nog worden gescand.",
+    "autoDetectLayout": "Indeling automatisch detecteren",
+    "autoDetectLayoutTooltip": "Inspecteer ruwe stripes om RAID-niveau, blokgrootte, offset en schijfvolgorde te schatten",
+    "detectingLayout": "Detecteren…",
+    "detectedLayoutsHeading": "Gedetecteerde RAID-indelingen",
+    "dataOffsetLabel": "Offset {{offset}}",
+    "layoutDetectedToast": "Indeling gedetecteerd: {{summary}}",
+    "noLayoutDetected": "Geen overeenkomende RAID-indeling automatisch gevonden."
   },
   "rawSearch": {
     "title": "Ruw zoeken",
@@ -980,7 +1023,12 @@
     "savedClipToast": "{{name}} opgeslagen ({{size}})",
     "savedPartialClipToast": "{{name}} opgeslagen — sommige delen ontbraken",
     "cssEncrypted": "CSS-versleuteld",
-    "cssEncryptedTooltip": "Commerciële dvd-kopieerbeveiliging (CSS) gedetecteerd. BringItBack omzeilt geen versleuteling."
+    "cssEncryptedTooltip": "Commerciële dvd-kopieerbeveiliging (CSS) gedetecteerd. BringItBack omzeilt geen versleuteling.",
+    "referenceVideo": "Referentievideo van dezelfde camera",
+    "referenceVideoDesc": "Helpt gefragmenteerde clips zonder moov-index opnieuw op te bouwen en audiotracks te behouden.",
+    "pickReferenceTitle": "Kies een onbeschadigde video van dezelfde camera",
+    "audioFrames_one": "{{count}} audioframe",
+    "audioFrames_other": "{{count}} audioframes"
   },
   "actions": {
     "openedImageToast": "{{name}} alleen-lezen geopend",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Scan alleen-lezen gekoppeld.",
     "stoppedToast": "Koppeling gestopt.",
     "copyFailed": "Kon de opdracht niet kopiëren. Selecteer en kopieer deze handmatig.",
-    "error": "Kon de scan niet koppelen"
+    "error": "Kon de scan niet koppelen",
+    "introWindows": "Blader door de bestanden van deze scan in Verkenner via een lokale alleen-lezen WebDAV-koppeling. Er kan niets worden geschreven.",
+    "manualHintWindows": "Voer dit uit in de Opdrachtprompt of PowerShell om een alleen-lezen stationsletter te koppelen."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR-schijf (Shingled Magnetic Recording) — achtergrondopruiming kan verwijderde sectoren wissen.",
+    "unlockWdDrive": "WD-schijf ontgrendelen",
+    "unlockWdTitle": "WD-bridge op “{{name}}” ontgrendelen",
+    "unlockWdBody": "Deze Western Digital-behuizing versleutelt sectoren via de USB-bridge. Voer het schijfwachtwoord in of laat leeg als er geen wachtwoord is ingesteld.",
+    "wdPasswordOptional": "Schijfwachtwoord (leeg laten indien geen)",
+    "wdPasswordPlaceholder": "Optioneel wachtwoord"
+  },
+  "chk": {
+    "bannerText": "Er zijn Windows CHKDSK-fragmenten (FOUND.000 / .CHK) gevonden op dit volume.",
+    "identifyAndSplit": ".CHK-bestanden herkennen & splitsen",
+    "analyzing": "Analyseren…",
+    "modalTitle": "Herkende .CHK-bestanden",
+    "noResults": "Geen herkenbare bestandskoppen gevonden in de .CHK-fragmenten.",
+    "resultsSummary_one": "{{count}} herstelbaar bestand gevonden in .CHK-fragmenten.",
+    "resultsSummary_other": "{{count}} herstelbare bestanden gevonden in .CHK-fragmenten."
+  },
+  "verify": {
+    "verdictLabel": "Verificatie",
+    "dimensions": "Afmetingen",
+    "intact": "Intact",
+    "repairable": "Herstelbaar",
+    "truncated": "Afgekapt",
+    "corrupt": "Beschadigd",
+    "trimZeroed": "Gewist door TRIM",
+    "unverified": "Niet geverifieerd"
   }
 }

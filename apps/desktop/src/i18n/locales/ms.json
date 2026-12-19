@@ -184,7 +184,9 @@
     "opticalSessions_other": "{{count}} sesi",
     "opticalDataTracks_other": "{{count}} trek data",
     "opticalAudioTracks_other": "{{count}} trek audio",
-    "opticalTracks_other": "{{count}} trek"
+    "opticalTracks_other": "{{count}} trek",
+    "autoNameCarved": "Namakan fail ukiran secara automatik",
+    "autoNameCarvedDesc": "Gunakan metadata EXIF, ID3 dan dokumen terbenam untuk menamakan fail imbasan mendalam secara automatik."
   },
   "sidebar": {
     "files": "Fail",
@@ -323,7 +325,12 @@
     "emptyNoCheckpoints": "Tiada checkpoint lama ditemui",
     "selectedSummary": "{{count}} dipilih",
     "overwrittenCount": "{{count}} ditulis ganti",
-    "clearSelection": "Kosongkan pilihan"
+    "clearSelection": "Kosongkan pilihan",
+    "groupSimilarPhotos": "Kumpulkan foto serupa",
+    "groupSimilarPhotosDesc": "Lipat foto yang hampir sama secara visual (lakaran kecil dan salinan disimpan semula), mengekalkan kualiti terbaik.",
+    "lookingForSimilarPhotos": "Mencari foto yang serupa secara visual…",
+    "similarPhotosGrouped": "Foto serupa dikumpulkan",
+    "similarPhotosSummary_other": "{{count}} salinan foto serupa"
   },
   "checkpoints": {
     "latestMerged": "Terkini (checkpoint digabungkan)",
@@ -336,7 +343,11 @@
     "recoverableCount": "{{count}} boleh dipulihkan",
     "sessionsAndTrees": "Sesi & pepohon",
     "session": "Sesi",
-    "alternateTree": "Pepohon alternatif"
+    "alternateTree": "Pepohon alternatif",
+    "shadowCopy": "Salinan Bayangan",
+    "onlyChanges": "Perubahan sahaja",
+    "onlyChangesTooltip": "Tunjukkan hanya fail yang ditambah, dipadam atau diubah sejak masa ini",
+    "diffSummary": "+{{added}} ditambah · {{modified}} diubah · -{{deleted}} dipadam"
   },
   "detail": {
     "fileDetailsAria": "Butiran fail",
@@ -414,7 +425,22 @@
     "pause": "Jeda",
     "mute": "Senyapkan",
     "unmute": "Nyahsenyapkan",
-    "seek": "Lompat"
+    "seek": "Lompat",
+    "mapfileIntegrity": "Integriti imej",
+    "mapfileClean": "100% bersih",
+    "mapfileBadSectors_other": "{{count}} sektor tidak boleh dibaca",
+    "retryBadSectors": "Cuba semula sektor tidak boleh dibaca",
+    "exportDomainMap": "Eksport peta domain",
+    "exportDomainMapTitle": "Eksport peta domain ddrescue",
+    "domainMapSavedToast": "Peta domain disimpan.",
+    "retriedRecoveredToast": "Memulihkan {{size}} daripada sektor yang sebelum ini tidak boleh dibaca.",
+    "retriedNoChangeToast": "Tiada sektor tambahan dapat dibaca apabila dicuba semula.",
+    "repairWithReferencePhoto": "Baiki dengan foto rujukan",
+    "pickReferencePhotoTitle": "Pilih foto baik daripada kamera yang sama",
+    "saveRepairedPhotoTitle": "Simpan foto dibaiki",
+    "photoRepairedToast": "“{{name}}” dibaiki",
+    "inspectNestedImage": "Periksa dalam imej cakera",
+    "nestedImageOpenedToast": "Imej cakera tersarang “{{name}}” dibuka"
   },
   "inspector": {
     "fsRecord": "Rekod sistem fail",
@@ -767,7 +793,15 @@
     "stoppedNoMap": "Dihentikan. Imej separa tidak lengkap; padamkannya atau mulakan semula.",
     "isoImageDesc": "Imej ISO (.iso), salinan sektor piawai 2048 bait yang boleh dibaca oleh BringItBack dan alat cakera.",
     "opticalProfileTitle": "Lalai penyelamatan cakera optik digunakan",
-    "opticalProfileBody": "Menggunakan sektor 2048 bait, langkauan 1 MiB untuk calar jejarian, dan 2 laluan cuba semula disimpan sebagai imej .iso. Calar teruk boleh menyebabkan pemacu mencuba semula beberapa saat bagi setiap sektor."
+    "opticalProfileBody": "Menggunakan sektor 2048 bait, langkauan 1 MiB untuk calar jejarian, dan 2 laluan cuba semula disimpan sebagai imej .iso. Calar teruk boleh menyebabkan pemacu mencuba semula beberapa saat bagi setiap sektor.",
+    "minReadRate": "Langkau bacaan perlahan",
+    "minReadRateDesc": "Langkau kawasan di bawah kadar bacaan ini supaya bahagian sihat diselamatkan dahulu.",
+    "off": "Mati",
+    "pauseOnLatencyCliff": "Jeda automatik pada lonjakan kependaman",
+    "pauseOnLatencyCliffDesc": "Jeda pengimejan secara automatik jika masa bacaan melonjak mendadak untuk melindungi pemacu.",
+    "latencyCliffTitle": "Kependaman bacaan melonjak mendadak — pengimejan dijeda untuk melindungi pemacu",
+    "latencyCliffBody": "Bacaan asas mengambil {{baseline}} ms; bacaan terkini melonjak ke {{recent}} ms ({{count}} bacaan perlahan berturut-turut).",
+    "skippedSlowBytes": "Melangkau {{size}} sektor sangat perlahan (disimpan dalam fail peta untuk disemak kemudian)."
   },
   "partitions": {
     "title": "Cari partisi hilang",
@@ -873,7 +907,14 @@
     "kindZfsPoolAbout": "Kumpulan storan ZFS yang dibina daripada satu atau lebih vdevs.",
     "zfsPoolNote": "Set data dipaparkan sebagai volum. Set data yang disulitkan akan meminta frasa laluan atau kunci mentah sebelum diimbas.",
     "btrfsPoolNote": "Setiap peranti diperlukan melainkan data dicerminkan (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Sesetengah ahli kumpulan tiada; data yang boleh dibaca pada cakera yang disambungkan masih boleh diimbas."
+    "poolDegradedNote": "Sesetengah ahli kumpulan tiada; data yang boleh dibaca pada cakera yang disambungkan masih boleh diimbas.",
+    "autoDetectLayout": "Kesan susun atur automatik",
+    "autoDetectLayoutTooltip": "Periksa jalur mentah untuk menganggar tahap RAID, saiz blok, ofset dan susunan cakera",
+    "detectingLayout": "Mengesan…",
+    "detectedLayoutsHeading": "Susun atur RAID dikesan",
+    "dataOffsetLabel": "Ofset {{offset}}",
+    "layoutDetectedToast": "Susun atur dikesan: {{summary}}",
+    "noLayoutDetected": "Tiada susun atur RAID sepadan dikesan secara automatik."
   },
   "rawSearch": {
     "title": "Carian mentah",
@@ -953,7 +994,11 @@
     "savedClipToast": "{{name}} disimpan ({{size}})",
     "savedPartialClipToast": "{{name}} disimpan — beberapa bahagian hilang",
     "cssEncrypted": "Disulitkan CSS",
-    "cssEncryptedTooltip": "Perlindungan salinan DVD komersial (CSS) dikesan. BringItBack tidak memintas penyulitan."
+    "cssEncryptedTooltip": "Perlindungan salinan DVD komersial (CSS) dikesan. BringItBack tidak memintas penyulitan.",
+    "referenceVideo": "Video rujukan daripada kamera yang sama",
+    "referenceVideoDesc": "Membantu membina semula klip terpecah tanpa indeks moov dan mengekalkan trek audio.",
+    "pickReferenceTitle": "Pilih video baik daripada kamera yang sama",
+    "audioFrames_other": "{{count}} bingkai audio"
   },
   "actions": {
     "openedImageToast": "{{name}} dibuka baca sahaja",
@@ -1075,6 +1120,35 @@
     "mountedToast": "Imbasan dilekapkan baca sahaja.",
     "stoppedToast": "Lekapan dihentikan.",
     "copyFailed": "Tidak dapat menyalin arahan. Pilih dan salin secara manual.",
-    "error": "Tidak dapat melekapkan imbasan"
+    "error": "Tidak dapat melekapkan imbasan",
+    "introWindows": "Semak imbas fail imbasan ini dalam File Explorer melalui lekapan WebDAV baca sahaja tempatan. Tiada apa boleh ditulis.",
+    "manualHintWindows": "Jalankan ini dalam Command Prompt atau PowerShell untuk memetakan huruf pemacu baca sahaja."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Pemacu SMR (Shingled Magnetic Recording) — pembersihan latar belakang mungkin memadam sektor yang dipadam.",
+    "unlockWdDrive": "Buka kunci pemacu WD",
+    "unlockWdTitle": "Buka kunci jambatan WD pada “{{name}}”",
+    "unlockWdBody": "Sarung Western Digital ini menyulitkan sektor melalui jambatan USB. Masukkan kata laluan pemacu atau biarkan kosong jika tiada.",
+    "wdPasswordOptional": "Kata laluan pemacu (kosongkan jika tiada)",
+    "wdPasswordPlaceholder": "Kata laluan pilihan"
+  },
+  "chk": {
+    "bannerText": "Serpihan Windows CHKDSK (FOUND.000 / .CHK) ditemui pada volum ini.",
+    "identifyAndSplit": "Kenal pasti & pisahkan fail .CHK",
+    "analyzing": "Menganalisis…",
+    "modalTitle": "Fail .CHK dikenal pasti",
+    "noResults": "Tiada pengepala fail yang boleh dikenal pasti ditemui dalam serpihan .CHK.",
+    "resultsSummary_other": "Mengenal pasti {{count}} fail boleh dipulihkan dalam serpihan .CHK."
+  },
+  "verify": {
+    "verdictLabel": "Pengesahan",
+    "dimensions": "Dimensi",
+    "intact": "Utuh",
+    "repairable": "Boleh dibaiki",
+    "truncated": "Terpotong",
+    "corrupt": "Rosak",
+    "trimZeroed": "Disifarkan oleh TRIM",
+    "unverified": "Belum disahkan"
   }
 }

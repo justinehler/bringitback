@@ -710,6 +710,8 @@ impl Backend {
             bad_areas: 0,
             read_rate_bps: 0,
             mapfile_path: Some(map_path.to_string_lossy().into_owned()),
+            latency_cliff: None,
+            skipped_slow_bytes: None,
         };
         self.emit_imaging(&p);
         let mut sector = 512u64;
@@ -768,6 +770,13 @@ impl Backend {
                 p.bad_bytes = x.bad_bytes;
                 p.bad_areas = x.bad_areas;
                 p.read_rate_bps = x.read_rate_bps;
+                p.latency_cliff = x.latency_cliff.as_ref().map(|lc| LatencyCliffInfo {
+                    baseline_p50_ms: lc.baseline_p50_ms,
+                    recent_p99_ms: lc.recent_p99_ms,
+                    consecutive_slow: lc.consecutive_slow,
+                    recommendation: lc.recommendation.clone(),
+                });
+                p.skipped_slow_bytes = (x.skipped_slow_bytes > 0).then_some(x.skipped_slow_bytes);
                 if last.elapsed() >= Duration::from_millis(150) {
                     last = Instant::now();
                     self.emit_imaging(&p);
@@ -856,6 +865,11 @@ pub(super) fn resolve_imaging_options(
         overwrite: true,
         mapfile_path: Some(map_path.to_path_buf()),
         stop_flag: stop,
+        min_read_rate_bps: req.min_read_rate_bps.or(defaults.min_read_rate_bps),
+        slow_read_timeout_ms: req.slow_read_timeout_ms.or(defaults.slow_read_timeout_ms),
+        pause_on_latency_cliff: req
+            .pause_on_latency_cliff
+            .unwrap_or(defaults.pause_on_latency_cliff),
         ..defaults
     }
 }

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowDown, ArrowUp, CalendarRange, Check, ChevronDown, ChevronRight, Copy, DatabaseBackup, EyeOff, FilterX, Pause, Play, RefreshCw, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
-import { bridge, type FsEntry } from "@/api/bridge";
-import { Button, Checkbox, ProgressBar, Spinner, Switch, cx, hasOpenModal } from "@/components/ui";
-import { formatBytes, formatCount } from "@/lib/format";
+import { ArrowDown, ArrowUp, CalendarRange, Check, ChevronDown, ChevronRight, Copy, DatabaseBackup, Disc3, EyeOff, FileSearch, FilterX, Images, Pause, Play, RefreshCw, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { bridge, type FsEntry, type RecoveredChkEntry } from "@/api/bridge";
+import { Button, Checkbox, Modal, ProgressBar, Spinner, Switch, Tag, cx, hasOpenModal } from "@/components/ui";
+import { formatBytes, formatCount, hex } from "@/lib/format";
 import { modKey } from "@/lib/platform";
 import {
   AUTO_FREEZE_SCROLL_PX,
@@ -23,8 +23,10 @@ import {
   roots,
   useAvailableExtensions,
   useDuplicateIndex,
+  useEffectiveDuplicateIndex,
   useFolderSelection,
   useFrozenListing,
+  usePerceptualDuplicateIndex,
   useSelectionSummary,
   useTimeline,
   viewKeyOf,
@@ -33,6 +35,7 @@ import {
 import { BUILTIN_PRESETS, DEFAULT_FILTERS, presetMatches, useApp, type DateRangeFilter, type FilterPreset, type Filters, type SizeFilter, type SortKey, type TypeFilter } from "@/state/store";
 import { COLS, GRID_GAP, GridTile, ListRow, ROW_H, computeGridMetrics, sourceLabel, useProgrammaticScrollGuard } from "./BrowserRows";
 import { CheckpointBar } from "./CheckpointBar";
+import { isNestedImageName } from "./DetailPane";
 import { PagedGridView, PagedListView, usePagedListing, usePagedTimeline } from "./PagedBrowser";
 import { TimelineScrubber, dateRangeLabel } from "./TimelineScrubber";
 
@@ -135,6 +138,7 @@ function MemoryFileBrowser({ timelineOpen, onToggleTimeline, onCloseTimeline }: 
       <UnifiedBrowserBar frozen={frozen} pendingNewCount={pendingNewCount} timelineOpen={timelineOpen} onToggleTimeline={onToggleTimeline} />
       {timelineOpen && <TimelineScrubber data={timeline} onClose={onCloseTimeline} />}
       <DuplicateBanner />
+      <ChkRecoveryBanner />
       {showCheckpointBar && <CheckpointBar />}
       {listing.items.length === 0 ? (
         <EmptyState />
@@ -160,6 +164,7 @@ function PagedFileBrowser({ timelineOpen, onToggleTimeline, onCloseTimeline }: B
       <UnifiedBrowserBar frozen={false} pendingNewCount={0} timelineOpen={timelineOpen} onToggleTimeline={onToggleTimeline} />
       {timelineOpen && <TimelineScrubber data={timeline} onClose={onCloseTimeline} />}
       <DuplicateBanner />
+      <ChkRecoveryBanner />
       {showCheckpointBar && <CheckpointBar />}
       {pl.total === 0 ? <EmptyState /> : layout === "list" ? <PagedListView pl={pl} /> : <PagedGridView pl={pl} />}
       <StatusBar fileCount={pl.fileCount} folderCount={pl.folderCount} />
@@ -258,6 +263,7 @@ function UnifiedBrowserBar({
   const setFilters = useApp((s) => s.setFilters);
   const autoFreezeListing = useApp((s) => s.autoFreezeListing);
   const sessionState = useApp((s) => s.session?.state ?? null);
+  const onlyEntryIdsSource = useApp((s) => s.onlyEntryIdsSource);
   const view = useApp((s) => s.view);
   const exts = useAvailableExtensions();
   const active = filtersActive(filters);
@@ -394,7 +400,7 @@ function UnifiedBrowserBar({
           </Chip>
         )}
 
-        {filters.onlyEntryIds && (
+        {filters.onlyEntryIds && onlyEntryIdsSource !== "checkpointDiff" && (
           <Chip active onClick={() => setFilters({ onlyEntryIds: null })} title={t("backupDiff.filterPillTooltip")}>
             <DatabaseBackup size={12} />
             {t("backupDiff.filterPill", { count: filters.onlyEntryIds.length })}
@@ -523,6 +529,11 @@ function PresetsMenu() {
   const applyPreset = useApp((s) => s.applyFilterPreset);
   const savePreset = useApp((s) => s.saveFilterPreset);
   const deletePreset = useApp((s) => s.deleteFilterPreset);
+  const foldPerceptual = useApp((s) => s.foldPerceptualDuplicates);
+  const perceptualGroups = useApp((s) => s.perceptualGroups);
+  const perceptualScanning = useApp((s) => s.perceptualScanning);
+  const setFoldPerceptual = useApp((s) => s.setFoldPerceptualDuplicates);
+  const runPerceptualScan = useApp((s) => s.runPerceptualDuplicateScan);
   const toast = useApp((s) => s.toast);
   const [open, setOpen] = useState(false);
   const [naming, setNaming] = useState(false);
@@ -619,12 +630,24 @@ function PresetsMenu() {
             </>
           )}
 
-          <div className="border-t border-line px-3 py-2.5">
+          <div className="flex flex-col gap-3 border-t border-line px-3 py-2.5">
             <Switch
               checked={filters.hideSystemFiles}
               onChange={(v) => setFilters({ hideSystemFiles: v })}
               label={t("browser.hideSystemFiles")}
               description={t("browser.hideSystemFilesDesc")}
+            />
+            <Switch
+              checked={foldPerceptual}
+              onChange={(v) => {
+                if (v && perceptualGroups.length === 0 && !perceptualScanning) {
+                  void runPerceptualScan();
+                } else {
+                  setFoldPerceptual(v);
+                }
+              }}
+              label={t("browser.groupSimilarPhotos")}
+              description={t("browser.groupSimilarPhotosDesc")}
             />
           </div>
 
@@ -714,51 +737,169 @@ function DuplicateBanner() {
   const setFold = useApp((s) => s.setFoldDuplicates);
   const cancel = useApp((s) => s.cancelDuplicateScan);
   const runScan = useApp((s) => s.runDuplicateScan);
+  const perceptualScanning = useApp((s) => s.perceptualScanning);
+  const foldPerceptual = useApp((s) => s.foldPerceptualDuplicates);
+  const setFoldPerceptual = useApp((s) => s.setFoldPerceptualDuplicates);
+  const runPerceptual = useApp((s) => s.runPerceptualDuplicateScan);
   const dup = useDuplicateIndex();
+  const perc = usePerceptualDuplicateIndex();
 
-  if (!scanning && dup.extraCount === 0) return null;
+  if (!scanning && dup.extraCount === 0 && !perceptualScanning && perc.extraCount === 0) return null;
 
-  if (scanning) {
+  if (scanning || perceptualScanning) {
     const frac = progress && progress.total > 0 ? progress.done / progress.total : 0;
     return (
       <div className="flex h-9 shrink-0 items-center gap-3 border-b border-line bg-canvas/60 px-3 text-[12px] text-muted">
         <Spinner size={12} />
-        <span className="shrink-0">{t("browser.lookingForDuplicates")}</span>
-        <ProgressBar value={frac} className="max-w-[220px] flex-1" />
-        {progress && progress.total > 0 && (
+        <span className="shrink-0">{perceptualScanning ? t("browser.lookingForSimilarPhotos") : t("browser.lookingForDuplicates")}</span>
+        {scanning && <ProgressBar value={frac} className="max-w-[220px] flex-1" />}
+        {scanning && progress && progress.total > 0 && (
           <span className="tnum shrink-0 font-mono text-[11px] text-subtle" dir="ltr">
             {formatCount(progress.done)} / {formatCount(progress.total)}
           </span>
         )}
-        <Button size="sm" variant="ghost" className="ms-auto" onClick={cancel}>
-          {t("common.cancel")}
-        </Button>
+        {scanning && (
+          <Button size="sm" variant="ghost" className="ms-auto" onClick={cancel}>
+            {t("common.cancel")}
+          </Button>
+        )}
       </div>
     );
   }
 
   const copies = dup.extraCount;
+  const percCopies = perc.extraCount;
   return (
-    <div className="flex h-9 shrink-0 items-center gap-2.5 border-b border-line bg-canvas/60 px-3 text-[12px] text-muted">
-      <Copy size={13} className={fold ? "text-accent" : "text-subtle"} />
+    <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-line bg-canvas/60 px-3 py-1 text-[12px] text-muted">
+      <Copy size={13} className={fold || foldPerceptual ? "text-accent" : "text-subtle"} />
       <span className="min-w-0 truncate">
-        <span className="tnum font-medium text-fg">{t("common.copyCount", { count: copies })}</span>{" "}
-        <span className="tnum font-mono text-[11px]" dir="ltr">
-          ({formatBytes(dup.redundantBytes)})
-        </span>{" "}
-        {fold ? t("browser.duplicatesFoldedSummary") : t("browser.duplicatesFoundSummary", { groups: t("common.groupCount", { count: groups.length }) })}
+        {copies > 0 ? (
+          <>
+            <span className="tnum font-medium text-fg">{t("common.copyCount", { count: copies })}</span>{" "}
+            <span className="tnum font-mono text-[11px]" dir="ltr">
+              ({formatBytes(dup.redundantBytes)})
+            </span>{" "}
+            {fold ? t("browser.duplicatesFoldedSummary") : t("browser.duplicatesFoundSummary", { groups: t("common.groupCount", { count: groups.length }) })}
+          </>
+        ) : (
+          <span className="tnum font-medium text-fg">{t("browser.similarPhotosSummary", { count: percCopies })}</span>
+        )}
       </span>
       <div className="ms-auto flex shrink-0 items-center gap-1">
-        {!fold && (
+        <Button
+          size="sm"
+          variant={foldPerceptual ? "secondary" : "ghost"}
+          icon={<Images size={12} />}
+          onClick={() => (percCopies > 0 ? setFoldPerceptual(!foldPerceptual) : void runPerceptual())}
+          title={t("browser.groupSimilarPhotosDesc")}
+        >
+          {foldPerceptual ? t("browser.similarPhotosGrouped") : t("browser.groupSimilarPhotos")}
+        </Button>
+        {copies > 0 && !fold && (
           <Button size="sm" variant="ghost" onClick={() => void runScan()} title={t("browser.rescanTooltip")}>
             {t("browser.rescan")}
           </Button>
         )}
-        <Button size="sm" variant={fold ? "ghost" : "secondary"} onClick={() => setFold(!fold)}>
-          {fold ? t("browser.showAll") : t("browser.foldDuplicates")}
-        </Button>
+        {copies > 0 && (
+          <Button size="sm" variant={fold ? "ghost" : "secondary"} onClick={() => setFold(!fold)}>
+            {fold ? t("browser.showAll") : t("browser.foldDuplicates")}
+          </Button>
+        )}
       </div>
     </div>
+  );
+}
+
+/* ----------------------------- FOUND.000 / .CHK --------------------------- */
+
+function ChkRecoveryBanner() {
+  const { t } = useTranslation();
+  const session = useApp((s) => s.session);
+  const extCounts = useApp((s) => s.extCounts);
+  const entries = useApp((s) => s.entries);
+  const rev = useApp((s) => s.rev);
+  const toast = useApp((s) => s.toast);
+  const [busy, setBusy] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [results, setResults] = useState<RecoveredChkEntry[]>([]);
+
+  const hasChk = useMemo(() => {
+    void rev;
+    if (extCounts.has("chk")) return true;
+    for (const e of entries.values()) {
+      if (e.kind === "folder" && /^found\.\d{3}$/i.test(e.name)) return true;
+      if (e.kind === "file" && /\.chk$/i.test(e.name)) return true;
+    }
+    return false;
+  }, [extCounts, entries, rev]);
+
+  if (!session || !hasChk) return null;
+
+  const analyze = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const found = await bridge().analyzeChkFiles(session.deviceId, session.partitionId);
+      setResults(found);
+      setModalOpen(true);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-2 border-b border-line bg-partial-soft/50 px-3 py-1 text-[12px] text-muted">
+        <FileSearch size={13} className="shrink-0 text-partial" />
+        <span className="min-w-0 flex-1 truncate text-fg">{t("chk.bannerText")}</span>
+        <Button size="sm" variant="secondary" disabled={busy} icon={busy ? <Spinner size={12} /> : <FileSearch size={12} />} onClick={() => void analyze()}>
+          {busy ? t("chk.analyzing") : t("chk.identifyAndSplit")}
+        </Button>
+      </div>
+      <Modal
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        width={640}
+        icon={<FileSearch size={16} className="text-accent" />}
+        title={t("chk.modalTitle")}
+        footer={
+          <Button variant="primary" onClick={() => setModalOpen(false)}>
+            {t("common.done")}
+          </Button>
+        }
+      >
+        {results.length === 0 ? (
+          <p className="py-4 text-center text-[12.5px] text-muted">{t("chk.noResults")}</p>
+        ) : (
+          <div className="flex flex-col gap-3">
+            <p className="text-[12.5px] text-muted">{t("chk.resultsSummary", { count: results.length })}</p>
+            <div className="scroll-quiet max-h-[360px] divide-y divide-line overflow-y-auto rounded-[9px] border border-line">
+              {results.map((r, i) => (
+                <div key={`${r.sourceChkPath}:${r.sliceOffset}:${i}`} className="flex items-start justify-between gap-3 px-3 py-2 text-[12px]">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate font-medium text-fg" dir="ltr">
+                        {r.proposedName}
+                      </span>
+                      <Tag tone="accent">{r.format}</Tag>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-subtle" dir="ltr">
+                      {r.sourceChkPath} · {hex(r.sliceOffset)} · {formatBytes(r.sliceLen)}
+                    </div>
+                    {r.matchReasons.length > 0 && <div className="mt-0.5 text-[11px] text-muted">{r.matchReasons.join(" · ")}</div>}
+                  </div>
+                  <span className="shrink-0 font-mono text-[11px] text-subtle" dir="ltr">
+                    {Math.round(r.confidence * 100)}%
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </Modal>
+    </>
   );
 }
 
@@ -774,15 +915,27 @@ function useRowInteractions(items: FsEntry[], indexById: ReadonlyMap<string, num
   const entries = useApp((s) => s.entries);
   const entryMeta = useApp((s) => s.entryMeta);
   const filters = useApp((s) => s.filters);
-  const foldDuplicates = useApp((s) => s.foldDuplicates);
-  const dupIndex = useDuplicateIndex();
+  const effectiveDup = useEffectiveDuplicateIndex();
   const anchor = useRef<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{ entry: FsEntry; x: number; y: number } | null>(null);
 
-  const hideDup = foldDuplicates && dupIndex.hidden.size > 0 ? dupIndex.hidden : null;
+  const hideDup = effectiveDup.active ? effectiveDup.index.hidden : null;
   const filesOf = useCallback(
     (e: FsEntry) => (e.kind === "folder" ? matchingDescendantFiles(children, entries, entryMeta, e.id, filters, hideDup) : [e.id]),
     [children, entries, entryMeta, filters, hideDup],
   );
+
+  const onContextMenu = useCallback(
+    (e: FsEntry, ev: ReactMouseEvent) => {
+      if (e.kind !== "file" || !isNestedImageName(e.name)) return;
+      ev.preventDefault();
+      focus(e.id);
+      setCtxMenu({ entry: e, x: ev.clientX, y: ev.clientY });
+    },
+    [focus],
+  );
+
+  const closeCtxMenu = useCallback(() => setCtxMenu(null), []);
 
   const onClick = useCallback(
     (e: FsEntry, ev: ReactMouseEvent) => {
@@ -848,7 +1001,66 @@ function useRowInteractions(items: FsEntry[], indexById: ReadonlyMap<string, num
     [items, indexById, focusedId, focus, filesOf, toggleSelect, selection, onOpen],
   );
 
-  return { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect };
+  return { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, selection, toggleSelect };
+}
+
+function NestedImageContextMenu({ menu, onClose }: { menu: { entry: FsEntry; x: number; y: number } | null; onClose: () => void }) {
+  const { t } = useTranslation();
+  const session = useApp((s) => s.session);
+  const refreshDevices = useApp((s) => s.refreshDevices);
+  const startScan = useApp((s) => s.startScan);
+  const toast = useApp((s) => s.toast);
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menu, onClose]);
+
+  if (!menu || !session) return null;
+
+  const inspect = async () => {
+    const entry = menu.entry;
+    onClose();
+    try {
+      const res = await bridge().inspectNestedImage(session.id, entry.id);
+      const dev = "device" in res ? res.device : res;
+      await refreshDevices();
+      toast(t("detail.nestedImageOpenedToast", { name: dev.name }), "success", {
+        label: t("partitions.scanNow"),
+        run: () => void startScan(dev.id, dev.partitions[0]?.id ?? null, "quick"),
+      });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  return (
+    <div
+      role="menu"
+      onMouseDown={(e) => e.stopPropagation()}
+      style={{ left: menu.x, top: menu.y }}
+      className="anim-pop fixed z-50 min-w-[210px] overflow-hidden rounded-[9px] border border-line-strong bg-raised p-1 shadow-pop"
+    >
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => void inspect()}
+        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-start text-[12.5px] text-fg hover:bg-hover"
+      >
+        <Disc3 size={14} className="shrink-0 text-accent" />
+        <span>{t("detail.inspectNestedImage")}</span>
+      </button>
+    </div>
+  );
 }
 
 /* -------------------------------- list view ------------------------------ */
@@ -913,14 +1125,13 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
   const autoFreezeListing = useApp((s) => s.autoFreezeListing);
-  const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items, indexById);
+  const { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, selection, toggleSelect } = useRowInteractions(items, indexById);
   const onCheck = useCallback((e: FsEntry, v: boolean) => toggleSelect(filesOf(e), v), [toggleSelect, filesOf]);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const entries = useApp((s) => s.entries);
   const recoveredIds = useApp((s) => s.recoveredIds);
-  const fold = useApp((s) => s.foldDuplicates);
-  const dup = useDuplicateIndex();
-  const copiesOf = fold ? dup.copies : null;
+  const effectiveDup = useEffectiveDuplicateIndex();
+  const copiesOf = effectiveDup.active ? effectiveDup.index.copies : null;
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrollTopRef = useRef(0);
   const rafRef = useRef<number | null>(null);
@@ -1118,11 +1329,13 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
                 onClick={onClick}
                 onOpen={onOpen}
                 onCheck={onCheck}
+                onContextMenu={onContextMenu}
               />
             );
           })}
         </div>
       </div>
+      <NestedImageContextMenu menu={ctxMenu} onClose={closeCtxMenu} />
     </div>
   );
 }
@@ -1138,13 +1351,12 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
   const filters = useApp((s) => s.filters);
   const sort = useApp((s) => s.sort);
   const autoFreezeListing = useApp((s) => s.autoFreezeListing);
-  const { focusedId, onClick, onOpen, onKeyDown, filesOf, selection, toggleSelect } = useRowInteractions(items, indexById);
+  const { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, selection, toggleSelect } = useRowInteractions(items, indexById);
   const onCheck = useCallback((e: FsEntry, v: boolean) => toggleSelect(filesOf(e), v), [toggleSelect, filesOf]);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const recoveredIds = useApp((s) => s.recoveredIds);
-  const fold = useApp((s) => s.foldDuplicates);
-  const dup = useDuplicateIndex();
-  const copiesOf = fold ? dup.copies : null;
+  const effectiveDup = useEffectiveDuplicateIndex();
+  const copiesOf = effectiveDup.active ? effectiveDup.index.copies : null;
   const ref = useRef<HTMLDivElement>(null);
   const lastScrollTopRef = useRef(0);
   const rafRef = useRef<number | null>(null);
@@ -1306,6 +1518,7 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
                     onClick={onClick}
                     onOpen={onOpen}
                     onCheck={onCheck}
+                    onContextMenu={onContextMenu}
                   />
                 );
               })}
@@ -1313,6 +1526,7 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
           );
         })}
       </div>
+      <NestedImageContextMenu menu={ctxMenu} onClose={closeCtxMenu} />
     </div>
   );
 }

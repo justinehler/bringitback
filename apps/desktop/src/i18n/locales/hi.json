@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} ऑडियो ट्रैक",
     "opticalAudioTracks_other": "{{count}} ऑडियो ट्रैक",
     "opticalTracks_one": "{{count}} ट्रैक",
-    "opticalTracks_other": "{{count}} ट्रैक"
+    "opticalTracks_other": "{{count}} ट्रैक",
+    "autoNameCarved": "कार्व की गई फ़ाइलों का स्वतः नामकरण",
+    "autoNameCarvedDesc": "कच्ची स्कैन फ़ाइलों का स्वतः नाम रखने के लिए एम्बेडेड EXIF, ID3 और दस्तावेज़ मेटाडेटा का उपयोग करें।"
   },
   "sidebar": {
     "files": "फ़ाइलें",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "कोई पुराना चेकपॉइंट नहीं मिला",
     "selectedSummary": "{{count}} चयनित",
     "overwrittenCount": "{{count}} ओवरराइट की गईं",
-    "clearSelection": "चयन साफ़ करें"
+    "clearSelection": "चयन साफ़ करें",
+    "groupSimilarPhotos": "समान फ़ोटो समूहित करें",
+    "groupSimilarPhotosDesc": "दिखने में लगभग एक जैसी फ़ोटो (थंबनेल और फिर से सहेजी गई प्रतियाँ) समेटें और सर्वोत्तम गुणवत्ता रखें।",
+    "lookingForSimilarPhotos": "समान फ़ोटो खोजी जा रही हैं…",
+    "similarPhotosGrouped": "समान फ़ोटो समूहित",
+    "similarPhotosSummary_one": "{{count}} समान फ़ोटो प्रति",
+    "similarPhotosSummary_other": "{{count}} समान फ़ोटो प्रतियाँ"
   },
   "checkpoints": {
     "latestMerged": "नवीनतम (मर्ज किए गए चेकपॉइंट)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} रिकवर करने योग्य",
     "sessionsAndTrees": "सत्र और ट्री",
     "session": "सत्र",
-    "alternateTree": "वैकल्पिक ट्री"
+    "alternateTree": "वैकल्पिक ट्री",
+    "shadowCopy": "शैडो कॉपी",
+    "onlyChanges": "केवल परिवर्तन",
+    "onlyChangesTooltip": "केवल इस समय बिंदु के बाद जोड़ी, हटाई या बदली गई फ़ाइलें दिखाएँ",
+    "diffSummary": "+{{added}} जोड़ी गईं · {{modified}} बदली गईं · -{{deleted}} हटाई गईं"
   },
   "detail": {
     "fileDetailsAria": "फ़ाइल विवरण",
@@ -436,7 +448,23 @@
     "pause": "रोकें",
     "mute": "म्यूट करें",
     "unmute": "अनम्यूट करें",
-    "seek": "खोजें"
+    "seek": "खोजें",
+    "mapfileIntegrity": "इमेज अखंडता",
+    "mapfileClean": "100% साफ़",
+    "mapfileBadSectors_one": "{{count}} अपठनीय सेक्टर",
+    "mapfileBadSectors_other": "{{count}} अपठनीय सेक्टर",
+    "retryBadSectors": "अपठनीय सेक्टर फिर से आज़माएँ",
+    "exportDomainMap": "डोमेन मैप निर्यात करें",
+    "exportDomainMapTitle": "ddrescue डोमेन मैप निर्यात करें",
+    "domainMapSavedToast": "डोमेन मैप सहेजा गया।",
+    "retriedRecoveredToast": "पहले अपठनीय सेक्टर से {{size}} पुनर्प्राप्त हुआ।",
+    "retriedNoChangeToast": "पुनः प्रयास में कोई अतिरिक्त सेक्टर नहीं पढ़ा जा सका।",
+    "repairWithReferencePhoto": "संदर्भ फ़ोटो से मरम्मत करें",
+    "pickReferencePhotoTitle": "उसी कैमरे से एक सही फ़ोटो चुनें",
+    "saveRepairedPhotoTitle": "मरम्मत की गई फ़ोटो सहेजें",
+    "photoRepairedToast": "“{{name}}” की मरम्मत हो गई",
+    "inspectNestedImage": "डिस्क इमेज के भीतर देखें",
+    "nestedImageOpenedToast": "नेस्टेड डिस्क इमेज “{{name}}” खोली गई"
   },
   "inspector": {
     "fsRecord": "फ़ाइल-सिस्टम रिकॉर्ड",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "रुका हुआ। आंशिक इमेज अधूरी है; इसे हटाएँ या फिर से शुरू करें।",
     "isoImageDesc": "ISO इमेज (.iso), मानक 2048-बाइट सेक्टर कॉपी जिसे BringItBack और डिस्क टूल पढ़ सकते हैं।",
     "opticalProfileTitle": "ऑप्टिकल डिस्क रिकवरी डिफ़ॉल्ट लागू किए गए",
-    "opticalProfileBody": "2048-बाइट सेक्टर, रेडियल खरोंच के लिए 1 MiB स्किप-अहेड और .iso इमेज के रूप में सहेजे गए 2 रीट्राई पास उपयोग करता है। गहरी खरोंच पर ड्राइव प्रति सेक्टर कई सेकंड तक पुनः प्रयास कर सकती है।"
+    "opticalProfileBody": "2048-बाइट सेक्टर, रेडियल खरोंच के लिए 1 MiB स्किप-अहेड और .iso इमेज के रूप में सहेजे गए 2 रीट्राई पास उपयोग करता है। गहरी खरोंच पर ड्राइव प्रति सेक्टर कई सेकंड तक पुनः प्रयास कर सकती है।",
+    "minReadRate": "धीमी रीड छोड़ें",
+    "minReadRateDesc": "स्वस्थ हिस्सों को पहले बचाने के लिए इस गति से धीमे क्षेत्रों को छोड़ता है।",
+    "off": "बंद",
+    "pauseOnLatencyCliff": "विलंब उछाल पर स्वतः विराम",
+    "pauseOnLatencyCliffDesc": "यदि पढ़ने का समय अचानक बढ़ जाए तो ड्राइव की सुरक्षा के लिए इमेजिंग स्वतः रोकता है।",
+    "latencyCliffTitle": "ड्राइव की रीड लेटेंसी अचानक बढ़ गई — ड्राइव बचाने के लिए इमेजिंग रोकी गई",
+    "latencyCliffBody": "सामान्य रीड में {{baseline}} ms लगे; हालिया रीड {{recent}} ms तक पहुँचे (लगातार {{count}} धीमी रीड)।",
+    "skippedSlowBytes": "बहुत धीमे सेक्टर का {{size}} छोड़ा गया (बाद के लिए मैप फ़ाइल में सहेजा गया)।"
   },
   "partitions": {
     "title": "खोए हुए विभाजन खोजें",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "एक या अधिक vdevs से बना ZFS स्टोरेज पूल।",
     "zfsPoolNote": "डेटासेट वॉल्यूम के रूप में दिखाई देते हैं। एन्क्रिप्टेड डेटासेट स्कैन से पहले पासफ़्रेज़ या रॉ कुंजी मांगते हैं।",
     "btrfsPoolNote": "जब तक डेटा मिरर न किया गया हो (RAID1, RAID1C3, RAID10), हर डिवाइस आवश्यक है।",
-    "poolDegradedNote": "कुछ पूल सदस्य अनुपस्थित हैं; जुड़ी हुई डिस्क पर पठनीय डेटा अभी भी स्कैन किया जा सकता है।"
+    "poolDegradedNote": "कुछ पूल सदस्य अनुपस्थित हैं; जुड़ी हुई डिस्क पर पठनीय डेटा अभी भी स्कैन किया जा सकता है।",
+    "autoDetectLayout": "लेआउट स्वतः पहचानें",
+    "autoDetectLayoutTooltip": "RAID स्तर, ब्लॉक आकार, ऑफ़सेट और डिस्क क्रम का अनुमान लगाने के लिए कच्ची स्ट्राइप्स की जाँच करता है",
+    "detectingLayout": "पहचान जारी है…",
+    "detectedLayoutsHeading": "पहचाने गए RAID लेआउट",
+    "dataOffsetLabel": "ऑफ़सेट {{offset}}",
+    "layoutDetectedToast": "पहचाना गया लेआउट: {{summary}}",
+    "noLayoutDetected": "कोई मेल खाता RAID लेआउट स्वतः नहीं मिला।"
   },
   "rawSearch": {
     "title": "रॉ खोज",
@@ -980,7 +1023,12 @@
     "savedClipToast": "{{name}} सहेजा गया ({{size}})",
     "savedPartialClipToast": "{{name}} सहेजा गया — कुछ हिस्से लापता थे",
     "cssEncrypted": "CSS एन्क्रिप्टेड",
-    "cssEncryptedTooltip": "व्यावसायिक DVD कॉपी सुरक्षा (CSS) का पता चला है। BringItBack एन्क्रिप्शन को बायपास नहीं करता है।"
+    "cssEncryptedTooltip": "व्यावसायिक DVD कॉपी सुरक्षा (CSS) का पता चला है। BringItBack एन्क्रिप्शन को बायपास नहीं करता है।",
+    "referenceVideo": "उसी कैमरे का संदर्भ वीडियो",
+    "referenceVideoDesc": "बिना moov इंडेक्स वाले खंडित क्लिप फिर से बनाने और ऑडियो ट्रैक बचाने में मदद करता है।",
+    "pickReferenceTitle": "उसी कैमरे से एक सही वीडियो चुनें",
+    "audioFrames_one": "{{count}} ऑडियो फ़्रेम",
+    "audioFrames_other": "{{count}} ऑडियो फ़्रेम"
   },
   "actions": {
     "openedImageToast": "{{name}} केवल-पढ़ने के लिए खोला गया",
@@ -1113,6 +1161,36 @@
     "mountedToast": "स्कैन केवल-पढ़ने के लिए माउंट हो गया।",
     "stoppedToast": "माउंट बंद कर दिया गया।",
     "copyFailed": "कमांड कॉपी नहीं हो सका। इसे चुनें और मैन्युअल रूप से कॉपी करें।",
-    "error": "स्कैन माउंट नहीं हो सका"
+    "error": "स्कैन माउंट नहीं हो सका",
+    "introWindows": "स्थानीय केवल-पढ़ने योग्य WebDAV माउंट के माध्यम से File Explorer में इस स्कैन की फ़ाइलें देखें। इसमें कुछ भी लिखा नहीं जा सकता।",
+    "manualHintWindows": "केवल-पढ़ने योग्य ड्राइव अक्षर जोड़ने के लिए इसे Command Prompt या PowerShell में चलाएँ।"
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR ड्राइव — बैकग्राउंड क्लीनअप हटाए गए सेक्टर मिटा सकता है।",
+    "unlockWdDrive": "WD ड्राइव अनलॉक करें",
+    "unlockWdTitle": "“{{name}}” पर WD ब्रिज अनलॉक करें",
+    "unlockWdBody": "यह Western Digital एनक्लोज़र अपने USB ब्रिज से सेक्टर एन्क्रिप्ट करता है। ड्राइव का पासवर्ड दर्ज करें या पासवर्ड न होने पर खाली छोड़ दें।",
+    "wdPasswordOptional": "ड्राइव पासवर्ड (न हो तो खाली छोड़ें)",
+    "wdPasswordPlaceholder": "वैकल्पिक पासवर्ड"
+  },
+  "chk": {
+    "bannerText": "इस वॉल्यूम पर Windows CHKDSK खंड (FOUND.000 / .CHK) मिले हैं।",
+    "identifyAndSplit": ".CHK फ़ाइलें पहचानें व विभाजित करें",
+    "analyzing": "विश्लेषण जारी है…",
+    "modalTitle": "पहचानी गई .CHK फ़ाइलें",
+    "noResults": ".CHK खंडों के भीतर कोई पहचानने योग्य फ़ाइल हेडर नहीं मिला।",
+    "resultsSummary_one": ".CHK खंडों में {{count}} पुनर्प्राप्त करने योग्य फ़ाइल पहचानी गई।",
+    "resultsSummary_other": ".CHK खंडों में {{count}} पुनर्प्राप्त करने योग्य फ़ाइलें पहचानी गईं।"
+  },
+  "verify": {
+    "verdictLabel": "सत्यापन",
+    "dimensions": "आयाम",
+    "intact": "अक्षुण्ण",
+    "repairable": "मरम्मत योग्य",
+    "truncated": "अधूरी",
+    "corrupt": "क्षतिग्रस्त",
+    "trimZeroed": "TRIM द्वारा शून्य",
+    "unverified": "असत्यापित"
   }
 }

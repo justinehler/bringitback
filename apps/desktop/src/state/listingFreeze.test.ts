@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { DeviceInfo, FsEntry, ScanSession } from "../api/types";
 import { datasetFor, viewAt } from "../api/mock/dataset";
+import { createMockBridge } from "../api/mock/backend";
 import { initialDevices } from "../api/mock/devices";
 import { FS_LABEL } from "../lib/format";
 import {
@@ -104,6 +105,9 @@ describe("product invariants", () => {
     const s = useApp.getState();
     assert.equal(s.advancedOpen, true);
     assert.equal(s.foldDuplicates, false);
+    assert.equal(s.foldPerceptualDuplicates, false);
+    assert.equal(s.checkpointDiffOnly, false);
+    assert.equal(s.autoNameCarved, false);
     assert.deepEqual(s.filters, DEFAULT_FILTERS);
     assert.equal(DEFAULT_FILTERS.deletedOnly, false);
     assert.equal(DEFAULT_FILTERS.hideOverwritten, false);
@@ -398,6 +402,71 @@ describe("optical disc and legacy media rescue", () => {
     const bridgeTree = ds.checkpoints.find((c) => c.kind === "tree")!;
     assert.equal(bridgeTree.timestamp, "");
     assert.ok(viewAt(ds, bridgeTree.xid, false).length > 1);
+  });
+});
+
+describe("wave 5 contextual IPC & mock backend parity", () => {
+  it("stays silent on healthy drives and exposes all 12 new IPC commands in mock mode", async () => {
+    const b = createMockBridge();
+    const devs = await b.listDevices();
+    assert.ok(devs.length > 0);
+
+    // Healthy drives produce zero triage findings.
+    const triage = await b.runPrescanTriage("dev-t7", null);
+    assert.equal(triage.findings.length, 0);
+    assert.equal(triage.recommendedAction, "proceed");
+
+    // RAID parameter auto-detection returns ranked layouts.
+    const raid = await b.detectRaidParameters(["dev-t7", "dev-wd", "dev-sd"], 3);
+    assert.ok(raid.length >= 1);
+    assert.equal(raid[0]!.level, "raid5");
+    assert.equal(raid[0]!.memberOrder.length, 3);
+
+    // Normal drive scan returns null for mapfile health (no clutter).
+    const normalScan = await b.startScan({ deviceId: "dev-t7", partitionId: "t7-media", mode: "quick", autoNameCarved: false });
+    await b.cancelScan(normalScan.id);
+    const normalEntries = await b.getEntries(normalScan.id);
+    const firstFile = normalEntries.find((e) => e.kind === "file");
+    if (firstFile) {
+      assert.equal(await b.getEntryMapfileHealth(normalScan.id, firstFile.id), null);
+    }
+
+    // Disk image scan exposes mapfile integrity, domain map export, retry, diff, perceptual dedup, photo repair, nested inspect.
+    const imgDev = await b.openDiskImage("/tmp/sample.img");
+    assert.ok(imgDev);
+    const imgScan = await b.loadSession();
+    assert.ok(imgScan);
+    const diff = await b.diffCheckpoints(imgScan.id, null, null);
+    assert.ok(Array.isArray(diff.added) && Array.isArray(diff.deleted) && Array.isArray(diff.modified));
+    const perc = await b.findPerceptualDuplicates(imgScan.id, 8);
+    assert.ok(Array.isArray(perc));
+    const chk = await b.analyzeChkFiles("dev-sd", "sd-card");
+    assert.ok(Array.isArray(chk));
+    const imgEntries = await b.getEntries(imgScan.id);
+    const photo = imgEntries.find((e) => e.kind === "file" && e.category === "photo");
+    if (photo) {
+      const rep = await b.repairPhotoWithReference(imgScan.id, photo.id, "/tmp/ref.jpg", "/tmp/out.jpg");
+      assert.equal(rep.outPath, "/tmp/out.jpg");
+      const nested = await b.inspectNestedImage(imgScan.id, photo.id);
+      assert.ok("id" in nested || "device" in nested);
+    }
+    const domainOut = await b.exportEntryDomainMap(imgScan.id, [], "/tmp/domain.map", true);
+    assert.equal(domainOut.path, "/tmp/domain.map");
+    const retryRes = await b.retryEntryBadSectors({
+      sessionId: imgScan.id,
+      entryIds: [],
+      sourceDeviceId: imgScan.deviceId,
+      destImagePath: "/tmp/sample.img",
+    });
+    assert.equal(retryRes.remainingBadSectors, 0);
+    await b.closeSession(normalScan.id);
+    await b.closeSession(imgScan.id);
+
+    // CoreStorage & WD bridge unlocks return the unlocked DeviceInfo.
+    const unlockedCs = await b.unlockCoreStorage("t7-vault", "correct-horse", null);
+    assert.ok(unlockedCs.id);
+    const unlockedWd = await b.unlockWdBridge("dev-wd", null);
+    assert.equal(unlockedWd.id, "dev-wd");
   });
 });
 

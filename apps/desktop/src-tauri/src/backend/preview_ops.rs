@@ -589,7 +589,47 @@ impl Backend {
             .parent_id
             .and_then(|p| lock(&h.live).inode_of.get(&p).copied())
             .unwrap_or(0);
-        Ok(fs_entry(&e, &d, vol, view.xid, parent))
+        let mut entry = fs_entry(&e, &d, vol, view.xid, parent);
+        if e.kind == EntryKind::File && e.size > 0 && lock(&h.live).state != ScanState::Running {
+            let creds = h.creds();
+            if let Ok(report) = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
+                let _io = self.inner.io_priority.enter(&h.source_path);
+                Ok(bib_engine::verify_entry_deep(ctx, &e))
+            }) {
+                if report.verdict.is_some()
+                    || report.repair_hint.is_some()
+                    || report.dimensions.is_some()
+                {
+                    entry.verify = Some(VerifyResult {
+                        verdict: report.verdict,
+                        repair_hint: report.repair_hint,
+                        dimensions: report.dimensions,
+                    });
+                }
+            }
+        }
+        Ok(entry)
+    }
+
+    /// Runs deep structural verification (`bib_engine::verify_entry_deep`) on one entry.
+    pub fn verify_entry_deep(
+        &self,
+        session_id: &str,
+        entry_id: impl Into<EntryIdArg>,
+    ) -> BridgeResult<VerifyResult> {
+        let arg = entry_id.into();
+        let (h, view, id) = self.entry_view(session_id, arg.as_str())?;
+        let (e, _) = self.details(&h, &view, id)?;
+        let creds = h.creds();
+        let report = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
+            let _io = self.inner.io_priority.enter(&h.source_path);
+            Ok(bib_engine::verify_entry_deep(ctx, &e))
+        })?;
+        Ok(VerifyResult {
+            verdict: report.verdict,
+            repair_hint: report.repair_hint,
+            dimensions: report.dimensions,
+        })
     }
 
     /* -------------------------------- caches ------------------------------- */

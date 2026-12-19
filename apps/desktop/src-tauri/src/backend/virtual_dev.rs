@@ -11,8 +11,8 @@
 //!   recreates the same id, so saved scans of it reopen.
 //!
 //! Multi-device Btrfs filesystems and ZFS pools are grouped from their member disks
-//! (filesystem UUID / pool GUID) and registered as a read-only pool device that reads
-//! through the most complete member; the driver's missing-member and degraded-chunk
+//! (filesystem UUID / pool GUID) and opened across all member devices via
+//! [`Source::open_multi_pool`]; the driver's missing-member and degraded-chunk
 //! diagnostics travel with it as warnings.
 //!
 //! Nothing here writes to a member device. Destination checks walk down to the physical
@@ -82,6 +82,33 @@ pub(super) enum VirtualOrigin {
         partition_id: String,
         kind: ContainerKind,
     },
+    /// A standalone virtual source (unlocked WD Bridge drive or inspected nested disk image).
+    Standalone {
+        model: String,
+        detail: String,
+        crypto: HashMap<Option<u32>, EncryptedContainerInfo>,
+    },
+    /// An internal multi-device pool opened directly for a scan (`extra_device_ids`).
+    Pool,
+}
+
+/// Cached Core Storage volume metadata so `unlock_corestorage` can unlock an encrypted
+/// FileVault 2 logical volume (including multi-PV Fusion Drives) by candidate id or LV UUID.
+pub(super) struct CachedCoreStorage {
+    pub volume: bib_raid::AssembledCoreStorage,
+    pub name: String,
+    pub roots: Vec<PathBuf>,
+    pub member_ids: Vec<Option<String>>,
+}
+
+pub(super) struct StandaloneVirtualSpec {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub detail: String,
+    pub source: Source,
+    pub roots: Vec<PathBuf>,
+    pub temp_path: Option<PathBuf>,
 }
 
 /// A device held in memory and addressed as `bib-virtual:<id>`.
@@ -89,11 +116,16 @@ pub(super) struct VirtualDevice {
     pub id: String,
     pub name: String,
     pub device: Arc<dyn BlockDevice>,
+    /// Additional member devices for multi-device ZFS / Btrfs pools opened via
+    /// [`Source::open_multi_pool`].
+    pub extra_devices: Vec<Arc<dyn BlockDevice>>,
     /// Physical drives and image files underneath (for destination checks).
     pub roots: Vec<PathBuf>,
     pub origin: VirtualOrigin,
     /// Partitions and filesystems found on it.
     pub info: SourceInfo,
+    /// Optional scratch file or directory created for an inspected nested image.
+    pub temp_path: Option<PathBuf>,
 }
 
 /// A lost partition the user attached to a device.
@@ -153,7 +185,7 @@ pub(super) struct OpenedBlock {
     pub key: String,
 }
 
-fn hash_id(prefix: &str, parts: &[&str]) -> String {
+pub(super) fn hash_id(prefix: &str, parts: &[&str]) -> String {
     let joined = parts.join("\u{1f}");
     format!("{prefix}-{:016x}", fnv64(&joined))
 }
@@ -384,14 +416,6 @@ fn group_pools(found: &[(usize, PoolMember)]) -> Vec<PoolGroup> {
                     "{found} of {n} member disks found. Select the other member disks too; \
                      until then, files with data on the missing disks are marked damaged."
                 ),
-            );
-        }
-        if found > 1 && g.degraded > 0 {
-            g.warnings.push(
-                "This version reads the pool through its most complete member disk, so data \
-                 striped onto the other selected disks stays unreadable even though they are \
-                 connected."
-                    .into(),
             );
         }
     }
@@ -794,7 +818,12 @@ impl Backend {
         creds.pim = req.pim.filter(|p| *p > 0);
         let want_hidden = req.hidden == Some(true);
         let plain: Arc<dyn BlockDevice> = match info.kind {
-            ContainerKind::Luks1 | ContainerKind::Luks2 | ContainerKind::BitLocker => {
+            ContainerKind::Luks1
+            | ContainerKind::Luks2
+            | ContainerKind::BitLocker
+            | ContainerKind::WdBridge
+            | ContainerKind::EncryptedDmg
+            | ContainerKind::EncryptedQcow2 => {
                 if want_hidden {
                     return Err(BridgeError::InvalidInput(
                         "Only VeraCrypt volumes have hidden volumes.".into(),
@@ -838,12 +867,14 @@ impl Backend {
             id: id.clone(),
             name,
             device: plain,
+            extra_devices: Vec::new(),
             roots: block.roots,
             origin: VirtualOrigin::Container {
                 partition_id: req.partition_id.clone(),
                 kind: info.kind,
             },
             info: inspected,
+            temp_path: None,
         });
         lock(&self.inner.virtuals).insert(id.clone(), v);
         lock(&self.inner.containers).insert(req.partition_id.clone(), id);
@@ -911,9 +942,11 @@ impl Backend {
                             let mut e = EncryptionInfo::basic(
                                 match kind {
                                     ContainerKind::BitLocker => EncryptionKind::Bitlocker,
-                                    ContainerKind::Luks1 | ContainerKind::Luks2 => {
-                                        EncryptionKind::Luks
-                                    }
+                                    ContainerKind::Luks1
+                                    | ContainerKind::Luks2
+                                    | ContainerKind::EncryptedQcow2 => EncryptionKind::Luks,
+                                    ContainerKind::WdBridge => EncryptionKind::WdBridge,
+                                    ContainerKind::EncryptedDmg => EncryptionKind::Filevault,
                                     _ => EncryptionKind::Veracrypt,
                                 },
                                 false,
@@ -930,45 +963,76 @@ impl Backend {
         }
     }
 
-    /// Wire description of a registered virtual array.
+    /// Wire description of a registered virtual array or standalone virtual source.
     pub(super) fn virtual_device_info(&self, v: &VirtualDevice) -> Option<DeviceInfo> {
-        let VirtualOrigin::Array(vinfo) = &v.origin else {
-            return None;
-        };
         let unlocked = lock(&self.inner.unlocked).clone();
         let is_unlocked = |pid: &str| unlocked.contains_key(pid);
-        let mut d = convert::image_device(&v.id, &v.info, &is_unlocked, &|_| None);
-        d.name = v.name.clone();
-        d.model = kind_label(vinfo.kind).to_string();
-        d.node = vinfo.detail.clone();
-        d.image_path = None;
-        d.advisories = vec![Advisory {
-            code: AdvisoryCode::ImageReadOnly,
-            level: AdvisoryLevel::Info,
-            title: "Assembled read-only".into(),
-            body: "BringItBack reads this array from its member drives and never writes to \
-                   them."
-                .into(),
-        }];
-        if matches!(vinfo.kind, VirtualKind::BtrfsPool | VirtualKind::ZfsPool)
-            && !vinfo.warnings.is_empty()
-        {
-            d.advisories.push(Advisory {
-                code: AdvisoryCode::DegradedPool,
-                level: AdvisoryLevel::Caution,
-                title: "Some pool data can't be read".into(),
-                body: vinfo.warnings.join(" "),
-            });
+        match &v.origin {
+            VirtualOrigin::Array(vinfo) => {
+                let mut d = convert::image_device(&v.id, &v.info, &is_unlocked, &|_| None);
+                d.name = v.name.clone();
+                d.model = kind_label(vinfo.kind).to_string();
+                d.node = vinfo.detail.clone();
+                d.image_path = None;
+                d.advisories = vec![Advisory {
+                    code: AdvisoryCode::ImageReadOnly,
+                    level: AdvisoryLevel::Info,
+                    title: "Assembled read-only".into(),
+                    body: "BringItBack reads this array from its member drives and never writes \
+                           to them."
+                        .into(),
+                }];
+                if matches!(vinfo.kind, VirtualKind::BtrfsPool | VirtualKind::ZfsPool)
+                    && !vinfo.warnings.is_empty()
+                {
+                    d.advisories.push(Advisory {
+                        code: AdvisoryCode::DegradedPool,
+                        level: AdvisoryLevel::Caution,
+                        title: "Some pool data can't be read".into(),
+                        body: vinfo.warnings.join(" "),
+                    });
+                }
+                for p in &mut d.partitions {
+                    p.node = match split_partition_id(&p.id).and_then(|(_, n)| n) {
+                        Some(n) => format!("{} · partition {n}", v.name),
+                        None => format!("{} · whole volume", v.name),
+                    };
+                }
+                d.virtual_info = Some(vinfo.clone());
+                self.decorate_device(&mut d);
+                Some(d)
+            }
+            VirtualOrigin::Standalone {
+                model,
+                detail,
+                crypto,
+            } => {
+                let mut d = convert::image_device(&v.id, &v.info, &is_unlocked, &|n| {
+                    crypto.get(&n).cloned()
+                });
+                d.name = v.name.clone();
+                d.model = model.clone();
+                d.node = detail.clone();
+                d.image_path = None;
+                d.advisories = vec![Advisory {
+                    code: AdvisoryCode::ImageReadOnly,
+                    level: AdvisoryLevel::Info,
+                    title: "Opened read-only".into(),
+                    body: "BringItBack only reads this virtual volume; it never writes to the \
+                           underlying drive."
+                        .into(),
+                }];
+                for p in &mut d.partitions {
+                    p.node = match split_partition_id(&p.id).and_then(|(_, n)| n) {
+                        Some(n) => format!("{} · partition {n}", v.name),
+                        None => format!("{} · whole volume", v.name),
+                    };
+                }
+                self.decorate_device(&mut d);
+                Some(d)
+            }
+            VirtualOrigin::Container { .. } | VirtualOrigin::Pool => None,
         }
-        for p in &mut d.partitions {
-            p.node = match split_partition_id(&p.id).and_then(|(_, n)| n) {
-                Some(n) => format!("{} · partition {n}", v.name),
-                None => format!("{} · whole volume", v.name),
-            };
-        }
-        d.virtual_info = Some(vinfo.clone());
-        self.decorate_device(&mut d);
-        Some(d)
     }
 
     pub(super) fn virtual_devices(&self) -> Vec<DeviceInfo> {
@@ -1167,6 +1231,7 @@ impl Backend {
         let (opened, probes) = self.open_members(device_ids)?;
         let devs: Vec<Arc<dyn BlockDevice>> =
             opened.iter().map(|(_, b)| Arc::clone(&b.device)).collect();
+        self.cache_corestorage(&opened, &probes, &devs);
         let assembled = bib_raid::assemble_all(&devs);
         let registered: Vec<String> = lock(&self.inner.virtuals).keys().cloned().collect();
         let mut out = Vec::new();
@@ -1232,7 +1297,12 @@ impl Backend {
                 members,
             });
         }
+        // Only emit an unavailable fallback if members were detected on disk but
+        // `assemble_all` couldn't parse any volume map from them.
         for kind in [VirtualKind::CoreStorage, VirtualKind::StorageSpaces] {
+            if out.iter().any(|c| c.kind == kind) {
+                continue;
+            }
             let members: Vec<RaidMemberProbe> = probes
                 .iter()
                 .filter(|p| p.kind == Some(kind))
@@ -1250,9 +1320,9 @@ impl Backend {
                 fs: FilesystemKind::Unknown,
                 available: false,
                 error: Some(
-                    "This format needs its volume map; enter the layout manually to assemble \
-                     it."
-                    .into(),
+                    "The volume metadata on these members was incomplete or damaged; select \
+                     all member drives or enter the layout manually."
+                        .into(),
                 ),
                 warnings: Vec::new(),
                 members,
@@ -1260,6 +1330,49 @@ impl Backend {
             });
         }
         Ok(out)
+    }
+
+    /// Caches discovered Core Storage logical volumes (including FileVault 2 encrypted ones)
+    /// so `unlock_corestorage` can unlock them by candidate id or LV UUID.
+    fn cache_corestorage(
+        &self,
+        opened: &[(String, OpenedBlock)],
+        probes: &[RaidMemberProbe],
+        devs: &[Arc<dyn BlockDevice>],
+    ) {
+        let cs_vols = bib_raid::assemble_corestorage(devs);
+        if cs_vols.is_empty() {
+            return;
+        }
+        let roots: Vec<PathBuf> = dedup_paths(
+            opened
+                .iter()
+                .zip(probes)
+                .filter(|(_, p)| p.kind == Some(VirtualKind::CoreStorage))
+                .flat_map(|((_, b), _)| b.roots.clone()),
+        );
+        let member_ids: Vec<Option<String>> = opened
+            .iter()
+            .zip(probes)
+            .filter(|(_, p)| p.kind == Some(VirtualKind::CoreStorage))
+            .map(|((id, _), _)| Some(id.clone()))
+            .collect();
+        let mut cache = lock(&self.inner.corestorage);
+        for cs in cs_vols {
+            let name = corestorage_display_name(&cs);
+            let cid = candidate_id(VirtualKind::CoreStorage, &cs.lv_uuid, &name);
+            let uuid = cs.lv_uuid.clone();
+            let entry = Arc::new(CachedCoreStorage {
+                volume: cs,
+                name,
+                roots: roots.clone(),
+                member_ids: member_ids.clone(),
+            });
+            cache.insert(cid, Arc::clone(&entry));
+            if !uuid.is_empty() {
+                cache.insert(uuid, entry);
+            }
+        }
     }
 
     /// Btrfs filesystems and ZFS pools among the opened members (pure read-only probes).
@@ -1273,18 +1386,46 @@ impl Backend {
             found.iter().map(|(i, m)| (*i, m.detail.clone())).collect();
         group_pools(&found)
             .into_iter()
-            .map(|g| PoolGroupInfo {
-                member_details: details
-                    .iter()
-                    .filter(|(i, _)| g.members.contains(i))
-                    .cloned()
-                    .collect(),
-                group: g,
+            .map(|mut g| {
+                if g.members.len() > 1 {
+                    let pool_devs: Vec<Arc<dyn BlockDevice>> = g
+                        .members
+                        .iter()
+                        .filter_map(|&i| opened.get(i).map(|(_, b)| Arc::clone(&b.device)))
+                        .collect();
+                    if let Ok((_, mounted)) = self.inner.registry.open_multi_best(pool_devs) {
+                        let info = mounted.info();
+                        let mut warnings = json_strings(info.details.get("warnings"));
+                        let found_n = g.members.len() as u64;
+                        if let Some(n) = g.expected.filter(|n| *n > found_n) {
+                            warnings.insert(
+                                0,
+                                format!(
+                                    "{found_n} of {n} member disks found. Select the other \
+                                     member disks too; until then, files with data on the \
+                                     missing disks are marked damaged."
+                                ),
+                            );
+                        }
+                        g.warnings = warnings;
+                        if info.total_bytes > 0 {
+                            g.size = info.total_bytes;
+                        }
+                    }
+                }
+                PoolGroupInfo {
+                    member_details: details
+                        .iter()
+                        .filter(|(i, _)| g.members.contains(i))
+                        .cloned()
+                        .collect(),
+                    group: g,
+                }
             })
             .collect()
     }
 
-    fn open_members(&self, ids: &[String]) -> BridgeResult<OpenedMembers> {
+    pub(super) fn open_members(&self, ids: &[String]) -> BridgeResult<OpenedMembers> {
         if ids.is_empty() {
             return Err(BridgeError::InvalidInput(
                 "Choose the drives or partitions that belong to the array.".into(),
@@ -1325,6 +1466,7 @@ impl Backend {
         let (opened, probes) = self.open_members(&req.device_ids)?;
         let devs: Vec<Arc<dyn BlockDevice>> =
             opened.iter().map(|(_, b)| Arc::clone(&b.device)).collect();
+        self.cache_corestorage(&opened, &probes, &devs);
         let roots: Vec<PathBuf> = dedup_paths(opened.iter().flat_map(|(_, b)| b.roots.clone()));
         let mut registered = Vec::new();
         let mut errors = Vec::new();
@@ -1385,10 +1527,16 @@ impl Backend {
             {
                 continue;
             }
-            let Some((_, primary)) = g.members.first().and_then(|&i| opened.get(i)) else {
+            let mut pool_devs: Vec<Arc<dyn BlockDevice>> = g
+                .members
+                .iter()
+                .filter_map(|&i| opened.get(i).map(|(_, b)| Arc::clone(&b.device)))
+                .collect();
+            if pool_devs.is_empty() {
                 continue;
-            };
-            let device = Arc::clone(&primary.device);
+            }
+            let device = pool_devs.remove(0);
+            let extra_devices = pool_devs;
             let pool_roots: Vec<PathBuf> = dedup_paths(
                 g.members
                     .iter()
@@ -1405,10 +1553,11 @@ impl Backend {
                     member_ids.push(None);
                 }
             }
-            self.register_array(
+            self.register_array_with_extras(
                 cid.clone(),
                 g.name.clone(),
                 device,
+                extra_devices,
                 pool_roots,
                 VirtualDeviceInfo {
                     kind: g.kind,
@@ -1421,8 +1570,9 @@ impl Backend {
         }
         if registered.is_empty() {
             return Err(BridgeError::NotFound(if errors.is_empty() {
-                "No RAID, LVM, AppleRAID, dynamic-disk, Btrfs or ZFS pool metadata was found \
-                 on those drives. Enter the array's layout manually instead."
+                "No RAID, LVM, AppleRAID, Core Storage, Storage Spaces, dynamic-disk, Btrfs or \
+                 ZFS pool metadata was found on those drives. Enter the array's layout manually \
+                 instead."
                     .into()
             } else {
                 format!("The array couldn't be assembled: {}", errors.join("; "))
@@ -1557,10 +1707,27 @@ impl Backend {
         roots: Vec<PathBuf>,
         info: VirtualDeviceInfo,
     ) -> BridgeResult<()> {
-        let source = Source::from_device(
-            virtual_path(&id).to_string_lossy().into_owned(),
-            Arc::clone(&device),
-        )?;
+        self.register_array_with_extras(id, name, device, Vec::new(), roots, info)
+    }
+
+    fn register_array_with_extras(
+        &self,
+        id: String,
+        name: String,
+        device: Arc<dyn BlockDevice>,
+        extra_devices: Vec<Arc<dyn BlockDevice>>,
+        roots: Vec<PathBuf>,
+        info: VirtualDeviceInfo,
+    ) -> BridgeResult<()> {
+        let vpath = virtual_path(&id).to_string_lossy().into_owned();
+        let source = if extra_devices.is_empty() {
+            Source::from_device(vpath, Arc::clone(&device))?
+        } else {
+            let mut all = Vec::with_capacity(1 + extra_devices.len());
+            all.push(Arc::clone(&device));
+            all.extend(extra_devices.iter().cloned());
+            Source::open_multi_pool(all, vpath, &self.inner.registry)?
+        };
         let inspected = source.inspect(&self.inner.registry);
         lock(&self.inner.virtuals).insert(
             id.clone(),
@@ -1568,12 +1735,233 @@ impl Backend {
                 id,
                 name,
                 device,
+                extra_devices,
                 roots,
                 origin: VirtualOrigin::Array(info),
                 info: inspected,
+                temp_path: None,
             }),
         );
         Ok(())
+    }
+
+    /// Registers an internal multi-device pool (primary + extra devices) for `start_scan`
+    /// with `extra_device_ids` and returns its `bib-virtual:<id>` source path.
+    pub(super) fn register_scan_pool(
+        &self,
+        primary_device: Arc<dyn BlockDevice>,
+        primary_roots: Vec<PathBuf>,
+        primary_key: &str,
+        extra_device_ids: &[String],
+    ) -> BridgeResult<PathBuf> {
+        let mut all_devs = Vec::with_capacity(1 + extra_device_ids.len());
+        all_devs.push(Arc::clone(&primary_device));
+        let mut extra_devs = Vec::with_capacity(extra_device_ids.len());
+        let mut all_roots = primary_roots;
+        let mut keys = vec![primary_key.to_string()];
+        for id in extra_device_ids {
+            let b = self.open_block(id)?;
+            all_devs.push(Arc::clone(&b.device));
+            extra_devs.push(b.device);
+            all_roots.extend(b.roots);
+            keys.push(b.key);
+        }
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let id = hash_id("vpool", &key_refs);
+        let vpath = virtual_path(&id);
+        let source = Source::open_multi_pool(
+            all_devs,
+            vpath.to_string_lossy().into_owned(),
+            &self.inner.registry,
+        )?;
+        let inspected = source.inspect(&self.inner.registry);
+        lock(&self.inner.virtuals).insert(
+            id.clone(),
+            Arc::new(VirtualDevice {
+                id,
+                name: inspected.descriptor.name.clone(),
+                device: primary_device,
+                extra_devices: extra_devs,
+                roots: dedup_paths(all_roots.into_iter()),
+                origin: VirtualOrigin::Pool,
+                info: inspected,
+                temp_path: None,
+            }),
+        );
+        Ok(vpath)
+    }
+
+    /// Registers a standalone virtual device (unlocked WD Bridge drive or inspected nested
+    /// disk image) and returns its [`DeviceInfo`].
+    pub(super) fn register_standalone_virtual(
+        &self,
+        spec: StandaloneVirtualSpec,
+    ) -> BridgeResult<DeviceInfo> {
+        let inspected = spec.source.inspect(&self.inner.registry);
+        let crypto = Self::probe_containers(&spec.source, &inspected);
+        let device = spec.source.raw_device();
+        let v = Arc::new(VirtualDevice {
+            id: spec.id.clone(),
+            name: spec.name,
+            device,
+            extra_devices: Vec::new(),
+            roots: spec.roots,
+            origin: VirtualOrigin::Standalone {
+                model: spec.model,
+                detail: spec.detail,
+                crypto,
+            },
+            info: inspected,
+            temp_path: spec.temp_path,
+        });
+        let previous = lock(&self.inner.virtuals).insert(spec.id, Arc::clone(&v));
+        if let Some(old) = previous {
+            if old.temp_path.as_ref() != v.temp_path.as_ref() {
+                cleanup_temp_path(old.temp_path.as_deref());
+            }
+        }
+        self.virtual_device_info(&v)
+            .ok_or_else(|| BridgeError::NotFound("The virtual drive disappeared.".into()))
+    }
+
+    /// Unlocks an encrypted Apple Core Storage (FileVault 2) logical volume using a
+    /// passphrase or Personal Recovery Key and registers the decrypted volume as a
+    /// virtual device.
+    ///
+    /// `volume_id` may be a candidate id or LV UUID discovered by `probe_raid_members`,
+    /// or a device/partition id containing a single-PV Core Storage volume.
+    pub fn unlock_corestorage(
+        &self,
+        volume_id: &str,
+        passphrase: Option<&str>,
+        recovery_key: Option<&str>,
+    ) -> BridgeResult<DeviceInfo> {
+        let cred = match (
+            recovery_key.map(str::trim).filter(|s| !s.is_empty()),
+            passphrase.filter(|s| !s.is_empty()),
+        ) {
+            (Some(rk), _) => {
+                if rk.len() > 4096 {
+                    return Err(BridgeError::InvalidInput(
+                        "That recovery key is too long.".into(),
+                    ));
+                }
+                bib_raid::CoreStorageCredential::recovery_key(rk)
+            }
+            (None, Some(pw)) => {
+                if pw.len() > 4096 {
+                    return Err(BridgeError::InvalidInput(
+                        "That passphrase is too long.".into(),
+                    ));
+                }
+                bib_raid::CoreStorageCredential::passphrase(pw)
+            }
+            (None, None) => {
+                return Err(BridgeError::InvalidInput(
+                    "Enter a passphrase or Personal Recovery Key to unlock this Core Storage \
+                     volume."
+                        .into(),
+                ));
+            }
+        };
+
+        let cached = lock(&self.inner.corestorage).get(volume_id).cloned();
+        let (volume, name, roots, member_ids) = if let Some(c) = cached {
+            (
+                c.volume.clone(),
+                c.name.clone(),
+                c.roots.clone(),
+                c.member_ids.clone(),
+            )
+        } else {
+            let block = self.open_block(volume_id)?;
+            let vols = bib_raid::assemble_corestorage(&[Arc::clone(&block.device)]);
+            let vol = vols.into_iter().next().ok_or_else(|| {
+                BridgeError::NotFound(
+                    "No Apple Core Storage logical volume was found on that drive.".into(),
+                )
+            })?;
+            let name = corestorage_display_name(&vol);
+            (vol, name, block.roots, vec![Some(volume_id.to_string())])
+        };
+
+        let unlocked_dev = volume.unlock(&cred).map_err(|e| {
+            let msg = e.to_string();
+            let low = msg.to_ascii_lowercase();
+            if low.contains("passphrase")
+                || low.contains("password")
+                || low.contains("recovery key")
+                || low.contains("credential")
+                || low.contains("unwrap")
+                || low.contains("decrypt")
+                || low.contains("wrong")
+                || low.contains("mismatch")
+            {
+                BridgeError::BadCredentials(
+                    "That passphrase or Personal Recovery Key didn't unlock the Core Storage \
+                     volume. Check it and try again."
+                        .into(),
+                )
+            } else {
+                raid_error(e)
+            }
+        })?;
+
+        let cid = candidate_id(VirtualKind::CoreStorage, &volume.lv_uuid, &name);
+        let detail = format!(
+            "Core Storage (FileVault 2 unlocked) · {}",
+            bib_engine::format_bytes(unlocked_dev.len())
+        );
+        self.register_array(
+            cid.clone(),
+            name,
+            unlocked_dev,
+            roots,
+            VirtualDeviceInfo {
+                kind: VirtualKind::CoreStorage,
+                detail,
+                member_ids,
+                warnings: volume.warnings,
+            },
+        )?;
+        let v = self
+            .virtual_by_id(&cid)
+            .ok_or_else(|| BridgeError::NotFound("The unlocked volume disappeared.".into()))?;
+        self.virtual_device_info(&v)
+            .ok_or_else(|| BridgeError::NotFound("The unlocked volume disappeared.".into()))
+    }
+
+    /// Unlocks a Western Digital USB-to-SATA hardware-encrypted drive (`My Book`,
+    /// `My Passport`) via [`Source::open_wd_bridge`] and registers the decrypted device
+    /// as a read-only virtual source.
+    pub fn unlock_wd_bridge(
+        &self,
+        device_id: &str,
+        password: Option<&str>,
+    ) -> BridgeResult<DeviceInfo> {
+        if let Some(pw) = password {
+            if pw.len() > 4096 {
+                return Err(BridgeError::InvalidInput(
+                    "That password is too long.".into(),
+                ));
+            }
+        }
+        let block = self.open_block(device_id)?;
+        let source =
+            Source::open_wd_bridge(Arc::clone(&block.device), password, &self.inner.registry)?;
+        let id = hash_id("vwd", &[&block.key]);
+        let label = source.descriptor().name.clone();
+        let detail = format!("{label} · {}", bib_engine::format_bytes(source.len()));
+        let name = format!("{} (WD Bridge unlocked)", block.label);
+        self.register_standalone_virtual(StandaloneVirtualSpec {
+            id,
+            name,
+            model: "WD Bridge (unlocked)".into(),
+            detail,
+            source,
+            roots: block.roots,
+            temp_path: None,
+        })
     }
 
     /// Registers a custom [`BlockDevice`] (such as a simulated slow drive) as a virtual
@@ -1620,6 +2008,7 @@ impl Backend {
                     lock(&self.inner.unlocked).remove(partition_id);
                 }
                 self.stop_users_of(&virtual_path(device_id));
+                cleanup_temp_path(v.temp_path.as_deref());
                 Ok(())
             }
             None => Err(BridgeError::NotFound(
@@ -1671,7 +2060,9 @@ impl Backend {
         if let Some(vid) = source_path.strip_prefix(VIRTUAL_PREFIX) {
             let v = self.virtual_by_id(vid)?;
             return match &v.origin {
-                VirtualOrigin::Array(_) => Some((v.id.clone(), None)),
+                VirtualOrigin::Array(_)
+                | VirtualOrigin::Standalone { .. }
+                | VirtualOrigin::Pool => Some((v.id.clone(), None)),
                 VirtualOrigin::Container { partition_id, .. } => {
                     pid_device(partition_id).map(|d| (d.to_string(), Some(partition_id.clone())))
                 }
@@ -1728,7 +2119,7 @@ fn candidate_id(kind: VirtualKind, uuid: &str, name: &str) -> String {
     hash_id("vdev", &[&k, uuid, name])
 }
 
-fn dedup_paths(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+pub(super) fn dedup_paths(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for p in paths {
         if !out.contains(&p) {
@@ -1736,6 +2127,31 @@ fn dedup_paths(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+fn corestorage_display_name(cs: &bib_raid::AssembledCoreStorage) -> String {
+    if cs.lv_name.is_empty() {
+        if cs.lvg_name.is_empty() {
+            "Core Storage volume".into()
+        } else {
+            cs.lvg_name.clone()
+        }
+    } else if cs.lvg_name.is_empty() {
+        cs.lv_name.clone()
+    } else {
+        format!("{}/{}", cs.lvg_name, cs.lv_name)
+    }
+}
+
+pub(super) fn cleanup_temp_path(path: Option<&Path>) {
+    let Some(p) = path else {
+        return;
+    };
+    if p.is_dir() {
+        let _ = std::fs::remove_dir_all(p);
+    } else {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 fn probe_fs(inner: &Inner, dev: &dyn BlockDevice) -> FilesystemKind {
@@ -1764,9 +2180,17 @@ pub(super) fn source_roots(inner: &Inner, path: &Path) -> Vec<PathBuf> {
 pub(super) fn open_virtual(inner: &Inner, path: &Path) -> Option<BridgeResult<Source>> {
     let s = path.to_string_lossy().into_owned();
     if let Some(id) = s.strip_prefix(VIRTUAL_PREFIX) {
-        let dev = lock(&inner.virtuals).get(id).map(|v| Arc::clone(&v.device));
-        return Some(match dev {
-            Some(d) => Source::from_device(s.clone(), d).map_err(BridgeError::from),
+        let entry = lock(&inner.virtuals)
+            .get(id)
+            .map(|v| (Arc::clone(&v.device), v.extra_devices.clone()));
+        return Some(match entry {
+            Some((d, extras)) if !extras.is_empty() => {
+                let mut all = Vec::with_capacity(1 + extras.len());
+                all.push(d);
+                all.extend(extras);
+                Source::open_multi_pool(all, s.clone(), &inner.registry).map_err(BridgeError::from)
+            }
+            Some((d, _)) => Source::from_device(s.clone(), d).map_err(BridgeError::from),
             None => Err(BridgeError::NotFound(
                 "This virtual drive isn't open: unlock the volume or assemble the array again."
                     .into(),

@@ -226,7 +226,9 @@
     "opticalAudioTracks_other": "{{count}} audio zapisa",
     "opticalTracks_one": "{{count}} zapis",
     "opticalTracks_few": "{{count}} zapisa",
-    "opticalTracks_other": "{{count}} zapisa"
+    "opticalTracks_other": "{{count}} zapisa",
+    "autoNameCarved": "Automatski imenuj izdvojene datoteke",
+    "autoNameCarvedDesc": "Koristi ugrađene EXIF, ID3 i metapodatke dokumenata za automatsko imenovanje sirovih datoteka."
   },
   "sidebar": {
     "files": "Datoteke",
@@ -367,7 +369,14 @@
     "emptyNoCheckpoints": "Nisu pronađene starije kontrolne točke",
     "selectedSummary": "Odabrano: {{count}}",
     "overwrittenCount": "prepisano: {{count}}",
-    "clearSelection": "Poništi odabir"
+    "clearSelection": "Poništi odabir",
+    "groupSimilarPhotos": "Grupiraj slične fotografije",
+    "groupSimilarPhotosDesc": "Sažima vizualno gotovo identične fotografije (minijature i ponovno spremljene kopije), čuvajući najkvalitetniju.",
+    "lookingForSimilarPhotos": "Traženje vizualno sličnih fotografija…",
+    "similarPhotosGrouped": "Slične fotografije grupirane",
+    "similarPhotosSummary_one": "{{count}} slična kopija fotografije",
+    "similarPhotosSummary_few": "{{count}} slične kopije fotografija",
+    "similarPhotosSummary_other": "{{count}} sličnih kopija fotografija"
   },
   "checkpoints": {
     "latestMerged": "Najnovije (spojene kontrolne točke)",
@@ -380,7 +389,11 @@
     "recoverableCount": "moguće oporaviti: {{count}}",
     "sessionsAndTrees": "Sesije i stabla",
     "session": "Sesija",
-    "alternateTree": "Alternativno stablo"
+    "alternateTree": "Alternativno stablo",
+    "shadowCopy": "Kopija u sjeni",
+    "onlyChanges": "Samo promjene",
+    "onlyChangesTooltip": "Prikaži samo datoteke dodane, izbrisane ili izmijenjene od ovog trenutka",
+    "diffSummary": "+{{added}} dodano · {{modified}} izmijenjeno · -{{deleted}} izbrisano"
   },
   "detail": {
     "fileDetailsAria": "Pojedinosti o datoteci",
@@ -458,7 +471,24 @@
     "pause": "Pauziraj",
     "mute": "Isključi zvuk",
     "unmute": "Uključi zvuk",
-    "seek": "Premotaj"
+    "seek": "Premotaj",
+    "mapfileIntegrity": "Cjelovitost slike",
+    "mapfileClean": "100% čista",
+    "mapfileBadSectors_one": "{{count}} nečitljiv sektor",
+    "mapfileBadSectors_few": "{{count}} nečitljiva sektora",
+    "mapfileBadSectors_other": "{{count}} nečitljivih sektora",
+    "retryBadSectors": "Ponovno pokušaj nečitljive sektore",
+    "exportDomainMap": "Izvezi kartu domene",
+    "exportDomainMapTitle": "Izvezi ddrescue kartu domene",
+    "domainMapSavedToast": "Karta domene spremljena.",
+    "retriedRecoveredToast": "Oporavljeno {{size}} iz prethodno nečitljivih sektora.",
+    "retriedNoChangeToast": "Nije bilo moguće pročitati dodatne sektore.",
+    "repairWithReferencePhoto": "Popravi pomoću referentne fotografije",
+    "pickReferencePhotoTitle": "Odaberite ispravnu fotografiju s iste kamere",
+    "saveRepairedPhotoTitle": "Spremi popravljenu fotografiju",
+    "photoRepairedToast": "Popravljeno „{{name}}“",
+    "inspectNestedImage": "Pregledaj unutar slike diska",
+    "nestedImageOpenedToast": "Otvorena ugniježđena slika diska „{{name}}“"
   },
   "inspector": {
     "fsRecord": "Zapis datotečnog sustava",
@@ -821,7 +851,15 @@
     "stoppedNoMap": "Zaustavljeno. Djelomična slika je nepotpuna; izbrišite je ili počnite ispočetka.",
     "isoImageDesc": "ISO slika (.iso), standardna kopija sektora od 2048 bajtova čitljiva u BringItBack i alatima za diskove.",
     "opticalProfileTitle": "Primijenjene zadane postavke za spašavanje optičkog diska",
-    "opticalProfileBody": "Koristi sektore od 2048 bajtova, preskakanje od 1 MiB za radijalne ogrebotine i 2 ponovna prolaza spremljena kao .iso slika. Teške ogrebotine mogu uzrokovati da pogon ponavlja čitanje nekoliko sekundi po sektoru."
+    "opticalProfileBody": "Koristi sektore od 2048 bajtova, preskakanje od 1 MiB za radijalne ogrebotine i 2 ponovna prolaza spremljena kao .iso slika. Teške ogrebotine mogu uzrokovati da pogon ponavlja čitanje nekoliko sekundi po sektoru.",
+    "minReadRate": "Preskoči sporo čitanje",
+    "minReadRateDesc": "Preskače područja ispod ove brzine kako bi se prvo spasila zdrava područja.",
+    "off": "Isklj.",
+    "pauseOnLatencyCliff": "Automatska pauza pri skoku latencije",
+    "pauseOnLatencyCliffDesc": "Automatski pauzira stvaranje slike ako vremena čitanja naglo porastu radi zaštite diska.",
+    "latencyCliffTitle": "Latencija čitanja naglo je porasla — stvaranje slike pauzirano radi zaštite diska",
+    "latencyCliffBody": "Osnovna čitanja trajala su {{baseline}} ms; nedavna su skočila na {{recent}} ms ({{count}} sporih čitanja zaredom).",
+    "skippedSlowBytes": "Preskočeno {{size}} vrlo sporih sektora (spremljeno u karti za kasnije)."
   },
   "partitions": {
     "title": "Pronađi izgubljene particije",
@@ -927,7 +965,14 @@
     "kindZfsPoolAbout": "ZFS skup za pohranu sastavljen od jednog ili više vdev-ova.",
     "zfsPoolNote": "Skupovi podataka prikazuju se kao volumeni. Šifrirani skupovi traže pristupnu frazu ili sirovi ključ prije skeniranja.",
     "btrfsPoolNote": "Potreban je svaki uređaj osim ako su podaci zrcaljeni (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Neki članovi skupa nedostaju; čitljivi podaci na povezanim diskovima i dalje se mogu skenirati."
+    "poolDegradedNote": "Neki članovi skupa nedostaju; čitljivi podaci na povezanim diskovima i dalje se mogu skenirati.",
+    "autoDetectLayout": "Automatski otkrij raspored",
+    "autoDetectLayoutTooltip": "Pregledava sirove trake za procjenu RAID razine, veličine bloka, pomaka i redoslijeda diskova",
+    "detectingLayout": "Otkrivanje…",
+    "detectedLayoutsHeading": "Otkriveni RAID rasporedi",
+    "dataOffsetLabel": "Pomak {{offset}}",
+    "layoutDetectedToast": "Otkriven raspored: {{summary}}",
+    "noLayoutDetected": "Nijedan odgovarajući RAID raspored nije automatski otkriven."
   },
   "rawSearch": {
     "title": "Sirova pretraga",
@@ -1007,7 +1052,13 @@
     "savedClipToast": "Spremljeno {{name}} ({{size}})",
     "savedPartialClipToast": "Spremljeno {{name}} — neki dijelovi su nedostajali",
     "cssEncrypted": "CSS šifrirano",
-    "cssEncryptedTooltip": "Otkrivena je komercijalna DVD zaštita od kopiranja (CSS). BringItBack ne zaobilazi šifriranje."
+    "cssEncryptedTooltip": "Otkrivena je komercijalna DVD zaštita od kopiranja (CSS). BringItBack ne zaobilazi šifriranje.",
+    "referenceVideo": "Referentni video s iste kamere",
+    "referenceVideoDesc": "Pomaže obnoviti fragmentirane isječke bez moov indeksa i sačuvati zvučne zapise.",
+    "pickReferenceTitle": "Odaberite ispravan video s iste kamere",
+    "audioFrames_one": "{{count}} audio okvir",
+    "audioFrames_few": "{{count}} audio okvira",
+    "audioFrames_other": "{{count}} audio okvira"
   },
   "actions": {
     "openedImageToast": "Otvoreno {{name}} samo za čitanje",
@@ -1151,6 +1202,37 @@
     "mountedToast": "Skeniranje montirano samo za čitanje.",
     "stoppedToast": "Montiranje zaustavljeno.",
     "copyFailed": "Nije moguće kopirati naredbu. Označite je i kopirajte ručno.",
-    "error": "Nije moguće montirati skeniranje"
+    "error": "Nije moguće montirati skeniranje",
+    "introWindows": "Pregledavajte datoteke ovog skeniranja u File Exploreru putem lokalnog WebDAV montiranja samo za čitanje. Ništa se ne može zapisati.",
+    "manualHintWindows": "Pokrenite ovo u Command Promptu ili PowerShellu za dodjelu slova pogona samo za čitanje."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR disk (Shingled Magnetic Recording) — pozadinsko čišćenje može izbrisati izbrisane sektore.",
+    "unlockWdDrive": "Otključaj WD disk",
+    "unlockWdTitle": "Otključaj WD most na „{{name}}“",
+    "unlockWdBody": "Ovo Western Digital kućište šifrira sektore putem USB mosta. Unesite lozinku diska ili ostavite prazno ako nije postavljena.",
+    "wdPasswordOptional": "Lozinka diska (prazno ako nema)",
+    "wdPasswordPlaceholder": "Neobavezna lozinka"
+  },
+  "chk": {
+    "bannerText": "Na ovom volumenu pronađeni su Windows CHKDSK fragmenti (FOUND.000 / .CHK).",
+    "identifyAndSplit": "Prepoznaj i razdvoji .CHK datoteke",
+    "analyzing": "Analiziranje…",
+    "modalTitle": "Prepoznate .CHK datoteke",
+    "noResults": "U .CHK fragmentima nisu pronađena prepoznatljiva zaglavlja datoteka.",
+    "resultsSummary_one": "Prepoznata je {{count}} datoteka za oporavak u .CHK fragmentima.",
+    "resultsSummary_few": "Prepoznate su {{count}} datoteke za oporavak u .CHK fragmentima.",
+    "resultsSummary_other": "Prepoznato je {{count}} datoteka za oporavak u .CHK fragmentima."
+  },
+  "verify": {
+    "verdictLabel": "Provjera",
+    "dimensions": "Dimenzije",
+    "intact": "Cjelovita",
+    "repairable": "Popravljiva",
+    "truncated": "Skraćena",
+    "corrupt": "Oštećena",
+    "trimZeroed": "Obrisano TRIM-om",
+    "unverified": "Neprovjereno"
   }
 }

@@ -683,7 +683,7 @@ impl Backend {
 
     /// The view of history point `xid`, scanned on first use. Requests for the same
     /// point wait for one scan instead of each scanning it.
-    fn history_view(&self, h: &Arc<ScanHandle>, xid: u64) -> BridgeResult<Arc<View>> {
+    pub(super) fn history_view(&self, h: &Arc<ScanHandle>, xid: u64) -> BridgeResult<Arc<View>> {
         if let Some(v) = lock(&h.views).get(&xid).cloned() {
             return Ok(v);
         }

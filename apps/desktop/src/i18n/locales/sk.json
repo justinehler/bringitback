@@ -247,7 +247,9 @@
     "opticalTracks_one": "{{count}} stopa",
     "opticalTracks_few": "{{count}} stopy",
     "opticalTracks_many": "{{count}} stôp",
-    "opticalTracks_other": "{{count}} stopy"
+    "opticalTracks_other": "{{count}} stopy",
+    "autoNameCarved": "Automaticky pomenovať vyrezané súbory",
+    "autoNameCarvedDesc": "Použije vložené metadáta EXIF, ID3 a dokumentov na automatické pomenovanie súborov z carvingu."
   },
   "sidebar": {
     "files": "Súbory",
@@ -389,7 +391,15 @@
     "emptyNoCheckpoints": "Neboli nájdené staršie kontrolné body",
     "selectedSummary": "Vybrané: {{count}}",
     "overwrittenCount": "{{count}} prepísaných",
-    "clearSelection": "Zrušiť výber"
+    "clearSelection": "Zrušiť výber",
+    "groupSimilarPhotos": "Zoskupiť podobné fotky",
+    "groupSimilarPhotosDesc": "Zbalí vizuálne takmer zhodné fotky (miniatúry a znovu uložené kópie) a ponechá najvyššiu kvalitu.",
+    "lookingForSimilarPhotos": "Hľadám vizuálne podobné fotky…",
+    "similarPhotosGrouped": "Podobné fotky zoskupené",
+    "similarPhotosSummary_one": "{{count}} podobná kópia fotky",
+    "similarPhotosSummary_few": "{{count}} podobné kópie fotiek",
+    "similarPhotosSummary_many": "{{count}} podobných kópií fotiek",
+    "similarPhotosSummary_other": "{{count}} podobných kópií fotiek"
   },
   "checkpoints": {
     "latestMerged": "Najnovší (zlúčené kontrolné body)",
@@ -402,7 +412,11 @@
     "recoverableCount": "{{count}} obnoviteľných",
     "sessionsAndTrees": "Relácie a stromy",
     "session": "Relácia",
-    "alternateTree": "Alternatívny strom"
+    "alternateTree": "Alternatívny strom",
+    "shadowCopy": "Tieňová kópia",
+    "onlyChanges": "Iba zmeny",
+    "onlyChangesTooltip": "Zobraziť iba súbory pridané, odstránené alebo upravené od tohto momentu",
+    "diffSummary": "+{{added}} pridaných · {{modified}} upravených · -{{deleted}} odstránených"
   },
   "detail": {
     "fileDetailsAria": "Podrobnosti súboru",
@@ -480,7 +494,25 @@
     "pause": "Pozastaviť",
     "mute": "Stlmiť",
     "unmute": "Zrušiť stlmenie",
-    "seek": "Posunúť"
+    "seek": "Posunúť",
+    "mapfileIntegrity": "Integrita obrazu",
+    "mapfileClean": "100 % čistý",
+    "mapfileBadSectors_one": "{{count}} nečitateľný sektor",
+    "mapfileBadSectors_few": "{{count}} nečitateľné sektory",
+    "mapfileBadSectors_many": "{{count}} nečitateľných sektorov",
+    "mapfileBadSectors_other": "{{count}} nečitateľných sektorov",
+    "retryBadSectors": "Skúsiť nečitateľné sektory znova",
+    "exportDomainMap": "Exportovať mapu domény",
+    "exportDomainMapTitle": "Exportovať mapu domény ddrescue",
+    "domainMapSavedToast": "Mapa domény uložená.",
+    "retriedRecoveredToast": "Obnovených {{size}} z predtým nečitateľných sektorov.",
+    "retriedNoChangeToast": "Pri opakovanom pokuse sa nepodarilo prečítať ďalšie sektory.",
+    "repairWithReferencePhoto": "Opraviť pomocou referenčnej fotky",
+    "pickReferencePhotoTitle": "Vyberte zdravú fotku z rovnakého fotoaparátu",
+    "saveRepairedPhotoTitle": "Uložiť opravenú fotku",
+    "photoRepairedToast": "Opravené „{{name}}“",
+    "inspectNestedImage": "Preskúmať obsah obrazu disku",
+    "nestedImageOpenedToast": "Otvorený vnorený obraz disku „{{name}}“"
   },
   "inspector": {
     "fsRecord": "Záznam súborového systému",
@@ -848,7 +880,15 @@
     "stoppedNoMap": "Zastavené. Čiastočný obraz je neúplný; odstráňte ho alebo začnite znova.",
     "isoImageDesc": "Obraz ISO (.iso), štandardná kópia 2048-bajtových sektorov čitateľná v BringItBack a diskových nástrojoch.",
     "opticalProfileTitle": "Použité predvoľby pre záchranu optických diskov",
-    "opticalProfileBody": "Používa 2048-bajtové sektory, preskočenie 1 MiB pri radiálnych škrabancoch a 2 opakované prechody uložené ako obraz .iso. Hlboké škrabance môžu spôsobiť, že mechanika bude sektor opakovane čítať niekoľko sekúnd."
+    "opticalProfileBody": "Používa 2048-bajtové sektory, preskočenie 1 MiB pri radiálnych škrabancoch a 2 opakované prechody uložené ako obraz .iso. Hlboké škrabance môžu spôsobiť, že mechanika bude sektor opakovane čítať niekoľko sekúnd.",
+    "minReadRate": "Preskočenie pomalého čítania",
+    "minReadRateDesc": "Preskočí oblasti pod touto rýchlosťou, aby sa najskôr zachránili zdravé časti.",
+    "off": "Vypnuté",
+    "pauseOnLatencyCliff": "Autopauza pri skoku latencie",
+    "pauseOnLatencyCliffDesc": "Automaticky pozastaví obraz pri prudkom náraste času čítania na ochranu disku.",
+    "latencyCliffTitle": "Latencia čítania prudko stúpla — vytváranie obrazu pozastavené na ochranu disku",
+    "latencyCliffBody": "Bežné čítania trvali {{baseline}} ms; posledné stúpli na {{recent}} ms ({{count}} pomalých čítaní za sebou).",
+    "skippedSlowBytes": "Preskočených {{size}} veľmi pomalých sektorov (uložené v mape na neskorší pokus)."
   },
   "partitions": {
     "title": "Nájsť stratené oddiely",
@@ -954,7 +994,14 @@
     "kindZfsPoolAbout": "Úložný fond ZFS zložený z jedného alebo viacerých vdev.",
     "zfsPoolNote": "Dátové sady sa zobrazujú ako zväzky. Zašifrované sady pred skenovaním vyžadujú heslo alebo surový kľúč.",
     "btrfsPoolNote": "Sú potrebné všetky zariadenia, pokiaľ dáta nie sú zrkadlené (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Niektorí členovia fondu chýbajú; čitateľné dáta na pripojených diskoch možno stále skenovať."
+    "poolDegradedNote": "Niektorí členovia fondu chýbajú; čitateľné dáta na pripojených diskoch možno stále skenovať.",
+    "autoDetectLayout": "Automaticky zistiť rozloženie",
+    "autoDetectLayoutTooltip": "Preskúma hrubé pruhy na odhad úrovne RAID, veľkosti bloku, posunu a poradia diskov",
+    "detectingLayout": "Zisťujem…",
+    "detectedLayoutsHeading": "Zistené rozloženia RAID",
+    "dataOffsetLabel": "Posun {{offset}}",
+    "layoutDetectedToast": "Zistené rozloženie: {{summary}}",
+    "noLayoutDetected": "Žiadne zodpovedajúce rozloženie RAID sa automaticky nenašlo."
   },
   "rawSearch": {
     "title": "Surové hľadanie",
@@ -1034,7 +1081,14 @@
     "savedClipToast": "Uložené {{name}} ({{size}})",
     "savedPartialClipToast": "Uložené {{name}} — niektoré časti chýbali",
     "cssEncrypted": "Šifrované CSS",
-    "cssEncryptedTooltip": "Bola zistená komerčná ochrana DVD proti kopírovaniu (CSS). BringItBack šifrovanie neobchádza."
+    "cssEncryptedTooltip": "Bola zistená komerčná ochrana DVD proti kopírovaniu (CSS). BringItBack šifrovanie neobchádza.",
+    "referenceVideo": "Referenčné video z rovnakého fotoaparátu",
+    "referenceVideoDesc": "Pomáha obnoviť fragmentované klipy bez indexu moov a zachovať zvukové stopy.",
+    "pickReferenceTitle": "Vyberte zdravé video z rovnakého fotoaparátu",
+    "audioFrames_one": "{{count}} zvuková snímka",
+    "audioFrames_few": "{{count}} zvukové snímky",
+    "audioFrames_many": "{{count}} zvukových snímok",
+    "audioFrames_other": "{{count}} zvukových snímok"
   },
   "actions": {
     "openedImageToast": "Otvorené {{name}} iba na čítanie",
@@ -1189,6 +1243,38 @@
     "mountedToast": "Sken pripojený len na čítanie.",
     "stoppedToast": "Pripojenie zastavené.",
     "copyFailed": "Príkaz sa nepodarilo skopírovať. Označte ho a skopírujte ručne.",
-    "error": "Sken sa nepodarilo pripojiť"
+    "error": "Sken sa nepodarilo pripojiť",
+    "introWindows": "Prehliadajte súbory tohto skenu v Prieskumníkovi cez lokálne pripojenie WebDAV len na čítanie. Nič nemožno zapísať.",
+    "manualHintWindows": "Spustite toto v Príkazovom riadku alebo PowerShell na pripojenie písmena jednotky len na čítanie."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Disk SMR (Shingled Magnetic Recording) — upratovanie na pozadí môže vymazať odstránené sektory.",
+    "unlockWdDrive": "Odomknúť disk WD",
+    "unlockWdTitle": "Odomknúť mostík WD na „{{name}}“",
+    "unlockWdBody": "Tento box Western Digital šifruje sektory cez USB mostík. Zadajte heslo disku alebo nechajte prázdne, ak heslo nie je nastavené.",
+    "wdPasswordOptional": "Heslo disku (prázdne, ak žiadne)",
+    "wdPasswordPlaceholder": "Voliteľné heslo"
+  },
+  "chk": {
+    "bannerText": "Na tomto zväzku sa našli fragmenty Windows CHKDSK (FOUND.000 / .CHK).",
+    "identifyAndSplit": "Rozpoznať a rozdeliť súbory .CHK",
+    "analyzing": "Analyzujem…",
+    "modalTitle": "Rozpoznané súbory .CHK",
+    "noResults": "Vo fragmentoch .CHK sa nenašli žiadne rozpoznateľné hlavičky súborov.",
+    "resultsSummary_one": "Rozpoznaný {{count}} obnoviteľný súbor vo fragmentoch .CHK.",
+    "resultsSummary_few": "Rozpoznané {{count}} obnoviteľné súbory vo fragmentoch .CHK.",
+    "resultsSummary_many": "Rozpoznaných {{count}} obnoviteľných súborov vo fragmentoch .CHK.",
+    "resultsSummary_other": "Rozpoznaných {{count}} obnoviteľných súborov vo fragmentoch .CHK."
+  },
+  "verify": {
+    "verdictLabel": "Overenie",
+    "dimensions": "Rozmery",
+    "intact": "Neporušený",
+    "repairable": "Opraviteľný",
+    "truncated": "Skrátený",
+    "corrupt": "Poškodený",
+    "trimZeroed": "Vynulované TRIM",
+    "unverified": "Neoverené"
   }
 }

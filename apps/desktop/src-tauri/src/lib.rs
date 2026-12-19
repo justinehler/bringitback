@@ -99,6 +99,18 @@ pub fn run() {
             commands::export_health_report,
             commands::check_native_update,
             commands::install_native_update,
+            commands::run_prescan_triage,
+            commands::detect_raid_parameters,
+            commands::get_entry_mapfile_health,
+            commands::export_entry_domain_map,
+            commands::retry_entry_bad_sectors,
+            commands::diff_checkpoints,
+            commands::find_perceptual_duplicates,
+            commands::repair_photo_with_reference,
+            commands::analyze_chk_files,
+            commands::inspect_nested_image,
+            commands::unlock_corestorage,
+            commands::unlock_wd_bridge,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BringItBack")

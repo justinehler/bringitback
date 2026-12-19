@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertTriangle, ArrowDown, ArrowUp, Boxes, CheckCircle2, HardDrive, Info, OctagonAlert, Plus, SearchCheck, X } from "lucide-react";
-import { bridge, type DeviceInfo, type RaidCandidateInfo, type RaidLevel, type VirtualKind } from "@/api/bridge";
+import { AlertTriangle, ArrowDown, ArrowUp, Boxes, CheckCircle2, HardDrive, Info, OctagonAlert, Plus, SearchCheck, Sparkles, X } from "lucide-react";
+import { bridge, type DetectedRaidCandidate, type DeviceInfo, type RaidCandidateInfo, type RaidLevel, type VirtualKind } from "@/api/bridge";
 import { Button, Callout, Checkbox, FsPill, IconButton, Modal, Segmented, Spinner, Tag, cx } from "@/components/ui";
 import i18n from "@/i18n";
-import { formatBytes } from "@/lib/format";
+import { formatBytes, isolateLtr } from "@/lib/format";
 import { useApp } from "@/state/store";
 
 /** i18n keys for the plain-language name and description of each kind of multi-disk volume. */
@@ -44,6 +44,8 @@ const LEVELS: Array<{ value: ManualLevel; label: string; about: string; min: num
 
 const KiB = 1024;
 const CHUNKS = [
+  { value: "16", label: "16 KiB" },
+  { value: "32", label: "32 KiB" },
   { value: "64", label: "64 KiB" },
   { value: "128", label: "128 KiB" },
   { value: "256", label: "256 KiB" },
@@ -106,7 +108,7 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
   const byId = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
 
   const [tab, setTab] = useState<Tab>("auto");
-  const [busy, setBusy] = useState<"probe" | "assemble" | null>(null);
+  const [busy, setBusy] = useState<"probe" | "assemble" | "detect" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Auto-detect
@@ -119,6 +121,8 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
   const [chunk, setChunk] = useState<Chunk>("512");
   const [layout, setLayout] = useState<string | null>(defaultLayout("raid5"));
   const [members, setMembers] = useState<Array<string | null>>([]);
+  const [dataOffset, setDataOffset] = useState<number | null>(null);
+  const [detectedLayouts, setDetectedLayouts] = useState<DetectedRaidCandidate[] | null>(null);
   const [name, setName] = useState("");
   const openSeq = useRef(0);
 
@@ -135,6 +139,8 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
     setChunk("512");
     setLayout(defaultLayout("raid5"));
     setMembers([]);
+    setDataOffset(null);
+    setDetectedLayouts(null);
     setName("");
   }, [open]);
 
@@ -200,13 +206,60 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
           ? t("raid.addAtLeastOneDisk")
           : null;
 
+  const applyDetected = (c: DetectedRaidCandidate, inputIds: string[]) => {
+    const nextLevel: ManualLevel = c.level === "linear" ? "raid0" : c.level;
+    setLevel(nextLevel);
+    const kib = Math.round((c.chunkSize || 512 * KiB) / KiB);
+    const matchedChunk = CHUNKS.find((x) => Number(x.value) === kib)?.value ?? "512";
+    setChunk(matchedChunk);
+    const validLayouts = layoutsFor(nextLevel);
+    setLayout(c.layout && validLayouts.some((l) => l.value === c.layout) ? c.layout : defaultLayout(nextLevel));
+    setDataOffset(c.dataOffset > 0 ? c.dataOffset : null);
+    if (c.memberOrder && c.memberOrder.length > 0) {
+      setMembers(c.memberOrder);
+    } else if (c.diskOrder && c.diskOrder.length > 0) {
+      setMembers(c.diskOrder.map((idx) => inputIds[idx] ?? null));
+    }
+  };
+
+  const detectLayout = async (overrideIds?: string[]) => {
+    const realIds = (overrideIds ?? members.filter((m): m is string => m !== null));
+    if (realIds.length < 2 || busy) return;
+    const seq = openSeq.current;
+    setBusy("detect");
+    setError(null);
+    setDetectedLayouts(null);
+    try {
+      const found = await bridge().detectRaidParameters(realIds, 5);
+      if (seq !== openSeq.current) return;
+      setDetectedLayouts(found);
+      if (found.length > 0) {
+        applyDetected(found[0]!, realIds);
+        toast(t("raid.layoutDetectedToast", { summary: found[0]!.summary }), "success");
+      } else {
+        toast(t("raid.noLayoutDetected"), "neutral");
+      }
+    } catch (err) {
+      if (seq !== openSeq.current) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === openSeq.current) setBusy(null);
+    }
+  };
+
   const assembleManual = async () => {
     if (manualProblem || busy) return;
     setBusy("assemble");
     setError(null);
     try {
       const created = await bridge().assembleVirtualArray({
-        manual: { level, chunkSize: level === "raid1" ? null : Number(chunk) * KiB, layout: layoutsFor(level).length ? layout : null, memberOrder: members },
+        manual: {
+          level,
+          chunkSize: level === "raid1" ? null : Number(chunk) * KiB,
+          layout: layoutsFor(level).length ? layout : null,
+          memberOrder: members,
+          dataOffset: dataOffset ?? null,
+        },
         name: name.trim() || null,
       });
       await finish(created);
@@ -308,9 +361,38 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
             </section>
 
             {candidates && candidates.length === 0 && (
-              <Callout tone="info" icon={<Info size={15} />} title={t("raid.noInfoTitle")}>
+              <Callout
+                tone="info"
+                icon={<Info size={15} />}
+                title={t("raid.noInfoTitle")}
+                action={
+                  picked.size >= 2 ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={busy === "detect" ? <Spinner size={12} /> : <Sparkles size={13} />}
+                      disabled={!!busy}
+                      onClick={() => {
+                        const ids = [...picked];
+                        setMembers(ids);
+                        setTab("manual");
+                        void detectLayout(ids);
+                      }}
+                    >
+                      {t("raid.autoDetectLayout")}
+                    </Button>
+                  ) : undefined
+                }
+              >
                 {t("raid.noInfoBody")}{" "}
-                <button type="button" className="font-medium text-accent hover:underline" onClick={() => setTab("manual")}>
+                <button
+                  type="button"
+                  className="font-medium text-accent hover:underline"
+                  onClick={() => {
+                    if (members.length === 0 && picked.size > 0) setMembers([...picked]);
+                    setTab("manual");
+                  }}
+                >
                   {t("raid.manualRaid")}
                 </button>
               </Callout>
@@ -399,13 +481,53 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
             </div>
 
             <section className="flex flex-col gap-2">
-              <div className="flex items-baseline justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-[12.5px] font-semibold">{t("raid.disksInOrder")}</h3>
-                <span className="text-[11.5px] text-subtle">
-                  {t("common.diskCount", { count: members.length })}
-                  {missing > 0 && ` · ${t("raid.missingCount", { count: missing })}`}
-                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={members.filter((m) => m !== null).length < 2 || !!busy}
+                    icon={busy === "detect" ? <Spinner size={12} /> : <Sparkles size={13} />}
+                    title={t("raid.autoDetectLayoutTooltip")}
+                    onClick={() => void detectLayout()}
+                  >
+                    {busy === "detect" ? t("raid.detectingLayout") : t("raid.autoDetectLayout")}
+                  </Button>
+                  <span className="text-[11.5px] text-subtle">
+                    {t("common.diskCount", { count: members.length })}
+                    {missing > 0 && ` · ${t("raid.missingCount", { count: missing })}`}
+                  </span>
+                </div>
               </div>
+              {detectedLayouts && detectedLayouts.length > 0 && (
+                <div className="rounded-[9px] border border-line bg-sunken/50 p-2.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-medium text-muted">
+                    <span>{t("raid.detectedLayoutsHeading")}</span>
+                    {dataOffset ? (
+                      <span className="font-mono text-[11px] text-subtle" dir="ltr">
+                        {t("raid.dataOffsetLabel", { offset: isolateLtr(formatBytes(dataOffset)) })}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    {detectedLayouts.map((c, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => applyDetected(c, members.filter((m): m is string => m !== null))}
+                        className="flex items-center justify-between gap-2 rounded-[7px] border border-line bg-surface px-2.5 py-1.5 text-start text-[12px] transition-colors hover:border-accent/50 hover:bg-hover"
+                      >
+                        <span className="min-w-0 truncate font-medium text-fg">{c.summary}</span>
+                        <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-subtle" dir="ltr">
+                          {c.fsSignatureHits.length > 0 && <Tag tone="accent">{c.fsSignatureHits.join(", ")}</Tag>}
+                          <span>{Math.round(c.confidence * 100)}%</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
               {members.length > 0 && (
                 <ol className="flex flex-col overflow-hidden rounded-[9px] border border-line">
                   {members.map((id, i) => {

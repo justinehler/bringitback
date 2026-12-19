@@ -121,7 +121,12 @@ impl RecoveryContext {
             // Open the recorded driver directly instead of probing all 9 filesystem
             // drivers from disk every time a preview or recovery context opens.
             if let Some(drv) = registry.driver_for(vol.kind) {
-                match drv.open(Arc::clone(&target.device)) {
+                let opened = if target.is_multi_device() {
+                    drv.open_multi(target.all_devices())
+                } else {
+                    drv.open(Arc::clone(&target.device))
+                };
+                match opened {
                     Ok(mut f) => {
                         if let Some(c) = credentials {
                             if f.info().encrypted {
@@ -134,17 +139,26 @@ impl RecoveryContext {
                 }
             } else {
                 match registry.best_match(target.device.as_ref()) {
-                    Some(m) => match open_volume(&m, Arc::clone(&target.device)) {
-                        Ok(mut f) => {
-                            if let Some(c) = credentials {
-                                if f.info().encrypted {
-                                    f.unlock(c)?;
+                    Some(m) => {
+                        let opened = if target.is_multi_device() {
+                            m.driver
+                                .open_multi(target.all_devices())
+                                .map_err(|e| e.to_string())
+                        } else {
+                            open_volume(&m, Arc::clone(&target.device))
+                        };
+                        match opened {
+                            Ok(mut f) => {
+                                if let Some(c) = credentials {
+                                    if f.info().encrypted {
+                                        f.unlock(c)?;
+                                    }
                                 }
+                                fs = Some(Arc::from(f));
                             }
-                            fs = Some(Arc::from(f));
+                            Err(e) => fs_error = Some(e),
                         }
-                        Err(e) => fs_error = Some(e),
-                    },
+                    }
                     None => fs_error = Some("the filesystem is no longer recognized".into()),
                 }
             }

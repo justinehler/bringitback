@@ -239,6 +239,8 @@ fn scan(s: &Setup, mode: ScanMode) -> (DeviceInfo, ScanSession) {
             device_id: dev.id.clone(),
             partition_id: Some(part.id.clone()),
             mode,
+            auto_name_carved: None,
+            extra_device_ids: None,
         })
         .unwrap();
     assert_eq!(started.state, ScanState::Running);
@@ -747,6 +749,9 @@ fn disk_imaging_copies_the_partition_and_guards_the_source() {
         skip_size: None,
         reverse: None,
         optical_profile: None,
+        min_read_rate_bps: None,
+        slow_read_timeout_ms: None,
+        pause_on_latency_cliff: None,
     };
     assert_eq!(
         b.create_disk_image(req(&s.img)).unwrap_err().code(),
@@ -827,6 +832,8 @@ fn encrypted_volumes_unlock_with_password_and_scan() {
             device_id: dev.id.clone(),
             partition_id: Some(part.id.clone()),
             mode: ScanMode::Quick,
+            auto_name_carved: None,
+            extra_device_ids: None,
         })
         .unwrap();
     let done = b.wait_for_scan(&s.id, Duration::from_secs(60)).unwrap();
@@ -858,6 +865,8 @@ fn pull_mode_pages_entries_without_push_flood_and_dedups_active_scans() {
             device_id: dev.id.clone(),
             partition_id: Some(part.id.clone()),
             mode: ScanMode::Quick,
+            auto_name_carved: None,
+            extra_device_ids: None,
         })
         .unwrap();
     // A second immediate start_scan on the same target while running reuses s1.
@@ -866,6 +875,8 @@ fn pull_mode_pages_entries_without_push_flood_and_dedups_active_scans() {
             device_id: dev.id.clone(),
             partition_id: Some(part.id.clone()),
             mode: ScanMode::Quick,
+            auto_name_carved: None,
+            extra_device_ids: None,
         })
         .unwrap();
     let done = b.wait_for_scan(&s1.id, Duration::from_secs(60)).unwrap();
@@ -910,6 +921,8 @@ fn quitting_stops_a_running_scan_within_the_grace_period() {
             device_id: dev.id.clone(),
             partition_id: Some(dev.partitions[0].id.clone()),
             mode: ScanMode::Deep,
+            auto_name_carved: None,
+            extra_device_ids: None,
         })
         .unwrap();
     assert!(b.shutdown_and_wait(Duration::from_secs(20)));

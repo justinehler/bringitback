@@ -71,5 +71,5 @@ bib recover /Volumes/Backup/drive4.bibscan --deleted-only --category photo --man
 
 ## Where to go next
 
-- Want to browse recovered files in Finder or your file manager before copying? See [Virtual read-only mount](virtual-mount.md).
+- Want to browse recovered files in Finder, Windows File Explorer, or your Linux file manager before copying? See [Virtual read-only mount](virtual-mount.md).
 - Already have an older backup and only want what's missing from it? See [Safe export, resume & Backup Diff](safe-export-and-backup-diff.md).

@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Clapperboard, FolderOpen, Lock, OctagonAlert } from "lucide-react";
+import { Clapperboard, Film, FolderOpen, Lock, OctagonAlert, X } from "lucide-react";
 import { bridge, type ExportedClipInfo, type ReassembledClip, type VideoRebuildProgress } from "@/api/bridge";
-import { Button, Callout, Modal, ProgressBar, Spinner, Tag, cx } from "@/components/ui";
+import { Button, Callout, IconButton, Modal, ProgressBar, Spinner, Tag, cx } from "@/components/ui";
 import { formatBytes, formatClock, formatCount, isolateLtr } from "@/lib/format";
 import { getRevealLabel } from "@/lib/platform";
 import { useBackgroundJob } from "@/lib/useBackgroundJob";
@@ -22,7 +22,13 @@ const CODEC_LABEL: Record<string, string> = {
   mpeg1: "MPEG-1",
   ac3: "AC-3",
   mp2: "MPEG Audio",
+  mp4a: "AAC",
+  aac: "AAC",
   lpcm: "LPCM",
+  sowt: "PCM",
+  twos: "PCM",
+  opus: "Opus",
+  alac: "ALAC",
   dts: "DTS",
 };
 
@@ -70,12 +76,17 @@ export function VideoReassemblyModal() {
 
   const [error, setError] = useState<string | null>(null);
   const [exports, setExports] = useState<Record<string, ExportState>>({});
+  const [referencePath, setReferencePath] = useState<string | null>(null);
 
   const job = useBackgroundJob<VideoRebuildProgress, []>({
     open,
     cancelOnClose: true,
     resetKey: session?.id,
-    startJob: () => bridge().startVideoReassembly({ sessionId: session!.id }),
+    startJob: () =>
+      bridge().startVideoReassembly({
+        sessionId: session!.id,
+        referencePath: referencePath || null,
+      }),
     subscribe: (jobId, cb) => bridge().onVideoRebuildProgress(jobId, cb),
     cancelJob: (jobId) => bridge().cancelJob(jobId),
     initialProgress: (jobId) => ({ jobId, state: "running", bytesDone: 0, bytesTotal: session!.bytesTotal, clips: [] }),
@@ -91,7 +102,17 @@ export function VideoReassemblyModal() {
   useEffect(() => {
     setExports({});
     setError(null);
+    setReferencePath(null);
   }, [session?.id]);
+
+  const pickReference = async () => {
+    try {
+      const chosen = await bridge().pickReferenceVideo(t("videoRebuild.pickReferenceTitle"));
+      if (chosen) setReferencePath(chosen);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
 
   const start = async () => {
     if (!session || running) return;
@@ -175,6 +196,30 @@ export function VideoReassemblyModal() {
       <div className="flex flex-col gap-3.5">
         <p className="text-[12.5px] leading-relaxed text-muted">{t("videoRebuild.intro", { source: session?.sourceLabel ?? t("rawSearch.thisDrive") })}</p>
 
+        <div className="flex flex-col gap-2 rounded-[9px] border border-line bg-sunken/60 px-3 py-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[12.5px] text-fg">
+                {t("videoRebuild.referenceVideo")} <span className="text-subtle">({t("common.optional")})</span>
+              </div>
+              <div className="mt-0.5 text-[11.5px] leading-snug text-muted">{t("videoRebuild.referenceVideoDesc")}</div>
+            </div>
+            <Button size="sm" disabled={running || starting} icon={<Film size={13} />} onClick={() => void pickReference()}>
+              {referencePath ? t("recovery.changeEllipsis") : t("recovery.chooseEllipsis")}
+            </Button>
+          </div>
+          {referencePath && (
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted" title={referencePath} dir="ltr">
+                {referencePath}
+              </span>
+              <IconButton size="sm" disabled={running || starting} label={t("recovery.removeReferenceClip")} onClick={() => setReferencePath(null)}>
+                <X size={13} />
+              </IconButton>
+            </div>
+          )}
+        </div>
+
         {error && (
           <Callout tone="danger" icon={<OctagonAlert size={15} />} title={t("videoRebuild.stoppedTitle")}>
             {error}
@@ -235,9 +280,16 @@ export function VideoReassemblyModal() {
                         0x{c.offset.toString(16).toUpperCase()} · {t("videoRebuild.pieces", { count: formatCount(c.fragments) })}
                       </div>
                     </div>
-                    <span className="truncate text-muted" dir="ltr" title={codec}>
-                      {codec}
-                    </span>
+                    <div className="min-w-0">
+                      <span className="block truncate text-muted" dir="ltr" title={codec}>
+                        {codec}
+                      </span>
+                      {c.audioFramesRecovered != null && c.audioFramesRecovered > 0 && (
+                        <span className="block truncate text-[10.5px] text-subtle">
+                          {t("videoRebuild.audioFrames", { count: c.audioFramesRecovered })}
+                        </span>
+                      )}
+                    </div>
                     <span className="truncate text-muted" dir="ltr">
                       {[res, c.durationSec !== undefined ? formatClock(c.durationSec) : null].filter(Boolean).join(" · ") || "—"}
                     </span>

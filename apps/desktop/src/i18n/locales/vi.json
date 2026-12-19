@@ -184,7 +184,9 @@
     "opticalSessions_other": "{{count}} phiên",
     "opticalDataTracks_other": "{{count}} rãnh dữ liệu",
     "opticalAudioTracks_other": "{{count}} rãnh âm thanh",
-    "opticalTracks_other": "{{count}} rãnh"
+    "opticalTracks_other": "{{count}} rãnh",
+    "autoNameCarved": "Tự động đặt tên tệp tách thô",
+    "autoNameCarvedDesc": "Dùng siêu dữ liệu EXIF, ID3 và tài liệu nhúng sẵn để tự động đặt tên tệp quét sâu."
   },
   "sidebar": {
     "files": "Tệp",
@@ -323,7 +325,12 @@
     "emptyNoCheckpoints": "Không tìm thấy điểm kiểm tra cũ hơn",
     "selectedSummary": "Đã chọn {{count}}",
     "overwrittenCount": "{{count}} đã bị ghi đè",
-    "clearSelection": "Bỏ chọn"
+    "clearSelection": "Bỏ chọn",
+    "groupSimilarPhotos": "Nhóm ảnh tương tự",
+    "groupSimilarPhotosDesc": "Gộp các ảnh gần giống nhau về mặt hình ảnh (ảnh thu nhỏ và bản lưu lại), giữ lại bản chất lượng cao nhất.",
+    "lookingForSimilarPhotos": "Đang tìm ảnh tương tự…",
+    "similarPhotosGrouped": "Đã nhóm ảnh tương tự",
+    "similarPhotosSummary_other": "{{count}} bản sao ảnh tương tự"
   },
   "checkpoints": {
     "latestMerged": "Mới nhất (điểm kiểm tra đã gộp)",
@@ -336,7 +343,11 @@
     "recoverableCount": "{{count}} có thể khôi phục",
     "sessionsAndTrees": "Phiên và cây thư mục",
     "session": "Phiên",
-    "alternateTree": "Cây thay thế"
+    "alternateTree": "Cây thay thế",
+    "shadowCopy": "Bản sao ẩn (VSS)",
+    "onlyChanges": "Chỉ thay đổi",
+    "onlyChangesTooltip": "Chỉ hiển thị tệp được thêm, xóa hoặc sửa đổi kể từ thời điểm này",
+    "diffSummary": "+{{added}} thêm · {{modified}} sửa · -{{deleted}} xóa"
   },
   "detail": {
     "fileDetailsAria": "Chi tiết tệp",
@@ -414,7 +425,22 @@
     "pause": "Tạm dừng",
     "mute": "Tắt tiếng",
     "unmute": "Bật tiếng",
-    "seek": "Tua"
+    "seek": "Tua",
+    "mapfileIntegrity": "Độ nguyên vẹn ảnh đĩa",
+    "mapfileClean": "Sạch 100%",
+    "mapfileBadSectors_other": "{{count}} sector không đọc được",
+    "retryBadSectors": "Thử đọc lại sector lỗi",
+    "exportDomainMap": "Xuất bản đồ vùng",
+    "exportDomainMapTitle": "Xuất bản đồ vùng ddrescue",
+    "domainMapSavedToast": "Đã lưu bản đồ vùng.",
+    "retriedRecoveredToast": "Đã khôi phục {{size}} từ các sector trước đó không đọc được.",
+    "retriedNoChangeToast": "Không đọc thêm được sector nào khi thử lại.",
+    "repairWithReferencePhoto": "Sửa bằng ảnh mẫu",
+    "pickReferencePhotoTitle": "Chọn một ảnh nguyên vẹn từ cùng máy ảnh",
+    "saveRepairedPhotoTitle": "Lưu ảnh đã sửa",
+    "photoRepairedToast": "Đã sửa “{{name}}”",
+    "inspectNestedImage": "Kiểm tra bên trong ảnh đĩa",
+    "nestedImageOpenedToast": "Đã mở ảnh đĩa lồng nhau “{{name}}”"
   },
   "inspector": {
     "fsRecord": "Bản ghi hệ thống tệp",
@@ -767,7 +793,15 @@
     "stoppedNoMap": "Đã dừng. Ảnh đĩa chưa hoàn chỉnh; hãy xóa hoặc bắt đầu lại.",
     "isoImageDesc": "Ảnh ISO (.iso), bản sao sector chuẩn 2048 byte có thể đọc bằng BringItBack và các công cụ đĩa.",
     "opticalProfileTitle": "Đã áp dụng mặc định cứu hộ đĩa quang",
-    "opticalProfileBody": "Dùng sector 2048 byte, bước nhảy 1 MiB cho vết xước hướng tâm và 2 lượt thử lại lưu thành ảnh .iso. Vết xước nặng có thể khiến ổ đĩa thử lại vài giây cho mỗi sector."
+    "opticalProfileBody": "Dùng sector 2048 byte, bước nhảy 1 MiB cho vết xước hướng tâm và 2 lượt thử lại lưu thành ảnh .iso. Vết xước nặng có thể khiến ổ đĩa thử lại vài giây cho mỗi sector.",
+    "minReadRate": "Bỏ qua vùng đọc chậm",
+    "minReadRateDesc": "Bỏ qua các vùng chậm hơn tốc độ này để cứu vùng lành trước.",
+    "off": "Tắt",
+    "pauseOnLatencyCliff": "Tự tạm dừng khi độ trễ tăng vọt",
+    "pauseOnLatencyCliffDesc": "Tự động tạm dừng tạo ảnh đĩa nếu thời gian đọc tăng đột ngột để bảo vệ ổ đĩa yếu.",
+    "latencyCliffTitle": "Độ trễ đọc tăng vọt — đã tạm dừng tạo ảnh đĩa để bảo vệ ổ",
+    "latencyCliffBody": "Đọc bình thường mất {{baseline}} ms; gần đây tăng lên {{recent}} ms ({{count}} lần đọc chậm liên tiếp).",
+    "skippedSlowBytes": "Đã bỏ qua {{size}} sector quá chậm (đã lưu trong tệp bản đồ để thử lại sau)."
   },
   "partitions": {
     "title": "Tìm phân vùng bị mất",
@@ -873,7 +907,14 @@
     "kindZfsPoolAbout": "Một nhóm lưu trữ ZFS được xây dựng từ một hoặc nhiều vdevs.",
     "zfsPoolNote": "Các tập dữ liệu hiển thị như ổ đĩa. Tập dữ liệu được mã hóa sẽ yêu cầu cụm mật khẩu hoặc khóa thô trước khi quét.",
     "btrfsPoolNote": "Cần đầy đủ mọi thiết bị trừ khi dữ liệu được phản chiếu (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Một số thành viên trong nhóm bị thiếu; vẫn có thể quét dữ liệu đọc được trên các ổ đĩa đang kết nối."
+    "poolDegradedNote": "Một số thành viên trong nhóm bị thiếu; vẫn có thể quét dữ liệu đọc được trên các ổ đĩa đang kết nối.",
+    "autoDetectLayout": "Tự động phát hiện bố cục",
+    "autoDetectLayoutTooltip": "Phân tích các dải dữ liệu thô để ước lượng cấp RAID, kích thước khối, độ lệch và thứ tự ổ đĩa",
+    "detectingLayout": "Đang phát hiện…",
+    "detectedLayoutsHeading": "Bố cục RAID phát hiện được",
+    "dataOffsetLabel": "Độ lệch {{offset}}",
+    "layoutDetectedToast": "Đã phát hiện bố cục: {{summary}}",
+    "noLayoutDetected": "Không tự động phát hiện được bố cục RAID phù hợp."
   },
   "rawSearch": {
     "title": "Tìm kiếm thô",
@@ -953,7 +994,11 @@
     "savedClipToast": "Đã lưu {{name}} ({{size}})",
     "savedPartialClipToast": "Đã lưu {{name}} — thiếu một số phần",
     "cssEncrypted": "Mã hóa CSS",
-    "cssEncryptedTooltip": "Phát hiện bảo vệ chống sao chép DVD thương mại (CSS). BringItBack không vượt qua mã hóa."
+    "cssEncryptedTooltip": "Phát hiện bảo vệ chống sao chép DVD thương mại (CSS). BringItBack không vượt qua mã hóa.",
+    "referenceVideo": "Video mẫu từ cùng máy ảnh",
+    "referenceVideoDesc": "Giúp ghép lại các đoạn video phân mảnh thiếu chỉ mục moov và giữ nguyên âm thanh.",
+    "pickReferenceTitle": "Chọn một video nguyên vẹn từ cùng máy ảnh",
+    "audioFrames_other": "{{count}} khung âm thanh"
   },
   "actions": {
     "openedImageToast": "Đã mở {{name}} chỉ đọc",
@@ -1075,6 +1120,35 @@
     "mountedToast": "Đã gắn kết bản quét chỉ đọc.",
     "stoppedToast": "Đã dừng gắn kết.",
     "copyFailed": "Không thể sao chép lệnh. Hãy chọn và sao chép thủ công.",
-    "error": "Không thể gắn kết bản quét"
+    "error": "Không thể gắn kết bản quét",
+    "introWindows": "Duyệt tệp của lần quét này trong File Explorer qua kết nối WebDAV chỉ đọc cục bộ. Không thể ghi dữ liệu.",
+    "manualHintWindows": "Chạy lệnh này trong Command Prompt hoặc PowerShell để ánh xạ ký tự ổ đĩa chỉ đọc."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Ổ cứng SMR (ghi từ xếp lớp) — quá trình dọn dẹp nền có thể xóa các sector đã xóa.",
+    "unlockWdDrive": "Mở khóa ổ WD",
+    "unlockWdTitle": "Mở khóa cầu USB WD trên “{{name}}”",
+    "unlockWdBody": "Hộp ổ Western Digital này mã hóa sector qua cầu USB. Nhập mật khẩu ổ đĩa hoặc để trống nếu chưa đặt mật khẩu.",
+    "wdPasswordOptional": "Mật khẩu ổ đĩa (để trống nếu không có)",
+    "wdPasswordPlaceholder": "Mật khẩu tùy chọn"
+  },
+  "chk": {
+    "bannerText": "Đã tìm thấy các mảnh Windows CHKDSK (FOUND.000 / .CHK) trên ổ đĩa này.",
+    "identifyAndSplit": "Nhận diện & tách tệp .CHK",
+    "analyzing": "Đang phân tích…",
+    "modalTitle": "Các tệp .CHK đã nhận diện",
+    "noResults": "Không tìm thấy phần đầu tệp nhận dạng được trong các mảnh .CHK.",
+    "resultsSummary_other": "Đã nhận diện {{count}} tệp có thể khôi phục trong các mảnh .CHK."
+  },
+  "verify": {
+    "verdictLabel": "Xác minh",
+    "dimensions": "Kích thước",
+    "intact": "Nguyên vẹn",
+    "repairable": "Có thể sửa",
+    "truncated": "Bị cắt cụt",
+    "corrupt": "Bị hỏng",
+    "trimZeroed": "Đã xóa bằng TRIM",
+    "unverified": "Chưa xác minh"
   }
 }

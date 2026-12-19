@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} piste audio",
     "opticalAudioTracks_other": "{{count}} pistes audio",
     "opticalTracks_one": "{{count}} piste",
-    "opticalTracks_other": "{{count}} pistes"
+    "opticalTracks_other": "{{count}} pistes",
+    "autoNameCarved": "Nommer automatiquement les fichiers sculptés",
+    "autoNameCarvedDesc": "Utilise les métadonnées EXIF, ID3 et documentaires intégrées pour nommer automatiquement les fichiers récupérés en mode brut."
   },
   "sidebar": {
     "files": "Fichiers",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Aucun point de contrôle antérieur trouvé",
     "selectedSummary": "{{count}} sélectionnés",
     "overwrittenCount": "{{count}} écrasés",
-    "clearSelection": "Effacer la sélection"
+    "clearSelection": "Effacer la sélection",
+    "groupSimilarPhotos": "Regrouper les photos similaires",
+    "groupSimilarPhotosDesc": "Regroupe les photos visuellement quasi identiques (miniatures et copies réenregistrées) en conservant la meilleure qualité.",
+    "lookingForSimilarPhotos": "Recherche de photos visuellement similaires…",
+    "similarPhotosGrouped": "Photos similaires regroupées",
+    "similarPhotosSummary_one": "{{count}} photo similaire en double",
+    "similarPhotosSummary_other": "{{count}} photos similaires en double"
   },
   "checkpoints": {
     "latestMerged": "Dernier (points de contrôle fusionnés)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} récupérables",
     "sessionsAndTrees": "Sessions et arborescences",
     "session": "Session",
-    "alternateTree": "Arborescence alternative"
+    "alternateTree": "Arborescence alternative",
+    "shadowCopy": "Cliché instantané",
+    "onlyChanges": "Modifications uniquement",
+    "onlyChangesTooltip": "Afficher uniquement les fichiers ajoutés, supprimés ou modifiés depuis cet instant",
+    "diffSummary": "+{{added}} ajoutés · {{modified}} modifiés · -{{deleted}} supprimés"
   },
   "detail": {
     "fileDetailsAria": "Détails du fichier",
@@ -436,7 +448,23 @@
     "pause": "Pause",
     "mute": "Couper le son",
     "unmute": "Rétablir le son",
-    "seek": "Se déplacer"
+    "seek": "Se déplacer",
+    "mapfileIntegrity": "Intégrité de l'image",
+    "mapfileClean": "100 % saine",
+    "mapfileBadSectors_one": "{{count}} secteur illisible",
+    "mapfileBadSectors_other": "{{count}} secteurs illisibles",
+    "retryBadSectors": "Réessayer les secteurs illisibles",
+    "exportDomainMap": "Exporter la carte de domaine",
+    "exportDomainMapTitle": "Exporter la carte de domaine ddrescue",
+    "domainMapSavedToast": "Carte de domaine enregistrée.",
+    "retriedRecoveredToast": "{{size}} récupérés depuis des secteurs précédemment illisibles.",
+    "retriedNoChangeToast": "Aucun secteur supplémentaire n'a pu être lu lors de la nouvelle tentative.",
+    "repairWithReferencePhoto": "Réparer avec une photo de référence",
+    "pickReferencePhotoTitle": "Choisir une photo intacte prise avec le même appareil",
+    "saveRepairedPhotoTitle": "Enregistrer la photo réparée",
+    "photoRepairedToast": "« {{name}} » réparée",
+    "inspectNestedImage": "Inspecter l'image disque",
+    "nestedImageOpenedToast": "Image disque imbriquée ouverte : « {{name}} »"
   },
   "inspector": {
     "fsRecord": "Entrée du système de fichiers",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Arrêté. L’image partielle est incomplète ; supprimez-la ou recommencez.",
     "isoImageDesc": "Image ISO (.iso), copie standard par secteurs de 2048 octets lisible par BringItBack et les outils de disque.",
     "opticalProfileTitle": "Paramètres de récupération optique appliqués",
-    "opticalProfileBody": "Utilise des secteurs de 2048 octets, un saut de 1 MiB pour les rayures radiales et 2 passes de nouvelle tentative enregistrées en image .iso. Les rayures profondes peuvent amener le lecteur à réessayer plusieurs secondes par secteur."
+    "opticalProfileBody": "Utilise des secteurs de 2048 octets, un saut de 1 MiB pour les rayures radiales et 2 passes de nouvelle tentative enregistrées en image .iso. Les rayures profondes peuvent amener le lecteur à réessayer plusieurs secondes par secteur.",
+    "minReadRate": "Saut des lectures lentes",
+    "minReadRateDesc": "Ignore les zones sous ce débit pour sauver d'abord les régions saines.",
+    "off": "Désactivé",
+    "pauseOnLatencyCliff": "Pause auto en cas de pic de latence",
+    "pauseOnLatencyCliffDesc": "Met automatiquement l'image en pause si les temps de lecture grimpent brusquement afin de protéger un disque fragile.",
+    "latencyCliffTitle": "Pic brutal de latence de lecture — copie mise en pause pour protéger le disque",
+    "latencyCliffBody": "Les lectures normales prenaient {{baseline}} ms ; les dernières ont bondi à {{recent}} ms ({{count}} lectures lentes consécutives).",
+    "skippedSlowBytes": "{{size}} de secteurs très lents ignorés (enregistrés dans le fichier map pour y revenir plus tard)."
   },
   "partitions": {
     "title": "Chercher des partitions perdues",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "Pool de stockage ZFS composé d'un ou plusieurs vdevs.",
     "zfsPoolNote": "Les jeux de données apparaissent comme des volumes. Les jeux de données chiffrés demandent leur phrase secrète ou clé brute avant l'analyse.",
     "btrfsPoolNote": "Tous les périphériques sont nécessaires sauf si les données sont en miroir (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Certains membres du pool sont manquants ; les données lisibles sur les disques connectés peuvent encore être analysées."
+    "poolDegradedNote": "Certains membres du pool sont manquants ; les données lisibles sur les disques connectés peuvent encore être analysées.",
+    "autoDetectLayout": "Détecter la disposition",
+    "autoDetectLayoutTooltip": "Analyse les bandes brutes pour estimer le niveau RAID, la taille des blocs, le décalage et l'ordre des disques",
+    "detectingLayout": "Détection…",
+    "detectedLayoutsHeading": "Dispositions RAID détectées",
+    "dataOffsetLabel": "Décalage {{offset}}",
+    "layoutDetectedToast": "Disposition détectée : {{summary}}",
+    "noLayoutDetected": "Aucune disposition RAID correspondante n'a été détectée automatiquement."
   },
   "rawSearch": {
     "title": "Recherche brute",
@@ -980,7 +1023,12 @@
     "savedClipToast": "{{name}} enregistré ({{size}})",
     "savedPartialClipToast": "{{name}} enregistré — certaines parties manquaient",
     "cssEncrypted": "Chiffré CSS",
-    "cssEncryptedTooltip": "Une protection anticopie DVD commerciale (CSS) a été détectée. BringItBack ne contourne pas le chiffrement."
+    "cssEncryptedTooltip": "Une protection anticopie DVD commerciale (CSS) a été détectée. BringItBack ne contourne pas le chiffrement.",
+    "referenceVideo": "Vidéo de référence du même appareil",
+    "referenceVideoDesc": "Aide à reconstruire les clips fragmentés sans index moov et à préserver les pistes audio.",
+    "pickReferenceTitle": "Choisir une vidéo intacte du même appareil",
+    "audioFrames_one": "{{count}} trame audio",
+    "audioFrames_other": "{{count}} trames audio"
   },
   "actions": {
     "openedImageToast": "{{name}} ouvert en lecture seule",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Analyse montée en lecture seule.",
     "stoppedToast": "Montage arrêté.",
     "copyFailed": "Impossible de copier la commande. Sélectionnez-la et copiez-la manuellement.",
-    "error": "Impossible de monter l'analyse"
+    "error": "Impossible de monter l'analyse",
+    "introWindows": "Parcourez les fichiers de cette analyse dans l'Explorateur de fichiers via un montage WebDAV local en lecture seule. Rien ne peut y être écrit.",
+    "manualHintWindows": "Exécutez cette commande dans l'Invite de commandes ou PowerShell pour mapper une lettre de lecteur en lecture seule."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Disque SMR (enregistrement magnétique en bardeaux) — le nettoyage en arrière-plan peut effacer les secteurs supprimés.",
+    "unlockWdDrive": "Déverrouiller le disque WD",
+    "unlockWdTitle": "Déverrouiller le pont WD sur « {{name}} »",
+    "unlockWdBody": "Ce boîtier Western Digital chiffre les secteurs via son pont USB. Saisissez le mot de passe du disque ou laissez vide si aucun mot de passe n'a été défini.",
+    "wdPasswordOptional": "Mot de passe du disque (laisser vide si aucun)",
+    "wdPasswordPlaceholder": "Mot de passe facultatif"
+  },
+  "chk": {
+    "bannerText": "Des fragments Windows CHKDSK (FOUND.000 / .CHK) ont été trouvés sur ce volume.",
+    "identifyAndSplit": "Identifier et séparer les fichiers .CHK",
+    "analyzing": "Analyse…",
+    "modalTitle": "Fichiers .CHK identifiés",
+    "noResults": "Aucun en-tête de fichier reconnaissable n'a été trouvé dans les fragments .CHK.",
+    "resultsSummary_one": "{{count}} fichier récupérable identifié dans les fragments .CHK.",
+    "resultsSummary_other": "{{count}} fichiers récupérables identifiés dans les fragments .CHK."
+  },
+  "verify": {
+    "verdictLabel": "Vérification",
+    "dimensions": "Dimensions",
+    "intact": "Intact",
+    "repairable": "Réparable",
+    "truncated": "Tronqué",
+    "corrupt": "Corrompu",
+    "trimZeroed": "Effacé par TRIM",
+    "unverified": "Non vérifié"
   }
 }

@@ -29,8 +29,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             e2fsprogs btrfs-progs xfsprogs dosfstools exfatprogs ntfs-3g \
-            f2fs-tools udftools genisoimage cryptsetup mdadm lvm2 gdisk ewf-tools \
-            jfsutils
+            f2fs-tools udftools genisoimage cryptsetup mdadm lvm2 thin-provisioning-tools \
+            gdisk ewf-tools jfsutils
       - name: Install optional legacy filesystem tools & kernel modules
         # Each is optional: an unavailable package is logged and its case is skipped.
         run: |
@@ -41,7 +41,7 @@ jobs:
               echo "NOTE: package '$pkg' is not available on this runner; dependent cases will be skipped"
             fi
           done
-          for mod in jfs reiserfs bcachefs hfs zfs nfs; do
+          for mod in jfs reiserfs bcachefs hfs zfs nfs dm_thin_pool dm_snapshot; do
             sudo modprobe "$mod" 2>/dev/null && echo "kernel module: $mod" \
               || echo "NOTE: kernel module '$mod' is not available"
           done
@@ -517,9 +517,295 @@ jobs:
           run_diff_case "exfat" 64  "mkfs.exfat -q -L BIBDIFFEX"          202602 no
           run_diff_case "btrfs" 160 "mkfs.btrfs -q -f -L BIB_DIFF_BTRFS"  202603 no
           echo "SEEDED DIFFERENTIAL ORACLE SUITE PASSED"
+      - name: Run real multi-device Btrfs RAID (RAID0/1/5/6) integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-real-btrfs-raid.XXXXXX")"
+          MNT=""
+          ACTIVE_LOOPS=()
+          cleanup() {
+            if [[ -n "$MNT" ]]; then sudo umount -lf "$MNT" >/dev/null 2>&1 || true; fi
+            if [[ ${#ACTIVE_LOOPS[@]} -gt 0 ]]; then
+              for lo in "${ACTIVE_LOOPS[@]}"; do
+                [[ -n "$lo" ]] && sudo losetup -d "$lo" >/dev/null 2>&1 || true
+              done
+            fi
+            sudo rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$WORK/src"
+          printf 'BringItBack real multi-device Btrfs RAID live text.\nLine two.\n' > "$WORK/src/readme.txt"
+          python3 - "$WORK/src/compressible.txt" "$WORK/src/stripe-payload.bin" <<'PY'
+          import hashlib, sys
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              for i in range(4000):
+                  f.write(f"btrfs multi-device stripe compressible line {i:05d}\n")
+          n = 512 * 1024  # 512 KiB spans multiple 64 KiB stripes across all 4 RAID6 disks
+          d = b"".join(hashlib.sha256(b"btrfs-raid-" + i.to_bytes(4, "little")).digest() for i in range(n // 32 + 1))
+          with open(sys.argv[2], "wb") as f:
+              f.write(d[:n])
+          PY
+
+          MANIFEST="$WORK/btrfs.manifest"
+          : > "$MANIFEST"
+
+          make_btrfs_pool() { # <label> <disks> <data_profile> <meta_profile> <max_missing>
+            local label="$1" count="$2" dprof="$3" mprof="$4" max_missing="$5"
+            local pdir="$WORK/$label"
+            local mnt="$pdir/mnt"
+            mkdir -p "$pdir" "$mnt"
+            echo ""
+            echo "==> Creating real multi-device Btrfs $label ($count disks, -d $dprof -m $mprof)"
+            local imgs=()
+            local loops=()
+            for i in $(seq 0 $((count - 1))); do
+              local img="$pdir/disk${i}.img"
+              truncate -s 256M "$img"
+              local lo
+              lo="$(sudo losetup --find --show "$img")"
+              imgs+=("$img")
+              loops+=("$lo")
+              ACTIVE_LOOPS+=("$lo")
+            done
+            if ! sudo mkfs.btrfs -q -f -d "$dprof" -m "$mprof" -L "BIB_${label}" "${loops[@]}"; then
+              if [[ "$mprof" == "raid1c3" ]]; then
+                echo "NOTE: raid1c3 metadata unsupported here; retrying with -m raid6"
+                sudo mkfs.btrfs -q -f -d "$dprof" -m raid6 -L "BIB_${label}" "${loops[@]}"
+              else
+                return 1
+              fi
+            fi
+            sudo btrfs device scan "${loops[@]}" >/dev/null 2>&1 || true
+            local mount_opts="device=${loops[0]}"
+            for lo in "${loops[@]:1}"; do
+              mount_opts+=",device=$lo"
+            done
+            sudo mount -t btrfs -o "$mount_opts" "${loops[0]}" "$mnt"
+            MNT="$mnt"
+            sudo mkdir -p "$mnt/Docs/Nested" "$mnt/Data"
+            sudo cp "$WORK/src/readme.txt" "$mnt/Docs/Nested/readme.txt"
+            sudo cp "$WORK/src/compressible.txt" "$mnt/Docs/compressible.txt"
+            sudo cp "$WORK/src/stripe-payload.bin" "$mnt/Data/stripe-payload.bin"
+            sync
+            sudo umount "$mnt"
+            MNT=""
+            for lo in "${loops[@]}"; do
+              sudo losetup -d "$lo"
+            done
+            ACTIVE_LOOPS=()
+
+            local csv
+            csv="$(IFS=,; echo "${imgs[*]}")"
+            printf 'pool\t%s\t%s\t%s\n' "$label" "$max_missing" "$csv" >> "$MANIFEST"
+            printf 'dir\t%s\t/Docs\n' "$label" >> "$MANIFEST"
+            printf 'dir\t%s\t/Docs/Nested\n' "$label" >> "$MANIFEST"
+            printf 'dir\t%s\t/Data\n' "$label" >> "$MANIFEST"
+            printf 'file\t%s\t/Docs/Nested/readme.txt\t%s\n' "$label" "$WORK/src/readme.txt" >> "$MANIFEST"
+            printf 'file\t%s\t/Docs/compressible.txt\t%s\n' "$label" "$WORK/src/compressible.txt" >> "$MANIFEST"
+            printf 'file\t%s\t/Data/stripe-payload.bin\t%s\n' "$label" "$WORK/src/stripe-payload.bin" >> "$MANIFEST"
+          }
+
+          make_btrfs_pool "raid0" 2 raid0 raid1   0
+          make_btrfs_pool "raid1" 2 raid1 raid1   1
+          make_btrfs_pool "raid5" 3 raid5 raid1   1
+          make_btrfs_pool "raid6" 4 raid6 raid1c3 2
+
+          BIB_REAL_BTRFS_MANIFEST="$MANIFEST" \
+          BIB_REQUIRE_REAL_OS_TESTS=1 \
+            cargo test -p fs-btrfs --test real_multi_btrfs -- --ignored --nocapture
+      - name: Run real multi-vdev OpenZFS (Mirror & RAID-Z1) integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v zpool >/dev/null 2>&1 || ! lsmod | grep -q '^zfs'; then
+            echo "SKIP [real multi-vdev OpenZFS]: zfs kernel module not loaded on this runner"
+            exit 0
+          fi
+          WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-real-zfs-multi.XXXXXX")"
+          POOLS=()
+          cleanup() {
+            if [[ ${#POOLS[@]} -gt 0 ]]; then
+              for p in "${POOLS[@]}"; do
+                [[ -n "$p" ]] && sudo zpool destroy -f "$p" >/dev/null 2>&1 || true
+              done
+            fi
+            sudo rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$WORK/src"
+          printf 'BringItBack real multi-vdev OpenZFS live text.\nLine two.\n' > "$WORK/src/readme.txt"
+          python3 - "$WORK/src/compressible.txt" "$WORK/src/payload.bin" <<'PY'
+          import hashlib, sys
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              for i in range(3000):
+                  f.write(f"openzfs multi-vdev compressible line {i:05d}\n")
+          n = 256 * 1024
+          d = b"".join(hashlib.sha256(b"openzfs-multi-" + i.to_bytes(4, "little")).digest() for i in range(n // 32 + 1))
+          with open(sys.argv[2], "wb") as f:
+              f.write(d[:n])
+          PY
+
+          MANIFEST="$WORK/zfs.manifest"
+          : > "$MANIFEST"
+
+          make_zfs_pool() { # <label> <vdev_type> <count> <max_missing>
+            local label="$1" vtype="$2" count="$3" max_missing="$4"
+            local pname="bib${label}$$"
+            local pdir="$WORK/$label"
+            local zroot="$pdir/mnt"
+            mkdir -p "$pdir" "$zroot"
+            echo ""
+            echo "==> Creating real OpenZFS $label pool ($vtype, $count members)"
+            local imgs=()
+            for i in $(seq 0 $((count - 1))); do
+              local img="$pdir/vdev${i}.img"
+              truncate -s 128M "$img"
+              imgs+=("$img")
+            done
+            sudo zpool create -f -o ashift=12 -R "$zroot" "$pname" "$vtype" "${imgs[@]}"
+            POOLS+=("$pname")
+            sudo mkdir -p "$zroot/$pname/Docs/Nested" "$zroot/$pname/Data"
+            sudo cp "$WORK/src/readme.txt" "$zroot/$pname/Docs/Nested/readme.txt"
+            sudo cp "$WORK/src/compressible.txt" "$zroot/$pname/Docs/compressible.txt"
+            sudo cp "$WORK/src/payload.bin" "$zroot/$pname/Data/payload.bin"
+            sync
+            sudo zpool export "$pname"
+            # Remove from active cleanup list now that it is exported
+            POOLS=("${POOLS[@]/$pname}")
+
+            local csv
+            csv="$(IFS=,; echo "${imgs[*]}")"
+            printf 'pool\t%s\t%s\t%s\n' "$label" "$max_missing" "$csv" >> "$MANIFEST"
+            printf 'dir\t%s\t/%s/Docs\n' "$label" "$pname" >> "$MANIFEST"
+            printf 'dir\t%s\t/%s/Docs/Nested\n' "$label" "$pname" >> "$MANIFEST"
+            printf 'dir\t%s\t/%s/Data\n' "$label" "$pname" >> "$MANIFEST"
+            printf 'file\t%s\t/%s/Docs/Nested/readme.txt\t%s\n' "$label" "$pname" "$WORK/src/readme.txt" >> "$MANIFEST"
+            printf 'file\t%s\t/%s/Docs/compressible.txt\t%s\n' "$label" "$pname" "$WORK/src/compressible.txt" >> "$MANIFEST"
+            printf 'file\t%s\t/%s/Data/payload.bin\t%s\n' "$label" "$pname" "$WORK/src/payload.bin" >> "$MANIFEST"
+          }
+
+          make_zfs_pool "mirror" mirror 2 1
+          make_zfs_pool "raidz1" raidz1 3 1
+
+          BIB_REAL_ZFS_MANIFEST="$MANIFEST" \
+          BIB_REQUIRE_REAL_OS_TESTS=1 \
+            cargo test -p fs-zfs --test real_multi_vdev_zfs -- --ignored --nocapture
+      - name: Run real Linux LVM2 thin-pool + thin + snapshot integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo modprobe dm_thin_pool 2>/dev/null || true
+          sudo modprobe dm_snapshot 2>/dev/null || true
+          if ! command -v lvcreate >/dev/null 2>&1; then
+            echo "SKIP [real LVM2 thin+snapshot]: lvm2 not installed"
+            exit 0
+          fi
+
+          WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-real-lvm-thin.XXXXXX")"
+          VG="bibthin$$"
+          LOOP=""
+          MNT=""
+          LVM_CFG='devices { use_devicesfile = 0 filter = ["a|^/dev/loop|", "r|.*|"] global_filter = ["a|^/dev/loop|", "r|.*|"] scan_lvs = 0 }'
+          cleanup() {
+            if [[ -n "$MNT" ]]; then sudo umount -lf "$MNT" >/dev/null 2>&1 || true; fi
+            sudo vgchange --config "$LVM_CFG" -an "$VG" >/dev/null 2>&1 || true
+            if [[ -n "$LOOP" ]]; then sudo losetup -d "$LOOP" >/dev/null 2>&1 || true; fi
+            sudo rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+
+          PV_IMG="$WORK/lvm-pv.img"
+          truncate -s 256M "$PV_IMG"
+          LOOP="$(sudo losetup --find --show "$PV_IMG")"
+          MNT_DIR="$WORK/mnt"
+          mkdir -p "$MNT_DIR" "$WORK/src"
+
+          python3 - "$WORK/src/thin-data.bin" "$WORK/src/cow-data.bin" <<'PY'
+          import hashlib, sys
+          for idx, path in enumerate(sys.argv[1:]):
+              n = 128 * 1024
+              d = b"".join(hashlib.sha256(f"lvm-{idx}-".encode() + i.to_bytes(4, "little")).digest() for i in range(n // 32 + 1))
+              with open(path, "wb") as f:
+                  f.write(d[:n])
+          PY
+
+          sudo pvcreate --config "$LVM_CFG" -ff -y "$LOOP"
+          sudo vgcreate --config "$LVM_CFG" "$VG" "$LOOP"
+
+          # 1. Real kernel dm-thin thin-pool + thin volume + thin snapshot
+          echo "==> Creating real LVM2 thin-pool + thin LV + thin snapshot"
+          sudo lvcreate --config "$LVM_CFG" -y -T -L 64M "$VG/tpool"
+          sudo lvcreate --config "$LVM_CFG" -y -V 24M -T "$VG/tpool" -n thin_vol
+          sudo mkfs.ext4 -q -F "/dev/$VG/thin_vol"
+          sudo mount "/dev/$VG/thin_vol" "$MNT_DIR"
+          MNT="$MNT_DIR"
+          printf 'BIB_THIN_BEFORE_OVERWRITE_MARKER\n' | sudo tee "$MNT_DIR/state.txt" >/dev/null
+          sudo cp "$WORK/src/thin-data.bin" "$MNT_DIR/data.bin"
+          sync
+          sudo umount "$MNT_DIR"
+          MNT=""
+
+          sudo lvcreate --config "$LVM_CFG" -y -s -K -n thin_snap "$VG/thin_vol"
+          sudo mount "/dev/$VG/thin_vol" "$MNT_DIR"
+          MNT="$MNT_DIR"
+          printf 'BIB_THIN_AFTER_OVERWRITE_MARKER\n' | sudo tee "$MNT_DIR/state.txt" >/dev/null
+          sync
+          sudo umount "$MNT_DIR"
+          MNT=""
+
+          sudo lvchange --config "$LVM_CFG" -ay -K "$VG/thin_snap"
+          sudo dd if="/dev/$VG/thin_vol"  of="$WORK/oracle-thin-vol.raw"  bs=1M status=none
+          sudo dd if="/dev/$VG/thin_snap" of="$WORK/oracle-thin-snap.raw" bs=1M status=none
+
+          # 2. Real kernel dm-snap classic COW snapshot over linear origin LV
+          echo "==> Creating real LVM2 linear origin LV + classic dm-snap COW snapshot"
+          sudo lvcreate --config "$LVM_CFG" -y -L 16M -n origin_vol "$VG"
+          sudo mkfs.ext4 -q -F "/dev/$VG/origin_vol"
+          sudo mount "/dev/$VG/origin_vol" "$MNT_DIR"
+          MNT="$MNT_DIR"
+          printf 'BIB_COW_BEFORE_OVERWRITE_MARKER\n' | sudo tee "$MNT_DIR/state.txt" >/dev/null
+          sudo cp "$WORK/src/cow-data.bin" "$MNT_DIR/data.bin"
+          sync
+          sudo umount "$MNT_DIR"
+          MNT=""
+
+          sudo lvcreate --config "$LVM_CFG" -y -s -L 12M -n cow_snap "$VG/origin_vol"
+          sudo mount "/dev/$VG/origin_vol" "$MNT_DIR"
+          MNT="$MNT_DIR"
+          printf 'BIB_COW_AFTER_OVERWRITE_MARKER\n' | sudo tee "$MNT_DIR/state.txt" >/dev/null
+          sync
+          sudo umount "$MNT_DIR"
+          MNT=""
+
+          sudo dd if="/dev/$VG/origin_vol" of="$WORK/oracle-origin-vol.raw" bs=1M status=none
+          sudo dd if="/dev/$VG/cow_snap"   of="$WORK/oracle-cow-snap.raw"   bs=1M status=none
+
+          # Flush and cleanly deactivate VG so dm-thin metadata & dm-snap COW headers are committed
+          sync
+          sudo vgchange --config "$LVM_CFG" -an "$VG"
+          sudo blockdev --flushbufs "$LOOP" || true
+          sudo losetup -d "$LOOP"
+          LOOP=""
+          sudo chmod 644 "$PV_IMG" "$WORK"/oracle-*.raw
+
+          MANIFEST="$WORK/lvm.manifest"
+          {
+            printf 'lv\t%s\tthin_vol\tthin\t%s\tBIB_THIN_AFTER_OVERWRITE_MARKER\t\n' "$VG" "$WORK/oracle-thin-vol.raw"
+            printf 'lv\t%s\tthin_snap\tthin\t%s\tBIB_THIN_BEFORE_OVERWRITE_MARKER\tBIB_THIN_AFTER_OVERWRITE_MARKER\n' "$VG" "$WORK/oracle-thin-snap.raw"
+            printf 'lv\t%s\torigin_vol\tstriped\t%s\tBIB_COW_AFTER_OVERWRITE_MARKER\t\n' "$VG" "$WORK/oracle-origin-vol.raw"
+            printf 'lv\t%s\tcow_snap\tsnapshot\t%s\tBIB_COW_BEFORE_OVERWRITE_MARKER\tBIB_COW_AFTER_OVERWRITE_MARKER\n' "$VG" "$WORK/oracle-cow-snap.raw"
+          } > "$MANIFEST"
+
+          BIB_REAL_LVM_PV="$PV_IMG" \
+          BIB_REAL_LVM_MANIFEST="$MANIFEST" \
+          BIB_REQUIRE_REAL_OS_TESTS=1 \
+            cargo test -p bib-raid --test real_os_volumes real_linux_lvm_thin_and_snapshot -- --ignored --nocapture
 
   windows-kernel-fs:
-    name: Real Windows Kernel FS (NTFS/exFAT/FAT32 + Quick Format)
+    name: Real Windows Kernel FS (NTFS/exFAT/FAT32/ReFS + Storage Spaces + WebDAV)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -530,9 +816,395 @@ jobs:
       - name: Run real Windows kernel recovery suite
         shell: pwsh
         run: .\scripts\test-real-windows-fs.ps1 -BibPath target\release\bib.exe
+      - name: Run real Windows ReFS VHDX integration test (fs-refs)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Work = Join-Path $env:RUNNER_TEMP ("bib-real-refs-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
+          New-Item -ItemType Directory -Path $Work | Out-Null
+          $AttachedVhds = [System.Collections.Generic.List[string]]::new()
+
+          function Invoke-Diskpart {
+            param([string[]]$Commands)
+            $sf = Join-Path $Work ("dp-" + [System.Guid]::NewGuid().ToString("N") + ".txt")
+            Set-Content -Path $sf -Value ($Commands -join "`r`n") -Encoding ASCII
+            $out = & diskpart /s $sf 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host ($out -join "`n")
+              throw "diskpart failed with exit code $LASTEXITCODE"
+            }
+            return $out
+          }
+
+          function New-DynamicVhdx {
+            param([string]$Path, [int]$SizeMb)
+            if (Get-Command New-VHD -ErrorAction SilentlyContinue) {
+              New-VHD -Path $Path -SizeBytes ($SizeMb * 1MB) -Dynamic | Out-Null
+            } else {
+              Invoke-Diskpart @(
+                "create vdisk file=`"$Path`" maximum=$SizeMb type=expandable"
+              ) | Out-Null
+            }
+          }
+
+          function Mount-VhdxAndGetDisk {
+            param([string]$Path)
+            $AttachedVhds.Add($Path)
+            if (Get-Command Mount-VHD -ErrorAction SilentlyContinue) {
+              return (Mount-VHD -Path $Path -Passthru | Get-Disk)
+            }
+            Invoke-Diskpart @(
+              "select vdisk file=`"$Path`"",
+              "attach vdisk"
+            ) | Out-Null
+            Start-Sleep -Milliseconds 500
+            return (Get-DiskImage -ImagePath $Path | Get-Disk)
+          }
+
+          function Dismount-VhdxSafe {
+            param([string]$Path)
+            if (-not (Test-Path $Path)) { return }
+            try {
+              if (Get-Command Dismount-VHD -ErrorAction SilentlyContinue) {
+                Dismount-VHD -Path $Path -ErrorAction Stop
+                return
+              }
+            } catch {}
+            try {
+              Invoke-Diskpart @(
+                "select vdisk file=`"$Path`"",
+                "detach vdisk"
+              ) | Out-Null
+            } catch {}
+          }
+
+          function Get-FreeDriveLetter {
+            $used = (Get-PSDrive -PSProvider FileSystem).Name
+            foreach ($c in @('R','S','T','U','V','W','X','Y','Z')) {
+              if ($used -notcontains $c) { return $c }
+            }
+            throw "No free drive letter available"
+          }
+
+          function New-DeterministicPayload {
+            param([string]$Seed, [int]$SizeBytes, [string]$DestPath)
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $buf = New-Object byte[] $SizeBytes
+            $seedBytes = [System.Text.Encoding]::UTF8.GetBytes($Seed)
+            $offset = 0; $ctr = 0
+            while ($offset -lt $SizeBytes) {
+              $ctrBytes = [BitConverter]::GetBytes($ctr)
+              $inp = New-Object byte[] ($seedBytes.Length + 4)
+              [Array]::Copy($seedBytes, 0, $inp, 0, $seedBytes.Length)
+              [Array]::Copy($ctrBytes, 0, $inp, $seedBytes.Length, 4)
+              $h = $sha.ComputeHash($inp)
+              $take = [Math]::Min($h.Length, $SizeBytes - $offset)
+              [Array]::Copy($h, 0, $buf, $offset, $take)
+              $offset += $take; $ctr++
+            }
+            [System.IO.File]::WriteAllBytes($DestPath, $buf)
+          }
+
+          try {
+            $vhdx = Join-Path $Work "refs-real.vhdx"
+            $letter = Get-FreeDriveLetter
+            $formatted = $false
+
+            # Try standard Windows Server 4 GiB dynamic VHDX ReFS format first.
+            New-DynamicVhdx -Path $vhdx -SizeMb 4096
+            $disk = Mount-VhdxAndGetDisk -Path $vhdx
+            $part = $disk | Initialize-Disk -PartitionStyle GPT -PassThru | New-Partition -UseMaximumSize -DriveLetter $letter
+            foreach ($fmtArgs in @(
+              @{ FileSystem = "ReFS"; AllocationUnitSize = 4096; NewFileSystemLabel = "BibReFS"; Confirm = $false },
+              @{ FileSystem = "ReFS"; NewFileSystemLabel = "BibReFS"; Confirm = $false }
+            )) {
+              try {
+                Format-Volume -Partition $part @fmtArgs | Out-Null
+                $vol = Get-Volume -DriveLetter $letter
+                if ($vol.FileSystem -eq "ReFS") {
+                  $formatted = $true
+                  break
+                }
+              } catch {
+                Write-Host "NOTE: Format-Volume ReFS attempt failed: $($_.Exception.Message)"
+              }
+            }
+
+            # Fallback: try -DevDrive on a 50 GiB dynamic VHDX (takes only a few MB on disk).
+            if (-not $formatted) {
+              Dismount-VhdxSafe $vhdx
+              Remove-Item -Force -ErrorAction SilentlyContinue $vhdx
+              $vhdx = Join-Path $Work "refs-devdrive.vhdx"
+              New-DynamicVhdx -Path $vhdx -SizeMb 51200
+              $disk = Mount-VhdxAndGetDisk -Path $vhdx
+              $part = $disk | Initialize-Disk -PartitionStyle GPT -PassThru | New-Partition -UseMaximumSize -DriveLetter $letter
+              try {
+                Format-Volume -Partition $part -FileSystem ReFS -DevDrive -NewFileSystemLabel "BibReFS" -Confirm:$false | Out-Null
+                $vol = Get-Volume -DriveLetter $letter
+                if ($vol.FileSystem -eq "ReFS") {
+                  $formatted = $true
+                }
+              } catch {
+                Write-Host "NOTE: Format-Volume ReFS -DevDrive fallback failed: $($_.Exception.Message)"
+              }
+            }
+
+            if (-not $formatted) {
+              Write-Warning "SKIP [real Windows ReFS]: this runner image cannot format ReFS volumes"
+              exit 0
+            }
+
+            $volInfo = Get-Volume -DriveLetter $letter
+            if ($volInfo.FileSystem -ne "ReFS") {
+              throw "Expected FileSystem == 'ReFS', got '$($volInfo.FileSystem)'"
+            }
+            Write-Host "==> Verified real Windows ReFS volume on ${letter}:\ (Size=$($volInfo.Size), FileSystem=$($volInfo.FileSystem))"
+
+            $srcDir = Join-Path $Work "src"
+            New-Item -ItemType Directory -Path $srcDir | Out-Null
+            $helloSrc   = Join-Path $srcDir "hello.txt"
+            $readmeSrc  = Join-Path $srcDir "readme.txt"
+            $payloadSrc = Join-Path $srcDir "payload.bin"
+            $deletedSrc = Join-Path $srcDir "deleted.txt"
+            Set-Content -Path $helloSrc -Value "Hello from real Windows ReFS!`n" -NoNewline -Encoding UTF8
+            Set-Content -Path $readmeSrc -Value "Nested ReFS live document.`nLine two.`n" -NoNewline -Encoding UTF8
+            New-DeterministicPayload -Seed "refs-live-payload" -SizeBytes 98304 -DestPath $payloadSrc
+            Set-Content -Path $deletedSrc -Value "Deleted ReFS target file.`n" -NoNewline -Encoding UTF8
+
+            $root = "${letter}:\"
+            New-Item -ItemType Directory -Path (Join-Path $root "Documents\Notes"), (Join-Path $root "Media"), (Join-Path $root "Trash") | Out-Null
+            Copy-Item $helloSrc   (Join-Path $root "hello.txt")
+            Copy-Item $readmeSrc  (Join-Path $root "Documents\Notes\readme.txt")
+            Copy-Item $payloadSrc (Join-Path $root "Media\payload.bin")
+            Copy-Item $deletedSrc (Join-Path $root "Trash\deleted.txt")
+
+            # Flush & cycle VHDX so Windows writes all metadata and data before deletion.
+            Write-VolumeCache -DriveLetter $letter
+            Dismount-VhdxSafe $vhdx
+            Start-Sleep -Milliseconds 500
+            $disk = Mount-VhdxAndGetDisk -Path $vhdx
+            $part = $disk | Get-Partition | Where-Object { $_.Type -ne 'Reserved' } | Select-Object -First 1
+            if (-not $part.DriveLetter) {
+              $part | Set-Partition -NewDriveLetter $letter
+            } else {
+              $letter = $part.DriveLetter
+            }
+            Remove-Item -Force (Join-Path "${letter}:\" "Trash\deleted.txt")
+            Write-VolumeCache -DriveLetter $letter
+            Dismount-VhdxSafe $vhdx
+            Start-Sleep -Milliseconds 500
+
+            $manifest = Join-Path $Work "refs.manifest"
+            @(
+              "label`tBibReFS"
+              "dir`t/Documents"
+              "dir`t/Documents/Notes"
+              "dir`t/Media"
+              "live`t/hello.txt`t$helloSrc"
+              "live`t/Documents/Notes/readme.txt`t$readmeSrc"
+              "live`t/Media/payload.bin`t$payloadSrc"
+              "deleted`t/Trash/deleted.txt`t$deletedSrc"
+            ) | Set-Content -Path $manifest -Encoding UTF8
+
+            $env:BIB_REAL_REFS_VHDX = $vhdx
+            $env:BIB_REAL_REFS_MANIFEST = $manifest
+            $env:BIB_REQUIRE_REAL_OS_TESTS = "1"
+            cargo test -p fs-refs --test real_windows_refs -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            foreach ($p in ($AttachedVhds | Select-Object -Unique)) {
+              Dismount-VhdxSafe $p
+            }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Work
+          }
+      - name: Run real Windows Storage Spaces VHDX Pool integration test (bib-raid)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Work = Join-Path $env:RUNNER_TEMP ("bib-real-spaces-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
+          New-Item -ItemType Directory -Path $Work | Out-Null
+          $VhdxPaths = @()
+          $PoolName = "BibSpacesPool"
+
+          function Invoke-Diskpart {
+            param([string[]]$Commands)
+            $sf = Join-Path $Work ("dp-" + [System.Guid]::NewGuid().ToString("N") + ".txt")
+            Set-Content -Path $sf -Value ($Commands -join "`r`n") -Encoding ASCII
+            $out = & diskpart /s $sf 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host ($out -join "`n")
+              throw "diskpart failed with exit code $LASTEXITCODE"
+            }
+            return $out
+          }
+
+          function New-DynamicVhdx {
+            param([string]$Path, [int]$SizeMb)
+            if (Get-Command New-VHD -ErrorAction SilentlyContinue) {
+              New-VHD -Path $Path -SizeBytes ($SizeMb * 1MB) -Dynamic | Out-Null
+            } else {
+              Invoke-Diskpart @(
+                "create vdisk file=`"$Path`" maximum=$SizeMb type=expandable"
+              ) | Out-Null
+            }
+          }
+
+          function Attach-Vhdx {
+            param([string]$Path)
+            if (Get-Command Mount-VHD -ErrorAction SilentlyContinue) {
+              Mount-VHD -Path $Path | Out-Null
+            } else {
+              Invoke-Diskpart @(
+                "select vdisk file=`"$Path`"",
+                "attach vdisk"
+              ) | Out-Null
+            }
+          }
+
+          function Detach-VhdxSafe {
+            param([string]$Path)
+            if (-not (Test-Path $Path)) { return }
+            try {
+              if (Get-Command Dismount-VHD -ErrorAction SilentlyContinue) {
+                Dismount-VHD -Path $Path -ErrorAction Stop
+                return
+              }
+            } catch {}
+            try {
+              Invoke-Diskpart @(
+                "select vdisk file=`"$Path`"",
+                "detach vdisk"
+              ) | Out-Null
+            } catch {}
+          }
+
+          function Get-FreeDriveLetter {
+            $used = (Get-PSDrive -PSProvider FileSystem).Name
+            foreach ($c in @('R','S','T','U','V','W','X','Y','Z')) {
+              if ($used -notcontains $c) { return $c }
+            }
+            throw "No free drive letter available"
+          }
+
+          function New-DeterministicPayload {
+            param([string]$Seed, [int]$SizeBytes, [string]$DestPath)
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $buf = New-Object byte[] $SizeBytes
+            $seedBytes = [System.Text.Encoding]::UTF8.GetBytes($Seed)
+            $offset = 0; $ctr = 0
+            while ($offset -lt $SizeBytes) {
+              $ctrBytes = [BitConverter]::GetBytes($ctr)
+              $inp = New-Object byte[] ($seedBytes.Length + 4)
+              [Array]::Copy($seedBytes, 0, $inp, 0, $seedBytes.Length)
+              [Array]::Copy($ctrBytes, 0, $inp, $seedBytes.Length, 4)
+              $h = $sha.ComputeHash($inp)
+              $take = [Math]::Min($h.Length, $SizeBytes - $offset)
+              [Array]::Copy($h, 0, $buf, $offset, $take)
+              $offset += $take; $ctr++
+            }
+            [System.IO.File]::WriteAllBytes($DestPath, $buf)
+          }
+
+          try {
+            # Windows Storage Spaces requires physical disks >= 4 GiB; 5 GiB dynamic VHDXs
+            # occupy only a few MB on disk while satisfying CanPool = $true.
+            for ($i = 0; $i -lt 3; $i++) {
+              $p = Join-Path $Work "space$i.vhdx"
+              New-DynamicVhdx -Path $p -SizeMb 5120
+              Attach-Vhdx -Path $p
+              $VhdxPaths += $p
+            }
+            Start-Sleep -Seconds 1
+            Update-HostStorageCache
+
+            $diskNums = @()
+            foreach ($p in $VhdxPaths) {
+              $d = Get-DiskImage -ImagePath $p | Get-Disk
+              $diskNums += [string]$d.Number
+            }
+            $poolDisks = Get-PhysicalDisk | Where-Object { $diskNums -contains [string]$_.DeviceId -and $_.CanPool }
+            if ($poolDisks.Count -ne 3) {
+              Write-Host "Physical disks matching VHDXs ($($diskNums -join ',')):"
+              Get-PhysicalDisk | Format-Table DeviceId, FriendlyName, Size, CanPool, CannotPoolReason
+              throw "Expected 3 poolable VHDX physical disks, found $($poolDisks.Count)"
+            }
+
+            Write-Host "==> Creating Windows Storage Pool '$PoolName' on 3 loopback VHDXs"
+            $pool = New-StoragePool -FriendlyName $PoolName `
+              -StorageSubsystemFriendlyName "Windows Storage*" `
+              -PhysicalDisks $poolDisks
+
+            $srcDir = Join-Path $Work "src"
+            New-Item -ItemType Directory -Path $srcDir | Out-Null
+            $simpleTxt = Join-Path $srcDir "simple.txt"
+            $simpleBin = Join-Path $srcDir "simple.bin"
+            $mirrorTxt = Join-Path $srcDir "mirror.txt"
+            $mirrorBin = Join-Path $srcDir "mirror.bin"
+            Set-Content -Path $simpleTxt -Value "BringItBack real Windows Storage Spaces Simple volume.`n" -NoNewline -Encoding UTF8
+            New-DeterministicPayload -Seed "spaces-simple" -SizeBytes 131072 -DestPath $simpleBin
+            Set-Content -Path $mirrorTxt -Value "BringItBack real Windows Storage Spaces Two-Way Mirror volume.`n" -NoNewline -Encoding UTF8
+            New-DeterministicPayload -Seed "spaces-mirror" -SizeBytes 131072 -DestPath $mirrorBin
+
+            # Virtual Disk 1: Simple (2-column striped)
+            $vdSimple = New-VirtualDisk -StoragePoolFriendlyName $PoolName `
+              -FriendlyName "BibSimple" -ResiliencySettingName Simple `
+              -NumberOfColumns 2 -ProvisioningType Thin -Size 256MB
+            $lSimple = Get-FreeDriveLetter
+            $vdSimple | Get-Disk | Initialize-Disk -PartitionStyle GPT -PassThru |
+              New-Partition -UseMaximumSize -DriveLetter $lSimple |
+              Format-Volume -FileSystem NTFS -NewFileSystemLabel "BibSimple" -Confirm:$false | Out-Null
+            Copy-Item $simpleTxt "${lSimple}:\simple.txt"
+            Copy-Item $simpleBin "${lSimple}:\simple.bin"
+            Write-VolumeCache -DriveLetter $lSimple
+
+            # Virtual Disk 2: Two-Way Mirror (1-column, 2 copies across 3-disk pool)
+            $vdMirror = New-VirtualDisk -StoragePoolFriendlyName $PoolName `
+              -FriendlyName "BibMirror" -ResiliencySettingName Mirror `
+              -NumberOfDataCopies 2 -NumberOfColumns 1 -ProvisioningType Thin -Size 256MB
+            $lMirror = Get-FreeDriveLetter
+            $vdMirror | Get-Disk | Initialize-Disk -PartitionStyle GPT -PassThru |
+              New-Partition -UseMaximumSize -DriveLetter $lMirror |
+              Format-Volume -FileSystem NTFS -NewFileSystemLabel "BibMirror" -Confirm:$false | Out-Null
+            Copy-Item $mirrorTxt "${lMirror}:\mirror.txt"
+            Copy-Item $mirrorBin "${lMirror}:\mirror.bin"
+            Write-VolumeCache -DriveLetter $lMirror
+
+            # Take virtual disks offline and cleanly detach all 3 VHDXs.
+            Disconnect-VirtualDisk -FriendlyName "BibSimple"
+            Disconnect-VirtualDisk -FriendlyName "BibMirror"
+            Start-Sleep -Milliseconds 500
+            foreach ($p in $VhdxPaths) {
+              Detach-VhdxSafe $p
+            }
+            Start-Sleep -Milliseconds 500
+
+            $manifest = Join-Path $Work "spaces.manifest"
+            @(
+              "space`tBibSimple`tsimple`tsimple.txt`t$simpleTxt"
+              "space`tBibSimple`tsimple`tsimple.bin`t$simpleBin"
+              "space`tBibMirror`tmirror`tmirror.txt`t$mirrorTxt"
+              "space`tBibMirror`tmirror`tmirror.bin`t$mirrorBin"
+            ) | Set-Content -Path $manifest -Encoding UTF8
+
+            $env:BIB_REAL_SPACES_VHDXS = ($VhdxPaths -join ';')
+            $env:BIB_REAL_SPACES_MANIFEST = $manifest
+            $env:BIB_REQUIRE_REAL_OS_TESTS = "1"
+            cargo test -p bib-raid --test real_os_volumes real_windows_storage_spaces_pool -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            foreach ($vd in @("BibSimple", "BibMirror")) {
+              try { Disconnect-VirtualDisk -FriendlyName $vd -ErrorAction SilentlyContinue } catch {}
+            }
+            foreach ($p in $VhdxPaths) {
+              Detach-VhdxSafe $p
+            }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Work
+          }
+      - name: Run Windows loopback WebDAV server smoke test
+        run: cargo test -p bib-engine --lib webdav -- --nocapture
 
   macos-kernel-fs:
-    name: Real macOS Kernel FS (APFS Plain + FileVault + HFS+J + exFAT/FAT32)
+    name: Real macOS Kernel FS (APFS/FileVault/HFS+J/exFAT/FAT32 + Encrypted DMG/Sparsebundle)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -709,3 +1381,84 @@ jobs:
           MOUNT_PID=""
           MNT_NFS=""
           echo "REAL MACOS SPARSE & NFS SUITE PASSED"
+      - name: Run real macOS encrypted DMG & sparsebundle tests (bib-crypto)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bib-mac-enc.XXXXXX")"
+          DEV=""
+          cleanup() {
+            if [[ -n "$DEV" ]]; then hdiutil detach -force "$DEV" >/dev/null 2>&1 || true; fi
+            rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+
+          PASS="bringitback-real-macos-aes256"
+          MARKER="BIB_MACOS_ENC_MARKER_2026"
+          mkdir -p "$WORK/src"
+          printf 'BringItBack real macOS AES-256 encrypted image test (%s).\n' "$MARKER" > "$WORK/src/readme.txt"
+          python3 - "$WORK/src/payload.bin" <<'PY'
+          import hashlib, sys
+          n = 128 * 1024
+          d = b"".join(hashlib.sha256(b"macos-enc-" + i.to_bytes(4, "little")).digest() for i in range(n // 32 + 1))
+          with open(sys.argv[1], "wb") as f:
+              f.write(d[:n])
+          PY
+
+          echo "==> Creating real AES-256 encrypted UDIF .dmg (HFS+)"
+          printf '%s' "$PASS" | hdiutil create \
+            -srcfolder "$WORK/src" \
+            -fs HFS+ \
+            -volname BIB_ENCDMG \
+            -format UDZO \
+            -encryption AES-256 \
+            -stdinpass \
+            "$WORK/encrypted.dmg"
+          printf '%s' "$PASS" | hdiutil convert \
+            -stdinpass \
+            "$WORK/encrypted.dmg" \
+            -format UDTO \
+            -o "$WORK/dmg-plain"
+
+          echo "==> Creating real AES-256 encrypted .sparsebundle (APFS)"
+          printf '%s' "$PASS" | hdiutil create \
+            -size 32m \
+            -layout GPTSPUD \
+            -fs APFS \
+            -volname BIB_ENCSB \
+            -type SPARSEBUNDLE \
+            -encryption AES-256 \
+            -stdinpass \
+            "$WORK/encrypted.sparsebundle"
+          mkdir -p "$WORK/mnt-sb"
+          printf '%s' "$PASS" | hdiutil attach \
+            -stdinpass \
+            -nobrowse \
+            -noautoopen \
+            -mountpoint "$WORK/mnt-sb" \
+            "$WORK/encrypted.sparsebundle"
+          DEV="$WORK/mnt-sb"
+          mkdir -p "$WORK/mnt-sb/Docs"
+          cp "$WORK/src/readme.txt" "$WORK/mnt-sb/Docs/readme.txt"
+          cp "$WORK/src/payload.bin" "$WORK/mnt-sb/Docs/payload.bin"
+          sync
+          for _ in 1 2 3 4 5; do
+            if hdiutil detach -quiet "$WORK/mnt-sb" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          hdiutil detach -quiet -force "$WORK/mnt-sb" >/dev/null 2>&1 || true
+          DEV=""
+          printf '%s' "$PASS" | hdiutil convert \
+            -stdinpass \
+            "$WORK/encrypted.sparsebundle" \
+            -format UDTO \
+            -o "$WORK/sb-plain"
+
+          BIB_REAL_MACOS_ENC_DMG="$WORK/encrypted.dmg" \
+          BIB_REAL_MACOS_DMG_PLAIN="$WORK/dmg-plain.cdr" \
+          BIB_REAL_MACOS_ENC_SPARSEBUNDLE="$WORK/encrypted.sparsebundle" \
+          BIB_REAL_MACOS_SB_PLAIN="$WORK/sb-plain.cdr" \
+          BIB_REAL_MACOS_PASSPHRASE="$PASS" \
+          BIB_REAL_MACOS_MARKER="$MARKER" \
+          BIB_REQUIRE_REAL_OS_TESTS=1 \
+            cargo test -p bib-crypto --test real_macos_encrypted_images -- --ignored --nocapture

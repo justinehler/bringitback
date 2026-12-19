@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} شیار صوتی",
     "opticalAudioTracks_other": "{{count}} شیار صوتی",
     "opticalTracks_one": "{{count}} شیار",
-    "opticalTracks_other": "{{count}} شیار"
+    "opticalTracks_other": "{{count}} شیار",
+    "autoNameCarved": "نام‌گذاری خودکار فایل‌های استخراج‌شده",
+    "autoNameCarvedDesc": "از فراداده‌های EXIF، ID3 و اسناد برای نام‌گذاری خودکار فایل‌های اسکن عمیق استفاده می‌کند."
   },
   "sidebar": {
     "files": "فایل‌ها",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "نقطه بررسی قدیمی‌تری یافت نشد",
     "selectedSummary": "{{count}} انتخاب‌شده",
     "overwrittenCount": "{{count}} بازنویسی‌شده",
-    "clearSelection": "لغو انتخاب"
+    "clearSelection": "لغو انتخاب",
+    "groupSimilarPhotos": "گروه‌بندی عکس‌های مشابه",
+    "groupSimilarPhotosDesc": "عکس‌های تقریباً یکسان (تصاویر بندانگشتی و کپی‌های ذخیره‌شده مجدد) را جمع می‌کند و باکیفیت‌ترین نسخه را نگه می‌دارد.",
+    "lookingForSimilarPhotos": "در حال جستجوی عکس‌های مشابه…",
+    "similarPhotosGrouped": "عکس‌های مشابه گروه‌بندی شدند",
+    "similarPhotosSummary_one": "{{count}} کپی عکس مشابه",
+    "similarPhotosSummary_other": "{{count}} کپی عکس مشابه"
   },
   "checkpoints": {
     "latestMerged": "آخرین (نقاط بررسی ادغام‌شده)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} قابل بازیابی",
     "sessionsAndTrees": "نشست‌ها و درخت‌ها",
     "session": "نشست",
-    "alternateTree": "درخت جایگزین"
+    "alternateTree": "درخت جایگزین",
+    "shadowCopy": "نسخه سایه",
+    "onlyChanges": "فقط تغییرات",
+    "onlyChangesTooltip": "نمایش فقط فایل‌هایی که از این زمان اضافه، حذف یا تغییر کرده‌اند",
+    "diffSummary": "+{{added}} افزوده · {{modified}} تغییریافته · -{{deleted}} حذف‌شده"
   },
   "detail": {
     "fileDetailsAria": "جزئیات فایل",
@@ -436,7 +448,23 @@
     "pause": "مکث",
     "mute": "بی‌صدا",
     "unmute": "باصدا",
-    "seek": "جابه‌جایی زمان"
+    "seek": "جابه‌جایی زمان",
+    "mapfileIntegrity": "سلامت ایمیج",
+    "mapfileClean": "۱۰۰٪ سالم",
+    "mapfileBadSectors_one": "{{count}} سکتور ناخوانا",
+    "mapfileBadSectors_other": "{{count}} سکتور ناخوانا",
+    "retryBadSectors": "تلاش مجدد سکتورهای ناخوانا",
+    "exportDomainMap": "خروجی نقشه دامنه",
+    "exportDomainMapTitle": "ذخیره نقشه دامنه ddrescue",
+    "domainMapSavedToast": "نقشه دامنه ذخیره شد.",
+    "retriedRecoveredToast": "{{size}} از سکتورهای قبلاً ناخوانا بازیابی شد.",
+    "retriedNoChangeToast": "در تلاش مجدد سکتور اضافی خوانده نشد.",
+    "repairWithReferencePhoto": "تعمیر با عکس مرجع",
+    "pickReferencePhotoTitle": "یک عکس سالم از همان دوربین انتخاب کنید",
+    "saveRepairedPhotoTitle": "ذخیره عکس تعمیرشده",
+    "photoRepairedToast": "«{{name}}» تعمیر شد",
+    "inspectNestedImage": "بررسی درون ایمیج دیسک",
+    "nestedImageOpenedToast": "ایمیج دیسک تودرتو «{{name}}» باز شد"
   },
   "inspector": {
     "fsRecord": "رکورد سیستم فایل",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "متوقف شد. ایمیج ناقص است؛ آن را حذف کنید یا از نو شروع کنید.",
     "isoImageDesc": "تصویر ISO (.iso)، کپی استاندارد با سکتورهای 2048 بایتی قابل خواندن در BringItBack و ابزارهای دیسک.",
     "opticalProfileTitle": "تنظیمات پیش‌فرض بازیابی دیسک نوری اعمال شد",
-    "opticalProfileBody": "از سکتورهای 2048 بایتی، پرش 1 MiB برای خط‌وخش‌های شعاعی و 2 دور تلاش مجدد با ذخیره به‌صورت تصویر .iso استفاده می‌کند. خط‌وخش شدید ممکن است باعث شود درایو برای هر سکتور چند ثانیه تلاش کند."
+    "opticalProfileBody": "از سکتورهای 2048 بایتی، پرش 1 MiB برای خط‌وخش‌های شعاعی و 2 دور تلاش مجدد با ذخیره به‌صورت تصویر .iso استفاده می‌کند. خط‌وخش شدید ممکن است باعث شود درایو برای هر سکتور چند ثانیه تلاش کند.",
+    "minReadRate": "رد کردن خواندن کند",
+    "minReadRateDesc": "نواحی کندتر از این سرعت را رد می‌کند تا ابتدا بخش‌های سالم نجات یابند.",
+    "off": "خاموش",
+    "pauseOnLatencyCliff": "توقف خودکار در جهش تأخیر",
+    "pauseOnLatencyCliffDesc": "اگر زمان خواندن ناگهان جهش کند، ایمیج‌گیری برای محافظت از دیسک متوقف می‌شود.",
+    "latencyCliffTitle": "تأخیر خواندن دیسک ناگهان جهش کرد — ایمیج‌گیری برای محافظت از دیسک متوقف شد",
+    "latencyCliffBody": "خواندن عادی {{baseline}} میلی‌ثانیه بود؛ خواندن‌های اخیر به {{recent}} میلی‌ثانیه رسید ({{count}} خواندن کند پیاپی).",
+    "skippedSlowBytes": "{{size}} از سکتورهای بسیار کند رد شد (در فایل نقشه برای بررسی بعدی ذخیره شد)."
   },
   "partitions": {
     "title": "یافتن پارتیشن‌های گمشده",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "یک استخر ذخیره‌سازی ZFS ساخته‌شده از یک یا چند vdev.",
     "zfsPoolNote": "مجموعه‌داده‌ها به صورت حجم نمایش داده می‌شوند. مجموعه‌داده‌های رمزنگاری‌شده پیش از اسکن عبارت عبور یا کلید خام می‌خواهند.",
     "btrfsPoolNote": "وجود همه دستگاه‌ها لازم است مگر آنکه داده‌ها آینه‌ای شده باشند (RAID1، RAID1C3، RAID10).",
-    "poolDegradedNote": "برخی اعضای استخر موجود نیستند؛ داده‌های قابل خواندن روی دیسک‌های متصل همچنان قابل اسکن هستند."
+    "poolDegradedNote": "برخی اعضای استخر موجود نیستند؛ داده‌های قابل خواندن روی دیسک‌های متصل همچنان قابل اسکن هستند.",
+    "autoDetectLayout": "تشخیص خودکار چیدمان",
+    "autoDetectLayoutTooltip": "نوارهای خام را برای تخمین سطح RAID، اندازه بلوک، آفست و ترتیب دیسک‌ها بررسی می‌کند",
+    "detectingLayout": "در حال تشخیص…",
+    "detectedLayoutsHeading": "چیدمان‌های RAID شناسایی‌شده",
+    "dataOffsetLabel": "آفست {{offset}}",
+    "layoutDetectedToast": "چیدمان شناسایی شد: {{summary}}",
+    "noLayoutDetected": "چیدمان RAID منطبقی به‌طور خودکار شناسایی نشد."
   },
   "rawSearch": {
     "title": "جستجوی خام",
@@ -980,7 +1023,12 @@
     "savedClipToast": "{{name}} ذخیره شد ({{size}})",
     "savedPartialClipToast": "{{name}} ذخیره شد — برخی بخش‌ها موجود نبود",
     "cssEncrypted": "رمزگذاری‌شده با CSS",
-    "cssEncryptedTooltip": "محافظت کپی تجاری DVD ‏(CSS) شناسایی شد. BringItBack رمزگذاری را دور نمی‌زند."
+    "cssEncryptedTooltip": "محافظت کپی تجاری DVD ‏(CSS) شناسایی شد. BringItBack رمزگذاری را دور نمی‌زند.",
+    "referenceVideo": "ویدیوی مرجع از همان دوربین",
+    "referenceVideoDesc": "به بازسازی کلیپ‌های تکه‌تکه‌شده بدون فهرست moov و حفظ صدا کمک می‌کند.",
+    "pickReferenceTitle": "یک ویدیوی سالم از همان دوربین انتخاب کنید",
+    "audioFrames_one": "{{count}} فریم صدا",
+    "audioFrames_other": "{{count}} فریم صدا"
   },
   "actions": {
     "openedImageToast": "{{name}} به‌صورت فقط‌خواندنی باز شد",
@@ -1113,6 +1161,36 @@
     "mountedToast": "اسکن به صورت فقط‌خواندنی نصب شد.",
     "stoppedToast": "نصب متوقف شد.",
     "copyFailed": "دستور کپی نشد. به جای آن، دستور را انتخاب و کپی کنید.",
-    "error": "نصب اسکن انجام نشد"
+    "error": "نصب اسکن انجام نشد",
+    "introWindows": "فایل‌های این اسکن را در File Explorer از طریق اتصال محلی WebDAV فقط‌خواندنی مرور کنید. هیچ داده‌ای نوشته نمی‌شود.",
+    "manualHintWindows": "این دستور را در Command Prompt یا PowerShell اجرا کنید تا حرف درایو فقط‌خواندنی متصل شود."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "دیسک SMR — پاک‌سازی پس‌زمینه ممکن است سکتورهای حذف‌شده را پاک کند.",
+    "unlockWdDrive": "باز کردن قفل دیسک WD",
+    "unlockWdTitle": "باز کردن پل WD در «{{name}}»",
+    "unlockWdBody": "این محفظه Western Digital سکتورها را از طریق پل USB رمزگذاری می‌کند. رمز عبور دیسک را وارد کنید یا اگر رمزی تنظیم نشده خالی بگذارید.",
+    "wdPasswordOptional": "رمز دیسک (در صورت نبود خالی بگذارید)",
+    "wdPasswordPlaceholder": "رمز اختیاری"
+  },
+  "chk": {
+    "bannerText": "قطعات Windows CHKDSK (FOUND.000 / .CHK) در این درایو پیدا شد.",
+    "identifyAndSplit": "شناسایی و تفکیک فایل‌های .CHK",
+    "analyzing": "در حال تحلیل…",
+    "modalTitle": "فایل‌های .CHK شناسایی‌شده",
+    "noResults": "هیچ سرآیند فایل قابل‌تشخیصی در قطعات .CHK پیدا نشد.",
+    "resultsSummary_one": "{{count}} فایل قابل بازیابی در قطعات .CHK شناسایی شد.",
+    "resultsSummary_other": "{{count}} فایل قابل بازیابی در قطعات .CHK شناسایی شد."
+  },
+  "verify": {
+    "verdictLabel": "بررسی صحت",
+    "dimensions": "ابعاد",
+    "intact": "سالم",
+    "repairable": "قابل تعمیر",
+    "truncated": "ناقص",
+    "corrupt": "خراب",
+    "trimZeroed": "پاک‌شده با TRIM",
+    "unverified": "بررسی‌نشده"
   }
 }

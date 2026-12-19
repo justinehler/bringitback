@@ -184,7 +184,9 @@
     "opticalSessions_other": "{{count}} เซสชัน",
     "opticalDataTracks_other": "{{count}} แทร็กข้อมูล",
     "opticalAudioTracks_other": "{{count}} แทร็กเสียง",
-    "opticalTracks_other": "{{count}} แทร็ก"
+    "opticalTracks_other": "{{count}} แทร็ก",
+    "autoNameCarved": "ตั้งชื่อไฟล์ที่กู้แบบดิบอัตโนมัติ",
+    "autoNameCarvedDesc": "ใช้ข้อมูลเมตา EXIF, ID3 และเอกสารที่ฝังอยู่เพื่อตั้งชื่อไฟล์ที่กู้คืนโดยอัตโนมัติ"
   },
   "sidebar": {
     "files": "ไฟล์",
@@ -323,7 +325,12 @@
     "emptyNoCheckpoints": "ไม่พบจุดตรวจสอบที่เก่ากว่า",
     "selectedSummary": "เลือกแล้ว {{count}} รายการ",
     "overwrittenCount": "ถูกเขียนทับ {{count}} รายการ",
-    "clearSelection": "ล้างการเลือก"
+    "clearSelection": "ล้างการเลือก",
+    "groupSimilarPhotos": "จัดกลุ่มรูปภาพที่คล้ายกัน",
+    "groupSimilarPhotosDesc": "ซ่อนรูปภาพที่แทบเหมือนกันทางสายตา (ภาพย่อและสำเนาที่บันทึกซ้ำ) โดยเก็บฉบับคุณภาพสูงสุดไว้",
+    "lookingForSimilarPhotos": "กำลังค้นหารูปภาพที่คล้ายกัน…",
+    "similarPhotosGrouped": "จัดกลุ่มรูปภาพที่คล้ายกันแล้ว",
+    "similarPhotosSummary_other": "สำเนารูปภาพที่คล้ายกัน {{count}} รายการ"
   },
   "checkpoints": {
     "latestMerged": "ล่าสุด (จุดตรวจสอบที่รวมกัน)",
@@ -336,7 +343,11 @@
     "recoverableCount": "กู้คืนได้ {{count}} รายการ",
     "sessionsAndTrees": "เซสชันและโครงสร้าง",
     "session": "เซสชัน",
-    "alternateTree": "โครงสร้างสำรอง"
+    "alternateTree": "โครงสร้างสำรอง",
+    "shadowCopy": "สำเนาเงา (VSS)",
+    "onlyChanges": "เฉพาะการเปลี่ยนแปลง",
+    "onlyChangesTooltip": "แสดงเฉพาะไฟล์ที่ถูกเพิ่ม ลบ หรือแก้ไขตั้งแต่จุดเวลานี้",
+    "diffSummary": "+{{added}} เพิ่ม · {{modified}} แก้ไข · -{{deleted}} ลบ"
   },
   "detail": {
     "fileDetailsAria": "รายละเอียดไฟล์",
@@ -414,7 +425,22 @@
     "pause": "หยุดชั่วคราว",
     "mute": "ปิดเสียง",
     "unmute": "เปิดเสียง",
-    "seek": "เลื่อนตำแหน่ง"
+    "seek": "เลื่อนตำแหน่ง",
+    "mapfileIntegrity": "ความสมบูรณ์ของอิมเมจ",
+    "mapfileClean": "สมบูรณ์ 100%",
+    "mapfileBadSectors_other": "{{count}} เซกเตอร์ที่อ่านไม่ได้",
+    "retryBadSectors": "ลองอ่านเซกเตอร์ที่เสียอีกครั้ง",
+    "exportDomainMap": "ส่งออกแผนที่โดเมน",
+    "exportDomainMapTitle": "ส่งออกแผนที่โดเมน ddrescue",
+    "domainMapSavedToast": "บันทึกแผนที่โดเมนแล้ว",
+    "retriedRecoveredToast": "กู้คืน {{size}} จากเซกเตอร์ที่เคยอ่านไม่ได้แล้ว",
+    "retriedNoChangeToast": "ไม่สามารถอ่านเซกเตอร์เพิ่มเติมได้ในการลองใหม่",
+    "repairWithReferencePhoto": "ซ่อมแซมด้วยรูปภาพอ้างอิง",
+    "pickReferencePhotoTitle": "เลือกรูปภาพที่สมบูรณ์จากกล้องเดียวกัน",
+    "saveRepairedPhotoTitle": "บันทึกรูปภาพที่ซ่อมแซมแล้ว",
+    "photoRepairedToast": "ซ่อมแซม “{{name}}” แล้ว",
+    "inspectNestedImage": "ตรวจสอบภายในอิมเมจดิสก์",
+    "nestedImageOpenedToast": "เปิดอิมเมจดิสก์ซ้อน “{{name}}” แล้ว"
   },
   "inspector": {
     "fsRecord": "ระเบียนระบบไฟล์",
@@ -767,7 +793,15 @@
     "stoppedNoMap": "หยุดแล้ว อิมเมจบางส่วนไม่สมบูรณ์ ให้ลบทิ้งหรือเริ่มใหม่",
     "isoImageDesc": "อิมเมจ ISO (.iso) สำเนาเซกเตอร์มาตรฐานขนาด 2048 ไบต์ที่อ่านได้ด้วย BringItBack และเครื่องมือดิสก์",
     "opticalProfileTitle": "ใช้ค่าเริ่มต้นสำหรับการกู้แผ่นออปติคอลแล้ว",
-    "opticalProfileBody": "ใช้เซกเตอร์ขนาด 2048 ไบต์ ข้ามช่วง 1 MiB สำหรับรอยขีดข่วนแนวรัศมี และลองซ้ำ 2 รอบโดยบันทึกเป็นไฟล์ .iso รอยขีดข่วนลึกอาจทำให้ไดรฟ์ลองอ่านซ้ำหลายวินาทีต่อเซกเตอร์"
+    "opticalProfileBody": "ใช้เซกเตอร์ขนาด 2048 ไบต์ ข้ามช่วง 1 MiB สำหรับรอยขีดข่วนแนวรัศมี และลองซ้ำ 2 รอบโดยบันทึกเป็นไฟล์ .iso รอยขีดข่วนลึกอาจทำให้ไดรฟ์ลองอ่านซ้ำหลายวินาทีต่อเซกเตอร์",
+    "minReadRate": "ข้ามพื้นที่อ่านช้า",
+    "minReadRateDesc": "ข้ามพื้นที่ที่อ่านช้ากว่าอัตรานี้เพื่อกู้คืนส่วนที่สมบูรณ์ก่อน",
+    "off": "ปิด",
+    "pauseOnLatencyCliff": "หยุดชั่วคราวอัตโนมัติเมื่อความหน่วงพุ่งสูง",
+    "pauseOnLatencyCliffDesc": "หยุดสร้างอิมเมจโดยอัตโนมัติหากเวลาการอ่านพุ่งสูงขึ้นอย่างรวดเร็วเพื่อปกป้องไดรฟ์",
+    "latencyCliffTitle": "ความหน่วงในการอ่านพุ่งสูงอย่างรวดเร็ว — หยุดสร้างอิมเมจชั่วคราวเพื่อปกป้องไดรฟ์",
+    "latencyCliffBody": "การอ่านปกติใช้เวลา {{baseline}} ms แต่ล่าสุดพุ่งเป็น {{recent}} ms (อ่านช้าติดต่อกัน {{count}} ครั้ง)",
+    "skippedSlowBytes": "ข้ามเซกเตอร์ที่ช้ามาก {{size}} (บันทึกในไฟล์แผนที่เพื่อกลับมาลองภายหลัง)"
   },
   "partitions": {
     "title": "ค้นหาพาร์ติชันที่สูญหาย",
@@ -873,7 +907,14 @@
     "kindZfsPoolAbout": "พูลจัดเก็บข้อมูล ZFS ที่สร้างจากหนึ่งหรือหลาย vdevs",
     "zfsPoolNote": "ชุดข้อมูลจะแสดงเป็นโวลุ่ม ชุดข้อมูลที่เข้ารหัสจะต้องป้อนวลีรหัสผ่านหรือคีย์ดิบก่อนสแกน",
     "btrfsPoolNote": "ต้องใช้อุปกรณ์ครบทุกตัว ยกเว้นกรณีที่ข้อมูลถูกมิเรอร์ไว้ (RAID1, RAID1C3, RAID10)",
-    "poolDegradedNote": "สมาชิกพูลบางส่วนหายไป ยังสามารถสแกนข้อมูลที่อ่านได้บนดิสก์ที่เชื่อมต่ออยู่"
+    "poolDegradedNote": "สมาชิกพูลบางส่วนหายไป ยังสามารถสแกนข้อมูลที่อ่านได้บนดิสก์ที่เชื่อมต่ออยู่",
+    "autoDetectLayout": "ตรวจหาโครงสร้างอัตโนมัติ",
+    "autoDetectLayoutTooltip": "ตรวจสอบแถบข้อมูลดิบเพื่อประมาณระดับ RAID ขนาดบล็อก ออฟเซ็ต และลำดับดิสก์",
+    "detectingLayout": "กำลังตรวจหา…",
+    "detectedLayoutsHeading": "โครงสร้าง RAID ที่ตรวจพบ",
+    "dataOffsetLabel": "ออฟเซ็ต {{offset}}",
+    "layoutDetectedToast": "ตรวจพบโครงสร้าง: {{summary}}",
+    "noLayoutDetected": "ไม่พบโครงสร้าง RAID ที่ตรงกันโดยอัตโนมัติ"
   },
   "rawSearch": {
     "title": "ค้นหาข้อมูลดิบ",
@@ -953,7 +994,11 @@
     "savedClipToast": "บันทึก {{name}} ({{size}}) แล้ว",
     "savedPartialClipToast": "บันทึก {{name}} แล้ว — บางส่วนขาดหายไป",
     "cssEncrypted": "เข้ารหัส CSS",
-    "cssEncryptedTooltip": "ตรวจพบระบบป้องกันการคัดลอก DVD เชิงพาณิชย์ (CSS) BringItBack ไม่ข้ามการเข้ารหัส"
+    "cssEncryptedTooltip": "ตรวจพบระบบป้องกันการคัดลอก DVD เชิงพาณิชย์ (CSS) BringItBack ไม่ข้ามการเข้ารหัส",
+    "referenceVideo": "วิดีโออ้างอิงจากกล้องเดียวกัน",
+    "referenceVideoDesc": "ช่วยประกอบคลิปที่แตกเป็นชิ้นและไม่มีดัชนี moov พร้อมรักษาแทร็กเสียง",
+    "pickReferenceTitle": "เลือกวิดีโอที่สมบูรณ์จากกล้องเดียวกัน",
+    "audioFrames_other": "{{count}} เฟรมเสียง"
   },
   "actions": {
     "openedImageToast": "เปิด {{name}} แบบอ่านอย่างเดียวแล้ว",
@@ -1075,6 +1120,35 @@
     "mountedToast": "เมานต์การสแกนแบบอ่านอย่างเดียวแล้ว",
     "stoppedToast": "หยุดการเมานต์แล้ว",
     "copyFailed": "ไม่สามารถคัดลอกคำสั่งได้ โปรดเลือกแล้วคัดลอกแทน",
-    "error": "ไม่สามารถเมานต์การสแกนได้"
+    "error": "ไม่สามารถเมานต์การสแกนได้",
+    "introWindows": "เรียกดูไฟล์จากการสแกนนี้ใน File Explorer ผ่านการเมานต์ WebDAV แบบอ่านอย่างเดียวในเครื่อง ไม่สามารถเขียนข้อมูลใดๆ ได้",
+    "manualHintWindows": "รันคำสั่งนี้ใน Command Prompt หรือ PowerShell เพื่อกำหนดอักษรไดรฟ์แบบอ่านอย่างเดียว"
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "ไดรฟ์แบบ SMR — การล้างข้อมูลเบื้องหลังอาจลบเซกเตอร์ที่ถูกลบไปแล้ว",
+    "unlockWdDrive": "ปลดล็อกไดรฟ์ WD",
+    "unlockWdTitle": "ปลดล็อกบริดจ์ WD บน “{{name}}”",
+    "unlockWdBody": "กล่อง Western Digital นี้เข้ารหัสเซกเตอร์ผ่านบริดจ์ USB ป้อนรหัสผ่านไดรฟ์หรือเว้นว่างไว้หากไม่ได้ตั้งรหัสผ่าน",
+    "wdPasswordOptional": "รหัสผ่านไดรฟ์ (เว้นว่างหากไม่มี)",
+    "wdPasswordPlaceholder": "รหัสผ่าน (ไม่บังคับ)"
+  },
+  "chk": {
+    "bannerText": "พบชิ้นส่วน Windows CHKDSK (FOUND.000 / .CHK) บนโวลุ่มนี้",
+    "identifyAndSplit": "ระบุและแยกไฟล์ .CHK",
+    "analyzing": "กำลังวิเคราะห์…",
+    "modalTitle": "ไฟล์ .CHK ที่ระบุได้",
+    "noResults": "ไม่พบส่วนหัวไฟล์ที่รู้จักภายในชิ้นส่วน .CHK",
+    "resultsSummary_other": "ระบุไฟล์ที่กู้คืนได้ {{count}} ไฟล์ภายในชิ้นส่วน .CHK"
+  },
+  "verify": {
+    "verdictLabel": "การตรวจสอบ",
+    "dimensions": "ขนาดภาพ",
+    "intact": "สมบูรณ์",
+    "repairable": "ซ่อมแซมได้",
+    "truncated": "ไม่ครบถ้วน",
+    "corrupt": "เสียหาย",
+    "trimZeroed": "ถูกลบด้วย TRIM",
+    "unverified": "ยังไม่ตรวจสอบ"
   }
 }

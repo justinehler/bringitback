@@ -65,10 +65,12 @@ pub(super) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "unexpected internal error".into())
 }
 
-/// A single reassembled clip stored for export: fragmented MP4/MOV or optical MPEG-1/2 PS.
+/// A single reassembled clip stored for export: fragmented MP4/MOV, missing-`moov`
+/// unfinalized camera clip, or optical MPEG-1/2 PS.
 #[derive(Clone)]
 enum StoredClip {
     Mp4(ReassembledVideo),
+    Unfinalized(camera_video::ReassembledClip),
     Mpeg(MpegClip),
 }
 
@@ -76,6 +78,7 @@ impl StoredClip {
     fn extension(&self) -> &str {
         match self {
             Self::Mp4(v) => v.extension(),
+            Self::Unfinalized(_) => "mp4",
             Self::Mpeg(c) => c.extension,
         }
     }
@@ -83,6 +86,7 @@ impl StoredClip {
     fn offset(&self) -> u64 {
         match self {
             Self::Mp4(v) => v.ftyp_offset,
+            Self::Unfinalized(c) => c.video_clusters.first().map_or(0, |&(off, _)| off),
             Self::Mpeg(c) => c.segments.first().map_or(0, |&(off, _)| off),
         }
     }
@@ -90,6 +94,7 @@ impl StoredClip {
     fn complete(&self) -> bool {
         match self {
             Self::Mp4(v) => v.complete,
+            Self::Unfinalized(c) => c.keyframes > 0 && c.video_frames > 0,
             Self::Mpeg(c) => c.zero_gap_sectors == 0 && !c.css_encrypted,
         }
     }
@@ -114,6 +119,28 @@ impl StoredClip {
                 complete: v.complete,
                 css_encrypted: false,
                 audio_codec: None,
+                audio_frames_recovered: None,
+            },
+            Self::Unfinalized(c) => ReassembledClip {
+                id,
+                extension: "mp4".to_string(),
+                size: c.total_size(),
+                brand: c.profile.to_string(),
+                codec: Some(c.video_codec.to_string()),
+                width: c.width,
+                height: c.height,
+                duration_sec: None,
+                confidence: wire_confidence(c.confidence),
+                offset: c.video_clusters.first().map_or(0, |&(off, _)| off),
+                fragments: u32::try_from(c.video_clusters.len() + c.audio_clusters.len())
+                    .unwrap_or(u32::MAX),
+                cluster_size: c.cluster_size,
+                verified_samples: c.video_frames,
+                total_samples: c.video_frames,
+                complete: c.keyframes > 0 && c.video_frames > 0,
+                css_encrypted: false,
+                audio_codec: c.audio_codec.map(|a| a.to_string()),
+                audio_frames_recovered: (c.audio_frames > 0).then_some(c.audio_frames),
             },
             Self::Mpeg(c) => ReassembledClip {
                 id,
@@ -151,6 +178,7 @@ impl StoredClip {
                     MpegAudioCodec::Dts => Some("dts".to_string()),
                     MpegAudioCodec::Unknown => None,
                 }),
+                audio_frames_recovered: None,
             },
         }
     }
@@ -778,6 +806,28 @@ impl Backend {
         )?;
         let t = self.open_job_target(&source_path, target)?;
         let cluster = req.cluster_size.filter(|c| (512..=(64 << 20)).contains(c));
+        let reference_path = req
+            .reference_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(absolute)
+            .transpose()?;
+        if let Some(ref ref_p) = reference_path {
+            let meta = std::fs::metadata(ref_p).map_err(|_| {
+                BridgeError::InvalidInput("The reference video doesn't exist.".into())
+            })?;
+            if !meta.is_file() {
+                return Err(BridgeError::InvalidInput(
+                    "The reference video path isn't a regular file.".into(),
+                ));
+            }
+            if meta.len() > 256 << 20 {
+                return Err(BridgeError::InvalidInput(
+                    "The reference video is too large (at most 256 MiB).".into(),
+                ));
+            }
+        }
         self.spawn_job(
             "videorebuild",
             JobKind::VideoRebuild,
@@ -875,8 +925,12 @@ impl Backend {
                         high_water: AtomicU64::new(0),
                         on_read: &on_read,
                     };
+                    let reference_bytes = reference_path
+                        .as_deref()
+                        .and_then(|p| std::fs::read(p).ok());
                     let opts = VideoScanOptions {
                         cluster_size: cluster,
+                        reference: reference_bytes,
                         stop_flag: Some(Arc::clone(stop)),
                         max_videos: 2000,
                         ..VideoScanOptions::default()
@@ -885,6 +939,11 @@ impl Backend {
                         Ok(scan) => {
                             let mut stored: Vec<StoredClip> =
                                 scan.videos.into_iter().map(StoredClip::Mp4).collect();
+                            stored.extend(
+                                scan.unfinalized_clips
+                                    .into_iter()
+                                    .map(StoredClip::Unfinalized),
+                            );
                             let mut cancelled = scan.cancelled || stop.load(Ordering::Relaxed);
                             if !cancelled && (is_raw || stored.is_empty()) {
                                 let noop = |_: u64| {};
@@ -1030,6 +1089,7 @@ impl Backend {
                 StoredClip::Mp4(video) => {
                     camera_video::export_reassembled(&reader, video, &mut out)?
                 }
+                StoredClip::Unfinalized(unfin) => unfin.write_to(&reader, &mut out)?,
                 StoredClip::Mpeg(mpeg) => {
                     mpeg_video::export_mpeg_clip(&reader, mpeg, &mut out, None)?
                 }

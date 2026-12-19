@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} ääniraita",
     "opticalAudioTracks_other": "{{count}} ääniraitaa",
     "opticalTracks_one": "{{count}} raita",
-    "opticalTracks_other": "{{count}} raitaa"
+    "opticalTracks_other": "{{count}} raitaa",
+    "autoNameCarved": "Nimeä kaivetut tiedostot automaattisesti",
+    "autoNameCarvedDesc": "Käytä upotettuja EXIF-, ID3- ja asiakirjametatietoja raakatiedostojen automaattiseen nimeämiseen."
   },
   "sidebar": {
     "files": "Tiedostot",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Vanhempia tarkistuspisteitä ei löytynyt",
     "selectedSummary": "{{count}} valittu",
     "overwrittenCount": "{{count}} ylikirjoitettu",
-    "clearSelection": "Tyhjennä valinta"
+    "clearSelection": "Tyhjennä valinta",
+    "groupSimilarPhotos": "Ryhmittele samankaltaiset kuvat",
+    "groupSimilarPhotosDesc": "Yhdistä visuaalisesti lähes samat kuvat (pikkukuvat ja uudelleen tallennetut kopiot) säilyttäen parhaan laadun.",
+    "lookingForSimilarPhotos": "Etsitään samankaltaisia kuvia…",
+    "similarPhotosGrouped": "Samankaltaiset kuvat ryhmitelty",
+    "similarPhotosSummary_one": "{{count}} samankaltainen kuvakopio",
+    "similarPhotosSummary_other": "{{count}} samankaltaista kuvakopiota"
   },
   "checkpoints": {
     "latestMerged": "Uusin (yhdistetyt tarkistuspisteet)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} palautettavissa",
     "sessionsAndTrees": "Istunnot ja puut",
     "session": "Istunto",
-    "alternateTree": "Vaihtoehtoinen puu"
+    "alternateTree": "Vaihtoehtoinen puu",
+    "shadowCopy": "Tilannevedos (VSS)",
+    "onlyChanges": "Vain muutokset",
+    "onlyChangesTooltip": "Näytä vain tiedostot, jotka on lisätty, poistettu tai muutettu tämän ajankohdan jälkeen",
+    "diffSummary": "+{{added}} lisätty · {{modified}} muutettu · -{{deleted}} poistettu"
   },
   "detail": {
     "fileDetailsAria": "Tiedoston tiedot",
@@ -436,7 +448,23 @@
     "pause": "Tauko",
     "mute": "Mykistä",
     "unmute": "Poista mykistys",
-    "seek": "Kelaa"
+    "seek": "Kelaa",
+    "mapfileIntegrity": "Levykuvan eheys",
+    "mapfileClean": "100 % ehjä",
+    "mapfileBadSectors_one": "{{count}} lukukelvoton sektori",
+    "mapfileBadSectors_other": "{{count}} lukukelvotonta sektoria",
+    "retryBadSectors": "Yritä lukukelvottomia sektoreita uudelleen",
+    "exportDomainMap": "Vie aluekartta",
+    "exportDomainMapTitle": "Vie ddrescue-aluekartta",
+    "domainMapSavedToast": "Aluekartta tallennettu.",
+    "retriedRecoveredToast": "Palautettiin {{size}} aiemmin lukukelvottomista sektoreista.",
+    "retriedNoChangeToast": "Lisäsektoreita ei saatu luettua uudella yrityksellä.",
+    "repairWithReferencePhoto": "Korjaa vertailukuvalla",
+    "pickReferencePhotoTitle": "Valitse ehjä kuva samasta kamerasta",
+    "saveRepairedPhotoTitle": "Tallenna korjattu kuva",
+    "photoRepairedToast": "Korjattiin ”{{name}}”",
+    "inspectNestedImage": "Tutki levykuvan sisältöä",
+    "nestedImageOpenedToast": "Sisäkkäinen levykuva ”{{name}}” avattu"
   },
   "inspector": {
     "fsRecord": "Tiedostojärjestelmätietue",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Pysäytetty. Osittainen levykuva on epätäydellinen; poista se tai aloita alusta.",
     "isoImageDesc": "ISO-levykuva (.iso), tavallinen 2048 tavun sektorikopio, jota BringItBack ja levytyökalut voivat lukea.",
     "opticalProfileTitle": "Optisen levyn pelastusoletukset käytössä",
-    "opticalProfileBody": "Käyttää 2048 tavun sektoreita, 1 MiB ohitusta säteittäisille naarmuille ja 2 uudelleenyrityskierrosta tallennettuna .iso-kuvaksi. Syvät naarmut voivat saada aseman yrittämään lukua useita sekunteja sektoria kohden."
+    "opticalProfileBody": "Käyttää 2048 tavun sektoreita, 1 MiB ohitusta säteittäisille naarmuille ja 2 uudelleenyrityskierrosta tallennettuna .iso-kuvaksi. Syvät naarmut voivat saada aseman yrittämään lukua useita sekunteja sektoria kohden.",
+    "minReadRate": "Ohita hidas luku",
+    "minReadRateDesc": "Ohita tätä nopeutta hitaammat alueet, jotta terveet osat pelastetaan ensin.",
+    "off": "Pois",
+    "pauseOnLatencyCliff": "Automaattinen tauko viivepiikissä",
+    "pauseOnLatencyCliffDesc": "Keskeytä levykuvan teko automaattisesti, jos lukuajat kasvavat jyrkästi aseman suojaamiseksi.",
+    "latencyCliffTitle": "Lukuviive kasvoi jyrkästi — kuvantaminen keskeytettiin aseman suojaamiseksi",
+    "latencyCliffBody": "Perusluvut kestivät {{baseline}} ms; viimeisimmät nousivat {{recent}} ms:iin ({{count}} hidasta lukua peräkkäin).",
+    "skippedSlowBytes": "Ohitettiin {{size}} erittäin hitaita sektoreita (tallennettu karttatiedostoon myöhempää yritystä varten)."
   },
   "partitions": {
     "title": "Etsi kadonneita osioita",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "Yhdestä tai useammasta vdev-laitteesta koottu ZFS-tallennuspooli.",
     "zfsPoolNote": "Tietojoukot näkyvät taltioina. Salatut tietojoukot kysyvät salasanan tai raaka-avaimen ennen skannausta.",
     "btrfsPoolNote": "Kaikki laitteet tarvitaan, ellei tietoja ole peilattu (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Osa poolin jäsenistä puuttuu; liitetyillä levyillä olevat luettavat tiedot voidaan silti skannata."
+    "poolDegradedNote": "Osa poolin jäsenistä puuttuu; liitetyillä levyillä olevat luettavat tiedot voidaan silti skannata.",
+    "autoDetectLayout": "Tunnista asettelu automaattisesti",
+    "autoDetectLayoutTooltip": "Tutki raakaraitoja RAID-tason, lohkokoon, siirtymän ja levyjärjestyksen arvioimiseksi",
+    "detectingLayout": "Tunnistetaan…",
+    "detectedLayoutsHeading": "Tunnistetut RAID-asettelut",
+    "dataOffsetLabel": "Siirtymä {{offset}}",
+    "layoutDetectedToast": "Tunnistettu asettelu: {{summary}}",
+    "noLayoutDetected": "Vastaavaa RAID-raita-asettelua ei tunnistettu automaattisesti."
   },
   "rawSearch": {
     "title": "Raakahaku",
@@ -980,7 +1023,12 @@
     "savedClipToast": "Tallennettiin {{name}} ({{size}})",
     "savedPartialClipToast": "Tallennettiin {{name}} — joitakin osia puuttui",
     "cssEncrypted": "CSS-salattu",
-    "cssEncryptedTooltip": "Kaupallinen DVD-kopiosuojaus (CSS) havaittiin. BringItBack ei ohita salausta."
+    "cssEncryptedTooltip": "Kaupallinen DVD-kopiosuojaus (CSS) havaittiin. BringItBack ei ohita salausta.",
+    "referenceVideo": "Vertailuvideo samasta kamerasta",
+    "referenceVideoDesc": "Auttaa kokoamaan pirstoutuneita leikkeitä ilman moov-hakemistoa ja säilyttämään ääniraidat.",
+    "pickReferenceTitle": "Valitse ehjä video samasta kamerasta",
+    "audioFrames_one": "{{count}} äänikehys",
+    "audioFrames_other": "{{count}} äänikehystä"
   },
   "actions": {
     "openedImageToast": "Avattiin {{name}} vain luku -tilassa",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Skannaus liitetty vain luku -tilassa.",
     "stoppedToast": "Liitos pysäytetty.",
     "copyFailed": "Komentoa ei voitu kopioida. Valitse ja kopioi se käsin.",
-    "error": "Skannausta ei voitu liittää"
+    "error": "Skannausta ei voitu liittää",
+    "introWindows": "Selaa tämän tarkistuksen tiedostoja Resurssienhallinnassa paikallisen vain luku -WebDAV-liitoksen kautta. Mitään ei voida kirjoittaa.",
+    "manualHintWindows": "Suorita tämä Komentokehotteessa tai PowerShellissä liittääksesi vain luku -asemakirjaimen."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR-kiintolevy (Shingled Magnetic Recording) — taustasiivous voi tyhjentää poistetut sektorit.",
+    "unlockWdDrive": "Avaa WD-asema",
+    "unlockWdTitle": "Avaa WD-silta asemassa ”{{name}}”",
+    "unlockWdBody": "Tämä Western Digital -kotelo salaa sektorit USB-sillan kautta. Anna aseman salasana tai jätä tyhjäksi, jos salasanaa ei ole asetettu.",
+    "wdPasswordOptional": "Aseman salasana (jätä tyhjäksi, jos ei ole)",
+    "wdPasswordPlaceholder": "Valinnainen salasana"
+  },
+  "chk": {
+    "bannerText": "Tältä taltiolta löytyi Windowsin CHKDSK-katkelmia (FOUND.000 / .CHK).",
+    "identifyAndSplit": "Tunnista ja jaa .CHK-tiedostot",
+    "analyzing": "Analysoidaan…",
+    "modalTitle": "Tunnistetut .CHK-tiedostot",
+    "noResults": ".CHK-katkelmista ei löytynyt tunnistettavia tiedosto-otsikoita.",
+    "resultsSummary_one": "Tunnistettiin {{count}} palautettava tiedosto .CHK-katkelmista.",
+    "resultsSummary_other": "Tunnistettiin {{count}} palautettavaa tiedostoa .CHK-katkelmista."
+  },
+  "verify": {
+    "verdictLabel": "Tarkistus",
+    "dimensions": "Mitat",
+    "intact": "Ehjä",
+    "repairable": "Korjattavissa",
+    "truncated": "Katkennut",
+    "corrupt": "Vioittunut",
+    "trimZeroed": "TRIM-nollattu",
+    "unverified": "Tarkistamaton"
   }
 }

@@ -2,7 +2,7 @@
 title: "Lost & formatted partitions"
 category: "damaged-encrypted"
 order: 2
-summary: "How BringItBack recovers missing or deleted partitions across GPT, MBR/EBR, and APM tables, and how to use Smart vs. Deep signature scanning."
+summary: "Recover missing partitions across GPT, MBR/EBR, and APM tables, stitch interrupted partition moves, reconstruct ESD-USB partial overwrites, and recover chkdsk FOUND.000/.CHK files."
 ---
 
 # Lost & formatted partitions
@@ -60,9 +60,51 @@ bib partitions /dev/disk4 --deep --step 4K --start 1G --end 500G
 
 Add `--include-live` if you want the output to list partitions already present in the live table alongside lost ones.
 
+## Interrupted partition move or resize (`--stitch`)
+
+If a partition tool (GParted, MiniTool, DiskGenius, etc.) lost power or crashed halfway through moving a partition left or right, the partition's bytes are split across two physical regions on disk — one part already copied to the new start offset and the remainder still sitting at the old offset. Running a normal scan against either offset produces corrupt metadata past the interruption point.
+
+BringItBack detects interrupted partition moves (both **Move Left** and **Move Right**, even when old and new regions overlap), locates the exact `pivot_offset` in logarithmic reads, verifies filesystem continuity (NTFS, FAT32, exFAT, ext2/3/4), and wraps the two halves in a virtual read-only `StitchedBlockDevice`:
+
+```sh
+# Triage flags interrupted partition moves automatically
+bib triage /dev/disk4
+
+# Scan the virtually stitched partition read-only
+bib scan /dev/disk4 --stitch -m full -s /Volumes/Backup/stitched.bibscan
+```
+
+## Windows Media Creation Tool (`ESD-USB`) partial overwrite (`bib esd`)
+
+Accidentally running Windows Media Creation Tool on an external NTFS backup drive overwrites the first 4–32 GiB with a FAT32 partition labeled `ESD-USB`, destroying the primary NTFS boot sector and the head of `$MFT` — while leaving the rest of the drive (and the NTFS backup boot sector at the end of the volume) intact.
+
+`bib esd` detects the `ESD-USB` layout, computes the exact overwritten prefix from the FAT32 BPB and FAT table, masks out the overwritten zone, recovers NTFS geometry from the backup boot sector (or infers it from surviving structures), and sweeps surviving `$MFT` records, `$I30`/`INDX` blocks, `$UsnJrnl`, `$LogFile`, and VSS catalog blocks beyond the overwritten region:
+
+```sh
+# Inspect surviving NTFS structures beyond the ESD-USB overwrite
+bib esd /dev/disk4
+
+# Extract surviving non-overwritten files to another drive
+bib esd /dev/disk4 -o /Volumes/Backup/ESD-Recovered
+```
+
+## Recovering `chkdsk` `FOUND.000` / `.CHK` files (`bib chk`)
+
+When Windows `chkdsk /f` salvages orphaned cluster chains, it writes them into `FOUND.000`, `FOUND.001`, etc. as generic `FILE0000.CHK` blobs — often concatenating multiple unrelated files into a single `.CHK` file when their clusters sat next to each other.
+
+`bib chk` inspects `FOUND.xxx` directories on an NTFS volume, splits concatenated `.CHK` blobs on cluster-aligned internal file headers, trims cluster slack where format lengths are known, extracts embedded metadata (EXIF, OOXML, PDF, ID3v2), and correlates each slice's size, cluster LBA, and timestamps against pre-`chkdsk` `$UsnJrnl`, `$LogFile`, and orphaned `$I30`/`INDX` entries to propose original filenames and paths:
+
+```sh
+# Analyze FOUND.000/*.CHK files and show proposed names & evidence
+bib chk /dev/disk4
+
+# Extract split and correlated files to another drive
+bib chk /dev/disk4 -o /Volumes/Backup/CHK-Recovered
+```
+
 ## What if the partition was quick-formatted?
 
 If you quick-formatted a drive (for example, formatted an NTFS drive as exFAT, or reformatted an APFS drive), the new filesystem sits at the same offset as the old one. In that case:
 
 1. Check `bib partitions --deep` to see if backup superblocks from the old filesystem still exist at the end of the partition.
-2. Run a **Full** scan (`-m full`) on the partition so BringItBack mines surviving metadata and runs raw signature carving across unallocated space.
+2. Run a **Full** scan (`-m full --auto-name --verify`) on the partition so BringItBack mines surviving metadata, verifies carved hits, and derives readable filenames from embedded metadata.

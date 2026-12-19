@@ -289,7 +289,9 @@
     "opticalTracks_two": "مساران",
     "opticalTracks_few": "{{count}} مسارات",
     "opticalTracks_many": "{{count}} مسارًا",
-    "opticalTracks_other": "{{count}} مسار"
+    "opticalTracks_other": "{{count}} مسار",
+    "autoNameCarved": "تسمية الملفات المستخرجة تلقائيًا",
+    "autoNameCarvedDesc": "استخدام بيانات EXIF وID3 والمستندات المضمنة لتسمية الملفات المستخرجة تلقائيًا."
   },
   "sidebar": {
     "files": "الملفات",
@@ -433,7 +435,17 @@
     "emptyNoCheckpoints": "لم يتم العثور على نقاط فحص أقدم",
     "selectedSummary": "تم تحديد {{count}}",
     "overwrittenCount": "{{count}} تمت الكتابة فوقها",
-    "clearSelection": "إلغاء التحديد"
+    "clearSelection": "إلغاء التحديد",
+    "groupSimilarPhotos": "تجميع الصور المتشابهة",
+    "groupSimilarPhotosDesc": "طيّ الصور المتشابهة بصريًا (الصور المصغّرة والنسخ المعاد حفظها) مع الإبقاء على النسخة الأعلى جودة.",
+    "lookingForSimilarPhotos": "جارٍ البحث عن صور متشابهة بصريًا…",
+    "similarPhotosGrouped": "تم تجميع الصور المتشابهة",
+    "similarPhotosSummary_zero": "لا توجد نسخ صور متشابهة",
+    "similarPhotosSummary_one": "نسخة صورة متشابهة واحدة",
+    "similarPhotosSummary_two": "نسختان من صور متشابهة",
+    "similarPhotosSummary_few": "{{count}} نسخ صور متشابهة",
+    "similarPhotosSummary_many": "{{count}} نسخة صورة متشابهة",
+    "similarPhotosSummary_other": "{{count}} نسخة صورة متشابهة"
   },
   "checkpoints": {
     "latestMerged": "الأحدث (نقاط فحص مدمجة)",
@@ -446,7 +458,11 @@
     "recoverableCount": "{{count}} قابل للاستعادة",
     "sessionsAndTrees": "الجلسات والأشجار",
     "session": "جلسة",
-    "alternateTree": "شجرة بديلة"
+    "alternateTree": "شجرة بديلة",
+    "shadowCopy": "نسخة ظل",
+    "onlyChanges": "التغييرات فقط",
+    "onlyChangesTooltip": "إظهار الملفات المضافة أو المحذوفة أو المعدّلة منذ هذه النقطة الزمنية فقط",
+    "diffSummary": "+{{added}} مضاف · {{modified}} معدّل · -{{deleted}} محذوف"
   },
   "detail": {
     "fileDetailsAria": "تفاصيل الملف",
@@ -524,7 +540,27 @@
     "pause": "إيقاف مؤقت",
     "mute": "كتم الصوت",
     "unmute": "إلغاء كتم الصوت",
-    "seek": "تقديم/إرجاع"
+    "seek": "تقديم/إرجاع",
+    "mapfileIntegrity": "سلامة الصورة",
+    "mapfileClean": "سليمة 100%",
+    "mapfileBadSectors_zero": "لا توجد قطاعات غير مقروءة",
+    "mapfileBadSectors_one": "قطاع واحد غير مقروء",
+    "mapfileBadSectors_two": "قطاعان غير مقروءين",
+    "mapfileBadSectors_few": "{{count}} قطاعات غير مقروءة",
+    "mapfileBadSectors_many": "{{count}} قطاعًا غير مقروء",
+    "mapfileBadSectors_other": "{{count}} قطاع غير مقروء",
+    "retryBadSectors": "إعادة محاولة القطاعات غير المقروءة",
+    "exportDomainMap": "تصدير خريطة النطاق",
+    "exportDomainMapTitle": "تصدير خريطة نطاق ddrescue",
+    "domainMapSavedToast": "تم حفظ خريطة النطاق.",
+    "retriedRecoveredToast": "تم استرداد {{size}} من قطاعات لم تكن قابلة للقراءة سابقًا.",
+    "retriedNoChangeToast": "تعذّرت قراءة قطاعات إضافية عند إعادة المحاولة.",
+    "repairWithReferencePhoto": "إصلاح بصورة مرجعية",
+    "pickReferencePhotoTitle": "اختر صورة سليمة من الكاميرا نفسها",
+    "saveRepairedPhotoTitle": "حفظ الصورة المُصلَحة",
+    "photoRepairedToast": "تم إصلاح «{{name}}»",
+    "inspectNestedImage": "فحص محتوى صورة القرص",
+    "nestedImageOpenedToast": "تم فتح صورة القرص المتداخلة «{{name}}»"
   },
   "inspector": {
     "fsRecord": "سجل نظام الملفات",
@@ -902,7 +938,15 @@
     "stoppedNoMap": "متوقف. الصورة الجزئية غير مكتملة؛ احذفها أو ابدأ من جديد.",
     "isoImageDesc": "صورة ISO (.iso)، نسخة قياسية بقطاعات 2048 بايت قابلة للقراءة في BringItBack وأدوات الأقراص.",
     "opticalProfileTitle": "تم تطبيق إعدادات إنقاذ الأقراص الضوئية",
-    "opticalProfileBody": "تستخدم قطاعات 2048 بايت، وتخطيًا بمقدار 1 MiB للخدوش الشعاعية، وممرّين لإعادة المحاولة مع الحفظ كصورة .iso. قد تؤدي الخدوش الشديدة إلى إعادة المحاولة لعدة ثوانٍ لكل قطاع."
+    "opticalProfileBody": "تستخدم قطاعات 2048 بايت، وتخطيًا بمقدار 1 MiB للخدوش الشعاعية، وممرّين لإعادة المحاولة مع الحفظ كصورة .iso. قد تؤدي الخدوش الشديدة إلى إعادة المحاولة لعدة ثوانٍ لكل قطاع.",
+    "minReadRate": "تخطي القراءة البطيئة",
+    "minReadRateDesc": "تخطّي المناطق التي تقل سرعتها عن هذا الحد لإنقاذ المناطق السليمة أولًا.",
+    "off": "إيقاف",
+    "pauseOnLatencyCliff": "إيقاف مؤقت تلقائي عند طفرة التأخير",
+    "pauseOnLatencyCliffDesc": "إيقاف إنشاء الصورة مؤقتًا تلقائيًا إذا ارتفعت أوقات القراءة بشدة لحماية القرص المتعب.",
+    "latencyCliffTitle": "ارتفع زمن استجابة القراءة بشدة — تم إيقاف التصوير مؤقتًا لحماية القرص",
+    "latencyCliffBody": "استغرقت القراءات الأساسية {{baseline}} مللي ثانية؛ وقفزت الأخيرة إلى {{recent}} مللي ثانية ({{count}} قراءات بطيئة متتالية).",
+    "skippedSlowBytes": "تم تخطّي {{size}} من القطاعات البطيئة جدًا (حُفظت في ملف الخريطة للعودة إليها لاحقًا)."
   },
   "partitions": {
     "title": "البحث عن أقسام مفقودة",
@@ -1008,7 +1052,14 @@
     "kindZfsPoolAbout": "تجمّع تخزين ZFS مبني من جهاز افتراضي (vdev) واحد أو أكثر.",
     "zfsPoolNote": "تظهر مجموعات البيانات كأقسام. تطلب مجموعات البيانات المشفّرة عبارة المرور أو المفتاح الخام قبل الفحص.",
     "btrfsPoolNote": "يلزم توفر كل جهاز ما لم تكن البيانات معكوسة (RAID1، RAID1C3، RAID10).",
-    "poolDegradedNote": "بعض أعضاء التجمّع مفقودون؛ لا يزال بالإمكان فحص البيانات القابلة للقراءة على الأقراص المتصلة."
+    "poolDegradedNote": "بعض أعضاء التجمّع مفقودون؛ لا يزال بالإمكان فحص البيانات القابلة للقراءة على الأقراص المتصلة.",
+    "autoDetectLayout": "اكتشاف التخطيط تلقائيًا",
+    "autoDetectLayoutTooltip": "فحص الشرائح الخام لتقدير مستوى RAID وحجم الكتلة والإزاحة وترتيب الأقراص",
+    "detectingLayout": "جارٍ الاكتشاف…",
+    "detectedLayoutsHeading": "تخطيطات RAID المكتشفة",
+    "dataOffsetLabel": "الإزاحة {{offset}}",
+    "layoutDetectedToast": "تم اكتشاف التخطيط: {{summary}}",
+    "noLayoutDetected": "لم يتم اكتشاف تخطيط RAID مطابق تلقائيًا."
   },
   "rawSearch": {
     "title": "بحث خام",
@@ -1088,7 +1139,16 @@
     "savedClipToast": "تم حفظ {{name}} ({{size}})",
     "savedPartialClipToast": "تم حفظ {{name}} — كانت بعض الأجزاء مفقودة",
     "cssEncrypted": "مشفر بـ CSS",
-    "cssEncryptedTooltip": "تم اكتشاف حماية نسخ DVD التجارية (CSS). لا يتجاوز BringItBack التشفير."
+    "cssEncryptedTooltip": "تم اكتشاف حماية نسخ DVD التجارية (CSS). لا يتجاوز BringItBack التشفير.",
+    "referenceVideo": "فيديو مرجعي من الكاميرا نفسها",
+    "referenceVideoDesc": "يساعد على إعادة بناء المقاطع المجزأة التي تفتقد فهرس moov والحفاظ على مسارات الصوت.",
+    "pickReferenceTitle": "اختر فيديو سليمًا من الكاميرا نفسها",
+    "audioFrames_zero": "لا توجد إطارات صوت",
+    "audioFrames_one": "إطار صوت واحد",
+    "audioFrames_two": "إطارا صوت",
+    "audioFrames_few": "{{count}} إطارات صوت",
+    "audioFrames_many": "{{count}} إطار صوت",
+    "audioFrames_other": "{{count}} إطار صوت"
   },
   "actions": {
     "openedImageToast": "تم فتح {{name}} للقراءة فقط",
@@ -1265,6 +1325,40 @@
     "mountedToast": "تم تثبيت الفحص للقراءة فقط.",
     "stoppedToast": "توقّف التثبيت.",
     "copyFailed": "تعذّر نسخ الأمر. حدّده وانسخه يدويًا بدلًا من ذلك.",
-    "error": "تعذّر تثبيت الفحص"
+    "error": "تعذّر تثبيت الفحص",
+    "introWindows": "تصفّح ملفات هذا الفحص في مستكشف الملفات عبر توصيل WebDAV محلي للقراءة فقط. لا يمكن كتابة أي شيء عليه.",
+    "manualHintWindows": "شغّل هذا الأمر في موجه الأوامر أو PowerShell لتعيين حرف محرك أقراص للقراءة فقط."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "قرص SMR (تسجيل مغناطيسي متداخل) — قد يؤدي التنظيف في الخلفية إلى محو القطاعات المحذوفة.",
+    "unlockWdDrive": "فتح قفل قرص WD",
+    "unlockWdTitle": "فتح قفل جسر WD على «{{name}}»",
+    "unlockWdBody": "تشفّر حاوية Western Digital هذه القطاعات عبر جسر USB. أدخل كلمة مرور القرص أو اتركها فارغة إذا لم تُعيَّن كلمة مرور.",
+    "wdPasswordOptional": "كلمة مرور القرص (اتركها فارغة إن لم توجد)",
+    "wdPasswordPlaceholder": "كلمة مرور اختيارية"
+  },
+  "chk": {
+    "bannerText": "تم العثور على أجزاء Windows CHKDSK (FOUND.000 / .CHK) على وحدة التخزين هذه.",
+    "identifyAndSplit": "تحديد وتقسيم ملفات .CHK",
+    "analyzing": "جارٍ التحليل…",
+    "modalTitle": "ملفات .CHK التي تم تحديدها",
+    "noResults": "لم يتم العثور على ترويسات ملفات معروفة داخل أجزاء .CHK.",
+    "resultsSummary_zero": "لم يتم تحديد ملفات قابلة للاسترداد في أجزاء .CHK.",
+    "resultsSummary_one": "تم تحديد ملف واحد قابل للاسترداد داخل أجزاء .CHK.",
+    "resultsSummary_two": "تم تحديد ملفين قابلين للاسترداد داخل أجزاء .CHK.",
+    "resultsSummary_few": "تم تحديد {{count}} ملفات قابلة للاسترداد داخل أجزاء .CHK.",
+    "resultsSummary_many": "تم تحديد {{count}} ملفًا قابلًا للاسترداد داخل أجزاء .CHK.",
+    "resultsSummary_other": "تم تحديد {{count}} ملف قابل للاسترداد داخل أجزاء .CHK."
+  },
+  "verify": {
+    "verdictLabel": "التحقق",
+    "dimensions": "الأبعاد",
+    "intact": "سليم",
+    "repairable": "قابل للإصلاح",
+    "truncated": "مبتور",
+    "corrupt": "تالف",
+    "trimZeroed": "مُصفَّر عبر TRIM",
+    "unverified": "غير مُتحقق منه"
   }
 }

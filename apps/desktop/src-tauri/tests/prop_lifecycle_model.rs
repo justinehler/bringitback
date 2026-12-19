@@ -252,6 +252,8 @@ impl Model {
                     device_id: self.device.clone(),
                     partition_id: Some(self.partition.clone()),
                     mode,
+                    auto_name_carved: None,
+                    extra_device_ids: None,
                 };
                 let s = step(&ctx, move || b.start_scan(req))
                     .unwrap_or_else(|e| panic!("{ctx}: {e:?}"));

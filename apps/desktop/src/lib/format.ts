@@ -195,6 +195,8 @@ export const ENCRYPTION_LABEL: Record<string, string> = {
   veracrypt: "VeraCrypt",
   zfs: "ZFS Native",
   bcachefs: "bcachefs",
+  coreStorage: "CoreStorage",
+  wdBridge: "WD Bridge",
 };
 
 /** The container's own name when the header gives one, else the scheme's product name. */

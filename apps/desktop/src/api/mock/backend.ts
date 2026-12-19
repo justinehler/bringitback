@@ -10,9 +10,12 @@ import {
   type ArchivePreviewEntry,
   type BackupDiffProgress,
   type CarvedSummary,
+  type CheckpointDiff,
+  type CheckpointDiffEntry,
   type CustomRulesState,
   type DestinationCheck,
   type DestinationInfo,
+  type DetectedRaidCandidate,
   type DeviceInfo,
   type DuplicateGroupInfo,
   type DuplicateScanProgress,
@@ -25,23 +28,30 @@ import {
   type JobKind,
   type FileCategory,
   type JobState,
+  type MapfileFileHealth,
   type MountStatus,
   type PartitionInfo,
   type PartitionScanProgress,
+  type PerceptualDuplicateGroup,
   type PreviewPayload,
   type RaidCandidateInfo,
   type RawSearchHit,
   type RawSearchProgress,
   type ReassembledClip,
   type RecentSessionInfo,
+  type RecoveredChkEntry,
   type RecoveredPartition,
   type RecoveryProgress,
+  type RepairResult,
+  type RetryEntryBadSectorsResult,
   type ScanEvent,
   type ScanPhase,
   type ScanSession,
+  type TriageReport,
   type VideoRebuildProgress,
   type ViewSummary,
 } from "../types";
+import { isWindows } from "@/lib/platform";
 import { between, intBetween, pick, rng } from "@/lib/seeded";
 import { datasetFor, viewAt, type Dataset, type MockEntry } from "./dataset";
 import { groupsOf, idsOf, pageOf, timelineOf, ViewportIndex, viewportRows } from "./viewport";
@@ -320,6 +330,7 @@ export function createMockBridge(): BibBridge {
   let customRules = SAMPLE_RULES;
   const removedRecent = new Set<string>();
   const mounts = new Map<string, MountStatus>();
+  const retriedEntries = new Set<string>();
   datasetAlias.set("wd-bcachefs", "wd-btrfs");
 
   const startJob = (kind: JobKind, prefix: string) => {
@@ -1530,9 +1541,63 @@ export function createMockBridge(): BibBridge {
             },
           ]
         : [
-            { id: "clip-1", extension: "mp4", size: 412_331_008, brand: "mp41", codec: "avc1", width: 3840, height: 2160, durationSec: 96.4, confidence: "high", offset: 1_073_741_824, fragments: 214, clusterSize: 131072, verifiedSamples: 5784, totalSamples: 5784, complete: true },
-            { id: "clip-2", extension: "mp4", size: 187_904_000, brand: "mp41", codec: "hvc1", width: 2704, height: 1520, durationSec: 61.2, confidence: "medium", offset: 2_281_701_376, fragments: 97, clusterSize: 131072, verifiedSamples: 3601, totalSamples: 3672, complete: false },
-            { id: "clip-3", extension: "mov", size: 58_720_256, brand: "qt  ", codec: "avc1", width: 1920, height: 1080, durationSec: 22.5, confidence: "medium", offset: 3_221_225_472, fragments: 12, clusterSize: 32768, verifiedSamples: 675, totalSamples: 675, complete: true },
+            {
+              id: "clip-1",
+              extension: "mp4",
+              size: 412_331_008,
+              brand: "mp41",
+              codec: "avc1",
+              audioCodec: "mp4a",
+              audioFramesRecovered: req.referencePath ? 4518 : 4200,
+              width: 3840,
+              height: 2160,
+              durationSec: 96.4,
+              confidence: "high",
+              offset: 1_073_741_824,
+              fragments: 214,
+              clusterSize: 131072,
+              verifiedSamples: 5784,
+              totalSamples: 5784,
+              complete: true,
+            },
+            {
+              id: "clip-2",
+              extension: "mp4",
+              size: 187_904_000,
+              brand: "mp41",
+              codec: "hvc1",
+              audioCodec: req.referencePath ? "mp4a" : undefined,
+              audioFramesRecovered: req.referencePath ? 2864 : undefined,
+              width: 2704,
+              height: 1520,
+              durationSec: 61.2,
+              confidence: req.referencePath ? "high" : "medium",
+              offset: 2_281_701_376,
+              fragments: 97,
+              clusterSize: 131072,
+              verifiedSamples: req.referencePath ? 3672 : 3601,
+              totalSamples: 3672,
+              complete: Boolean(req.referencePath),
+            },
+            {
+              id: "clip-3",
+              extension: "mov",
+              size: 58_720_256,
+              brand: "qt  ",
+              codec: "avc1",
+              audioCodec: "sowt",
+              audioFramesRecovered: 1054,
+              width: 1920,
+              height: 1080,
+              durationSec: 22.5,
+              confidence: "medium",
+              offset: 3_221_225_472,
+              fragments: 12,
+              clusterSize: 32768,
+              verifiedSamples: 675,
+              totalSamples: 675,
+              complete: true,
+            },
           ];
       const p: VideoRebuildProgress = { jobId, state: "running", bytesDone: 0, bytesTotal: total, clips: [] };
       runJob(
@@ -1715,6 +1780,9 @@ export function createMockBridge(): BibBridge {
       void allowOther;
       const port = 20000 + (Number(sid.replace(/\D/g, "")) % 1000) * 7;
       const slug = r.session.sourceLabel.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      const manualCmd = isWindows
+        ? `net use * http://127.0.0.1:${port}/ /persistent:no`
+        : `mkdir -p '/Volumes/BringItBack-${slug}' && mount_nfs -o rdonly,nolocks,vers=3,tcp,port=${port},mountport=${port} 127.0.0.1:/ '/Volumes/BringItBack-${slug}'`;
       const status: MountStatus = mountpoint
         ? { sessionId: sid, active: true, port, mountpoint, mounted: true, manualCommand: null, note: `Mounted read-only at ${mountpoint}. Nothing can be written to it.` }
         : {
@@ -1723,8 +1791,10 @@ export function createMockBridge(): BibBridge {
             port,
             mountpoint: null,
             mounted: false,
-            manualCommand: `mkdir -p '/Volumes/BringItBack-${slug}' && mount_nfs -o rdonly,nolocks,vers=3,tcp,port=${port},mountport=${port} 127.0.0.1:/ '/Volumes/BringItBack-${slug}'`,
-            note: "The read-only server is running. Choose an empty folder to mount it, or run the command to mount it yourself.",
+            manualCommand: manualCmd,
+            note: isWindows
+              ? "The read-only WebDAV server is running. Choose a drive letter or run the command below to browse in File Explorer."
+              : "The read-only server is running. Choose an empty folder to mount it, or run the command to mount it yourself.",
           };
       mounts.set(sid, status);
       return structuredClone(status);
@@ -1868,6 +1938,329 @@ export function createMockBridge(): BibBridge {
     async exportDiagnostics(path) {
       await wait(400);
       return path ?? "/Users/alex/Desktop/BringItBack diagnostics.json";
+    },
+
+    /* ------------------------- Wave 5 mock commands --------------------------- */
+
+    async runPrescanTriage(deviceId, _partitionId) {
+      await wait(90);
+      const dev = devices.find((d) => d.id === deviceId);
+      const findings: TriageReport["findings"] = [];
+      if (dev?.isSmr || dev?.smart?.isSmr) {
+        findings.push({
+          code: "smr_drive",
+          severity: "warning",
+          title: "SMR drive detected",
+          detail: dev.smrReason ?? dev.smart?.smrReason ?? "Shingled Magnetic Recording drives run background garbage collection when powered on.",
+          recommendation: "Create a read-only disk image right away to protect deleted sectors from background erasure.",
+        });
+      }
+      if (dev?.smart?.status === "failing") {
+        findings.push({
+          code: "smart_failing",
+          severity: "critical",
+          title: "Drive health is failing",
+          detail: dev.smart.summary,
+          recommendation: "Image this drive once with rescue options enabled before scanning.",
+        });
+      }
+      const severity: TriageReport["severity"] = findings.some((f) => f.severity === "critical")
+        ? "critical"
+        : findings.some((f) => f.severity === "warning")
+          ? "warning"
+          : "info";
+      const recommendedAction: TriageReport["recommendedAction"] = findings.length > 0 ? "image_first" : "proceed";
+      return { findings, severity, recommendedAction, elapsedMs: 90 };
+    },
+
+    async detectRaidParameters(deviceIds, maxResults) {
+      await wait(350);
+      if (deviceIds.length < 2) return [];
+      const limit = Math.max(1, maxResults ?? 5);
+      const n = deviceIds.length;
+      const results: DetectedRaidCandidate[] = [];
+      if (n >= 3) {
+        results.push({
+          level: "raid5",
+          chunkSize: 512 * 1024,
+          layout: "left-symmetric",
+          diskOrder: deviceIds.map((_, i) => i),
+          memberOrder: [...deviceIds],
+          dataOffset: 0,
+          confidence: 0.94,
+          parityMatchRate: 0.98,
+          fsSignatureHits: ["GPT", "ext4"],
+          continuityScore: 0.91,
+          summary: `RAID 5 · 512 KiB · left-symmetric (${n} disks)`,
+        });
+        results.push({
+          level: "raid5",
+          chunkSize: 64 * 1024,
+          layout: "left-symmetric",
+          diskOrder: deviceIds.map((_, i) => i),
+          memberOrder: [...deviceIds],
+          dataOffset: 128 * 1024,
+          confidence: 0.62,
+          parityMatchRate: 0.71,
+          fsSignatureHits: [],
+          continuityScore: 0.58,
+          summary: `RAID 5 · 64 KiB · left-symmetric (${n} disks)`,
+        });
+      } else {
+        results.push({
+          level: "raid0",
+          chunkSize: 256 * 1024,
+          layout: null,
+          diskOrder: [0, 1],
+          memberOrder: [...deviceIds],
+          dataOffset: 0,
+          confidence: 0.89,
+          parityMatchRate: null,
+          fsSignatureHits: ["NTFS"],
+          continuityScore: 0.87,
+          summary: "RAID 0 · 256 KiB (2 disks)",
+        });
+      }
+      return results.slice(0, limit);
+    },
+
+    async getEntryMapfileHealth(sessionId, entryId) {
+      const r = rec(sessionId);
+      // Only surface mapfile integrity when scanning a disk image (keeps normal drive scans completely clean).
+      if (r.device.media !== "image") return null;
+      const e = entryOf(r, entryId);
+      if (e.kind !== "file") return null;
+      const key = `${sessionId}:${entryId}`;
+      const clean = e.health === "intact" || retriedEntries.has(key);
+      const sectorSize = r.device.sectorSize || 512;
+      if (clean) {
+        const health: MapfileFileHealth = {
+          mapfilePath: r.device.imagePath ? `${r.device.imagePath}.map` : undefined,
+          totalBytes: e.size,
+          finishedBytes: e.size,
+          badBytes: 0,
+          nonTriedBytes: 0,
+          badSectorCount: 0,
+          badRanges: [],
+          isClean: true,
+        };
+        return health;
+      }
+      const badSectors = e.health === "overwritten" ? Math.max(8, Math.min(64, Math.ceil(e.size / (sectorSize * 32)))) : Math.max(2, Math.min(12, Math.ceil((e.size * (1 - e.recoverable)) / (sectorSize * 64))));
+      const badBytes = Math.min(e.size, badSectors * sectorSize);
+      return {
+        mapfilePath: r.device.imagePath ? `${r.device.imagePath}.map` : undefined,
+        totalBytes: e.size,
+        finishedBytes: Math.max(0, e.size - badBytes),
+        badBytes,
+        nonTriedBytes: 0,
+        badSectorCount: badSectors,
+        badRanges: [[e.physical, badBytes]],
+        isClean: false,
+      };
+    },
+
+    async exportEntryDomainMap(sessionId, entryIds, outPath) {
+      rec(sessionId);
+      await wait(200);
+      return { path: outPath, rangeCount: Math.max(1, entryIds.length) };
+    },
+
+    async retryEntryBadSectors(req) {
+      rec(req.sessionId);
+      await wait(600);
+      for (const id of req.entryIds) retriedEntries.add(`${req.sessionId}:${id}`);
+      const res: RetryEntryBadSectorsResult = {
+        retriedBytes: 16_384,
+        recoveredBytes: 16_384,
+        remainingBadBytes: 0,
+        remainingBadSectors: 0,
+        mapfilePath: req.mapfilePath ?? `${req.destImagePath}.map`,
+      };
+      return res;
+    },
+
+    async diffCheckpoints(sessionId, baselineHistoryId, targetHistoryId) {
+      const r = rec(sessionId);
+      await wait(160);
+      const resolveXid = (hid: string | null | undefined): number | null => {
+        if (!hid) return null;
+        const byHist = r.ds.checkpoints.find((c) => c.historyId === hid || String(c.xid) === hid);
+        if (byHist) return byHist.xid;
+        const parsed = Number(hid);
+        return Number.isFinite(parsed) ? parsed : null;
+      };
+      const baseXid = resolveXid(baselineHistoryId);
+      const targetXid = resolveXid(targetHistoryId);
+      const baseEntries = viewAt(r.ds, baseXid, r.deep).filter((e) => e.kind === "file");
+      const targetEntries = viewAt(r.ds, targetXid, r.deep).filter((e) => e.kind === "file");
+      const baseMap = new Map(baseEntries.map((e) => [e.id, e]));
+      const targetMap = new Map(targetEntries.map((e) => [e.id, e]));
+      const added: CheckpointDiffEntry[] = [];
+      const deleted: CheckpointDiffEntry[] = [];
+      const modified: CheckpointDiffEntry[] = [];
+      for (const [id, cur] of targetMap) {
+        const prev = baseMap.get(id);
+        if (!prev) {
+          added.push({ kind: "added", path: `/${cur.name}`, entryId: id, baselineSize: null, currentSize: cur.size });
+        } else if (prev.size !== cur.size || prev.modified !== cur.modified) {
+          modified.push({ kind: "modified", path: `/${cur.name}`, entryId: id, baselineSize: prev.size, currentSize: cur.size });
+        }
+      }
+      for (const [id, prev] of baseMap) {
+        if (!targetMap.has(id)) {
+          deleted.push({ kind: "deleted", path: `/${prev.name}`, entryId: id, baselineSize: prev.size, currentSize: null });
+        }
+      }
+      // If mock entries have identical snapshots, highlight deleted/checkpoint-only items so demo mode clearly demonstrates diffing.
+      if (added.length === 0 && deleted.length === 0 && modified.length === 0) {
+        for (const e of baseEntries) {
+          if (e.deleted || e.checkpointOnly) {
+            deleted.push({ kind: "deleted", path: `/${e.name}`, entryId: e.id, baselineSize: e.size, currentSize: null });
+          }
+        }
+      }
+      const diff: CheckpointDiff = {
+        baselineHistoryId: baselineHistoryId ?? null,
+        targetHistoryId: targetHistoryId ?? null,
+        added,
+        deleted,
+        modified,
+      };
+      return diff;
+    },
+
+    async findPerceptualDuplicates(sessionId, maxDistance) {
+      const r = rec(sessionId);
+      await wait(350);
+      const limit = maxDistance ?? 8;
+      const photos = visible(r).filter((e) => e.kind === "file" && e.category === "photo" && /\.(jpe?g|png|webp|heic|tif|tiff)$/i.test(e.name));
+      const groups: PerceptualDuplicateGroup[] = [];
+      const used = new Set<string>();
+      for (let i = 0; i < photos.length; i++) {
+        const a = photos[i]!;
+        if (used.has(a.id)) continue;
+        const baseA = a.name.replace(/\.[^.]+$/, "").toLowerCase();
+        const twins = photos.slice(i + 1).filter((b) => {
+          if (used.has(b.id)) return false;
+          const baseB = b.name.replace(/\.[^.]+$/, "").toLowerCase();
+          return baseA === baseB || (a.scene && b.scene && a.scene === b.scene && b.source.tier === "carved");
+        });
+        if (twins.length > 0) {
+          used.add(a.id);
+          for (const t of twins) used.add(t.id);
+          groups.push({ primaryId: a.id, duplicateIds: twins.map((x) => x.id), maxDistance: Math.min(limit, 4) });
+          if (groups.length >= 12) break;
+        }
+      }
+      return groups;
+    },
+
+    async repairPhotoWithReference(sessionId, entryId, _referencePath, outPath) {
+      const r = rec(sessionId);
+      const e = entryOf(r, entryId);
+      await wait(450);
+      const res: RepairResult = {
+        outPath,
+        bytesWritten: e.size,
+        actions: ["Transplanted JPEG/HEIC header tables from reference", "Validated entropy stream"],
+        headerTransplanted: true,
+        tablesInjected: true,
+        width: e.dimensions?.width ?? 4032,
+        height: e.dimensions?.height ?? 3024,
+      };
+      return res;
+    },
+
+    async analyzeChkFiles(deviceId, partitionId) {
+      await wait(320);
+      const out: RecoveredChkEntry[] = [];
+      for (const r of sessions.values()) {
+        if (r.session.deviceId !== deviceId) continue;
+        if (partitionId && r.session.partitionId !== partitionId) continue;
+        for (const e of visible(r)) {
+          if (e.kind === "file" && /\.chk$/i.test(e.name)) {
+            out.push({
+              sourceChkPath: `/FOUND.000/${e.name}`,
+              sourceEntryId: e.id,
+              sliceOffset: 0,
+              sliceLen: e.size,
+              format: "JPEG image",
+              extension: "jpg",
+              proposedName: e.name.replace(/\.chk$/i, ".jpg"),
+              proposedPath: `/Recovered_CHK/${e.name.replace(/\.chk$/i, ".jpg")}`,
+              confidence: 0.92,
+              matchReasons: ["Valid SOI/EXIF header", "Clean EOI marker"],
+            });
+          }
+        }
+      }
+      return out;
+    },
+
+    async inspectNestedImage(sessionId, entryId) {
+      const r = rec(sessionId);
+      const e = entryOf(r, entryId);
+      await wait(400);
+      const nested = imageDevice(e.name);
+      const id = `nested-${e.id}`;
+      const dev: DeviceInfo = {
+        ...nested,
+        id,
+        name: e.name,
+        size: Math.max(e.size, 64 * 1024 * 1024),
+        partitions: nested.partitions.map((p, idx) => ({
+          ...p,
+          id: `${id}:p${idx}`,
+          deviceId: id,
+          size: Math.max(e.size, 64 * 1024 * 1024),
+        })),
+      };
+      if (!devices.some((d) => d.id === dev.id)) devices = [...devices, dev];
+      datasetAlias.set(`${id}:p0`, "img-data");
+      return structuredClone(dev);
+    },
+
+    async unlockCoreStorage(volumeId, passphrase, recoveryKey) {
+      await wait(500);
+      const secret = (passphrase ?? recoveryKey ?? "").trim();
+      if (secret.length < 4) throw new BridgeError("badSecret", "That CoreStorage passphrase or recovery key didn't unlock the volume.");
+      devices = devices.map((d) => ({
+        ...d,
+        partitions: d.partitions.map((p) => (p.id === volumeId && p.encryption ? { ...p, encryption: { ...p.encryption, locked: false } } : p)),
+      }));
+      const owner = devices.find((d) => d.partitions.some((p) => p.id === volumeId)) ?? devices[0]!;
+      return structuredClone(owner);
+    },
+
+    async unlockWdBridge(deviceId, password) {
+      await wait(500);
+      if (password !== null && password !== undefined && password.length > 0 && password.length < 4) {
+        throw new BridgeError("badSecret", "That WD drive password didn't match.");
+      }
+      devices = devices.map((d) =>
+        d.id === deviceId
+          ? {
+              ...d,
+              partitions: d.partitions.map((p) => (p.encryption?.kind === "wdBridge" ? { ...p, encryption: { ...p.encryption, locked: false } } : p)),
+            }
+          : d,
+      );
+      const dev = devices.find((d) => d.id === deviceId) ?? devices[0]!;
+      return structuredClone(dev);
+    },
+
+    async pickReferencePhoto() {
+      await wait(200);
+      return "/Users/alex/Pictures/Reference/DSC04120.JPG";
+    },
+    async pickReferenceVideo() {
+      await wait(200);
+      return "/Users/alex/Movies/Camera/GX010042.MP4";
+    },
+    async pickSaveFile(_title, defaultName) {
+      await wait(200);
+      return `/Users/alex/Desktop/${defaultName}`;
     },
   };
 }

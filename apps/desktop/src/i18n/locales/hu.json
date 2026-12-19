@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} hangsáv",
     "opticalAudioTracks_other": "{{count}} hangsáv",
     "opticalTracks_one": "{{count}} sáv",
-    "opticalTracks_other": "{{count}} sáv"
+    "opticalTracks_other": "{{count}} sáv",
+    "autoNameCarved": "Kifaragdalt fájlok automatikus elnevezése",
+    "autoNameCarvedDesc": "Beágyazott EXIF-, ID3- és dokumentum-metaadatok használata a nyers fájlok automatikus elnevezéséhez."
   },
   "sidebar": {
     "files": "Fájlok",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Nem találhatók régebbi ellenőrzőpontok",
     "selectedSummary": "{{count}} kijelölve",
     "overwrittenCount": "{{count}} felülírva",
-    "clearSelection": "Kijelölés törlése"
+    "clearSelection": "Kijelölés törlése",
+    "groupSimilarPhotos": "Hasonló fotók csoportosítása",
+    "groupSimilarPhotosDesc": "Összevonja a vizuálisan szinte azonos fotókat (bélyegképek és újra elmentett másolatok), megtartva a legjobb minőségűt.",
+    "lookingForSimilarPhotos": "Vizuálisan hasonló fotók keresése…",
+    "similarPhotosGrouped": "Hasonló fotók csoportosítva",
+    "similarPhotosSummary_one": "{{count}} hasonló fotómásolat",
+    "similarPhotosSummary_other": "{{count}} hasonló fotómásolat"
   },
   "checkpoints": {
     "latestMerged": "Legújabb (egyesített ellenőrzőpontok)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} helyreállítható",
     "sessionsAndTrees": "Menetek és fák",
     "session": "Menet",
-    "alternateTree": "Alternatív fa"
+    "alternateTree": "Alternatív fa",
+    "shadowCopy": "Árnyékmásolat",
+    "onlyChanges": "Csak változások",
+    "onlyChangesTooltip": "Csak az ettől az időponttól hozzáadott, törölt vagy módosított fájlok megjelenítése",
+    "diffSummary": "+{{added}} hozzáadva · {{modified}} módosítva · -{{deleted}} törölve"
   },
   "detail": {
     "fileDetailsAria": "Fájl részletei",
@@ -436,7 +448,23 @@
     "pause": "Szünet",
     "mute": "Némítás",
     "unmute": "Némítás feloldása",
-    "seek": "Tekerés"
+    "seek": "Tekerés",
+    "mapfileIntegrity": "Lemezkép épsége",
+    "mapfileClean": "100% hibátlan",
+    "mapfileBadSectors_one": "{{count}} olvashatatlan szektor",
+    "mapfileBadSectors_other": "{{count}} olvashatatlan szektor",
+    "retryBadSectors": "Olvashatatlan szektorok újrapróbálása",
+    "exportDomainMap": "Tartománytérkép exportálása",
+    "exportDomainMapTitle": "ddrescue tartománytérkép exportálása",
+    "domainMapSavedToast": "Tartománytérkép elmentve.",
+    "retriedRecoveredToast": "{{size}} visszaállítva korábban olvashatatlan szektorokból.",
+    "retriedNoChangeToast": "Újrapróbáláskor nem sikerült további szektorokat olvasni.",
+    "repairWithReferencePhoto": "Javítás referenciafotóval",
+    "pickReferencePhotoTitle": "Válasszon egy ép fotót ugyanarról a kameráról",
+    "saveRepairedPhotoTitle": "Javított fotó mentése",
+    "photoRepairedToast": "„{{name}}” megjavítva",
+    "inspectNestedImage": "Lemezkép tartalmának vizsgálata",
+    "nestedImageOpenedToast": "Beágyazott lemezkép megnyitva: „{{name}}”"
   },
   "inspector": {
     "fsRecord": "Fájlrendszer-bejegyzés",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Leállítva. A részleges lemezkép hiányos; törölje vagy kezdje újra.",
     "isoImageDesc": "ISO-lemezkép (.iso), szabványos 2048 bájtos szektormásolat, amelyet a BringItBack és a lemezeszközök is olvasnak.",
     "opticalProfileTitle": "Optikai lemezmentési alapbeállítások alkalmazva",
-    "opticalProfileBody": "2048 bájtos szektorokat, sugárirányú karcolásokhoz 1 MiB ugrást és 2 újrapróbálkozási menetet használ .iso képbe mentve. Súlyos karcolásoknál a meghajtó szektoronként több másodpercig is próbálkozhat."
+    "opticalProfileBody": "2048 bájtos szektorokat, sugárirányú karcolásokhoz 1 MiB ugrást és 2 újrapróbálkozási menetet használ .iso képbe mentve. Súlyos karcolásoknál a meghajtó szektoronként több másodpercig is próbálkozhat.",
+    "minReadRate": "Lassú olvasás átugrása",
+    "minReadRateDesc": "Átugorja az ennél lassabb területeket, hogy először az ép részeket mentse ki.",
+    "off": "Ki",
+    "pauseOnLatencyCliff": "Automatikus szünet késleltetési csúcsnál",
+    "pauseOnLatencyCliffDesc": "Automatikusan szünetelteti a lemezképkészítést, ha az olvasási idő hirtelen megugrik.",
+    "latencyCliffTitle": "Az olvasási késleltetés hirtelen megugrott — a lemezképkészítés szüneteltetve a meghajtó védelmében",
+    "latencyCliffBody": "Az alap olvasás {{baseline}} ms volt; a legutóbbiak {{recent}} ms-ra ugrottak ({{count}} lassú olvasás egymás után).",
+    "skippedSlowBytes": "{{size}} nagyon lassú szektor átugorva (a térképfájlban elmentve későbbre)."
   },
   "partitions": {
     "title": "Elveszett partíciók keresése",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "Egy vagy több vdevből felépített ZFS-tárolókészlet.",
     "zfsPoolNote": "Az adatkészletek kötetként jelennek meg. A titkosított adatkészletek vizsgálat előtt jelmondatot vagy nyers kulcsot kérnek.",
     "btrfsPoolNote": "Minden eszköz szükséges, hacsak az adatok nincsenek tükrözve (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "A készlet néhány tagja hiányzik; a csatlakoztatott lemezek olvasható adatai továbbra is vizsgálhatók."
+    "poolDegradedNote": "A készlet néhány tagja hiányzik; a csatlakoztatott lemezek olvasható adatai továbbra is vizsgálhatók.",
+    "autoDetectLayout": "Elrendezés automatikus felismerése",
+    "autoDetectLayoutTooltip": "Nyers sávok vizsgálata a RAID-szint, blokkméret, eltolás és lemezsorrend becsléséhez",
+    "detectingLayout": "Felismerés…",
+    "detectedLayoutsHeading": "Felismert RAID-elrendezések",
+    "dataOffsetLabel": "Eltolás {{offset}}",
+    "layoutDetectedToast": "Felismert elrendezés: {{summary}}",
+    "noLayoutDetected": "Nem sikerült automatikusan egyező RAID-elrendezést felismerni."
   },
   "rawSearch": {
     "title": "Nyers keresés",
@@ -980,7 +1023,12 @@
     "savedClipToast": "{{name}} mentve ({{size}})",
     "savedPartialClipToast": "{{name}} mentve — néhány rész hiányzott",
     "cssEncrypted": "CSS-titkosított",
-    "cssEncryptedTooltip": "Kereskedelmi DVD-másolásvédelem (CSS) észlelve. A BringItBack nem kerüli meg a titkosítást."
+    "cssEncryptedTooltip": "Kereskedelmi DVD-másolásvédelem (CSS) észlelve. A BringItBack nem kerüli meg a titkosítást.",
+    "referenceVideo": "Referenciavideó ugyanarról a kameráról",
+    "referenceVideoDesc": "Segít a moov index nélküli töredezett klipek helyreállításában és a hangsávok megőrzésében.",
+    "pickReferenceTitle": "Válasszon egy ép videót ugyanarról a kameráról",
+    "audioFrames_one": "{{count}} hangkocka",
+    "audioFrames_other": "{{count}} hangkocka"
   },
   "actions": {
     "openedImageToast": "{{name}} megnyitva csak olvasható módban",
@@ -1113,6 +1161,36 @@
     "mountedToast": "A vizsgálat csak olvashatóként csatolva.",
     "stoppedToast": "Csatolás leállítva.",
     "copyFailed": "Nem sikerült másolni a parancsot. Jelölje ki és másolja kézzel.",
-    "error": "Nem sikerült csatolni a vizsgálatot"
+    "error": "Nem sikerült csatolni a vizsgálatot",
+    "introWindows": "Böngéssze a vizsgálat fájljait a Fájlkezelőben helyi, csak olvasható WebDAV-csatoláson keresztül. Semmi sem írható rá.",
+    "manualHintWindows": "Futtassa ezt Parancssorban vagy PowerShellben csak olvasható meghajtóbetűjel csatolásához."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR-meghajtó (Shingled Magnetic Recording) — a háttérben futó takarítás törölheti a szabad szektorokat.",
+    "unlockWdDrive": "WD-meghajtó feloldása",
+    "unlockWdTitle": "WD-híd feloldása: „{{name}}”",
+    "unlockWdBody": "Ez a Western Digital ház az USB-hídon keresztül titkosítja a szektorokat. Adja meg a meghajtó jelszavát, vagy hagyja üresen, ha nincs.",
+    "wdPasswordOptional": "Meghajtó jelszava (üres, ha nincs)",
+    "wdPasswordPlaceholder": "Opcionális jelszó"
+  },
+  "chk": {
+    "bannerText": "Windows CHKDSK-töredékek (FOUND.000 / .CHK) találhatók ezen a köteten.",
+    "identifyAndSplit": ".CHK fájlok felismerése és szétválasztása",
+    "analyzing": "Elemzés…",
+    "modalTitle": "Felismert .CHK fájlok",
+    "noResults": "Nem találhatók felismerhető fejlécek a .CHK-töredékekben.",
+    "resultsSummary_one": "{{count}} helyreállítható fájl azonosítva a .CHK-töredékekben.",
+    "resultsSummary_other": "{{count}} helyreállítható fájl azonosítva a .CHK-töredékekben."
+  },
+  "verify": {
+    "verdictLabel": "Ellenőrzés",
+    "dimensions": "Méretek",
+    "intact": "Ép",
+    "repairable": "Javítható",
+    "truncated": "Csonkolt",
+    "corrupt": "Sérült",
+    "trimZeroed": "TRIM által nullázva",
+    "unverified": "Ellenőrizetlen"
   }
 }

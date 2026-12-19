@@ -23,6 +23,7 @@ mod recovery;
 mod scan;
 mod views;
 mod virtual_dev;
+mod wave5;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -196,6 +197,9 @@ struct Inner {
     io_priority: Arc<IoPriority>,
     /// Decrypted containers and assembled arrays, by virtual id.
     virtuals: Mutex<HashMap<String, Arc<virtual_dev::VirtualDevice>>>,
+    /// Discovered Apple Core Storage volumes cached by candidate id / LV UUID for
+    /// FileVault 2 unlock.
+    corestorage: Mutex<HashMap<String, Arc<virtual_dev::CachedCoreStorage>>>,
     /// Encrypted partition id -> virtual id of its decrypted plaintext.
     containers: Mutex<HashMap<String, String>>,
     /// Lost partitions the user attached (persisted next to the work folder).
@@ -352,6 +356,7 @@ impl Backend {
                 preview_caches: PreviewCaches::new(),
                 io_priority: Arc::new(IoPriority::default()),
                 virtuals: Mutex::new(HashMap::new()),
+                corestorage: Mutex::new(HashMap::new()),
                 containers: Mutex::new(HashMap::new()),
                 attached: Mutex::new(attached),
                 crypto_cache: Mutex::new(HashMap::new()),
@@ -382,6 +387,13 @@ impl Backend {
         }
         self.inner.io_priority.wake_all();
         self.inner.helper.shutdown();
+        let temps: Vec<PathBuf> = lock(&self.inner.virtuals)
+            .values()
+            .filter_map(|v| v.temp_path.clone())
+            .collect();
+        for p in temps {
+            virtual_dev::cleanup_temp_path(Some(&p));
+        }
     }
 
     /// Stops everything like [`Self::shutdown`], then waits up to `timeout` for scan
@@ -757,6 +769,8 @@ mod tests {
                 device_id: dev.id,
                 partition_id: None,
                 mode: ScanMode::Deep,
+                auto_name_carved: None,
+                extra_device_ids: None,
             })
             .unwrap();
         // Immediately pulling entries must never fail with NotFound or `no such table: meta`.
@@ -804,6 +818,9 @@ mod tests {
             skip_size: Some(1 << 20),
             reverse: Some(false),
             optical_profile: Some(true),
+            min_read_rate_bps: None,
+            slow_read_timeout_ms: None,
+            pause_on_latency_cliff: None,
         };
         let opts = resolve_imaging_options(
             &optical_default,
@@ -833,6 +850,9 @@ mod tests {
             skip_size: Some(64 << 20),
             reverse: Some(false),
             optical_profile: None,
+            min_read_rate_bps: None,
+            slow_read_timeout_ms: None,
+            pause_on_latency_cliff: None,
         };
         let opts_hdd = resolve_imaging_options(
             &hdd_default,
@@ -1035,6 +1055,8 @@ mod tests {
                 device_id: dev.id.clone(),
                 partition_id: Some(dev.partitions[0].id.clone()),
                 mode: ScanMode::Quick,
+                auto_name_carved: None,
+                extra_device_ids: None,
             })
             .unwrap();
         let done = backend
@@ -1128,6 +1150,8 @@ mod tests {
                 device_id: dev.id.clone(),
                 partition_id: Some(dev.partitions[0].id.clone()),
                 mode: ScanMode::Quick,
+                auto_name_carved: None,
+                extra_device_ids: None,
             })
             .unwrap();
         let done = backend
@@ -1294,6 +1318,7 @@ mod tests {
                 device_id: Some(dev.id),
                 partition_id: None,
                 cluster_size: None,
+                reference_path: None,
             })
             .unwrap();
 
@@ -1386,6 +1411,7 @@ mod tests {
                 device_id: Some(dev.id),
                 partition_id: None,
                 cluster_size: None,
+                reference_path: None,
             })
             .unwrap();
 

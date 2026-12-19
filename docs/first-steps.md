@@ -31,7 +31,7 @@ On modern internal SSDs (and many USB-C NVMe enclosures), the operating system s
 
 What still works on an SSD:
 
-- **Snapshots and checkpoints:** APFS snapshots, Time Machine local snapshots, Btrfs snapshots, and ZFS snapshots/uberblocks keep older blocks pinned so TRIM doesn't touch them.
+- **Snapshots and checkpoints:** APFS snapshots, Time Machine local snapshots, offline Windows VSS shadow copies, Btrfs snapshots, and ZFS snapshots/uberblocks keep older blocks pinned so TRIM doesn't touch them.
 - **Deleted files before TRIM ran:** Sometimes TRIM is delayed, disabled (common on older USB bridges or certain external enclosures), or a file was only partially trimmed.
 - **Backups and other copies:** Check cloud sync trash, Time Machine, or Volume Shadow Copies before assuming a file is gone.
 

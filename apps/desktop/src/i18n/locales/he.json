@@ -226,7 +226,9 @@
     "opticalAudioTracks_other": "{{count}} רצועות שמע",
     "opticalTracks_one": "רצועה אחת",
     "opticalTracks_two": "שתי רצועות",
-    "opticalTracks_other": "{{count}} רצועות"
+    "opticalTracks_other": "{{count}} רצועות",
+    "autoNameCarved": "מתן שמות אוטומטי לקבצים שחולצו",
+    "autoNameCarvedDesc": "שימוש במטא-נתוני EXIF, ID3 ומסמכים מוטמעים למתן שמות אוטומטיים לקבצים מסריקה עמוקה."
   },
   "sidebar": {
     "files": "קבצים",
@@ -367,7 +369,14 @@
     "emptyNoCheckpoints": "לא נמצאו נקודות ביקורת ישנות יותר",
     "selectedSummary": "{{count}} נבחרו",
     "overwrittenCount": "{{count}} נדרסו",
-    "clearSelection": "נקה בחירה"
+    "clearSelection": "נקה בחירה",
+    "groupSimilarPhotos": "קיבוץ תמונות דומות",
+    "groupSimilarPhotosDesc": "מקפל תמונות כמעט זהות חזותית (תמונות ממוזערות ועותקים שנשמרו מחדש) ושומר את האיכות הגבוהה ביותר.",
+    "lookingForSimilarPhotos": "מחפש תמונות דומות חזותית…",
+    "similarPhotosGrouped": "תמונות דומות קובצו",
+    "similarPhotosSummary_one": "עותק תמונה דומה אחד",
+    "similarPhotosSummary_two": "שני עותקי תמונות דומות",
+    "similarPhotosSummary_other": "{{count}} עותקי תמונות דומות"
   },
   "checkpoints": {
     "latestMerged": "עדכני (נקודות ביקורת ממוזגות)",
@@ -380,7 +389,11 @@
     "recoverableCount": "{{count}} ניתנים לשחזור",
     "sessionsAndTrees": "הפעלות ועצים",
     "session": "הפעלה",
-    "alternateTree": "עץ חלופי"
+    "alternateTree": "עץ חלופי",
+    "shadowCopy": "עותק צל",
+    "onlyChanges": "שינויים בלבד",
+    "onlyChangesTooltip": "הצג רק קבצים שנוספו, נמחקו או שונו מנקודת זמן זו",
+    "diffSummary": "+{{added}} נוספו · {{modified}} שונו · -{{deleted}} נמחקו"
   },
   "detail": {
     "fileDetailsAria": "פרטי קובץ",
@@ -458,7 +471,24 @@
     "pause": "השהה",
     "mute": "השתק",
     "unmute": "בטל השתקה",
-    "seek": "דילוג"
+    "seek": "דילוג",
+    "mapfileIntegrity": "שלמות תמונת הדיסק",
+    "mapfileClean": "100% תקין",
+    "mapfileBadSectors_one": "סקטור אחד לא קריא",
+    "mapfileBadSectors_two": "שני סקטורים לא קריאים",
+    "mapfileBadSectors_other": "{{count}} סקטורים לא קריאים",
+    "retryBadSectors": "נסה שוב סקטורים לא קריאים",
+    "exportDomainMap": "ייצוא מפת תחום",
+    "exportDomainMapTitle": "ייצוא מפת תחום של ddrescue",
+    "domainMapSavedToast": "מפת התחום נשמרה.",
+    "retriedRecoveredToast": "שוחזרו {{size}} מסקטורים שלא היו קריאים קודם.",
+    "retriedNoChangeToast": "לא ניתן היה לקרוא סקטורים נוספים בניסיון החוזר.",
+    "repairWithReferencePhoto": "תיקון בעזרת תמונת ייחוס",
+    "pickReferencePhotoTitle": "בחר תמונה תקינה מאותה מצלמה",
+    "saveRepairedPhotoTitle": "שמור תמונה מתוקנת",
+    "photoRepairedToast": "״{{name}}״ תוקנה",
+    "inspectNestedImage": "בדיקת תוכן תמונת הדיסק",
+    "nestedImageOpenedToast": "נפתחה תמונת הדיסק המקוננת ״{{name}}״"
   },
   "inspector": {
     "fsRecord": "רשומת מערכת קבצים",
@@ -821,7 +851,15 @@
     "stoppedNoMap": "נעצר. התמונה החלקית אינה שלמה; מחק אותה או התחל מחדש.",
     "isoImageDesc": "תמונת ISO (.iso), עותק תקני בסקטורים של 2048 בתים הניתן לקריאה ב-BringItBack ובכלי דיסקים.",
     "opticalProfileTitle": "הוחלו ברירות המחדל לחילוץ מדיסק אופטי",
-    "opticalProfileBody": "משתמש בסקטורים של 2048 בתים, דילוג של 1 MiB לשריטות רדיאליות ו-2 מעברי ניסיון חוזר הנשמרים כתמונת .iso. שריטות עמוקות עלולות לגרום לכונן לנסות שוב במשך מספר שניות לכל סקטור."
+    "opticalProfileBody": "משתמש בסקטורים של 2048 בתים, דילוג של 1 MiB לשריטות רדיאליות ו-2 מעברי ניסיון חוזר הנשמרים כתמונת .iso. שריטות עמוקות עלולות לגרום לכונן לנסות שוב במשך מספר שניות לכל סקטור.",
+    "minReadRate": "דילוג על קריאה איטית",
+    "minReadRateDesc": "מדלג על אזורים מתחת לקצב זה כדי להציל קודם אזורים תקינים.",
+    "off": "כבוי",
+    "pauseOnLatencyCliff": "השהיה אוטומטית בזינוק השהיה",
+    "pauseOnLatencyCliffDesc": "משהה את יצירת התמונה אוטומטית אם זמני הקריאה מזנקים בחדות להגנה על הכונן.",
+    "latencyCliffTitle": "השהיית הקריאה זינקה בחדות — יצירת התמונה הושהתה להגנה על הכונן",
+    "latencyCliffBody": "קריאות רגילות ארכו {{baseline}} מ״ש; האחרונות זינקו ל-{{recent}} מ״ש ({{count}} קריאות איטיות ברצף).",
+    "skippedSlowBytes": "דולגו {{size}} של סקטורים איטיים מאוד (נשמרו בקובץ המפה לחזרה מאוחרת)."
   },
   "partitions": {
     "title": "איתור מחיצות אבודות",
@@ -927,7 +965,14 @@
     "kindZfsPoolAbout": "מאגר אחסון ZFS הבנוי מ-vdev אחד או יותר.",
     "zfsPoolNote": "מערכי נתונים מופיעים כאמצעי אחסון. מערכי נתונים מוצפנים יבקשו ביטוי סיסמה או מפתח גולמי לפני הסריקה.",
     "btrfsPoolNote": "כל ההתקנים נדרשים אלא אם הנתונים משוקפים (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "חלק מחברי המאגר חסרים; עדיין ניתן לסרוק נתונים קריאים בדיסקים המחוברים."
+    "poolDegradedNote": "חלק מחברי המאגר חסרים; עדיין ניתן לסרוק נתונים קריאים בדיסקים המחוברים.",
+    "autoDetectLayout": "זיהוי פריסה אוטומטי",
+    "autoDetectLayoutTooltip": "סורק רצועות גולמיות להערכת רמת RAID, גודל בלוק, היסט וסדר כוננים",
+    "detectingLayout": "מזהה…",
+    "detectedLayoutsHeading": "פריסות RAID שזוהו",
+    "dataOffsetLabel": "היסט {{offset}}",
+    "layoutDetectedToast": "זוהתה פריסה: {{summary}}",
+    "noLayoutDetected": "לא זוהתה אוטומטית פריסת RAID מתאימה."
   },
   "rawSearch": {
     "title": "חיפוש גולמי",
@@ -1007,7 +1052,13 @@
     "savedClipToast": "{{name}} נשמר ({{size}})",
     "savedPartialClipToast": "{{name}} נשמר — חלק מהקטעים היו חסרים",
     "cssEncrypted": "מוצפן CSS",
-    "cssEncryptedTooltip": "זוהתה הגנת העתקה מסחרית של DVD ‏(CSS). BringItBack אינו עוקף הצפנה."
+    "cssEncryptedTooltip": "זוהתה הגנת העתקה מסחרית של DVD ‏(CSS). BringItBack אינו עוקף הצפנה.",
+    "referenceVideo": "סרטון ייחוס מאותה מצלמה",
+    "referenceVideoDesc": "עוזר לשחזר קטעים מקוטעים שחסר להם אינדקס moov ולשמר רצועות שמע.",
+    "pickReferenceTitle": "בחר סרטון תקין מאותה מצלמה",
+    "audioFrames_one": "פריים שמע אחד",
+    "audioFrames_two": "שני פריימים של שמע",
+    "audioFrames_other": "{{count}} פריימים של שמע"
   },
   "actions": {
     "openedImageToast": "{{name}} נפתח לקריאה בלבד",
@@ -1151,6 +1202,37 @@
     "mountedToast": "הסריקה עוגנה לקריאה בלבד.",
     "stoppedToast": "העיגון הופסק.",
     "copyFailed": "לא ניתן היה להעתיק את הפקודה. סמן והעתק אותה ידנית.",
-    "error": "לא ניתן היה לעגן את הסריקה"
+    "error": "לא ניתן היה לעגן את הסריקה",
+    "introWindows": "עיין בקובצי הסריקה בסייר הקבצים דרך עגינת WebDAV מקומית לקריאה בלבד. לא ניתן לכתוב אליה דבר.",
+    "manualHintWindows": "הרץ זאת בשורת הפקודה או ב-PowerShell כדי למפות אות כונן לקריאה בלבד."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "כונן SMR (Shingled Magnetic Recording) — ניקוי רקע עלול למחוק סקטורים שנמחקו.",
+    "unlockWdDrive": "פתיחת כונן WD",
+    "unlockWdTitle": "פתיחת גשר WD ב־״{{name}}״",
+    "unlockWdBody": "מארז Western Digital זה מצפין סקטורים דרך גשר ה-USB. הזן את סיסמת הכונן או השאר ריק אם לא הוגדרה סיסמה.",
+    "wdPasswordOptional": "סיסמת כונן (השאר ריק אם אין)",
+    "wdPasswordPlaceholder": "סיסמה אופציונלית"
+  },
+  "chk": {
+    "bannerText": "נמצאו מקטעי Windows CHKDSK (FOUND.000 / .CHK) בכרך זה.",
+    "identifyAndSplit": "זיהוי ופיצול קובצי .CHK",
+    "analyzing": "מנתח…",
+    "modalTitle": "קובצי .CHK שזוהו",
+    "noResults": "לא נמצאו כותרות קבצים מזוהות בתוך מקטעי .CHK.",
+    "resultsSummary_one": "זוהה קובץ אחד הניתן לשחזור בתוך מקטעי .CHK.",
+    "resultsSummary_two": "זוהו שני קבצים הניתנים לשחזור בתוך מקטעי .CHK.",
+    "resultsSummary_other": "זוהו {{count}} קבצים הניתנים לשחזור בתוך מקטעי .CHK."
+  },
+  "verify": {
+    "verdictLabel": "אימות",
+    "dimensions": "ממדים",
+    "intact": "תקין",
+    "repairable": "ניתן לתיקון",
+    "truncated": "קטוע",
+    "corrupt": "פגום",
+    "trimZeroed": "אופס ע״י TRIM",
+    "unverified": "לא מאומת"
   }
 }

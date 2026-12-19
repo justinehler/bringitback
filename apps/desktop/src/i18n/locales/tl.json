@@ -205,7 +205,9 @@
     "opticalAudioTracks_one": "{{count}} audio track",
     "opticalAudioTracks_other": "{{count}} audio track",
     "opticalTracks_one": "{{count}} track",
-    "opticalTracks_other": "{{count}} track"
+    "opticalTracks_other": "{{count}} track",
+    "autoNameCarved": "Awtomatikong pangalanan ang mga na-carve na file",
+    "autoNameCarvedDesc": "Gamitin ang naka-embed na metadata ng EXIF, ID3, at dokumento upang awtomatikong pangalanan ang mga file mula sa deep scan."
   },
   "sidebar": {
     "files": "Mga File",
@@ -345,7 +347,13 @@
     "emptyNoCheckpoints": "Walang nahanap na mas lumang checkpoint",
     "selectedSummary": "{{count}} napili",
     "overwrittenCount": "{{count}} napatungan",
-    "clearSelection": "I-clear ang pinili"
+    "clearSelection": "I-clear ang pinili",
+    "groupSimilarPhotos": "Igrupo ang magkatulad na larawan",
+    "groupSimilarPhotosDesc": "Itiklop ang mga larawang halos magkapareho (mga thumbnail at muling na-save na kopya) habang pinapanatili ang pinakamagandang kalidad.",
+    "lookingForSimilarPhotos": "Naghahanap ng magkatulad na larawan…",
+    "similarPhotosGrouped": "Naigrupo ang magkatulad na larawan",
+    "similarPhotosSummary_one": "{{count}} katulad na kopya ng larawan",
+    "similarPhotosSummary_other": "{{count}} katulad na kopya ng larawan"
   },
   "checkpoints": {
     "latestMerged": "Pinakabago (pinagsamang checkpoint)",
@@ -358,7 +366,11 @@
     "recoverableCount": "{{count}} maaaring i-recover",
     "sessionsAndTrees": "Mga session at tree",
     "session": "Session",
-    "alternateTree": "Alternatibong tree"
+    "alternateTree": "Alternatibong tree",
+    "shadowCopy": "Shadow Copy",
+    "onlyChanges": "Mga pagbabago lang",
+    "onlyChangesTooltip": "Ipakita lang ang mga file na nadagdag, nabura, o nabago mula sa puntong ito",
+    "diffSummary": "+{{added}} nadagdag · {{modified}} nabago · -{{deleted}} nabura"
   },
   "detail": {
     "fileDetailsAria": "Mga detalye ng file",
@@ -436,7 +448,23 @@
     "pause": "I-pause",
     "mute": "I-mute",
     "unmute": "I-unmute",
-    "seek": "Hanapin"
+    "seek": "Hanapin",
+    "mapfileIntegrity": "Integridad ng imahe",
+    "mapfileClean": "100% malinis",
+    "mapfileBadSectors_one": "{{count}} hindi mabasang sektor",
+    "mapfileBadSectors_other": "{{count}} hindi mabasang sektor",
+    "retryBadSectors": "Subukang muli ang mga hindi mabasang sektor",
+    "exportDomainMap": "I-export ang domain map",
+    "exportDomainMapTitle": "I-export ang ddrescue domain map",
+    "domainMapSavedToast": "Na-save ang domain map.",
+    "retriedRecoveredToast": "Nabawi ang {{size}} mula sa mga sektor na dating hindi mabasa.",
+    "retriedNoChangeToast": "Walang karagdagang sektor na nabasa sa muling pagsubok.",
+    "repairWithReferencePhoto": "Ayusin gamit ang reference na larawan",
+    "pickReferencePhotoTitle": "Pumili ng maayos na larawan mula sa parehong camera",
+    "saveRepairedPhotoTitle": "I-save ang inayos na larawan",
+    "photoRepairedToast": "Naayos ang “{{name}}”",
+    "inspectNestedImage": "Suriin ang loob ng disk image",
+    "nestedImageOpenedToast": "Nabuksan ang naka-nest na disk image na “{{name}}”"
   },
   "inspector": {
     "fsRecord": "Tala ng file-system",
@@ -794,7 +822,15 @@
     "stoppedNoMap": "Nahinto. Hindi kumpleto ang bahagyang image; i-delete ito o magsimula muli.",
     "isoImageDesc": "ISO image (.iso), karaniwang 2048-byte sector copy na nababasa ng BringItBack at mga disc tool.",
     "opticalProfileTitle": "Nailapat ang mga default para sa optical disc rescue",
-    "opticalProfileBody": "Gumagamit ng 2048-byte sector, 1 MiB skip-ahead para sa mga gasgas, at 2 retry pass na naka-save bilang .iso image. Maaaring mag-retry nang ilang segundo bawat sector ang drive sa malalalim na gasgas."
+    "opticalProfileBody": "Gumagamit ng 2048-byte sector, 1 MiB skip-ahead para sa mga gasgas, at 2 retry pass na naka-save bilang .iso image. Maaaring mag-retry nang ilang segundo bawat sector ang drive sa malalalim na gasgas.",
+    "minReadRate": "Laktawan ang mabagal na pagbasa",
+    "minReadRateDesc": "Nilalaktawan ang mga bahaging mas mabagal dito upang maunang mailigtas ang mga maayos na lugar.",
+    "off": "Naka-off",
+    "pauseOnLatencyCliff": "Auto-pause sa biglang pagtaas ng latency",
+    "pauseOnLatencyCliffDesc": "Awtomatikong pinapahinto ang imaging kung biglang bumagal ang pagbasa upang protektahan ang drive.",
+    "latencyCliffTitle": "Biglang tumaas ang read latency ng drive — ipinahinto ang imaging upang protektahan ang drive",
+    "latencyCliffBody": "Ang karaniwang pagbasa ay {{baseline}} ms; umakyat kamakailan sa {{recent}} ms ({{count}} magkakasunod na mabagal na pagbasa).",
+    "skippedSlowBytes": "Nilaktawan ang {{size}} ng napakabagal na sektor (naka-save sa map file para balikan mamaya)."
   },
   "partitions": {
     "title": "Hanapin ang mga nawalang partisyon",
@@ -900,7 +936,14 @@
     "kindZfsPoolAbout": "Isang ZFS storage pool na binuo mula sa isa o higit pang vdevs.",
     "zfsPoolNote": "Lumilitaw ang mga dataset bilang mga volume. Humihingi ng passphrase o raw key ang mga naka-encrypt na dataset bago i-scan.",
     "btrfsPoolNote": "Kailangan ang bawat device maliban kung naka-mirror ang data (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Nawawala ang ilang miyembro ng pool; maaari pa ring i-scan ang nababasang data sa mga nakakonektang disk."
+    "poolDegradedNote": "Nawawala ang ilang miyembro ng pool; maaari pa ring i-scan ang nababasang data sa mga nakakonektang disk.",
+    "autoDetectLayout": "Awtomatikong tukuyin ang layout",
+    "autoDetectLayoutTooltip": "Sinusuri ang raw stripes upang tantyahin ang antas ng RAID, laki ng chunk, offset, at pagkakasunod-sunod ng disk",
+    "detectingLayout": "Tinutukoy…",
+    "detectedLayoutsHeading": "Mga natukoy na RAID layout",
+    "dataOffsetLabel": "Offset {{offset}}",
+    "layoutDetectedToast": "Natukoy na layout: {{summary}}",
+    "noLayoutDetected": "Walang tumugmang RAID layout na awtomatikong natukoy."
   },
   "rawSearch": {
     "title": "Raw search",
@@ -980,7 +1023,12 @@
     "savedClipToast": "Na-save ang {{name}} ({{size}})",
     "savedPartialClipToast": "Na-save ang {{name}} — may ilang bahaging nawawala",
     "cssEncrypted": "Naka-encrypt sa CSS",
-    "cssEncryptedTooltip": "May natukoy na komersyal na proteksyon sa kopya ng DVD (CSS). Hindi nilalampasan ng BringItBack ang encryption."
+    "cssEncryptedTooltip": "May natukoy na komersyal na proteksyon sa kopya ng DVD (CSS). Hindi nilalampasan ng BringItBack ang encryption.",
+    "referenceVideo": "Reference na video mula sa parehong camera",
+    "referenceVideoDesc": "Tumutulong sa muling pagbuo ng mga pira-pirasong clip na walang moov index at pagpapanatili ng audio.",
+    "pickReferenceTitle": "Pumili ng maayos na video mula sa parehong camera",
+    "audioFrames_one": "{{count}} audio frame",
+    "audioFrames_other": "{{count}} audio frame"
   },
   "actions": {
     "openedImageToast": "Binuksan ang {{name}} nang read-only",
@@ -1113,6 +1161,36 @@
     "mountedToast": "Na-mount nang read-only ang scan.",
     "stoppedToast": "Inihinto ang mount.",
     "copyFailed": "Hindi makopya ang command. Piliin ito at kopyahin na lang.",
-    "error": "Hindi ma-mount ang scan"
+    "error": "Hindi ma-mount ang scan",
+    "introWindows": "I-browse ang mga file ng scan na ito sa File Explorer sa pamamagitan ng lokal na read-only na WebDAV mount. Walang maaaring isulat dito.",
+    "manualHintWindows": "Patakbuhin ito sa Command Prompt o PowerShell upang mag-map ng read-only na drive letter."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "SMR drive (Shingled Magnetic Recording) — maaaring burahin ng background cleanup ang mga natanggal na sektor.",
+    "unlockWdDrive": "I-unlock ang WD drive",
+    "unlockWdTitle": "I-unlock ang WD bridge sa “{{name}}”",
+    "unlockWdBody": "Ine-encrypt ng Western Digital enclosure na ito ang mga sektor sa pamamagitan ng USB bridge. Ilagay ang password ng drive o iwang blangko kung walang password.",
+    "wdPasswordOptional": "Password ng drive (iwang blangko kung wala)",
+    "wdPasswordPlaceholder": "Opsyonal na password"
+  },
+  "chk": {
+    "bannerText": "May nakitang mga fragment ng Windows CHKDSK (FOUND.000 / .CHK) sa volume na ito.",
+    "identifyAndSplit": "Tukuyin at hatiin ang mga .CHK file",
+    "analyzing": "Sinusuri…",
+    "modalTitle": "Mga natukoy na .CHK file",
+    "noResults": "Walang nakitang makikilalang file header sa loob ng mga .CHK fragment.",
+    "resultsSummary_one": "Natukoy ang {{count}} mababawing file sa loob ng mga .CHK fragment.",
+    "resultsSummary_other": "Natukoy ang {{count}} mababawing file sa loob ng mga .CHK fragment."
+  },
+  "verify": {
+    "verdictLabel": "Beripikasyon",
+    "dimensions": "Mga sukat",
+    "intact": "Buo",
+    "repairable": "Maaaring ayusin",
+    "truncated": "Naputol",
+    "corrupt": "Sira",
+    "trimZeroed": "Na-zero ng TRIM",
+    "unverified": "Hindi pa nabeberipika"
   }
 }

@@ -128,10 +128,11 @@ export interface ListRowProps {
   onClick: (e: FsEntry, ev: ReactMouseEvent, idx: number) => void;
   onOpen: (e: FsEntry) => void;
   onCheck: (e: FsEntry, on: boolean) => void;
+  onContextMenu?: (e: FsEntry, ev: ReactMouseEvent) => void;
 }
 
 /** One row of the list view. */
-export const ListRow = memo(function ListRow({ e, idx, top, focused, total, sel, bytes, showPath, path, copies, recovered, onClick, onOpen, onCheck }: ListRowProps) {
+export const ListRow = memo(function ListRow({ e, idx, top, focused, total, sel, bytes, showPath, path, copies, recovered, onClick, onOpen, onCheck, onContextMenu }: ListRowProps) {
   const { t } = useTranslation();
   const isFolder = e.kind === "folder";
   return (
@@ -140,6 +141,7 @@ export const ListRow = memo(function ListRow({ e, idx, top, focused, total, sel,
       aria-selected={sel > 0 && sel === total}
       onClick={(ev) => onClick(e, ev, idx)}
       onDoubleClick={() => onOpen(e)}
+      onContextMenu={onContextMenu ? (ev) => onContextMenu(e, ev) : undefined}
       className={cx(
         "absolute inset-x-0 grid items-center pe-3 ps-2 text-[13px]",
         COLS,
@@ -200,10 +202,11 @@ export interface GridTileProps {
   onClick: (e: FsEntry, ev: ReactMouseEvent, idx: number) => void;
   onOpen: (e: FsEntry) => void;
   onCheck: (e: FsEntry, on: boolean) => void;
+  onContextMenu?: (e: FsEntry, ev: ReactMouseEvent) => void;
 }
 
 /** One tile of the grid view. */
-export const GridTile = memo(function GridTile({ e, idx, sessionId, focused, total, sel, bytes, copies, recovered, onClick, onOpen, onCheck }: GridTileProps) {
+export const GridTile = memo(function GridTile({ e, idx, sessionId, focused, total, sel, bytes, copies, recovered, onClick, onOpen, onCheck, onContextMenu }: GridTileProps) {
   const { t } = useTranslation();
   const isFolder = e.kind === "folder";
   const checked = total > 0 && sel === total;
@@ -213,6 +216,7 @@ export const GridTile = memo(function GridTile({ e, idx, sessionId, focused, tot
       aria-selected={checked}
       onClick={(ev) => onClick(e, ev, idx)}
       onDoubleClick={() => onOpen(e)}
+      onContextMenu={onContextMenu ? (ev) => onContextMenu(e, ev) : undefined}
       className={cx("group relative flex flex-col overflow-hidden rounded-[9px] border transition-colors", focused ? "border-accent ring-2 ring-accent/30" : checked ? "border-accent/60" : "border-line hover:border-line-strong")}
     >
       <div className="relative aspect-[4/3] overflow-hidden bg-sunken">

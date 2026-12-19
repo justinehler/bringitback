@@ -247,7 +247,9 @@
     "opticalTracks_one": "{{count}} дорожка",
     "opticalTracks_few": "{{count}} дорожки",
     "opticalTracks_many": "{{count}} дорожек",
-    "opticalTracks_other": "{{count}} дорожки"
+    "opticalTracks_other": "{{count}} дорожки",
+    "autoNameCarved": "Автоименование найденных по сигнатурам файлов",
+    "autoNameCarvedDesc": "Использовать встроенные метаданные EXIF, ID3 и документов для автоматического именования файлов."
   },
   "sidebar": {
     "files": "Файлы",
@@ -389,7 +391,15 @@
     "emptyNoCheckpoints": "Более старых контрольных точек не найдено",
     "selectedSummary": "Выбрано: {{count}}",
     "overwrittenCount": "перезаписано: {{count}}",
-    "clearSelection": "Снять выделение"
+    "clearSelection": "Снять выделение",
+    "groupSimilarPhotos": "Группировать похожие фото",
+    "groupSimilarPhotosDesc": "Сворачивает визуально почти одинаковые фото (миниатюры и пересохранённые копии), оставляя лучшую копию.",
+    "lookingForSimilarPhotos": "Поиск визуально похожих фото…",
+    "similarPhotosGrouped": "Похожие фото сгруппированы",
+    "similarPhotosSummary_one": "{{count}} похожая копия фото",
+    "similarPhotosSummary_few": "{{count}} похожие копии фото",
+    "similarPhotosSummary_many": "{{count}} похожих копий фото",
+    "similarPhotosSummary_other": "{{count}} похожих копий фото"
   },
   "checkpoints": {
     "latestMerged": "Последние (объединённые точки)",
@@ -402,7 +412,11 @@
     "recoverableCount": "можно восстановить: {{count}}",
     "sessionsAndTrees": "Сессии и деревья",
     "session": "Сессия",
-    "alternateTree": "Альтернативное дерево"
+    "alternateTree": "Альтернативное дерево",
+    "shadowCopy": "Теневая копия",
+    "onlyChanges": "Только изменения",
+    "onlyChangesTooltip": "Показать только файлы, добавленные, удалённые или изменённые с этого момента",
+    "diffSummary": "+{{added}} доб. · {{modified}} изм. · -{{deleted}} удал."
   },
   "detail": {
     "fileDetailsAria": "Сведения о файле",
@@ -480,7 +494,25 @@
     "pause": "Пауза",
     "mute": "Выключить звук",
     "unmute": "Включить звук",
-    "seek": "Перемотка"
+    "seek": "Перемотка",
+    "mapfileIntegrity": "Целостность образа",
+    "mapfileClean": "100% чистый",
+    "mapfileBadSectors_one": "{{count}} нечитаемый сектор",
+    "mapfileBadSectors_few": "{{count}} нечитаемых сектора",
+    "mapfileBadSectors_many": "{{count}} нечитаемых секторов",
+    "mapfileBadSectors_other": "{{count}} нечитаемых секторов",
+    "retryBadSectors": "Повторить чтение сбойных секторов",
+    "exportDomainMap": "Экспорт карты области",
+    "exportDomainMapTitle": "Экспорт карты области ddrescue",
+    "domainMapSavedToast": "Карта области сохранена.",
+    "retriedRecoveredToast": "Восстановлено {{size}} из ранее нечитаемых секторов.",
+    "retriedNoChangeToast": "При повторной попытке дополнительных секторов прочитать не удалось.",
+    "repairWithReferencePhoto": "Восстановить по образцу фото",
+    "pickReferencePhotoTitle": "Выберите исправное фото с той же камеры",
+    "saveRepairedPhotoTitle": "Сохранить исправленное фото",
+    "photoRepairedToast": "Исправлено «{{name}}»",
+    "inspectNestedImage": "Открыть образ диска внутри",
+    "nestedImageOpenedToast": "Открыт вложенный образ диска «{{name}}»"
   },
   "inspector": {
     "fsRecord": "Запись файловой системы",
@@ -848,7 +880,15 @@
     "stoppedNoMap": "Остановлено. Частичный образ неполон — удалите его или начните заново.",
     "isoImageDesc": "Образ ISO (.iso) — стандартная посекторная копия (2048 байт), читаемая BringItBack и утилитами для дисков.",
     "opticalProfileTitle": "Применены параметры спасения оптических дисков",
-    "opticalProfileBody": "Используются секторы 2048 байт, пропуск 1 МиБ для радиальных царапин и 2 повторных прохода с сохранением в образ .iso. При сильных царапинах привод может повторять чтение сектора по несколько секунд."
+    "opticalProfileBody": "Используются секторы 2048 байт, пропуск 1 МиБ для радиальных царапин и 2 повторных прохода с сохранением в образ .iso. При сильных царапинах привод может повторять чтение сектора по несколько секунд.",
+    "minReadRate": "Пропуск медленных зон",
+    "minReadRateDesc": "Пропускать участки медленнее указанной скорости, чтобы сначала спасти исправные области.",
+    "off": "Выкл.",
+    "pauseOnLatencyCliff": "Автопауза при скачке задержки",
+    "pauseOnLatencyCliffDesc": "Автоматически приостанавливать создание образа при резком росте времени чтения для защиты диска.",
+    "latencyCliffTitle": "Задержка чтения резко выросла — создание образа приостановлено для защиты диска",
+    "latencyCliffBody": "Базовое чтение занимало {{baseline}} мс; недавнее выросло до {{recent}} мс ({{count}} медленных чтений подряд).",
+    "skippedSlowBytes": "Пропущено {{size}} очень медленных секторов (сохранено в карте для повтора позже)."
   },
   "partitions": {
     "title": "Поиск потерянных разделов",
@@ -954,7 +994,14 @@
     "kindZfsPoolAbout": "Пул хранения ZFS, собранный из одного или нескольких vdev.",
     "zfsPoolNote": "Датасеты отображаются как тома. Для зашифрованных датасетов перед сканированием потребуется кодовая фраза или сырой ключ.",
     "btrfsPoolNote": "Нужны все устройства, если данные не зеркалируются (RAID1, RAID1C3, RAID10).",
-    "poolDegradedNote": "Некоторые диски пула отсутствуют; читаемые данные на подключённых дисках всё ещё можно просканировать."
+    "poolDegradedNote": "Некоторые диски пула отсутствуют; читаемые данные на подключённых дисках всё ещё можно просканировать.",
+    "autoDetectLayout": "Определить схему автоматически",
+    "autoDetectLayoutTooltip": "Анализирует сырые полосы для оценки уровня RAID, размера блока, смещения и порядка дисков",
+    "detectingLayout": "Определение…",
+    "detectedLayoutsHeading": "Обнаруженные схемы RAID",
+    "dataOffsetLabel": "Смещение {{offset}}",
+    "layoutDetectedToast": "Обнаружена схема: {{summary}}",
+    "noLayoutDetected": "Подходящая схема RAID автоматически не обнаружена."
   },
   "rawSearch": {
     "title": "Поиск по байтам",
@@ -1034,7 +1081,14 @@
     "savedClipToast": "Сохранено: {{name}} ({{size}})",
     "savedPartialClipToast": "Сохранено: {{name}} — некоторые части отсутствовали",
     "cssEncrypted": "Шифрование CSS",
-    "cssEncryptedTooltip": "Обнаружена коммерческая защита DVD от копирования (CSS). BringItBack не обходит шифрование."
+    "cssEncryptedTooltip": "Обнаружена коммерческая защита DVD от копирования (CSS). BringItBack не обходит шифрование.",
+    "referenceVideo": "Эталонное видео с той же камеры",
+    "referenceVideoDesc": "Помогает собрать фрагментированные ролики без индекса moov и сохранить аудиодорожки.",
+    "pickReferenceTitle": "Выберите исправное видео с той же камеры",
+    "audioFrames_one": "{{count}} аудиокадр",
+    "audioFrames_few": "{{count}} аудиокадра",
+    "audioFrames_many": "{{count}} аудиокадров",
+    "audioFrames_other": "{{count}} аудиокадров"
   },
   "actions": {
     "openedImageToast": "Открыт образ «{{name}}» (только чтение)",
@@ -1189,6 +1243,38 @@
     "mountedToast": "Скан подключён только для чтения.",
     "stoppedToast": "Подключение остановлено.",
     "copyFailed": "Не удалось скопировать команду. Выделите и скопируйте её вручную.",
-    "error": "Не удалось подключить скан"
+    "error": "Не удалось подключить скан",
+    "introWindows": "Просматривайте файлы этого сканирования в Проводнике через локальное подключение WebDAV только для чтения. Запись невозможна.",
+    "manualHintWindows": "Выполните эту команду в Командной строке или PowerShell, чтобы подключить букву диска только для чтения."
+  },
+  "triage": {
+    "smrBadge": "SMR",
+    "smrTooltip": "Диск SMR (черепичная запись) — фоновая очистка может стереть удалённые секторы.",
+    "unlockWdDrive": "Разблокировать диск WD",
+    "unlockWdTitle": "Разблокировать мост WD на «{{name}}»",
+    "unlockWdBody": "Этот корпус Western Digital шифрует секторы через USB-мост. Введите пароль диска или оставьте поле пустым, если пароль не задан.",
+    "wdPasswordOptional": "Пароль диска (пусто, если не задан)",
+    "wdPasswordPlaceholder": "Необязательный пароль"
+  },
+  "chk": {
+    "bannerText": "На этом томе найдены фрагменты Windows CHKDSK (FOUND.000 / .CHK).",
+    "identifyAndSplit": "Распознать и разделить файлы .CHK",
+    "analyzing": "Анализ…",
+    "modalTitle": "Распознанные файлы .CHK",
+    "noResults": "Внутри фрагментов .CHK не найдено распознаваемых заголовков файлов.",
+    "resultsSummary_one": "Внутри фрагментов .CHK найден {{count}} восстанавливаемый файл.",
+    "resultsSummary_few": "Внутри фрагментов .CHK найдено {{count}} восстанавливаемых файла.",
+    "resultsSummary_many": "Внутри фрагментов .CHK найдено {{count}} восстанавливаемых файлов.",
+    "resultsSummary_other": "Внутри фрагментов .CHK найдено {{count}} восстанавливаемых файлов."
+  },
+  "verify": {
+    "verdictLabel": "Проверка",
+    "dimensions": "Разрешение",
+    "intact": "Целый",
+    "repairable": "Восстановимый",
+    "truncated": "Обрезанный",
+    "corrupt": "Повреждённый",
+    "trimZeroed": "Обнулён TRIM",
+    "unverified": "Не проверен"
   }
 }

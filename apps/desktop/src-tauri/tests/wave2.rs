@@ -175,6 +175,8 @@ fn scanned() -> Setup {
             device_id: dev.id.clone(),
             partition_id: Some(part.id.clone()),
             mode: ScanMode::Quick,
+            auto_name_carved: None,
+            extra_device_ids: None,
         })
         .unwrap();
     let session = backend
@@ -313,7 +315,11 @@ fn mount_session_serves_on_loopback_and_stops_cleanly() {
     let id = &s.session.id;
     assert!(s.backend.get_mount_status(id).is_none());
 
-    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    )) {
         assert!(matches!(
             s.backend.mount_session(id, None, false),
             Err(BridgeError::Unsupported(_))

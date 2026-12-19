@@ -3,10 +3,12 @@ import {
   bridge,
   BridgeError,
   type BackupDiffProgress,
+  type CheckpointDiff,
   type DeviceInfo,
   type DuplicateGroupInfo,
   type DuplicateScanProgress,
   type FsEntry,
+  type PerceptualDuplicateGroup,
   type ScanEvent,
   type ScanMode,
   type ScanSession,
@@ -235,6 +237,19 @@ interface State {
   duplicateProgress: { done: number; total: number } | null;
   /** Hide extra identical copies, keeping the best one. Off until the user turns it on. */
   foldDuplicates: boolean;
+  /** Visually similar near-duplicate photo groups (perceptual hash). */
+  perceptualGroups: PerceptualDuplicateGroup[];
+  perceptualScanning: boolean;
+  /** Hide visually near-duplicate photo copies. Off by default. */
+  foldPerceptualDuplicates: boolean;
+  /** Automatically name carved files from embedded EXIF/ID3/document metadata. Off by default. */
+  autoNameCarved: boolean;
+  /** Checkpoint/snapshot diff mode ("Only changes" pill in CheckpointBar). Off by default. */
+  checkpointDiffOnly: boolean;
+  checkpointDiffLoading: boolean;
+  checkpointDiff: CheckpointDiff | null;
+  /** Tracks which feature owns `filters.onlyEntryIds` so pills stay contextual. */
+  onlyEntryIdsSource: "backupDiff" | "checkpointDiff" | null;
 
   rawSearchOpen: boolean;
   videoRebuildOpen: boolean;
@@ -320,6 +335,10 @@ interface Actions {
   runDuplicateScan(): Promise<void>;
   cancelDuplicateScan(): void;
   setFoldDuplicates(v: boolean): void;
+  runPerceptualDuplicateScan(): Promise<void>;
+  setFoldPerceptualDuplicates(v: boolean): void;
+  setAutoNameCarved(v: boolean): void;
+  toggleCheckpointDiffOnly(): Promise<void>;
   setRawSearchOpen(v: boolean): void;
   setVideoRebuildOpen(v: boolean): void;
   setCustomRulesOpen(v: boolean): void;
@@ -470,7 +489,16 @@ const readTheme = (): ThemePref => {
 
 const AUTO_UPDATE_KEY = "bib.autoCheckUpdates";
 const LAST_UPDATE_CHECK_KEY = "bib.lastUpdateCheckMs";
+const AUTO_NAME_CARVED_KEY = "bib.autoNameCarved";
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+const readAutoNameCarved = (): boolean => {
+  try {
+    return localStorage.getItem(AUTO_NAME_CARVED_KEY) === "true";
+  } catch {
+    return false;
+  }
+};
 
 const readAutoCheckUpdates = (): boolean => {
   try {
@@ -1014,6 +1042,13 @@ export const useApp = create<State & Actions>((set, get) => {
     | "duplicateScanning"
     | "duplicateProgress"
     | "foldDuplicates"
+    | "perceptualGroups"
+    | "perceptualScanning"
+    | "foldPerceptualDuplicates"
+    | "checkpointDiffOnly"
+    | "checkpointDiffLoading"
+    | "checkpointDiff"
+    | "onlyEntryIdsSource"
     | "rawSearchOpen"
     | "videoRebuildOpen"
     | "backupDiffOpen"
@@ -1051,6 +1086,13 @@ export const useApp = create<State & Actions>((set, get) => {
       duplicateScanning: false,
       duplicateProgress: null,
       foldDuplicates: false,
+      perceptualGroups: [],
+      perceptualScanning: false,
+      foldPerceptualDuplicates: false,
+      checkpointDiffOnly: false,
+      checkpointDiffLoading: false,
+      checkpointDiff: null,
+      onlyEntryIdsSource: null,
       rawSearchOpen: false,
       videoRebuildOpen: false,
       backupDiffOpen: false,
@@ -1142,6 +1184,14 @@ export const useApp = create<State & Actions>((set, get) => {
     duplicateScanning: false,
     duplicateProgress: null,
     foldDuplicates: false,
+    perceptualGroups: [],
+    perceptualScanning: false,
+    foldPerceptualDuplicates: false,
+    autoNameCarved: readAutoNameCarved(),
+    checkpointDiffOnly: false,
+    checkpointDiffLoading: false,
+    checkpointDiff: null,
+    onlyEntryIdsSource: null,
     rawSearchOpen: false,
     videoRebuildOpen: false,
     customRulesOpen: false,
@@ -1247,7 +1297,12 @@ export const useApp = create<State & Actions>((set, get) => {
       const targetKey = partitionId ?? `${deviceId}:whole`;
       set({ startingScanTarget: targetKey });
       try {
-        const s = await bridge().startScan({ deviceId, partitionId, mode });
+        const s = await bridge().startScan({
+          deviceId,
+          partitionId,
+          mode,
+          autoNameCarved: get().autoNameCarved,
+        });
         await get().openSession(s);
       } catch (err) {
         handleActionError(err, () => void get().startScan(deviceId, partitionId, mode));
@@ -1438,8 +1493,13 @@ export const useApp = create<State & Actions>((set, get) => {
     setFilters(f) {
       set((s) => {
         const next = { ...s.filters, ...f };
+        const clearedOnly = "onlyEntryIds" in f && f.onlyEntryIds === null;
         const shouldAutoFreeze = s.session?.state === "running" && s.listingFreeze === "live" && hasActiveFilters(next);
-        return shouldAutoFreeze ? { filters: next, listingFreeze: "auto" } : { filters: next };
+        return {
+          filters: next,
+          ...(clearedOnly ? { checkpointDiffOnly: false, onlyEntryIdsSource: null } : {}),
+          ...(shouldAutoFreeze ? { listingFreeze: "auto" as const } : {}),
+        };
       });
     },
     setSort(key) {
@@ -1687,6 +1747,80 @@ export const useApp = create<State & Actions>((set, get) => {
     setFoldDuplicates(foldDuplicates) {
       set({ foldDuplicates });
     },
+    async runPerceptualDuplicateScan() {
+      const s = get().session;
+      if (!s || get().perceptualScanning) return;
+      const epoch = sessionEpoch;
+      set({ perceptualScanning: true });
+      try {
+        const groups = await bridge().findPerceptualDuplicates(s.id, 8);
+        if (epoch !== sessionEpoch || get().session?.id !== s.id) return;
+        set({ perceptualGroups: groups, perceptualScanning: false });
+        const copies = groups.reduce((n, g) => n + g.duplicateIds.length, 0);
+        if (copies > 0) {
+          set({ foldPerceptualDuplicates: true });
+        } else {
+          get().toast("No visually similar photos found.", "neutral");
+        }
+      } catch (err) {
+        if (epoch === sessionEpoch) {
+          set({ perceptualScanning: false });
+          handleActionError(err);
+        }
+      }
+    },
+    setFoldPerceptualDuplicates(foldPerceptualDuplicates) {
+      set({ foldPerceptualDuplicates });
+    },
+    setAutoNameCarved(autoNameCarved) {
+      try {
+        localStorage.setItem(AUTO_NAME_CARVED_KEY, String(autoNameCarved));
+      } catch {
+        /* storage unavailable */
+      }
+      set({ autoNameCarved });
+    },
+    async toggleCheckpointDiffOnly() {
+      const s = get().session;
+      if (!s || s.activeCheckpoint === null) return;
+      if (get().checkpointDiffOnly) {
+        set((st) => ({
+          checkpointDiffOnly: false,
+          onlyEntryIdsSource: st.onlyEntryIdsSource === "checkpointDiff" ? null : st.onlyEntryIdsSource,
+          filters: st.onlyEntryIdsSource === "checkpointDiff" ? { ...st.filters, onlyEntryIds: null } : st.filters,
+        }));
+        return;
+      }
+      const cp = s.checkpoints.find((c) => c.xid === s.activeCheckpoint);
+      const baselineId = cp?.historyId ?? String(s.activeCheckpoint);
+      const epoch = sessionEpoch;
+      set({ checkpointDiffLoading: true });
+      try {
+        const diff = await bridge().diffCheckpoints(s.id, baselineId, null);
+        if (epoch !== sessionEpoch || get().session?.id !== s.id) return;
+        const ids = Array.from(
+          new Set([
+            ...diff.added.map((e) => String(e.entryId)),
+            ...diff.modified.map((e) => String(e.entryId)),
+            ...diff.deleted.map((e) => String(e.entryId)),
+          ]),
+        );
+        set((st) => ({
+          checkpointDiffLoading: false,
+          checkpointDiffOnly: true,
+          checkpointDiff: diff,
+          onlyEntryIdsSource: "checkpointDiff",
+          view: { kind: "all" },
+          folderId: null,
+          filters: { ...st.filters, onlyEntryIds: ids },
+        }));
+      } catch (err) {
+        if (epoch === sessionEpoch) {
+          set({ checkpointDiffLoading: false });
+          handleActionError(err);
+        }
+      }
+    },
 
     setRawSearchOpen(rawSearchOpen) {
       set({ rawSearchOpen });
@@ -1770,7 +1904,14 @@ export const useApp = create<State & Actions>((set, get) => {
       const d = get().backupDiff;
       if (!d || d.state !== "done") return;
       // Show the missing files across the whole scan, not just the folder that happens to be open.
-      set((s) => ({ backupDiffOpen: false, view: { kind: "all" }, folderId: null, listingFreeze: s.listingFreeze === "manual" ? "manual" : "live" }));
+      set((s) => ({
+        backupDiffOpen: false,
+        checkpointDiffOnly: false,
+        onlyEntryIdsSource: "backupDiff",
+        view: { kind: "all" },
+        folderId: null,
+        listingFreeze: s.listingFreeze === "manual" ? "manual" : "live",
+      }));
       get().setFilters({ onlyEntryIds: d.missingEntryIds });
     },
 

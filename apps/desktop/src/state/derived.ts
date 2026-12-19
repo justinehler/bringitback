@@ -1,5 +1,5 @@
 import { useMemo, useRef } from "react";
-import type { DuplicateGroupInfo, FsEntry, ScanSession } from "@/api/bridge";
+import type { DuplicateGroupInfo, FsEntry, PerceptualDuplicateGroup, ScanSession } from "@/api/bridge";
 import i18n from "@/i18n";
 import { getNameCollator, isolateLtr } from "@/lib/format";
 import { cutoffFor, parseDateBound, TIMELINE_MIN_MS, timelineBucketStarts, timelineUnitFor, type TimelineUnit } from "@/lib/timeBounds";
@@ -369,6 +369,52 @@ export function duplicateIndexOf(groups: DuplicateGroupInfo[]): DuplicateIndex {
 export function useDuplicateIndex(): DuplicateIndex {
   const groups = useApp((s) => s.duplicateGroups);
   return duplicateIndexOf(groups);
+}
+
+const perceptualIndexCache = new WeakMap<PerceptualDuplicateGroup[], DuplicateIndex>();
+
+export function perceptualIndexOf(groups: PerceptualDuplicateGroup[]): DuplicateIndex {
+  if (groups.length === 0) return EMPTY_DUP_INDEX;
+  let idx = perceptualIndexCache.get(groups);
+  if (idx) return idx;
+  const hidden = new Set<string>();
+  const copies = new Map<string, number>();
+  for (const g of groups) {
+    if (g.duplicateIds.length === 0) continue;
+    for (const id of g.duplicateIds) if (id !== g.primaryId) hidden.add(id);
+    copies.set(g.primaryId, g.duplicateIds.length + 1);
+  }
+  idx = { hidden, copies, extraCount: hidden.size, redundantBytes: 0 };
+  perceptualIndexCache.set(groups, idx);
+  return idx;
+}
+
+export function usePerceptualDuplicateIndex(): DuplicateIndex {
+  const groups = useApp((s) => s.perceptualGroups);
+  return perceptualIndexOf(groups);
+}
+
+/** Combined duplicate index reflecting whichever folding toggles are currently active. */
+export function useEffectiveDuplicateIndex(): { active: boolean; index: DuplicateIndex } {
+  const foldExact = useApp((s) => s.foldDuplicates);
+  const foldPerceptual = useApp((s) => s.foldPerceptualDuplicates);
+  const exact = useDuplicateIndex();
+  const perceptual = usePerceptualDuplicateIndex();
+  return useMemo(() => {
+    const useExact = foldExact && exact.hidden.size > 0;
+    const usePerc = foldPerceptual && perceptual.hidden.size > 0;
+    if (!useExact && !usePerc) return { active: false, index: EMPTY_DUP_INDEX };
+    if (useExact && !usePerc) return { active: true, index: exact };
+    if (!useExact && usePerc) return { active: true, index: perceptual };
+    const hidden = new Set<string>(exact.hidden);
+    for (const id of perceptual.hidden) hidden.add(id);
+    const copies = new Map<string, number>(exact.copies);
+    for (const [k, v] of perceptual.copies) copies.set(k, Math.max(copies.get(k) ?? 0, v));
+    return {
+      active: true,
+      index: { hidden, copies, extraCount: hidden.size, redundantBytes: exact.redundantBytes },
+    };
+  }, [foldExact, foldPerceptual, exact, perceptual]);
 }
 
 export function useAvailableExtensions(): Array<{ ext: string; count: number }> {
@@ -826,10 +872,9 @@ export function useFrozenListing(): FrozenListingResult {
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
   const sort = useApp((s) => s.sort);
-  const foldDuplicates = useApp((s) => s.foldDuplicates);
   const listingFreeze = useApp((s) => s.listingFreeze);
   const listingRefreshSeq = useApp((s) => s.listingRefreshSeq);
-  const dupIndex = useDuplicateIndex();
+  const effectiveDup = useEffectiveDuplicateIndex();
   const snapRef = useRef<FrozenListingSnapshot | null>(null);
 
   return useMemo(() => {
@@ -847,8 +892,8 @@ export function useFrozenListing(): FrozenListingResult {
       folderId,
       filters,
       sort,
-      foldDuplicates,
-      dupIndex,
+      foldDuplicates: effectiveDup.active,
+      dupIndex: effectiveDup.index,
       listingFreeze,
       listingRefreshSeq,
     });
@@ -868,8 +913,8 @@ export function useFrozenListing(): FrozenListingResult {
     folderId,
     filters,
     sort,
-    foldDuplicates,
-    dupIndex,
+    effectiveDup.active,
+    effectiveDup.index,
     listingFreeze,
     listingRefreshSeq,
   ]);
