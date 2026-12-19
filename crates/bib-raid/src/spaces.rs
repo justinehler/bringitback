@@ -131,6 +131,8 @@ pub enum ProvisioningType {
 pub struct SpaceDbHeader {
     /// Byte offset within the partition where this header was found.
     pub header_offset: u64,
+    /// Format version / paragraph indicator at `+0x08` (`1` = Win8, `2` = Win8.1, `3` = Win10/11/Server 2016–2025).
+    pub version: u16,
     /// Total header length in bytes.
     pub struct_length: u16,
     /// Storage Pool GUID (RFC 4122 lowercase text).
@@ -444,7 +446,8 @@ fn parse_spacedb_header_at(dev: &dyn BlockDevice, offset: u64) -> Option<SpaceDb
     if prefix.get(..8)? != SPACEDB_SIGNATURE {
         return None;
     }
-    let ver_or_para = usize::from(be16(&prefix, 0x08)?);
+    let ver_u16 = be16(&prefix, 0x08)?;
+    let ver_or_para = usize::from(ver_u16);
     let struct_len = be16(&prefix, 0x0A)?;
     let stored_crc = be32(&prefix, 0x0C)?;
     let guid_off = spacedb_guid_offset(ver_or_para)?;
@@ -458,6 +461,7 @@ fn parse_spacedb_header_at(dev: &dyn BlockDevice, offset: u64) -> Option<SpaceDb
     let disk_guid_raw = array::<16>(&full, guid_off.checked_add(0x10)?)?;
     Some(SpaceDbHeader {
         header_offset: offset,
+        version: ver_u16,
         struct_length: struct_len,
         pool_guid: uuid_text(&pool_guid_raw),
         disk_guid: uuid_text(&disk_guid_raw),
@@ -2237,26 +2241,6 @@ pub fn read_pool_metadata(dev: &Arc<dyn BlockDevice>) -> Option<StoragePoolMetad
     best
 }
 
-/// Reads the raw reassembled `SDBB` records for the highest-generation `SDBC` on `dev`.
-#[doc(hidden)]
-pub fn read_raw_sdbb_records_for_device(dev: &Arc<dyn BlockDevice>) -> Vec<Vec<u8>> {
-    for part_dev in resolve_member_partitions(dev) {
-        let Some(header) = read_spacedb_header_direct(&*part_dev) else {
-            continue;
-        };
-        let mut sdbcs = scan_sdbc_headers(&*part_dev, &header, &header.pool_guid_raw);
-        sdbcs.sort_by_key(|a| std::cmp::Reverse((a.checksum_ok, a.generation)));
-        if let Some(sdbc) = sdbcs.first() {
-            let mut w = Vec::new();
-            let (recs, _) = read_sdbb_records(&*part_dev, sdbc, &mut w);
-            if !recs.is_empty() {
-                return recs;
-            }
-        }
-    }
-    Vec::new()
-}
-
 /// Scans `devs` for Windows Storage Spaces members (either partition slices or whole GPT
 /// disks — inspecting all Storage Spaces partitions per disk), ranks `SDBC` headers by
 /// descending 64-bit command serial number (falling back to the next healthy member if the
@@ -2360,9 +2344,41 @@ pub fn assemble_storage_spaces(devs: &[Arc<dyn BlockDevice>]) -> Vec<AssembledSt
             .unwrap_or_else(|| format!("Pool-{}", pool_guid.get(..8).unwrap_or(&pool_guid)));
 
         // Match provided physical member devices to `drive_id` via `SPACEDB.disk_guid_raw`.
+        // On Windows 10/11 & Server 2016–2025 (`SPACEDB` v3), the Storage Spaces partition
+        // reserves `2 * slab_size` (512 MiB for 256 MiB slabs) at the start of the partition
+        // for pool metadata / SBL / DRT before physical slab 0; Windows 8.1 / Server 2012 R2
+        // (`SPACEDB` v2) reserves `1 * slab_size` (256 MiB).
+        let default_slab = meta
+            .pool
+            .as_ref()
+            .map_or(DEFAULT_SLAB_SIZE, |p| p.slab_size);
         let mut dev_by_guid: BTreeMap<[u8; 16], Arc<dyn BlockDevice>> = BTreeMap::new();
         for m in &members {
-            dev_by_guid.insert(m.header.disk_guid_raw, m.part_dev.clone());
+            let data_base = if m.header.version >= 3
+                && default_slab >= (64 << 20)
+                && default_slab
+                    .checked_mul(2)
+                    .is_some_and(|b| m.part_dev.len() > b)
+            {
+                default_slab * 2
+            } else if m.header.version == 2
+                && default_slab >= (64 << 20)
+                && m.part_dev.len() > default_slab
+            {
+                default_slab
+            } else {
+                0
+            };
+            let data_dev: Arc<dyn BlockDevice> = if data_base > 0 {
+                Arc::new(SliceBlockDevice::new(
+                    m.part_dev.clone(),
+                    data_base,
+                    m.part_dev.len() - data_base,
+                ))
+            } else {
+                m.part_dev.clone()
+            };
+            dev_by_guid.insert(m.header.disk_guid_raw, data_dev);
         }
 
         let mut drives_by_id: BTreeMap<u64, Arc<dyn BlockDevice>> = BTreeMap::new();
