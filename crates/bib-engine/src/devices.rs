@@ -21,7 +21,14 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bib_fs::{DriverRegistry, HistoryPoint, MountedFs, ProbeMatch, ProbeResult};
+use bib_crypto::disk_image::{
+    probe_encrypted_dmg, probe_encrypted_qcow2, probe_encrypted_sparsebundle, EncryptedDmgDevice,
+    EncryptedQcow2Device, EncryptedSparsebundleDevice,
+};
+use bib_crypto::error::CryptoError;
+use bib_crypto::wd_bridge::unlock_wd_bridge;
+use bib_fs::{BibFsError, DriverRegistry, HistoryPoint, MountedFs, ProbeMatch, ProbeResult};
+use bib_io::stitch::{StitchLayout, StitchedBlockDevice};
 use bib_io::{
     BlockDevice, BusType, DeviceDescriptor, FileBlockDevice, SliceBlockDevice, TolerantBlockDevice,
 };
@@ -96,11 +103,35 @@ pub struct Target {
     pub spec: TargetSpec,
     /// The bytes; offsets are relative to the start of the target.
     pub device: Arc<dyn BlockDevice>,
+    /// Additional member devices when this target represents a multi-device filesystem
+    /// pool (such as multi-vdev ZFS or multi-device Btrfs RAID). Empty for single-device
+    /// targets.
+    pub extra_devices: Vec<Arc<dyn BlockDevice>>,
+}
+
+impl Target {
+    /// All member devices of this target: the primary [`device`](Self::device) followed
+    /// by any [`extra_devices`](Self::extra_devices).
+    pub fn all_devices(&self) -> Vec<Arc<dyn BlockDevice>> {
+        let mut out = Vec::with_capacity(1 + self.extra_devices.len());
+        out.push(Arc::clone(&self.device));
+        out.extend(self.extra_devices.iter().cloned());
+        out
+    }
+
+    /// `true` when this target spans multiple member devices (e.g. a multi-disk ZFS or
+    /// Btrfs pool).
+    pub fn is_multi_device(&self) -> bool {
+        !self.extra_devices.is_empty()
+    }
 }
 
 impl std::fmt::Debug for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Target").field("spec", &self.spec).finish()
+        f.debug_struct("Target")
+            .field("spec", &self.spec)
+            .field("extra_devices", &self.extra_devices.len())
+            .finish()
     }
 }
 
@@ -159,6 +190,9 @@ pub struct Source {
     backing: Vec<SourceOrigin>,
     raw: Arc<dyn BlockDevice>,
     tolerant: Arc<TolerantBlockDevice<Arc<dyn BlockDevice>>>,
+    /// Additional tolerant member devices for multi-device pools opened via
+    /// [`Source::open_multi_pool`].
+    extra_devices: Vec<Arc<dyn BlockDevice>>,
     descriptor: DeviceDescriptor,
     table: PartitionTable,
     warnings: Vec<String>,
@@ -169,6 +203,7 @@ impl std::fmt::Debug for Source {
         f.debug_struct("Source")
             .field("origin", &self.origin)
             .field("len", &self.raw.len())
+            .field("extra_devices", &self.extra_devices.len())
             .field("scheme", &self.table.scheme)
             .finish()
     }
@@ -790,6 +825,209 @@ impl Source {
         &self.backing
     }
 
+    /// Additional member devices when this source represents a multi-device filesystem
+    /// pool opened via [`Source::open_multi_pool`].
+    pub fn extra_devices(&self) -> &[Arc<dyn BlockDevice>] {
+        &self.extra_devices
+    }
+
+    /// Opens a multi-device filesystem pool (such as multi-vdev ZFS / RAID-Z or
+    /// multi-device Btrfs RAID) as a first-class read-only [`Source`].
+    ///
+    /// Probes and opens the pool via [`DriverRegistry::open_multi_best`] to verify the
+    /// member devices form a readable pool, then wraps every member with bad-sector
+    /// tolerance and caching so [`Source::inspect`] and [`Scanner::run`](crate::Scanner::run)
+    /// operate across all member devices via [`FilesystemDriver::open_multi`](bib_fs::FilesystemDriver::open_multi).
+    pub fn open_multi_pool(
+        devs: Vec<Arc<dyn BlockDevice>>,
+        label: String,
+        registry: &DriverRegistry,
+    ) -> Result<Self> {
+        if devs.is_empty() {
+            return Err(EngineError::InvalidArgument(
+                "multi-device pool requires at least one device".into(),
+            ));
+        }
+        let mut cached_devs: Vec<Arc<dyn BlockDevice>> = Vec::with_capacity(devs.len());
+        let mut tolerant_devs: Vec<Arc<TolerantBlockDevice<Arc<dyn BlockDevice>>>> =
+            Vec::with_capacity(devs.len());
+        for (idx, d) in devs.into_iter().enumerate() {
+            if d.is_empty() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "pool member {idx} is empty"
+                )));
+            }
+            let cached: Arc<dyn BlockDevice> = Arc::new(bib_io::CachedBlockDevice::with_capacity(
+                d,
+                bib_io::DEFAULT_CACHE_BYTES,
+            ));
+            let gran = cached.block_size().max(512);
+            let tol = Arc::new(TolerantBlockDevice::with_sector_size(
+                Arc::clone(&cached),
+                gran,
+            ));
+            cached_devs.push(cached);
+            tolerant_devs.push(tol);
+        }
+        let pool_devs: Vec<Arc<dyn BlockDevice>> = tolerant_devs
+            .iter()
+            .map(|t| Arc::clone(t) as Arc<dyn BlockDevice>)
+            .collect();
+        let (_probe, mounted) = registry.open_multi_best(pool_devs.clone())?;
+        let fs_info = mounted.info();
+        let mut cached_it = cached_devs.into_iter();
+        let mut tol_it = tolerant_devs.into_iter();
+        let (Some(raw), Some(tolerant)) = (cached_it.next(), tol_it.next()) else {
+            return Err(EngineError::InvalidArgument(
+                "multi-device pool requires at least one device".into(),
+            ));
+        };
+        let extra_devices: Vec<Arc<dyn BlockDevice>> = tol_it
+            .map(|t| Arc::clone(&t) as Arc<dyn BlockDevice>)
+            .collect();
+        let display_name = if label.is_empty() {
+            fs_info
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("{} pool ({} devices)", fs_info.kind, pool_devs.len()))
+        } else {
+            label
+        };
+        let descriptor = DeviceDescriptor {
+            id: display_name.clone(),
+            path: display_name.clone(),
+            name: display_name.clone(),
+            size_bytes: raw.len(),
+            sector_size: raw.block_size(),
+            is_optical: false,
+            bus_type: BusType::Image,
+            ..DeviceDescriptor::default()
+        };
+        Ok(Self {
+            origin: SourceOrigin::Provided(display_name),
+            backing: Vec::new(),
+            raw,
+            tolerant,
+            extra_devices,
+            descriptor,
+            table: PartitionTable {
+                sector_size: 512,
+                ..PartitionTable::default()
+            },
+            warnings: Vec::new(),
+        })
+    }
+
+    /// Wraps `parent` with a [`StitchedBlockDevice`] reconstructing an interrupted
+    /// partition move described by `layout`, returning a read-only [`Source`] ready for
+    /// inspection, scanning, and recovery.
+    pub fn open_stitched(
+        parent: Arc<dyn BlockDevice>,
+        layout: &StitchLayout,
+        registry: &DriverRegistry,
+    ) -> Result<Self> {
+        if layout.total_len == 0 {
+            return Err(EngineError::InvalidArgument(
+                "stitch layout has zero length".into(),
+            ));
+        }
+        let stitched: Arc<dyn BlockDevice> =
+            Arc::new(StitchedBlockDevice::new(parent, layout.clone()));
+        let label = format!("stitched-{} ({} bytes)", layout.fs_hint, layout.total_len);
+        let mut source = Self::from_device_inner(label, stitched, true)?;
+        if source.table.partitions.is_empty()
+            && registry.best_match(source.device().as_ref()).is_none()
+        {
+            source.warnings.push(format!(
+                "stitched partition ({}) was not recognized by any filesystem driver; \
+                 carve mode can still recover files",
+                layout.fs_hint
+            ));
+        }
+        Ok(source)
+    }
+
+    /// Unlocks a Western Digital USB-to-SATA hardware-encrypted drive (`My Book`,
+    /// `My Passport`) using [`bib_crypto::wd_bridge::unlock_wd_bridge`] and returns the
+    /// decrypted view as a read-only [`Source`]. Pass `None` or `Some("")` to unlock
+    /// drives with the factory default empty password.
+    pub fn open_wd_bridge(
+        dev: Arc<dyn BlockDevice>,
+        password: Option<&str>,
+        registry: &DriverRegistry,
+    ) -> Result<Self> {
+        let unlocked = unlock_wd_bridge(dev, password).map_err(map_crypto_error)?;
+        let info = unlocked.info().clone();
+        let label = format!("WD {} ({})", info.chipset.name(), info.cipher_mode.name());
+        let decrypted: Arc<dyn BlockDevice> = Arc::new(unlocked);
+        let mut source = Self::from_device_inner(label, decrypted, true)?;
+        if source.table.partitions.is_empty()
+            && registry.best_match(source.device().as_ref()).is_none()
+        {
+            source.warnings.push(format!(
+                "unlocked WD {} volume has no recognized partition table or filesystem",
+                info.chipset.name()
+            ));
+        }
+        Ok(source)
+    }
+
+    /// Opens an encrypted virtual disk image container read-only with `password`,
+    /// supporting:
+    ///
+    /// - encrypted Apple `.sparsebundle` directories (`encrcdsa` v2),
+    /// - encrypted Apple DMG v2 (`encrcdsa`) files (including UDIF `.dmg` inside), and
+    /// - encrypted QCOW2 images with embedded LUKS (`crypt_method == 2`).
+    pub fn open_encrypted_image(
+        path: &Path,
+        password: &str,
+        registry: &DriverRegistry,
+    ) -> Result<Self> {
+        let backing = [SourceOrigin::ImageFile(path.to_path_buf())];
+        let pass = password.as_bytes();
+
+        if probe_encrypted_sparsebundle(path).is_some() {
+            let bundle = EncryptedSparsebundleDevice::open(path, pass).map_err(map_crypto_error)?;
+            let label = format!("{} (decrypted sparsebundle)", path.display());
+            let mut source = Self::from_device_with_backing(label, Arc::new(bundle), backing)?;
+            note_unrecognized(&mut source, registry);
+            return Ok(source);
+        }
+
+        let file_dev: Arc<dyn BlockDevice> = Arc::new(open_read_only(path)?);
+
+        if probe_encrypted_dmg(file_dev.as_ref()).is_some() {
+            let dmg = EncryptedDmgDevice::unlock(file_dev, pass).map_err(map_crypto_error)?;
+            let dec: Arc<dyn BlockDevice> = Arc::new(dmg);
+            let inner: Arc<dyn BlockDevice> =
+                match bib_io::images::dmg::DmgBlockDevice::new(Arc::clone(&dec)) {
+                    Ok(udif) => Arc::new(udif),
+                    Err(_) => match dmg_data_fork(dec.as_ref()) {
+                        Some(Ok((off, len))) => Arc::new(SliceBlockDevice::new(dec, off, len)),
+                        _ => dec,
+                    },
+                };
+            let label = format!("{} (decrypted DMG)", path.display());
+            let mut source = Self::from_device_with_backing(label, inner, backing)?;
+            note_unrecognized(&mut source, registry);
+            return Ok(source);
+        }
+
+        if probe_encrypted_qcow2(file_dev.as_ref()).is_some() {
+            let qcow2 = EncryptedQcow2Device::unlock(file_dev, pass).map_err(map_crypto_error)?;
+            let label = format!("{} (decrypted QCOW2-LUKS)", path.display());
+            let mut source = Self::from_device_with_backing(label, Arc::new(qcow2), backing)?;
+            note_unrecognized(&mut source, registry);
+            return Ok(source);
+        }
+
+        Err(EngineError::Unsupported(format!(
+            "{} is not a supported encrypted disk image (encrypted DMG v2, .sparsebundle, \
+             or QCOW2-LUKS)",
+            path.display()
+        )))
+    }
+
     /// Builds the source over `raw`. With `cache`, reads go through the source's one
     /// [`bib_io::CachedBlockDevice`] (32 MiB): the only engine-level cache between the
     /// device and the filesystem drivers (the helper client caches on its own side, so
@@ -837,6 +1075,7 @@ impl Source {
             backing: Vec::new(),
             raw,
             tolerant,
+            extra_devices: Vec::new(),
             descriptor,
             table,
             warnings,
@@ -907,6 +1146,7 @@ impl Source {
                     len_bytes: dev.len(),
                 },
                 device: dev,
+                extra_devices: self.extra_devices.clone(),
             }),
             Some(n) => {
                 let p = self
@@ -923,6 +1163,7 @@ impl Source {
                         len_bytes: slice.len(),
                     },
                     device: Arc::new(slice),
+                    extra_devices: Vec::new(),
                 })
             }
         }
@@ -932,8 +1173,13 @@ impl Source {
     /// partition holding a recognized filesystem (so an empty 200 MiB FAT32 EFI System
     /// Partition at partition 1 never shadows the real APFS / HFS+ / NTFS / ext4 volume
     /// at partition 2), falling back to auxiliary partitions and then the whole device
-    /// (superfloppy, bare volume image, or raw carving).
+    /// (superfloppy, bare volume image, multi-device pool, or raw carving).
     pub fn auto_target(&self, registry: &DriverRegistry) -> Result<(Target, Option<ProbeMatch>)> {
+        if !self.extra_devices.is_empty() {
+            let t = self.target(None)?;
+            let m = probe_all_target(registry, &t).into_iter().next();
+            return Ok((t, m));
+        }
         let is_auxiliary = |hint: bib_partitions::PartitionTypeHint| {
             matches!(
                 hint,
@@ -1012,6 +1258,46 @@ impl Source {
     }
 }
 
+fn map_crypto_error(err: CryptoError) -> EngineError {
+    match err {
+        CryptoError::WrongCredentials => EngineError::Fs(BibFsError::BadCredentials),
+        CryptoError::MissingCredentials(m) => EngineError::InvalidArgument(m),
+        CryptoError::NotEncrypted => {
+            EngineError::NotFound("no supported encryption header found on device".into())
+        }
+        CryptoError::Unsupported(m) => EngineError::Unsupported(m),
+        CryptoError::Io(e) => EngineError::Io(e),
+        other => EngineError::InvalidArgument(other.to_string()),
+    }
+}
+
+fn note_unrecognized(source: &mut Source, registry: &DriverRegistry) {
+    if source.table.partitions.is_empty() && registry.best_match(source.device().as_ref()).is_none()
+    {
+        source.warnings.push(
+            "decrypted image has no recognized partition table or filesystem; carve mode can \
+             still recover files"
+                .into(),
+        );
+    }
+}
+
+/// Probes `t`, falling back across extra pool member devices when the primary member
+/// does not hold a readable superblock.
+fn probe_all_target(registry: &DriverRegistry, t: &Target) -> Vec<ProbeMatch> {
+    let matches = registry.probe_all(t.device.as_ref());
+    if !matches.is_empty() || !t.is_multi_device() {
+        return matches;
+    }
+    for dev in &t.extra_devices {
+        let m = registry.probe_all(dev.as_ref());
+        if !m.is_empty() {
+            return m;
+        }
+    }
+    Vec::new()
+}
+
 /// Opens `fs` with the driver of `m`, treating a driver panic as an open error.
 pub(crate) fn open_volume(
     m: &ProbeMatch,
@@ -1027,12 +1313,35 @@ pub(crate) fn open_volume(
     }
 }
 
+/// Opens a multi-device pool `devs` with the driver of `m` via
+/// [`FilesystemDriver::open_multi`](bib_fs::FilesystemDriver::open_multi), treating a
+/// driver panic as an open error.
+pub(crate) fn open_volume_multi(
+    m: &ProbeMatch,
+    devs: Vec<Arc<dyn BlockDevice>>,
+) -> std::result::Result<Box<dyn MountedFs>, String> {
+    if devs.len() <= 1 {
+        let Some(first) = devs.into_iter().next() else {
+            return Err("no devices provided".into());
+        };
+        return open_volume(m, first);
+    }
+    match catch_unwind(AssertUnwindSafe(|| m.driver.open_multi(devs))) {
+        Ok(Ok(fs)) => Ok(fs),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "the {} driver crashed while opening multi-device pool",
+            m.result.kind
+        )),
+    }
+}
+
 fn probe_volume(
     registry: &DriverRegistry,
     t: &Target,
     partition_info: Option<PartitionInfo>,
 ) -> VolumeInfo {
-    let mut matches = registry.probe_all(t.device.as_ref()).into_iter();
+    let mut matches = probe_all_target(registry, t).into_iter();
     let best = matches.next();
     let other_matches = matches.map(|m| m.result).collect();
     let mut info = VolumeInfo {
@@ -1046,7 +1355,12 @@ fn probe_volume(
         open_error: None,
     };
     if let Some(m) = best {
-        match open_volume(&m, Arc::clone(&t.device)) {
+        let opened = if t.is_multi_device() {
+            open_volume_multi(&m, t.all_devices())
+        } else {
+            open_volume(&m, Arc::clone(&t.device))
+        };
+        match opened {
             Ok(fs) => {
                 info.filesystem = Some(fs.info());
                 match catch_unwind(AssertUnwindSafe(|| fs.history_points())) {
@@ -1073,7 +1387,7 @@ pub fn open_source_with(path: impl AsRef<Path>, registry: &DriverRegistry) -> Re
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bib_io::MemoryBlockDevice;
 
@@ -1188,5 +1502,360 @@ mod tests {
         let mut d_bs = plist::Dictionary::new();
         d_bs.insert("DeviceBlockSize".into(), plist::Value::Integer(2048.into()));
         assert!(macos::is_optical_info(&d_bs));
+    }
+
+    /// Builds a minimal real 2-disk Btrfs RAID0 pool with a 128 KiB file (`striped.bin`)
+    /// spanning both 64 KiB stripes (disk 0 and disk 1).
+    pub(crate) fn synthetic_btrfs_raid0_2disk() -> (Vec<Arc<dyn BlockDevice>>, Vec<u8>) {
+        use fs_btrfs::checksum::{self, CsumType};
+        use fs_btrfs::structs::{
+            chunk_type, key_type as kt, objectid, Key, SUPER_INFO_OFFSET, SUPER_INFO_SIZE,
+        };
+
+        const MIB: u64 = 1024 * 1024;
+        const STRIPE_LEN: u64 = 64 * 1024;
+        const NODESIZE: u32 = 16384;
+        const SECTORSIZE: u32 = 4096;
+        const SYS_LOGICAL: u64 = MIB;
+        const SYS_LEN: u64 = MIB;
+        const META_LOGICAL: u64 = 16 * MIB;
+        const META_LEN: u64 = 2 * MIB;
+        const DATA_LOGICAL: u64 = 64 * MIB;
+        const DATA_LEN: u64 = 4 * MIB;
+        const SYS_PHYS: u64 = MIB;
+        const META_PHYS: u64 = 2 * MIB;
+        const DATA_PHYS: u64 = 4 * MIB;
+        const DISK_LEN: u64 = 8 * MIB;
+        const GEN: u64 = 10;
+
+        let fsid = *b"bib-btrfs-raid0!";
+        let chunk_uuid = *b"bib-chunk-uuid01";
+        let dev_uuids = [*b"bib-dev-uuid-001", *b"bib-dev-uuid-002"];
+        let csum = CsumType::Crc32c;
+
+        let put = |buf: &mut [u8], off: usize, bytes: &[u8]| {
+            buf[off..off + bytes.len()].copy_from_slice(bytes);
+        };
+        let set_csum = |block: &mut [u8]| {
+            let sum = checksum::compute(csum, &block[checksum::CSUM_SIZE..]).unwrap();
+            block[..checksum::CSUM_SIZE].copy_from_slice(&sum);
+        };
+        let encode_chunk = |logical: u64, length: u64, ty: u64, stripes: &[(usize, u64)]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&length.to_le_bytes());
+            b.extend_from_slice(&2u64.to_le_bytes());
+            b.extend_from_slice(&STRIPE_LEN.to_le_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&(STRIPE_LEN as u32).to_le_bytes());
+            b.extend_from_slice(&(STRIPE_LEN as u32).to_le_bytes());
+            b.extend_from_slice(&SECTORSIZE.to_le_bytes());
+            b.extend_from_slice(&(stripes.len() as u16).to_le_bytes());
+            b.extend_from_slice(&1u16.to_le_bytes());
+            for &(d, phys) in stripes {
+                b.extend_from_slice(&((d + 1) as u64).to_le_bytes());
+                b.extend_from_slice(&phys.to_le_bytes());
+                b.extend_from_slice(&dev_uuids[d]);
+            }
+            (Key::new(256, kt::CHUNK_ITEM, logical), b)
+        };
+        let build_leaf = |bytenr: u64, owner: u64, items: &[(Key, Vec<u8>)]| {
+            let ns = NODESIZE as usize;
+            let mut b = vec![0u8; ns];
+            put(&mut b, 0x20, &fsid);
+            put(&mut b, 0x30, &bytenr.to_le_bytes());
+            put(&mut b, 0x38, &(1u64 | (1u64 << 56)).to_le_bytes());
+            put(&mut b, 0x40, &chunk_uuid);
+            put(&mut b, 0x50, &GEN.to_le_bytes());
+            put(&mut b, 0x58, &owner.to_le_bytes());
+            put(&mut b, 0x60, &(items.len() as u32).to_le_bytes());
+            b[0x64] = 0;
+            let mut data_end = ns - 101;
+            for (i, (k, d)) in items.iter().enumerate() {
+                data_end -= d.len();
+                let at = 101 + i * 25;
+                put(&mut b, at, &k.encode());
+                put(&mut b, at + 17, &(data_end as u32).to_le_bytes());
+                put(&mut b, at + 21, &(d.len() as u32).to_le_bytes());
+                put(&mut b, 101 + data_end, d);
+            }
+            set_csum(&mut b);
+            b
+        };
+        let root_item = |bytenr: u64, dirid: u64| {
+            let mut r = vec![0u8; 439];
+            put(&mut r, 52, &(0o040_755u32).to_le_bytes());
+            put(&mut r, 160, &GEN.to_le_bytes());
+            put(&mut r, 168, &dirid.to_le_bytes());
+            put(&mut r, 176, &bytenr.to_le_bytes());
+            put(&mut r, 216, &1u32.to_le_bytes());
+            r[238] = 0;
+            put(&mut r, 239, &GEN.to_le_bytes());
+            r
+        };
+
+        // 128 KiB payload spans two 64 KiB RAID0 stripes across disk 0 and disk 1.
+        let payload: Vec<u8> = (0usize..(128 * 1024))
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 8)) & 0xFF) as u8)
+            .collect();
+
+        let sys_stripes = [(0usize, SYS_PHYS), (1, SYS_PHYS)];
+        let meta_stripes = [(0usize, META_PHYS), (1, META_PHYS)];
+        let data_stripes = [(0usize, DATA_PHYS), (1, DATA_PHYS)];
+
+        let mut sys_buf = vec![0u8; SYS_LEN as usize];
+        let mut meta_buf = vec![0u8; META_LEN as usize];
+        let mut data_buf = vec![0u8; DATA_LEN as usize];
+        data_buf[..payload.len()].copy_from_slice(&payload);
+
+        // Chunk tree (SYSTEM RAID1)
+        let mut chunk_items = Vec::new();
+        for (i, uuid) in dev_uuids.iter().enumerate() {
+            let mut dev = vec![0u8; 98];
+            put(&mut dev, 0, &((i + 1) as u64).to_le_bytes());
+            put(&mut dev, 8, &DISK_LEN.to_le_bytes());
+            put(&mut dev, 66, uuid);
+            put(&mut dev, 82, &fsid);
+            chunk_items.push((Key::new(1, kt::DEV_ITEM, (i + 1) as u64), dev));
+        }
+        chunk_items.push(encode_chunk(
+            SYS_LOGICAL,
+            SYS_LEN,
+            chunk_type::SYSTEM | chunk_type::RAID1,
+            &sys_stripes,
+        ));
+        chunk_items.push(encode_chunk(
+            META_LOGICAL,
+            META_LEN,
+            chunk_type::METADATA | chunk_type::RAID1,
+            &meta_stripes,
+        ));
+        chunk_items.push(encode_chunk(
+            DATA_LOGICAL,
+            DATA_LEN,
+            chunk_type::DATA | chunk_type::RAID0,
+            &data_stripes,
+        ));
+        chunk_items.sort_by_key(|(k, _)| *k);
+        let chunk_leaf = build_leaf(SYS_LOGICAL, objectid::CHUNK_TREE, &chunk_items);
+        sys_buf[..chunk_leaf.len()].copy_from_slice(&chunk_leaf);
+
+        // FS tree (tree 5) in METADATA chunk
+        let mut meta_next = META_LOGICAL;
+        let mut alloc_leaf = |owner: u64, mut items: Vec<(Key, Vec<u8>)>| {
+            items.sort_by_key(|(k, _)| *k);
+            let at = meta_next;
+            meta_next += STRIPE_LEN;
+            let leaf = build_leaf(at, owner, &items);
+            let off = (at - META_LOGICAL) as usize;
+            meta_buf[off..off + leaf.len()].copy_from_slice(&leaf);
+            at
+        };
+
+        let fname = "striped.bin";
+        let mut fs_items = Vec::new();
+        let mut dir_ino = vec![0u8; 160];
+        put(&mut dir_ino, 0, &GEN.to_le_bytes());
+        put(&mut dir_ino, 8, &GEN.to_le_bytes());
+        put(&mut dir_ino, 40, &1u32.to_le_bytes());
+        put(&mut dir_ino, 52, &(0o040_755u32).to_le_bytes());
+        fs_items.push((Key::new(256, kt::INODE_ITEM, 0), dir_ino));
+
+        let ino = 257u64;
+        let plen = payload.len() as u64;
+        let mut inode = vec![0u8; 160];
+        put(&mut inode, 0, &GEN.to_le_bytes());
+        put(&mut inode, 8, &GEN.to_le_bytes());
+        put(&mut inode, 16, &plen.to_le_bytes());
+        put(&mut inode, 24, &plen.to_le_bytes());
+        put(&mut inode, 40, &1u32.to_le_bytes());
+        put(&mut inode, 52, &(0o100_644u32).to_le_bytes());
+        fs_items.push((Key::new(ino, kt::INODE_ITEM, 0), inode));
+
+        let mut iref = Vec::new();
+        iref.extend_from_slice(&2u64.to_le_bytes());
+        iref.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+        iref.extend_from_slice(fname.as_bytes());
+        fs_items.push((Key::new(ino, kt::INODE_REF, 256), iref));
+
+        let mut di = Key::new(ino, kt::INODE_ITEM, 0).encode().to_vec();
+        di.extend_from_slice(&GEN.to_le_bytes());
+        di.extend_from_slice(&0u16.to_le_bytes());
+        di.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+        di.push(1);
+        di.extend_from_slice(fname.as_bytes());
+        fs_items.push((
+            Key::new(256, kt::DIR_ITEM, checksum::name_hash(fname.as_bytes())),
+            di.clone(),
+        ));
+        fs_items.push((Key::new(256, kt::DIR_INDEX, 2), di));
+
+        let mut ed = Vec::new();
+        ed.extend_from_slice(&GEN.to_le_bytes());
+        ed.extend_from_slice(&plen.to_le_bytes());
+        ed.extend_from_slice(&[0, 0, 0, 0, 1]); // uncompressed regular extent
+        ed.extend_from_slice(&DATA_LOGICAL.to_le_bytes());
+        ed.extend_from_slice(&plen.to_le_bytes());
+        ed.extend_from_slice(&0u64.to_le_bytes());
+        ed.extend_from_slice(&plen.to_le_bytes());
+        fs_items.push((Key::new(ino, kt::EXTENT_DATA, 0), ed));
+        let fs_root = alloc_leaf(objectid::FS_TREE, fs_items);
+
+        // CSUM tree
+        let mut packed_csums = Vec::new();
+        let dlen = checksum::digest_len(csum);
+        for sec in payload.chunks(SECTORSIZE as usize) {
+            let sum = checksum::compute(csum, sec).unwrap();
+            packed_csums.extend_from_slice(&sum[..dlen]);
+        }
+        let csum_root = alloc_leaf(
+            objectid::CSUM_TREE,
+            vec![(
+                Key::new(objectid::EXTENT_CSUM, kt::EXTENT_CSUM, DATA_LOGICAL),
+                packed_csums,
+            )],
+        );
+        let extent_root = alloc_leaf(objectid::EXTENT_TREE, Vec::new());
+        let root_bytenr = alloc_leaf(
+            objectid::ROOT_TREE,
+            vec![
+                (
+                    Key::new(objectid::EXTENT_TREE, kt::ROOT_ITEM, 0),
+                    root_item(extent_root, 0),
+                ),
+                (
+                    Key::new(objectid::FS_TREE, kt::ROOT_ITEM, 0),
+                    root_item(fs_root, 256),
+                ),
+                (
+                    Key::new(objectid::CSUM_TREE, kt::ROOT_ITEM, 0),
+                    root_item(csum_root, 0),
+                ),
+            ],
+        );
+
+        let mut disks = vec![vec![0u8; DISK_LEN as usize]; 2];
+        // Mirror SYSTEM and METADATA onto both disks.
+        for &(d, base) in &sys_stripes {
+            disks[d][base as usize..base as usize + sys_buf.len()].copy_from_slice(&sys_buf);
+        }
+        for &(d, base) in &meta_stripes {
+            disks[d][base as usize..base as usize + meta_buf.len()].copy_from_slice(&meta_buf);
+        }
+        // Stripe DATA across disk 0 (first 64 KiB) and disk 1 (second 64 KiB).
+        let su = STRIPE_LEN as usize;
+        for (unit, piece) in data_buf[..payload.len()].chunks(su).enumerate() {
+            let (d, base) = data_stripes[unit % 2];
+            let row = unit / 2;
+            let off = base as usize + row * su;
+            disks[d][off..off + piece.len()].copy_from_slice(piece);
+        }
+
+        // Write superblocks at 64 KiB on both disks.
+        let (sk, sd) = encode_chunk(
+            SYS_LOGICAL,
+            SYS_LEN,
+            chunk_type::SYSTEM | chunk_type::RAID1,
+            &sys_stripes,
+        );
+        let mut sys_arr = Vec::new();
+        sys_arr.extend_from_slice(&sk.encode());
+        sys_arr.extend_from_slice(&sd);
+        for (i, disk) in disks.iter_mut().enumerate() {
+            let mut sb = vec![0u8; SUPER_INFO_SIZE];
+            put(&mut sb, 0x20, &fsid);
+            put(&mut sb, 0x30, &SUPER_INFO_OFFSET.to_le_bytes());
+            put(&mut sb, 0x38, &1u64.to_le_bytes());
+            put(&mut sb, 0x40, b"_BHRfS_M");
+            put(&mut sb, 0x48, &GEN.to_le_bytes());
+            put(&mut sb, 0x50, &root_bytenr.to_le_bytes());
+            put(&mut sb, 0x58, &SYS_LOGICAL.to_le_bytes());
+            put(&mut sb, 0x70, &(DISK_LEN * 2).to_le_bytes());
+            put(&mut sb, 0x78, &(2 * MIB).to_le_bytes());
+            put(&mut sb, 0x80, &6u64.to_le_bytes());
+            put(&mut sb, 0x88, &2u64.to_le_bytes());
+            put(&mut sb, 0x90, &SECTORSIZE.to_le_bytes());
+            put(&mut sb, 0x94, &NODESIZE.to_le_bytes());
+            put(&mut sb, 0x98, &NODESIZE.to_le_bytes());
+            put(&mut sb, 0x9c, &SECTORSIZE.to_le_bytes());
+            put(&mut sb, 0xa0, &(sys_arr.len() as u32).to_le_bytes());
+            put(&mut sb, 0xa4, &GEN.to_le_bytes());
+            put(&mut sb, 0xc4, &csum.raw().to_le_bytes());
+            let devid = (i + 1) as u64;
+            put(&mut sb, 0xc9, &devid.to_le_bytes());
+            put(&mut sb, 0xc9 + 8, &DISK_LEN.to_le_bytes());
+            put(&mut sb, 0xc9 + 66, &dev_uuids[i]);
+            put(&mut sb, 0xc9 + 82, &fsid);
+            put(&mut sb, 0x12b, b"engine-raid0");
+            put(&mut sb, 0x32b, &sys_arr);
+            set_csum(&mut sb);
+            disk[SUPER_INFO_OFFSET as usize..SUPER_INFO_OFFSET as usize + SUPER_INFO_SIZE]
+                .copy_from_slice(&sb);
+        }
+
+        let devs: Vec<Arc<dyn BlockDevice>> = disks
+            .into_iter()
+            .map(|d| Arc::new(MemoryBlockDevice::new(d)) as Arc<dyn BlockDevice>)
+            .collect();
+        (devs, payload)
+    }
+
+    #[test]
+    fn open_multi_pool_opens_and_inspects_two_disk_btrfs_raid0() {
+        let reg = crate::default_registry();
+        let (devs, _payload) = synthetic_btrfs_raid0_2disk();
+        let source = Source::open_multi_pool(devs, "btrfs-raid0-pool".into(), &reg).unwrap();
+        assert_eq!(source.extra_devices().len(), 1);
+        let target = source.target(None).unwrap();
+        assert!(target.is_multi_device());
+        assert_eq!(target.all_devices().len(), 2);
+
+        let info = source.inspect(&reg);
+        assert_eq!(info.volumes.len(), 1);
+        let fs = info.volumes[0].filesystem.as_ref().unwrap();
+        assert_eq!(fs.kind, bib_fs::FilesystemKind::Btrfs);
+        assert_eq!(fs.label.as_deref(), Some("engine-raid0"));
+        assert!(info.volumes[0].open_error.is_none());
+
+        // Empty device list is rejected.
+        assert!(Source::open_multi_pool(Vec::new(), "empty".into(), &reg).is_err());
+    }
+
+    #[test]
+    fn open_stitched_and_specialized_openers_validate_inputs() {
+        let reg = crate::default_registry();
+
+        // Interrupted Move-Left: logical [0, 4096) at shifted_start=0, [4096, 8192) at orig_start=8192.
+        let mut raw = vec![0u8; 16384];
+        raw[0..4096].fill(0xAA);
+        raw[8192 + 4096..8192 + 8192].fill(0xBB);
+        let layout = StitchLayout {
+            orig_start: 8192,
+            shifted_start: 0,
+            pivot_offset: 4096,
+            total_len: 8192,
+            direction: bib_io::stitch::MoveDirection::Left,
+            confidence: 0.95,
+            fs_hint: "raw".into(),
+        };
+        let parent: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(raw));
+        let stitched = Source::open_stitched(parent, &layout, &reg).unwrap();
+        assert_eq!(stitched.len(), 8192);
+        let mut buf = vec![0u8; 8192];
+        stitched.device().read_exact_at(0, &mut buf).unwrap();
+        assert!(buf[..4096].iter().all(|&b| b == 0xAA));
+        assert!(buf[4096..].iter().all(|&b| b == 0xBB));
+
+        // Unencrypted device fails cleanly for WD bridge opener.
+        let plain: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(vec![0u8; 8192]));
+        assert!(Source::open_wd_bridge(plain, None, &reg).is_err());
+
+        // Plain file fails cleanly with Unsupported for encrypted image opener.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("plain.img");
+        std::fs::write(&p, vec![0u8; 4096]).unwrap();
+        assert!(matches!(
+            Source::open_encrypted_image(&p, "pw", &reg),
+            Err(EngineError::Unsupported(_))
+        ));
     }
 }

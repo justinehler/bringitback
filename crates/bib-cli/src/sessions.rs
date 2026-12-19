@@ -7,11 +7,29 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use bib_engine::{RecentSession, RecentSessions, ScanMode, ScanSession, ScanStatus};
+use bib_engine::{
+    CheckpointDiff, CheckpointDiffEntry, RecentSession, RecentSessions, ScanMode, ScanSession,
+    ScanStatus,
+};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 
 use crate::{fmt, print_json, CliResult};
+
+#[derive(Args)]
+pub struct DiffArgs {
+    /// Scan session file (.bibscan)
+    session: PathBuf,
+    /// Baseline history point ID (checkpoint, snapshot, VSS, or journal; omit for live tree)
+    #[arg(long, value_name = "HISTORY_ID")]
+    from: Option<String>,
+    /// Target history point ID (checkpoint, snapshot, VSS, or journal; omit for live tree)
+    #[arg(long, value_name = "HISTORY_ID")]
+    to: Option<String>,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
+}
 
 #[derive(Subcommand)]
 pub enum SessionsCmd {
@@ -253,6 +271,48 @@ pub fn sessions(cmd: SessionsCmd) -> CliResult {
         SessionsCmd::List(a) => list(a),
         SessionsCmd::Prune(a) => prune(a),
     }
+}
+
+fn print_diff_entries(symbol: &str, entries: &[CheckpointDiffEntry]) {
+    for e in entries {
+        let size = match (e.baseline_size, e.current_size) {
+            (None, Some(cur)) => fmt::bytes(cur),
+            (Some(base), None) => fmt::bytes(base),
+            (Some(base), Some(cur)) => format!("{} -> {}", fmt::bytes(base), fmt::bytes(cur)),
+            (None, None) => "-".into(),
+        };
+        println!("  {symbol} {:>18}  {:>8}  {}", size, e.entry_id, e.path);
+    }
+}
+
+pub fn diff(a: DiffArgs) -> CliResult {
+    let session = ScanSession::open(&a.session)?;
+    let result: CheckpointDiff = session.diff_history_points(a.from.as_deref(), a.to.as_deref())?;
+    if a.json {
+        print_json(&result)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let from_label = result.baseline_history_id.as_deref().unwrap_or("live");
+    let to_label = result.target_history_id.as_deref().unwrap_or("live");
+    println!(
+        "Diff {from_label} -> {to_label}: {} added, {} deleted, {} modified",
+        fmt::count(result.added.len() as u64),
+        fmt::count(result.deleted.len() as u64),
+        fmt::count(result.modified.len() as u64)
+    );
+    if !result.added.is_empty() {
+        println!("\nAdded:");
+        print_diff_entries("+", &result.added);
+    }
+    if !result.deleted.is_empty() {
+        println!("\nDeleted:");
+        print_diff_entries("-", &result.deleted);
+    }
+    if !result.modified.is_empty() {
+        println!("\nModified:");
+        print_diff_entries("~", &result.modified);
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

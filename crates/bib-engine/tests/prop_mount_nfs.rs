@@ -13,8 +13,8 @@
 
 mod prop_support;
 
-/// Off macOS and Linux the server refuses to start.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Off macOS, Linux, and Windows the server refuses to start.
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[test]
 fn mount_server_is_unsupported_off_macos_and_linux() {
     let ctx = prop_support::carved_context(vec![0u8; 8192], &[(0, 4096, "a.jpg".into())]);

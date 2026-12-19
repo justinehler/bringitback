@@ -49,6 +49,7 @@ pub mod devices;
 pub mod error;
 pub mod export;
 pub mod helper;
+pub mod mapfile_overlay;
 pub mod mount;
 pub mod preview;
 pub mod recent;
@@ -57,23 +58,31 @@ pub mod scanner;
 pub mod session;
 #[doc(hidden)]
 pub mod testing;
+pub mod triage;
 mod util;
 pub mod verify;
+pub mod webdav;
 
 pub use util::format_bytes;
 
 pub use backup_diff::{
     diff_backup, BackupDiffOptions, BackupDiffPhase, BackupDiffProgress, BackupDiffResult,
 };
+pub use mapfile_overlay::{
+    auto_discover_mapfile, retry_entries_from_source, retry_entries_from_source_guarded,
+    MapfileOverlay,
+};
 pub use mount::{MountHandle, MountOptions, MountServer};
 pub use report::{build_report, render_html, write_report, HealthReport, ReportOptions};
 use std::sync::Arc;
+pub use webdav::{WebDavOptions, WebDavServer};
 
 pub use bib_fs::{DriverRegistry, UnlockCredentials};
 pub use category::EntryCategory;
 pub use dedup::{
-    deduplicate, deduplicate_session, find_content_duplicates, group_content_duplicates,
-    ContentCandidate, DedupReport, DuplicateGroup,
+    deduplicate, deduplicate_session, find_content_duplicates, find_perceptual_duplicates,
+    group_content_duplicates, ContentCandidate, DedupReport, DuplicateGroup,
+    PerceptualDuplicateGroup,
 };
 pub use devices::{
     list_devices, open_source, open_source_with, Source, SourceInfo, SourceOrigin, Target,
@@ -95,12 +104,19 @@ pub use scanner::{
     TargetChoice, FUSED_SWEEP_PHASE,
 };
 pub use session::{
-    scan_lock_path, EntryDetails, FolderNode, HealthState, ScanLock, ScanMeta, ScanSession,
-    SessionEntry, SessionFilter, SessionPage, SessionStats, SortKey, TimelineBucket,
-    ViewCategoryCount, ViewDateBasis, ViewGroupCount, ViewScope, ViewSortKey, ViewSummaryCounts,
-    ViewportKey, ViewportPage, ViewportQuery, ViewportTimeline, MAX_ID_PAGE,
+    scan_lock_path, CheckpointDiff, CheckpointDiffEntry, CheckpointDiffKind, EntryDetails,
+    FolderNode, HealthState, ScanLock, ScanMeta, ScanSession, SessionEntry, SessionFilter,
+    SessionPage, SessionStats, SortKey, TimelineBucket, ViewCategoryCount, ViewDateBasis,
+    ViewGroupCount, ViewScope, ViewSortKey, ViewSummaryCounts, ViewportKey, ViewportPage,
+    ViewportQuery, ViewportTimeline, MAX_ID_PAGE,
 };
-pub use verify::{verify_entry_content, ContentStatus, VerifyReport};
+pub use triage::{
+    cloud_stub_finding, run_prescan_triage, TriageAction, TriageCode, TriageFinding, TriageOptions,
+    TriageReport, TriageSampleStats, TriageSeverity,
+};
+pub use verify::{
+    verify_bytes_deep, verify_entry_content, verify_entry_deep, ContentStatus, VerifyReport,
+};
 
 /// A registry with every filesystem driver built into this release.
 pub fn default_registry() -> DriverRegistry {

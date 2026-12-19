@@ -1,5 +1,6 @@
-//! `bib mount`: browse a scan as a read-only folder through the loopback NFS server
-//! of `bib_engine::mount` (no kernel extension, macFUSE or FUSE needed).
+//! `bib mount`: browse a scan as a read-only folder through the loopback NFSv3 (macOS,
+//! Linux) or loopback WebDAV (Windows, or any OS with `--webdav`) server of
+//! `bib_engine::mount` (no kernel extension, WinFsp, Dokany, macFUSE or FUSE needed).
 
 use std::io::BufRead;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -7,9 +8,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use bib_engine::mount::{
-    mount, mount_command, random_export_path, unmount, MountOptions, MountServer,
+    mount, mount_command, random_export_path, unmount, MountHandle, MountOptions, MountServer,
 };
-use bib_engine::{default_registry, EngineError, RecoveryContext, ScanSession, ScanStatus, Source};
+use bib_engine::{
+    default_registry, EngineError, RecoveryContext, ScanSession, ScanStatus, Source, WebDavOptions,
+    WebDavServer,
+};
 use clap::Args;
 use serde::Serialize;
 
@@ -20,13 +24,18 @@ use crate::{open_context, print_json, run_scan, CliResult, TargetArgs};
 pub struct MountArgs {
     /// Session file, or a disk image / device to scan first
     input: PathBuf,
-    /// Folder to mount on (created when missing)
-    mountpoint: PathBuf,
+    /// Folder to mount on (created when missing on macOS/Linux) or drive letter on Windows
+    /// (e.g. `Z:` or `*`). Optional when `--webdav` is passed on macOS/Linux.
+    mountpoint: Option<PathBuf>,
     #[command(flatten)]
     target: TargetArgs,
     #[command(flatten)]
     unlock: UnlockArgs,
-    /// Only start the server and print the mount command (run it yourself)
+    /// Serve via loopback read-only WebDAV HTTP on any OS (default on Windows; NFSv3 is
+    /// default on macOS/Linux)
+    #[arg(long)]
+    webdav: bool,
+    /// Only start the server and print the mount command / URL (mount it yourself)
     #[arg(long)]
     no_mount: bool,
     /// Let every local user read the mounted files (default: only the owner of the
@@ -52,6 +61,10 @@ struct MountInfo {
     export: String,
     mountpoint: String,
     mounted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     mount_command: Option<Vec<String>>,
     mount_error: Option<String>,
 }
@@ -111,59 +124,122 @@ fn folder_owner(_p: &std::path::Path) -> Option<(u32, u32)> {
 }
 
 pub fn mount_cmd(a: MountArgs) -> CliResult {
-    // Cheap checks first, so a scan is not run for a mount that cannot happen.
-    let existed = match std::fs::symlink_metadata(&a.mountpoint) {
-        Ok(m) if m.is_dir() => true,
-        Ok(_) => {
-            return Err(EngineError::InvalidArgument(format!(
-                "{} exists and is not a folder",
-                a.mountpoint.display()
-            )))
+    let use_webdav = a.webdav || cfg!(windows);
+    let mp_arg = match (&a.mountpoint, use_webdav) {
+        (Some(p), _) => Some(p.clone()),
+        (None, true) if cfg!(windows) => Some(PathBuf::from("*")),
+        (None, true) => None,
+        (None, false) => {
+            return Err(EngineError::InvalidArgument(
+                "missing <MOUNTPOINT> (pass a folder to mount on, or use --webdav)".into(),
+            ))
         }
-        Err(_) => false,
     };
-    if existed && std::fs::read_dir(&a.mountpoint)?.next().is_some() {
-        return Err(EngineError::InvalidArgument(format!(
-            "{} is not empty: mount on an empty folder",
-            a.mountpoint.display()
-        )));
+
+    // On Unix NFS mounts, validate and prepare the empty mount folder first.
+    let mut existed = false;
+    let needs_local_dir = !use_webdav && !cfg!(windows);
+    if needs_local_dir {
+        if let Some(mp) = &mp_arg {
+            existed = match std::fs::symlink_metadata(mp) {
+                Ok(m) if m.is_dir() => true,
+                Ok(_) => {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "{} exists and is not a folder",
+                        mp.display()
+                    )))
+                }
+                Err(_) => false,
+            };
+            if existed && std::fs::read_dir(mp)?.next().is_some() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "{} is not empty: mount on an empty folder",
+                    mp.display()
+                )));
+            }
+        }
     }
+
     let ctx = open(&a)?;
-    // Before anything is created: making the mount folder on the source drive would
-    // write to the drive being recovered.
-    bib_engine::check_destination(ctx.source(), &a.mountpoint, a.allow_same_device)?;
-    if !existed {
-        std::fs::create_dir_all(&a.mountpoint)?;
-    }
-    let mountpoint = std::fs::canonicalize(&a.mountpoint)?;
-    if std::fs::read_dir(&mountpoint)?.next().is_some() {
-        return Err(EngineError::InvalidArgument(format!(
-            "{} is not empty: mount on an empty folder",
-            mountpoint.display()
-        )));
-    }
-    let owner = if a.allow_other {
+
+    let mountpoint = if needs_local_dir {
+        let mp = mp_arg
+            .as_ref()
+            .ok_or_else(|| EngineError::InvalidArgument("missing <MOUNTPOINT>".into()))?;
+        // Before anything is created: making the mount folder on the source drive would
+        // write to the drive being recovered.
+        bib_engine::check_destination(ctx.source(), mp, a.allow_same_device)?;
+        if !existed {
+            std::fs::create_dir_all(mp)?;
+        }
+        let canon = std::fs::canonicalize(mp)?;
+        if std::fs::read_dir(&canon)?.next().is_some() {
+            return Err(EngineError::InvalidArgument(format!(
+                "{} is not empty: mount on an empty folder",
+                canon.display()
+            )));
+        }
+        Some(canon)
+    } else {
+        mp_arg
+    };
+
+    let handle = if a.webdav {
+        let wd_opts = WebDavOptions {
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), a.port),
+            mount_path: random_export_path(),
+            ..WebDavOptions::default()
+        };
+        MountHandle::from_webdav(WebDavServer::start_with_options(ctx, wd_opts)?)
+    } else {
+        let owner = if a.allow_other {
+            None
+        } else {
+            mountpoint.as_deref().and_then(folder_owner)
+        };
+        let opts = mount_options(a.port, owner);
+        MountServer::start(ctx, opts)?
+    };
+
+    let url = handle.url();
+    let protocol = if url.is_some() { "webdav" } else { "nfs" };
+    let command = if url.is_some() && !cfg!(windows) {
         None
     } else {
-        folder_owner(&mountpoint)
+        mountpoint
+            .as_deref()
+            .and_then(|mp| mount_command(handle.local_addr(), handle.export_path(), mp).ok())
     };
-    let opts = mount_options(a.port, owner);
-    let handle = MountServer::start(ctx, opts)?;
-    let command = mount_command(handle.local_addr(), handle.export_path(), &mountpoint).ok();
-    let (mounted, mount_error) = if a.no_mount {
+
+    let can_os_mount = !a.no_mount && (cfg!(windows) || url.is_none());
+    let (mounted, mount_error) = if !can_os_mount {
         (false, None)
-    } else {
-        match mount(&handle, &mountpoint) {
+    } else if let Some(mp) = mountpoint.as_deref() {
+        match mount(&handle, mp) {
             Ok(()) => (true, None),
             Err(e) => (false, Some(e.to_string())),
         }
+    } else {
+        (false, None)
     };
+
+    let mp_display = handle
+        .mounted_drive()
+        .or_else(|| {
+            mountpoint
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+
     let info = MountInfo {
         address: handle.local_addr().to_string(),
         port: handle.port(),
         export: handle.export_path().to_string(),
-        mountpoint: mountpoint.to_string_lossy().into_owned(),
+        mountpoint: mp_display.clone(),
         mounted,
+        protocol: Some(protocol),
+        url: url.clone(),
         mount_command: command.clone(),
         mount_error: mount_error.clone(),
     };
@@ -171,26 +247,32 @@ pub fn mount_cmd(a: MountArgs) -> CliResult {
         print_json(&info)?;
     } else {
         println!(
-            "Serving {} read-only on {} (export {}).",
+            "Serving {} read-only via {protocol} on {} (export {}).",
             a.input.display(),
             info.address,
             info.export
         );
+        if let Some(u) = &url {
+            println!("WebDAV URL: {u}");
+        }
         if mounted {
             println!("Mounted on {}.", info.mountpoint);
         } else {
             if let Some(e) = &mount_error {
                 eprintln!("bib: could not mount automatically: {e}");
             }
-            match &command {
-                Some(c) => println!(
+            match (&command, &url) {
+                (Some(c), _) => println!(
                     "Mount it with:\n  {}",
                     c.iter()
                         .map(|s| crate::sessions::shell_quote(s))
                         .collect::<Vec<_>>()
                         .join(" ")
                 ),
-                None => println!(
+                (None, Some(u)) => {
+                    println!("Connect any WebDAV client (Finder -> Connect to Server, davfs2, or `net use * {u}` on Windows).");
+                }
+                (None, None) => println!(
                     "Mount it with an NFSv3 client: 127.0.0.1:{} (TCP port {}, mount port {}, \
                      no locking).",
                     info.export, info.port, info.port
@@ -205,14 +287,18 @@ pub fn mount_cmd(a: MountArgs) -> CliResult {
     let _ = std::io::stdin().lock().read_line(&mut line);
     let mut code = ExitCode::SUCCESS;
     if mounted {
-        if let Err(e) = unmount(&mountpoint) {
-            eprintln!(
-                "bib: could not unmount {}: {e}. Unmount it before reusing the folder \
-                 (umount {}).",
-                mountpoint.display(),
-                crate::sessions::shell_quote(&mountpoint.to_string_lossy())
-            );
-            code = crate::partial_exit();
+        let unmount_target = handle
+            .mounted_drive()
+            .map(PathBuf::from)
+            .or(mountpoint.clone());
+        if let Some(target) = unmount_target {
+            if let Err(e) = unmount(&target) {
+                eprintln!(
+                    "bib: could not unmount {}: {e}. Unmount it before reusing it.",
+                    target.display()
+                );
+                code = crate::partial_exit();
+            }
         }
     }
     let calls = handle

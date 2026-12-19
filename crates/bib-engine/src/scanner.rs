@@ -38,9 +38,9 @@ use bib_fs::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::devices::{open_volume, Source, Target, TargetSpec};
+use crate::devices::{open_volume, open_volume_multi, Source, Target, TargetSpec};
 use crate::error::{EngineError, Result};
-use crate::session::{ScanMeta, ScanSession, SessionEntry};
+use crate::session::{CarvedInsert, ScanMeta, ScanSession, SessionEntry};
 use crate::util::now_ms;
 
 /// How deep a scan goes.
@@ -152,6 +152,11 @@ pub struct ScanConfig {
     pub skip_live_extents: bool,
     /// Optional user-defined carving rules (TOML) applied during carving passes.
     pub custom_rules: Vec<bib_carver::custom_rules::CompiledRule>,
+    /// Derive human-readable filenames and virtual folders (e.g.
+    /// `Photos/2024-07/2024-07-14_152301_iPhone_15_Pro.jpg`) for carved hits from embedded
+    /// EXIF/ID3/PDF/OOXML/MP4 metadata via [`bib_carver::auto_name::suggest_name`].
+    /// Off by default so existing workflows keep `carved_NNNNNN.ext` names.
+    pub auto_name_carved: bool,
 }
 
 impl Default for ScanConfig {
@@ -165,6 +170,7 @@ impl Default for ScanConfig {
             carve_text: false,
             skip_live_extents: false,
             custom_rules: Vec::new(),
+            auto_name_carved: false,
         }
     }
 }
@@ -546,6 +552,12 @@ struct RunState<'a> {
     last_fs_flush: Instant,
     /// `pending_fs` holds orphans found by a block sweep.
     pending_orphans: bool,
+    /// Target device read for metadata-driven auto-naming of carved hits.
+    carve_dev: Arc<dyn BlockDevice>,
+    /// Whether to run [`bib_carver::auto_name::suggest_name`] on carved hits.
+    auto_name_carved: bool,
+    /// Collision counter per lowercase `(virtual_folder, filename)` key for auto-named hits.
+    used_auto_paths: HashMap<String, u32>,
 }
 
 impl RunState<'_> {
@@ -650,15 +662,50 @@ impl RunState<'_> {
             return Ok(());
         }
         self.merge_pending(self.index.is_empty());
-        let batch: Vec<(CarvedFile, u64)> = self
-            .hits
-            .drain(..)
-            .map(|h| {
-                let o = self.index.overlap_bytes(h.offset, h.size);
-                (h, o)
-            })
-            .collect();
-        let stored = self.session.insert_carved(&batch)?;
+        let mut batch: Vec<CarvedInsert> = Vec::with_capacity(self.hits.len());
+        for mut h in self.hits.drain(..) {
+            let overlap = self.index.overlap_bytes(h.offset, h.size);
+            let mut virtual_folder = None;
+            let mut fs_meta = serde_json::Value::Null;
+            if self.auto_name_carved {
+                let dev_ref: &dyn bib_io::BlockDevice = self.carve_dev.as_ref();
+                if let Some(sugg) =
+                    bib_carver::auto_name::suggest_name(&dev_ref, h.offset, h.size, h.extension)
+                {
+                    let folder_key = sugg.folder.as_deref().unwrap_or("");
+                    let key = format!(
+                        "{}/{}",
+                        folder_key.to_ascii_lowercase(),
+                        sugg.filename.to_ascii_lowercase()
+                    );
+                    let count = self.used_auto_paths.entry(key).or_insert(0);
+                    *count = count.saturating_add(1);
+                    let final_name = if *count == 1 {
+                        sugg.filename
+                    } else {
+                        disambiguate_filename(&sugg.filename, *count)
+                    };
+                    h.suggested_name = final_name;
+                    virtual_folder = sugg.folder;
+                    fs_meta = serde_json::json!({
+                        "auto_name": {
+                            "source": sugg.source_tag,
+                            "date": sugg.date,
+                            "title": sugg.title,
+                            "camera_or_artist": sugg.camera_or_artist,
+                            "raw_offset": h.offset,
+                        }
+                    });
+                }
+            }
+            batch.push(CarvedInsert {
+                hit: h,
+                overlap,
+                virtual_folder,
+                fs_meta,
+            });
+        }
+        let stored = self.session.insert_carved_with_meta(&batch)?;
         self.last_hit_flush = Instant::now();
         self.carved += stored.iter().filter(|e| e.carved.is_some()).count() as u64;
         if !stored.is_empty() {
@@ -886,7 +933,16 @@ impl Scanner {
         // if a fatal device disconnect occurs during probing.
         let mut early_warnings: Vec<String> = Vec::new();
         let probe_dev = ProbeCacheDevice::new(target.device.as_ref());
-        let best = self.registry.best_match(&probe_dev);
+        let mut best = self.registry.best_match(&probe_dev);
+        if best.is_none() && target.is_multi_device() && probe_dev.fatal_error().is_none() {
+            for extra in &target.extra_devices {
+                let extra_probe = ProbeCacheDevice::new(extra.as_ref());
+                if let Some(m) = self.registry.best_match(&extra_probe) {
+                    best = Some(m);
+                    break;
+                }
+            }
+        }
         if let Some(err_msg) = probe_dev.fatal_error() {
             let now = now_ms();
             let mut meta = existing.unwrap_or(ScanMeta {
@@ -933,11 +989,18 @@ impl Scanner {
         }
         let mut fs: Option<Box<dyn MountedFs>> = None;
         match &best {
-            Some(m) => match open_volume(m, Arc::clone(&target.device)) {
-                Ok(f) => fs = Some(f),
-                Err(e) => early_warnings
-                    .push(format!("{} volume could not be opened: {e}", m.result.kind)),
-            },
+            Some(m) => {
+                let opened = if target.is_multi_device() {
+                    open_volume_multi(m, target.all_devices())
+                } else {
+                    open_volume(m, Arc::clone(&target.device))
+                };
+                match opened {
+                    Ok(f) => fs = Some(f),
+                    Err(e) => early_warnings
+                        .push(format!("{} volume could not be opened: {e}", m.result.kind)),
+                }
+            }
             None if want_metadata => early_warnings.push(format!(
                 "no supported filesystem found on {}",
                 describe_target(&target.spec)
@@ -1059,6 +1122,9 @@ impl Scanner {
             last_hit_flush: Instant::now(),
             last_fs_flush: Instant::now(),
             pending_orphans: false,
+            carve_dev: Arc::clone(&target.device),
+            auto_name_carved: config.auto_name_carved,
+            used_auto_paths: HashMap::new(),
         };
         for w in early_warnings {
             state.warn(w)?;
@@ -1374,6 +1440,15 @@ impl Scanner {
     }
 }
 
+/// Inserts `_{n}` before the last extension of `filename` to disambiguate colliding
+/// auto-generated names within the same virtual folder.
+fn disambiguate_filename(filename: &str, n: u32) -> String {
+    match filename.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => format!("{stem}_{n}.{ext}"),
+        _ => format!("{filename}_{n}"),
+    }
+}
+
 /// `partition 2` or `the whole device`.
 pub fn describe_target(t: &TargetSpec) -> String {
     match t.partition {
@@ -1439,6 +1514,9 @@ mod tests {
             last_hit_flush: Instant::now(),
             last_fs_flush: Instant::now(),
             pending_orphans: false,
+            carve_dev: Arc::new(bib_io::MemoryBlockDevice::new(vec![0u8; 4096])),
+            auto_name_carved: false,
+            used_auto_paths: HashMap::new(),
         };
         let mut out = Outcome::default();
         state.handle(Msg::Hit(hit(1, 8192)), &mut out).unwrap();
@@ -1457,5 +1535,215 @@ mod tests {
         assert!(state.hits.is_empty());
         let stored = state.session.carved_ranges().unwrap();
         assert_eq!(stored.len(), 1);
+    }
+
+    #[test]
+    fn scanner_scans_multi_device_btrfs_raid0_pool() {
+        let reg = crate::default_registry();
+        let (devs, expected_payload) = crate::devices::tests::synthetic_btrfs_raid0_2disk();
+        let source = Source::open_multi_pool(devs, "btrfs-raid0-scan".into(), &reg).unwrap();
+        let mut session = ScanSession::in_memory().unwrap();
+        let scanner = Scanner::new(reg.clone());
+        let summary = scanner
+            .run(
+                &source,
+                &ScanConfig {
+                    mode: ScanMode::FastOnly,
+                    ..ScanConfig::default()
+                },
+                &mut session,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(summary.status, ScanStatus::Completed, "{:?}", summary.error);
+        assert_eq!(
+            summary.filesystem.as_ref().map(|f| f.kind),
+            Some(bib_fs::FilesystemKind::Btrfs)
+        );
+        let page = session
+            .query_entries(&crate::session::SessionFilter {
+                kind: Some(bib_fs::EntryKind::File),
+                ..crate::session::SessionFilter::default()
+            })
+            .unwrap();
+        let striped = page
+            .entries
+            .iter()
+            .find(|e| e.name == "striped.bin")
+            .unwrap();
+        assert_eq!(striped.size, expected_payload.len() as u64);
+
+        // Also confirm `open_multi` through the target's member devices reads all 128 KiB
+        // across both RAID0 stripes intact.
+        let target = source.target(None).unwrap();
+        assert!(target.is_multi_device());
+        let (_m, mounted) = reg.open_multi_best(target.all_devices()).unwrap();
+        let loc = session.content_location(striped.id).unwrap();
+        let fs_entry = match loc {
+            crate::session::ContentLocation::Fs(e) => e,
+            crate::session::ContentLocation::Carved { .. } => unreachable!(),
+        };
+        let mut got = vec![0u8; expected_payload.len()];
+        let n = mounted.read_entry_at(&fs_entry, 0, &mut got).unwrap();
+        assert_eq!(n, expected_payload.len());
+        assert_eq!(got, expected_payload);
+    }
+
+    /// Builds a minimal valid JPEG containing an EXIF APP1 block with `Model` and
+    /// `DateTimeOriginal` tags so `bib_carver::Carver` carves it and `auto_name` names it.
+    fn jpeg_with_exif(model: &str, datetime: &str) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        // Little-endian TIFF header ("II", 42, IFD0 offset = 8).
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+
+        // IFD0: 2 entries -> Model (0x0110) and ExifIFD pointer (0x8769).
+        // Header (8) + count (2) + 2*12 (24) + next_ifd (4) = 38.
+        let model_bytes: Vec<u8> = model.bytes().chain(std::iter::once(0)).collect();
+        let model_off = 38u32;
+        let exif_ifd_off = model_off + model_bytes.len() as u32;
+        // ExifIFD: 1 entry (DateTimeOriginal 0x9003) -> count(2) + 12 + next(4) = 18.
+        let dt_bytes: Vec<u8> = datetime.bytes().chain(std::iter::once(0)).collect();
+        let dt_off = exif_ifd_off + 18;
+
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        // Entry 1: Model (0x0110, ASCII = 2)
+        tiff.extend_from_slice(&0x0110u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(model_bytes.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&model_off.to_le_bytes());
+        // Entry 2: ExifIFD (0x8769, LONG = 4)
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&exif_ifd_off.to_le_bytes());
+        // Next IFD = 0
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), model_off as usize);
+        tiff.extend_from_slice(&model_bytes);
+        assert_eq!(tiff.len(), exif_ifd_off as usize);
+
+        // ExifIFD: 1 entry -> DateTimeOriginal (0x9003, ASCII = 2)
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x9003u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(dt_bytes.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&dt_off.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), dt_off as usize);
+        tiff.extend_from_slice(&dt_bytes);
+
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(&tiff);
+        let app1_len = (app1.len() + 2) as u16;
+
+        let mut jpg = vec![0xFF, 0xD8]; // SOI
+        jpg.extend_from_slice(&[0xFF, 0xE1]); // APP1
+        jpg.extend_from_slice(&app1_len.to_be_bytes());
+        jpg.extend_from_slice(&app1);
+        // Minimal SOF0 (1x1 grayscale, 8-bit) so the carver accepts the JPEG.
+        jpg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        // Minimal SOS + entropy payload + EOI
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        jpg.extend_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        jpg
+    }
+
+    #[test]
+    fn auto_name_carved_names_exif_jpeg_and_preserves_raw_offset() {
+        let jpg = jpeg_with_exif("iPhone 15 Pro", "2024:07:14 15:23:01");
+        let offset = 16 * 1024usize;
+        let mut disk = vec![0u8; 128 * 1024];
+        disk[offset..offset + jpg.len()].copy_from_slice(&jpg);
+
+        let source = Source::from_device(
+            "auto-name-test",
+            Arc::new(bib_io::MemoryBlockDevice::new(disk)),
+        )
+        .unwrap();
+
+        // 1. Default (`auto_name_carved: false`) keeps synthetic `carved_...jpg` naming.
+        let mut s_default = ScanSession::in_memory().unwrap();
+        let sum_def = Scanner::with_default_drivers()
+            .run(
+                &source,
+                &ScanConfig {
+                    mode: ScanMode::CarveOnly,
+                    ..ScanConfig::default()
+                },
+                &mut s_default,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(sum_def.status, ScanStatus::Completed);
+        let default_files = s_default
+            .query_entries(&crate::session::SessionFilter {
+                source: Some(bib_fs::EntrySource::RawCarved),
+                kind: Some(bib_fs::EntryKind::File),
+                ..crate::session::SessionFilter::default()
+            })
+            .unwrap()
+            .entries;
+        assert_eq!(default_files.len(), 1);
+        assert!(
+            default_files[0].name.starts_with("carved_"),
+            "default should keep carved_* name, got {}",
+            default_files[0].name
+        );
+
+        // 2. With `auto_name_carved: true`, EXIF metadata derives filename & virtual folder.
+        let mut s_auto = ScanSession::in_memory().unwrap();
+        let sum_auto = Scanner::with_default_drivers()
+            .run(
+                &source,
+                &ScanConfig {
+                    mode: ScanMode::CarveOnly,
+                    auto_name_carved: true,
+                    ..ScanConfig::default()
+                },
+                &mut s_auto,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(sum_auto.status, ScanStatus::Completed);
+        let auto_files = s_auto
+            .query_entries(&crate::session::SessionFilter {
+                source: Some(bib_fs::EntrySource::RawCarved),
+                kind: Some(bib_fs::EntryKind::File),
+                ..crate::session::SessionFilter::default()
+            })
+            .unwrap()
+            .entries;
+        assert_eq!(auto_files.len(), 1);
+        let entry = &auto_files[0];
+        assert_eq!(entry.name, "2024-07-14_152301_iPhone_15_Pro.jpg");
+        assert_eq!(
+            entry.path,
+            "/$Carved/Photos/2024-07/2024-07-14_152301_iPhone_15_Pro.jpg"
+        );
+        assert_eq!(entry.carved.as_ref().map(|c| c.offset), Some(offset as u64));
+
+        // Verify raw offset and provenance are also preserved in `fs_meta`.
+        let details = s_auto.entry_details(entry.id).unwrap().unwrap();
+        assert_eq!(
+            details
+                .fs_meta
+                .get("auto_name")
+                .and_then(|v| v.get("raw_offset"))
+                .and_then(serde_json::Value::as_u64),
+            Some(offset as u64)
+        );
+        assert_eq!(
+            details
+                .fs_meta
+                .get("auto_name")
+                .and_then(|v| v.get("source"))
+                .and_then(serde_json::Value::as_str),
+            Some("exif")
+        );
     }
 }

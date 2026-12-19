@@ -11,6 +11,8 @@ repository.workspace = true
 [dependencies]
 bib-io.workspace = true
 bib-partitions.workspace = true
+bib-crypto.workspace = true
+bib-raid.workspace = true
 bib-fs.workspace = true
 bib-carver.workspace = true
 fs-apfs.workspace = true
@@ -43,8 +45,6 @@ libc = "0.2"
 
 [dev-dependencies]
 apfs-testgen.workspace = true
-bib-crypto.workspace = true
-bib-raid.workspace = true
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 aes = "0.8"
 base64 = "0.22"

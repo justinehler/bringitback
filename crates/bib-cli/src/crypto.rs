@@ -62,6 +62,10 @@ impl Secrets {
         self.passphrase.is_none() && self.recovery.is_none()
     }
 
+    pub fn passphrase_str(&self) -> Option<&str> {
+        self.passphrase.as_deref().map(String::as_str)
+    }
+
     /// Credentials for filesystem-level encryption (APFS FileVault, ...).
     pub fn engine_credentials(&self) -> Option<UnlockCredentials> {
         (!self.is_empty()).then(|| UnlockCredentials {

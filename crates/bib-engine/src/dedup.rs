@@ -49,14 +49,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use bib_carver::phash::{compute_perceptual_hash, group_near_duplicates, PerceptualItem};
 use bib_fs::{EntryKind, EntrySource};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::category::{extension_of, EntryCategory};
 use crate::error::{EngineError, Result};
 use crate::preview::RecoveryContext;
-use crate::session::{ContentLocation, DedupCandidate, HealthState, ScanSession};
-use crate::verify::PROBE_LEN;
+use crate::session::{
+    ContentLocation, DedupCandidate, HealthState, ScanSession, SessionEntry, SessionFilter,
+};
+use crate::verify::{ContentStatus, PROBE_LEN};
 
 /// A content fingerprint: SHA-256 of the size and the first and last 4 KiB.
 pub type Fingerprint = [u8; 32];
@@ -615,6 +619,163 @@ fn full_hash(
 }
 
 use bib_io::bytes::to_hex as hex;
+
+// ------------------------------------------------------------------ perceptual hashing
+
+/// Maximum image file size read into memory for perceptual near-duplicate hashing (32 MiB).
+pub const MAX_PERCEPTUAL_IMAGE_BYTES: u64 = 32 << 20;
+
+/// A cluster of visually near-duplicate images found by [`find_perceptual_duplicates`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerceptualDuplicateGroup {
+    /// Session id of the representative primary image (intact, highest resolution, named,
+    /// largest).
+    pub primary_id: i64,
+    /// Session ids of the other visually near-duplicate copies (thumbnails, re-saved
+    /// copies, etc.).
+    pub duplicate_ids: Vec<i64>,
+    /// Maximum combined Hamming distance (`max(H(dHash), H(pHash))`) from `primary_id` to
+    /// any duplicate in this group.
+    pub max_distance: u32,
+}
+
+/// Returns `true` when `ext` is a raster image format supported by perceptual hashing.
+fn is_perceptual_image_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "webp" | "tif" | "tiff"
+    )
+}
+
+/// Finds visually near-duplicate images (such as a full-resolution photo and its
+/// thumbnails or re-saved copies) in `session`, reading image bytes through `ctx`.
+///
+/// Only non-empty JPEG, PNG, BMP, WebP, and TIFF files up to
+/// [`MAX_PERCEPTUAL_IMAGE_BYTES`] (32 MiB) are decoded and hashed via
+/// [`bib_carver::phash::compute_perceptual_hash`], up to `max_images` images total.
+/// Entries are read in on-disk physical order where known, then clustered with
+/// [`bib_carver::phash::group_near_duplicates`], selecting the highest-resolution intact
+/// named image as `primary_id`.
+pub fn find_perceptual_duplicates(
+    session: &ScanSession,
+    ctx: &RecoveryContext,
+    max_distance: u32,
+    max_images: usize,
+) -> Result<Vec<PerceptualDuplicateGroup>> {
+    if max_images == 0 {
+        return Ok(Vec::new());
+    }
+
+    const PAGE_SIZE: u64 = 500;
+    let mut candidates: Vec<SessionEntry> = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let page = session.query_entries(&SessionFilter {
+            kind: Some(EntryKind::File),
+            category: Some(EntryCategory::Photo),
+            offset,
+            limit: PAGE_SIZE,
+            ..SessionFilter::default()
+        })?;
+        if page.entries.is_empty() {
+            break;
+        }
+        let fetched = page.entries.len() as u64;
+        for entry in page.entries {
+            if entry.size == 0 || entry.size > MAX_PERCEPTUAL_IMAGE_BYTES {
+                continue;
+            }
+            let ext = entry
+                .extension
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .or_else(|| extension_of(&entry.name));
+            if ext.as_deref().is_some_and(is_perceptual_image_ext) {
+                candidates.push(entry);
+                if candidates.len() >= max_images {
+                    break;
+                }
+            }
+        }
+        if candidates.len() >= max_images || fetched < PAGE_SIZE {
+            break;
+        }
+        offset = offset.saturating_add(fetched);
+    }
+
+    if candidates.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    // Read in on-disk physical order to minimize seeks on spinning media.
+    let ids: Vec<i64> = candidates.iter().map(|e| e.id).collect();
+    let phys = session.first_phys_offsets(&ids)?;
+    candidates.sort_by_key(|e| (phys.get(&e.id).copied().unwrap_or(u64::MAX), e.id));
+
+    let mut items: Vec<PerceptualItem> = Vec::with_capacity(candidates.len());
+    for entry in &candidates {
+        let Ok(uid) = u64::try_from(entry.id) else {
+            continue;
+        };
+        let Ok(len) = usize::try_from(entry.size) else {
+            continue;
+        };
+        let Ok(loc) = session.content_location(entry.id) else {
+            continue;
+        };
+        let mut buf = vec![0u8; len];
+        let mut read = |_: i64, off: u64, dst: &mut [u8]| ctx.read_location(&loc, off, dst);
+        if !read_full(&mut read, entry.id, 0, &mut buf)? {
+            continue;
+        }
+        let Some(hash) = compute_perceptual_hash(&buf) else {
+            continue;
+        };
+        let content_status = session.content_status(entry.id).ok().flatten();
+        let health = HealthState::of(&entry.health);
+        let is_intact = match content_status {
+            Some(ContentStatus::Verified) => true,
+            Some(ContentStatus::ZeroedTrim | ContentStatus::HeaderMismatch) => false,
+            Some(ContentStatus::Unchecked) | None => match health {
+                HealthState::Intact => true,
+                HealthState::Unknown => entry.source == EntrySource::Live,
+                HealthState::Partial | HealthState::Overwritten => false,
+            },
+        };
+        let is_named = (!entry.is_carved() && path_is_clean(&entry.path))
+            || (entry.is_carved() && !entry.name.starts_with("carved_"));
+
+        items.push(PerceptualItem {
+            id: uid,
+            hash,
+            size: entry.size,
+            is_named,
+            is_intact,
+        });
+    }
+
+    let groups = group_near_duplicates(&items, max_distance);
+    let out = groups
+        .into_iter()
+        .filter_map(|g| {
+            let primary_id = i64::try_from(g.primary_id).ok()?;
+            let duplicate_ids: Vec<i64> = g
+                .duplicate_ids
+                .into_iter()
+                .filter_map(|id| i64::try_from(id).ok())
+                .collect();
+            if duplicate_ids.is_empty() {
+                return None;
+            }
+            Some(PerceptualDuplicateGroup {
+                primary_id,
+                duplicate_ids,
+                max_distance: g.max_distance,
+            })
+        })
+        .collect();
+    Ok(out)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1207,5 +1368,194 @@ mod content_tests {
         assert_eq!(g[0].duplicate_ids, vec![ids[1]]);
         // 3 same-size files partially hashed, all 3 then fully hashed.
         assert_eq!(last, (6, 6));
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, typ: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(typ);
+        out.extend_from_slice(payload);
+        let crc = png_crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    fn encode_rgb_png(w: u32, h: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        push_png_chunk(&mut out, b"IHDR", &ihdr);
+        let mut raw = Vec::with_capacity(h as usize * (1 + w as usize * 3));
+        for y in 0..h {
+            raw.push(0);
+            for x in 0..w {
+                raw.extend_from_slice(&pixel(x, y));
+            }
+        }
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+        push_png_chunk(&mut out, b"IDAT", &z);
+        push_png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn landscape_pixel(w: u32, h: u32, x: u32, y: u32) -> [u8; 3] {
+        let fx = f64::from(x) / f64::from(w);
+        let fy = f64::from(y) / f64::from(h);
+        let mountain = 0.55 - 0.22 * (fx * 4.5).sin().abs() - 0.08 * (fx * 11.0).cos();
+        let dx = fx - 0.75;
+        let dy = fy - 0.22;
+        if (dx * dx + dy * dy).sqrt() < 0.11 {
+            [255, 240, 170]
+        } else if fy < mountain {
+            [
+                (30.0 + 170.0 * fy) as u8,
+                (80.0 + 130.0 * fy) as u8,
+                (210.0 - 50.0 * fy) as u8,
+            ]
+        } else {
+            let shade = ((fy - mountain) * 280.0).clamp(0.0, 180.0);
+            [
+                (25.0 + shade * 0.4 + 20.0 * (fx * 9.0).sin().abs()) as u8,
+                (55.0 + shade * 0.6) as u8,
+                (30.0 + shade * 0.2) as u8,
+            ]
+        }
+    }
+
+    fn checker_pixel(w: u32, h: u32, x: u32, y: u32) -> [u8; 3] {
+        let fx = f64::from(x) / f64::from(w);
+        let fy = f64::from(y) / f64::from(h);
+        let checker = ((fx * 6.0).floor() as i32 + (fy * 5.0).floor() as i32) % 2 == 0;
+        let diag = ((fx + fy) * 14.0).sin() > 0.0;
+        match (checker, diag) {
+            (true, true) => [235, 35, 45],
+            (true, false) => [20, 20, 30],
+            (false, true) => [245, 245, 250],
+            (false, false) => [30, 160, 220],
+        }
+    }
+
+    #[test]
+    fn find_perceptual_duplicates_groups_highres_png_and_thumbnail() {
+        use std::sync::Arc;
+
+        use bib_carver::{CarvedFile, Confidence, FileCategory, SignatureKind};
+        use bib_io::MemoryBlockDevice;
+
+        use crate::devices::{Source, TargetSpec};
+        use crate::scanner::{ScanMode, ScanStatus};
+        use crate::session::ScanMeta;
+
+        let highres = encode_rgb_png(256, 256, |x, y| landscape_pixel(256, 256, x, y));
+        let thumb = encode_rgb_png(64, 64, |x, y| landscape_pixel(64, 64, x, y));
+        let distinct = encode_rgb_png(128, 128, |x, y| checker_pixel(128, 128, x, y));
+
+        let mut img = vec![0u8; 1 << 20];
+        let off_thumb = 16 * 1024usize;
+        let off_high = 128 * 1024usize;
+        let off_distinct = 512 * 1024usize;
+        img[off_thumb..off_thumb + thumb.len()].copy_from_slice(&thumb);
+        img[off_high..off_high + highres.len()].copy_from_slice(&highres);
+        img[off_distinct..off_distinct + distinct.len()].copy_from_slice(&distinct);
+
+        let dev = Arc::new(MemoryBlockDevice::new(img));
+        let source = Source::from_device("phash-test", dev).unwrap();
+        let mut session = ScanSession::in_memory().unwrap();
+        session
+            .put_scan_meta(&ScanMeta {
+                source_path: source.origin().display(),
+                source_size: source.len(),
+                target: TargetSpec {
+                    partition: None,
+                    offset_bytes: 0,
+                    len_bytes: source.len(),
+                },
+                mode: ScanMode::CarveOnly,
+                history_id: None,
+                status: ScanStatus::Completed,
+                started_at: 1,
+                updated_at: 1,
+                finished_at: Some(1),
+                metadata_mode: None,
+                carve_done: true,
+                carve_checkpoint: source.len(),
+                carve_total: source.len(),
+                error: None,
+            })
+            .unwrap();
+
+        let make_hit = |id, offset, size, name: &str| CarvedFile {
+            id,
+            kind: SignatureKind::Png,
+            category: FileCategory::Photo,
+            extension: "png",
+            mime_type: "image/png",
+            offset,
+            size,
+            confidence: Confidence::High,
+            size_validated: true,
+            suggested_name: name.into(),
+            overlaps_known_extent: false,
+            known_extent_overlap_bytes: 0,
+        };
+        let stored = session
+            .insert_carved(&[
+                (
+                    make_hit(1, off_thumb as u64, thumb.len() as u64, "thumb.png"),
+                    0,
+                ),
+                (
+                    make_hit(2, off_high as u64, highres.len() as u64, "photo_full.png"),
+                    0,
+                ),
+                (
+                    make_hit(
+                        3,
+                        off_distinct as u64,
+                        distinct.len() as u64,
+                        "distinct.png",
+                    ),
+                    0,
+                ),
+            ])
+            .unwrap();
+        let thumb_id = stored.iter().find(|e| e.name == "thumb.png").unwrap().id;
+        let high_id = stored
+            .iter()
+            .find(|e| e.name == "photo_full.png")
+            .unwrap()
+            .id;
+
+        // Mark both landscape copies verified so resolution decides primary_id.
+        session
+            .set_content_statuses(&[
+                (thumb_id, ContentStatus::Verified),
+                (high_id, ContentStatus::Verified),
+            ])
+            .unwrap();
+
+        let ctx = RecoveryContext::with_source(&crate::default_registry(), session, source, None)
+            .unwrap();
+        let groups = find_perceptual_duplicates(ctx.session(), &ctx, 8, 100).unwrap();
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].primary_id, high_id);
+        assert_eq!(groups[0].duplicate_ids, vec![thumb_id]);
+        assert!(groups[0].max_distance <= 8);
     }
 }

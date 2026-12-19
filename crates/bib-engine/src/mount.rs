@@ -1,9 +1,12 @@
-//! Virtual read-only mount: a loopback NFSv3 + MOUNTv3 server over a scan session.
+//! Virtual read-only mount: a loopback NFSv3 + MOUNTv3 server (macOS/Linux) and a
+//! loopback read-only WebDAV server (Windows, and available everywhere via
+//! [`MountServer::start_webdav`]) over a scan session.
 //!
 //! [`MountServer::start`] serves the files and folders of a [`RecoveryContext`] over
-//! ONC RPC on `127.0.0.1` (an ephemeral TCP port by default), so the operating system's
-//! own NFS client can mount the scan as an ordinary read-only folder: no kernel
-//! extension, macFUSE or FUSE-T needed on macOS, no FUSE on Linux.
+//! ONC RPC on `127.0.0.1` on macOS and Linux (an ephemeral TCP port by default), or over
+//! HTTP/1.1 + RFC 4918 WebDAV on Windows (via [`crate::webdav::WebDavServer`]), so the
+//! operating system's own client can mount the scan as an ordinary read-only folder or
+//! drive letter with no kernel driver, macFUSE, FUSE-T, or Dokan/WinFsp needed.
 //!
 //! * **Loopback only.** The listener refuses to bind anything but a loopback address
 //!   and drops connections from any other peer. With an [owner](MountOptions::owner)
@@ -32,25 +35,37 @@
 //!   only top-level entry is the volume root folder `/` is served flattened: its
 //!   children appear directly at the mount root.
 //! * Symbolic links and special files are not exposed (as in exports).
-//! * Served on macOS and Linux only (their NFS clients mount it).
+//! * Served via loopback NFSv3 on macOS and Linux, and via loopback read-only WebDAV on
+//!   Windows (`net use` + Windows WebClient).
 //!
 //! [`MountHandle::shutdown`] (or dropping the handle) stops the server; unmount first
 //! with [`unmount`] so the client does not wait for a server that is gone.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::time::Instant;
 
 use bib_fs::EntryKind;
 
 use crate::error::{EngineError, Result};
-use crate::preview::{ContentReader, RecoveryContext};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::preview::ContentReader;
+use crate::preview::RecoveryContext;
 use crate::session::{ContentLocation, SessionEntry, SessionFilter};
+use crate::webdav::{WebDavOptions, WebDavServer};
 
 /// ONC RPC program number of NFS.
 pub const NFS_PROGRAM: u32 = 100_003;
@@ -58,12 +73,15 @@ pub const NFS_PROGRAM: u32 = 100_003;
 pub const MOUNT_PROGRAM: u32 = 100_005;
 
 /// Largest RPC record accepted from a client (a WRITE of `wtmax` plus headers).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_RECORD: usize = 2 << 20;
 /// Largest READ served in one call.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const RTMAX: u32 = 1 << 20;
 /// Preferred READ size.
 const RTPREF: u32 = 64 << 10;
 /// Advertised WRITE limits (every write is refused anyway).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const WTMAX: u32 = 64 << 10;
 /// Cached directory listings are dropped past this many entries in total.
 const MAX_CACHED_ENTRIES: usize = 2_000_000;
@@ -72,17 +90,23 @@ const MAX_DIR_ENTRIES: usize = 2_000_000;
 /// How often blocked threads look at the stop flag.
 const POLL: Duration = Duration::from_millis(100);
 /// A record that stops arriving midway is dropped after this long.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// An idle connection (no call at all) is closed after this long; the kernel client
 /// reconnects transparently.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Writing one reply may block at most this long.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Consecutive empty non-final fragments tolerated in one record.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_EMPTY_FRAGMENTS: u32 = 16;
 /// Largest READDIR / READDIRPLUS reply built, whatever the client asks for.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_DIR_REPLY: u32 = 1 << 20;
 /// Bytes of a file handle: entry id + MAC.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const FH_LEN: usize = 16;
 /// Content locations of recently read files kept resolved (per server).
 const LOC_CACHE: usize = 64;
@@ -92,29 +116,49 @@ const MAX_SUFFIX_TRIES: u64 = 4096;
 const NAME_MAX: usize = 255;
 
 // NFSv3 status codes (RFC 1813).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3_OK: u32 = 0;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_NOENT: u32 = 2;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_IO: u32 = 5;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_ACCES: u32 = 13;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_NOTDIR: u32 = 20;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_ISDIR: u32 = 21;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_INVAL: u32 = 22;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_ROFS: u32 = 30;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_NAMETOOLONG: u32 = 63;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_STALE: u32 = 70;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_BADHANDLE: u32 = 10001;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_BAD_COOKIE: u32 = 10003;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_TOOSMALL: u32 = 10005;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NFS3ERR_SERVERFAULT: u32 = 10006;
 
 // MOUNTv3 status codes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MNT3_OK: u32 = 0;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MNT3ERR_NOENT: u32 = 2;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MNT3ERR_ACCES: u32 = 13;
 
 // ACCESS bits.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const ACCESS3_READ: u32 = 0x0001;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const ACCESS3_LOOKUP: u32 = 0x0002;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const ACCESS3_EXECUTE: u32 = 0x0020;
 
 /// Options of [`MountServer::start`].
@@ -168,49 +212,110 @@ pub struct MountStats {
     pub rofs_refusals: std::sync::atomic::AtomicU64,
 }
 
-/// Entry point of the loopback NFS server.
+/// Entry point of the loopback virtual read-only mount server (NFSv3 on macOS/Linux,
+/// WebDAV on Windows, or WebDAV on any platform via [`MountServer::start_webdav`]).
 #[derive(Debug)]
 pub struct MountServer;
+
+#[derive(Debug)]
+enum HandleBackend {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Nfs {
+        stop: Arc<AtomicBool>,
+        stats: Arc<MountStats>,
+        acceptor: Option<JoinHandle<()>>,
+    },
+    WebDav {
+        server: WebDavServer,
+        mounted_drive: Mutex<Option<String>>,
+    },
+}
 
 /// A running server: stop it with [`MountHandle::shutdown`] (or by dropping it).
 #[derive(Debug)]
 pub struct MountHandle {
     addr: SocketAddr,
     export_path: String,
-    stop: Arc<AtomicBool>,
-    stats: Arc<MountStats>,
-    acceptor: Option<JoinHandle<()>>,
+    backend: HandleBackend,
 }
 
 impl MountHandle {
+    /// Wraps a running [`WebDavServer`] as a [`MountHandle`].
+    pub fn from_webdav(server: WebDavServer) -> Self {
+        let addr = server.local_addr();
+        let export_path = server.mount_path().to_string();
+        Self {
+            addr,
+            export_path,
+            backend: HandleBackend::WebDav {
+                server,
+                mounted_drive: Mutex::new(None),
+            },
+        }
+    }
+
     /// The address the server listens on.
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// The TCP port (both `port=` and `mountport=`).
+    /// The TCP port (both `port=` and `mountport=` for NFS, or HTTP port for WebDAV).
     pub fn port(&self) -> u16 {
         self.addr.port()
     }
 
-    /// The export path to mount (`127.0.0.1:<export>`).
+    /// The export path to mount (`127.0.0.1:<export>` for NFS, or `/bib-<token>` for
+    /// WebDAV).
     pub fn export_path(&self) -> &str {
         &self.export_path
     }
 
+    /// The root WebDAV URL (`http://127.0.0.1:<port>/bib-<token>/`) when backed by the
+    /// WebDAV server, or `None` for the NFSv3 server.
+    pub fn url(&self) -> Option<String> {
+        match &self.backend {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            HandleBackend::Nfs { .. } => None,
+            HandleBackend::WebDav { server, .. } => Some(server.url()),
+        }
+    }
+
+    /// The Windows drive letter currently mapped to this handle (e.g. `"Z:"`), if any.
+    pub fn mounted_drive(&self) -> Option<String> {
+        match &self.backend {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            HandleBackend::Nfs { .. } => None,
+            HandleBackend::WebDav { mounted_drive, .. } => lock(mounted_drive).clone(),
+        }
+    }
+
     /// The flag that stops the server when set.
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.stop)
+        match &self.backend {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            HandleBackend::Nfs { stop, .. } => Arc::clone(stop),
+            HandleBackend::WebDav { server, .. } => server.stop_flag(),
+        }
     }
 
     /// Live counters.
     pub fn stats(&self) -> &MountStats {
-        &self.stats
+        match &self.backend {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            HandleBackend::Nfs { stats, .. } => stats,
+            HandleBackend::WebDav { server, .. } => server.stats(),
+        }
     }
 
     /// `true` once the server has stopped.
     pub fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed) || self.acceptor.as_ref().is_none_or(|t| t.is_finished())
+        match &self.backend {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            HandleBackend::Nfs { stop, acceptor, .. } => {
+                stop.load(Ordering::Relaxed) || acceptor.as_ref().is_none_or(|t| t.is_finished())
+            }
+            HandleBackend::WebDav { server, .. } => server.is_stopped(),
+        }
     }
 
     /// The command (program and arguments) that mounts this server at `mountpoint` on
@@ -219,23 +324,119 @@ impl MountHandle {
         mount_command(self.addr, &self.export_path, mountpoint)
     }
 
-    /// Stops accepting connections, closes the open ones and waits for every server
-    /// thread to finish.
+    /// Mounts this server at `mountpoint` on the current platform (folder on macOS/Linux;
+    /// drive letter or auto-assigned `*` via `net use` on Windows).
+    pub fn mount(&self, mountpoint: &Path) -> Result<()> {
+        mount(self, mountpoint)
+    }
+
+    /// On Windows, maps this WebDAV server to a drive letter (`Some("Z:")` or `None` to
+    /// auto-assign via `net use * ... /persistent:no`) and returns the assigned drive
+    /// letter (e.g. `"Z:"`). Automatically unmounted on [`Self::unmount`] or [`Drop`].
+    pub fn mount_drive(&self, drive: Option<&str>) -> Result<String> {
+        #[cfg(windows)]
+        {
+            let target_drive = match drive {
+                Some(d) => normalize_windows_drive(d).ok_or_else(|| {
+                    EngineError::InvalidArgument(format!(
+                        "invalid Windows drive specification: {d}"
+                    ))
+                })?,
+                None => "*".to_string(),
+            };
+            let live_url = self
+                .url()
+                .unwrap_or_else(|| format!("http://{}{}/", self.addr, self.export_path));
+            let net_url = live_url.trim_end_matches('/');
+            let out = run_windows_net(&["use", &target_drive, net_url, "/persistent:no"])?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return Err(EngineError::Io(std::io::Error::other(
+                    format_webclient_error(&live_url, &stderr, &stdout),
+                )));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let assigned =
+                parse_net_use_drive(&stdout, &target_drive).unwrap_or_else(|| target_drive.clone());
+            if let HandleBackend::WebDav { mounted_drive, .. } = &self.backend {
+                *lock(mounted_drive) = Some(assigned.clone());
+            }
+            Ok(assigned)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = drive;
+            Err(EngineError::Unsupported(
+                "drive-letter WebDAV mounting is only supported on Windows".into(),
+            ))
+        }
+    }
+
+    /// Unmounts any Windows drive letter mapped through [`Self::mount_drive`] or
+    /// [`Self::mount`]. No-op if no drive letter is mapped.
+    pub fn unmount(&self) -> Result<()> {
+        let drive = match &self.backend {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            HandleBackend::Nfs { .. } => None,
+            HandleBackend::WebDav { mounted_drive, .. } => lock(mounted_drive).take(),
+        };
+        if let Some(d) = drive {
+            #[cfg(windows)]
+            {
+                let out = run_windows_net(&["use", &d, "/delete", "/y"])?;
+                if !out.status.success() {
+                    return Err(EngineError::Io(std::io::Error::other(format!(
+                        "net use {d} /delete /y failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ))));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = d;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops accepting connections, unmounts any mapped Windows drive, closes open
+    /// connections, and waits for every server thread to finish.
     pub fn shutdown(mut self) {
         self.stop_and_join();
     }
 
     /// Blocks until the server stops (another thread set the stop flag).
     pub fn wait(mut self) {
-        if let Some(t) = self.acceptor.take() {
-            let _ = t.join();
+        match &mut self.backend {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            HandleBackend::Nfs { acceptor, .. } => {
+                if let Some(t) = acceptor.take() {
+                    let _ = t.join();
+                }
+            }
+            HandleBackend::WebDav { server, .. } => {
+                while !server.is_stopped() {
+                    std::thread::sleep(POLL);
+                }
+            }
         }
+        self.stop_and_join();
     }
 
     fn stop_and_join(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.acceptor.take() {
-            let _ = t.join();
+        let _ = self.unmount();
+        match &mut self.backend {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            HandleBackend::Nfs { stop, acceptor, .. } => {
+                stop.store(true, Ordering::Relaxed);
+                if let Some(t) = acceptor.take() {
+                    let _ = t.join();
+                }
+            }
+            HandleBackend::WebDav { server, .. } => {
+                server.stop();
+            }
         }
     }
 }
@@ -247,85 +448,113 @@ impl Drop for MountHandle {
 }
 
 impl MountServer {
-    /// Starts serving `ctx` read-only on a loopback TCP port. See the
-    /// [module documentation](self). Fails on platforms whose NFS client cannot mount
-    /// it (anything but macOS and Linux).
-    pub fn start(ctx: RecoveryContext, opts: MountOptions) -> Result<MountHandle> {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
-            return Err(EngineError::Unsupported(
-                "the read-only mount is available on macOS and Linux only".into(),
-            ));
-        }
-        if !opts.bind.ip().is_loopback() {
-            return Err(EngineError::InvalidArgument(format!(
-                "the mount server only listens on loopback addresses, not {}",
-                opts.bind.ip()
-            )));
-        }
-        let export_path = normalize_export(&opts.export_path);
-        let default_time = ctx
-            .session()
-            .scan_meta()?
-            .map(|m| m.started_at)
-            .unwrap_or(0);
-        let total_entries = ctx.session().get_stats()?.total_entries;
-        let target_bytes = ctx.target().spec.len_bytes;
-        let root_alias = root_alias(&ctx)?;
-        let reader = ctx.content_reader();
-        let listener = TcpListener::bind(opts.bind)?;
-        listener.set_nonblocking(true)?;
-        let addr = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stats = Arc::new(MountStats::default());
-        let fsid = {
-            use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(ctx.source().origin().display().as_bytes());
-            h.update(addr.port().to_be_bytes());
-            let d = h.finalize();
-            let mut b = [0u8; 8];
-            b.copy_from_slice(d.get(..8).unwrap_or(&[0u8; 8]));
-            u64::from_be_bytes(b)
+    /// Starts a loopback read-only WebDAV server for `ctx` on any platform.
+    ///
+    /// If `opts.export_path` is `"/"` or empty, a fresh unguessable `/bib-<token>` prefix
+    /// is generated automatically.
+    pub fn start_webdav(ctx: RecoveryContext, opts: MountOptions) -> Result<WebDavServer> {
+        let norm = normalize_export(&opts.export_path);
+        let mount_path = if norm == "/" {
+            random_export_path()
+        } else {
+            norm
         };
-        let started = crate::util::now_ms();
-        let shared = Arc::new(Shared {
-            backend: Mutex::new(Backend {
-                ctx,
-                cache: HashMap::new(),
-                cached_entries: 0,
-                root_alias,
-            }),
-            reader,
-            locs: Mutex::new(LocCache::default()),
-            secret: crate::util::random_bytes::<32>(),
-            export_path: export_path.clone(),
-            owner: opts.owner,
-            require_reserved_port: opts.require_reserved_port && opts.owner.is_some(),
-            fsid,
-            default_time,
-            total_entries,
-            target_bytes,
-            verifier: u64::try_from(started).unwrap_or(1).max(1).to_be_bytes(),
-            stats: Arc::clone(&stats),
-        });
-        let stop_t = Arc::clone(&stop);
-        let max_conn = opts.max_connections.max(1);
-        let acceptor = std::thread::Builder::new()
-            .name("bib-nfs-accept".into())
-            .spawn(move || accept_loop(listener, shared, stop_t, max_conn))?;
-        Ok(MountHandle {
-            addr,
-            export_path,
-            stop,
-            stats,
-            acceptor: Some(acceptor),
-        })
+        WebDavServer::start_with_options(
+            ctx,
+            WebDavOptions {
+                bind: opts.bind,
+                mount_path,
+                max_connections: opts.max_connections,
+            },
+        )
+    }
+
+    /// Starts serving `ctx` read-only on a loopback TCP port. See the
+    /// [module documentation](self). Uses loopback NFSv3 on macOS and Linux, and loopback
+    /// read-only WebDAV on Windows.
+    pub fn start(ctx: RecoveryContext, opts: MountOptions) -> Result<MountHandle> {
+        #[cfg(windows)]
+        {
+            let server = Self::start_webdav(ctx, opts)?;
+            return Ok(MountHandle::from_webdav(server));
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            if !opts.bind.ip().is_loopback() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "the mount server only listens on loopback addresses, not {}",
+                    opts.bind.ip()
+                )));
+            }
+            let export_path = normalize_export(&opts.export_path);
+            let default_time = ctx
+                .session()
+                .scan_meta()?
+                .map(|m| m.started_at)
+                .unwrap_or(0);
+            let total_entries = ctx.session().get_stats()?.total_entries;
+            let target_bytes = ctx.target().spec.len_bytes;
+            let reader = ctx.content_reader();
+            let backend = Backend::new(ctx)?;
+            let listener = TcpListener::bind(opts.bind)?;
+            listener.set_nonblocking(true)?;
+            let addr = listener.local_addr()?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stats = Arc::new(MountStats::default());
+            let fsid = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(backend.ctx.source().origin().display().as_bytes());
+                h.update(addr.port().to_be_bytes());
+                let d = h.finalize();
+                let mut b = [0u8; 8];
+                b.copy_from_slice(d.get(..8).unwrap_or(&[0u8; 8]));
+                u64::from_be_bytes(b)
+            };
+            let started = crate::util::now_ms();
+            let shared = Arc::new(Shared {
+                backend: Mutex::new(backend),
+                reader,
+                locs: Mutex::new(LocCache::default()),
+                secret: crate::util::random_bytes::<32>(),
+                export_path: export_path.clone(),
+                owner: opts.owner,
+                require_reserved_port: opts.require_reserved_port && opts.owner.is_some(),
+                fsid,
+                default_time,
+                total_entries,
+                target_bytes,
+                verifier: u64::try_from(started).unwrap_or(1).max(1).to_be_bytes(),
+                stats: Arc::clone(&stats),
+            });
+            let stop_t = Arc::clone(&stop);
+            let max_conn = opts.max_connections.max(1);
+            let acceptor = std::thread::Builder::new()
+                .name("bib-nfs-accept".into())
+                .spawn(move || accept_loop(listener, shared, stop_t, max_conn))?;
+            Ok(MountHandle {
+                addr,
+                export_path,
+                backend: HandleBackend::Nfs {
+                    stop,
+                    stats,
+                    acceptor: Some(acceptor),
+                },
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (ctx, opts);
+            Err(EngineError::Unsupported(
+                "the read-only mount is available on macOS, Linux, and Windows only".into(),
+            ))
+        }
     }
 }
 
 /// The session id of the volume root folder when it is the scan's only top-level
 /// entry (named `/` or empty): its children are then served at the mount root.
-fn root_alias(ctx: &RecoveryContext) -> Result<Option<u64>> {
+pub(crate) fn root_alias(ctx: &RecoveryContext) -> Result<Option<u64>> {
     let page = ctx.session().query_entries(&SessionFilter {
         roots_only: true,
         limit: 2,
@@ -353,7 +582,7 @@ pub fn random_export_path() -> String {
     )
 }
 
-fn normalize_export(p: &str) -> String {
+pub(crate) fn normalize_export(p: &str) -> String {
     let t = p.trim().trim_end_matches('/');
     if t.is_empty() {
         "/".into()
@@ -364,8 +593,99 @@ fn normalize_export(p: &str) -> String {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Normalizes a Windows drive letter (`"Z:"`, `"z:\\"`, `"Z"`) or wildcard (`"*"`).
+fn normalize_windows_drive(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    if trimmed == "*" {
+        return Some("*".into());
+    }
+    let bytes = trimmed.as_bytes();
+    let letter = match bytes {
+        [c] if c.is_ascii_alphabetic() => *c,
+        [c, b':'] if c.is_ascii_alphabetic() => *c,
+        _ => return None,
+    };
+    Some(format!("{}:", char::from(letter.to_ascii_uppercase())))
+}
+
+/// Builds the Windows `net use` command for a loopback WebDAV server.
+fn windows_mount_command(addr: SocketAddr, export: &str, mountpoint: &Path) -> Vec<String> {
+    let mp = mountpoint.to_string_lossy();
+    let drive = normalize_windows_drive(&mp).unwrap_or_else(|| "*".into());
+    let url = format!("http://{}{}", addr, normalize_export(export));
+    vec![
+        "net".into(),
+        "use".into(),
+        drive,
+        url,
+        "/persistent:no".into(),
+    ]
+}
+
+#[cfg(any(windows, test))]
+/// Parses the assigned Windows drive letter (e.g. `"Z:"`) from `net use * ...` output.
+fn parse_net_use_drive(stdout: &str, requested: &str) -> Option<String> {
+    if requested != "*" {
+        if let Some(d) = normalize_windows_drive(requested) {
+            return Some(d);
+        }
+    }
+    for tok in stdout.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':');
+        let bytes = cleaned.as_bytes();
+        if let [c, b':'] = bytes {
+            if c.is_ascii_alphabetic() {
+                return Some(format!("{}:", char::from(c.to_ascii_uppercase())));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+/// Formats a helpful error when Windows `net use` fails (commonly because the built-in
+/// `WebClient` service is stopped — `System error 67`), always including the live local
+/// WebDAV URL so the user can open it directly or retry after starting `WebClient`.
+fn format_webclient_error(url: &str, stderr: &str, stdout: &str) -> String {
+    let details = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let err67_hint = if details.contains("67") {
+        " (System error 67 usually means the Windows WebClient service is stopped)"
+    } else {
+        ""
+    };
+    if details.is_empty() {
+        format!(
+            "could not map a Windows drive letter via `net use`{err67_hint}. \
+             Ensure the Windows WebClient service is running (`net start WebClient` as \
+             Administrator), or open the live local WebDAV server directly at {url}"
+        )
+    } else {
+        format!(
+            "could not map a Windows drive letter via `net use`{err67_hint}: {details}. \
+             Ensure the Windows WebClient service is running (`net start WebClient` as \
+             Administrator), or open the live local WebDAV server directly at {url}"
+        )
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_net(args: &[&str]) -> Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("net")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    Ok(out)
 }
 
 /// The mount command for the current platform (program first).
@@ -397,47 +717,85 @@ pub fn mount_command(addr: SocketAddr, export: &str, mountpoint: &Path) -> Resul
             remote,
             mp,
         ])
+    } else if cfg!(target_os = "windows") {
+        Ok(windows_mount_command(addr, export, mountpoint))
     } else {
         Err(EngineError::Unsupported(
-            "mounting the NFS loopback server is supported on macOS and Linux".into(),
+            "mounting the loopback server is supported on macOS, Linux, and Windows".into(),
         ))
     }
 }
 
 /// Runs the platform mount command for `handle` at `mountpoint` (which must be an
-/// existing folder). On Linux this normally needs administrator rights.
+/// existing folder on macOS/Linux, or a drive letter like `Z:` / `*` on Windows). On
+/// Linux this normally needs administrator rights.
 pub fn mount(handle: &MountHandle, mountpoint: &Path) -> Result<()> {
-    let meta = std::fs::metadata(mountpoint)?;
-    if !meta.is_dir() {
-        return Err(EngineError::InvalidArgument(format!(
-            "{} is not a folder",
-            mountpoint.display()
-        )));
-    }
-    let cmd = handle.mount_command(mountpoint)?;
-    run(&cmd)
-}
-
-/// Unmounts `mountpoint` (`umount`, then a forced or lazy unmount if it is busy).
-pub fn unmount(mountpoint: &Path) -> Result<()> {
-    let mp = mountpoint.to_string_lossy().into_owned();
-    let first = run(&["umount".to_string(), mp.clone()]);
-    if first.is_ok() {
+    #[cfg(windows)]
+    {
+        let mp = mountpoint.to_string_lossy();
+        let drive = normalize_windows_drive(&mp);
+        handle.mount_drive(drive.as_deref())?;
         return Ok(());
     }
-    let fallback: Vec<String> = if cfg!(target_os = "macos") {
-        vec![
-            "/usr/sbin/diskutil".into(),
-            "unmount".into(),
-            "force".into(),
-            mp,
-        ]
-    } else {
-        vec!["umount".into(), "-f".into(), "-l".into(), mp]
-    };
-    run(&fallback).or(first)
+    #[cfg(not(windows))]
+    {
+        let meta = std::fs::metadata(mountpoint)?;
+        if !meta.is_dir() {
+            return Err(EngineError::InvalidArgument(format!(
+                "{} is not a folder",
+                mountpoint.display()
+            )));
+        }
+        let cmd = handle.mount_command(mountpoint)?;
+        run(&cmd)
+    }
 }
 
+/// Unmounts `mountpoint` (`umount`, then a forced or lazy unmount if it is busy on
+/// macOS/Linux; `net use <drive> /delete /y` on Windows).
+pub fn unmount(mountpoint: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let mp = mountpoint.to_string_lossy();
+        let drive = normalize_windows_drive(&mp)
+            .filter(|d| d != "*")
+            .ok_or_else(|| {
+                EngineError::InvalidArgument(format!(
+                    "{} is not a Windows drive letter (expected e.g. Z:)",
+                    mountpoint.display()
+                ))
+            })?;
+        let out = run_windows_net(&["use", &drive, "/delete", "/y"])?;
+        if out.status.success() {
+            return Ok(());
+        }
+        return Err(EngineError::Io(std::io::Error::other(format!(
+            "net use {drive} /delete /y failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))));
+    }
+    #[cfg(not(windows))]
+    {
+        let mp = mountpoint.to_string_lossy().into_owned();
+        let first = run(&["umount".to_string(), mp.clone()]);
+        if first.is_ok() {
+            return Ok(());
+        }
+        let fallback: Vec<String> = if cfg!(target_os = "macos") {
+            vec![
+                "/usr/sbin/diskutil".into(),
+                "unmount".into(),
+                "force".into(),
+                mp,
+            ]
+        } else {
+            vec!["umount".into(), "-f".into(), "-l".into(), mp]
+        };
+        run(&fallback).or(first)
+    }
+}
+
+#[cfg(not(windows))]
 fn run(cmd: &[String]) -> Result<()> {
     let (prog, args) = cmd
         .split_first()
@@ -460,35 +818,38 @@ fn run(cmd: &[String]) -> Result<()> {
 // ---------------------------------------------------------------------- state
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NodeKind {
+pub(crate) enum NodeKind {
     Dir,
     File,
 }
 
 /// One served file or folder.
 #[derive(Debug, Clone)]
-struct Node {
+pub(crate) struct Node {
     /// Handle id (`0`: the virtual root, otherwise the session entry id).
-    id: u64,
+    pub(crate) id: u64,
     /// Parent handle id.
-    parent: u64,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    pub(crate) parent: u64,
     /// Name as served (sanitized and de-duplicated among siblings).
-    name: String,
-    kind: NodeKind,
-    size: u64,
-    mtime: Option<i64>,
-    atime: Option<i64>,
-    ctime: Option<i64>,
+    pub(crate) name: String,
+    pub(crate) kind: NodeKind,
+    pub(crate) size: u64,
+    pub(crate) mtime: Option<i64>,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    pub(crate) atime: Option<i64>,
+    pub(crate) ctime: Option<i64>,
 }
 
 #[derive(Debug)]
-struct Listing {
-    entries: Vec<Node>,
-    by_name: HashMap<String, usize>,
+pub(crate) struct Listing {
+    pub(crate) entries: Vec<Node>,
+    pub(crate) by_name: HashMap<String, usize>,
 }
 
-struct Backend {
-    ctx: RecoveryContext,
+pub(crate) struct Backend {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    pub(crate) ctx: RecoveryContext,
     cache: HashMap<u64, Arc<Listing>>,
     cached_entries: usize,
     /// The volume root folder served as the mount root (see [`root_alias`]).
@@ -498,12 +859,12 @@ struct Backend {
 /// Resolved content locations of the files read most recently (bounded LRU), so
 /// streaming a large file does not look its location up in SQLite for every READ.
 #[derive(Debug, Default)]
-struct LocCache {
+pub(crate) struct LocCache {
     entries: VecDeque<(u64, Arc<ContentLocation>)>,
 }
 
 impl LocCache {
-    fn get(&mut self, id: u64) -> Option<Arc<ContentLocation>> {
+    pub(crate) fn get(&mut self, id: u64) -> Option<Arc<ContentLocation>> {
         let pos = self.entries.iter().position(|(i, _)| *i == id)?;
         let hit = self.entries.remove(pos)?;
         let loc = Arc::clone(&hit.1);
@@ -511,13 +872,14 @@ impl LocCache {
         Some(loc)
     }
 
-    fn put(&mut self, id: u64, loc: Arc<ContentLocation>) {
+    pub(crate) fn put(&mut self, id: u64, loc: Arc<ContentLocation>) {
         self.entries.retain(|(i, _)| *i != id);
         self.entries.push_front((id, loc));
         self.entries.truncate(LOC_CACHE);
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct Shared {
     backend: Mutex<Backend>,
     /// Reads content without the backend lock.
@@ -536,6 +898,7 @@ struct Shared {
     stats: Arc<MountStats>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Shared {
     fn mac(&self, id: u64) -> [u8; 8] {
         use sha2::{Digest, Sha256};
@@ -685,7 +1048,17 @@ fn node_of(e: &SessionEntry, parent: u64, name: String) -> Option<Node> {
 }
 
 impl Backend {
-    fn root(&self) -> Node {
+    pub(crate) fn new(ctx: RecoveryContext) -> Result<Self> {
+        let root_alias = root_alias(&ctx)?;
+        Ok(Self {
+            ctx,
+            cache: HashMap::new(),
+            cached_entries: 0,
+            root_alias,
+        })
+    }
+
+    pub(crate) fn root(&self) -> Node {
         Node {
             id: 0,
             parent: 0,
@@ -699,6 +1072,7 @@ impl Backend {
     }
 
     /// The served id of session folder `id` (the aliased volume root is the root).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn served(&self, id: u64) -> u64 {
         if Some(id) == self.root_alias {
             0
@@ -708,6 +1082,7 @@ impl Backend {
     }
 
     /// The node behind a handle id (`Ok(None)`: stale or not served).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn node(&self, id: u64) -> Result<Option<Node>> {
         if id == 0 || Some(id) == self.root_alias {
             return Ok(Some(self.root()));
@@ -726,13 +1101,13 @@ impl Backend {
     }
 
     /// The resolved content location of file `id`.
-    fn location(&self, id: u64) -> Result<ContentLocation> {
+    pub(crate) fn location(&self, id: u64) -> Result<ContentLocation> {
         let eid = i64::try_from(id).map_err(|_| EngineError::NotFound(format!("entry {id}")))?;
         self.ctx.session().content_location(eid)
     }
 
     /// The (cached) listing of folder `id`.
-    fn listing(&mut self, id: u64) -> Result<Arc<Listing>> {
+    pub(crate) fn listing(&mut self, id: u64) -> Result<Arc<Listing>> {
         if let Some(l) = self.cache.get(&id) {
             return Ok(Arc::clone(l));
         }
@@ -798,12 +1173,14 @@ impl Backend {
 
 // ---------------------------------------------------------------------- XDR
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug)]
 struct XdrReader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl<'a> XdrReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
@@ -842,11 +1219,13 @@ impl<'a> XdrReader<'a> {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Default)]
 struct XdrWriter {
     buf: Vec<u8>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl XdrWriter {
     fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_be_bytes());
@@ -873,6 +1252,7 @@ impl XdrWriter {
 }
 
 /// XDR-encoded size of an opaque of `n` bytes (length word + padded data).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn opaque_len(n: usize) -> usize {
     4 + n.div_ceil(4) * 4
 }
@@ -880,12 +1260,14 @@ fn opaque_len(n: usize) -> usize {
 // ---------------------------------------------------------------------- RPC
 
 /// Caller identity from the credential.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Clone, Copy, Default)]
 struct Caller {
     uid: Option<u32>,
     gid: Option<u32>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: Arc<AtomicBool>, max: usize) {
     let active = Arc::new(AtomicUsize::new(0));
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -934,6 +1316,7 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: Arc<AtomicBool>
 }
 
 /// With an owner restriction (Unix), only reserved source ports may connect.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn port_allowed(shared: &Shared, peer: SocketAddr) -> bool {
     !(cfg!(unix) && shared.require_reserved_port && peer.port() >= 1024)
 }
@@ -941,6 +1324,7 @@ fn port_allowed(shared: &Shared, peer: SocketAddr) -> bool {
 /// Reads exactly `buf.len()` bytes; `Ok(false)` at end of stream, stop or timeout.
 /// `idle` is the time allowed before the first byte arrives, after which
 /// [`STALL_TIMEOUT`] applies between bytes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_full(
     s: &mut TcpStream,
     buf: &mut [u8],
@@ -980,6 +1364,7 @@ fn read_full(
 }
 
 /// One RPC record (all fragments); `Ok(None)` at end of stream, stop or timeout.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_record(s: &mut TcpStream, stop: &AtomicBool) -> std::io::Result<Option<Vec<u8>>> {
     let mut rec = Vec::new();
     let mut empty = 0u32;
@@ -1019,6 +1404,7 @@ fn read_record(s: &mut TcpStream, stop: &AtomicBool) -> std::io::Result<Option<V
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn serve_connection(mut s: TcpStream, shared: &Shared, stop: &AtomicBool) {
     let _ = s.set_read_timeout(Some(POLL));
     let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
@@ -1044,6 +1430,7 @@ fn serve_connection(mut s: TcpStream, shared: &Shared, stop: &AtomicBool) {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn reply_header(xid: u32, accept_stat: u32) -> XdrWriter {
     let mut w = XdrWriter::default();
     w.u32(xid);
@@ -1056,6 +1443,7 @@ fn reply_header(xid: u32, accept_stat: u32) -> XdrWriter {
 }
 
 /// Handles one RPC call record; `None` drops the connection (not an RPC call).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn handle_call(shared: &Shared, rec: &[u8]) -> Option<Vec<u8>> {
     let mut r = XdrReader::new(rec);
     let xid = r.u32()?;
@@ -1123,6 +1511,7 @@ fn handle_call(shared: &Shared, rec: &[u8]) -> Option<Vec<u8>> {
 
 // ---------------------------------------------------------------------- MOUNT
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn mount_proc(shared: &Shared, proc_: u32, args: &[u8], _caller: Caller) -> Option<XdrWriter> {
     let mut w = XdrWriter::default();
     let mut r = XdrReader::new(args);
@@ -1171,6 +1560,8 @@ fn ms_to_nfstime(ms: i64) -> (u32, u32) {
     (secs, nsec)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Shared {
     fn put_fattr(&self, w: &mut XdrWriter, n: &Node, caller: Caller) {
         let (uid, gid, dir_mode, file_mode) = match self.owner {
@@ -1236,16 +1627,19 @@ impl Shared {
 }
 
 /// A file handle (see [`Shared::decode_handle`]).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_fh(shared: &Shared, r: &mut XdrReader<'_>) -> Option<std::result::Result<u64, u32>> {
     let fh = r.opaque(64)?;
     Some(shared.decode_handle(fh))
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn empty_wcc(w: &mut XdrWriter) {
     w.bool(false);
     w.bool(false);
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn nfs_proc(shared: &Shared, proc_: u32, args: &[u8], caller: Caller) -> Option<XdrWriter> {
     let mut w = XdrWriter::default();
     let mut r = XdrReader::new(args);
@@ -1632,6 +2026,102 @@ mod tests {
         assert_eq!(normalize_export("bib/"), "/bib");
         assert_eq!(ms_to_nfstime(1500), (1, 500_000_000));
         assert_eq!(ms_to_nfstime(-5), (0, 0));
+    }
+
+    #[test]
+    fn windows_webdav_helpers_and_start_webdav_work_cross_platform() {
+        assert_eq!(normalize_windows_drive("z:"), Some("Z:".into()));
+        assert_eq!(normalize_windows_drive("z:\\"), Some("Z:".into()));
+        assert_eq!(normalize_windows_drive("Y"), Some("Y:".into()));
+        assert_eq!(normalize_windows_drive("*"), Some("*".into()));
+        assert_eq!(normalize_windows_drive("C:\\Users\\foo"), None);
+
+        assert_eq!(
+            parse_net_use_drive(
+                "Drive Z: is now connected to http://127.0.0.1:5000/bib-1.",
+                "*"
+            ),
+            Some("Z:".into())
+        );
+        assert_eq!(
+            parse_net_use_drive(
+                "Laufwerk X: ist jetzt mit http://127.0.0.1:5000/bib-1 verbunden.",
+                "*"
+            ),
+            Some("X:".into())
+        );
+        assert_eq!(parse_net_use_drive("", "W:"), Some("W:".into()));
+
+        let addr: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert_eq!(
+            windows_mount_command(addr, "/bib-abc", Path::new("Z:")),
+            vec![
+                "net",
+                "use",
+                "Z:",
+                "http://127.0.0.1:54321/bib-abc",
+                "/persistent:no"
+            ]
+        );
+        assert_eq!(
+            windows_mount_command(addr, "/bib-abc", Path::new("C:\\mnt")),
+            vec![
+                "net",
+                "use",
+                "*",
+                "http://127.0.0.1:54321/bib-abc",
+                "/persistent:no"
+            ]
+        );
+
+        let err = format_webclient_error(
+            "http://127.0.0.1:54321/bib-abc/",
+            "System error 67 has occurred.",
+            "",
+        );
+        assert!(err.contains("WebClient"));
+        assert!(err.contains("http://127.0.0.1:54321/bib-abc/"));
+        assert!(err.contains("67"));
+
+        // Start WebDAV via MountServer::start_webdav on any platform and wrap in MountHandle.
+        let source = crate::devices::Source::from_device(
+            "mem",
+            Arc::new(bib_io::MemoryBlockDevice::new(vec![0u8; 4096])),
+        )
+        .unwrap();
+        let spec = source.target(None).unwrap().spec;
+        let mut session = crate::session::ScanSession::in_memory().unwrap();
+        session
+            .put_scan_meta(&crate::session::ScanMeta {
+                source_path: "mem".into(),
+                source_size: source.len(),
+                target: spec,
+                mode: crate::scanner::ScanMode::CarveOnly,
+                history_id: None,
+                status: crate::scanner::ScanStatus::Completed,
+                started_at: 1_700_000_000_000,
+                updated_at: 0,
+                finished_at: None,
+                metadata_mode: None,
+                carve_done: true,
+                carve_checkpoint: 0,
+                carve_total: 0,
+                error: None,
+            })
+            .unwrap();
+        let ctx = RecoveryContext::with_source(&crate::default_registry(), session, source, None)
+            .unwrap();
+        let srv = MountServer::start_webdav(ctx, MountOptions::default()).unwrap();
+        assert!(srv.mount_path().starts_with("/bib-"));
+        assert_eq!(
+            srv.url(),
+            format!("http://127.0.0.1:{}{}/", srv.port(), srv.mount_path())
+        );
+        let handle = MountHandle::from_webdav(srv);
+        assert!(handle.url().is_some());
+        assert!(handle.export_path().starts_with("/bib-"));
+        assert!(!handle.is_stopped());
+        handle.shutdown();
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

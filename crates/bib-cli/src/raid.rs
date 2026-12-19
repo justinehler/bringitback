@@ -8,8 +8,9 @@ use std::sync::Arc;
 use bib_engine::{default_registry, EngineError, Source, SourceInfo};
 use bib_io::{BlockDevice, ImagingOptions, SliceBlockDevice};
 use bib_raid::{
-    apple, assemble_all, ldm, lvm, md, probe_member, AssembledVolume, ConcatPart, LinearDevice,
-    MemberKind, ParityLayout, Raid10Layout, RaidArrayDevice, RaidGeometry, RaidLevel, RaidMember,
+    apple, assemble_all, find_raid_parameters, ldm, lvm, md, probe_member, spaces, AssembledVolume,
+    ConcatPart, CoreStorageCredential, FinderOptions, LinearDevice, MemberKind, ParityLayout,
+    Raid10Layout, RaidArrayDevice, RaidCandidate, RaidGeometry, RaidLevel, RaidMember,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -22,9 +23,25 @@ pub enum RaidCmd {
     /// Find RAID, LVM, AppleRAID, Core Storage, LDM and Storage Spaces members and show
     /// the arrays and volumes they assemble into
     Probe(ProbeArgs),
+    /// Automatically detect RAID level, parity layout, stripe size, data offset and disk
+    /// order when superblocks are missing or wiped
+    Detect(DetectArgs),
     /// Assemble an array or volume (automatically, or from manual parameters) and
     /// inspect it or copy it to an image
     Assemble(AssembleArgs),
+}
+
+#[derive(Args)]
+pub struct DetectArgs {
+    /// Member drives or disk images to analyze (at least 2)
+    #[arg(required = true)]
+    disks: Vec<PathBuf>,
+    /// Maximum ranked candidate solutions to return
+    #[arg(long, default_value_t = 10)]
+    max_results: usize,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -155,6 +172,19 @@ pub struct AssembleArgs {
     /// Allow writing the image to one of the member drives (unsafe)
     #[arg(long, requires = "output")]
     allow_same_device: bool,
+    /// Passphrase to unlock an encrypted Apple Core Storage (FileVault 2) logical volume
+    #[arg(long, alias = "password", env = "BIB_PASSWORD", hide_env_values = true)]
+    passphrase: Option<String>,
+    /// Read the FileVault 2 passphrase from the first line of this file
+    #[arg(long, value_name = "FILE")]
+    password_file: Option<PathBuf>,
+    /// Prompt for the FileVault 2 passphrase on the terminal (typing is not echoed)
+    #[arg(long)]
+    ask_password: bool,
+    /// Personal Recovery Key (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`) for encrypted Core Storage
+    /// (FileVault 2) volumes
+    #[arg(long, env = "BIB_RECOVERY_KEY", hide_env_values = true)]
+    recovery_key: Option<String>,
     /// JSON output
     #[arg(long)]
     json: bool,
@@ -163,6 +193,7 @@ pub struct AssembleArgs {
 pub fn raid(cmd: RaidCmd) -> CliResult {
     match cmd {
         RaidCmd::Probe(a) => probe(a),
+        RaidCmd::Detect(a) => detect(a),
         RaidCmd::Assemble(a) => assemble(a),
     }
 }
@@ -272,6 +303,12 @@ fn member_details(kind: MemberKind, dev: &dyn BlockDevice) -> (String, Option<md
         MemberKind::Ldm => (
             ldm::read_privhead(dev)
                 .map(|p| format!("disk group \"{}\" {}", p.group_name, p.group_guid))
+                .unwrap_or_default(),
+            None,
+        ),
+        MemberKind::StorageSpaces => (
+            spaces::read_spacedb_header(dev)
+                .map(|h| format!("pool {}, disk {}", h.pool_guid, h.disk_guid))
                 .unwrap_or_default(),
             None,
         ),
@@ -446,22 +483,20 @@ struct ProbeReport {
     notes: Vec<String>,
 }
 
-fn manual_map_note(members: &[Member]) -> Vec<String> {
+fn manual_map_note(volumes: &[VolumeReport]) -> Vec<String> {
     let mut notes = Vec::new();
-    if members
-        .iter()
-        .any(|m| m.report.kind == MemberKind::CoreStorage)
-    {
+    if volumes.iter().any(|v| {
+        v.kind == MemberKind::CoreStorage
+            && !v.available
+            && v.error
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("encrypt"))
+    }) {
         notes.push(
-            "Core Storage logical volumes need their volume map; not assembled automatically"
+            "Encrypted Core Storage (FileVault 2) volumes can be unlocked with \
+             `bib raid assemble <disks…> --passphrase <pw>` or `--recovery-key <key>`"
                 .into(),
         );
-    }
-    if members
-        .iter()
-        .any(|m| m.report.kind == MemberKind::StorageSpaces)
-    {
-        notes.push("Storage Spaces need their slab layout; not assembled automatically".into());
     }
     notes
 }
@@ -474,7 +509,7 @@ fn probe(a: ProbeArgs) -> CliResult {
         .iter()
         .map(|v| volume_report(v, true))
         .collect();
-    let notes = manual_map_note(&members);
+    let notes = manual_map_note(&volumes);
     let report = ProbeReport {
         members: members.into_iter().map(|m| m.report).collect(),
         volumes,
@@ -524,6 +559,115 @@ fn probe(a: ProbeArgs) -> CliResult {
     }
     for n in &report.notes {
         println!("note: {n}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ------------------------------------------------------------------ detect
+
+fn parity_layout_name(l: ParityLayout) -> &'static str {
+    match l {
+        ParityLayout::LeftAsymmetric => "left-asymmetric",
+        ParityLayout::RightAsymmetric => "right-asymmetric",
+        ParityLayout::LeftSymmetric => "left-symmetric",
+        ParityLayout::RightSymmetric => "right-symmetric",
+        ParityLayout::ParityFirst => "parity-first",
+        ParityLayout::ParityLast => "parity-last",
+    }
+}
+
+fn layout_description(g: &RaidGeometry) -> String {
+    match g.level {
+        RaidLevel::Raid4 | RaidLevel::Raid5 | RaidLevel::Raid6 => {
+            parity_layout_name(g.parity).to_string()
+        }
+        RaidLevel::Raid10 => {
+            if g.raid10.offset {
+                format!("o{}", g.raid10.far)
+            } else if g.raid10.far > 1 {
+                format!("f{}", g.raid10.far)
+            } else {
+                format!("n{}", g.raid10.near)
+            }
+        }
+        _ => "-".into(),
+    }
+}
+
+#[derive(Serialize)]
+struct DetectReport {
+    disks: Vec<String>,
+    candidates: Vec<RaidCandidate>,
+}
+
+fn detect(a: DetectArgs) -> CliResult {
+    if a.disks.len() < 2 {
+        return Err(EngineError::InvalidArgument(
+            "RAID detection requires at least 2 member disks or images".into(),
+        ));
+    }
+    let sources = open_all(&a.disks)?;
+    let disk_names: Vec<String> = sources.iter().map(|(name, _)| name.clone()).collect();
+    let devs: Vec<Arc<dyn BlockDevice>> = sources.iter().map(|(_, s)| s.device()).collect();
+    let opts = FinderOptions {
+        max_results: a.max_results.max(1),
+        ..FinderOptions::default()
+    };
+    let candidates = find_raid_parameters(&devs, &opts);
+    let report = DetectReport {
+        disks: disk_names,
+        candidates,
+    };
+    if a.json {
+        print_json(&report)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if report.candidates.is_empty() {
+        println!(
+            "No likely RAID parameter candidates found across {} disks.",
+            report.disks.len()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "Detected {} RAID candidate(s) across {} disk(s):",
+        report.candidates.len(),
+        report.disks.len()
+    );
+    for (idx, c) in report.candidates.iter().enumerate() {
+        let order: Vec<String> = c
+            .disk_order
+            .iter()
+            .map(|&i| {
+                report
+                    .disks
+                    .get(i)
+                    .map(|p| format!("[{i}] {p}"))
+                    .unwrap_or_else(|| format!("[{i}]"))
+            })
+            .collect();
+        let parity = c
+            .parity_match_rate
+            .map(|r| format!("  parity {:.1}%", f64::from(r) * 100.0))
+            .unwrap_or_default();
+        println!(
+            "\n#{:<2} {:<8} layout {:<16} stripe {:>8}  offset {}  confidence {:>5.1}%{parity}",
+            idx + 1,
+            level_name(c.geometry.level),
+            layout_description(&c.geometry),
+            fmt::bytes(c.geometry.chunk_size),
+            c.data_offset,
+            f64::from(c.confidence) * 100.0
+        );
+        println!("    order: {}", order.join(" -> "));
+        if !c.fs_signature_hits.is_empty() {
+            println!("    signatures: {}", c.fs_signature_hits.join(", "));
+        }
+        println!(
+            "    continuity: {:.1}%  summary: {}",
+            f64::from(c.continuity_score) * 100.0,
+            c.summary
+        );
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -602,17 +746,92 @@ fn manual(a: &AssembleArgs, level: LevelArg) -> CliResult<(Vec<Source>, Assemble
     ))
 }
 
+fn resolve_corestorage_credentials(a: &AssembleArgs) -> CliResult<Vec<CoreStorageCredential>> {
+    let mut creds = Vec::new();
+    let passphrase = if let Some(path) = &a.password_file {
+        let text = zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
+            EngineError::InvalidArgument(format!(
+                "cannot read the password file {}: {e}",
+                path.display()
+            ))
+        })?);
+        let first = text.lines().next().unwrap_or("");
+        if first.is_empty() {
+            return Err(EngineError::InvalidArgument(format!(
+                "the password file {} is empty",
+                path.display()
+            )));
+        }
+        Some(first.to_string())
+    } else if a.ask_password {
+        Some(crate::crypto::prompt_secret("FileVault 2 passphrase: ")?.to_string())
+    } else {
+        a.passphrase.clone()
+    };
+    if let Some(pw) = passphrase {
+        creds.push(CoreStorageCredential::passphrase(pw));
+    }
+    if let Some(rk) = &a.recovery_key {
+        creds.push(CoreStorageCredential::recovery_key(rk.clone()));
+    }
+    Ok(creds)
+}
+
 fn auto(a: &AssembleArgs) -> CliResult<(Vec<Source>, AssembledVolume)> {
     let paths: Vec<PathBuf> = a.disks.iter().map(PathBuf::from).collect();
     let sources = open_all(&paths)?;
     let members = find_members(&sources);
     if members.is_empty() {
         return Err(EngineError::NotFound(
-            "no RAID/LVM/LDM metadata on these disks; assemble manually with --level".into(),
+            "no RAID/LVM/AppleRAID/Core Storage/LDM/Storage Spaces metadata on these disks; \
+             try `bib raid detect` or assemble manually with --level"
+                .into(),
         ));
     }
     let devs: Vec<Arc<dyn BlockDevice>> = members.iter().map(|m| Arc::clone(&m.dev)).collect();
     let mut volumes = assemble_all(&devs);
+    let cs_creds = resolve_corestorage_credentials(a)?;
+    if !cs_creds.is_empty()
+        && members
+            .iter()
+            .any(|m| m.report.kind == MemberKind::CoreStorage)
+    {
+        let plain: Vec<Arc<dyn BlockDevice>> = devs
+            .iter()
+            .filter(|d| md::read_md_superblock(d.as_ref()).is_none())
+            .cloned()
+            .collect();
+        let cs_vols = apple::assemble_corestorage(&plain);
+        for vol in &mut volumes {
+            if vol.kind != MemberKind::CoreStorage || vol.device.is_ok() {
+                continue;
+            }
+            if let Some(cs) = cs_vols
+                .iter()
+                .find(|c| c.lv_uuid == vol.uuid && c.encrypted)
+            {
+                let mut unlocked = None;
+                let mut last_err = None;
+                for cred in &cs_creds {
+                    match cs.unlock(cred) {
+                        Ok(d) => {
+                            unlocked = Some(d);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e.to_string()),
+                    }
+                }
+                match unlocked {
+                    Some(dev) => vol.device = Ok(dev),
+                    None => {
+                        if let Some(err) = last_err {
+                            vol.device = Err(format!("could not unlock FileVault 2 volume: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let pick = match &a.volume {
         Some(v) => match v.parse::<usize>() {
             Ok(i) if (1..=volumes.len()).contains(&i) => i - 1,

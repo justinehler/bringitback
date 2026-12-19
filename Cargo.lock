@@ -147,6 +147,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "fs-ntfs",
  "pbkdf2",
  "serde",
  "serde_json",

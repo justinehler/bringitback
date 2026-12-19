@@ -450,6 +450,250 @@ pub struct CarvedInfo {
     pub overlaps_known_extent: bool,
 }
 
+/// One carved hit ready for insertion into a [`ScanSession`], with optional
+/// metadata-derived virtual folder and `fs_meta` provenance.
+pub(crate) struct CarvedInsert {
+    pub(crate) hit: CarvedFile,
+    pub(crate) overlap: u64,
+    /// Optional relative virtual folder path (e.g. `"Photos/2024-07"`). When `None`, the
+    /// default category folder under [`CARVED_DIR`] is used.
+    pub(crate) virtual_folder: Option<String>,
+    /// Optional JSON metadata recorded in `entries.fs_meta` (e.g. auto-naming provenance).
+    pub(crate) fs_meta: serde_json::Value,
+}
+
+/// How a file changed between two history points (checkpoints, snapshots, VSS, or live).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointDiffKind {
+    /// Present in the target history point (or live state), absent from the baseline.
+    Added,
+    /// Present in the baseline history point, absent from the target (or live state).
+    Deleted,
+    /// Present in both history points, with a different file size or modification time.
+    Modified,
+}
+
+/// One file difference produced by [`ScanSession::diff_history_points`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointDiffEntry {
+    /// Whether the file was added, deleted, or modified.
+    pub kind: CheckpointDiffKind,
+    /// Normalized absolute file path.
+    pub path: String,
+    /// Session entry id (the target entry for [`CheckpointDiffKind::Added`] /
+    /// [`CheckpointDiffKind::Modified`], or the baseline entry for
+    /// [`CheckpointDiffKind::Deleted`]).
+    pub entry_id: i64,
+    /// File size in the baseline history point (`None` for [`CheckpointDiffKind::Added`]).
+    pub baseline_size: Option<u64>,
+    /// File size in the target history point (`None` for [`CheckpointDiffKind::Deleted`]).
+    pub current_size: Option<u64>,
+}
+
+/// File-level differences between two points in time in a [`ScanSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CheckpointDiff {
+    /// Baseline history point id (`None` = current / live tree).
+    pub baseline_history_id: Option<String>,
+    /// Target history point id (`None` = current / live tree).
+    pub target_history_id: Option<String>,
+    /// Files present in target but not in baseline, sorted by path.
+    pub added: Vec<CheckpointDiffEntry>,
+    /// Files present in baseline but not in target, sorted by path.
+    pub deleted: Vec<CheckpointDiffEntry>,
+    /// Files present in both with differing size or modification time, sorted by path.
+    pub modified: Vec<CheckpointDiffEntry>,
+}
+
+/// Normalizes a filesystem path for cross-snapshot comparison (`\` -> `/`, collapsed
+/// slashes, leading `/`, no trailing `/` except root).
+fn normalize_diff_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        "/".into()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Returns `true` when an entry row belongs to `history_id`.
+fn entry_matches_history_id(hid: &str, source: EntrySource, fs_meta: &serde_json::Value) -> bool {
+    let str_field = |k: &str| fs_meta.get(k).and_then(serde_json::Value::as_str);
+    let u64_field = |k: &str| fs_meta.get(k).and_then(serde_json::Value::as_u64);
+
+    // Direct match against canonical string tags in `fs_meta`.
+    for key in [
+        "history_id",
+        "found_in",
+        "snapshot",
+        "snapshot_id",
+        "snapshot_name",
+        "checkpoint_id",
+        "vss_id",
+        "vss_store",
+    ] {
+        if str_field(key) == Some(hid) {
+            return true;
+        }
+    }
+
+    // Prefix-aware driver conventions (`checkpoint:<xid>`, `snapshot:<...>`, `txg:<n>`,
+    // `gen:<n>`, `vss:<idx_or_guid>`, `journal`, `journal:<tid>`).
+    if let Some(rest) = hid.strip_prefix("checkpoint:") {
+        if let Ok(xid) = rest.parse::<u64>() {
+            if u64_field("snapshot_xid").is_none()
+                && (u64_field("xid") == Some(xid) || u64_field("checkpoint") == Some(xid))
+            {
+                return true;
+            }
+        }
+    } else if let Some(rest) = hid.strip_prefix("snapshot:") {
+        if let Some((vol_s, xid_s)) = rest.split_once(':') {
+            if let (Ok(vol), Ok(xid)) = (vol_s.parse::<u64>(), xid_s.parse::<u64>()) {
+                if u64_field("snapshot_xid") == Some(xid)
+                    && u64_field("volume_index").is_none_or(|v| v == vol)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Ok(num) = rest.parse::<u64>() {
+            if u64_field("snapshot_xid") == Some(num)
+                || u64_field("tree") == Some(num)
+                || u64_field("subvol") == Some(num)
+            {
+                return true;
+            }
+        }
+        if str_field("found_in") == Some(rest)
+            || str_field("snapshot") == Some(rest)
+            || str_field("snapshot_name") == Some(rest)
+        {
+            return true;
+        }
+    } else if let Some(rest) = hid
+        .strip_prefix("txg:")
+        .or_else(|| hid.strip_prefix("gen:"))
+        .or_else(|| hid.strip_prefix("generation:"))
+    {
+        if let Ok(num) = rest.parse::<u64>() {
+            if u64_field("txg") == Some(num)
+                || u64_field("xid") == Some(num)
+                || u64_field("generation") == Some(num)
+            {
+                return true;
+            }
+        }
+        if let Some(fi) = str_field("found_in") {
+            if fi == rest || fi.ends_with(&format!(":{rest}")) {
+                return true;
+            }
+        }
+    } else if let Some(rest) = hid.strip_prefix("vss:") {
+        if let Ok(idx) = rest.parse::<u64>() {
+            if u64_field("vss_index") == Some(idx) {
+                return true;
+            }
+        }
+        if str_field("vss_guid") == Some(rest) || str_field("found_in") == Some(rest) {
+            return true;
+        }
+    } else if hid == "journal" {
+        if source == EntrySource::DeletedJournal {
+            return true;
+        }
+    } else if let Some(rest) = hid.strip_prefix("journal:") {
+        if let Ok(tid) = rest.parse::<u64>() {
+            if u64_field("tid") == Some(tid) || u64_field("journal_tid") == Some(tid) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Snapshot file record used while computing a [`CheckpointDiff`].
+#[derive(Debug, Clone)]
+struct DiffRow {
+    id: i64,
+    size: u64,
+    modified: Option<i64>,
+}
+
+/// Computes a sorted [`CheckpointDiff`] from two normalized-path snapshots.
+fn compute_checkpoint_diff(
+    baseline_history_id: Option<String>,
+    target_history_id: Option<String>,
+    baseline: HashMap<String, DiffRow>,
+    target: HashMap<String, DiffRow>,
+) -> CheckpointDiff {
+    let mut added = Vec::new();
+    let mut deleted = Vec::new();
+    let mut modified = Vec::new();
+
+    for (path, base) in &baseline {
+        match target.get(path) {
+            Some(cur) => {
+                if base.size != cur.size || base.modified != cur.modified {
+                    modified.push(CheckpointDiffEntry {
+                        kind: CheckpointDiffKind::Modified,
+                        path: path.clone(),
+                        entry_id: cur.id,
+                        baseline_size: Some(base.size),
+                        current_size: Some(cur.size),
+                    });
+                }
+            }
+            None => {
+                deleted.push(CheckpointDiffEntry {
+                    kind: CheckpointDiffKind::Deleted,
+                    path: path.clone(),
+                    entry_id: base.id,
+                    baseline_size: Some(base.size),
+                    current_size: None,
+                });
+            }
+        }
+    }
+
+    for (path, cur) in &target {
+        if !baseline.contains_key(path) {
+            added.push(CheckpointDiffEntry {
+                kind: CheckpointDiffKind::Added,
+                path: path.clone(),
+                entry_id: cur.id,
+                baseline_size: None,
+                current_size: Some(cur.size),
+            });
+        }
+    }
+
+    let cmp_entry = |a: &CheckpointDiffEntry, b: &CheckpointDiffEntry| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.entry_id.cmp(&b.entry_id))
+    };
+    added.sort_by(cmp_entry);
+    deleted.sort_by(cmp_entry);
+    modified.sort_by(cmp_entry);
+
+    CheckpointDiff {
+        baseline_history_id,
+        target_history_id,
+        added,
+        deleted,
+        modified,
+    }
+}
+
 /// One entry of a session, as shown to users.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEntry {
@@ -2203,6 +2447,25 @@ impl ScanSession {
         &mut self,
         hits: &[(CarvedFile, u64)],
     ) -> Result<Vec<SessionEntry>> {
+        let items: Vec<CarvedInsert> = hits
+            .iter()
+            .map(|(hit, overlap)| CarvedInsert {
+                hit: hit.clone(),
+                overlap: *overlap,
+                virtual_folder: None,
+                fs_meta: serde_json::Value::Null,
+            })
+            .collect();
+        self.insert_carved_with_meta(&items)
+    }
+
+    /// Stores carved hits with optional metadata-derived virtual folders and `fs_meta`
+    /// provenance under [`CARVED_DIR`]. Hits already stored at the same `carved_offset`
+    /// are skipped. Returns the new entries, including newly created folders.
+    pub(crate) fn insert_carved_with_meta(
+        &mut self,
+        hits: &[CarvedInsert],
+    ) -> Result<Vec<SessionEntry>> {
         let mut out = Vec::with_capacity(hits.len());
         let Self { conn, dirs, .. } = self;
         let tx = conn.transaction()?;
@@ -2212,17 +2475,63 @@ impl ScanSession {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO entries (parent_id, name, path, kind, category, extension, size, \
                  deleted, source, health, carved_offset, carved_kind, mime, confidence, \
-                 size_validated, overlap_bytes) \
-                 VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6, 1, 'raw_carved', 'unknown', ?7, ?8, ?9, ?10, ?11, ?12) \
+                 size_validated, overlap_bytes, fs_meta) \
+                 VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6, 1, 'raw_carved', 'unknown', ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
                  ON CONFLICT(carved_offset) DO NOTHING",
             )?;
-            for (hit, overlap) in hits {
+            for item in hits {
+                let hit = &item.hit;
+                let overlap = item.overlap;
                 let category = EntryCategory::from_carved(hit.category);
-                let dir_name = category_dir(category);
-                let dir_path = format!("{CARVED_DIR}/{dir_name}");
-                let dir =
-                    Self::synthetic_dir(&tx, dirs, &dir_path, dir_name, Some(root), &mut out)?;
+                let (dir, dir_path) = match item.virtual_folder.as_deref() {
+                    Some(rel) => {
+                        let segs: Vec<&str> = rel
+                            .split(['/', '\\'])
+                            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                            .collect();
+                        if segs.is_empty() {
+                            let dir_name = category_dir(category);
+                            let dp = format!("{CARVED_DIR}/{dir_name}");
+                            let id = Self::synthetic_dir(
+                                &tx,
+                                dirs,
+                                &dp,
+                                dir_name,
+                                Some(root),
+                                &mut out,
+                            )?;
+                            (id, dp)
+                        } else {
+                            let mut parent = root;
+                            let mut cur = CARVED_DIR.to_string();
+                            for seg in segs {
+                                cur = format!("{cur}/{seg}");
+                                parent = Self::synthetic_dir(
+                                    &tx,
+                                    dirs,
+                                    &cur,
+                                    seg,
+                                    Some(parent),
+                                    &mut out,
+                                )?;
+                            }
+                            (parent, cur)
+                        }
+                    }
+                    None => {
+                        let dir_name = category_dir(category);
+                        let dp = format!("{CARVED_DIR}/{dir_name}");
+                        let id =
+                            Self::synthetic_dir(&tx, dirs, &dp, dir_name, Some(root), &mut out)?;
+                        (id, dp)
+                    }
+                };
                 let path = format!("{dir_path}/{}", hit.suggested_name);
+                let meta_json = if item.fs_meta.is_null() {
+                    "null".to_string()
+                } else {
+                    serde_json::to_string(&item.fs_meta)?
+                };
                 let n = ins.execute(params![
                     dir,
                     hit.suggested_name,
@@ -2235,7 +2544,8 @@ impl ScanSession {
                     hit.mime_type,
                     confidence_str(hit.confidence),
                     i64::from(hit.size_validated),
-                    size_to_db(*overlap),
+                    size_to_db(overlap),
+                    meta_json,
                 ])?;
                 if n == 1 {
                     let id = tx.last_insert_rowid();
@@ -2261,8 +2571,8 @@ impl ScanSession {
                             mime_type: hit.mime_type.to_string(),
                             confidence: confidence_str(hit.confidence).to_string(),
                             size_validated: hit.size_validated,
-                            overlap_bytes: *overlap,
-                            overlaps_known_extent: *overlap > 0,
+                            overlap_bytes: overlap,
+                            overlaps_known_extent: overlap > 0,
                         }),
                     });
                 }
@@ -3783,6 +4093,101 @@ impl ScanSession {
             }
         }
         Ok(out)
+    }
+
+    // ------------------------------------------------------------------ checkpoint diff
+
+    /// Collects normalized-path file records belonging to `history_id` (`None` = live tree).
+    fn snapshot_files(&self, history_id: Option<&str>) -> Result<HashMap<String, DiffRow>> {
+        let mut out: HashMap<String, DiffRow> = HashMap::new();
+        match history_id {
+            None => {
+                let mut st = self.conn.prepare(
+                    "SELECT id, path, size, modified FROM entries \
+                     WHERE kind = 'file' AND deleted = 0 AND carved_offset IS NULL \
+                     ORDER BY id ASC",
+                )?;
+                let mut rows = st.query([])?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    let path: String = r.get(1)?;
+                    let size = db_to_size(r.get(2)?);
+                    let modified: Option<i64> = r.get(3)?;
+                    out.insert(normalize_diff_path(&path), DiffRow { id, size, modified });
+                }
+            }
+            Some(hid) => {
+                let scan_hid = self.scan_meta()?.and_then(|m| m.history_id);
+                let mut st = self.conn.prepare(
+                    "SELECT id, path, size, modified, source, fs_meta FROM entries \
+                     WHERE kind = 'file' AND carved_offset IS NULL \
+                     ORDER BY id ASC",
+                )?;
+                let mut all_rows: Vec<(String, DiffRow)> = Vec::new();
+                let mut rows = st.query([])?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    let path: String = r.get(1)?;
+                    let size = db_to_size(r.get(2)?);
+                    let modified: Option<i64> = r.get(3)?;
+                    let source_str: String = r.get(4)?;
+                    let source = parse_source(&source_str);
+                    let meta_str: String = r.get(5)?;
+                    let fs_meta: serde_json::Value =
+                        serde_json::from_str(&meta_str).unwrap_or(serde_json::Value::Null);
+                    let norm = normalize_diff_path(&path);
+                    let row = DiffRow { id, size, modified };
+                    if entry_matches_history_id(hid, source, &fs_meta) {
+                        out.insert(norm, row);
+                    } else if scan_hid.as_deref() == Some(hid) {
+                        all_rows.push((norm, row));
+                    }
+                }
+                // If this session was scanned specifically at `hid` and its entries don't
+                // repeat `hid` in `fs_meta`, every non-carved file in the session belongs
+                // to `hid`.
+                if out.is_empty() && scan_hid.as_deref() == Some(hid) {
+                    for (norm, row) in all_rows {
+                        out.insert(norm, row);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compares files from `baseline_history_id` (`None` = current / live tree) against
+    /// `target_history_id` (`None` = current / live tree) by normalized path, file size,
+    /// and modification time.
+    ///
+    /// Returns the exact files that were added, deleted, or modified between those two
+    /// points in time (checkpoints, snapshots, VSS shadow copies, journal states, or the
+    /// live tree).
+    pub fn diff_history_points(
+        &self,
+        baseline_history_id: Option<&str>,
+        target_history_id: Option<&str>,
+    ) -> Result<CheckpointDiff> {
+        let baseline = self.snapshot_files(baseline_history_id)?;
+        let target = self.snapshot_files(target_history_id)?;
+        Ok(compute_checkpoint_diff(
+            baseline_history_id.map(ToOwned::to_owned),
+            target_history_id.map(ToOwned::to_owned),
+            baseline,
+            target,
+        ))
+    }
+
+    /// Compares all non-carved files in `self` (baseline session) against `target`
+    /// (target session) by normalized path, file size, and modification time.
+    pub fn diff_with_session(&self, target: &ScanSession) -> Result<CheckpointDiff> {
+        let base_hid = self.scan_meta()?.and_then(|m| m.history_id);
+        let tgt_hid = target.scan_meta()?.and_then(|m| m.history_id);
+        let baseline = self.snapshot_files(base_hid.as_deref())?;
+        let current = target.snapshot_files(tgt_hid.as_deref())?;
+        Ok(compute_checkpoint_diff(
+            base_hid, tgt_hid, baseline, current,
+        ))
     }
 }
 
@@ -5371,5 +5776,200 @@ mod tests {
         assert_eq!(st.by_source.get("live"), Some(&2));
         assert_eq!(st.by_category.values().sum::<u64>(), 2);
         assert_eq!(st.by_health.values().sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn diff_history_points_computes_added_deleted_and_modified() {
+        let mut s = ScanSession::in_memory().unwrap();
+
+        let make_snap_file = |id: u64,
+                              path: &str,
+                              size: u64,
+                              modified: i64,
+                              deleted: bool,
+                              source: EntrySource,
+                              meta: serde_json::Value| {
+            let name = path.rsplit('/').next().unwrap_or(path).to_string();
+            FsEntry {
+                id,
+                parent_id: None,
+                name,
+                path: path.into(),
+                kind: EntryKind::File,
+                size,
+                created: None,
+                modified: Some(modified),
+                accessed: None,
+                deleted,
+                source,
+                health: RecoveryHealth::Intact,
+                extents: Vec::new(),
+                fs_meta: meta,
+            }
+        };
+
+        // Snapshot 1 (baseline): unchanged.txt, removed.txt, grown.bin, touched.log
+        let snap1_meta = || serde_json::json!({ "history_id": "snapshot:1" });
+        // Snapshot 2 (target): unchanged.txt, added.txt, grown.bin (size changed), touched.log (mtime changed)
+        let snap2_meta = || serde_json::json!({ "history_id": "snapshot:2" });
+
+        let entries = vec![
+            make_snap_file(
+                101,
+                "/docs/unchanged.txt",
+                500,
+                1_000,
+                true,
+                EntrySource::DeletedSnapshot,
+                snap1_meta(),
+            ),
+            make_snap_file(
+                102,
+                "/docs/removed.txt",
+                1200,
+                1_000,
+                true,
+                EntrySource::DeletedSnapshot,
+                snap1_meta(),
+            ),
+            make_snap_file(
+                103,
+                "/data/grown.bin",
+                4096,
+                1_000,
+                true,
+                EntrySource::DeletedSnapshot,
+                snap1_meta(),
+            ),
+            make_snap_file(
+                104,
+                "/logs/touched.log",
+                256,
+                1_000,
+                true,
+                EntrySource::DeletedSnapshot,
+                snap1_meta(),
+            ),
+            // Snapshot 2 (note deliberately unnormalized path `//docs\\unchanged.txt`)
+            make_snap_file(
+                201,
+                "//docs\\unchanged.txt",
+                500,
+                1_000,
+                true,
+                EntrySource::DeletedSnapshot,
+                snap2_meta(),
+            ),
+            make_snap_file(
+                202,
+                "/docs/added.txt",
+                900,
+                2_000,
+                true,
+                EntrySource::DeletedSnapshot,
+                snap2_meta(),
+            ),
+            make_snap_file(
+                203,
+                "/data/grown.bin",
+                8192,
+                2_000,
+                true,
+                EntrySource::DeletedSnapshot,
+                snap2_meta(),
+            ),
+            make_snap_file(
+                204,
+                "/logs/touched.log",
+                256,
+                2_500,
+                true,
+                EntrySource::DeletedSnapshot,
+                snap2_meta(),
+            ),
+            // Live state: unchanged.txt + live_only.txt (removed.txt is gone, grown.bin updated)
+            make_snap_file(
+                301,
+                "/docs/unchanged.txt",
+                500,
+                1_000,
+                false,
+                EntrySource::Live,
+                serde_json::Value::Null,
+            ),
+            make_snap_file(
+                302,
+                "/docs/live_only.txt",
+                777,
+                3_000,
+                false,
+                EntrySource::Live,
+                serde_json::Value::Null,
+            ),
+            // APFS-style checkpoint (tagged by numeric xid)
+            make_snap_file(
+                401,
+                "/docs/unchanged.txt",
+                500,
+                1_000,
+                true,
+                EntrySource::DeletedCheckpoint,
+                serde_json::json!({ "xid": 10u64 }),
+            ),
+            make_snap_file(
+                402,
+                "/docs/old_cp_only.txt",
+                333,
+                900,
+                true,
+                EntrySource::DeletedCheckpoint,
+                serde_json::json!({ "xid": 10u64 }),
+            ),
+        ];
+
+        let inserted = s.insert_fs_entries(&entries).unwrap();
+        assert_eq!(inserted.len(), entries.len());
+
+        // 1. Diff snapshot:1 -> snapshot:2
+        let diff = s
+            .diff_history_points(Some("snapshot:1"), Some("snapshot:2"))
+            .unwrap();
+        assert_eq!(diff.baseline_history_id.as_deref(), Some("snapshot:1"));
+        assert_eq!(diff.target_history_id.as_deref(), Some("snapshot:2"));
+
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].kind, CheckpointDiffKind::Added);
+        assert_eq!(diff.added[0].path, "/docs/added.txt");
+        assert_eq!(diff.added[0].baseline_size, None);
+        assert_eq!(diff.added[0].current_size, Some(900));
+
+        assert_eq!(diff.deleted.len(), 1);
+        assert_eq!(diff.deleted[0].kind, CheckpointDiffKind::Deleted);
+        assert_eq!(diff.deleted[0].path, "/docs/removed.txt");
+        assert_eq!(diff.deleted[0].baseline_size, Some(1200));
+        assert_eq!(diff.deleted[0].current_size, None);
+
+        assert_eq!(diff.modified.len(), 2);
+        assert_eq!(diff.modified[0].kind, CheckpointDiffKind::Modified);
+        assert_eq!(diff.modified[0].path, "/data/grown.bin");
+        assert_eq!(diff.modified[0].baseline_size, Some(4096));
+        assert_eq!(diff.modified[0].current_size, Some(8192));
+        assert_eq!(diff.modified[1].kind, CheckpointDiffKind::Modified);
+        assert_eq!(diff.modified[1].path, "/logs/touched.log");
+        assert_eq!(diff.modified[1].baseline_size, Some(256));
+        assert_eq!(diff.modified[1].current_size, Some(256));
+
+        // 2. Diff APFS checkpoint:10 -> live (None)
+        let cp_diff = s.diff_history_points(Some("checkpoint:10"), None).unwrap();
+        assert_eq!(
+            cp_diff.baseline_history_id.as_deref(),
+            Some("checkpoint:10")
+        );
+        assert_eq!(cp_diff.target_history_id, None);
+        assert_eq!(cp_diff.deleted.len(), 1);
+        assert_eq!(cp_diff.deleted[0].path, "/docs/old_cp_only.txt");
+        assert_eq!(cp_diff.added.len(), 1);
+        assert_eq!(cp_diff.added[0].path, "/docs/live_only.txt");
+        assert!(cp_diff.modified.is_empty());
     }
 }

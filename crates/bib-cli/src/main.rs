@@ -19,11 +19,15 @@ mod dedup;
 mod fmt;
 mod imaging;
 mod mount;
+mod ntfs_tools;
 mod partitions;
 mod raid;
 mod repair;
 mod report;
 mod sessions;
+mod sqlite;
+mod triage;
+mod video;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -53,8 +57,8 @@ use crate::crypto::{ContainerReport, OpenedSource, Selection, UnlockArgs};
     name = "bib",
     version,
     about = "BringItBack — read-only file, partition, RAID, and disk recovery",
-    long_about = "BringItBack (bib) recovers deleted files, lost partitions, encrypted volumes, software RAID arrays, and optical discs across APFS, HFS+, Classic HFS, NTFS, ReFS, exFAT, FAT, ext2/3/4, Btrfs, XFS, ZFS, F2FS, bcachefs, ReiserFS, JFS, UFS, UDF/ISO 9660, and Audio CD.\n\nEvery command opens source drives and disk images strictly read-only. Recovery refuses to write back onto the source drive unless explicitly overridden.",
-    after_long_help = "AUTOMATION & SCRIPTING:\n  --json              Emit machine-readable JSON on stdout (progress stays on stderr)\n  BIB_PASSWORD        Passphrase for FileVault, LUKS, BitLocker, or VeraCrypt (or use --password-file)\n  BIB_RECOVERY_KEY    Recovery key for FileVault or 48-digit BitLocker recovery password\n\nEXIT CODES:\n  0  Success\n  1  Error (I/O error, unreadable source, bad credentials, same-device guard)\n  2  Invalid command-line arguments (usage error)\n  3  Partial or no-op outcome (e.g. scan stopped early, some files skipped/failed, or nothing to repair)\n\nWith --json, an error is also reported on stdout as {\"error\": \"...\", \"exitCode\": N}.\n\nEXAMPLES:\n  bib devices --smart --json\n  bib inspect /dev/disk4 --json\n  bib scan /dev/disk4 -m full -s drive.bibscan\n  bib list drive.bibscan --deleted-only --category photo --json\n  bib recover drive.bibscan --deleted-only --manifest -o /Volumes/Backup/Recovered\n  bib recover drive.bibscan --manifest --resume -o /Volumes/Backup/Recovered\n  bib mount drive.bibscan ~/Recovered-view\n  bib diff-backup drive.bibscan /Volumes/TimeMachine/Latest -o /Volumes/Backup/Missing\n  bib report drive.bibscan --smart -o drive-report.html\n  bib image /dev/disk4 /Volumes/Backup/failing.img --mapfile failing.map\n\nRun `bib <command> --help` for full options on any subcommand.",
+    long_about = "BringItBack (bib) recovers deleted files, lost partitions, encrypted volumes (LUKS, BitLocker, VeraCrypt, FileVault 2, WD USB-bridge), software RAID arrays (with automated parameter detection, Storage Spaces, Core Storage, LVM, LDM, AppleRAID), fragmented camera/MPEG videos, deleted SQLite rows, NTFS CHK/ESD-USB volumes, and optical discs across APFS, HFS+, Classic HFS, NTFS, ReFS, exFAT, FAT, ext2/3/4, Btrfs, XFS, ZFS, F2FS, bcachefs, ReiserFS, JFS, UFS, UDF/ISO 9660, and Audio CD.\n\nIncludes pre-scan triage, ddrescue-style multi-pass imaging with mapfile attribution & targeted sector retry, reference-guided JPEG/HEIC/MP4 repair, exact & perceptual deduplication, checkpoint diffing, and loopback NFSv3/WebDAV read-only mounting.\n\nEvery command opens source drives and disk images strictly read-only. Recovery refuses to write back onto the source drive unless explicitly overridden.",
+    after_long_help = "AUTOMATION & SCRIPTING:\n  --json              Emit machine-readable JSON on stdout (progress stays on stderr)\n  BIB_PASSWORD        Passphrase for FileVault, LUKS, BitLocker, VeraCrypt or WD bridge (or use --password-file)\n  BIB_RECOVERY_KEY    Recovery key for FileVault or 48-digit BitLocker recovery password\n\nEXIT CODES:\n  0  Success\n  1  Error (I/O error, unreadable source, bad credentials, same-device guard)\n  2  Invalid command-line arguments (usage error)\n  3  Partial or no-op outcome (e.g. scan stopped early, some files skipped/failed, or nothing to repair)\n\nWith --json, an error is also reported on stdout as {\"error\": \"...\", \"exitCode\": N}.\n\nEXAMPLES:\n  bib devices --smart --json\n  bib triage /dev/disk4 --json\n  bib inspect /dev/disk4 --json\n  bib scan /dev/disk4 -m full --auto-name -s drive.bibscan\n  bib list drive.bibscan --deleted-only --category photo --json\n  bib recover drive.bibscan --deleted-only --manifest -o /Volumes/Backup/Recovered\n  bib diff drive.bibscan --from snap-1 --json\n  bib mount drive.bibscan ~/Recovered-view\n  bib raid detect disk0.img disk1.img disk2.img --json\n  bib video-reassemble card.img --reference healthy.mp4 -o /Volumes/Backup/Videos\n  bib sqlite-carve messages.db --json\n  bib repair broken.heic --reference donor.heic -o fixed.heic\n  bib chk ntfs.img -o /Volumes/Backup/CHK\n  bib esd esd-usb.img -o /Volumes/Backup/ESD\n  bib image /dev/disk4 /Volumes/Backup/failing.img --mapfile failing.map --pause-on-cliff\n  bib mapfile health drive.bibscan --mapfile failing.map --json\n\nRun `bib <command> --help` for full options on any subcommand.",
     propagate_version = true
 )]
 struct Cli {
@@ -73,6 +77,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Run fast non-invasive pre-scan triage (TRIM, SD_ERASE, fake SD, SMR, latency cliff,
+    /// WD bridge, ESD-USB, interrupted partition move)
+    Triage(triage::TriageArgs),
     /// Show partitions, filesystems, encrypted containers and checkpoints
     Inspect(InspectArgs),
     /// Find lost or deleted partitions by their filesystem signatures
@@ -83,10 +90,13 @@ enum Cmd {
     Scan(ScanArgs),
     /// List the contents of a saved session
     List(ListArgs),
+    /// Compare two history points (checkpoints, snapshots, VSS, or live tree) in a session
+    Diff(sessions::DiffArgs),
     /// Recover files from a session (or scan a source and recover in one step)
     #[command(visible_alias = "export")]
     Recover(RecoverArgs),
-    /// Browse a scan as a read-only folder (loopback NFS: no kernel extension needed)
+    /// Browse a scan as a read-only folder (loopback NFSv3 on macOS/Linux; loopback WebDAV
+    /// on Windows or with --webdav — no kernel extension needed)
     Mount(mount::MountArgs),
     /// Compare a session with a backup folder by content; recover only what is missing
     DiffBackup(backup::DiffBackupArgs),
@@ -94,14 +104,27 @@ enum Cmd {
     Report(report::ReportArgs),
     /// Copy a failing drive to an image with resumable multi-pass bad-sector rescue
     Image(imaging::ImageArgs),
+    /// Mapfile-to-file health attribution, ddrescue domain export, and targeted sector retry
+    #[command(subcommand)]
+    Mapfile(imaging::MapfileCmd),
     /// Search raw disk bytes for UTF-8, UTF-16 or hex patterns
     Search(SearchArgs),
-    /// Software RAID, LVM, AppleRAID, Core Storage, LDM and Storage Spaces
+    /// Software RAID, automated RAID detection, LVM, AppleRAID, Core Storage, LDM and
+    /// Storage Spaces
     #[command(subcommand)]
     Raid(raid::RaidCmd),
-    /// Find byte-identical files in a saved session
+    /// Reassemble fragmented camera MP4/MOV (including missing-moov) and MPEG-1/2 clips
+    VideoReassemble(video::VideoReassembleArgs),
+    /// Carve deleted rows from a SQLite database, -wal journal, or disk image
+    SqliteCarve(sqlite::SqliteCarveArgs),
+    /// Split and journal-correlate NTFS FOUND.000/*.CHK files
+    Chk(ntfs_tools::ChkArgs),
+    /// Detect and reconstruct NTFS volumes partially overwritten by Windows Media Creation
+    /// Tool (ESD-USB)
+    Esd(ntfs_tools::EsdArgs),
+    /// Find byte-identical or visually near-duplicate files in a saved session
     Dedup(dedup::DedupArgs),
-    /// Repair a truncated JPEG or an unfinalized MP4/MOV video
+    /// Repair a damaged JPEG/HEIC photo or an unfinalized MP4/MOV video
     Repair(repair::RepairArgs),
     /// Recent and resumable scan sessions
     #[command(subcommand)]
@@ -209,6 +232,10 @@ struct TargetArgs {
     /// Also carve plain-text files
     #[arg(long)]
     text: bool,
+    /// Derive human-readable filenames and virtual folders for carved files from embedded
+    /// EXIF, ID3, PDF, OOXML and MP4 metadata
+    #[arg(long)]
+    auto_name: bool,
     /// Load extra carving rules from a TOML file
     #[arg(long)]
     rules: Option<PathBuf>,
@@ -245,6 +272,7 @@ impl TargetArgs {
             credentials: creds,
             history_id: self.history.clone(),
             carve_text: self.text,
+            auto_name_carved: self.auto_name,
             custom_rules,
             ..ScanConfig::default()
         })
@@ -255,6 +283,18 @@ impl TargetArgs {
 struct ScanArgs {
     /// Disk image or device
     source: PathBuf,
+    /// Extra pool member drive(s) or image(s) for multi-device ZFS / Btrfs pools
+    /// (repeatable)
+    #[arg(long = "pool", value_name = "MEMBER", action = clap::ArgAction::Append)]
+    pool: Vec<PathBuf>,
+    /// Unlock a Western Digital USB-to-SATA hardware bridge encrypted drive (`My Book`,
+    /// `My Passport`) using --password (or factory default empty password)
+    #[arg(long, conflicts_with_all = ["pool", "stitch"])]
+    wd_bridge: bool,
+    /// Auto-detect and virtually stitch an interrupted partition move/resize before
+    /// scanning
+    #[arg(long, conflicts_with_all = ["pool", "wd_bridge"])]
+    stitch: bool,
     #[command(flatten)]
     target: TargetArgs,
     #[command(flatten)]
@@ -494,18 +534,25 @@ fn main() -> ExitCode {
     };
     let result = match cli.cmd {
         Cmd::Devices { smart, json } => devices(smart, json),
+        Cmd::Triage(a) => triage::triage(a),
         Cmd::Inspect(a) => inspect(a),
         Cmd::Partitions(a) => partitions::partitions(a),
         Cmd::Unlock(a) => unlock_cmd(a),
         Cmd::Scan(a) => scan(a),
         Cmd::List(a) => list(a),
+        Cmd::Diff(a) => sessions::diff(a),
         Cmd::Recover(a) => recover(a),
         Cmd::Mount(a) => mount::mount_cmd(a),
         Cmd::DiffBackup(a) => backup::diff_backup_cmd(a),
         Cmd::Report(a) => report::report_cmd(a),
         Cmd::Image(a) => imaging::image(a),
+        Cmd::Mapfile(c) => imaging::mapfile(c),
         Cmd::Search(a) => search_cmd(a),
         Cmd::Raid(c) => raid::raid(c),
+        Cmd::VideoReassemble(a) => video::video_reassemble(a),
+        Cmd::SqliteCarve(a) => sqlite::sqlite_carve(a),
+        Cmd::Chk(a) => ntfs_tools::chk(a),
+        Cmd::Esd(a) => ntfs_tools::esd(a),
         Cmd::Dedup(a) => dedup::dedup(a),
         Cmd::Repair(a) => repair::repair(a),
         Cmd::Sessions(c) => sessions::sessions(c),
@@ -1222,16 +1269,70 @@ fn scan(a: ScanArgs) -> CliResult {
         }
         None => default_session_path(&outer, &a.source)?,
     };
-    let OpenedSource {
-        source,
-        container,
-        engine_credentials: creds,
-    } = crypto::open_for_scan(outer, a.target.selection(), &a.unlock, a.json)?;
+
+    let (source, in_container, creds) = if !a.pool.is_empty() {
+        let mut devs = vec![outer.device()];
+        for extra in &a.pool {
+            let member = Source::open(extra)?;
+            if let Some(p) = &a.session {
+                check_session_location(&member, p, a.allow_same_device)?;
+            }
+            devs.push(member.device());
+        }
+        let reg = default_registry();
+        let label = format!("{} (+{} pool member(s))", a.source.display(), a.pool.len());
+        let pool_src = Source::open_multi_pool(devs, label, &reg)?;
+        let creds = a
+            .unlock
+            .secrets(&a.source.display().to_string())?
+            .engine_credentials();
+        (pool_src, false, creds)
+    } else if a.wd_bridge {
+        let secrets = a.unlock.secrets(&a.source.display().to_string())?;
+        let reg = default_registry();
+        let unlocked = Source::open_wd_bridge(outer.device(), secrets.passphrase_str(), &reg)?;
+        if !a.json {
+            eprintln!("Unlocked WD USB bridge on {}", a.source.display());
+        }
+        (unlocked, false, None)
+    } else if a.stitch {
+        let layouts = bib_io::scan_for_interrupted_moves(outer.device().as_ref());
+        let layout = layouts.first().ok_or_else(|| {
+            EngineError::NotFound(format!(
+                "no interrupted partition move detected on {}",
+                a.source.display()
+            ))
+        })?;
+        let reg = default_registry();
+        let stitched = Source::open_stitched(outer.device(), layout, &reg)?;
+        if !a.json {
+            eprintln!(
+                "Stitched interrupted {} partition move ({}) on {}",
+                layout.fs_hint,
+                fmt::bytes(layout.total_len),
+                a.source.display()
+            );
+        }
+        let OpenedSource {
+            source,
+            container,
+            engine_credentials,
+        } = crypto::open_for_scan(stitched, a.target.selection(), &a.unlock, a.json)?;
+        (source, container.is_some(), engine_credentials)
+    } else {
+        let OpenedSource {
+            source,
+            container,
+            engine_credentials,
+        } = crypto::open_for_scan(outer, a.target.selection(), &a.unlock, a.json)?;
+        (source, container.is_some(), engine_credentials)
+    };
+
     if a.new {
         remove_session(&path)?;
     }
     let mut session = ScanSession::open_or_create(&path)?;
-    let config = a.target.config(creds.clone(), container.is_some())?;
+    let config = a.target.config(creds.clone(), in_container)?;
     let summary = run_scan(&source, &config, &mut session, a.json);
     sessions::register(&path, &session);
     let summary = summary?;

@@ -1,4 +1,6 @@
-//! `bib image`: resumable, multi-pass (`ddrescue`-style) imaging of a failing drive.
+//! `bib image` & `bib mapfile`: resumable, multi-pass (`ddrescue`-style) imaging of a
+//! failing drive, plus mapfile-to-file health attribution, domain export, and targeted
+//! sector re-imaging.
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -6,12 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use bib_engine::{EngineError, Source};
+use bib_engine::{
+    retry_entries_from_source_guarded, EngineError, MapfileOverlay, ScanSession, SessionEntry,
+    SessionFilter, Source,
+};
+use bib_fs::{EntryKind, ExtentRun};
 use bib_io::{
     BlockDevice, BlockStatus, DiskImager, ImagingMap, ImagingOptions, ImagingPhase,
-    ImagingProgress, ImagingReport,
+    ImagingProgress, ImagingReport, MapfileFileHealth,
 };
-use clap::Args;
+use clap::{Args, Subcommand};
 use serde::Serialize;
 
 use crate::{fmt, print_json, CliResult};
@@ -48,6 +54,18 @@ pub struct ImageArgs {
     /// Copy only: do not trim, split or retry failed areas (fastest on dying drives)
     #[arg(long)]
     no_retry: bool,
+    /// Minimum read rate in bytes/s (e.g. 512K, 1M) during copying before skipping ahead
+    /// over slow regions
+    #[arg(long, value_name = "BYTES_PER_SEC", value_parser = fmt::parse_size)]
+    min_read_rate: Option<u64>,
+    /// Single-read latency threshold in milliseconds above which a slow chunk triggers
+    /// skip-ahead during copying
+    #[arg(long, value_name = "MS")]
+    slow_timeout_ms: Option<u64>,
+    /// Pause the rescue cleanly (checkpointing the mapfile) when a read latency cliff is
+    /// detected
+    #[arg(long)]
+    pause_on_cliff: bool,
     /// Replace an existing destination file (ignored when resuming from --mapfile)
     #[arg(long)]
     overwrite: bool,
@@ -360,6 +378,9 @@ pub fn image(a: ImageArgs) -> CliResult {
         min_skip_size: a
             .skip_size
             .map_or(defaults.min_skip_size, |s| defaults.min_skip_size.min(s)),
+        min_read_rate_bps: a.min_read_rate.or(defaults.min_read_rate_bps),
+        slow_read_timeout_ms: a.slow_timeout_ms.or(defaults.slow_read_timeout_ms),
+        pause_on_latency_cliff: a.pause_on_cliff || defaults.pause_on_latency_cliff,
         overwrite: a.overwrite,
         ..defaults
     };
@@ -419,6 +440,361 @@ pub fn image(a: ImageArgs) -> CliResult {
         }
     }
     Ok(if report.completed {
+        ExitCode::SUCCESS
+    } else {
+        crate::partial_exit()
+    })
+}
+
+// ------------------------------------------------------------------ bib mapfile
+
+#[derive(Subcommand)]
+pub enum MapfileCmd {
+    /// Attribute bad/unreadable mapfile sectors to individual files in a scan session
+    Health(MapfileHealthArgs),
+    /// Export a GNU ddrescue (-m) domain mapfile covering selected session entries
+    Domain(MapfileDomainArgs),
+    /// Targeted sector re-imaging of ONLY the unreadable sectors of selected files
+    Retry(MapfileRetryArgs),
+}
+
+#[derive(Args)]
+pub struct MapfileHealthArgs {
+    /// Scan session file (.bibscan)
+    session: PathBuf,
+    /// Rescue mapfile (GNU ddrescue or JSON)
+    #[arg(long, value_name = "PATH")]
+    mapfile: PathBuf,
+    /// Partition byte offset on the imaged disk (default: from session target metadata)
+    #[arg(long, value_name = "BYTES", value_parser = fmt::parse_size)]
+    partition_offset: Option<u64>,
+    /// Show only files that have unreadable or untried sectors
+    #[arg(long)]
+    damaged_only: bool,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+pub struct MapfileDomainArgs {
+    /// Scan session file (.bibscan)
+    session: PathBuf,
+    /// Rescue mapfile (GNU ddrescue or JSON)
+    #[arg(long, value_name = "PATH")]
+    mapfile: PathBuf,
+    /// Comma-separated session entry IDs (from `bib list`)
+    #[arg(long, value_delimiter = ',', required = true)]
+    ids: Vec<i64>,
+    /// Destination GNU ddrescue (-m) domain mapfile path
+    #[arg(long, short = 'o', value_name = "DOMAIN_MAP")]
+    out: PathBuf,
+    /// Partition byte offset on the imaged disk (default: from session target metadata)
+    #[arg(long, value_name = "BYTES", value_parser = fmt::parse_size)]
+    partition_offset: Option<u64>,
+    /// Include only non-finished (bad/untried) ranges of the selected files
+    #[arg(long)]
+    bad_only: bool,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+pub struct MapfileRetryArgs {
+    /// Original failing source drive or device (opened strictly read-only)
+    source: PathBuf,
+    /// Existing destination image file to patch in place
+    #[arg(long, value_name = "DEST_IMG")]
+    image: PathBuf,
+    /// Existing rescue mapfile to update atomically
+    #[arg(long, value_name = "PATH")]
+    mapfile: PathBuf,
+    /// Scan session file (.bibscan)
+    #[arg(long, value_name = "SESSION")]
+    session: PathBuf,
+    /// Comma-separated session entry IDs (from `bib list`)
+    #[arg(long, value_delimiter = ',', required = true)]
+    ids: Vec<i64>,
+    /// Number of retry passes over each unreadable sector
+    #[arg(long, default_value_t = 3)]
+    retries: u32,
+    /// Partition byte offset on the imaged disk (default: from session target metadata)
+    #[arg(long, value_name = "BYTES", value_parser = fmt::parse_size)]
+    partition_offset: Option<u64>,
+    /// JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn mapfile(cmd: MapfileCmd) -> CliResult {
+    match cmd {
+        MapfileCmd::Health(a) => mapfile_health(a),
+        MapfileCmd::Domain(a) => mapfile_domain(a),
+        MapfileCmd::Retry(a) => mapfile_retry(a),
+    }
+}
+
+fn resolve_partition_offset(session: &ScanSession, override_off: Option<u64>) -> CliResult<u64> {
+    if let Some(off) = override_off {
+        return Ok(off);
+    }
+    Ok(session
+        .scan_meta()?
+        .map_or(0, |meta| meta.target.offset_bytes))
+}
+
+fn entry_extents(session: &ScanSession, entry: &SessionEntry) -> CliResult<Vec<ExtentRun>> {
+    if let Some(details) = session.entry_details(entry.id)? {
+        if !details.extents.is_empty() {
+            return Ok(details.extents);
+        }
+    }
+    if let Some(carved) = &entry.carved {
+        if entry.size > 0 {
+            return Ok(vec![ExtentRun {
+                logical_offset: 0,
+                phys_offset: Some(carved.offset),
+                len: entry.size,
+            }]);
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn extents_for_ids(session: &ScanSession, ids: &[i64]) -> CliResult<Vec<Vec<ExtentRun>>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let entry = session.get_entry(id)?.ok_or_else(|| {
+            EngineError::NotFound(format!("no session entry with id {id} (see `bib list`)"))
+        })?;
+        out.push(entry_extents(session, &entry)?);
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+struct FileHealthJson {
+    id: i64,
+    path: String,
+    size: u64,
+    #[serde(flatten)]
+    health: MapfileFileHealth,
+}
+
+#[derive(Serialize)]
+struct MapfileHealthReport {
+    session: PathBuf,
+    mapfile: PathBuf,
+    partition_offset: u64,
+    total_files: u64,
+    clean_files: u64,
+    damaged_files: u64,
+    total_bad_bytes: u64,
+    files: Vec<FileHealthJson>,
+}
+
+fn mapfile_health(a: MapfileHealthArgs) -> CliResult {
+    let session = ScanSession::open(&a.session)?;
+    let partition_offset = resolve_partition_offset(&session, a.partition_offset)?;
+    let overlay = MapfileOverlay::load(&a.mapfile, partition_offset, 512)?;
+
+    let mut filter = SessionFilter {
+        kind: Some(EntryKind::File),
+        hide_duplicates: false,
+        limit: bib_engine::session::MAX_PAGE,
+        ..SessionFilter::default()
+    };
+    let mut files = Vec::new();
+    let mut total_files = 0u64;
+    let mut clean_files = 0u64;
+    let mut damaged_files = 0u64;
+    let mut total_bad_bytes = 0u64;
+
+    loop {
+        let page = session.query_entries(&filter)?;
+        let n = page.entries.len() as u64;
+        for entry in page.entries {
+            let extents = entry_extents(&session, &entry)?;
+            let health = overlay.entry_health(&extents);
+            total_files += 1;
+            if health.is_clean {
+                clean_files += 1;
+            } else {
+                damaged_files += 1;
+                total_bad_bytes = total_bad_bytes.saturating_add(health.bad_bytes);
+            }
+            if !a.damaged_only || !health.is_clean {
+                files.push(FileHealthJson {
+                    id: entry.id,
+                    path: entry.path,
+                    size: entry.size,
+                    health,
+                });
+            }
+        }
+        filter.offset += n;
+        if n == 0 || filter.offset >= page.total {
+            break;
+        }
+    }
+
+    let report = MapfileHealthReport {
+        session: a.session,
+        mapfile: a.mapfile,
+        partition_offset,
+        total_files,
+        clean_files,
+        damaged_files,
+        total_bad_bytes,
+        files,
+    };
+
+    if a.json {
+        print_json(&report)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!(
+        "Mapfile health (partition offset {}): {} files ({} clean, {} damaged, {} bad)",
+        report.partition_offset,
+        fmt::count(report.total_files),
+        fmt::count(report.clean_files),
+        fmt::count(report.damaged_files),
+        fmt::bytes(report.total_bad_bytes)
+    );
+    if report.files.is_empty() {
+        println!("No matching files.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "{:>8}  {:>9}  {:>9}  {:>7}  {:>8}  PATH",
+        "ID", "SIZE", "BAD", "SECTORS", "STATUS"
+    );
+    for f in &report.files {
+        let status = if f.health.is_clean {
+            "clean"
+        } else {
+            "damaged"
+        };
+        println!(
+            "{:>8}  {:>9}  {:>9}  {:>7}  {:>8}  {}",
+            f.id,
+            fmt::bytes(f.size),
+            fmt::bytes(f.health.bad_bytes),
+            f.health.bad_sector_count,
+            status,
+            f.path
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+struct DomainExportJson {
+    session: PathBuf,
+    mapfile: PathBuf,
+    out: PathBuf,
+    partition_offset: u64,
+    entry_ids: Vec<i64>,
+    bad_only: bool,
+    bytes_written: usize,
+}
+
+fn mapfile_domain(a: MapfileDomainArgs) -> CliResult {
+    let session = ScanSession::open(&a.session)?;
+    let partition_offset = resolve_partition_offset(&session, a.partition_offset)?;
+    let overlay = MapfileOverlay::load(&a.mapfile, partition_offset, 512)?;
+    let extents_list = extents_for_ids(&session, &a.ids)?;
+    let domain_text = if a.bad_only {
+        overlay.export_bad_domain_map_for_entries(&extents_list)
+    } else {
+        overlay.export_domain_map_for_entries(&extents_list)
+    };
+    if let Some(parent) = a.out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&a.out, domain_text.as_bytes())?;
+    let report = DomainExportJson {
+        session: a.session,
+        mapfile: a.mapfile,
+        out: a.out.clone(),
+        partition_offset,
+        entry_ids: a.ids,
+        bad_only: a.bad_only,
+        bytes_written: domain_text.len(),
+    };
+    if a.json {
+        print_json(&report)?;
+    } else {
+        println!(
+            "Wrote ddrescue domain mapfile for {} entr(ies) to {} ({} bytes).",
+            report.entry_ids.len(),
+            a.out.display(),
+            report.bytes_written
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+struct RetryJson {
+    source: PathBuf,
+    image: PathBuf,
+    mapfile: PathBuf,
+    session: PathBuf,
+    entry_ids: Vec<i64>,
+    partition_offset: u64,
+    retries: u32,
+    #[serde(flatten)]
+    report: ImagingReport,
+}
+
+fn mapfile_retry(a: MapfileRetryArgs) -> CliResult {
+    let source = Source::open(&a.source)?;
+    let session = ScanSession::open(&a.session)?;
+    let partition_offset = resolve_partition_offset(&session, a.partition_offset)?;
+    let extents_list = extents_for_ids(&session, &a.ids)?;
+
+    let mut progress = fmt::Progress::new(a.json);
+    let mut on_progress = |p: &ImagingProgress| progress.update(&progress_line(p), false);
+    let stats = retry_entries_from_source_guarded(
+        source.raw_device().as_ref(),
+        Some(&a.source),
+        &a.image,
+        &a.mapfile,
+        partition_offset,
+        &extents_list,
+        a.retries,
+        None,
+        &mut on_progress,
+    )?;
+    progress.finish();
+
+    let completed = stats.completed;
+    let out = RetryJson {
+        source: a.source,
+        image: a.image,
+        mapfile: a.mapfile,
+        session: a.session,
+        entry_ids: a.ids,
+        partition_offset,
+        retries: a.retries,
+        report: stats,
+    };
+
+    if a.json {
+        print_json(&out)?;
+    } else {
+        println!(
+            "Targeted retry complete for {} entr(ies): rescued {} of {} ({} still bad).",
+            out.entry_ids.len(),
+            fmt::bytes(out.report.rescued_bytes),
+            fmt::bytes(out.report.source_len),
+            fmt::bytes(out.report.bad_bytes)
+        );
+    }
+    Ok(if completed {
         ExitCode::SUCCESS
     } else {
         crate::partial_exit()
