@@ -368,9 +368,8 @@ impl MountHandle {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let assigned =
                 parse_net_use_drive(&stdout, &target_drive).unwrap_or_else(|| target_drive.clone());
-            if let HandleBackend::WebDav { mounted_drive, .. } = &self.backend {
-                *lock(mounted_drive) = Some(assigned.clone());
-            }
+            let HandleBackend::WebDav { mounted_drive, .. } = &self.backend;
+            *lock(mounted_drive) = Some(assigned.clone());
             Ok(assigned)
         }
         #[cfg(not(windows))]
@@ -485,7 +484,7 @@ impl MountServer {
         #[cfg(windows)]
         {
             let server = Self::start_webdav(ctx, opts)?;
-            return Ok(MountHandle::from_webdav(server));
+            Ok(MountHandle::from_webdav(server))
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -744,7 +743,7 @@ pub fn mount(handle: &MountHandle, mountpoint: &Path) -> Result<()> {
         let mp = mountpoint.to_string_lossy();
         let drive = normalize_windows_drive(&mp);
         handle.mount_drive(drive.as_deref())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     {
@@ -778,10 +777,10 @@ pub fn unmount(mountpoint: &Path) -> Result<()> {
         if out.status.success() {
             return Ok(());
         }
-        return Err(EngineError::Io(std::io::Error::other(format!(
+        Err(EngineError::Io(std::io::Error::other(format!(
             "net use {drive} /delete /y failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        ))));
+        ))))
     }
     #[cfg(not(windows))]
     {
@@ -1560,6 +1559,7 @@ fn mount_proc(shared: &Shared, proc_: u32, args: &[u8], _caller: Caller) -> Opti
 
 // ---------------------------------------------------------------------- NFS
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn ms_to_nfstime(ms: i64) -> (u32, u32) {
     if ms <= 0 {
         return (0, 0);

@@ -833,6 +833,7 @@ fn image_new_flags_and_mapfile_health_domain_retry() {
         &entry_id_str,
         "--out",
         s(&domain_map),
+        "--allow-same-device",
         "--json",
     ]);
     assert!(dom["bytes_written"].as_u64().unwrap() > 0);

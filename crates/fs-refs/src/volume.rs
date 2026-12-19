@@ -479,6 +479,24 @@ fn parse_inline_data(av: &[u8], size: u64) -> Option<Vec<u8>> {
     if want > av.len() {
         return None;
     }
+    // 0. Real Windows ReFS 3.11–3.14 resident `$DATA` descriptor:
+    //    `av[0x08]` = descriptor offset (`0x0C`), `av[desc_off]` = descriptor header
+    //    length (`0x30`), `av[desc_off + 0x14]` = logical size (`u64`), and inline
+    //    bytes start immediately at `desc_off + desc_hdr_len` (`0x3C`).
+    if av.len() >= 0x3C {
+        let desc_off = le32(av, 0x08) as usize;
+        if desc_off >= 0x0C && desc_off.checked_add(0x28).is_some_and(|e| e <= av.len()) {
+            let desc_hdr_len = le32(av, desc_off) as usize;
+            let desc_size = le64(av, desc_off + 0x14);
+            if desc_hdr_len >= 0x28 && desc_size == size {
+                if let Some(data_off) = desc_off.checked_add(desc_hdr_len) {
+                    if data_off.checked_add(want).is_some_and(|e| e <= av.len()) {
+                        return Some(slice(av, data_off, want).to_vec());
+                    }
+                }
+            }
+        }
+    }
     // 1. Explicit `(data_offset, data_size)` at `+0x04` and `+0x08`.
     if av.len() >= 12 {
         let off = le32(av, 4) as usize;
@@ -603,10 +621,10 @@ fn parse_v3_data(
         }
     }
     // Resident / inline file data (ReFS 3.11–3.14, < 2 KiB, or empty file).
-    if *alloc == 0 {
-        if let Some(bytes) = parse_inline_data(av, *size) {
-            return Data::Resident(bytes);
-        }
+    // Note: Real ReFS 3.14 sets `alloc` to the 8-byte-aligned inline size (e.g. 32
+    // for a 30-byte file), not 0, so always check inline data when no extent runs exist.
+    if let Some(bytes) = parse_inline_data(av, *size) {
+        return Data::Resident(bytes);
     }
     if *size == 0 && *alloc == 0 {
         return Data::Resident(Vec::new());

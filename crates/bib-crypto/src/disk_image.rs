@@ -322,9 +322,33 @@ impl EncrcdsaHeader {
                 tdes.cbc_decrypt(iv, &mut pt);
                 8usize
             }
+            ENCRCDSA_ALG_APPLE_AES
+                if self.blob_enc_key_bits == 192 && self.blob_enc_iv.len() == 8 =>
+            {
+                if !pt.len().is_multiple_of(8) {
+                    return Err(CryptoError::Corrupt(
+                        "invalid 3DES keyblob parameters".into(),
+                    ));
+                }
+                let dk = pbkdf2(
+                    HashAlg::Sha1,
+                    passphrase,
+                    &self.kdf_salt,
+                    self.kdf_iteration_count,
+                    24,
+                )?;
+                let mut iv = [0u8; 8];
+                if let Some(src) = self.blob_enc_iv.get(..8) {
+                    iv.copy_from_slice(src);
+                }
+                let tdes = TripleDes::new(&dk)?;
+                tdes.cbc_decrypt(iv, &mut pt);
+                8usize
+            }
             ENCRCDSA_ALG_AES | ENCRCDSA_ALG_APPLE_AES => {
                 let key_len = match self.blob_enc_key_bits {
                     128 => 16usize,
+                    192 => 24usize,
                     256 => 32usize,
                     b => {
                         return Err(CryptoError::Unsupported(format!(

@@ -301,8 +301,15 @@ fn real_macos_encrypted_sparsebundle() {
     assert_eq!(info.token.version, 2, "expected encrcdsa v2 token");
     assert!(info.size > 0 && info.band_size > 0);
     eprintln!(
-        "probed encrypted sparsebundle: size={} band_size={} block_size={} kdf_iters={}",
-        info.size, info.band_size, info.token.block_size, info.token.kdf_iteration_count
+        "probed encrypted sparsebundle: size={} band_size={} block_size={} kdf_iters={} blob_alg=0x{:x} blob_bits={} iv_len={} blob_len={}",
+        info.size,
+        info.band_size,
+        info.token.block_size,
+        info.token.kdf_iteration_count,
+        info.token.blob_enc_algorithm,
+        info.token.blob_enc_key_bits,
+        info.token.blob_enc_iv.len(),
+        info.token.encrypted_keyblob.len(),
     );
 
     let wrong = EncryptedSparsebundleDevice::open(&sb_path, b"wrong-passphrase-for-bringitback");

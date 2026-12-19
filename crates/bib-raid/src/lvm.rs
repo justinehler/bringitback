@@ -1475,6 +1475,7 @@ fn build_vg(
                 }
                 "snapshot" => {
                     if let Some(cow_name) = &seg.cow_store_lv {
+                        let cow_exists = parsed.contains_key(cow_name) && cow_name != &lv.name;
                         let cow_is_visible = parsed
                             .get(cow_name)
                             .is_some_and(|c| c.visible == Some(true));
@@ -1482,11 +1483,13 @@ fn build_vg(
                             lv.name.strip_prefix("snapshot").is_some_and(|rest| {
                                 !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
                             });
-                        if (lv.visible != Some(true) || is_lvm_snapshot_link) && cow_is_visible {
+                        if (is_lvm_snapshot_link && cow_exists)
+                            || (lv.visible != Some(true) && cow_is_visible)
+                        {
                             // Classic LVM2 layout: internal `snapshot<N>` link LV points
-                            // `cow_store` at the user-named visible snapshot LV (real LVM2
-                            // writes `VISIBLE` on both `snapshot0` and the COW LV). Expose
-                            // under `cow_name` and hide `snapshot<N>`.
+                            // `cow_store` at the user-named snapshot LV (real LVM2 puts
+                            // `VISIBLE` on `snapshot0` and omits `VISIBLE` on `cow_store`).
+                            // Expose under `cow_name` and hide `snapshot<N>`.
                             internal.insert(lv.name.clone());
                             snapshot_aliases.insert(cow_name.clone(), lv.name.clone());
                         } else {
@@ -3063,7 +3066,7 @@ stripes = ["pv0", 0]
 }}
 cow_snap {{
 id = "COWS01-1111-2222-3333-4444-5555-666666"
-status = ["READ", "WRITE", "VISIBLE"]
+status = ["READ", "WRITE"]
 segment1 {{
 start_extent = 0
 extent_count = 2
