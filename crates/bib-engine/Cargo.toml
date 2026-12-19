@@ -32,7 +32,7 @@ fs-jfs.workspace = true
 # Inflate for ZIP / gzip archive and Office document previews (pure Rust).
 miniz_oxide.workspace = true
 plist = { version = "1.7", default-features = false }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -46,10 +46,10 @@ libc = "0.2"
 bib-raid.workspace = true
 apfs-testgen.workspace = true
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
-aes = "0.8"
-base64 = "0.22"
-hmac = "0.12"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+aes = "0.9"
+base64 = "0.23"
+hmac = "0.13"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 tempfile = "3"
 
 [lints]
