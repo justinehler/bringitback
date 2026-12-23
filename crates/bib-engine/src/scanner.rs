@@ -157,6 +157,10 @@ pub struct ScanConfig {
     /// EXIF/ID3/PDF/OOXML/MP4 metadata via [`bib_carver::auto_name::suggest_name`].
     /// Off by default so existing workflows keep `carved_NNNNNN.ext` names.
     pub auto_name_carved: bool,
+    /// When `true`, `Scanner::run` builds only the fast B-tree browse indexes before
+    /// completing and leaves the FTS5 trigram rebuild (`ScanSession::ensure_fts_index`)
+    /// for the caller to run in the background.
+    pub defer_fts: bool,
 }
 
 impl Default for ScanConfig {
@@ -171,6 +175,7 @@ impl Default for ScanConfig {
             skip_live_extents: false,
             custom_rules: Vec::new(),
             auto_name_carved: false,
+            defer_fts: false,
         }
     }
 }
@@ -423,7 +428,10 @@ pub struct Scanner {
 enum Msg {
     Fs(ScanEvent),
     FsDone(std::result::Result<(), BibFsError>),
-    Hit(CarvedFile),
+    Hit(
+        CarvedFile,
+        Option<bib_carver::auto_name::AutoNameSuggestion>,
+    ),
     Carve(CarveProgress),
     CarveDone(std::result::Result<CarveSummary, String>),
     /// The driver is about to start the fused block sweep; reply with the live extents
@@ -443,6 +451,7 @@ struct EngineSweep {
     tx: SyncSender<Msg>,
     dev: Arc<dyn BlockDevice>,
     config: CarveConfig,
+    auto_name_carved: bool,
     used: bool,
 }
 
@@ -466,12 +475,24 @@ impl BlockSweep for EngineSweep {
         // A dropped reply means the scan is failing; the stop flag is set by then.
         self.config.skip_extents = reply_rx.recv().ok().flatten();
         let tx = &self.tx;
+        let dev_ref: &dyn BlockDevice = self.dev.as_ref();
+        let auto_name = self.auto_name_carved;
         let r = catch_unwind(AssertUnwindSafe(|| {
             Carver::new().carve_stream_observed_pipelined(
-                self.dev.as_ref(),
+                dev_ref,
                 &self.config,
                 |h| {
-                    let _ = tx.send(Msg::Hit(h));
+                    let sugg = auto_name
+                        .then(|| {
+                            bib_carver::auto_name::suggest_name(
+                                &dev_ref,
+                                h.offset,
+                                h.size,
+                                h.extension,
+                            )
+                        })
+                        .flatten();
+                    let _ = tx.send(Msg::Hit(h, sugg));
                 },
                 |p| {
                     let _ = tx.send(Msg::Carve(p));
@@ -539,7 +560,10 @@ struct RunState<'a> {
     pending: Vec<ExtentRange>,
     live_pending: Vec<ExtentRange>,
     pending_fs: Vec<bib_fs::FsEntry>,
-    hits: Vec<CarvedFile>,
+    hits: Vec<(
+        CarvedFile,
+        Option<bib_carver::auto_name::AutoNameSuggestion>,
+    )>,
     entries: u64,
     deleted: u64,
     carved: u64,
@@ -552,10 +576,6 @@ struct RunState<'a> {
     last_fs_flush: Instant,
     /// `pending_fs` holds orphans found by a block sweep.
     pending_orphans: bool,
-    /// Target device read for metadata-driven auto-naming of carved hits.
-    carve_dev: Arc<dyn BlockDevice>,
-    /// Whether to run [`bib_carver::auto_name::suggest_name`] on carved hits.
-    auto_name_carved: bool,
     /// Collision counter per lowercase `(virtual_folder, filename)` key for auto-named hits.
     used_auto_paths: HashMap<String, u32>,
 }
@@ -663,40 +683,35 @@ impl RunState<'_> {
         }
         self.merge_pending(self.index.is_empty());
         let mut batch: Vec<CarvedInsert> = Vec::with_capacity(self.hits.len());
-        for mut h in self.hits.drain(..) {
+        for (mut h, sugg) in self.hits.drain(..) {
             let overlap = self.index.overlap_bytes(h.offset, h.size);
             let mut virtual_folder = None;
             let mut fs_meta = serde_json::Value::Null;
-            if self.auto_name_carved {
-                let dev_ref: &dyn bib_io::BlockDevice = self.carve_dev.as_ref();
-                if let Some(sugg) =
-                    bib_carver::auto_name::suggest_name(&dev_ref, h.offset, h.size, h.extension)
-                {
-                    let folder_key = sugg.folder.as_deref().unwrap_or("");
-                    let key = format!(
-                        "{}/{}",
-                        folder_key.to_ascii_lowercase(),
-                        sugg.filename.to_ascii_lowercase()
-                    );
-                    let count = self.used_auto_paths.entry(key).or_insert(0);
-                    *count = count.saturating_add(1);
-                    let final_name = if *count == 1 {
-                        sugg.filename
-                    } else {
-                        disambiguate_filename(&sugg.filename, *count)
-                    };
-                    h.suggested_name = final_name;
-                    virtual_folder = sugg.folder;
-                    fs_meta = serde_json::json!({
-                        "auto_name": {
-                            "source": sugg.source_tag,
-                            "date": sugg.date,
-                            "title": sugg.title,
-                            "camera_or_artist": sugg.camera_or_artist,
-                            "raw_offset": h.offset,
-                        }
-                    });
-                }
+            if let Some(sugg) = sugg {
+                let folder_key = sugg.folder.as_deref().unwrap_or("");
+                let key = format!(
+                    "{}/{}",
+                    folder_key.to_ascii_lowercase(),
+                    sugg.filename.to_ascii_lowercase()
+                );
+                let count = self.used_auto_paths.entry(key).or_insert(0);
+                *count = count.saturating_add(1);
+                let final_name = if *count == 1 {
+                    sugg.filename
+                } else {
+                    disambiguate_filename(&sugg.filename, *count)
+                };
+                h.suggested_name = final_name;
+                virtual_folder = sugg.folder;
+                fs_meta = serde_json::json!({
+                    "auto_name": {
+                        "source": sugg.source_tag,
+                        "date": sugg.date,
+                        "title": sugg.title,
+                        "camera_or_artist": sugg.camera_or_artist,
+                        "raw_offset": h.offset,
+                    }
+                });
             }
             batch.push(CarvedInsert {
                 hit: h,
@@ -771,8 +786,8 @@ impl RunState<'_> {
             }
             Msg::Fs(ScanEvent::Warning(w)) => self.warn(w)?,
             Msg::FsDone(r) => out.metadata = Some(r),
-            Msg::Hit(h) => {
-                self.hits.push(h);
+            Msg::Hit(h, sugg) => {
+                self.hits.push((h, sugg));
                 if self.hits.len() >= CARVE_BATCH
                     || (self.carved > 0 && self.last_hit_flush.elapsed() >= HIT_FLUSH_EVERY)
                 {
@@ -1122,8 +1137,6 @@ impl Scanner {
             last_hit_flush: Instant::now(),
             last_fs_flush: Instant::now(),
             pending_orphans: false,
-            carve_dev: Arc::clone(&target.device),
-            auto_name_carved: config.auto_name_carved,
             used_auto_paths: HashMap::new(),
         };
         for w in early_warnings {
@@ -1176,6 +1189,7 @@ impl Scanner {
                     tx: tx.clone(),
                     dev: Arc::clone(&target.device),
                     config: carve_config(config, block_size, carve_start, &stop),
+                    auto_name_carved: config.auto_name_carved,
                     used: false,
                 });
                 s.spawn(move || {
@@ -1246,18 +1260,30 @@ impl Scanner {
             let (tx, rx) = sync_channel::<Msg>(256);
             std::thread::scope(|s| {
                 let dev = Arc::clone(&target.device);
+                let auto_name = config.auto_name_carved;
                 let cc = CarveConfig {
                     skip_extents,
                     ..carve_config(config, block_size, carve_start, &stop)
                 };
                 s.spawn(move || {
                     let hit_tx = tx.clone();
+                    let dev_ref: &dyn BlockDevice = dev.as_ref();
                     let r = catch_unwind(AssertUnwindSafe(|| {
                         Carver::new().carve_stream_pipelined(
-                            dev.as_ref(),
+                            dev_ref,
                             &cc,
                             |h| {
-                                let _ = hit_tx.send(Msg::Hit(h));
+                                let sugg = auto_name
+                                    .then(|| {
+                                        bib_carver::auto_name::suggest_name(
+                                            &dev_ref,
+                                            h.offset,
+                                            h.size,
+                                            h.extension,
+                                        )
+                                    })
+                                    .flatten();
+                                let _ = hit_tx.send(Msg::Hit(h, sugg));
                             },
                             |p| {
                                 let _ = hit_tx.send(Msg::Carve(p));
@@ -1410,8 +1436,14 @@ impl Scanner {
         meta.updated_at = now_ms();
         meta.finished_at = Some(meta.updated_at);
         state.session.put_scan_meta(&meta)?;
-        // Browsing and search indexes are built once, after the bulk inserts.
-        if let Err(e) = state.session.ensure_query_indexes() {
+        // Browsing indexes are built once, after the bulk inserts; callers that set
+        // `defer_fts` rebuild the trigram search index asynchronously after reporting Done.
+        let idx_res = if config.defer_fts {
+            state.session.ensure_browse_indexes()
+        } else {
+            state.session.ensure_query_indexes()
+        };
+        if let Err(e) = idx_res {
             state.warn(format!("could not build the browsing indexes: {e}"))?;
         }
 
@@ -1514,12 +1546,12 @@ mod tests {
             last_hit_flush: Instant::now(),
             last_fs_flush: Instant::now(),
             pending_orphans: false,
-            carve_dev: Arc::new(bib_io::MemoryBlockDevice::new(vec![0u8; 4096])),
-            auto_name_carved: false,
             used_auto_paths: HashMap::new(),
         };
         let mut out = Outcome::default();
-        state.handle(Msg::Hit(hit(1, 8192)), &mut out).unwrap();
+        state
+            .handle(Msg::Hit(hit(1, 8192), None), &mut out)
+            .unwrap();
         state
             .handle(
                 Msg::Carve(CarveProgress {

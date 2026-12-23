@@ -232,6 +232,19 @@ pub(crate) struct FolderInfo {
     pub deleted: bool,
 }
 
+/// Most file records buffered during [`Index::load`] so [`emit_view`] can emit them
+/// without a second pass over the catalog leaves. Larger catalogs drop the buffer and
+/// stream files in a coalesced leaf pass so memory stays bounded.
+const MAX_BUFFERED_FILES: usize = 65_536;
+
+/// A file record buffered during [`Index::load`].
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedFile {
+    pub parent_id: u32,
+    pub name: String,
+    pub rec: FileRec,
+}
+
 /// What one pass over a catalog view's leaves learned.
 #[derive(Debug, Default)]
 pub(crate) struct Index {
@@ -246,43 +259,45 @@ pub(crate) struct Index {
     pub deleted_parents: HashSet<u32>,
     pub hidden: HashSet<u32>,
     pub leaves: Vec<u32>,
+    /// Buffered file records when requested and within [`MAX_BUFFERED_FILES`].
+    pub files: Option<Vec<IndexedFile>>,
     pub warnings: Vec<String>,
 }
 
 impl Index {
-    /// Reads every leaf of `tree` once. With `slack`, deleted records surviving in leaf
-    /// slack are carved into it.
+    /// Reads every leaf of `tree` once in coalesced chunks. With `slack`, deleted
+    /// records surviving in leaf slack are carved into it. With `keep_files`, file
+    /// records up to [`MAX_BUFFERED_FILES`] are retained so [`emit_view`] can avoid
+    /// re-reading the catalog leaves.
     pub(crate) fn load(
         tree: &BTree,
         now: Option<&ItemIds>,
         mut slack: Option<(&mut Recovered, &Plausibility)>,
+        keep_files: bool,
         opts: &ScanOptions,
         em: &mut Emitter<'_>,
         phase: &str,
     ) -> Result<Self, BibFsError> {
+        opts.check_cancelled()?;
         let mut ix = Index::default();
-        ix.leaves = tree.leaf_nodes(&mut ix.warnings);
+        if keep_files {
+            ix.files = Some(Vec::new());
+        }
         let private: Vec<u16> = encode_name(PRIVATE_DIR_NAME);
-        let total = ix.leaves.len() as u64;
-        let leaves = ix.leaves.clone();
-        for (i, &n) in leaves.iter().enumerate() {
-            if i % 64 == 0 {
+        let mut tree_warnings = Vec::new();
+        let mut visited = 0u64;
+        ix.leaves = tree.for_each_leaf(&mut tree_warnings, &mut |n, bytes| {
+            if visited.is_multiple_of(64) {
                 opts.check_cancelled()?;
-                em.progress(phase, i as u64, total);
+                em.progress(phase, visited, 0);
             }
-            let bytes = match tree.read_node(n) {
-                Ok(b) => b,
-                Err(e) => {
-                    ix.warnings.push(format!("catalog node {n}: {e}"));
-                    continue;
-                }
-            };
-            let node = match Node::parse(&bytes) {
+            visited += 1;
+            let node = match Node::parse(bytes) {
                 Ok(x) if x.desc.kind == KIND_LEAF => x,
-                Ok(_) => continue,
+                Ok(_) => return Ok(true),
                 Err(e) => {
                     ix.warnings.push(format!("catalog node {n}: {e}"));
-                    continue;
+                    return Ok(true);
                 }
             };
             for r in 0..node.len() {
@@ -332,7 +347,20 @@ impl Index {
                             .strip_prefix("iNode")
                             .and_then(|d| d.parse::<u32>().ok())
                         {
-                            ix.inodes.insert(num, (key.parent_id, f));
+                            ix.inodes.insert(num, (key.parent_id, f.clone()));
+                        }
+                        if let Some(files) = ix.files.as_mut() {
+                            if f.file_id >= CNID_ROOT && (opts.include_live || deleted) {
+                                if files.len() < MAX_BUFFERED_FILES {
+                                    files.push(IndexedFile {
+                                        parent_id: key.parent_id,
+                                        name,
+                                        rec: f,
+                                    });
+                                } else {
+                                    ix.files = None;
+                                }
+                            }
                         }
                     }
                     CatalogRecord::Thread(t) => {
@@ -352,8 +380,10 @@ impl Index {
                     0,
                 );
             }
-        }
-        em.progress(phase, total, total);
+            Ok(true)
+        })?;
+        ix.warnings.splice(0..0, tree_warnings);
+        em.progress(phase, visited, visited);
         // Hard-link targets must live in the private folder.
         let hidden = ix.hidden.clone();
         ix.inodes.retain(|_, (p, _)| hidden.contains(p));
@@ -863,68 +893,117 @@ pub(crate) fn emit_view(
             opts,
         )?;
     }
-    // Files, streamed from a second pass over the leaves.
-    let total = ix.leaves.len() as u64;
-    for (i, &n) in ix.leaves.iter().enumerate() {
-        if i % 64 == 0 {
-            opts.check_cancelled()?;
-            em.progress("files", i as u64, total);
-        }
-        let Ok(bytes) = tree.read_node(n) else {
-            continue;
-        };
-        let Ok(node) = Node::parse(&bytes) else {
-            continue;
-        };
-        if node.desc.kind != KIND_LEAF {
-            continue;
-        }
-        for r in 0..node.len() {
-            let Some((key, CatalogRecord::File(f), _)) =
-                node.record(r).and_then(|b| parse_record_at(b, 0))
-            else {
-                continue;
-            };
-            if ix.hidden.contains(&key.parent_id) || f.file_id < CNID_ROOT {
-                continue;
+    // Files: emit directly from the buffered records when they fit in memory, else
+    // stream them in a single coalesced pass over the leaves.
+    if let Some(files) = &ix.files {
+        let total = files.len() as u64;
+        for (i, item) in files.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                opts.check_cancelled()?;
+                em.progress("files", i as u64, total);
             }
-            let (id, deleted) = classify(now, f.file_id, f.dates.create, false);
-            if !opts.include_live && !deleted {
-                continue;
-            }
-            let (ppath, pid) = paths.place_parent(ix, key.parent_id);
-            let name = key.display_name();
-            let (name, path) = if deleted {
-                let path = join(&ppath, &name);
-                (name, path)
-            } else {
-                paths.claim_file(&ppath, &name, id)
-            };
-            let e = file_entry(
+            emit_view_file(
                 ctx,
-                Args {
-                    id,
-                    parent_id: Some(pid),
-                    parent_cnid: key.parent_id,
-                    name,
-                    path,
-                    deleted,
-                    source: if deleted {
-                        deleted_source
-                    } else {
-                        EntrySource::Live
-                    },
-                    use_live_trees: id == u64::from(f.file_id),
-                    extra: Vec::new(),
-                },
-                &f,
-            );
-            em.push(e, opts)?;
+                paths,
+                now,
+                deleted_source,
+                opts,
+                em,
+                item.parent_id,
+                &item.name,
+                &item.rec,
+            )?;
         }
+        em.progress("files", total, total);
+    } else {
+        let total = ix.leaves.len() as u64;
+        let mut visited = 0u64;
+        tree.for_each_selected_node(&ix.leaves, &mut |_n, bytes| {
+            if visited.is_multiple_of(64) {
+                opts.check_cancelled()?;
+                em.progress("files", visited, total);
+            }
+            visited += 1;
+            let Ok(node) = Node::parse(bytes) else {
+                return Ok(true);
+            };
+            if node.desc.kind != KIND_LEAF {
+                return Ok(true);
+            }
+            for r in 0..node.len() {
+                let Some((key, CatalogRecord::File(f), _)) =
+                    node.record(r).and_then(|b| parse_record_at(b, 0))
+                else {
+                    continue;
+                };
+                let name = key.display_name();
+                emit_view_file(
+                    ctx,
+                    paths,
+                    now,
+                    deleted_source,
+                    opts,
+                    em,
+                    key.parent_id,
+                    &name,
+                    &f,
+                )?;
+            }
+            Ok(true)
+        })?;
+        em.progress("files", total, total);
     }
-    em.progress("files", total, total);
     em.flush();
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_view_file(
+    ctx: &Ctx<'_>,
+    paths: &mut Paths,
+    now: Option<&ItemIds>,
+    deleted_source: EntrySource,
+    opts: &ScanOptions,
+    em: &mut Emitter<'_>,
+    parent_id: u32,
+    raw_name: &str,
+    f: &FileRec,
+) -> Result<(), BibFsError> {
+    let ix = ctx.index;
+    if ix.hidden.contains(&parent_id) || f.file_id < CNID_ROOT {
+        return Ok(());
+    }
+    let (id, deleted) = classify(now, f.file_id, f.dates.create, false);
+    if !opts.include_live && !deleted {
+        return Ok(());
+    }
+    let (ppath, pid) = paths.place_parent(ix, parent_id);
+    let (name, path) = if deleted {
+        let path = join(&ppath, raw_name);
+        (raw_name.to_string(), path)
+    } else {
+        paths.claim_file(&ppath, raw_name, id)
+    };
+    let e = file_entry(
+        ctx,
+        Args {
+            id,
+            parent_id: Some(pid),
+            parent_cnid: parent_id,
+            name,
+            path,
+            deleted,
+            source: if deleted {
+                deleted_source
+            } else {
+                EntrySource::Live
+            },
+            use_live_trees: id == u64::from(f.file_id),
+            extra: Vec::new(),
+        },
+        f,
+    );
+    em.push(e, opts)
 }
 
 /// A recovered item chosen for emission.

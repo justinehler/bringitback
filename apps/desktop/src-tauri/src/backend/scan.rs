@@ -203,17 +203,6 @@ impl Live {
             self.counts.deleted += 1;
         }
     }
-
-    pub(super) fn reset_counts(&mut self) {
-        self.counts = ScanCounts {
-            checkpoints: self.history.len() as u64,
-            ..ScanCounts::default()
-        };
-        self.carved = CarvedSummary::default();
-        self.hits = vec![0; MAP_BUCKETS as usize];
-        self.seen.clear();
-        self.deleted_seen.clear();
-    }
 }
 
 pub(super) fn phase_key(phase: &str) -> PhaseKey {
@@ -634,6 +623,7 @@ impl Backend {
             skip_live_extents: true,
             custom_rules: self.compiled_rules(),
             auto_name_carved: h.auto_name_carved,
+            defer_fts: true,
         };
         let scanner = Scanner::new(self.inner.registry.clone());
         let summary = scanner.run(&source, &config, &mut session, &mut |ev| {
@@ -895,7 +885,7 @@ impl Backend {
                     // Folders' inode numbers (only in their details), so entries pushed
                     // before the UI pulls their folder still get their parent inode.
                     for chunk in new_dirs.chunks(1024) {
-                        let Ok(rows) = reader.entries_by_ids(chunk) else {
+                        let Ok(rows) = reader.entries_by_ids_summary(chunk) else {
                             break;
                         };
                         let mut live = lock(&h.live);
@@ -910,7 +900,7 @@ impl Backend {
                     if !updated_ids.is_empty() {
                         const UPSERT_CHUNK: usize = 1024;
                         for chunk in updated_ids.chunks(UPSERT_CHUNK) {
-                            let Ok(rows) = reader.entries_by_ids(chunk) else {
+                            let Ok(rows) = reader.entries_by_ids_summary(chunk) else {
                                 break;
                             };
                             let entries = {
@@ -1027,41 +1017,37 @@ impl Backend {
         }
         self.emit_progress(h, true);
         let cancelled = state == ScanState::Cancelled || h.cancel_requested.load(Ordering::Acquire);
-        // Content verification (TRIM) of deleted files runs after the scan reports
-        // done, so the results are browsable without waiting for it.
-        let mut verify_ctx = None;
-        if cancelled {
-            // Cancelled scans must stop promptly without reopening a slow drive or
-            // running disk-reading deduplication/verification passes.
-            if let Ok(s) = EngineSession::open(&h.main.path) {
-                let _ = deduplicate_session(&s);
-                s.checkpoint_wal();
-            }
-        } else {
-            let creds = h.creds();
-            let stop = Arc::clone(&lock(&h.stop));
-            match EngineSession::open(&h.main.path)
-                .map_err(BridgeError::from)
-                .and_then(|s| open_recovery_ctx_paced(&self.inner, s, creds.as_ref(), stop))
-            {
-                Ok(ctx) => {
-                    let _ = deduplicate(&ctx);
-                    ctx.session().checkpoint_wal();
-                    verify_ctx = Some(ctx);
-                }
-                Err(_) => {
-                    if let Ok(s) = EngineSession::open(&h.main.path) {
-                        let _ = deduplicate_session(&s);
-                        s.checkpoint_wal();
-                    }
-                }
-            }
+        // Fast metadata-only deduplication runs before Done (zero disk seeks). Disk-reading
+        // cross-tier deduplication, FTS5 trigram rebuild, filesystem pre-mount, and deleted
+        // content verification run after Done so results are immediately browsable.
+        if let Ok(s) = EngineSession::open(&h.main.path) {
+            let _ = deduplicate_session(&s);
+            s.checkpoint_wal();
         }
         if h.closed.load(Ordering::Acquire) {
             return;
         }
         self.refresh_from_db(h);
-        if lock(&h.active).is_none() {
+        self.checkpoint_recent(&h.main.path);
+        let will_page = {
+            let mut live = lock(&h.live);
+            live.state = state;
+            live.phase_label = match state {
+                ScanState::Done => "Scan complete".into(),
+                ScanState::Cancelled => "Scan stopped".into(),
+                _ => "Scan stopped by an error".into(),
+            };
+            if state == ScanState::Done {
+                live.bytes_done = live.bytes_total;
+            }
+            live.eta = None;
+            live.finished_ms = Some(now_ms());
+            self.inner.pull_mode && (live.counts.found + live.counts.folders) > 25_000
+        };
+        // Emit Done progress BEFORE any Reset so large scans transition cleanly into paged
+        // mode without starting a wasted full pull first.
+        self.emit_progress(h, true);
+        if lock(&h.active).is_none() && !will_page {
             let entries = if self.inner.pull_mode {
                 Vec::new()
             } else {
@@ -1075,24 +1061,8 @@ impl Backend {
                 },
             );
         }
-        self.checkpoint_recent(&h.main.path);
-        {
-            let mut live = lock(&h.live);
-            live.state = state;
-            live.phase_label = match state {
-                ScanState::Done => "Scan complete".into(),
-                ScanState::Cancelled => "Scan stopped".into(),
-                _ => "Scan stopped by an error".into(),
-            };
-            if state == ScanState::Done {
-                live.bytes_done = live.bytes_total;
-            }
-            live.eta = None;
-            live.finished_ms = Some(now_ms());
-        }
-        self.emit_progress(h, true);
-        if let Some(ctx) = verify_ctx.filter(|_| state == ScanState::Done) {
-            self.verify_after_scan(h, &ctx);
+        if !cancelled && state == ScanState::Done {
+            self.post_scan_background(h);
         }
         // A very short scan can finish before the UI subscribed: say it once more.
         let me = self.clone();
@@ -1107,19 +1077,74 @@ impl Backend {
             });
     }
 
-    /// Probes the content of deleted files (zeroed by TRIM, or overwritten by other
-    /// data) on the scan's worker after it reported done, then refreshes the counters
-    /// and the listing once. Stops when the scan is cancelled or closed.
-    fn verify_after_scan(&self, h: &Arc<ScanHandle>, ctx: &RecoveryContext) {
+    /// Runs post-completion background work after Done is reported so large scans finish
+    /// immediately: builds FTS5 trigram search index, pre-mounts the filesystem target for
+    /// instant preview clicks, confirms content-level cross-tier duplicates, and verifies
+    /// deleted files for TRIM-zeroed blocks.
+    fn post_scan_background(&self, h: &Arc<ScanHandle>) {
         let stopped =
             || h.cancel_requested.load(Ordering::Acquire) || h.closed.load(Ordering::Acquire);
-        let report = bib_engine::verify::verify_deleted(ctx, VERIFY_LIMIT, &stopped);
+        if stopped() {
+            return;
+        }
+        let creds = h.creds();
+        // Pre-mount the UNPACED shared filesystem target so the user's first interactive
+        // preview click does not block behind a cold mount (never seed a PacedBlockDevice
+        // target, or interactive previews would deadlock on their own DeviceGate).
+        if lock(&h.main.shared_target).is_none() {
+            let seeded_source = lock(&h.main.shared_source).clone();
+            if let Ok(s) = EngineSession::open(&h.main.path) {
+                if let Ok(unpaced) =
+                    open_recovery_ctx_with_source(&self.inner, s, seeded_source, creds.as_ref())
+                {
+                    h.main.seed_target(unpaced.share_target());
+                }
+            }
+        }
+        if stopped() {
+            return;
+        }
+        let stop = Arc::clone(&lock(&h.stop));
+        let Ok(ctx) = EngineSession::open(&h.main.path)
+            .map_err(BridgeError::from)
+            .and_then(|s| open_recovery_ctx_paced(&self.inner, s, creds.as_ref(), stop))
+        else {
+            if let Ok(s) = EngineSession::open(&h.main.path) {
+                let _ = s.ensure_fts_index();
+                s.checkpoint_wal();
+            }
+            return;
+        };
+        if stopped() {
+            return;
+        }
+        // Build the FTS5 trigram search index asynchronously after Done.
+        let _ = ctx.session().ensure_fts_index();
+        if stopped() {
+            return;
+        }
+        let dedup_changed = deduplicate(&ctx)
+            .map(|r| r.duplicates > 0)
+            .unwrap_or(false);
+        if stopped() {
+            return;
+        }
+        let verify_changed = bib_engine::verify::verify_deleted(&ctx, VERIFY_LIMIT, &stopped)
+            .map(|r| r.checked > 0)
+            .unwrap_or(false);
         ctx.session().checkpoint_wal();
-        if stopped() || report.map_or(true, |r| r.checked == 0) {
+        if stopped() || (!dedup_changed && !verify_changed) {
             return;
         }
         self.refresh_from_db(h);
-        if lock(&h.active).is_none() {
+        // For small non-paged scans (or push-mode tests), emit Reset so updated health/dedup
+        // states appear in memory. For large paged scans, emit Progress without Reset so we
+        // don't blow away the user's loaded folder tree and scroll cache while they browse.
+        let is_large_paged = {
+            let live = lock(&h.live);
+            self.inner.pull_mode && (live.counts.found + live.counts.folders) > 25_000
+        };
+        if lock(&h.active).is_none() && !is_large_paged {
             let entries = if self.inner.pull_mode {
                 Vec::new()
             } else {
@@ -1137,53 +1162,54 @@ impl Backend {
         self.emit_progress(h, true);
     }
 
-    /// Recomputes counters, the carved summary, history and the sector map from the
-    /// session database (deduplicated view) in bounded pages instead of buffering the
-    /// entire session in memory.
+    /// Recomputes counters and the carved summary from the session database using a single
+    /// grouped SQL query (avoiding scanning and parsing every row's extents JSON).
     pub(super) fn refresh_from_db(&self, h: &ScanHandle) {
         let creds = h.creds();
-        let meta = h
+        let data = h
             .main
             .with_session(&self.inner, creds.as_ref(), |s| {
-                Ok((s.history_points()?, s.volume()?, s.scan_meta()?))
+                Ok((
+                    s.history_points()?,
+                    s.volume()?,
+                    s.scan_meta()?,
+                    s.live_scan_counts()?,
+                ))
             })
             .ok();
-        {
-            let mut live = lock(&h.live);
-            if let Some((history, volume, meta)) = meta {
-                if !history.is_empty() {
-                    live.history = history;
-                }
-                if let Some(m) = &meta {
-                    live.bytes_total = m.target.len_bytes;
-                    live.vol = Some(VolumeCtx {
-                        fs: volume.as_ref().map_or(EngineFs::Raw, |v| v.kind),
-                        target_offset: m.target.offset_bytes,
-                    });
-                }
-                if let Some(v) = volume {
-                    live.fs = convert::fs_kind(v.kind);
-                }
-            }
-            live.reset_counts();
+        let Some((history, volume, meta, summary)) = data else {
+            return;
+        };
+        let mut live = lock(&h.live);
+        if !history.is_empty() {
+            live.history = history;
         }
-        let _ = h.main.with_session(&self.inner, creds.as_ref(), |s| {
-            let mut after = 0i64;
-            loop {
-                let page = s.entries_after(after, 8000)?;
-                let Some(last) = page.last() else {
-                    break;
-                };
-                after = last.0.id;
-                let mut live = lock(&h.live);
-                for (e, d) in &page {
-                    if !convert::is_hidden_duplicate(e, d) {
-                        live.count(e, d);
-                    }
-                }
-            }
-            Ok(())
-        });
+        if let Some(m) = &meta {
+            live.bytes_total = m.target.len_bytes;
+            live.vol = Some(VolumeCtx {
+                fs: volume.as_ref().map_or(EngineFs::Raw, |v| v.kind),
+                target_offset: m.target.offset_bytes,
+            });
+        }
+        if let Some(v) = volume {
+            live.fs = convert::fs_kind(v.kind);
+        }
+        live.counts = ScanCounts {
+            found: summary.found,
+            deleted: summary.deleted,
+            carved: summary.carved,
+            checkpoints: live.history.len() as u64,
+            folders: summary.folders,
+        };
+        live.carved = CarvedSummary {
+            photo: summary.carved_photo,
+            video: summary.carved_video,
+            document: summary.carved_document,
+            archive: summary.carved_archive,
+            audio: summary.carved_audio,
+            other: summary.carved_other,
+            bytes: summary.carved_bytes,
+        };
     }
 
     /// Pauses a running scan at its next checkpoint (it can be resumed).

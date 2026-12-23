@@ -513,6 +513,7 @@ impl HfsMounted {
             vol.catalog(),
             None,
             Some((&mut rec, &plaus)),
+            opts.include_live,
             opts,
             em,
             "catalog",
@@ -703,8 +704,24 @@ impl HfsMounted {
         em.phase("journal view");
         let overlay = self.overlay_until(j, seq);
         let tree = self.vol.catalog_with(Some(overlay))?;
-        let now = Index::load(self.vol.catalog(), None, None, opts, em, "live catalog")?;
-        let view = Index::load(&tree, Some(&now.ids), None, opts, em, "journal catalog")?;
+        let now = Index::load(
+            self.vol.catalog(),
+            None,
+            None,
+            false,
+            opts,
+            em,
+            "live catalog",
+        )?;
+        let view = Index::load(
+            &tree,
+            Some(&now.ids),
+            None,
+            true,
+            opts,
+            em,
+            "journal catalog",
+        )?;
         for w in &view.warnings {
             em.warn(format!("journal view: {w}"));
         }

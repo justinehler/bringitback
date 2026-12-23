@@ -205,30 +205,24 @@ impl LiveIndex {
         opts: &ScanOptions,
         em: &mut Emitter<'_>,
     ) -> Result<Self, BibFsError> {
+        opts.check_cancelled()?;
         let tree = vol.catalog();
         let plaus = vol.plausibility();
         let mut ix = LiveIndex::default();
-        let leaves = tree.leaf_nodes(&mut ix.warnings);
-        let total = leaves.len() as u64;
-        for (i, &n) in leaves.iter().enumerate() {
-            if i % 64 == 0 {
+        let mut tree_warnings = Vec::new();
+        let mut visited = 0u64;
+        let leaves = tree.for_each_leaf(&mut tree_warnings, &mut |n, bytes| {
+            if visited.is_multiple_of(64) {
                 opts.check_cancelled()?;
-                em.progress("catalog", i as u64, total);
+                em.progress("catalog", visited, 0);
             }
-            ix.leaves.insert(n);
-            let bytes = match tree.read_node(n) {
-                Ok(b) => b,
-                Err(e) => {
-                    ix.warnings.push(format!("catalog node {n}: {e}"));
-                    continue;
-                }
-            };
-            let node = match Node::parse(&bytes) {
+            visited += 1;
+            let node = match Node::parse(bytes) {
                 Ok(x) if x.desc.kind == KIND_LEAF => x,
-                Ok(_) => continue,
+                Ok(_) => return Ok(true),
                 Err(e) => {
                     ix.warnings.push(format!("catalog node {n}: {e}"));
-                    continue;
+                    return Ok(true);
                 }
             };
             for r in 0..node.len() {
@@ -248,8 +242,11 @@ impl LiveIndex {
                 EntrySource::DeletedFast,
                 &format!("catalog node {n} slack"),
             );
-        }
-        em.progress("catalog", total, total);
+            Ok(true)
+        })?;
+        ix.warnings.splice(0..0, tree_warnings);
+        ix.leaves.extend(leaves);
+        em.progress("catalog", visited, visited);
         ix.synthesize_from_threads();
         Ok(ix)
     }
@@ -1318,29 +1315,22 @@ impl ClassicMounted {
         };
         let p = self.vol.plausibility();
         let slots = tree.node_slots();
-        let mut next = 1u32;
-        // Holes in the tree file hold no nodes.
-        while let Some(n) = tree.next_mapped_node(next) {
-            next = n.saturating_add(1);
-            if n % 256 == 0 {
+        tree.for_each_node(1..slots, &mut |n, bytes| {
+            if n.is_multiple_of(256) {
                 opts.check_cancelled()?;
                 em.progress("free b-tree nodes", u64::from(n), u64::from(slots));
             }
-            if live.contains(&n) {
-                continue;
+            if live.contains(&n) || !looks_like_leaf(bytes) {
+                return Ok(true);
             }
-            let Ok(bytes) = tree.read_node(n) else {
-                continue;
-            };
-            if looks_like_leaf(&bytes) {
-                rec.add_node(
-                    &bytes,
-                    &p,
-                    EntrySource::DeletedOrphan,
-                    &format!("{what} free node {n}"),
-                );
-            }
-        }
+            rec.add_node(
+                bytes,
+                &p,
+                EntrySource::DeletedOrphan,
+                &format!("{what} free node {n}"),
+            );
+            Ok(true)
+        })?;
         Ok(())
     }
 

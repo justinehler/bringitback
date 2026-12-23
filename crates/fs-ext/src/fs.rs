@@ -584,6 +584,120 @@ impl<'a> View<'a> {
         Ok(Inode::parse(ino, &b))
     }
 
+    /// Reads a batch of inodes in physical block order, coalescing nearby inode-table
+    /// blocks into slabs of at most 4 MiB. Inodes that are out of range, in a damaged
+    /// group, or whose block cannot be read are omitted from the returned map.
+    pub(crate) fn read_inodes(&self, inos: &[u32]) -> HashMap<u32, Inode> {
+        let mut out = HashMap::with_capacity(inos.len());
+        if inos.is_empty() {
+            return out;
+        }
+        let isz = self.fs.sb.inode_size() as usize;
+        let bs = self.fs.block_size();
+        if isz == 0 || bs == 0 {
+            return out;
+        }
+        // Separate overlaid blocks from normal device blocks: `(blk, off, ino)`.
+        let mut overlaid: Vec<(u64, usize, u32)> = Vec::new();
+        let mut disk: Vec<(u64, usize, u32)> = Vec::with_capacity(inos.len());
+        for &ino in inos {
+            let Some((_, blk, off)) = self.fs.inode_location(ino) else {
+                continue;
+            };
+            if self.overlay.is_some_and(|o| o.contains_key(&blk)) {
+                overlaid.push((blk, off, ino));
+            } else {
+                disk.push((blk, off, ino));
+            }
+        }
+        if !overlaid.is_empty() {
+            overlaid.sort_unstable();
+            overlaid.dedup();
+            let mut i = 0;
+            while let Some(&(blk, _, _)) = overlaid.get(i) {
+                let mut j = i + 1;
+                while overlaid.get(j).is_some_and(|x| x.0 == blk) {
+                    j += 1;
+                }
+                if let Some(copy) = self.overlay.and_then(|o| o.get(&blk)) {
+                    if let Ok(b) = self.fs.read_copy(copy) {
+                        for &(_, off, ino) in overlaid.get(i..j).unwrap_or_default() {
+                            out.insert(ino, Inode::parse(ino, slice(&b, off, isz)));
+                        }
+                    }
+                }
+                i = j;
+            }
+        }
+        if disk.is_empty() {
+            return out;
+        }
+        disk.sort_unstable();
+        disk.dedup();
+        let slab_max = self.fs.slab_blocks();
+        // Coalesce small gaps (up to 64 KiB) between requested inode blocks so a single
+        // sequential read covers sparse hits within a group's inode table.
+        let max_gap = (65_536u64 / bs).max(1);
+        let mut i = 0;
+        while let Some(&(start, _, _)) = disk.get(i) {
+            let mut end = start.saturating_add(1);
+            let mut j = i + 1;
+            while let Some(&(blk, _, _)) = disk.get(j) {
+                let next_end = blk.saturating_add(1);
+                if blk <= end.saturating_add(max_gap) && next_end.saturating_sub(start) <= slab_max
+                {
+                    end = end.max(next_end);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let span = disk.get(i..j).unwrap_or_default();
+            let count = end.saturating_sub(start);
+            match self.fs.read_blocks(start, count) {
+                Ok(data) => {
+                    for &(blk, off, ino) in span {
+                        let rel = usize::try_from(blk.saturating_sub(start).saturating_mul(bs))
+                            .ok()
+                            .and_then(|b| b.checked_add(off));
+                        if let Some(rel) = rel {
+                            out.insert(ino, Inode::parse(ino, slice(&data, rel, isz)));
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Retry only the requested blocks individually, falling back to
+                    // per-inode reads when a trailing block is truncated.
+                    let mut k = 0;
+                    while let Some(&(blk, _, _)) = span.get(k) {
+                        let mut m = k + 1;
+                        while span.get(m).is_some_and(|x| x.0 == blk) {
+                            m += 1;
+                        }
+                        let group = span.get(k..m).unwrap_or_default();
+                        match self.fs.read_block(blk) {
+                            Ok(b) => {
+                                for &(_, off, ino) in group {
+                                    out.insert(ino, Inode::parse(ino, slice(&b, off, isz)));
+                                }
+                            }
+                            Err(_) => {
+                                for &(_, _, ino) in group {
+                                    if let Ok(inode) = self.read_inode(ino) {
+                                        out.insert(ino, inode);
+                                    }
+                                }
+                            }
+                        }
+                        k = m;
+                    }
+                }
+            }
+            i = j;
+        }
+        out
+    }
+
     /// Maps an inode's data blocks (extent tree or block map), limited to its size.
     pub fn map_inode(&self, inode: &Inode) -> Mapping {
         if inode.is_inline() || inode.is_fast_symlink() {

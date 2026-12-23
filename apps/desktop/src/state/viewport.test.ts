@@ -287,11 +287,13 @@ describe("viewportRequestFor", () => {
     assert.deepEqual(req.onlyIds, []);
   });
 
-  it("pages only finished large scans (or when forced)", () => {
+  it("pages large scans (including active/paused Tauri scans) or when forced on finished scans", () => {
     assert.equal(wantsPaging("done", 30_000, "tauri", null), true);
     assert.equal(wantsPaging("done", 25_000, "tauri", null), false);
+    assert.equal(wantsPaging("running", 3_000_000, "tauri", null), true);
+    assert.equal(wantsPaging("running", 10_000, "tauri", null), false);
+    assert.equal(wantsPaging("paused", 3_000_000, "tauri", null), true);
     assert.equal(wantsPaging("running", 3_000_000, "tauri", "on"), false);
-    assert.equal(wantsPaging("paused", 3_000_000, "tauri", null), false);
     assert.equal(wantsPaging("done", 10, "mock", "on"), true);
     assert.equal(wantsPaging("done", 3_000_000, "tauri", "off"), false);
     assert.equal(wantsPaging("done", 3_000_000, "mock", null), false);

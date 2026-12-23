@@ -1154,6 +1154,12 @@ pub struct ViewportRequest {
     /// 100,000).
     #[serde(default)]
     pub limit: u64,
+    /// Skip the `COUNT(*)` query when the caller already knows the total for this query.
+    #[serde(default)]
+    pub skip_count: bool,
+    /// Keyset cursor (`id > after_id`) for `ViewportScope::Folders`.
+    #[serde(default)]
+    pub after_id: Option<String>,
 }
 
 impl ViewportRequest {
@@ -1182,6 +1188,8 @@ impl ViewportRequest {
             descending: false,
             offset: 0,
             limit: 0,
+            skip_count: false,
+            after_id: None,
         }
     }
 }
@@ -1279,6 +1287,29 @@ pub struct ViewMonthSummary {
 
 /// Counts of the active view from the session database (`get_view_summary`), every
 /// file included (also hidden duplicates); folders are counted apart.
+/// Sidebar smart-view counts computed in a single grouped SQL query.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewSidebarCategoryCounts {
+    pub photo: u64,
+    pub video: u64,
+    pub document: u64,
+    pub audio: u64,
+    pub archive: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewSidebarSummary {
+    pub all: u64,
+    pub deleted: u64,
+    pub by_category: ViewSidebarCategoryCounts,
+    pub carved: u64,
+    pub carved_by: ViewSidebarCategoryCounts,
+    pub checkpoints: u64,
+    pub lost: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewSummary {
@@ -1292,6 +1323,8 @@ pub struct ViewSummary {
     pub by_category: Vec<ViewCategorySummary>,
     pub by_health: BTreeMap<String, u64>,
     pub timeline: Vec<ViewMonthSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar: Option<ViewSidebarSummary>,
 }
 
 /// One cursor-paged slice of scan entries returned by `get_entries_page`.

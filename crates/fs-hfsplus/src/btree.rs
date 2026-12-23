@@ -17,6 +17,8 @@ use crate::bytes::{be16, be32};
 /// Visitor of [`BTree::for_each_node`]: node number and bytes; `Ok(false)` stops.
 pub type NodeVisitor<'a> = dyn FnMut(u32, &[u8]) -> Result<bool, BibFsError> + 'a;
 
+type NodeVisit<'a> = &'a mut dyn FnMut(u32, Result<&[u8], BibFsError>) -> Result<bool, BibFsError>;
+
 /// Node descriptor size.
 pub const NODE_DESC_SIZE: usize = 14;
 /// Leaf node kind.
@@ -221,16 +223,6 @@ impl HeaderRec {
 
 /// Replacement node contents keyed by node number (a journal transaction's view).
 pub type Overlay = Arc<HashMap<u32, Arc<[u8]>>>;
-
-/// State of one [`BTree::leaf_nodes`] index traversal.
-struct LeafWalk<'w> {
-    seen: &'w mut HashSet<u32>,
-    out: &'w mut Vec<u32>,
-    /// Forward link of every leaf met.
-    flinks: &'w mut HashMap<u32, u32>,
-    warnings: &'w mut Vec<String>,
-    limit: usize,
-}
 
 /// A B-tree file: its content extents and its header.
 #[derive(Clone)]
@@ -460,30 +452,108 @@ impl BTree {
     }
 
     /// Leaf node numbers reachable from the root (index traversal) or along the leaf
-    /// chain, in key order where possible. Damaged nodes are reported in `warnings`.
+    /// chain. Damaged nodes are reported in `warnings`.
     ///
-    /// Each node is read once: the forward links of leaves met through the index are
-    /// remembered, so the leaf-chain walk only reads leaves the index did not reach.
+    /// Each level of the index is read in coalesced chunks so leaves are read once in
+    /// ascending node order; the leaf-chain walk only reads leaves the index did not
+    /// reach.
     pub fn leaf_nodes(&self, warnings: &mut Vec<String>) -> Vec<u32> {
+        self.for_each_leaf(warnings, &mut |_, _| Ok(true))
+            .unwrap_or_default()
+    }
+
+    /// Visits every leaf node reachable from the root (index traversal) or along the
+    /// leaf chain, reading each level in coalesced chunks so each leaf is read once.
+    /// Returns the visited leaf node numbers and appends structural warnings to
+    /// `warnings`. Stops early when `f` returns `Ok(false)` (or an error).
+    pub fn for_each_leaf(
+        &self,
+        warnings: &mut Vec<String>,
+        f: &mut NodeVisitor<'_>,
+    ) -> Result<Vec<u32>, BibFsError> {
         let mut seen = HashSet::new();
-        let mut out = Vec::new();
+        let mut leaves = Vec::new();
         let mut flinks = HashMap::new();
         let limit = self.node_slots() as usize;
+        let mut stopped = false;
+
         if self.header.root != 0 || self.header.depth > 0 {
-            let mut walk = LeafWalk {
-                seen: &mut seen,
-                out: &mut out,
-                flinks: &mut flinks,
-                warnings,
-                limit,
-            };
-            self.collect_leaves(self.header.root, 0, &mut walk);
+            let mut frontier = vec![self.header.root];
+            let frontier_cap = limit.saturating_mul(2).max(1024);
+            for depth in 0..=MAX_DEPTH {
+                if frontier.is_empty() || stopped {
+                    break;
+                }
+                let mut level = Vec::with_capacity(frontier.len());
+                for n in frontier {
+                    if seen.len() > limit {
+                        break;
+                    }
+                    if !seen.insert(n) {
+                        warnings.push(format!("B-tree node {n} reached twice"));
+                        continue;
+                    }
+                    level.push(n);
+                }
+                if level.is_empty() {
+                    break;
+                }
+                let mut next_frontier = Vec::new();
+                self.for_each_selected_node_inner(&level, &mut |n, res| {
+                    let bytes = match res {
+                        Ok(b) => b,
+                        Err(e) => {
+                            warnings.push(format!("B-tree node {n}: {e}"));
+                            return Ok(true);
+                        }
+                    };
+                    let node = match Node::parse(bytes) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            warnings.push(format!("B-tree node {n}: {e}"));
+                            return Ok(true);
+                        }
+                    };
+                    match node.desc.kind {
+                        KIND_LEAF => {
+                            leaves.push(n);
+                            flinks.insert(n, node.desc.flink);
+                            if !f(n, bytes)? {
+                                stopped = true;
+                                return Ok(false);
+                            }
+                        }
+                        KIND_INDEX => {
+                            if depth < MAX_DEPTH {
+                                for i in 0..node.len() {
+                                    let Some((_, data)) =
+                                        node.record(i).and_then(|r| self.split(r, true))
+                                    else {
+                                        warnings
+                                            .push(format!("B-tree node {n}: bad index record {i}"));
+                                        continue;
+                                    };
+                                    if let Some(child) = be32(data, 0) {
+                                        if next_frontier.len() <= frontier_cap {
+                                            next_frontier.push(child);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        k => warnings.push(format!("B-tree node {n}: unexpected kind {k} in tree")),
+                    }
+                    Ok(true)
+                })?;
+                frontier = next_frontier;
+            }
         }
+
         // Follow the leaf chain too: it reaches leaves behind a damaged index node.
         let mut n = self.header.first_leaf;
         let mut steps = 0usize;
         let mut chain_seen = HashSet::new();
-        while n != 0 && steps < limit && chain_seen.insert(n) {
+        while !stopped && n != 0 && steps < limit && chain_seen.insert(n) {
             steps += 1;
             if let Some(&next) = flinks.get(&n) {
                 n = next;
@@ -495,11 +565,146 @@ impl BTree {
                 break;
             }
             if seen.insert(n) {
-                out.push(n);
+                leaves.push(n);
+                if !f(n, &bytes)? {
+                    break;
+                }
             }
             n = node.desc.flink;
         }
-        out
+        Ok(leaves)
+    }
+
+    /// Calls `f(n, bytes)` for every unique node in `nodes` (in ascending node order),
+    /// coalescing nearby nodes into sequential reads of up to 1 MiB (nodes replaced by
+    /// the overlay are taken from it). Nodes that cannot be read are skipped; a chunk
+    /// that fails to read is retried node by node. Stops early when `f` returns `false`.
+    pub fn for_each_selected_node(
+        &self,
+        nodes: &[u32],
+        f: &mut NodeVisitor<'_>,
+    ) -> Result<(), BibFsError> {
+        self.for_each_selected_node_inner(nodes, &mut |n, res| match res {
+            Ok(b) => f(n, b),
+            Err(_) => Ok(true),
+        })
+    }
+
+    fn for_each_selected_node_inner(
+        &self,
+        nodes: &[u32],
+        f: NodeVisit<'_>,
+    ) -> Result<(), BibFsError> {
+        const CHUNK_BYTES: usize = 1 << 20;
+        const MAX_GAP_BYTES: usize = 64 << 10;
+        let ns = self.node_size();
+        if ns == 0 || nodes.is_empty() {
+            return Ok(());
+        }
+        let mut sorted: Vec<u32> = nodes.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let slots = self.node_slots();
+        let max_per = (CHUNK_BYTES / ns).max(1) as u32;
+        let max_gap = (MAX_GAP_BYTES / ns).max(1) as u32;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while let Some(&first) = sorted.get(i) {
+            if first >= slots {
+                let res = match self.overlay.as_ref().and_then(|o| o.get(&first)) {
+                    Some(b) => f(first, Ok(b))?,
+                    None => f(
+                        first,
+                        Err(corrupt(format!("node {first} beyond the tree file"))),
+                    )?,
+                };
+                if !res {
+                    return Ok(());
+                }
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while let Some(&next) = sorted.get(j) {
+                if next >= slots {
+                    break;
+                }
+                let prev = sorted.get(j - 1).copied().unwrap_or(first);
+                let gap = next.saturating_sub(prev.saturating_add(1));
+                let span_nodes = next.saturating_sub(first).saturating_add(1);
+                if gap <= max_gap && span_nodes <= max_per {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let group = sorted.get(i..j).unwrap_or_default();
+            if let Some(ov) = self.overlay.as_ref() {
+                if group.iter().all(|id| ov.contains_key(id)) {
+                    for &id in group {
+                        if let Some(b) = ov.get(&id) {
+                            if !f(id, Ok(b))? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            let last = group.last().copied().unwrap_or(first);
+            let count = last.saturating_sub(first).saturating_add(1);
+            let Some(len) = usize::try_from(count).ok().and_then(|c| c.checked_mul(ns)) else {
+                i = j;
+                continue;
+            };
+            if buf.len() < len {
+                buf.resize(len, 0);
+            }
+            let chunk = buf.get_mut(..len).unwrap_or_default();
+            let whole = read_from_extents(
+                self.dev.as_ref(),
+                &self.extents,
+                self.size,
+                u64::from(first) * ns as u64,
+                chunk,
+            )
+            .is_ok_and(|got| got == len);
+            for &id in group {
+                if let Some(b) = self.overlay.as_ref().and_then(|o| o.get(&id)) {
+                    if !f(id, Ok(b))? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if whole {
+                    let off = id
+                        .checked_sub(first)
+                        .and_then(|d| usize::try_from(d).ok())
+                        .and_then(|d| d.checked_mul(ns));
+                    if let Some(b) = off.and_then(|o| chunk.get(o..o.checked_add(ns)?)) {
+                        if !f(id, Ok(b))? {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+                match self.read_node(id) {
+                    Ok(b) => {
+                        if !f(id, Ok(&b))? {
+                            return Ok(());
+                        }
+                    }
+                    Err(e) => {
+                        if !f(id, Err(e))? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            i = j;
+        }
+        Ok(())
     }
 
     /// Calls `f(n, bytes)` for every node `n` in `range` (clipped to the tree file),
@@ -565,56 +770,6 @@ impl BTree {
             n += count;
         }
         Ok(())
-    }
-
-    fn collect_leaves(&self, n: u32, depth: usize, w: &mut LeafWalk<'_>) {
-        let LeafWalk {
-            seen,
-            out,
-            flinks,
-            warnings,
-            limit,
-        } = w;
-        let limit = *limit;
-        if depth > MAX_DEPTH || seen.len() > limit || !seen.insert(n) {
-            if depth <= MAX_DEPTH && seen.len() <= limit {
-                warnings.push(format!("B-tree node {n} reached twice"));
-            }
-            return;
-        }
-        let bytes = match self.read_node(n) {
-            Ok(b) => b,
-            Err(e) => {
-                warnings.push(format!("B-tree node {n}: {e}"));
-                return;
-            }
-        };
-        let node = match Node::parse(&bytes) {
-            Ok(x) => x,
-            Err(e) => {
-                warnings.push(format!("B-tree node {n}: {e}"));
-                return;
-            }
-        };
-        match node.desc.kind {
-            KIND_LEAF => {
-                out.push(n);
-                flinks.insert(n, node.desc.flink);
-            }
-            KIND_INDEX => {
-                for i in 0..node.len() {
-                    let Some((_, data)) = node.record(i).and_then(|r| self.split(r, true)) else {
-                        w.warnings
-                            .push(format!("B-tree node {n}: bad index record {i}"));
-                        continue;
-                    };
-                    if let Some(child) = be32(data, 0) {
-                        self.collect_leaves(child, depth + 1, w);
-                    }
-                }
-            }
-            k => warnings.push(format!("B-tree node {n}: unexpected kind {k} in tree")),
-        }
     }
 
     /// Calls `f(key, data)` for every leaf record with `cmp(key) != Less`, in key order

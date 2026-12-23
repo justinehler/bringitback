@@ -62,10 +62,26 @@ export function App() {
         if (hasOpenModal()) return;
         e.preventDefault();
         s.toggleInspector();
+      } else if ((modKey(e) && e.key.toLowerCase() === "r") || e.key === "F5") {
+        // Never let the webview reload index.html (which drops the active scan and returns to home).
+        e.preventDefault();
+        if (!hasOpenModal()) void s.refreshListing();
       }
     };
+    const onContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('input, textarea, [contenteditable="true"], [contenteditable=""]')) return;
+      if (window.getSelection()?.toString().trim()) return;
+      // Suppress the native webview context menu ("Reload" reloads the page and resets the app).
+      e.preventDefault();
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("contextmenu", onContextMenu);
+    };
   }, [previewTarget]);
 
   useEffect(() => {

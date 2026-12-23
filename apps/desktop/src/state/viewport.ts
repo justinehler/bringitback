@@ -4,7 +4,7 @@
  * instead of the in-memory entry maps. Pure, store-independent pieces live here so they
  * can be tested against any backend.
  */
-import type { FileCategory, FsEntry, RecoveryHealth, ViewportGroup, ViewportIdsResult, ViewportRequest, ViewportTimelineResult } from "@/api/types";
+import type { FileCategory, FsEntry, RecoveryHealth, ViewSummary, ViewportGroup, ViewportIdsResult, ViewportRequest, ViewportTimelineResult } from "@/api/types";
 import { cutoffFor, DAY_MS, parseDateBound, TIMELINE_MIN_MS, timelineBucketStarts, timelineUnitFor, type TimelineUnit } from "@/lib/timeBounds";
 import type { Filters, SmartView, SortKey, ViewCounts } from "./store";
 
@@ -27,6 +27,7 @@ export interface ViewportApi {
     sessionId: string,
     req: { query: ViewportRequest; validFromMs: number; validToMs: number; edges: number[] },
   ): Promise<ViewportTimelineResult>;
+  getViewSummary?(sessionId: string): Promise<ViewSummary>;
 }
 
 /** What paged mode keeps about a file it does not hold as an entry (selected files, recovery). */
@@ -58,11 +59,10 @@ export function readPagingOverride(): "on" | "off" | null {
   }
 }
 
-/** True when a session should be browsed page by page: finished, and large (or forced on). */
+/** True when a session should be browsed page by page from SQLite: large scans (including active/paused scans in Tauri) or forced on for finished scans. */
 export function wantsPaging(state: string, entryCount: number, mode: "tauri" | "mock", override = readPagingOverride()): boolean {
   if (override === "off") return false;
-  if (state === "running" || state === "paused") return false;
-  if (override === "on") return true;
+  if (override === "on") return state !== "running" && state !== "paused";
   return mode === "tauri" && entryCount > VIEWPORT_PAGING_THRESHOLD;
 }
 
@@ -204,12 +204,19 @@ export function requestKey(req: ViewportRequest | null): string {
 
 /* ---------------------------------- pager ---------------------------------- */
 
-export type FetchPage = (offset: number, limit: number) => Promise<{ total: number; folderTotal: number; entries: FsEntry[] }>;
+export type FetchPage = (
+  offset: number,
+  limit: number,
+  skipCount?: boolean,
+) => Promise<{ total: number; folderTotal: number; entries: FsEntry[] }>;
+
+const MAX_PAGER_CONCURRENCY = 3;
 
 /**
  * Rows of one listing fetched on demand in fixed pages, at most `maxPages` kept (least
  * recently used dropped first, never one the visible window needs). `reset` starts a new
- * listing: answers to earlier requests are ignored.
+ * listing: answers to earlier requests are ignored. Concurrency is bounded and unstarted
+ * pages that scroll out of view are dropped before hitting SQLite.
  */
 export class ViewportPager {
   total: number | null = null;
@@ -218,6 +225,8 @@ export class ViewportPager {
   version = 0;
   private pages = new Map<number, FsEntry[]>();
   private inflight = new Set<number>();
+  private queued: number[] = [];
+  private waiters = new Map<number, Array<() => void>>();
   private pinned = new Set<number>();
   private gen = 0;
   private failed: unknown = null;
@@ -235,6 +244,11 @@ export class ViewportPager {
     this.fetchPage = fetchPage;
     this.pages.clear();
     this.inflight.clear();
+    this.queued.length = 0;
+    for (const list of this.waiters.values()) {
+      for (const fn of list) fn();
+    }
+    this.waiters.clear();
     this.pinned.clear();
     this.total = null;
     this.folderTotal = 0;
@@ -280,20 +294,66 @@ export class ViewportPager {
     const want: number[] = [];
     for (let p = first; p <= last; p++) {
       this.pinned.add(p);
-      if (!this.pages.has(p) && !this.inflight.has(p)) want.push(p);
+      if (!this.pages.has(p)) want.push(p);
     }
-    if (this.total === null && want.length === 0 && this.pages.size === 0 && !this.inflight.has(0)) want.push(0);
-    return Promise.all(want.map((p) => this.load(p))).then(() => undefined);
+    if (this.total === null && want.length === 0 && this.pages.size === 0) want.push(0);
+    // Drop queued (not yet started) pages that scrolled out of the visible window.
+    if (this.queued.length > 0) {
+      const kept: number[] = [];
+      for (const q of this.queued) {
+        if (this.pinned.has(q)) {
+          kept.push(q);
+        } else {
+          const w = this.waiters.get(q);
+          this.waiters.delete(q);
+          if (w) for (const fn of w) fn();
+        }
+      }
+      this.queued = kept;
+    }
+    const promises = want.map((p) => {
+      if (this.pages.has(p)) return Promise.resolve();
+      const promise = new Promise<void>((resolve) => {
+        let list = this.waiters.get(p);
+        if (!list) {
+          list = [];
+          this.waiters.set(p, list);
+        }
+        list.push(resolve);
+      });
+      if (!this.inflight.has(p) && !this.queued.includes(p)) {
+        this.queued.push(p);
+      }
+      return promise;
+    });
+    this.pump();
+    return Promise.all(promises).then(() => undefined);
+  }
+
+  private pump(): void {
+    while (this.inflight.size < MAX_PAGER_CONCURRENCY && this.queued.length > 0) {
+      const p = this.queued.shift()!;
+      if (this.pages.has(p) || this.inflight.has(p)) {
+        const w = this.waiters.get(p);
+        this.waiters.delete(p);
+        if (w) for (const fn of w) fn();
+        continue;
+      }
+      void this.load(p);
+    }
   }
 
   private async load(p: number): Promise<void> {
     const gen = this.gen;
+    const skipCount = this.total !== null;
     this.inflight.add(p);
     try {
-      const res = await this.fetchPage(p * this.pageRows, this.pageRows);
+      const res = await this.fetchPage(p * this.pageRows, this.pageRows, skipCount);
       if (gen !== this.gen) return;
-      this.total = res.total;
-      this.folderTotal = res.folderTotal;
+      if (!skipCount || this.total === null) {
+        this.total = res.total;
+        this.folderTotal = res.folderTotal;
+      }
       this.pages.set(p, res.entries);
       this.evict();
       this.failed = null;
@@ -304,8 +364,12 @@ export class ViewportPager {
     } finally {
       if (gen === this.gen) {
         this.inflight.delete(p);
+        const w = this.waiters.get(p);
+        this.waiters.delete(p);
+        if (w) for (const fn of w) fn();
         this.version++;
         this.onChange();
+        this.pump();
       }
     }
   }
@@ -388,13 +452,32 @@ export async function rangeFiles(api: ViewportApi, sessionId: string, req: Viewp
 
 /* ------------------------------ counts & tree ------------------------------ */
 
-/** Every folder of the active view (the tree), in session order. */
+/** Every folder of the active view (the tree), paged by keyset cursor in O(F) ID order. */
 export async function loadFolders(api: ViewportApi, sessionId: string): Promise<FsEntry[]> {
   const out: FsEntry[] = [];
+  let afterId: string | null = "0";
+  let seenCursor = new Set<string>();
   for (let offset = 0; ; offset += FOLDER_CHUNK) {
-    const page = await api.queryViewport(sessionId, { scope: { kind: "folders" }, sort: "name", offset, limit: FOLDER_CHUNK });
+    const page = await api.queryViewport(sessionId, {
+      scope: { kind: "folders" },
+      sort: "name",
+      offset: afterId !== null ? 0 : offset,
+      limit: FOLDER_CHUNK,
+      skipCount: afterId !== null,
+      afterId,
+    });
+    if (page.entries.length === 0) break;
+    // Guard against custom test stubs that ignore `afterId` and repeat page 0.
+    const firstId = page.entries[0]!.id;
+    if (seenCursor.has(firstId)) break;
+    seenCursor.add(firstId);
     out.push(...page.entries);
-    if (page.entries.length < FOLDER_CHUNK || out.length >= page.total) break;
+    if (page.entries.length < FOLDER_CHUNK) break;
+    if (afterId !== null) {
+      afterId = page.entries[page.entries.length - 1]!.id;
+    } else if (out.length >= page.total) {
+      break;
+    }
   }
   // Session ids grow in discovery order: keep the tree's natural order (the first top-level
   // folder is the volume root), like the in-memory pull.
@@ -406,8 +489,26 @@ export async function loadFolders(api: ViewportApi, sessionId: string): Promise<
   return out;
 }
 
-/** Sidebar counts of the active view (the in-memory `viewCounts`), one count query each. */
+/** Sidebar counts of the active view (the in-memory `viewCounts`), using one grouped SQL query when available. */
 export async function loadViewCounts(api: ViewportApi, sessionId: string): Promise<ViewCounts> {
+  if (typeof api.getViewSummary === "function") {
+    try {
+      const summary = await api.getViewSummary(sessionId);
+      if (summary.sidebar) {
+        return {
+          all: summary.sidebar.all,
+          deleted: summary.sidebar.deleted,
+          byCategory: { ...summary.sidebar.byCategory },
+          carved: summary.sidebar.carved,
+          carvedBy: { ...summary.sidebar.carvedBy },
+          checkpoints: summary.sidebar.checkpoints,
+          lost: summary.sidebar.lost,
+        };
+      }
+    } catch {
+      /* fall back to viewport count queries (e.g., partial mock harnesses) */
+    }
+  }
   const count = async (extra: Partial<ViewportRequest>) =>
     (await api.queryViewport(sessionId, { scope: { kind: "all" }, sort: "name", limit: 1, ...extra })).total;
   const cats = ["photo", "video", "document", "audio", "archive"] as const;

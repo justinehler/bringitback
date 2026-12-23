@@ -412,12 +412,178 @@ impl LiveTreeTopo {
     }
 }
 
+/// Compact inode representation retained in [`TreeData`] during volume scans.
+///
+/// Drops raw `xfields` buffers (`FinderInfo`, dir stats, purgeable flags, etc.) once
+/// `name`, `has_dstream` and `logical_size` have been extracted, cutting per-inode RAM
+/// roughly 3× on multi-million-file volumes.
+#[derive(Clone)]
+struct ScanInode {
+    parent_id: u64,
+    private_id: u64,
+    create_time: u64,
+    mod_time: u64,
+    change_time: u64,
+    access_time: u64,
+    nchildren_or_nlink: i32,
+    bsd_flags: u32,
+    owner: u32,
+    group: u32,
+    mode: u16,
+    has_dstream: bool,
+    logical_size: u64,
+    name: Option<Box<str>>,
+}
+
+impl ScanInode {
+    fn from_val(v: &InodeVal) -> Self {
+        Self {
+            parent_id: v.parent_id,
+            private_id: v.private_id,
+            create_time: v.create_time,
+            mod_time: v.mod_time,
+            change_time: v.change_time,
+            access_time: v.access_time,
+            nchildren_or_nlink: v.nchildren_or_nlink,
+            bsd_flags: v.bsd_flags,
+            owner: v.owner,
+            group: v.group,
+            mode: v.mode,
+            has_dstream: v.dstream().is_some(),
+            logical_size: v.logical_size(),
+            name: v.name().map(String::into_boxed_str),
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    fn is_dir(&self) -> bool {
+        self.mode & crate::types::S_IFMT == crate::types::S_IFDIR
+    }
+
+    fn is_regular(&self) -> bool {
+        self.mode & crate::types::S_IFMT == crate::types::S_IFREG
+    }
+
+    fn is_symlink(&self) -> bool {
+        self.mode & crate::types::S_IFMT == crate::types::S_IFLNK
+    }
+
+    fn is_compressed(&self) -> bool {
+        self.bsd_flags & crate::types::UF_COMPRESSED != 0
+    }
+
+    fn entry_kind(&self) -> EntryKind {
+        if self.is_dir() {
+            EntryKind::Directory
+        } else if self.is_regular() {
+            EntryKind::File
+        } else if self.is_symlink() {
+            EntryKind::Symlink
+        } else {
+            EntryKind::Other
+        }
+    }
+}
+
+/// Scalar inode metadata passed to [`ApfsMounted::build_entry`] without copying `xfields`
+/// or names.
+#[derive(Clone, Copy)]
+struct InodeAttrs {
+    kind: EntryKind,
+    compressed: bool,
+    has_dstream: bool,
+    logical_size: u64,
+    mode: u16,
+    owner: u32,
+    group: u32,
+    bsd_flags: u32,
+    nchildren_or_nlink: i32,
+    create_time: u64,
+    mod_time: u64,
+    change_time: u64,
+    access_time: u64,
+}
+
+impl From<&ScanInode> for InodeAttrs {
+    fn from(inode: &ScanInode) -> Self {
+        Self {
+            kind: inode.entry_kind(),
+            compressed: inode.is_compressed(),
+            has_dstream: inode.has_dstream,
+            logical_size: inode.logical_size,
+            mode: inode.mode,
+            owner: inode.owner,
+            group: inode.group,
+            bsd_flags: inode.bsd_flags,
+            nchildren_or_nlink: inode.nchildren_or_nlink,
+            create_time: inode.create_time,
+            mod_time: inode.mod_time,
+            change_time: inode.change_time,
+            access_time: inode.access_time,
+        }
+    }
+}
+
+impl From<&InodeVal> for InodeAttrs {
+    fn from(inode: &InodeVal) -> Self {
+        Self {
+            kind: entry_kind(inode),
+            compressed: inode.is_compressed(),
+            has_dstream: inode.dstream().is_some(),
+            logical_size: inode.logical_size(),
+            mode: inode.mode,
+            owner: inode.owner,
+            group: inode.group,
+            bsd_flags: inode.bsd_flags,
+            nchildren_or_nlink: inode.nchildren_or_nlink,
+            create_time: inode.create_time,
+            mod_time: inode.mod_time,
+            change_time: inode.change_time,
+            access_time: inode.access_time,
+        }
+    }
+}
+
 /// Inodes and extents of one volume's file-system tree at one point in time.
 #[derive(Default)]
 struct TreeData {
-    inodes: HashMap<u64, InodeVal>,
+    inodes: HashMap<u64, ScanInode>,
+    /// Complete set of inode ids once non-directory [`ScanInode`]s have been pruned
+    /// after emission (retaining only directories and root in `inodes` for parent path
+    /// resolution).
+    all_inode_ids: Option<HashSet<u64>>,
     extents: HashMap<u64, Vec<FileExtent>>,
     damaged: usize,
+}
+
+impl TreeData {
+    fn contains_inode(&self, id: u64) -> bool {
+        match &self.all_inode_ids {
+            Some(ids) => ids.contains(&id),
+            None => self.inodes.contains_key(&id),
+        }
+    }
+
+    /// Drops non-directory [`ScanInode`] structs once emitted while keeping their ids
+    /// for existence checks and keeping directories/root for parent-path resolution.
+    fn prune_non_dir_inodes(&mut self) {
+        if self.all_inode_ids.is_some() {
+            return;
+        }
+        let ids: HashSet<u64> = self.inodes.keys().copied().collect();
+        self.inodes
+            .retain(|&id, inode| id == ino::ROOT_DIR_INO_NUM || inode.is_dir());
+        self.inodes.shrink_to_fit();
+        self.all_inode_ids = Some(ids);
+    }
+
+    fn clear_extents(&mut self) {
+        self.extents.clear();
+        self.extents.shrink_to_fit();
+    }
 }
 
 /// Where an emitted entry came from.
@@ -446,39 +612,50 @@ enum Target {
     Snapshot(usize, u64),
 }
 
-/// Entries of one volume being assembled, with the paths already placed.
-struct VolOut {
-    out: Vec<FsEntry>,
-    /// Inode -> (path, kind) of everything emitted for this volume (only needed when
-    /// merging multiple sources such as checkpoints, snapshots or orphans).
-    placed: HashMap<u64, (String, EntryKind)>,
-    track_placed: bool,
+/// Tracks inode ids (and directory paths only) already emitted for a volume so later
+/// history and orphan phases avoid duplicates and resolve parent folders without
+/// holding full-path strings for regular files.
+struct PlacedTracker {
+    ids: HashSet<u64>,
+    dir_paths: HashMap<u64, String>,
+    enabled: bool,
 }
 
-impl VolOut {
-    fn new() -> Self {
-        Self::with_tracking(true)
+impl Default for PlacedTracker {
+    fn default() -> Self {
+        Self::new(true)
     }
+}
 
-    fn with_tracking(track_placed: bool) -> Self {
+impl PlacedTracker {
+    fn new(enabled: bool) -> Self {
         Self {
-            out: Vec::new(),
-            placed: HashMap::new(),
-            track_placed,
+            ids: HashSet::new(),
+            dir_paths: HashMap::new(),
+            enabled,
         }
     }
 
-    fn push(&mut self, e: FsEntry) {
-        if self.track_placed {
-            if let Some((_, inode)) = split_entry_id(e.id) {
-                self.placed.insert(inode, (e.path.clone(), e.kind));
+    fn record(&mut self, inode: u64, kind: EntryKind, path: &str) {
+        if self.enabled {
+            self.ids.insert(inode);
+            if kind == EntryKind::Directory {
+                self.dir_paths.insert(inode, path.to_string());
             }
         }
-        self.out.push(e);
     }
 
     fn contains(&self, inode: u64) -> bool {
-        self.placed.contains_key(&inode)
+        self.ids.contains(&inode)
+    }
+
+    fn dir_path(&self, dir: u64) -> Option<&str> {
+        self.dir_paths.get(&dir).map(String::as_str)
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.ids.extend(other.ids);
+        self.dir_paths.extend(other.dir_paths);
     }
 }
 
@@ -564,7 +741,7 @@ impl ApfsMounted {
             }
             match rec {
                 FsRecord::Inode(k, v) => {
-                    data.inodes.insert(k.hdr.obj_id, v);
+                    data.inodes.insert(k.hdr.obj_id, ScanInode::from_val(&v));
                 }
                 FsRecord::FileExtent(k, v) => {
                     data.extents
@@ -724,7 +901,7 @@ impl ApfsMounted {
         hist_fallback: Option<&TreeData>,
         live_fallback: Option<&TreeData>,
         id: u64,
-        inode: &InodeVal,
+        inode: &ScanInode,
         origin: Origin,
         paths: &mut HashMap<u64, Option<String>>,
     ) -> FsEntry {
@@ -732,7 +909,7 @@ impl ApfsMounted {
         let name = if is_root {
             vol.name.clone()
         } else {
-            sanitize_name(&inode.name().unwrap_or_default(), &format!("#{id}"))
+            sanitize_name(inode.name().unwrap_or_default(), &format!("#{id}"))
         };
         let parent_ino = effective_parent(inode.parent_id);
         let parent_path = if is_root {
@@ -754,7 +931,7 @@ impl ApfsMounted {
             || [Some(tree), hist_fallback, live_fallback]
                 .into_iter()
                 .flatten()
-                .any(|t| t.inodes.contains_key(&ino::ROOT_DIR_INO_NUM));
+                .any(|t| t.contains_inode(ino::ROOT_DIR_INO_NUM));
         let (path, parent_id) = match parent_path {
             Some(p) if !is_root => (
                 format!("{p}/{name}"),
@@ -769,7 +946,16 @@ impl ApfsMounted {
             .or_else(|| hist_fallback.and_then(|h| h.extents.get(&inode.private_id)))
             .or_else(|| live_fallback.and_then(|l| l.extents.get(&inode.private_id)))
             .map(Vec::as_slice);
-        self.build_entry(vol, id, inode, name, path, parent_id, origin, extents)
+        self.build_entry(
+            vol,
+            id,
+            InodeAttrs::from(inode),
+            name,
+            path,
+            parent_id,
+            origin,
+            extents,
+        )
     }
 
     /// Builds the entry for inode `id` of `tree`, computing its path in that tree.
@@ -778,11 +964,91 @@ impl ApfsMounted {
         vol: &VolumeDesc,
         tree: &TreeData,
         id: u64,
-        inode: &InodeVal,
+        inode: &ScanInode,
         origin: Origin,
         paths: &mut HashMap<u64, Option<String>>,
     ) -> FsEntry {
         self.make_entry_with_fallback(vol, tree, None, None, id, inode, origin, paths)
+    }
+
+    /// Streams every entry of `tree` in parent-before-child order through `emitter` in
+    /// bounded batches without accumulating a full `Vec<FsEntry>` in RAM.
+    ///
+    /// When `atomic_cancel` is `true` (used when opening a recovered superblock mid-sweep),
+    /// every entry of `tree` is sent before reporting cancellation so `tracker` never
+    /// claims an entry that was dropped.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_tree_entries(
+        &self,
+        vol: &VolumeDesc,
+        tree: &TreeData,
+        origin: Origin,
+        bitmap: Option<&BlockBitmap>,
+        tracker: &mut PlacedTracker,
+        emitter: &mut Emitter<'_>,
+        opts: &ScanOptions,
+        atomic_cancel: bool,
+    ) -> Result<(), BibFsError> {
+        let default_opts = ScanOptions::default();
+        let push_opts = if atomic_cancel { &default_opts } else { opts };
+        let mut emitted: HashSet<u64> = HashSet::with_capacity(tree.inodes.len());
+        let mut paths: HashMap<u64, Option<String>> = HashMap::new();
+        let mut chain: Vec<u64> = Vec::new();
+        let mut chain_set: HashSet<u64> = HashSet::new();
+
+        for &start_id in tree.inodes.keys() {
+            if emitted.contains(&start_id) {
+                continue;
+            }
+            chain.clear();
+            let mut cur = start_id;
+            let mut using_set = false;
+            loop {
+                if emitted.contains(&cur) || !tree.inodes.contains_key(&cur) {
+                    break;
+                }
+                if using_set {
+                    if !chain_set.insert(cur) {
+                        break;
+                    }
+                } else if chain.contains(&cur) {
+                    break;
+                } else if chain.len() >= 32 {
+                    chain_set.extend(chain.iter().copied());
+                    chain_set.insert(cur);
+                    using_set = true;
+                }
+                chain.push(cur);
+                if cur == ino::ROOT_DIR_INO_NUM {
+                    break;
+                }
+                let Some(inode) = tree.inodes.get(&cur) else {
+                    break;
+                };
+                cur = effective_parent(inode.parent_id);
+            }
+            while let Some(id) = chain.pop() {
+                if using_set {
+                    chain_set.remove(&id);
+                }
+                if !emitted.insert(id) {
+                    continue;
+                }
+                let Some(inode) = tree.inodes.get(&id) else {
+                    continue;
+                };
+                let mut e = self.make_entry(vol, tree, id, inode, origin, &mut paths);
+                if origin.source != EntrySource::Live {
+                    e.health = bitmap
+                        .map(|b| score_extents(b, &e.extents))
+                        .unwrap_or(RecoveryHealth::Unknown);
+                }
+                tracker.record(id, e.kind, &e.path);
+                emitter.push(e, push_opts)?;
+            }
+        }
+        emitter.flush();
+        opts.check_cancelled()
     }
 
     /// Assembles an [`FsEntry`] for an inode whose place in the tree is already known.
@@ -791,17 +1057,17 @@ impl ApfsMounted {
         &self,
         vol: &VolumeDesc,
         id: u64,
-        inode: &InodeVal,
+        attrs: InodeAttrs,
         name: String,
         path: String,
         parent_id: Option<u64>,
         origin: Origin,
         extents: Option<&[FileExtent]>,
     ) -> FsEntry {
-        let kind = entry_kind(inode);
-        let compressed = inode.is_compressed();
-        let file_extents: &[FileExtent] = match (kind, inode.dstream()) {
-            (EntryKind::File, Some(_)) if !compressed => extents.unwrap_or_default(),
+        let kind = attrs.kind;
+        let compressed = attrs.compressed;
+        let file_extents: &[FileExtent] = match (kind, attrs.has_dstream) {
+            (EntryKind::File, true) if !compressed => extents.unwrap_or_default(),
             _ => &[],
         };
         let ms = |ns: u64| bib_fs::time::from_unix_nanos(i128::from(ns));
@@ -811,15 +1077,15 @@ impl ApfsMounted {
             "xid": origin.xid,
             "compressed": compressed,
             "encrypted": vol.encrypted,
-            "mode": inode.mode,
-            "uid": inode.owner,
-            "gid": inode.group,
-            "bsd_flags": inode.bsd_flags,
-            "nlink": inode.nchildren_or_nlink,
-            "create_time_ns": inode.create_time,
-            "mod_time_ns": inode.mod_time,
-            "change_time_ns": inode.change_time,
-            "access_time_ns": inode.access_time,
+            "mode": attrs.mode,
+            "uid": attrs.owner,
+            "gid": attrs.group,
+            "bsd_flags": attrs.bsd_flags,
+            "nlink": attrs.nchildren_or_nlink,
+            "create_time_ns": attrs.create_time,
+            "mod_time_ns": attrs.mod_time,
+            "change_time_ns": attrs.change_time,
+            "access_time_ns": attrs.access_time,
         });
         if let Some(obj) = meta.as_object_mut() {
             if origin.snapshot {
@@ -847,11 +1113,11 @@ impl ApfsMounted {
             size: if kind == EntryKind::Directory {
                 0
             } else {
-                inode.logical_size()
+                attrs.logical_size
             },
-            created: ms(inode.create_time),
-            modified: ms(inode.mod_time),
-            accessed: ms(inode.access_time),
+            created: ms(attrs.create_time),
+            modified: ms(attrs.mod_time),
+            accessed: ms(attrs.access_time),
             deleted: origin.source != EntrySource::Live,
             source: origin.source,
             health: if origin.source == EntrySource::Live {
@@ -896,8 +1162,13 @@ impl ApfsMounted {
             live_vol: ApfsVolume,
             live: TreeData,
             topo: LiveTreeTopo,
-            vo: VolOut,
+            vo: PlacedTracker,
         }
+        let has_older_checkpoints = self
+            .container
+            .checkpoints()
+            .iter()
+            .any(|c| c.xid < live_xid);
         let mut live_states: Vec<VolState> = Vec::new();
         let mut live_data_blocks: Vec<(u64, u64)> = Vec::new();
         let mut cached_live_nodes: HashSet<u64> = HashSet::new();
@@ -921,7 +1192,7 @@ impl ApfsMounted {
                 continue;
             }
             let live_vol = self.container.volume(vol.index)?;
-            let (live, topo) = self.collect_live_tree(&live_vol, &phase, opts, emitter)?;
+            let (mut live, topo) = self.collect_live_tree(&live_vol, &phase, opts, emitter)?;
             if let Some(omap_idx) = &topo.omap_index {
                 cached_live_nodes.extend(omap_idx.live_node_paddrs());
                 for &oid in omap_idx.all_oids() {
@@ -936,22 +1207,19 @@ impl ApfsMounted {
                     vol.name, live.damaged
                 ));
             }
-            let mut vo = VolOut::with_tracking(deep || xid != live_xid);
+            let mut vo = PlacedTracker::new(deep || xid != live_xid);
             if xid == live_xid {
-                let mut paths = HashMap::new();
                 if opts.include_live {
-                    for (&id, inode) in &live.inodes {
-                        let e = self.make_entry(
-                            vol,
-                            &live,
-                            id,
-                            inode,
-                            Origin::live(live_xid),
-                            &mut paths,
-                        );
-                        vo.push(e);
-                    }
-                    emitter.flush_volume(std::mem::take(&mut vo.out), opts)?;
+                    self.stream_tree_entries(
+                        vol,
+                        &live,
+                        Origin::live(live_xid),
+                        None,
+                        &mut vo,
+                        emitter,
+                        opts,
+                        false,
+                    )?;
                     emitter.progress_found(&phase, opts)?;
                 }
                 if deep {
@@ -968,6 +1236,15 @@ impl ApfsMounted {
                             }
                         }
                     }
+                    // History diffing (`include_live: false`) and orphan placement only
+                    // need live inode membership + directory inodes; release file inodes
+                    // right away (and file extents too when the volume has no history).
+                    live.prune_non_dir_inodes();
+                    let has_snaps = live_vol.superblock().num_snapshots > 0
+                        || live_vol.snapshot_list().is_ok_and(|s| !s.is_empty());
+                    if !has_older_checkpoints && !has_snaps {
+                        live.clear_extents();
+                    }
                     live_states.push(VolState {
                         vol_idx,
                         live_vol,
@@ -977,6 +1254,9 @@ impl ApfsMounted {
                     });
                 }
             } else {
+                if !opts.include_live {
+                    live.prune_non_dir_inodes();
+                }
                 live_states.push(VolState {
                     vol_idx,
                     live_vol,
@@ -1028,9 +1308,9 @@ impl ApfsMounted {
                     opts,
                     bitmap.as_deref(),
                     &mut st.vo,
-                );
+                    emitter,
+                )?;
                 drop(st.live);
-                emitter.flush_volume(st.vo.out, opts)?;
                 emitter.progress_found(&phase, opts)?;
             }
             return Ok(());
@@ -1054,14 +1334,9 @@ impl ApfsMounted {
             if !ok_omap {
                 has_cached_omap_owners = false;
             }
-            if !st.vo.out.is_empty() {
-                emitter.flush_volume(std::mem::take(&mut st.vo.out), opts)?;
-                emitter.progress_found(&format!("history: {}", vol.name), opts)?;
-            }
             // Free live file-extent lists and OMAP/topology index before the container
-            // sweep (Placer only needs `live.inodes` to resolve live parent folders).
-            st.live.extents.clear();
-            st.live.extents.shrink_to_fit();
+            // sweep (Placer only needs live inode membership + live directory inodes).
+            st.live.clear_extents();
             st.topo.omap_index = None;
             st.topo.parent_of.clear();
             st.topo.clean_oids.clear();
@@ -1086,7 +1361,7 @@ impl ApfsMounted {
             .map(|st| LiveVolSeed {
                 vol_idx: st.vol_idx,
                 live: st.live,
-                fixed_placed: st.vo.placed,
+                fixed: st.vo,
             })
             .collect();
         let mut orphans = IncrementalOrphans::new(self, live_for_orphans, bitmap, owners);
@@ -1124,7 +1399,7 @@ impl ApfsMounted {
         topo: &LiveTreeTopo,
         opts: &ScanOptions,
         bitmap: Option<&BlockBitmap>,
-        vo: &mut VolOut,
+        vo: &mut PlacedTracker,
         omap_owners: &mut HashMap<u64, HashSet<usize>>,
         emitter: &mut Emitter<'_>,
     ) -> Result<bool, BibFsError> {
@@ -1328,22 +1603,20 @@ impl ApfsMounted {
                 &only_deleted,
                 bitmap,
                 vo,
-            );
+                emitter,
+            )?;
             // Record directories and extents from newly-walked historical leaves so older
             // checkpoints that share these leaves can skip them without losing paths/extents.
             if !new_clean_leaves.is_empty() {
-                for (&id, inode) in &old.inodes {
+                for (id, inode) in old.inodes {
                     if inode.is_dir() {
-                        hist_fallback.inodes.insert(id, inode.clone());
+                        hist_fallback.inodes.insert(id, inode);
                     }
                 }
                 for (stream_id, exts) in old.extents {
                     hist_fallback.extents.insert(stream_id, exts);
                 }
                 seen_hist_leaves.extend(new_clean_leaves);
-            }
-            if !vo.out.is_empty() {
-                emitter.flush_volume(std::mem::take(&mut vo.out), opts)?;
             }
             emitter.progress_found(&phase, opts)?;
         }
@@ -1516,20 +1789,18 @@ impl ApfsMounted {
                 &only_deleted,
                 bitmap,
                 vo,
-            );
+                emitter,
+            )?;
             if !new_clean_leaves.is_empty() {
-                for (&id, inode) in &old.inodes {
+                for (id, inode) in old.inodes {
                     if inode.is_dir() {
-                        hist_fallback.inodes.insert(id, inode.clone());
+                        hist_fallback.inodes.insert(id, inode);
                     }
                 }
                 for (stream_id, exts) in old.extents {
                     hist_fallback.extents.insert(stream_id, exts);
                 }
                 seen_hist_leaves.extend(new_clean_leaves);
-            }
-            if !vo.out.is_empty() {
-                emitter.flush_volume(std::mem::take(&mut vo.out), opts)?;
             }
             emitter.progress_found(&phase, opts)?;
         }
@@ -1551,10 +1822,13 @@ impl ApfsMounted {
         let snap = live_vol.open_snapshot(snap_xid)?;
         let phase = format!("snapshot {snap_xid}: {}", vol.name);
         emitter.phase(&phase);
-        let live = self.collect_tree(&live_vol, opts)?;
+        let mut live = self.collect_tree(&live_vol, opts)?;
+        if !opts.include_live {
+            live.prune_non_dir_inodes();
+        }
         let old = self.collect_tree(&snap, opts)?;
         let bitmap = self.bitmap().ok();
-        let mut vo = VolOut::new();
+        let mut vo = PlacedTracker::new(true);
         let origin = Origin {
             source: EntrySource::DeletedSnapshot,
             xid: snap_xid,
@@ -1570,14 +1844,15 @@ impl ApfsMounted {
             opts,
             bitmap.as_deref(),
             &mut vo,
-        );
-        emitter.flush_volume(vo.out, opts)?;
+            emitter,
+        )?;
         emitter.progress_found(&phase, opts)
     }
 
-    /// Emits the inodes of `old` (a historical tree, possibly CoW-pruned) compared with
-    /// `live`: inodes missing from `live` as deleted (`origin`), the others (when
-    /// `include_live`) as live. Ancestor directories of deleted entries are always emitted.
+    /// Streams the inodes of `old` (a historical tree, possibly CoW-pruned) compared with
+    /// `live` directly through `emitter` in parent-before-child order: inodes missing
+    /// from `live` as deleted (`origin`), the others (when `include_live`) as live.
+    /// Ancestor directories of emitted entries are always emitted first.
     #[allow(clippy::too_many_arguments)]
     fn diff_into_with_fallback(
         &self,
@@ -1588,93 +1863,202 @@ impl ApfsMounted {
         origin: Origin,
         opts: &ScanOptions,
         bitmap: Option<&BlockBitmap>,
-        vo: &mut VolOut,
-    ) {
-        let live_origin = Origin::live(self.container.xid());
-        let mut paths = HashMap::new();
-        let mut live_paths = HashMap::new();
-        let mut needed_ancestors: HashSet<u64> = HashSet::new();
-        for (&id, inode) in &old.inodes {
-            let gone = !live.inodes.contains_key(&id);
-            if vo.contains(id) || (!gone && !opts.include_live) {
-                continue;
-            }
-            let e = if gone {
-                let mut e = self.make_entry_with_fallback(
-                    vol,
-                    old,
-                    hist_fallback,
-                    Some(live),
-                    id,
-                    inode,
-                    origin,
-                    &mut paths,
-                );
-                // Blocks a snapshot references cannot be reused while it exists.
-                e.health = if origin.snapshot {
-                    RecoveryHealth::Intact
-                } else {
-                    bitmap
-                        .map(|b| score_extents(b, &e.extents))
-                        .unwrap_or(RecoveryHealth::Unknown)
-                };
-                let mut cur = inode.parent_id;
-                for _ in 0..MAX_PATH_DEPTH {
-                    if cur == ino::ROOT_DIR_PARENT || !needed_ancestors.insert(cur) {
+        vo: &mut PlacedTracker,
+        emitter: &mut Emitter<'_>,
+    ) -> Result<(), BibFsError> {
+        struct DiffStreamer<'a, 'e> {
+            mounted: &'a ApfsMounted,
+            vol: &'a VolumeDesc,
+            old: &'a TreeData,
+            hist_fallback: Option<&'a TreeData>,
+            live: &'a TreeData,
+            origin: Origin,
+            live_origin: Origin,
+            opts: &'a ScanOptions,
+            bitmap: Option<&'a BlockBitmap>,
+            vo: &'a mut PlacedTracker,
+            emitter: &'a mut Emitter<'e>,
+            paths: HashMap<u64, Option<String>>,
+            live_paths: HashMap<u64, Option<String>>,
+            live_chain: Vec<u64>,
+            live_chain_set: HashSet<u64>,
+            del_chain: Vec<u64>,
+            del_chain_set: HashSet<u64>,
+        }
+
+        impl DiffStreamer<'_, '_> {
+            fn emit_live_chain(&mut self, start_id: u64) -> Result<(), BibFsError> {
+                self.live_chain.clear();
+                let mut cur = start_id;
+                let mut using_set = false;
+                loop {
+                    if self.vo.contains(cur) || !self.live.inodes.contains_key(&cur) {
                         break;
                     }
-                    let next = old
+                    if using_set {
+                        if !self.live_chain_set.insert(cur) {
+                            break;
+                        }
+                    } else if self.live_chain.contains(&cur) {
+                        break;
+                    } else if self.live_chain.len() >= 32 {
+                        self.live_chain_set.extend(self.live_chain.iter().copied());
+                        self.live_chain_set.insert(cur);
+                        using_set = true;
+                    }
+                    self.live_chain.push(cur);
+                    if cur == ino::ROOT_DIR_INO_NUM {
+                        break;
+                    }
+                    let Some(l) = self.live.inodes.get(&cur) else {
+                        break;
+                    };
+                    cur = effective_parent(l.parent_id);
+                }
+                while let Some(id) = self.live_chain.pop() {
+                    if using_set {
+                        self.live_chain_set.remove(&id);
+                    }
+                    if self.vo.contains(id) {
+                        continue;
+                    }
+                    let Some(l) = self.live.inodes.get(&id) else {
+                        continue;
+                    };
+                    let e = self.mounted.make_entry(
+                        self.vol,
+                        self.live,
+                        id,
+                        l,
+                        self.live_origin,
+                        &mut self.live_paths,
+                    );
+                    self.vo.record(id, e.kind, &e.path);
+                    self.emitter.push(e, self.opts)?;
+                }
+                Ok(())
+            }
+
+            fn emit_deleted_chain(&mut self, start_id: u64) -> Result<(), BibFsError> {
+                self.del_chain.clear();
+                let mut cur = start_id;
+                let mut using_set = false;
+                let mut live_top: Option<u64> = None;
+                loop {
+                    if self.vo.contains(cur) {
+                        break;
+                    }
+                    if self.live.inodes.contains_key(&cur) {
+                        live_top = Some(cur);
+                        break;
+                    }
+                    if self.live.contains_inode(cur) {
+                        break;
+                    }
+                    let Some(inode) = self
+                        .old
                         .inodes
                         .get(&cur)
-                        .or_else(|| hist_fallback.and_then(|h| h.inodes.get(&cur)))
-                        .or_else(|| live.inodes.get(&cur));
-                    match next {
-                        Some(p) => cur = p.parent_id,
-                        None => break,
+                        .or_else(|| self.hist_fallback.and_then(|h| h.inodes.get(&cur)))
+                    else {
+                        break;
+                    };
+                    if using_set {
+                        if !self.del_chain_set.insert(cur) {
+                            break;
+                        }
+                    } else if self.del_chain.contains(&cur) {
+                        break;
+                    } else if self.del_chain.len() >= 32 {
+                        self.del_chain_set.extend(self.del_chain.iter().copied());
+                        self.del_chain_set.insert(cur);
+                        using_set = true;
                     }
+                    self.del_chain.push(cur);
+                    if cur == ino::ROOT_DIR_INO_NUM {
+                        break;
+                    }
+                    cur = effective_parent(inode.parent_id);
                 }
-                e
-            } else if let Some(l) = live.inodes.get(&id) {
-                // Exists today: report it as it is today.
-                self.make_entry(vol, live, id, l, live_origin, &mut live_paths)
-            } else {
-                continue;
-            };
-            vo.push(e);
+                if let Some(live_anc) = live_top {
+                    self.emit_live_chain(live_anc)?;
+                }
+                while let Some(id) = self.del_chain.pop() {
+                    if using_set {
+                        self.del_chain_set.remove(&id);
+                    }
+                    if self.vo.contains(id) {
+                        continue;
+                    }
+                    let Some(inode) = self
+                        .old
+                        .inodes
+                        .get(&id)
+                        .or_else(|| self.hist_fallback.and_then(|h| h.inodes.get(&id)))
+                    else {
+                        continue;
+                    };
+                    let mut e = self.mounted.make_entry_with_fallback(
+                        self.vol,
+                        self.old,
+                        self.hist_fallback,
+                        Some(self.live),
+                        id,
+                        inode,
+                        self.origin,
+                        &mut self.paths,
+                    );
+                    // Blocks a snapshot references cannot be reused while it exists.
+                    e.health = if self.origin.snapshot {
+                        RecoveryHealth::Intact
+                    } else {
+                        self.bitmap
+                            .map(|b| score_extents(b, &e.extents))
+                            .unwrap_or(RecoveryHealth::Unknown)
+                    };
+                    self.vo.record(id, e.kind, &e.path);
+                    self.emitter.push(e, self.opts)?;
+                }
+                Ok(())
+            }
         }
-        for id in needed_ancestors {
-            if vo.contains(id) {
+
+        let mut streamer = DiffStreamer {
+            mounted: self,
+            vol,
+            old,
+            hist_fallback,
+            live,
+            origin,
+            live_origin: Origin::live(self.container.xid()),
+            opts,
+            bitmap,
+            vo,
+            emitter,
+            paths: HashMap::new(),
+            live_paths: HashMap::new(),
+            live_chain: Vec::new(),
+            live_chain_set: HashSet::new(),
+            del_chain: Vec::new(),
+            del_chain_set: HashSet::new(),
+        };
+
+        for &id in old.inodes.keys() {
+            if streamer.vo.contains(id) {
                 continue;
             }
-            let e = if let Some(l) = live.inodes.get(&id) {
-                self.make_entry(vol, live, id, l, live_origin, &mut live_paths)
-            } else if let Some(o) = old.inodes.get(&id) {
-                self.make_entry_with_fallback(
-                    vol,
-                    old,
-                    hist_fallback,
-                    Some(live),
-                    id,
-                    o,
-                    origin,
-                    &mut paths,
-                )
-            } else if let Some(h) = hist_fallback.and_then(|hf| hf.inodes.get(&id)) {
-                self.make_entry_with_fallback(
-                    vol,
-                    old,
-                    hist_fallback,
-                    Some(live),
-                    id,
-                    h,
-                    origin,
-                    &mut paths,
-                )
-            } else {
+            let gone = !live.contains_inode(id);
+            if !gone && !opts.include_live {
                 continue;
-            };
-            vo.push(e);
+            }
+            if gone {
+                streamer.emit_deleted_chain(id)?;
+            } else if live.inodes.contains_key(&id) {
+                streamer.emit_live_chain(id)?;
+            }
         }
+        streamer.emitter.flush();
+        opts.check_cancelled()
     }
 
     /// Scans container blocks for orphaned metadata (standalone `DeepMetadata` scan),
@@ -2448,7 +2832,7 @@ const MAX_REPLACEMENTS_PER_FLUSH: u8 = 4;
 #[derive(Default)]
 struct VolPlacementState {
     /// Immutable entries from live trees, checkpoints, snapshots, or recovered superblock trees.
-    fixed_placed: HashMap<u64, (String, EntryKind)>,
+    fixed: PlacedTracker,
     /// Latest placed orphan entries (real and synthetic) for parent path resolution.
     orphan_placed: HashMap<u64, (String, EntryKind)>,
     /// Parent inode -> child orphan inodes placed under it (cascades folder path upgrades).
@@ -2533,7 +2917,7 @@ fn fallback_desc(index: usize, name: String) -> VolumeDesc {
 struct LiveVolSeed {
     vol_idx: usize,
     live: TreeData,
-    fixed_placed: HashMap<u64, (String, EntryKind)>,
+    fixed: PlacedTracker,
 }
 
 impl<'a> IncrementalOrphans<'a> {
@@ -2569,7 +2953,7 @@ impl<'a> IncrementalOrphans<'a> {
                 vol_states.insert(
                     desc.index,
                     VolPlacementState {
-                        fixed_placed: seed.fixed_placed,
+                        fixed: seed.fixed,
                         live_tree: Some(seed.live),
                         ..VolPlacementState::default()
                     },
@@ -2869,37 +3253,33 @@ impl<'a> IncrementalOrphans<'a> {
                 snapshot: false,
                 recovered_sb: d.recovered_sb,
             };
-            let mut out = Vec::with_capacity(tree.inodes.len());
-            let mut fixed_placed = HashMap::with_capacity(tree.inodes.len());
-            let mut paths = HashMap::new();
-            for (&id, inode) in &tree.inodes {
-                let mut e = self
-                    .mounted
-                    .make_entry(&d, &tree, id, inode, origin, &mut paths);
-                e.health = self
-                    .bitmap
-                    .as_deref()
-                    .map(|b| score_extents(b, &e.extents))
-                    .unwrap_or(RecoveryHealth::Unknown);
-                fixed_placed.insert(id, (e.path.clone(), e.kind));
-                out.push(e);
-            }
-            emitter.flush_volume(out, opts)?;
-            if is_final {
-                emitter.progress_found(&phase, opts)?;
-            }
-
+            let mut fixed = PlacedTracker::new(true);
+            let stream_res = self.mounted.stream_tree_entries(
+                &d,
+                &tree,
+                origin,
+                self.bitmap.as_deref(),
+                &mut fixed,
+                emitter,
+                opts,
+                true,
+            );
             let mut keep_tree = tree;
-            keep_tree.extents.clear();
-            keep_tree.extents.shrink_to_fit();
+            keep_tree.clear_extents();
+            keep_tree.prune_non_dir_inodes();
 
             self.vol_descs.insert(index, d);
             if !self.vol_order.contains(&index) {
                 self.vol_order.push(index);
             }
             let st = self.vol_states.entry(index).or_default();
-            st.fixed_placed.extend(fixed_placed);
+            st.fixed.extend(fixed);
             st.live_tree = Some(keep_tree);
+
+            stream_res?;
+            if is_final {
+                emitter.progress_found(&phase, opts)?;
+            }
         }
         Ok(opened_any)
     }
@@ -3082,11 +3462,11 @@ impl<'a> IncrementalOrphans<'a> {
             .drain()
             .filter(|id| {
                 *id >= ino::MIN_USER_INO_NUM
-                    && !state.fixed_placed.contains_key(id)
+                    && !state.fixed.contains(*id)
                     && !state
                         .live_tree
                         .as_ref()
-                        .is_some_and(|l| l.inodes.contains_key(id))
+                        .is_some_and(|l| l.contains_inode(*id))
                     && pool.inodes.contains_key(id)
             })
             .collect();
@@ -3232,8 +3612,8 @@ impl Placer<'_> {
         if dir == ino::ROOT_DIR_PARENT {
             return self.dir_path(ino::ROOT_DIR_INO_NUM, depth);
         }
-        if let Some((p, k)) = self.state.fixed_placed.get(&dir) {
-            return (*k == EntryKind::Directory).then(|| p.clone());
+        if self.state.fixed.contains(dir) {
+            return self.state.fixed.dir_path(dir).map(str::to_string);
         }
         if depth > MAX_ORPHAN_DEPTH {
             return None;
@@ -3263,7 +3643,7 @@ impl Placer<'_> {
                     &mut self.live_paths,
                 );
                 let p = e.path.clone();
-                self.state.fixed_placed.insert(dir, (p.clone(), e.kind));
+                self.state.fixed.record(dir, e.kind, &p);
                 self.out.push(e);
                 return Some(p);
             }
@@ -3326,8 +3706,8 @@ impl Placer<'_> {
             .state
             .orphan_placed
             .get(&dir)
-            .or_else(|| self.state.fixed_placed.get(&dir))
-            .map(|(p, _)| p.as_str());
+            .map(|(p, _)| p.as_str())
+            .or_else(|| self.state.fixed.dir_path(dir));
         dir_path.is_some_and(|d| !e.path.starts_with(&format!("{d}/")))
     }
 
@@ -3371,7 +3751,7 @@ impl Placer<'_> {
     }
 
     fn place(&mut self, id: u64, depth: usize) {
-        if self.state.fixed_placed.contains_key(&id)
+        if self.state.fixed.contains(id)
             || self.resolved_this_flush.contains(&id)
             || !self.in_progress.insert(id)
         {
@@ -3439,13 +3819,13 @@ impl Placer<'_> {
                 parent_ino_placed = Some(eff);
             } else if !p.stale
                 && par >= ino::MIN_USER_INO_NUM
-                && !self.state.fixed_placed.contains_key(&par)
+                && !self.state.fixed.contains(par)
                 && !self.pool.inodes.contains_key(&par)
                 && !self
                     .state
                     .live_tree
                     .as_ref()
-                    .is_some_and(|l| l.inodes.contains_key(&par))
+                    .is_some_and(|l| l.contains_inode(par))
             {
                 // A valid record naming a parent that is gone: group its children.
                 parent_path = Some(self.synthetic_dir(par));
@@ -3454,7 +3834,7 @@ impl Placer<'_> {
             }
         }
         self.in_progress.remove(&id);
-        if self.state.fixed_placed.contains_key(&id) || self.resolved_this_flush.contains(&id) {
+        if self.state.fixed.contains(id) || self.resolved_this_flush.contains(&id) {
             return; // placed while resolving a cycle through its own subtree
         }
         let name = p
@@ -3541,7 +3921,7 @@ impl Placer<'_> {
         let mut entry = m.build_entry(
             self.vol,
             id,
-            inode,
+            InodeAttrs::from(inode),
             name,
             path,
             parent_id,
@@ -3722,7 +4102,7 @@ fn ingest_catalog_leaf(node: &BTreeNode, data: &mut TreeData) -> bool {
         match hdr.kind {
             j_type::INODE => match InodeVal::parse(v) {
                 Ok(val) => {
-                    data.inodes.insert(hdr.obj_id, val);
+                    data.inodes.insert(hdr.obj_id, ScanInode::from_val(&val));
                 }
                 Err(_) => {
                     data.damaged += 1;
@@ -3764,7 +4144,7 @@ fn path_of_chain(
     vol_name: &str,
     memo: &mut HashMap<u64, Option<String>>,
 ) -> Option<String> {
-    let lookup = |id: u64| -> Option<&InodeVal> {
+    let lookup = |id: u64| -> Option<&ScanInode> {
         tree.inodes
             .get(&id)
             .or_else(|| hist_fallback.and_then(|h| h.inodes.get(&id)))
@@ -3793,7 +4173,7 @@ fn path_of_chain(
     for &id in chain.iter().rev() {
         path = path.and_then(|p| {
             let name = lookup(id)?.name().unwrap_or_default();
-            Some(format!("{p}/{}", sanitize_name(&name, &format!("#{id}"))))
+            Some(format!("{p}/{}", sanitize_name(name, &format!("#{id}"))))
         });
         memo.insert(id, path.clone());
     }

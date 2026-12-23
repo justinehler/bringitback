@@ -776,15 +776,12 @@ impl ClassicVolume {
         if let Some(t) = &extents_tree {
             let mut w = Vec::new();
             let mut n = 0usize;
-            'leaves: for leaf in t.leaf_nodes(&mut w) {
-                let Ok(bytes) = t.read_node(leaf) else {
-                    continue;
-                };
-                let Ok(node) = Node::parse(&bytes) else {
-                    continue;
+            let _ = t.for_each_leaf(&mut w, &mut |_leaf, bytes| {
+                let Ok(node) = Node::parse(bytes) else {
+                    return Ok(true);
                 };
                 if node.desc.kind != KIND_LEAF {
-                    continue;
+                    return Ok(true);
                 }
                 for i in 0..node.len() {
                     if let Some(r) = node.record(i).and_then(ClassicOverflow::parse) {
@@ -795,11 +792,12 @@ impl ClassicVolume {
                             .or_insert(r.extents);
                         n += 1;
                         if n >= MAX_OVERFLOW_RECORDS {
-                            break 'leaves;
+                            return Ok(false);
                         }
                     }
                 }
-            }
+                Ok(true)
+            });
             warnings.extend(w.into_iter().map(|w| format!("extents overflow: {w}")));
         }
         let ct_fork = ClassicFork {

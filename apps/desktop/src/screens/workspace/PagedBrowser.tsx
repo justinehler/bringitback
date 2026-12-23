@@ -79,7 +79,11 @@ export function usePagedListing(): PagedListing {
   const [version, setVersion] = useState(0);
   // A new pager per listing (and per reload): answers meant for an older one are dropped.
   const fresh = useMemo<Shown>(() => {
-    const fetch = sessionId && req ? (offset: number, limit: number) => bridge().queryViewport(sessionId, { ...req, offset, limit }) : NO_ROWS;
+    const fetch =
+      sessionId && req
+        ? (offset: number, limit: number, skipCount?: boolean) =>
+            bridge().queryViewport(sessionId, { ...req, offset, limit, skipCount })
+        : NO_ROWS;
     return { sessionId, req, key, pager: new ViewportPager(fetch, () => setVersion((v) => v + 1)) };
     // `key` stands for `req`.
   }, [sessionId, key, pagedSeq]);
@@ -325,7 +329,7 @@ function useScrollReset(scrollKey: string, el: React.RefObject<HTMLDivElement | 
 
 /* -------------------------------- list view ------------------------------ */
 
-export function PagedListView({ pl }: { pl: PagedListing }) {
+export function PagedListView({ pl, onContextMenu }: { pl: PagedListing; onContextMenu?: (e: FsEntry, ev: ReactMouseEvent) => void }) {
   const { t } = useTranslation();
   const sort = useApp((s) => s.sort);
   const setSort = useApp((s) => s.setSort);
@@ -446,6 +450,7 @@ export function PagedListView({ pl }: { pl: PagedListing }) {
         onClick={onClick}
         onOpen={onOpen}
         onCheck={onCheck}
+        onContextMenu={onContextMenu}
       />,
     );
   }
@@ -480,7 +485,7 @@ export function PagedListView({ pl }: { pl: PagedListing }) {
 
 /* -------------------------------- grid view ------------------------------ */
 
-export function PagedGridView({ pl }: { pl: PagedListing }) {
+export function PagedGridView({ pl, onContextMenu }: { pl: PagedListing; onContextMenu?: (e: FsEntry, ev: ReactMouseEvent) => void }) {
   const { t } = useTranslation();
   const sessionId = useApp((s) => s.session?.id ?? "");
   const recoveredIds = useApp((s) => s.recoveredIds);
@@ -603,6 +608,7 @@ export function PagedGridView({ pl }: { pl: PagedListing }) {
                 onClick={onClick}
                 onOpen={onOpen}
                 onCheck={onCheck}
+                onContextMenu={onContextMenu}
               />,
             );
           }

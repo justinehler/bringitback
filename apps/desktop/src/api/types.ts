@@ -590,6 +590,10 @@ export interface ViewportRequest {
   offset?: number;
   /** Rows (0 = 500, at most 10,000; `queryViewportIds`: 0 = 100,000, at most 100,000). */
   limit?: number;
+  /** Skip the `COUNT(*)` query when the caller already knows the total for this query. */
+  skipCount?: boolean;
+  /** Keyset cursor (`id > afterId`) for `scope.kind === "folders"`. */
+  afterId?: string | null;
 }
 
 export interface ViewportResult {
@@ -658,6 +662,16 @@ export interface ViewSummary {
   byHealth: Record<string, number>;
   /** Files per modification month (`YYYY-MM`, UTC), oldest first. */
   timeline: Array<{ month: string; files: number; deletedFiles: number; bytes: number }>;
+  /** Single-pass sidebar counts (respecting duplicate hiding), replacing 15 viewport queries. */
+  sidebar?: {
+    all: number;
+    deleted: number;
+    byCategory: Record<"photo" | "video" | "document" | "audio" | "archive", number>;
+    carved: number;
+    carvedBy: Record<"photo" | "video" | "document" | "archive" | "audio", number>;
+    checkpoints: number;
+    lost: number;
+  };
 }
 
 export type JobState = "running" | "done" | "cancelled" | "failed";

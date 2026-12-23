@@ -5,19 +5,33 @@ use super::*;
 
 /// Concurrent SQLite WAL reader pool for a single `.bibscan` file so fast point lookups
 /// (`stream_info`, `get_entry`, `get_preview`) never queue behind a bulk `get_entries_page`
-/// scan, `refresh_from_db`, or `save_session` (`VACUUM INTO`).
+/// scan, `refresh_from_db`, or `save_session` (`VACUUM INTO`), while capping active
+/// connections so scroll bursts never open unbounded 64 MiB SQLite page caches.
 pub(super) struct SessionPool {
     pub(super) path: PathBuf,
-    pub(super) idle: Mutex<(u64, Vec<EngineSession>)>,
+    pub(super) state: Mutex<SessionPoolState>,
+    pub(super) cv: std::sync::Condvar,
+}
+
+pub(super) struct SessionPoolState {
+    pub(super) gen: u64,
+    pub(super) idle: Vec<EngineSession>,
+    pub(super) active: usize,
 }
 
 impl SessionPool {
     pub(super) const MAX_IDLE: usize = 6;
+    pub(super) const MAX_ACTIVE: usize = 6;
 
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
             path,
-            idle: Mutex::new((0, Vec::new())),
+            state: Mutex::new(SessionPoolState {
+                gen: 0,
+                idle: Vec::new(),
+                active: 0,
+            }),
+            cv: std::sync::Condvar::new(),
         }
     }
 
@@ -26,27 +40,41 @@ impl SessionPool {
         f: impl FnOnce(&EngineSession) -> BridgeResult<T>,
     ) -> BridgeResult<T> {
         let (gen, pooled) = {
-            let mut g = lock(&self.idle);
-            (g.0, g.1.pop())
+            let mut g = lock(&self.state);
+            while g.active >= Self::MAX_ACTIVE {
+                g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+            g.active += 1;
+            (g.gen, g.idle.pop())
         };
+        struct ActiveGuard<'a>(&'a SessionPool);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = lock(&self.0.state);
+                g.active = g.active.saturating_sub(1);
+                self.0.cv.notify_one();
+            }
+        }
+        let _active = ActiveGuard(self);
         let session = match pooled {
             Some(s) => s,
             None => EngineSession::open(&self.path)?,
         };
         let result = f(&session);
         {
-            let mut g = lock(&self.idle);
-            if g.0 == gen && g.1.len() < Self::MAX_IDLE {
-                g.1.push(session);
+            let mut g = lock(&self.state);
+            if g.gen == gen && g.idle.len() < Self::MAX_IDLE {
+                g.idle.push(session);
             }
         }
         result
     }
 
     pub(super) fn reset(&self) {
-        let mut g = lock(&self.idle);
-        g.0 = g.0.wrapping_add(1);
-        g.1.clear();
+        let mut g = lock(&self.state);
+        g.gen = g.gen.wrapping_add(1);
+        g.idle.clear();
+        self.cv.notify_all();
     }
 }
 
@@ -97,6 +125,13 @@ impl View {
 
     pub(super) fn seed_source(&self, source: Source) {
         *lock(&self.shared_source) = Some(source);
+    }
+
+    pub(super) fn seed_target(&self, target: RecoveryTarget) {
+        let mut shared = lock(&self.shared_target);
+        if shared.is_none() {
+            *shared = Some(target);
+        }
     }
 
     pub(super) fn open(
@@ -448,6 +483,8 @@ impl Backend {
             descending: req.descending,
             offset: req.offset,
             limit: req.limit,
+            skip_count: req.skip_count,
+            after_id: req.after_id.as_deref().and_then(local),
         })
     }
 
@@ -466,16 +503,27 @@ impl Backend {
             Ok(s.query_viewport_with_details(&q)?)
         })?;
         let vol = self.view_vol(&h, &view);
-        let mut live = lock(&h.live);
-        let mut entries = Vec::with_capacity(page.entries.len());
-        for (e, d) in page.entries.iter().zip(&details) {
-            if let Some(i) = d.fs_meta.get("inode").and_then(serde_json::Value::as_u64) {
-                live.inode_of.insert(e.id, i);
+        // Update/resolve parent inodes under a brief lock, then construct up to 10,000
+        // wire `FsEntry` structs outside `h.live` so progress updates and other views
+        // never stall behind serialization/allocation work.
+        let parent_inodes: Vec<u64> = {
+            let mut live = lock(&h.live);
+            for (e, d) in page.entries.iter().zip(&details) {
+                if let Some(i) = d.fs_meta.get("inode").and_then(serde_json::Value::as_u64) {
+                    live.inode_of.insert(e.id, i);
+                }
             }
-            let parent = e
-                .parent_id
-                .and_then(|p| live.inode_of.get(&p).copied())
-                .unwrap_or(0);
+            page.entries
+                .iter()
+                .map(|e| {
+                    e.parent_id
+                        .and_then(|p| live.inode_of.get(&p).copied())
+                        .unwrap_or(0)
+                })
+                .collect()
+        };
+        let mut entries = Vec::with_capacity(page.entries.len());
+        for ((e, d), parent) in page.entries.iter().zip(&details).zip(parent_inodes) {
             entries.push(fs_entry(e, d, vol, view.xid, parent));
         }
         Ok(ViewportResult {
@@ -594,8 +642,8 @@ impl Backend {
     pub fn get_view_summary(&self, session_id: &str) -> BridgeResult<ViewSummary> {
         let h = self.handle(session_id)?;
         let view = h.active_view();
-        let c = view.with_session(&self.inner, h.creds().as_ref(), |s| {
-            Ok(s.view_summary_counts()?)
+        let (c, sb) = view.with_session(&self.inner, h.creds().as_ref(), |s| {
+            Ok((s.view_summary_counts()?, s.sidebar_counts(true)?))
         })?;
         Ok(ViewSummary {
             files: c.files,
@@ -626,6 +674,27 @@ impl Backend {
                     bytes: b.bytes,
                 })
                 .collect(),
+            sidebar: Some(ViewSidebarSummary {
+                all: sb.all,
+                deleted: sb.deleted,
+                by_category: ViewSidebarCategoryCounts {
+                    photo: sb.photo,
+                    video: sb.video,
+                    document: sb.document,
+                    audio: sb.audio,
+                    archive: sb.archive,
+                },
+                carved: sb.carved,
+                carved_by: ViewSidebarCategoryCounts {
+                    photo: sb.carved_photo,
+                    video: sb.carved_video,
+                    document: sb.carved_document,
+                    audio: sb.carved_audio,
+                    archive: sb.carved_archive,
+                },
+                checkpoints: sb.checkpoints,
+                lost: sb.lost,
+            }),
         })
     }
 

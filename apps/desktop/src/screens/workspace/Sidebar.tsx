@@ -273,10 +273,10 @@ const EMPTY_FOLDERS: FsEntry[] = [];
 function FolderTree() {
   const { t } = useTranslation();
   const entries = useApp((s) => s.entries);
-  const children = useApp((s) => s.children);
   const folderId = useApp((s) => s.folderId);
   const rev = useApp((s) => s.rev);
-  const { root } = roots(entries, children);
+  const folderChildren = useApp((s) => s.folderChildren);
+  const { root } = roots(entries, folderChildren);
   const { totals, selected } = useFolderSelection();
 
   // Keep the Set reference stable across rev bumps when the active ancestor chain didn't change,

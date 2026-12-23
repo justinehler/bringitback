@@ -2,6 +2,7 @@
 //! table sweep, deleted directories), JBD2 journal mining and the orphaned-metadata
 //! sweep, plus journal-transaction and earlier-format history scans.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
@@ -27,6 +28,21 @@ const MAX_DELETED_DEPTH: usize = 256;
 const SWEEP_CHUNK: u64 = 256;
 /// Directory blocks / extent leaves the orphan sweep keeps.
 const MAX_SWEEP_HITS: usize = 1 << 20;
+/// Largest in-memory slab cache of used inode tables reused between `walk_tree` and
+/// `sweep_inode_tables` (64 MiB). Larger volumes fall back to wave-batched coalesced
+/// inode reads so memory stays bounded.
+const MAX_ITABLE_CACHE_BYTES: u64 = 64 << 20;
+/// Cap on the per-group descriptor index inside [`InodeTableCache`].
+const MAX_ITABLE_CACHE_GROUPS: usize = 262_144;
+/// Maximum directories gathered per BFS prefetch wave when reading inodes from disk.
+const WAVE_MAX_DIRS: usize = 1024;
+/// Target live directory entries per BFS prefetch wave.
+const WAVE_MAX_ENTRIES: usize = 32_768;
+/// Maximum directory blocks buffered in one BFS prefetch wave.
+const WAVE_MAX_BLOCKS: usize = 4096;
+/// Maximum unique inodes prefetched per `View::read_inodes` call (bounds memory on
+/// huge single directories).
+const INODE_BATCH_LIMIT: usize = 32_768;
 
 /// Entry-id tags (top two bits).
 const TAG_JOURNAL: u64 = 1 << 62;
@@ -212,15 +228,254 @@ pub(crate) fn read_dir(
     (out, damage)
 }
 
-/// Walks the directory tree from the root, breadth first.
+/// Per-group slice inside [`InodeTableCache`].
+#[derive(Debug, Clone, Copy, Default)]
+struct CachedGroup {
+    offset: usize,
+    blocks: u64,
+    used: u64,
+}
+
+/// Bounded in-memory copy of the used portion of every valid block group's inode table,
+/// read once in 4 MiB sequential slabs and reused by both [`walk_tree`] and
+/// [`Recovery::sweep_inode_tables`].
+pub(crate) struct InodeTableCache {
+    data: Vec<u8>,
+    groups: Vec<CachedGroup>,
+    bad_blocks: HashSet<(usize, u64)>,
+    inode_size: usize,
+    block_size: usize,
+    inodes_per_group: u32,
+    inodes_count: u32,
+}
+
+impl InodeTableCache {
+    /// Reads the used inode tables into memory if their total block-aligned size fits
+    /// within [`MAX_ITABLE_CACHE_BYTES`]. Returns `Ok(None)` when the tables exceed the
+    /// budget (or have an unusable geometry).
+    fn try_load(fs: &ExtFs, opts: &ScanOptions) -> Result<Option<Self>, BibFsError> {
+        let sb = fs.superblock();
+        let isz = usize::try_from(sb.inode_size()).unwrap_or(0);
+        let bs = usize::try_from(fs.block_size()).unwrap_or(0);
+        if isz == 0
+            || bs == 0
+            || !bs.is_multiple_of(isz)
+            || fs.groups().len() > MAX_ITABLE_CACHE_GROUPS
+        {
+            return Ok(None);
+        }
+        let ipg = sb.inodes_per_group;
+        let csum = sb.has_group_csum();
+        let mut groups = Vec::with_capacity(fs.groups().len());
+        let mut runs: Vec<(u64, u64, usize)> = Vec::new();
+        let mut total_bytes = 0u64;
+        for (g, gd) in fs.groups().iter().enumerate() {
+            if !gd.valid {
+                groups.push(CachedGroup::default());
+                continue;
+            }
+            let used = u64::from(gd.used_inodes(ipg, csum));
+            let blocks = used.saturating_mul(isz as u64).div_ceil(bs as u64);
+            let bytes = blocks.saturating_mul(bs as u64);
+            let next_total = total_bytes.saturating_add(bytes);
+            if next_total > MAX_ITABLE_CACHE_BYTES {
+                return Ok(None);
+            }
+            let Ok(offset) = usize::try_from(total_bytes) else {
+                return Ok(None);
+            };
+            groups.push(CachedGroup {
+                offset,
+                blocks,
+                used,
+            });
+            if blocks > 0 {
+                runs.push((gd.inode_table, blocks, g));
+            }
+            total_bytes = next_total;
+        }
+        if runs.is_empty() {
+            return Ok(None);
+        }
+        let Ok(alloc_len) = usize::try_from(total_bytes) else {
+            return Ok(None);
+        };
+        opts.check_cancelled()?;
+        let mut data = vec![0u8; alloc_len];
+        let mut bad_blocks = HashSet::new();
+        let mut read_blocks = 0u64;
+        let mut stopped = Ok(());
+        let _ = fs.for_each_run_block(runs, &mut |&g, b, block| {
+            read_blocks += 1;
+            if read_blocks.is_multiple_of(256) {
+                if let Err(e) = opts.check_cancelled() {
+                    stopped = Err(e);
+                    return ControlFlow::Break(());
+                }
+            }
+            let Some(gs) = groups.get(g) else {
+                return ControlFlow::Continue(());
+            };
+            match block {
+                Ok(src) if src.len() == bs => {
+                    let dst = usize::try_from(b)
+                        .ok()
+                        .and_then(|bi| bi.checked_mul(bs))
+                        .and_then(|o| gs.offset.checked_add(o));
+                    if let Some(dst) = dst {
+                        if let Some(slot) = data.get_mut(dst..dst.saturating_add(bs)) {
+                            slot.copy_from_slice(src);
+                        }
+                    }
+                }
+                _ => {
+                    bad_blocks.insert((g, b));
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        stopped?;
+        Ok(Some(Self {
+            data,
+            groups,
+            bad_blocks,
+            inode_size: isz,
+            block_size: bs,
+            inodes_per_group: ipg,
+            inodes_count: sb.inodes_count,
+        }))
+    }
+
+    fn slot_offset(&self, ino: u32) -> Option<usize> {
+        if ino == 0 || ino > self.inodes_count {
+            return None;
+        }
+        let g = ((ino - 1) / self.inodes_per_group) as usize;
+        let index = u64::from((ino - 1) % self.inodes_per_group);
+        let gs = self.groups.get(g)?;
+        if gs.blocks == 0 || index >= gs.used {
+            return None;
+        }
+        let byte_in_group = usize::try_from(index).ok()?.checked_mul(self.inode_size)?;
+        let rel_block = (byte_in_group / self.block_size) as u64;
+        if self.bad_blocks.contains(&(g, rel_block)) {
+            return None;
+        }
+        gs.offset.checked_add(byte_in_group)
+    }
+
+    /// `true` if `ino` can be served from the cache without hitting the device.
+    fn contains(&self, ino: u32) -> bool {
+        self.slot_offset(ino).is_some()
+    }
+
+    /// Parses `ino` from the cached inode table (`None` on a miss or unreadable block,
+    /// so the caller falls back to the device).
+    fn get(&self, ino: u32) -> Option<Inode> {
+        let off = self.slot_offset(ino)?;
+        let raw = self.data.get(off..off.checked_add(self.inode_size)?)?;
+        Some(Inode::parse(ino, raw))
+    }
+}
+
+/// Processes a slice of directory blocks for `dino`, resolving children from `cache` or
+/// `prefetched` in exact directory order.
+#[allow(clippy::too_many_arguments)]
+fn walk_dir_blocks(
+    dino: u32,
+    dpath: &str,
+    blocks: &[(Option<u64>, ParsedDir)],
+    cache: Option<&InodeTableCache>,
+    prefetched: &HashMap<u32, Inode>,
+    seen: &mut HashSet<String>,
+    w: &mut Walk,
+    queue: &mut VecDeque<(u32, Inode)>,
+    on: &mut dyn FnMut(&WalkItem<'_>) -> Result<(), BibFsError>,
+) -> Result<(), BibFsError> {
+    for (phys, parsed) in blocks {
+        if let Some(p) = *phys {
+            w.dir_blocks.insert(p, dino);
+        }
+        for e in &parsed.deleted {
+            w.slack.push(NameRef {
+                ino: e.inode,
+                parent: dino,
+                name: display_name(&e.name),
+                file_type: e.file_type,
+                origin: NameOrigin::Slack,
+            });
+        }
+        for e in &parsed.live {
+            if e.is_dot() || w.live.contains_key(&e.inode) {
+                continue;
+            }
+            let child: Cow<'_, Inode> = match cache.and_then(|c| c.get(e.inode)) {
+                Some(i) => Cow::Owned(i),
+                None => match prefetched.get(&e.inode) {
+                    Some(i) => Cow::Borrowed(i),
+                    None => {
+                        w.problems += 1;
+                        continue;
+                    }
+                },
+            };
+            if !child.is_used() {
+                // A dangling name: treat it like a deleted one.
+                w.problems += 1;
+                w.slack.push(NameRef {
+                    ino: e.inode,
+                    parent: dino,
+                    name: display_name(&e.name),
+                    file_type: e.file_type,
+                    origin: NameOrigin::Slack,
+                });
+                continue;
+            }
+            let mut name = display_name(&e.name);
+            if !seen.insert(name.clone()) {
+                name = format!("{name} (#{})", e.inode);
+                seen.insert(name.clone());
+            }
+            let path = join(dpath, &name);
+            w.live.insert(e.inode, child.generation);
+            on(&WalkItem {
+                ino: e.inode,
+                inode: child.as_ref(),
+                parent: Some(dino),
+                name: &name,
+                path: &path,
+            })?;
+            if child.is_dir() {
+                w.dirs.insert(
+                    e.inode,
+                    DirInfo {
+                        path,
+                        parent: Some(dino),
+                        name,
+                    },
+                );
+                queue.push_back((e.inode, child.into_owned()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Walks the directory tree from the root, breadth first. Uses `cache` when available
+/// and otherwise batches queued directories into waves whose inode reads are sorted and
+/// coalesced into sequential slabs.
 pub(crate) fn walk_tree(
     view: View<'_>,
+    cache: Option<&InodeTableCache>,
     opts: &ScanOptions,
     on: &mut dyn FnMut(&WalkItem<'_>) -> Result<(), BibFsError>,
 ) -> Result<Walk, BibFsError> {
     let mut w = Walk::default();
-    let root = match view.read_inode(ROOT_INO) {
-        Ok(i) if i.is_dir() => i,
+    let root = match cache
+        .and_then(|c| c.get(ROOT_INO))
+        .or_else(|| view.read_inode(ROOT_INO).ok())
+    {
+        Some(i) if i.is_dir() => i,
         _ => return Ok(w),
     };
     w.root_ok = true;
@@ -242,81 +497,128 @@ pub(crate) fn walk_tree(
     })?;
     let mut queue: VecDeque<(u32, Inode)> = VecDeque::from([(ROOT_INO, root)]);
     let mut processed = 0u64;
-    while let Some((dino, dinode)) = queue.pop_front() {
-        processed += 1;
-        if processed.is_multiple_of(64) {
-            opts.check_cancelled()?;
-        }
-        let dpath = w
-            .dirs
-            .get(&dino)
-            .map(|d| d.path.clone())
-            .unwrap_or_else(|| "/".into());
-        let (blocks, damage) = read_dir(view, &dinode, false);
-        if damage.is_some() {
-            w.problems += 1;
-        }
-        let mut seen: HashSet<String> = HashSet::new();
-        for (phys, parsed) in blocks {
-            if let Some(p) = phys {
-                w.dir_blocks.insert(p, dino);
+    let empty_prefetch: HashMap<u32, Inode> = HashMap::new();
+    type WaveDir = (u32, Vec<(Option<u64>, ParsedDir)>, Option<String>);
+    while !queue.is_empty() {
+        let mut wave: Vec<WaveDir> = Vec::new();
+        let mut wave_entries = 0usize;
+        let mut wave_blocks = 0usize;
+        while let Some((dino, dinode)) = queue.pop_front() {
+            processed += 1;
+            if processed.is_multiple_of(64) {
+                opts.check_cancelled()?;
             }
-            for e in &parsed.deleted {
-                w.slack.push(NameRef {
-                    ino: e.inode,
-                    parent: dino,
-                    name: display_name(&e.name),
-                    file_type: e.file_type,
-                    origin: NameOrigin::Slack,
-                });
+            let (blocks, damage) = read_dir(view, &dinode, false);
+            wave_blocks += blocks.len();
+            wave_entries += blocks.iter().map(|(_, p)| p.live.len()).sum::<usize>();
+            wave.push((dino, blocks, damage));
+            if cache.is_some()
+                || wave.len() >= WAVE_MAX_DIRS
+                || wave_entries >= WAVE_MAX_ENTRIES
+                || wave_blocks >= WAVE_MAX_BLOCKS
+            {
+                break;
             }
-            for e in &parsed.live {
-                if e.is_dot() || w.live.contains_key(&e.inode) {
-                    continue;
-                }
-                let child = match view.read_inode(e.inode) {
-                    Ok(i) => i,
-                    Err(_) => {
-                        w.problems += 1;
-                        continue;
+        }
+        if wave_entries <= INODE_BATCH_LIMIT {
+            let mut need: Vec<u32> = Vec::new();
+            for (_, blocks, _) in &wave {
+                for (_, parsed) in blocks {
+                    for e in &parsed.live {
+                        if !e.is_dot()
+                            && !w.live.contains_key(&e.inode)
+                            && !cache.is_some_and(|c| c.contains(e.inode))
+                        {
+                            need.push(e.inode);
+                        }
                     }
-                };
-                if !child.is_used() {
-                    // A dangling name: treat it like a deleted one.
+                }
+            }
+            let prefetched = if need.is_empty() {
+                None
+            } else {
+                Some(view.read_inodes(&need))
+            };
+            let prefetched_ref = prefetched.as_ref().unwrap_or(&empty_prefetch);
+            for (dino, blocks, damage) in wave {
+                if damage.is_some() {
                     w.problems += 1;
-                    w.slack.push(NameRef {
-                        ino: e.inode,
-                        parent: dino,
-                        name: display_name(&e.name),
-                        file_type: e.file_type,
-                        origin: NameOrigin::Slack,
-                    });
-                    continue;
                 }
-                let mut name = display_name(&e.name);
-                if !seen.insert(name.clone()) {
-                    name = format!("{name} (#{})", e.inode);
-                    seen.insert(name.clone());
+                let dpath = w
+                    .dirs
+                    .get(&dino)
+                    .map(|d| d.path.clone())
+                    .unwrap_or_else(|| "/".into());
+                let mut seen: HashSet<String> = HashSet::new();
+                walk_dir_blocks(
+                    dino,
+                    &dpath,
+                    &blocks,
+                    cache,
+                    prefetched_ref,
+                    &mut seen,
+                    &mut w,
+                    &mut queue,
+                    on,
+                )?;
+            }
+        } else {
+            // A huge directory exceeded `INODE_BATCH_LIMIT`: prefetch and process its
+            // blocks in bounded chunks so memory stays capped.
+            for (dino, blocks, damage) in wave {
+                if damage.is_some() {
+                    w.problems += 1;
                 }
-                let path = join(&dpath, &name);
-                w.live.insert(e.inode, child.generation);
-                on(&WalkItem {
-                    ino: e.inode,
-                    inode: &child,
-                    parent: Some(dino),
-                    name: &name,
-                    path: &path,
-                })?;
-                if child.is_dir() {
-                    w.dirs.insert(
-                        e.inode,
-                        DirInfo {
-                            path,
-                            parent: Some(dino),
-                            name,
-                        },
-                    );
-                    queue.push_back((e.inode, child));
+                let dpath = w
+                    .dirs
+                    .get(&dino)
+                    .map(|d| d.path.clone())
+                    .unwrap_or_else(|| "/".into());
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut start = 0usize;
+                while start < blocks.len() {
+                    opts.check_cancelled()?;
+                    let mut end = start;
+                    let mut count = 0usize;
+                    while let Some((_, parsed)) = blocks.get(end) {
+                        if end > start
+                            && count.saturating_add(parsed.live.len()) > INODE_BATCH_LIMIT
+                        {
+                            break;
+                        }
+                        count = count.saturating_add(parsed.live.len());
+                        end += 1;
+                    }
+                    let chunk = blocks.get(start..end).unwrap_or_default();
+                    let mut need: Vec<u32> = Vec::new();
+                    for (_, parsed) in chunk {
+                        for e in &parsed.live {
+                            if !e.is_dot()
+                                && !w.live.contains_key(&e.inode)
+                                && !cache.is_some_and(|c| c.contains(e.inode))
+                            {
+                                need.push(e.inode);
+                            }
+                        }
+                    }
+                    let prefetched = if need.is_empty() {
+                        None
+                    } else {
+                        Some(view.read_inodes(&need))
+                    };
+                    let prefetched_ref = prefetched.as_ref().unwrap_or(&empty_prefetch);
+                    walk_dir_blocks(
+                        dino,
+                        &dpath,
+                        chunk,
+                        cache,
+                        prefetched_ref,
+                        &mut seen,
+                        &mut w,
+                        &mut queue,
+                        on,
+                    )?;
+                    start = end;
                 }
             }
         }
@@ -584,9 +886,51 @@ impl<'a> Recovery<'a> {
         }
     }
 
-    /// Sweeps the inode tables for released inodes not reachable from the root.
+    /// Inspects one inode-table block for deleted or unreachable allocated inodes.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_itable_block(
+        &mut self,
+        g: u64,
+        used: u64,
+        b: u64,
+        data: &[u8],
+        ipg: u32,
+        isz: u64,
+        per_block: u64,
+        first: u32,
+        special: &[u32],
+    ) {
+        for k in 0..per_block {
+            let index = b * per_block + k;
+            if index >= used {
+                break;
+            }
+            let ino = (g * u64::from(ipg) + index + 1) as u32;
+            if ino < first || self.walk.live.contains_key(&ino) {
+                continue;
+            }
+            let raw = slice(data, (k * isz) as usize, isz as usize);
+            // Cheap pre-check on i_mode / i_dtime / i_links_count.
+            if le16(raw, 0) & mode::FMT == 0 {
+                continue;
+            }
+            let inode = Inode::parse(ino, raw);
+            if inode.is_used() && inode.is_deleted() {
+                self.table.insert(ino, inode);
+            } else if inode.is_used() && !inode.has_flag(flags::EA_INODE) && !special.contains(&ino)
+            {
+                // Allocated but unreachable (its directory is damaged or gone): a
+                // lost file.
+                self.table.insert(ino, inode);
+            }
+        }
+    }
+
+    /// Sweeps the inode tables for released inodes not reachable from the root, reusing
+    /// `cache` when the tables were already slab-read during [`walk_tree`].
     fn sweep_inode_tables(
         &mut self,
+        cache: Option<&InodeTableCache>,
         opts: &ScanOptions,
         em: &mut Emitter<'_>,
     ) -> Result<(), BibFsError> {
@@ -605,65 +949,73 @@ impl<'a> Recovery<'a> {
             .filter(|g| g.valid)
             .map(|g| u64::from(g.used_inodes(ipg, csum)) * isz)
             .sum();
-        // The used part of every inode table: (first block, blocks, (group, used inodes)).
-        let runs: Vec<(u64, u64, (u64, u64))> = self
-            .fs
-            .groups()
-            .iter()
-            .enumerate()
-            .filter(|(_, gd)| gd.valid)
-            .map(|(g, gd)| {
-                let used = u64::from(gd.used_inodes(ipg, csum));
-                (gd.inode_table, (used * isz).div_ceil(bs), (g as u64, used))
-            })
-            .collect();
         opts.check_cancelled()?;
         let mut blocks = 0u64;
         let mut unreadable = 0usize;
-        let mut stopped = Ok(());
-        let fs = self.fs;
-        let _ = fs.for_each_run_block(runs, &mut |&(g, used), b, block| {
-            blocks += 1;
-            if blocks.is_multiple_of(256) {
-                if let Err(e) = opts.check_cancelled() {
-                    stopped = Err(e);
-                    return ControlFlow::Break(());
-                }
-                em.progress("inode tables", (blocks * bs).min(total), total);
-            }
-            let Ok(data) = block else {
-                unreadable += 1;
-                return ControlFlow::Continue(());
-            };
-            for k in 0..per_block {
-                let index = b * per_block + k;
-                if index >= used {
-                    break;
-                }
-                let ino = (g * u64::from(ipg) + index + 1) as u32;
-                if ino < first || self.walk.live.contains_key(&ino) {
+        if let Some(cache) = cache {
+            let bs_usize = cache.block_size;
+            for (g, gs) in cache.groups.iter().enumerate() {
+                if gs.blocks == 0 {
                     continue;
                 }
-                let raw = slice(data, (k * isz) as usize, isz as usize);
-                // Cheap pre-check on i_mode / i_dtime / i_links_count.
-                if le16(raw, 0) & mode::FMT == 0 {
-                    continue;
-                }
-                let inode = Inode::parse(ino, raw);
-                if inode.is_used() && inode.is_deleted() {
-                    self.table.insert(ino, inode);
-                } else if inode.is_used()
-                    && !inode.has_flag(flags::EA_INODE)
-                    && !special.contains(&ino)
-                {
-                    // Allocated but unreachable (its directory is damaged or gone): a
-                    // lost file.
-                    self.table.insert(ino, inode);
+                for b in 0..gs.blocks {
+                    blocks += 1;
+                    if blocks.is_multiple_of(256) {
+                        opts.check_cancelled()?;
+                        em.progress("inode tables", (blocks * bs).min(total), total);
+                    }
+                    if cache.bad_blocks.contains(&(g, b)) {
+                        unreadable += 1;
+                        continue;
+                    }
+                    let off = usize::try_from(b)
+                        .ok()
+                        .and_then(|bi| bi.checked_mul(bs_usize))
+                        .and_then(|o| gs.offset.checked_add(o));
+                    let Some(data) =
+                        off.and_then(|o| cache.data.get(o..o.saturating_add(bs_usize)))
+                    else {
+                        unreadable += 1;
+                        continue;
+                    };
+                    self.sweep_itable_block(
+                        g as u64, gs.used, b, data, ipg, isz, per_block, first, &special,
+                    );
                 }
             }
-            ControlFlow::Continue(())
-        });
-        stopped?;
+        } else {
+            // The used part of every inode table: (first block, blocks, (group, used inodes)).
+            let runs: Vec<(u64, u64, (u64, u64))> = self
+                .fs
+                .groups()
+                .iter()
+                .enumerate()
+                .filter(|(_, gd)| gd.valid)
+                .map(|(g, gd)| {
+                    let used = u64::from(gd.used_inodes(ipg, csum));
+                    (gd.inode_table, (used * isz).div_ceil(bs), (g as u64, used))
+                })
+                .collect();
+            let mut stopped = Ok(());
+            let fs = self.fs;
+            let _ = fs.for_each_run_block(runs, &mut |&(g, used), b, block| {
+                blocks += 1;
+                if blocks.is_multiple_of(256) {
+                    if let Err(e) = opts.check_cancelled() {
+                        stopped = Err(e);
+                        return ControlFlow::Break(());
+                    }
+                    em.progress("inode tables", (blocks * bs).min(total), total);
+                }
+                let Ok(data) = block else {
+                    unreadable += 1;
+                    return ControlFlow::Continue(());
+                };
+                self.sweep_itable_block(g, used, b, data, ipg, isz, per_block, first, &special);
+                ControlFlow::Continue(())
+            });
+            stopped?;
+        }
         if unreadable > 0 {
             em.warn(format!("{unreadable} inode table blocks are unreadable"));
         }
@@ -1158,6 +1510,10 @@ pub(crate) fn scan_current(
     let deep = opts.mode != ScanMode::FastOnly;
 
     em.phase("live tree");
+    // When the used inode tables fit in the memory budget, read them once in 4 MiB
+    // slabs so `walk_tree` avoids point reads and `sweep_inode_tables` avoids re-reading
+    // the same tables.
+    let itable_cache = InodeTableCache::try_load(fs, opts)?;
     let include_live = opts.include_live;
     let walk = {
         let mut on = |item: &WalkItem<'_>| -> Result<(), BibFsError> {
@@ -1180,7 +1536,7 @@ pub(crate) fn scan_current(
             );
             em.push(e, opts)
         };
-        walk_tree(view, opts, &mut on)?
+        walk_tree(view, itable_cache.as_ref(), opts, &mut on)?
     };
     if !walk.root_ok {
         em.warn("the root directory is unreadable; every recovered entry is an orphan");
@@ -1206,7 +1562,8 @@ pub(crate) fn scan_current(
     for n in &walk.slack {
         r.add_name(n.clone());
     }
-    r.sweep_inode_tables(opts, em)?;
+    r.sweep_inode_tables(itable_cache.as_ref(), opts, em)?;
+    drop(itable_cache);
     let swept: Vec<u32> = r.table.keys().copied().collect();
     r.pending.extend(swept);
     if let Some(j) = journal {
@@ -1563,7 +1920,7 @@ pub(crate) fn scan_journal_state(
     tid: u32,
 ) -> Result<(), BibFsError> {
     em.phase("live tree");
-    let current = walk_tree(fs.view(), opts, &mut |_| Ok(()))?;
+    let current = walk_tree(fs.view(), None, opts, &mut |_| Ok(()))?;
     let overlay = journal.overlay_at(tid);
     let hview = View::with_overlay(fs, &overlay);
     let bitmap = fs.allocation_bitmap().ok();
@@ -1610,7 +1967,7 @@ pub(crate) fn scan_journal_state(
         }
         Ok(())
     };
-    walk_tree(hview, opts, &mut on)?;
+    walk_tree(hview, None, opts, &mut on)?;
     emit_filtered(all, opts, em)
 }
 
@@ -1667,7 +2024,7 @@ pub(crate) fn scan_foreign(
         }
         Ok(())
     };
-    let w = walk_tree(view, opts, &mut on)?;
+    let w = walk_tree(view, None, opts, &mut on)?;
     if !w.root_ok {
         em.warn("the earlier filesystem's root directory is unreadable");
     }

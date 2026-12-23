@@ -29,6 +29,7 @@ import {
   loadViewCounts,
   rangeFiles,
   requestKey,
+  VIEWPORT_PAGING_THRESHOLD,
   viewportRequestFor,
   wantsPaging,
   type FileMeta,
@@ -303,6 +304,7 @@ interface Actions {
   pauseListing(): void;
   resumeListing(): void;
   refreshFrozenListing(): void;
+  refreshListing(): Promise<void>;
   setFilters(f: Partial<Filters>): void;
   setSort(k: SortKey): void;
   setLayout(l: "list" | "grid"): void;
@@ -1021,13 +1023,13 @@ export const useApp = create<State & Actions>((set, get) => {
     }
   };
 
-  const schedulePagedReload = (sessionId: string) => {
-    if (pagedReloadTimer !== null) clearTimeout(pagedReloadTimer);
+  const schedulePagedReload = (sessionId: string, delayMs = 1200) => {
+    if (pagedReloadTimer !== null) return;
     const epoch = sessionEpoch;
     pagedReloadTimer = setTimeout(() => {
       pagedReloadTimer = null;
       if (epoch === sessionEpoch && get().paged) void loadPaged(sessionId, epoch);
-    }, 1200);
+    }, delayMs);
   };
 
   /**
@@ -1099,8 +1101,7 @@ export const useApp = create<State & Actions>((set, get) => {
     if (ev.type === "progress") {
       if (ev.session.id !== cur.id) return;
       const expected = ev.session.counts.found + ev.session.counts.folders;
-      const finished = ev.session.state !== "running" && ev.session.state !== "paused";
-      if (!get().paged && finished && wantsPaging(ev.session.state, expected, get().mode)) {
+      if (!get().paged && wantsPaging(ev.session.state, expected, get().mode)) {
         const st = get();
         const preservedMeta = new Map<string, FileMeta>();
         for (const id of st.selection) {
@@ -1115,10 +1116,11 @@ export const useApp = create<State & Actions>((set, get) => {
         const preservedFocused = st.focusedEntry ?? (st.focusedId ? (st.entries.get(st.focusedId) ?? null) : null);
         ++pullToken;
         pullCursor = 0;
-        lastExpectedPulled = -1;
+        lastExpectedPulled = expected;
         pulling = false;
         pullAgain = false;
-        clearIndexes();
+        // Keep the existing folder tree visible until `loadPaged` atomically swaps in the
+        // database-backed tree via `commitStagedBundle`, avoiding a blank-tree flash.
         set((s) => ({
           session: ev.session,
           listingFreeze: "live",
@@ -1135,7 +1137,12 @@ export const useApp = create<State & Actions>((set, get) => {
       }
       set((s) => ({
         session: ev.session,
-        listingFreeze: ev.session.state !== "running" ? "live" : s.listingFreeze,
+        listingFreeze:
+          ev.session.state !== "running"
+            ? "live"
+            : !s.paged && s.listingFreeze === "live" && s.entries.size > VIEWPORT_PAGING_THRESHOLD
+              ? "auto"
+              : s.listingFreeze,
       }));
       if (get().paged) {
         if (ev.session.state !== "running" && cur.state === "running") {
@@ -1143,7 +1150,11 @@ export const useApp = create<State & Actions>((set, get) => {
             clearTimeout(pagedReloadTimer);
             pagedReloadTimer = null;
           }
+          lastExpectedPulled = expected;
           void loadPaged(ev.session.id, sessionEpoch);
+        } else if (ev.session.state === "running" && expected !== lastExpectedPulled) {
+          lastExpectedPulled = expected;
+          schedulePagedReload(ev.session.id, 4000);
         }
       } else if (get().mode === "tauri") {
         const settled = ev.session.state !== "running" && cur.state === "running";
@@ -1655,6 +1666,30 @@ export const useApp = create<State & Actions>((set, get) => {
     },
     refreshFrozenListing() {
       set((s) => ({ listingRefreshSeq: s.listingRefreshSeq + 1 }));
+    },
+    async refreshListing() {
+      const s = get();
+      if (s.screen === "home") {
+        await s.refreshDevices();
+        return;
+      }
+      const session = s.session;
+      if (!session) return;
+      if (s.paged) {
+        if (pagedReloadTimer !== null) {
+          clearTimeout(pagedReloadTimer);
+          pagedReloadTimer = null;
+        }
+        await loadPaged(session.id, sessionEpoch);
+        return;
+      }
+      if (folderTotalsDirty) rebuildFolderTotals();
+      set((cur) => ({ listingRefreshSeq: cur.listingRefreshSeq + 1 }));
+      bumpRev(true);
+      if (s.mode === "tauri") {
+        await pullEntries(session.id, pullToken, false, true);
+        set((cur) => ({ listingRefreshSeq: cur.listingRefreshSeq + 1 }));
+      }
     },
     setFilters(f) {
       set((s) => {

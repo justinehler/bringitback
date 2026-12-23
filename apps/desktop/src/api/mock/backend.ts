@@ -885,6 +885,15 @@ export function createMockBridge(): BibBridge {
       sum.folders = visible(r).length - files.length;
       const cats = new Map<FileCategory, ViewSummary["byCategory"][number]>();
       const months = new Map<string, ViewSummary["timeline"][number]>();
+      const sidebar = {
+        all: 0,
+        deleted: 0,
+        byCategory: { photo: 0, video: 0, document: 0, audio: 0, archive: 0 },
+        carved: 0,
+        carvedBy: { photo: 0, video: 0, document: 0, archive: 0, audio: 0 },
+        checkpoints: 0,
+        lost: 0,
+      };
       for (const e of files) {
         sum.files += 1;
         sum.bytes += e.size;
@@ -911,9 +920,21 @@ export function createMockBridge(): BibBridge {
           if (e.deleted) m.deletedFiles += 1;
           months.set(month, m);
         }
+        sidebar.all += 1;
+        if (e.deleted) sidebar.deleted += 1;
+        const sbCat = e.category === "text" || e.category === "code" ? "document" : e.category;
+        if (sbCat in sidebar.byCategory) sidebar.byCategory[sbCat as keyof typeof sidebar.byCategory] += 1;
+        if (e.source.tier === "carved") {
+          sidebar.carved += 1;
+          const k = e.category === "text" ? "document" : e.category;
+          if (k in sidebar.carvedBy) sidebar.carvedBy[k as keyof typeof sidebar.carvedBy] += 1;
+        }
+        if (e.source.tier === "checkpoint" || e.source.tier === "snapshot") sidebar.checkpoints += 1;
+        if (e.source.tier === "orphan") sidebar.lost += 1;
       }
       sum.byCategory = [...cats.values()].sort((a, b) => b.files - a.files || a.category.localeCompare(b.category));
       sum.timeline = [...months.values()].sort((a, b) => a.month.localeCompare(b.month));
+      sum.sidebar = sidebar;
       return sum;
     },
 

@@ -18,9 +18,18 @@ const EMPTY_SELECTION_MAP = new Map<string, number>();
 const EMPTY_SELECTION_SUMMARY = { count: 0, bytes: 0, partial: 0, overwritten: 0 } as const;
 
 export function roots(entries: Entries, children: Children) {
-  const top = (children.get(null) ?? []).map((id) => entries.get(id)!).filter(Boolean);
-  const root = top.find((e) => e.kind === "folder" && e.source.tier !== "orphan") ?? null;
-  const lost = top.find((e) => e.kind === "folder" && e.source.tier === "orphan") ?? null;
+  let root: FsEntry | null = null;
+  let lost: FsEntry | null = null;
+  for (const id of children.get(null) ?? []) {
+    const e = entries.get(id);
+    if (!e || e.kind !== "folder") continue;
+    if (e.source.tier === "orphan") {
+      if (!lost) lost = e;
+    } else if (!root) {
+      root = e;
+    }
+    if (root && lost) break;
+  }
   return { root, lost };
 }
 
@@ -294,6 +303,46 @@ export const filtersActive = (f: Filters) =>
  * Descendant file ids of `folderId` that satisfy the active filters and duplicate-folding
  * rules, so folder checkboxes and Select-All only pick what the user is actually looking at.
  */
+/** Counts matching (and currently selected) descendant files without allocating an ID array. */
+export function matchingDescendantCounts(
+  children: Children,
+  entries: Entries,
+  entryMeta: Map<string, EntryMeta>,
+  folderId: string,
+  filters: Filters,
+  hideDup: Set<string> | null,
+  selection: ReadonlySet<string>,
+): { selectable: number; selected: number } {
+  const active = filtersActive(filters);
+  const ctx = makeMatchCtx(filters, entries, entryMeta);
+  let selectable = 0;
+  let selected = 0;
+  const seen = new Set<string>([folderId]);
+  const stack: string[] = [folderId];
+  while (stack.length) {
+    const id = stack.pop()!;
+    const kids = children.get(id);
+    if (!kids) continue;
+    for (const cid of kids) {
+      const e = entries.get(cid);
+      if (!e) continue;
+      if (e.kind === "folder") {
+        if (ctx.isSystem && ctx.isSystem(e)) continue;
+        if (!seen.has(cid)) {
+          seen.add(cid);
+          stack.push(cid);
+        }
+      } else {
+        if (hideDup && hideDup.has(cid)) continue;
+        if (active && !matches(e, entryMeta.get(cid), ctx)) continue;
+        selectable++;
+        if (selection.has(cid)) selected++;
+      }
+    }
+  }
+  return { selectable, selected };
+}
+
 export function matchingDescendantFiles(
   children: Children,
   entries: Entries,

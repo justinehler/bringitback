@@ -298,6 +298,8 @@ CREATE TABLE IF NOT EXISTS entries (
 CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(parent_id, kind, name);
 CREATE INDEX IF NOT EXISTS idx_entries_unresolved ON entries(parent_fs_id) WHERE parent_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_synthetic_dir ON entries(path) WHERE fs_id IS NULL AND carved_offset IS NULL AND kind = 'directory';
+CREATE INDEX IF NOT EXISTS idx_entries_dirs_id ON entries(id) WHERE kind = 'directory';
+CREATE INDEX IF NOT EXISTS idx_entries_files_name ON entries(name COLLATE NOCASE, id) WHERE kind != 'directory';
 CREATE TABLE IF NOT EXISTS history_points (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -321,6 +323,11 @@ CREATE INDEX IF NOT EXISTS idx_entries_health ON entries(health);
 CREATE INDEX IF NOT EXISTS idx_entries_source ON entries(source);
 CREATE INDEX IF NOT EXISTS idx_entries_category ON entries(category);
 CREATE INDEX IF NOT EXISTS idx_entries_view ON entries(parent_id, (kind = 'directory') DESC, name COLLATE NOCASE ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_entries_files_name ON entries(name COLLATE NOCASE, id) WHERE kind != 'directory';
+CREATE INDEX IF NOT EXISTS idx_entries_files_size ON entries(size, name COLLATE NOCASE, id) WHERE kind != 'directory';
+CREATE INDEX IF NOT EXISTS idx_entries_files_mod ON entries(COALESCE(modified, 0), name COLLATE NOCASE, id) WHERE kind != 'directory';
+CREATE INDEX IF NOT EXISTS idx_entries_dirs_id ON entries(id) WHERE kind = 'directory';
+CREATE INDEX IF NOT EXISTS idx_entries_files_cover ON entries(deleted, category, source, health, size) WHERE kind != 'directory';
 ";
 
 /// The trigram full-text index of entry names (external content: `entries`), used by
@@ -347,6 +354,9 @@ CREATE TABLE IF NOT EXISTS recovered_entries (
     entry_id INTEGER PRIMARY KEY,
     destination TEXT,
     recovered_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS system_dirs (
+    id INTEGER PRIMARY KEY
 );
 ";
 
@@ -784,6 +794,12 @@ pub struct SessionFilter {
     pub offset: u64,
     /// Rows to return (`0` = [`DEFAULT_PAGE`], capped at [`MAX_PAGE`]).
     pub limit: u64,
+    /// Skip the `COUNT(*)` query (used by virtualized pagers for pages after the first
+    /// once `total` for the current query is already known).
+    pub skip_count: bool,
+    /// Keyset cursor (`id > after_id`) for `ViewScope::Folders`, paging folders in
+    /// linear `O(F)` time via `idx_entries_dirs_id` without `OFFSET` or temp sorting.
+    pub after_id: Option<i64>,
 }
 
 /// One page of [`ScanSession::query_entries`].
@@ -979,6 +995,12 @@ pub struct ViewportQuery {
     pub offset: u64,
     /// Rows to return (`0` = [`DEFAULT_PAGE`], capped at [`MAX_PAGE`]).
     pub limit: u64,
+    /// Skip the `COUNT(*)` query (used by virtualized pagers for pages after the first
+    /// once `total` for the current query is already known).
+    pub skip_count: bool,
+    /// Keyset cursor (`id > after_id`) for `ViewScope::Folders`, paging folders in
+    /// linear `O(F)` time via `idx_entries_dirs_id` without `OFFSET` or temp sorting.
+    pub after_id: Option<i64>,
 }
 
 /// One page of [`ScanSession::query_viewport`].
@@ -1071,6 +1093,72 @@ pub struct TimelineBucket {
     pub deleted_files: u64,
     /// Bytes in those files.
     pub bytes: u64,
+}
+
+/// Deduplicated scan counts and carved summary computed in one grouped SQL query
+/// (used by the desktop backend to refresh live totals without scanning and parsing
+/// every row's extents JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LiveScanCounts {
+    /// Visible non-directory files.
+    pub found: u64,
+    /// Deleted non-directory files (non-carved).
+    pub deleted: u64,
+    /// Visible raw-carved files.
+    pub carved: u64,
+    /// Non-carved directories.
+    pub folders: u64,
+    /// Total bytes of visible raw-carved files.
+    pub carved_bytes: u64,
+    /// Visible carved photos.
+    pub carved_photo: u64,
+    /// Visible carved videos.
+    pub carved_video: u64,
+    /// Visible carved documents + text.
+    pub carved_document: u64,
+    /// Visible carved archives.
+    pub carved_archive: u64,
+    /// Visible carved audio.
+    pub carved_audio: u64,
+    /// Visible carved other files.
+    pub carved_other: u64,
+}
+
+/// Exact sidebar counts of a view, matching every smart view (All, Deleted, per-category,
+/// Carved, per-carved-category, Checkpoints/Snapshots, Lost folders), computed in one
+/// grouped SQL pass instead of 15 separate `query_viewport` calls.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SidebarCounts {
+    /// All non-directory files (respecting duplicate hiding).
+    pub all: u64,
+    /// Deleted files.
+    pub deleted: u64,
+    /// Photo files.
+    pub photo: u64,
+    /// Video files.
+    pub video: u64,
+    /// Document + text + code files.
+    pub document: u64,
+    /// Audio files.
+    pub audio: u64,
+    /// Archive files.
+    pub archive: u64,
+    /// Raw-carved files.
+    pub carved: u64,
+    /// Carved photo files.
+    pub carved_photo: u64,
+    /// Carved video files.
+    pub carved_video: u64,
+    /// Carved document + text files.
+    pub carved_document: u64,
+    /// Carved archive files.
+    pub carved_archive: u64,
+    /// Carved audio files.
+    pub carved_audio: u64,
+    /// Checkpoint / snapshot files.
+    pub checkpoints: u64,
+    /// Orphan / lost-folder files.
+    pub lost: u64,
 }
 
 /// Counts of [`ScanSession::view_summary_counts`] (folders are counted separately;
@@ -2995,6 +3083,76 @@ impl ScanSession {
         Ok(out)
     }
 
+    /// Like [`Self::entries_by_ids`], but fetches all requested rows in a single SQL query
+    /// and skips parsing `extents` JSON (`extents` is left empty).
+    pub fn entries_by_ids_summary(&self, ids: &[i64]) -> Result<Vec<(SessionEntry, EntryDetails)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let json_ids = serde_json::to_string(ids)?;
+        let mut st = self.conn.prepare_cached(&Self::details_summary_sql(
+            "WHERE e.id IN (SELECT value FROM json_each(?1)) ORDER BY e.id",
+        ))?;
+        let rows = st.query_map([json_ids], |r| {
+            Ok((
+                row_to_entry(r)?,
+                Self::details_from_row(r, ENTRY_COL_COUNT)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Deduplicated scan counts + carved summary computed in a single grouped SQL pass.
+    pub fn live_scan_counts(&self) -> Result<LiveScanCounts> {
+        let mut out = LiveScanCounts::default();
+        let sql = "SELECT kind, deleted, carved_offset IS NOT NULL, source, category, \
+                   COUNT(*), TOTAL(size) \
+                   FROM entries \
+                   WHERE NOT (carved_offset IS NOT NULL AND overlap_bytes > 0) \
+                     AND id NOT IN (SELECT entry_id FROM duplicates) \
+                   GROUP BY 1, 2, 3, 4, 5";
+        let mut st = self.conn.prepare(sql)?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let kind: String = r.get(0)?;
+            let deleted: bool = r.get(1)?;
+            let carved: bool = r.get(2)?;
+            let source: String = r.get(3)?;
+            let category: String = r.get(4)?;
+            let n = db_to_size(r.get(5)?);
+            let bytes_f: f64 = r.get(6)?;
+            let bytes = if bytes_f.is_finite() && bytes_f > 0.0 {
+                bytes_f as u64
+            } else {
+                0
+            };
+            if kind == "directory" {
+                if !carved && source != "raw_carved" {
+                    out.folders = out.folders.saturating_add(n);
+                }
+                continue;
+            }
+            out.found = out.found.saturating_add(n);
+            if carved {
+                out.carved = out.carved.saturating_add(n);
+                out.carved_bytes = out.carved_bytes.saturating_add(bytes);
+                match category.as_str() {
+                    "photo" => out.carved_photo = out.carved_photo.saturating_add(n),
+                    "video" => out.carved_video = out.carved_video.saturating_add(n),
+                    "document" | "text" => {
+                        out.carved_document = out.carved_document.saturating_add(n);
+                    }
+                    "archive" => out.carved_archive = out.carved_archive.saturating_add(n),
+                    "audio" => out.carved_audio = out.carved_audio.saturating_add(n),
+                    _ => out.carved_other = out.carved_other.saturating_add(n),
+                }
+            } else if deleted {
+                out.deleted = out.deleted.saturating_add(n);
+            }
+        }
+        Ok(out)
+    }
+
     /// Records content-check results (see [`crate::verify`]).
     pub fn set_content_statuses(&self, statuses: &[(i64, ContentStatus)]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
@@ -3108,7 +3266,8 @@ impl ScanSession {
     pub(crate) fn dedup_candidates(&self) -> Result<Vec<DedupCandidate>> {
         let mut st = self.conn.prepare_cached(
             "SELECT id, source, size, path, carved_offset, extents, health FROM entries \
-             WHERE kind = 'file' AND size > 0",
+             WHERE kind = 'file' AND size > 0 \
+               AND NOT (carved_offset IS NOT NULL AND overlap_bytes > 0)",
         )?;
         let rows = st.query_map([], |r| {
             let source = parse_source(r.get_ref(1)?.as_str()?);
@@ -3430,8 +3589,23 @@ impl ScanSession {
     /// they are missing or out of date. A scan calls this when it ends; call it before
     /// browsing a session whose scan was interrupted (opening one with no live scan
     /// does the b-tree part automatically). Idempotent and cheap once built.
-    pub fn ensure_query_indexes(&self) -> Result<()> {
+    /// Builds the B-tree browsing indexes without running the FTS5 trigram rebuild.
+    /// Useful when callers want fast immediate browsing after a scan and run
+    /// [`Self::ensure_fts_index`] in the background.
+    pub fn ensure_browse_indexes(&self) -> Result<()> {
         self.conn.execute_batch(QUERY_INDEXES)?;
+        Ok(())
+    }
+
+    /// Builds or refreshes the FTS5 trigram name search index (best effort).
+    pub fn ensure_fts_index(&self) -> bool {
+        self.ensure_fts()
+    }
+
+    /// Builds the secondary browsing indexes and the trigram name search index
+    /// (called once a scan ends).
+    pub fn ensure_query_indexes(&self) -> Result<()> {
+        self.ensure_browse_indexes()?;
         self.ensure_fts();
         Ok(())
     }
@@ -3549,6 +3723,55 @@ impl ScanSession {
 
     // ------------------------------------------------------------------ viewport
 
+    /// Ensures the `system_dirs` cache table matches the current `entries` table (keyed by
+    /// `MAX(id)`). Returns `true` when `system_dirs` can be used in place of recomputing
+    /// the recursive `sys(id)` CTE on every `hide_system` page query.
+    fn ensure_system_dirs_cached(&self) -> bool {
+        let Ok(max_id) = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM entries", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        else {
+            return false;
+        };
+        let key = max_id.to_string();
+        let cached: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'system_dirs_max_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if cached.as_deref() == Some(key.as_str()) {
+            return true;
+        }
+        // Populate once per session state; read-only or contended connections simply fall
+        // back to the inline recursive CTE cleanly.
+        let sql = format!(
+            "WITH RECURSIVE sys(id) AS (\
+                SELECT id FROM entries WHERE kind = 'directory' AND name COLLATE NOCASE IN {} \
+                UNION \
+                SELECT e.id FROM entries e JOIN sys ON e.parent_id = sys.id WHERE e.kind = 'directory'\
+             ) INSERT OR IGNORE INTO system_dirs(id) SELECT id FROM sys",
+            sql_list(&SYSTEM_FOLDER_NAMES)
+        );
+        (|| -> rusqlite::Result<()> {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM system_dirs", [])?;
+            tx.execute(&sql, [])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('system_dirs_max_id', ?1)",
+                params![key],
+            )?;
+            tx.commit()
+        })()
+        .is_ok()
+    }
+
     /// The SQL of `q` (offset and limit left out).
     fn view_sql(&self, q: &ViewportQuery) -> Result<ViewSql> {
         // Every folder: no file filter applies (nor binds a parameter).
@@ -3558,6 +3781,7 @@ impl ScanSession {
                 scope: ViewScope::Folders,
                 sort: q.sort,
                 descending: q.descending,
+                after_id: q.after_id,
                 ..ViewportQuery::default()
             };
             &bare
@@ -3573,8 +3797,10 @@ impl ScanSession {
         };
         let folders_scope = matches!(q.scope, ViewScope::Folders);
         let hide_system = q.hide_system && !folders_scope;
+        let use_cached_sys = hide_system && self.ensure_system_dirs_cached();
+        let sys_table = if use_cached_sys { "system_dirs" } else { "sys" };
         let mut ctes: Vec<String> = Vec::new();
-        if hide_system {
+        if hide_system && !use_cached_sys {
             ctes.push(format!(
                 "sys(id) AS (SELECT id FROM entries WHERE kind = 'directory' AND \
                  name COLLATE NOCASE IN {} UNION SELECT e.id FROM entries e JOIN sys ON \
@@ -3587,10 +3813,11 @@ impl ScanSession {
         // "filtered" (folders then need a matching file below them).
         let mut filters: Vec<String> = Vec::new();
         if let Some(text) = q.search.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            let fts_ok = self.fts_ready().unwrap_or(false);
             let phrase = (!text.contains('/'))
                 .then(|| fts_phrase(text))
                 .flatten()
-                .filter(|_| self.fts_ready().unwrap_or(false));
+                .filter(|_| fts_ok);
             if let Some(phrase) = phrase {
                 let p = v.bind(phrase);
                 filters.push(format!(
@@ -3598,6 +3825,17 @@ impl ScanSession {
                 ));
                 v.search_indexed = true;
             } else {
+                // Path search with a trailing filename fragment of >=3 chars can prune
+                // candidates with the trigram FTS index before checking the full path LIKE.
+                if text.contains('/') && !text.ends_with('/') && fts_ok {
+                    if let Some(tail_phrase) = text.rsplit('/').next().and_then(fts_phrase) {
+                        let tp = v.bind(tail_phrase);
+                        filters.push(format!(
+                            "{A}id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH {tp})"
+                        ));
+                        v.search_indexed = true;
+                    }
+                }
                 let col = if text.contains('/') { "path" } else { "name" };
                 let p = v.bind(escape_like(text));
                 filters.push(format!("{A}{col} LIKE {p} ESCAPE '\\'"));
@@ -3683,7 +3921,7 @@ impl ScanSession {
             filters.push(format!(
                 "NOT ({A}carved_offset IS NULL AND ({A}name COLLATE NOCASE IN {} OR \
                  substr({A}name, 1, 2) = '._' OR ({A}parent_id IS NOT NULL AND \
-                 {A}parent_id IN (SELECT id FROM sys))))",
+                 {A}parent_id IN (SELECT id FROM {sys_table}))))",
                 sql_list(&SYSTEM_FILE_NAMES)
             ));
         }
@@ -3710,13 +3948,19 @@ impl ScanSession {
             ViewScope::All => format!("kind != 'directory' AND {file_cond}"),
             ViewScope::Deleted => format!("kind != 'directory' AND deleted = 1 AND {file_cond}"),
             ViewScope::Carved => format!("carved_offset IS NOT NULL AND {file_cond}"),
-            ViewScope::Folders => "kind = 'directory'".into(),
+            ViewScope::Folders => match q.after_id {
+                Some(cursor) => {
+                    let p = v.bind(cursor);
+                    format!("kind = 'directory' AND id > {p}")
+                }
+                None => "kind = 'directory'".into(),
+            },
             ViewScope::Subtree { root_id } => {
                 let r = v.bind(root_id);
                 let skip = if hide_system {
-                    " AND e.id NOT IN (SELECT id FROM sys)"
+                    format!(" AND e.id NOT IN (SELECT id FROM {sys_table})")
                 } else {
-                    ""
+                    String::new()
                 };
                 ctes.push(format!(
                     "tree(id) AS (SELECT {r} UNION SELECT e.id FROM entries e JOIN tree ON \
@@ -3734,16 +3978,16 @@ impl ScanSession {
                 };
                 let mut folder_parts: Vec<String> = Vec::new();
                 if hide_system {
-                    folder_parts.push("id NOT IN (SELECT id FROM sys)".into());
+                    folder_parts.push(format!("id NOT IN (SELECT id FROM {sys_table})"));
                 }
                 if filtered {
                     let (skip_base, skip_rec) = if hide_system {
                         (
-                            " AND id NOT IN (SELECT id FROM sys)",
-                            " AND e.id NOT IN (SELECT id FROM sys)",
+                            format!(" AND id NOT IN (SELECT id FROM {sys_table})"),
+                            format!(" AND e.id NOT IN (SELECT id FROM {sys_table})"),
                         )
                     } else {
-                        ("", "")
+                        (String::new(), String::new())
                     };
                     ctes.push(format!(
                         "sub(top, id) AS (SELECT id, id FROM entries WHERE {parent} AND \
@@ -3781,17 +4025,21 @@ impl ScanSession {
             ViewSortKey::Category => Some("category".to_string()),
             ViewSortKey::Source => Some(at(SOURCE_RANK, "")),
         };
-        v.order = match (folder_listing, key) {
-            (true, None) => {
-                format!("(kind = 'directory') DESC, name COLLATE NOCASE {dir}, id ASC")
+        v.order = if matches!(q.scope, ViewScope::Folders) && q.after_id.is_some() {
+            "id ASC".into()
+        } else {
+            match (folder_listing, key) {
+                (true, None) => {
+                    format!("(kind = 'directory') DESC, name COLLATE NOCASE {dir}, id ASC")
+                }
+                (false, None) => format!("name COLLATE NOCASE {dir}, id ASC"),
+                (false, Some(k)) => format!("{k} {dir}, name COLLATE NOCASE {dir}, id ASC"),
+                (true, Some(k)) => format!(
+                    "(kind = 'directory') DESC, (CASE WHEN kind = 'directory' THEN name END) \
+                     COLLATE NOCASE ASC, (CASE WHEN kind != 'directory' THEN {k} END) {dir}, \
+                     (CASE WHEN kind != 'directory' THEN name END) COLLATE NOCASE {dir}, id ASC"
+                ),
             }
-            (false, None) => format!("name COLLATE NOCASE {dir}, id ASC"),
-            (false, Some(k)) => format!("{k} {dir}, name COLLATE NOCASE {dir}, id ASC"),
-            (true, Some(k)) => format!(
-                "(kind = 'directory') DESC, (CASE WHEN kind = 'directory' THEN name END) \
-                 COLLATE NOCASE ASC, (CASE WHEN kind != 'directory' THEN {k} END) {dir}, \
-                 (CASE WHEN kind != 'directory' THEN name END) COLLATE NOCASE {dir}, id ASC"
-            ),
         };
         Ok(v)
     }
@@ -3803,24 +4051,35 @@ impl ScanSession {
     /// only `limit` rows are read.
     pub fn query_viewport(&self, q: &ViewportQuery) -> Result<ViewportPage> {
         let mut v = self.view_sql(q)?;
-        let (total, folders): (i64, f64) = self.conn.query_row(
-            &format!(
-                "{}SELECT COUNT(*), TOTAL(kind = 'directory') FROM entries WHERE {}",
-                v.with, v.cond
-            ),
-            v.params(),
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (total, folders): (i64, f64) = if q.skip_count {
+            (0, 0.0)
+        } else {
+            self.conn.query_row(
+                &format!(
+                    "{}SELECT COUNT(*), TOTAL(kind = 'directory') FROM entries WHERE {}",
+                    v.with, v.cond
+                ),
+                v.params(),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        };
         let limit = match q.limit {
             0 => DEFAULT_PAGE,
             n => n.min(MAX_PAGE),
         };
         let li = v.bind(size_to_db(limit));
-        let oi = v.bind(size_to_db(q.offset));
-        let sql = format!(
-            "{}SELECT {ENTRY_COLS} FROM entries WHERE {} ORDER BY {} LIMIT {li} OFFSET {oi}",
-            v.with, v.cond, v.order
-        );
+        let sql = if matches!(q.scope, ViewScope::Folders) && q.after_id.is_some() {
+            format!(
+                "{}SELECT {ENTRY_COLS} FROM entries WHERE {} ORDER BY {} LIMIT {li}",
+                v.with, v.cond, v.order
+            )
+        } else {
+            let oi = v.bind(size_to_db(q.offset));
+            format!(
+                "{}SELECT {ENTRY_COLS} FROM entries WHERE {} ORDER BY {} LIMIT {li} OFFSET {oi}",
+                v.with, v.cond, v.order
+            )
+        };
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(v.params(), row_to_entry)?;
         Ok(ViewportPage {
@@ -3846,27 +4105,41 @@ impl ScanSession {
         q: &ViewportQuery,
     ) -> Result<(ViewportPage, Vec<EntryDetails>)> {
         let mut v = self.view_sql(q)?;
-        let (total, folders): (i64, f64) = self.conn.query_row(
-            &format!(
-                "{}SELECT COUNT(*), TOTAL(kind = 'directory') FROM entries WHERE {}",
-                v.with, v.cond
-            ),
-            v.params(),
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (total, folders): (i64, f64) = if q.skip_count {
+            (0, 0.0)
+        } else {
+            self.conn.query_row(
+                &format!(
+                    "{}SELECT COUNT(*), TOTAL(kind = 'directory') FROM entries WHERE {}",
+                    v.with, v.cond
+                ),
+                v.params(),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        };
         let limit = match q.limit {
             0 => DEFAULT_PAGE,
             n => n.min(MAX_PAGE),
         };
         let li = v.bind(size_to_db(limit));
-        let oi = v.bind(size_to_db(q.offset));
-        let sql = format!(
-            "{}SELECT {ENTRY_COLS}, '[]', fs_meta, \
-             (SELECT c.status FROM content_checks c WHERE c.entry_id = entries.id), \
-             (SELECT d.canonical_id FROM duplicates d WHERE d.entry_id = entries.id) \
-             FROM entries WHERE {} ORDER BY {} LIMIT {li} OFFSET {oi}",
-            v.with, v.cond, v.order
-        );
+        let sql = if matches!(q.scope, ViewScope::Folders) && q.after_id.is_some() {
+            format!(
+                "{}SELECT {ENTRY_COLS}, '[]', fs_meta, \
+                 (SELECT c.status FROM content_checks c WHERE c.entry_id = entries.id), \
+                 (SELECT d.canonical_id FROM duplicates d WHERE d.entry_id = entries.id) \
+                 FROM entries WHERE {} ORDER BY {} LIMIT {li}",
+                v.with, v.cond, v.order
+            )
+        } else {
+            let oi = v.bind(size_to_db(q.offset));
+            format!(
+                "{}SELECT {ENTRY_COLS}, '[]', fs_meta, \
+                 (SELECT c.status FROM content_checks c WHERE c.entry_id = entries.id), \
+                 (SELECT d.canonical_id FROM duplicates d WHERE d.entry_id = entries.id) \
+                 FROM entries WHERE {} ORDER BY {} LIMIT {li} OFFSET {oi}",
+                v.with, v.cond, v.order
+            )
+        };
         let mut st = self.conn.prepare(&sql)?;
         let mut entries = Vec::new();
         let mut details = Vec::new();
@@ -4034,11 +4307,40 @@ impl ScanSession {
                 "timeline edges must be ascending and at most {MAX_TIMELINE_EDGES}"
             )));
         }
-        let v = self.view_sql(q)?;
+        let mut v = self.view_sql(q)?;
         let ts = match q.date_basis {
             ViewDateBasis::Modified => "modified".to_string(),
             ViewDateBasis::Deleted => at(DELETED_TIME, ""),
         };
+        // Fast SQL aggregate probe when only min/max/dated/undated are requested
+        // (avoids deserializing hundreds of thousands of timestamps into Rust).
+        if edges.is_empty() {
+            let lo = valid_from.max(VIEW_TIME_MIN);
+            let hi = valid_to.min(VIEW_TIME_MAX);
+            let p_lo = v.bind(lo);
+            let p_hi = v.bind(hi);
+            let ok = format!("(typeof(t) = 'integer' AND t != 0 AND t BETWEEN {p_lo} AND {p_hi})");
+            let sql = format!(
+                "{}SELECT \
+                   COALESCE(SUM(CASE WHEN {ok} THEN 1 ELSE 0 END), 0), \
+                   COALESCE(SUM(CASE WHEN {ok} THEN 0 ELSE 1 END), 0), \
+                   MIN(CASE WHEN {ok} THEN t END), \
+                   MAX(CASE WHEN {ok} THEN t END) \
+                 FROM (SELECT {ts} AS t FROM entries WHERE {} AND kind != 'directory')",
+                v.with, v.cond
+            );
+            let (dated, undated, min, max): (i64, i64, Option<i64>, Option<i64>) =
+                self.conn.query_row(&sql, v.params(), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+            return Ok(ViewportTimeline {
+                dated: db_to_size(dated),
+                undated: db_to_size(undated),
+                min,
+                max,
+                counts: Vec::new(),
+            });
+        }
         let sql = format!(
             "{}SELECT {ts} FROM entries WHERE {} AND kind != 'directory'",
             v.with, v.cond
@@ -4065,6 +4367,63 @@ impl ScanSession {
             let bucket = edges.partition_point(|&e| e <= t).saturating_sub(1);
             if let Some(c) = out.counts.get_mut(bucket) {
                 *c += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Exact sidebar smart-view counts in a single grouped SQL query (replaces 15 separate
+    /// `query_viewport` calls when opening or finishing a large paged scan).
+    pub fn sidebar_counts(&self, hide_duplicates: bool) -> Result<SidebarCounts> {
+        let dup_clause = if hide_duplicates {
+            " AND NOT (carved_offset IS NOT NULL AND overlap_bytes > 0) \
+              AND id NOT IN (SELECT entry_id FROM duplicates)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT deleted, carved_offset IS NOT NULL, source, category, COUNT(*) \
+             FROM entries WHERE kind != 'directory'{dup_clause} GROUP BY 1, 2, 3, 4"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let mut rows = st.query([])?;
+        let mut out = SidebarCounts::default();
+        while let Some(r) = rows.next()? {
+            let deleted: bool = r.get(0)?;
+            let carved: bool = r.get(1)?;
+            let source: String = r.get(2)?;
+            let category: String = r.get(3)?;
+            let n = db_to_size(r.get(4)?);
+            out.all = out.all.saturating_add(n);
+            if deleted {
+                out.deleted = out.deleted.saturating_add(n);
+            }
+            match category.as_str() {
+                "photo" => out.photo = out.photo.saturating_add(n),
+                "video" => out.video = out.video.saturating_add(n),
+                "document" | "text" => out.document = out.document.saturating_add(n),
+                "audio" => out.audio = out.audio.saturating_add(n),
+                "archive" => out.archive = out.archive.saturating_add(n),
+                _ => {}
+            }
+            if carved {
+                out.carved = out.carved.saturating_add(n);
+                match category.as_str() {
+                    "photo" => out.carved_photo = out.carved_photo.saturating_add(n),
+                    "video" => out.carved_video = out.carved_video.saturating_add(n),
+                    "document" | "text" => {
+                        out.carved_document = out.carved_document.saturating_add(n);
+                    }
+                    "archive" => out.carved_archive = out.carved_archive.saturating_add(n),
+                    "audio" => out.carved_audio = out.carved_audio.saturating_add(n),
+                    _ => {}
+                }
+            }
+            if matches!(source.as_str(), "deleted_checkpoint" | "deleted_snapshot") {
+                out.checkpoints = out.checkpoints.saturating_add(n);
+            }
+            if source == "deleted_orphan" {
+                out.lost = out.lost.saturating_add(n);
             }
         }
         Ok(out)

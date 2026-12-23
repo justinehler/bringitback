@@ -105,10 +105,10 @@ pub use scanner::{
 };
 pub use session::{
     scan_lock_path, CheckpointDiff, CheckpointDiffEntry, CheckpointDiffKind, EntryDetails,
-    FolderNode, HealthState, ScanLock, ScanMeta, ScanSession, SessionEntry, SessionFilter,
-    SessionPage, SessionStats, SortKey, TimelineBucket, ViewCategoryCount, ViewDateBasis,
-    ViewGroupCount, ViewScope, ViewSortKey, ViewSummaryCounts, ViewportKey, ViewportPage,
-    ViewportQuery, ViewportTimeline, MAX_ID_PAGE,
+    FolderNode, HealthState, LiveScanCounts, ScanLock, ScanMeta, ScanSession, SessionEntry,
+    SessionFilter, SessionPage, SessionStats, SidebarCounts, SortKey, TimelineBucket,
+    ViewCategoryCount, ViewDateBasis, ViewGroupCount, ViewScope, ViewSortKey, ViewSummaryCounts,
+    ViewportKey, ViewportPage, ViewportQuery, ViewportTimeline, MAX_ID_PAGE,
 };
 pub use triage::{
     cloud_stub_finding, run_prescan_triage, TriageAction, TriageCode, TriageFinding, TriageOptions,

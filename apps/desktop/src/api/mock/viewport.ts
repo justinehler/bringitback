@@ -220,6 +220,11 @@ export function viewportRows<E extends FsEntry>(ix: ViewportIndex<E>, req: Viewp
   let rows: E[];
   let folderListing = false;
   if (scope.kind === "folders") {
+    if (req.afterId !== undefined && req.afterId !== null) {
+      const afterOrd = ix.order.get(req.afterId) ?? -1;
+      rows = ix.entries.filter((e) => e.kind === "folder" && (ix.order.get(e.id) ?? -1) > afterOrd);
+      return { rows, folderTotal: rows.length };
+    }
     rows = ix.entries.filter((e) => e.kind === "folder");
   } else {
     const c = compile(ix, req, folded);

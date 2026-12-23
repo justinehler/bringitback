@@ -20,6 +20,7 @@ import {
   filtersActive,
   folderCheckState,
   listingSelectAllState,
+  matchingDescendantCounts,
   matchingDescendantFiles,
   pathOf,
   roots,
@@ -136,9 +137,10 @@ function MemoryFileBrowser({ timelineOpen, onToggleTimeline, onCloseTimeline }: 
   const layout = useApp((s) => s.layout);
   const showCheckpointBar = useShowCheckpointBar();
   const timeline = useTimeline(listing, timelineOpen);
+  const { ctxMenu, closeCtxMenu, onRowContextMenu, onSectionContextMenu } = useBrowserContextMenu();
 
   return (
-    <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label={t("sidebar.files")}>
+    <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label={t("sidebar.files")} onContextMenu={onSectionContextMenu}>
       <UnifiedBrowserBar frozen={frozen} pendingNewCount={pendingNewCount} timelineOpen={timelineOpen} onToggleTimeline={onToggleTimeline} />
       {timelineOpen && <TimelineScrubber data={timeline} onClose={onCloseTimeline} />}
       <DuplicateBanner />
@@ -147,11 +149,12 @@ function MemoryFileBrowser({ timelineOpen, onToggleTimeline, onCloseTimeline }: 
       {listing.items.length === 0 ? (
         <EmptyState />
       ) : layout === "list" ? (
-        <ListView listing={listing} indexById={indexById} />
+        <ListView listing={listing} indexById={indexById} onContextMenu={onRowContextMenu} />
       ) : (
-        <GridView listing={listing} indexById={indexById} />
+        <GridView listing={listing} indexById={indexById} onContextMenu={onRowContextMenu} />
       )}
       <StatusBar fileCount={listing.fileCount} folderCount={listing.items.length - listing.fileCount} />
+      <BrowserContextMenu menu={ctxMenu} onClose={closeCtxMenu} />
     </section>
   );
 }
@@ -162,16 +165,24 @@ function PagedFileBrowser({ timelineOpen, onToggleTimeline, onCloseTimeline }: B
   const layout = useApp((s) => s.layout);
   const showCheckpointBar = useShowCheckpointBar();
   const timeline = usePagedTimeline(pl.req, timelineOpen);
+  const { ctxMenu, closeCtxMenu, onRowContextMenu, onSectionContextMenu } = useBrowserContextMenu();
 
   return (
-    <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label={t("sidebar.files")}>
+    <section className="@container flex min-w-0 flex-1 flex-col bg-surface" aria-label={t("sidebar.files")} onContextMenu={onSectionContextMenu}>
       <UnifiedBrowserBar frozen={false} pendingNewCount={0} timelineOpen={timelineOpen} onToggleTimeline={onToggleTimeline} />
       {timelineOpen && <TimelineScrubber data={timeline} onClose={onCloseTimeline} />}
       <DuplicateBanner />
       <ChkRecoveryBanner />
       {showCheckpointBar && <CheckpointBar />}
-      {pl.total === 0 ? <EmptyState /> : layout === "list" ? <PagedListView pl={pl} /> : <PagedGridView pl={pl} />}
+      {pl.total === 0 ? (
+        <EmptyState />
+      ) : layout === "list" ? (
+        <PagedListView pl={pl} onContextMenu={onRowContextMenu} />
+      ) : (
+        <PagedGridView pl={pl} onContextMenu={onRowContextMenu} />
+      )}
       <StatusBar fileCount={pl.fileCount} folderCount={pl.folderCount} />
+      <BrowserContextMenu menu={ctxMenu} onClose={closeCtxMenu} />
     </section>
   );
 }
@@ -922,40 +933,29 @@ function useRowInteractions(listing: ListingResult, indexById: ReadonlyMap<strin
   const filters = useApp((s) => s.filters);
   const effectiveDup = useEffectiveDuplicateIndex();
   const anchor = useRef<string | null>(null);
-  const [ctxMenu, setCtxMenu] = useState<{ entry: FsEntry; x: number; y: number } | null>(null);
 
   const hideDup = effectiveDup.active ? effectiveDup.index.hidden : null;
   const narrowed = filtersActive(filters) || effectiveDup.active;
-  const folderMatchingIds = useMemo(() => {
+  // Compute only lightweight {selectable, selected} counts for visible folders under active
+  // filters (zero ID-array allocations); resolve full descendant IDs lazily on checkbox click.
+  const folderMatchingCounts = useMemo(() => {
     if (!narrowed || listing.mode !== "folder") return null;
-    const map = new Map<string, string[]>();
+    const map = new Map<string, { selectable: number; selected: number }>();
     for (const item of items) {
       if (item.kind === "folder") {
-        map.set(item.id, matchingDescendantFiles(children, entries, entryMeta, item.id, filters, hideDup));
+        map.set(item.id, matchingDescendantCounts(children, entries, entryMeta, item.id, filters, hideDup, selection));
       }
     }
     return map;
-  }, [narrowed, listing.mode, items, children, entries, entryMeta, filters, hideDup]);
+  }, [narrowed, listing.mode, items, children, entries, entryMeta, filters, hideDup, selection]);
 
   const filesOf = useCallback(
     (e: FsEntry) => {
       if (e.kind !== "folder") return [e.id];
-      return folderMatchingIds?.get(e.id) ?? matchingDescendantFiles(children, entries, entryMeta, e.id, filters, hideDup);
+      return matchingDescendantFiles(children, entries, entryMeta, e.id, filters, hideDup);
     },
-    [folderMatchingIds, children, entries, entryMeta, filters, hideDup],
+    [children, entries, entryMeta, filters, hideDup],
   );
-
-  const onContextMenu = useCallback(
-    (e: FsEntry, ev: ReactMouseEvent) => {
-      if (e.kind !== "file" || !isNestedImageName(e.name)) return;
-      ev.preventDefault();
-      focus(e.id);
-      setCtxMenu({ entry: e, x: ev.clientX, y: ev.clientY });
-    },
-    [focus],
-  );
-
-  const closeCtxMenu = useCallback(() => setCtxMenu(null), []);
 
   const onClick = useCallback(
     (e: FsEntry, ev: ReactMouseEvent) => {
@@ -1021,13 +1021,45 @@ function useRowInteractions(listing: ListingResult, indexById: ReadonlyMap<strin
     [items, indexById, focusedId, focus, filesOf, toggleSelect, selection, onOpen],
   );
 
-  return { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, folderMatchingIds, selection, toggleSelect };
+  return { focusedId, onClick, onOpen, onKeyDown, filesOf, folderMatchingCounts, selection, toggleSelect };
 }
 
-function NestedImageContextMenu({ menu, onClose }: { menu: { entry: FsEntry; x: number; y: number } | null; onClose: () => void }) {
+type BrowserMenuState = { entry: FsEntry | null; x: number; y: number };
+
+function useBrowserContextMenu() {
+  const focus = useApp((s) => s.focus);
+  const [ctxMenu, setCtxMenu] = useState<BrowserMenuState | null>(null);
+
+  const onRowContextMenu = useCallback(
+    (e: FsEntry, ev: ReactMouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const nested = e.kind === "file" && isNestedImageName(e.name);
+      if (nested) focus(e.id, e);
+      setCtxMenu({ entry: nested ? e : null, x: ev.clientX, y: ev.clientY });
+    },
+    [focus],
+  );
+
+  const onSectionContextMenu = useCallback((ev: ReactMouseEvent) => {
+    if (ev.defaultPrevented) return;
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest('input, textarea, [contenteditable="true"], [contenteditable=""]')) return;
+    if (window.getSelection()?.toString().trim()) return;
+    ev.preventDefault();
+    setCtxMenu({ entry: null, x: ev.clientX, y: ev.clientY });
+  }, []);
+
+  const closeCtxMenu = useCallback(() => setCtxMenu(null), []);
+
+  return { ctxMenu, closeCtxMenu, onRowContextMenu, onSectionContextMenu };
+}
+
+function BrowserContextMenu({ menu, onClose }: { menu: BrowserMenuState | null; onClose: () => void }) {
   const { t } = useTranslation();
   const sessionId = useApp((s) => s.session?.id ?? null);
   const refreshDevices = useApp((s) => s.refreshDevices);
+  const refreshListing = useApp((s) => s.refreshListing);
   const startScan = useApp((s) => s.startScan);
   const toast = useApp((s) => s.toast);
 
@@ -1047,11 +1079,12 @@ function NestedImageContextMenu({ menu, onClose }: { menu: { entry: FsEntry; x: 
 
   if (!menu || !sessionId) return null;
 
+  const nestedEntry = menu.entry;
   const inspect = async () => {
-    const entry = menu.entry;
+    if (!nestedEntry) return;
     onClose();
     try {
-      const res = await bridge().inspectNestedImage(sessionId, entry.id);
+      const res = await bridge().inspectNestedImage(sessionId, nestedEntry.id);
       const dev = "device" in res ? res.device : res;
       await refreshDevices();
       toast(t("detail.nestedImageOpenedToast", { name: dev.name }), "success", {
@@ -1063,21 +1096,45 @@ function NestedImageContextMenu({ menu, onClose }: { menu: { entry: FsEntry; x: 
     }
   };
 
+  const refresh = () => {
+    onClose();
+    void refreshListing();
+  };
+
+  const menuW = nestedEntry ? 220 : 168;
+  const menuH = nestedEntry ? 88 : 44;
+  const left = Math.max(8, Math.min(menu.x, window.innerWidth - menuW - 8));
+  const top = Math.max(8, Math.min(menu.y, window.innerHeight - menuH - 8));
+
   return (
     <div
       role="menu"
       onMouseDown={(e) => e.stopPropagation()}
-      style={{ left: menu.x, top: menu.y }}
-      className="anim-pop fixed z-50 min-w-[210px] overflow-hidden rounded-[9px] border border-line-strong bg-raised p-1 shadow-pop"
+      style={{ left, top }}
+      className="anim-pop fixed z-50 min-w-[160px] overflow-hidden rounded-[9px] border border-line-strong bg-raised p-1 shadow-pop"
     >
+      {nestedEntry && (
+        <>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => void inspect()}
+            className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-start text-[12.5px] text-fg hover:bg-hover"
+          >
+            <Disc3 size={14} className="shrink-0 text-accent" />
+            <span>{t("detail.inspectNestedImage")}</span>
+          </button>
+          <div className="my-1 h-px bg-line" />
+        </>
+      )}
       <button
         type="button"
         role="menuitem"
-        onClick={() => void inspect()}
+        onClick={refresh}
         className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-start text-[12.5px] text-fg hover:bg-hover"
       >
-        <Disc3 size={14} className="shrink-0 text-accent" />
-        <span>{t("detail.inspectNestedImage")}</span>
+        <RefreshCw size={14} className="shrink-0 text-subtle" />
+        <span>{t("common.refresh")}</span>
       </button>
     </div>
   );
@@ -1136,7 +1193,7 @@ function resolveAnchorWithFallback(
   return null;
 }
 
-function ListView({ listing, indexById }: { listing: ListingResult; indexById: ReadonlyMap<string, number> }) {
+function ListView({ listing, indexById, onContextMenu }: { listing: ListingResult; indexById: ReadonlyMap<string, number>; onContextMenu: (e: FsEntry, ev: ReactMouseEvent) => void }) {
   const { t } = useTranslation();
   const { items } = listing;
   const sort = useApp((s) => s.sort);
@@ -1145,7 +1202,7 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
   const autoFreezeListing = useApp((s) => s.autoFreezeListing);
-  const { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, folderMatchingIds, selection, toggleSelect } = useRowInteractions(listing, indexById);
+  const { focusedId, onClick, onOpen, onKeyDown, filesOf, folderMatchingCounts, selection, toggleSelect } = useRowInteractions(listing, indexById);
   const onCheck = useCallback((e: FsEntry, v: boolean) => toggleSelect(filesOf(e), v), [toggleSelect, filesOf]);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const entries = useApp((s) => s.entries);
@@ -1267,10 +1324,27 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
   }, [focusedId, setScrollTop]);
 
   // O(1) when nothing is selected; avoid allocating an N-element array on every scan batch.
-  const { allSelected, someSelected } = useMemo(
-    () => listingSelectAllState(items, selection, totals, selected, folderMatchingIds),
-    [items, selection, totals, selected, folderMatchingIds],
-  );
+  const { allSelected, someSelected } = useMemo(() => {
+    if (!folderMatchingCounts) {
+      return listingSelectAllState(items, selection, totals, selected, null);
+    }
+    if (selection.size === 0 || items.length === 0) return { allSelected: false, someSelected: false };
+    let anySel = false;
+    let anyUnsel = false;
+    for (const item of items) {
+      if (item.kind === "file") {
+        if (selection.has(item.id)) anySel = true;
+        else anyUnsel = true;
+      } else {
+        const c = folderMatchingCounts.get(item.id);
+        if (!c || c.selectable === 0) continue;
+        if (c.selected > 0) anySel = true;
+        if (c.selected < c.selectable) anyUnsel = true;
+      }
+      if (anySel && anyUnsel) break;
+    }
+    return { allSelected: anySel && !anyUnsel, someSelected: anySel && anyUnsel };
+  }, [items, selection, totals, selected, folderMatchingCounts]);
   const showPath = listing.mode === "view";
 
   const header = (key: SortKey, label: string, align: "left" | "right" = "left") => (
@@ -1318,8 +1392,11 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
             const isFolder = e.kind === "folder";
             const total = isFolder ? (totals.get(e.id) ?? 0) : 1;
             const folderCheck =
-              isFolder && folderMatchingIds
-                ? folderCheckState(total, selected.get(e.id) ?? 0, folderMatchingIds.get(e.id) ?? [], selection)
+              isFolder && folderMatchingCounts
+                ? (() => {
+                    const c = folderMatchingCounts.get(e.id) ?? { selectable: 0, selected: 0 };
+                    return folderCheckState(c.selectable, c.selected, null, selection);
+                  })()
                 : null;
             return (
               <ListRow
@@ -1345,14 +1422,13 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
           })}
         </div>
       </div>
-      <NestedImageContextMenu menu={ctxMenu} onClose={closeCtxMenu} />
     </div>
   );
 }
 
 /* -------------------------------- grid view ------------------------------ */
 
-function GridView({ listing, indexById }: { listing: ListingResult; indexById: ReadonlyMap<string, number> }) {
+function GridView({ listing, indexById, onContextMenu }: { listing: ListingResult; indexById: ReadonlyMap<string, number>; onContextMenu: (e: FsEntry, ev: ReactMouseEvent) => void }) {
   const { t } = useTranslation();
   const { items } = listing;
   const sessionId = useApp((s) => s.session?.id ?? "");
@@ -1361,7 +1437,7 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
   const filters = useApp((s) => s.filters);
   const sort = useApp((s) => s.sort);
   const autoFreezeListing = useApp((s) => s.autoFreezeListing);
-  const { focusedId, onClick, onOpen, onKeyDown, onContextMenu, ctxMenu, closeCtxMenu, filesOf, folderMatchingIds, selection, toggleSelect } = useRowInteractions(listing, indexById);
+  const { focusedId, onClick, onOpen, onKeyDown, filesOf, folderMatchingCounts, selection, toggleSelect } = useRowInteractions(listing, indexById);
   const onCheck = useCallback((e: FsEntry, v: boolean) => toggleSelect(filesOf(e), v), [toggleSelect, filesOf]);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const recoveredIds = useApp((s) => s.recoveredIds);
@@ -1515,8 +1591,11 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
                 const isFolder = e.kind === "folder";
                 const total = isFolder ? (totals.get(e.id) ?? 0) : 1;
                 const folderCheck =
-                  isFolder && folderMatchingIds
-                    ? folderCheckState(total, selected.get(e.id) ?? 0, folderMatchingIds.get(e.id) ?? [], selection)
+                  isFolder && folderMatchingCounts
+                    ? (() => {
+                        const c = folderMatchingCounts.get(e.id) ?? { selectable: 0, selected: 0 };
+                        return folderCheckState(c.selectable, c.selected, null, selection);
+                      })()
                     : null;
                 return (
                   <GridTile
@@ -1542,7 +1621,6 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
           );
         })}
       </div>
-      <NestedImageContextMenu menu={ctxMenu} onClose={closeCtxMenu} />
     </div>
   );
 }
