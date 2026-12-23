@@ -443,6 +443,7 @@ impl Backend {
                 },
                 allow_same_device: false,
                 preserve_paths: plan.preserve_hierarchy,
+                unhide_dot_folders: plan.unhide_dot_folders,
                 deleted_only: false,
                 include_partial: plan.include_partial,
                 set_times: plan.preserve_timestamps,

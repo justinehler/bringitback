@@ -6,7 +6,7 @@ import { cancelRecoveryJob, enqueueRecoveryJob, minimizeRecoveryJob, releaseReco
 import { Button, Callout, IconButton, Modal, ProgressBar, Segmented, Spinner, Switch, Tag, cx } from "@/components/ui";
 import { formatBytes, formatCount, isolateLtr } from "@/lib/format";
 import { getRevealLabel } from "@/lib/platform";
-import { descendantFiles } from "@/state/derived";
+import { descendantFiles, pathOf } from "@/state/derived";
 import { useApp } from "@/state/store";
 
 const LAST_DEST_KEY = "bib.lastRecoveryDest";
@@ -60,6 +60,7 @@ function RecoveryModalInner() {
   const [checking, setChecking] = useState(false);
   const [conflict, setConflict] = useState<ConflictStrategy>("keepBoth");
   const [hierarchy, setHierarchy] = useState(true);
+  const [unhideDotFolders, setUnhideDotFolders] = useState(true);
   const [timestamps, setTimestamps] = useState(true);
   const [includePartial, setIncludePartial] = useState(true);
   const [writeManifest, setWriteManifest] = useState(true);
@@ -82,7 +83,7 @@ function RecoveryModalInner() {
     void rev;
     const list = ids ?? [...selection];
     const seen = new Set<string>();
-    const out: Array<Pick<FsEntry, "id" | "name" | "size" | "health">> = [];
+    const out: Array<Pick<FsEntry, "id" | "parentId" | "name" | "size" | "health">> = [];
     for (const id of list) {
       const e = entries.get(id) ?? fileMeta.get(id);
       if (!e) continue;
@@ -123,6 +124,33 @@ function RecoveryModalInner() {
   }, [files, includePartial]);
 
   const hasVideo = useMemo(() => files.some((f) => f.health !== "overwritten" && VIDEO_RE.test(f.name)), [files]);
+
+  const hiddenFolders = useMemo(() => {
+    void rev;
+    const found = new Set<string>();
+    const checkedParents = new Set<string | null>();
+    for (const f of files) {
+      if (f.health === "overwritten" || (!includePartial && f.health === "partial")) continue;
+      if (checkedParents.has(f.parentId)) continue;
+      checkedParents.add(f.parentId);
+      for (const anc of pathOf(entries, f.parentId)) {
+        if (anc.name.startsWith(".")) found.add(anc.name);
+      }
+    }
+    return [...found].sort((a, b) => {
+      const aTrash = a.toLowerCase() === ".trashes" || a.toLowerCase() === ".trash" ? 0 : 1;
+      const bTrash = b.toLowerCase() === ".trashes" || b.toLowerCase() === ".trash" ? 0 : 1;
+      return aTrash - bTrash || a.localeCompare(b);
+    });
+  }, [files, includePartial, entries, rev]);
+
+  const hiddenFolderList = useMemo(() => {
+    if (hiddenFolders.length <= 3) return hiddenFolders.join(", ");
+    return `${hiddenFolders.slice(0, 3).join(", ")}, …`;
+  }, [hiddenFolders]);
+
+  const sampleDotFolder = hiddenFolders[0] ?? ".Trashes";
+  const sampleUnhiddenFolder = `_${sampleDotFolder.slice(1)}`;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -251,6 +279,7 @@ function RecoveryModalInner() {
           destination: dest.path,
           conflict,
           preserveHierarchy: hierarchy,
+          unhideDotFolders: hierarchy && hiddenFolders.length > 0 ? unhideDotFolders : false,
           preserveTimestamps: timestamps,
           includePartial,
           writeManifest,
@@ -345,7 +374,7 @@ function RecoveryModalInner() {
       }
     >
       {progress ? (
-        <ProgressView p={progress} />
+        <ProgressView p={progress} keptHiddenFolders={hierarchy && !unhideDotFolders ? hiddenFolders : []} />
       ) : (
         <div className="flex flex-col gap-5">
           <div className="grid grid-cols-3 gap-2">
@@ -411,6 +440,22 @@ function RecoveryModalInner() {
 
           <section className="flex flex-col gap-2.5 border-t border-line pt-4">
             <Switch checked={hierarchy} onChange={setHierarchy} label={t("recovery.keepHierarchy")} />
+            {hierarchy && hiddenFolders.length > 0 && (
+              <div className="flex flex-col gap-2.5 rounded-[9px] border border-line bg-sunken/60 px-3 py-2.5">
+                <Callout tone="caution" icon={<AlertTriangle size={15} />} title={t("recovery.hiddenFoldersTitle", { folders: isolateLtr(hiddenFolderList) })}>
+                  {t("recovery.hiddenFoldersBody")}
+                </Callout>
+                <Switch
+                  checked={unhideDotFolders}
+                  onChange={setUnhideDotFolders}
+                  label={t("recovery.unhideDotFolders")}
+                  description={t("recovery.unhideDotFoldersDesc", {
+                    from: isolateLtr(sampleDotFolder),
+                    to: isolateLtr(sampleUnhiddenFolder),
+                  })}
+                />
+              </div>
+            )}
             <Switch checked={timestamps} onChange={setTimestamps} label={t("recovery.keepTimestamps")} />
             <Switch checked={includePartial} onChange={setIncludePartial} label={t("recovery.includePartial")} />
             <Switch checked={writeManifest} onChange={setWriteManifest} label={t("recovery.writeManifest")} description={t("recovery.writeManifestDesc")} />
@@ -460,10 +505,11 @@ function Stat({ label, value, tone }: { label: string; value: number; tone: "int
   );
 }
 
-function ProgressView({ p }: { p: RecoveryProgress }) {
+function ProgressView({ p, keptHiddenFolders }: { p: RecoveryProgress; keptHiddenFolders: string[] }) {
   const { t } = useTranslation();
   const frac = p.bytesTotal ? p.bytesDone / p.bytesTotal : p.filesTotal ? p.filesDone / p.filesTotal : 1;
   if (p.state !== "running") {
+    const hiddenList = keptHiddenFolders.length <= 3 ? keptHiddenFolders.join(", ") : `${keptHiddenFolders.slice(0, 3).join(", ")}, …`;
     return (
       <div className="flex flex-col gap-4">
         <p className="text-[13px]">
@@ -472,6 +518,11 @@ function ProgressView({ p }: { p: RecoveryProgress }) {
             {p.destination}
           </span>
         </p>
+        {keptHiddenFolders.length > 0 && (p.recovered > 0 || p.partial > 0) && (
+          <Callout tone="caution" icon={<AlertTriangle size={15} />} title={t("recovery.keptHiddenFoldersNoteTitle")}>
+            {t("recovery.keptHiddenFoldersNoteBody", { folders: isolateLtr(hiddenList) })}
+          </Callout>
+        )}
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Stat label={t("recovery.recoveredStat")} value={p.recovered} tone="intact" />
           <Stat label={t("health.partial")} value={p.partial} tone="partial" />

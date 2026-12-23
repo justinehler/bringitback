@@ -423,6 +423,10 @@ struct RecoverArgs {
     /// Recreate full paths for selected entries
     #[arg(long)]
     full_paths: bool,
+    /// Replace a leading `.` with `_` on restored folder names (e.g. `.Trashes` -> `_Trashes`)
+    /// so recovered files stay visible in Finder and file managers
+    #[arg(long)]
+    unhide_dot_folders: bool,
     /// When a file exists
     #[arg(long, value_enum, default_value = "keep-both")]
     conflict: ConflictArg,
@@ -1600,6 +1604,7 @@ fn recover(a: RecoverArgs) -> CliResult {
         conflict: a.conflict.into(),
         allow_same_device: a.allow_same_device,
         preserve_paths,
+        unhide_dot_folders: a.unhide_dot_folders,
         deleted_only: a.filter.deleted_only,
         write_manifest: a.manifest,
         resume: a.resume,
@@ -1645,6 +1650,25 @@ fn recover(a: RecoverArgs) -> CliResult {
     }
     if let Some(m) = &report.manifest_path {
         println!("  manifest: {m}");
+    }
+    if !opts.unhide_dot_folders {
+        let mut hidden_dirs: Vec<String> = Vec::new();
+        for f in &report.files {
+            for seg in f.path.split('/').rev().skip(1) {
+                if seg.starts_with('.') && !hidden_dirs.iter().any(|h| h == seg) {
+                    hidden_dirs.push(seg.to_string());
+                }
+            }
+        }
+        if !hidden_dirs.is_empty() {
+            let sample: Vec<&str> = hidden_dirs.iter().take(3).map(String::as_str).collect();
+            let suffix = if hidden_dirs.len() > 3 { ", …" } else { "" };
+            println!(
+                "  note: some files were restored inside hidden folder(s) ({}{suffix}); \
+                 re-run with --unhide-dot-folders to rename leading-dot folders for visibility in Finder/file managers",
+                sample.join(", ")
+            );
+        }
     }
     for e in report.errors.iter().take(20) {
         println!("  failed: {} — {}", e.path, e.reason);

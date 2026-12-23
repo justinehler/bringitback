@@ -209,6 +209,7 @@ fn plan(s: &Setup, dest: &Path, ids: Vec<String>, resume: bool) -> RecoveryPlan 
         destination: dest.to_string_lossy().into_owned(),
         conflict: ConflictStrategy::KeepBoth,
         preserve_hierarchy: false,
+        unhide_dot_folders: false,
         preserve_timestamps: false,
         include_partial: true,
         write_manifest: true,

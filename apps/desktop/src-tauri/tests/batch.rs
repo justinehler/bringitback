@@ -393,6 +393,7 @@ impl Setup {
                 destination: dest.to_string_lossy().into_owned(),
                 conflict: ConflictStrategy::KeepBoth,
                 preserve_hierarchy: true,
+                unhide_dot_folders: false,
                 preserve_timestamps: false,
                 include_partial: true,
                 write_manifest: false,

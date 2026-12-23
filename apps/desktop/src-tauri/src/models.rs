@@ -785,6 +785,10 @@ pub struct RecoveryPlan {
     pub destination: String,
     pub conflict: ConflictStrategy,
     pub preserve_hierarchy: bool,
+    /// Replace a leading `.` on recreated folder names (e.g. `.Trashes` -> `_Trashes`) so
+    /// recovered files stay visible in Finder and file managers.
+    #[serde(default)]
+    pub unhide_dot_folders: bool,
     pub preserve_timestamps: bool,
     pub include_partial: bool,
     #[serde(default = "default_true")]

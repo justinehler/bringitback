@@ -108,6 +108,11 @@ pub struct ExportOptions {
     /// Recreate each entry's full path under the destination instead of placing the
     /// selected entries at its top level.
     pub preserve_paths: bool,
+    /// Replace a leading `.` with `_` on recreated directory components (e.g. `.Trashes`
+    /// → `_Trashes`) so recovered folders stay visible in Finder and file managers and
+    /// cannot collide with a destination volume's system dot-folders. Filenames (e.g.
+    /// `.env`) and `RecoveredFile::original_path` are untouched.
+    pub unhide_dot_folders: bool,
     /// When expanding folders, only export deleted files.
     pub deleted_only: bool,
     /// Include partially overwritten files (default `true`). When `false`, files with
@@ -136,6 +141,7 @@ impl Default for ExportOptions {
             conflict: ConflictPolicy::KeepBoth,
             allow_same_device: false,
             preserve_paths: false,
+            unhide_dot_folders: false,
             deleted_only: false,
             include_partial: true,
             set_times: true,
@@ -373,10 +379,26 @@ pub fn sanitize_component(name: &str) -> String {
     s
 }
 
-fn path_components(path: &str) -> Vec<String> {
-    path.split('/')
-        .filter(|c| !c.is_empty())
-        .map(sanitize_component)
+fn sanitize_dir_component(name: &str, unhide_dot_folders: bool) -> String {
+    let mut s = sanitize_component(name);
+    if unhide_dot_folders && s.starts_with('.') {
+        s.replace_range(0..1, "_");
+    }
+    s
+}
+
+fn path_components(path: &str, is_dir: bool, unhide_dot_folders: bool) -> Vec<String> {
+    let raw: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    let last = raw.len().saturating_sub(1);
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if is_dir || i < last {
+                sanitize_dir_component(c, unhide_dot_folders)
+            } else {
+                sanitize_component(c)
+            }
+        })
         .collect()
 }
 
@@ -1043,7 +1065,13 @@ fn plan(
             continue;
         };
         let mut rel = if opts.preserve_paths {
-            path_components(&entry.path)
+            path_components(
+                &entry.path,
+                entry.kind == EntryKind::Directory,
+                opts.unhide_dot_folders,
+            )
+        } else if entry.kind == EntryKind::Directory {
+            vec![sanitize_dir_component(&entry.name, opts.unhide_dot_folders)]
         } else {
             vec![sanitize_component(&entry.name)]
         };
@@ -1088,7 +1116,11 @@ fn plan(
             }
             for child in children.into_iter().rev() {
                 let mut crel = rel.clone();
-                crel.push(sanitize_component(&child.name));
+                crel.push(if child.kind == EntryKind::Directory {
+                    sanitize_dir_component(&child.name, opts.unhide_dot_folders)
+                } else {
+                    sanitize_component(&child.name)
+                });
                 if child.kind == EntryKind::Directory {
                     stack.push((child, crel));
                 } else if !opts.include_partial
@@ -2414,7 +2446,21 @@ mod tests {
         let long = format!("{}.jpeg", "é".repeat(200));
         let s = sanitize_component(&long);
         assert!(s.len() <= 240 && s.ends_with(".jpeg"));
-        assert_eq!(path_components("/Vol/../a//b"), vec!["Vol", "_", "a", "b"]);
+        assert_eq!(
+            path_components("/Vol/../a//b", false, false),
+            vec!["Vol", "_", "a", "b"]
+        );
+        assert_eq!(
+            path_components("/Vol/.Trashes/501/.env", false, true),
+            vec!["Vol", "_Trashes", "501", ".env"]
+        );
+        assert_eq!(
+            path_components("/Vol/.Trashes", true, true),
+            vec!["Vol", "_Trashes"]
+        );
+        assert_eq!(sanitize_dir_component(".Trashes", true), "_Trashes");
+        assert_eq!(sanitize_dir_component(".Trashes", false), ".Trashes");
+        assert_eq!(sanitize_dir_component("...", true), "_");
         assert_eq!(numbered("a.txt", 2), "a (2).txt");
         assert_eq!(numbered(".hidden", 1), ".hidden (1)");
         assert_eq!(
@@ -3187,5 +3233,313 @@ mod tests {
         assert_eq!(drive_letter_of("VOLUME{"), None);
         assert_eq!(drive_letter_of("GLOBALROOT"), None);
         assert_eq!(drive_letter_of("CC:"), None);
+    }
+
+    #[test]
+    fn unhide_dot_folders_renames_directories_only_and_supports_resume() {
+        use crate::scanner::{ScanMode, ScanStatus};
+        use crate::session::{ScanMeta, ScanSession};
+        use bib_fs::{
+            read_from_extents, AllocationBitmap, BibFsError, DriverRegistry, EntryKind,
+            EntrySource, ExtentRun, FilesystemDriver, FilesystemKind, FsEntry, HistoryPoint,
+            MountedFs, ProbeConfidence, ProbeResult, RecoveryHealth, ScanEvent, ScanOptions,
+            UnlockCredentials,
+        };
+
+        fn test_probe(len: u64) -> ProbeResult {
+            ProbeResult {
+                kind: FilesystemKind::Apfs,
+                confidence: ProbeConfidence::Definite,
+                label: Some("MyDrive".into()),
+                block_size: 512,
+                total_bytes: len,
+                ..ProbeResult::default()
+            }
+        }
+
+        struct ExtentFs(Arc<dyn bib_io::BlockDevice>);
+        impl MountedFs for ExtentFs {
+            fn info(&self) -> ProbeResult {
+                test_probe(self.0.len())
+            }
+            fn unlock(
+                &mut self,
+                _creds: &UnlockCredentials,
+            ) -> std::result::Result<(), BibFsError> {
+                Ok(())
+            }
+            fn history_points(&self) -> std::result::Result<Vec<HistoryPoint>, BibFsError> {
+                Ok(Vec::new())
+            }
+            fn scan(
+                &self,
+                _opts: &ScanOptions,
+                _emit: &mut dyn FnMut(ScanEvent),
+            ) -> std::result::Result<(), BibFsError> {
+                Ok(())
+            }
+            fn allocation_bitmap(
+                &self,
+            ) -> std::result::Result<Option<Box<dyn AllocationBitmap>>, BibFsError> {
+                Ok(None)
+            }
+            fn read_entry_at(
+                &self,
+                entry: &FsEntry,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> std::result::Result<usize, BibFsError> {
+                Ok(read_from_extents(
+                    self.0.as_ref(),
+                    &entry.extents,
+                    entry.size,
+                    offset,
+                    buf,
+                )?)
+            }
+            fn read_raw_bytes(
+                &self,
+                phys_offset: u64,
+                buf: &mut [u8],
+            ) -> std::result::Result<usize, BibFsError> {
+                Ok(self.0.read_at(phys_offset, buf)?)
+            }
+        }
+        struct ExtentDriver;
+        impl FilesystemDriver for ExtentDriver {
+            fn kind(&self) -> FilesystemKind {
+                FilesystemKind::Apfs
+            }
+            fn supported_kinds(&self) -> &'static [FilesystemKind] {
+                &[FilesystemKind::Apfs]
+            }
+            fn probe(&self, dev: &dyn bib_io::BlockDevice) -> Option<ProbeResult> {
+                Some(test_probe(dev.len()))
+            }
+            fn open(
+                &self,
+                dev: Arc<dyn bib_io::BlockDevice>,
+            ) -> std::result::Result<Box<dyn MountedFs>, BibFsError> {
+                Ok(Box::new(ExtentFs(dev)))
+            }
+        }
+
+        let img = b"PHOTO-BYTES-1234567890DOTENV=1".to_vec();
+        let source =
+            Source::from_device("mem", Arc::new(bib_io::MemoryBlockDevice::new(img))).unwrap();
+        let spec = source.target(None).unwrap().spec;
+        let mut session = ScanSession::in_memory().unwrap();
+        session
+            .put_scan_meta(&ScanMeta {
+                source_path: "mem".into(),
+                source_size: source.len(),
+                target: spec,
+                mode: ScanMode::FastOnly,
+                history_id: None,
+                status: ScanStatus::Completed,
+                started_at: 0,
+                updated_at: 0,
+                finished_at: None,
+                metadata_mode: None,
+                carve_done: false,
+                carve_checkpoint: 0,
+                carve_total: 0,
+                error: None,
+            })
+            .unwrap();
+        session.set_volume(&test_probe(source.len())).unwrap();
+        let entries = vec![
+            FsEntry {
+                id: 1,
+                parent_id: None,
+                name: "MyDrive".into(),
+                path: "/MyDrive".into(),
+                kind: EntryKind::Directory,
+                size: 0,
+                created: None,
+                modified: None,
+                accessed: None,
+                deleted: false,
+                source: EntrySource::Live,
+                health: RecoveryHealth::Intact,
+                extents: Vec::new(),
+                fs_meta: serde_json::Value::Null,
+            },
+            FsEntry {
+                id: 2,
+                parent_id: Some(1),
+                name: ".Trashes".into(),
+                path: "/MyDrive/.Trashes".into(),
+                kind: EntryKind::Directory,
+                size: 0,
+                created: None,
+                modified: None,
+                accessed: None,
+                deleted: false,
+                source: EntrySource::Live,
+                health: RecoveryHealth::Intact,
+                extents: Vec::new(),
+                fs_meta: serde_json::Value::Null,
+            },
+            FsEntry {
+                id: 3,
+                parent_id: Some(2),
+                name: "501".into(),
+                path: "/MyDrive/.Trashes/501".into(),
+                kind: EntryKind::Directory,
+                size: 0,
+                created: None,
+                modified: None,
+                accessed: None,
+                deleted: false,
+                source: EntrySource::Live,
+                health: RecoveryHealth::Intact,
+                extents: Vec::new(),
+                fs_meta: serde_json::Value::Null,
+            },
+            FsEntry {
+                id: 4,
+                parent_id: Some(3),
+                name: "photo.jpg".into(),
+                path: "/MyDrive/.Trashes/501/photo.jpg".into(),
+                kind: EntryKind::File,
+                size: 22,
+                created: None,
+                modified: None,
+                accessed: None,
+                deleted: true,
+                source: EntrySource::DeletedFast,
+                health: RecoveryHealth::Intact,
+                extents: vec![ExtentRun {
+                    logical_offset: 0,
+                    phys_offset: Some(0),
+                    len: 22,
+                }],
+                fs_meta: serde_json::Value::Null,
+            },
+            FsEntry {
+                id: 5,
+                parent_id: Some(3),
+                name: ".env".into(),
+                path: "/MyDrive/.Trashes/501/.env".into(),
+                kind: EntryKind::File,
+                size: 8,
+                created: None,
+                modified: None,
+                accessed: None,
+                deleted: true,
+                source: EntrySource::DeletedFast,
+                health: RecoveryHealth::Intact,
+                extents: vec![ExtentRun {
+                    logical_offset: 0,
+                    phys_offset: Some(22),
+                    len: 8,
+                }],
+                fs_meta: serde_json::Value::Null,
+            },
+            FsEntry {
+                id: 6,
+                parent_id: Some(1),
+                name: ".HiddenEmpty".into(),
+                path: "/MyDrive/.HiddenEmpty".into(),
+                kind: EntryKind::Directory,
+                size: 0,
+                created: None,
+                modified: None,
+                accessed: None,
+                deleted: false,
+                source: EntrySource::Live,
+                health: RecoveryHealth::Intact,
+                extents: Vec::new(),
+                fs_meta: serde_json::Value::Null,
+            },
+        ];
+        let inserted = session.insert_fs_entries(&entries).unwrap();
+        let id_of = |path: &str| inserted.iter().find(|e| e.path == path).unwrap().id;
+        let photo_id = id_of("/MyDrive/.Trashes/501/photo.jpg");
+        let env_id = id_of("/MyDrive/.Trashes/501/.env");
+        let empty_dir_id = id_of("/MyDrive/.HiddenEmpty");
+        let mut registry = DriverRegistry::new();
+        registry.register(Arc::new(ExtentDriver));
+        let ctx = RecoveryContext::with_source(&registry, session, source, None).unwrap();
+
+        // 1. Default (`unhide_dot_folders: false`): preserves exact `.Trashes` directory name.
+        let out_exact = tempfile::tempdir().unwrap();
+        let opts_exact = ExportOptions {
+            preserve_paths: true,
+            allow_same_device: true,
+            set_times: false,
+            ..ExportOptions::default()
+        };
+        let rep_exact = export_entries(
+            &ctx,
+            &[photo_id, env_id, empty_dir_id],
+            out_exact.path(),
+            &opts_exact,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(rep_exact.files_recovered, 2);
+        assert!(out_exact
+            .path()
+            .join("MyDrive/.Trashes/501/photo.jpg")
+            .is_file());
+        assert!(out_exact.path().join("MyDrive/.Trashes/501/.env").is_file());
+        assert!(out_exact.path().join("MyDrive/.HiddenEmpty").is_dir());
+
+        // 2. With `unhide_dot_folders: true`: renames leading-dot directory components only
+        //    (`.Trashes` -> `_Trashes`, `.HiddenEmpty` -> `_HiddenEmpty`), keeps dot-filenames
+        //    (`.env`), records original paths, and resumes cleanly on a second pass.
+        let out_vis = tempfile::tempdir().unwrap();
+        let opts_vis = ExportOptions {
+            preserve_paths: true,
+            unhide_dot_folders: true,
+            write_manifest: true,
+            allow_same_device: true,
+            set_times: false,
+            ..ExportOptions::default()
+        };
+        let rep_vis = export_entries(
+            &ctx,
+            &[photo_id, env_id, empty_dir_id],
+            out_vis.path(),
+            &opts_vis,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(rep_vis.files_recovered, 2);
+        assert!(!out_vis.path().join("MyDrive/.Trashes").exists());
+        assert!(!out_vis.path().join("MyDrive/.HiddenEmpty").exists());
+        assert!(out_vis.path().join("MyDrive/_HiddenEmpty").is_dir());
+        assert_eq!(
+            std::fs::read(out_vis.path().join("MyDrive/_Trashes/501/photo.jpg")).unwrap(),
+            b"PHOTO-BYTES-1234567890"
+        );
+        assert_eq!(
+            std::fs::read(out_vis.path().join("MyDrive/_Trashes/501/.env")).unwrap(),
+            b"DOTENV=1"
+        );
+        let photo_rec = rep_vis
+            .files
+            .iter()
+            .find(|f| f.entry_id == photo_id)
+            .unwrap();
+        assert_eq!(photo_rec.path, "MyDrive/_Trashes/501/photo.jpg");
+        assert_eq!(photo_rec.original_path, "/MyDrive/.Trashes/501/photo.jpg");
+
+        let opts_resume = ExportOptions {
+            resume: true,
+            ..opts_vis
+        };
+        let rep_resume = export_entries(
+            &ctx,
+            &[photo_id, env_id, empty_dir_id],
+            out_vis.path(),
+            &opts_resume,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(rep_resume.files_recovered, 0);
+        assert_eq!(rep_resume.resumed, 2);
     }
 }

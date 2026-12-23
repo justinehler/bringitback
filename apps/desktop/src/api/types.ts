@@ -398,6 +398,8 @@ export interface RecoveryPlan {
   destination: string;
   conflict: ConflictStrategy;
   preserveHierarchy: boolean;
+  /** Replace a leading `.` on restored folder names (e.g. `.Trashes` -> `_Trashes`) so they stay visible in Finder/file managers. */
+  unhideDotFolders?: boolean;
   preserveTimestamps: boolean;
   includePartial: boolean;
   writeManifest?: boolean;

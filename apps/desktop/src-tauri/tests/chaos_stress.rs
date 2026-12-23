@@ -1809,6 +1809,7 @@ fn suite5_concurrent_recovery_dedup_checkpoints_and_multisession() {
                 destination: dest.to_string_lossy().into_owned(),
                 conflict: ConflictStrategy::KeepBoth,
                 preserve_hierarchy: false,
+                unhide_dot_folders: false,
                 preserve_timestamps: true,
                 include_partial: true,
                 write_manifest: true,
