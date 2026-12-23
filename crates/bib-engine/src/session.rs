@@ -3262,12 +3262,17 @@ impl ScanSession {
         )?)
     }
 
-    /// Files that are candidates for cross-tier deduplication.
+    /// Files that are candidates for cross-tier deduplication. Only sizes that appear more
+    /// than once can ever form a duplicate group, so unique-sized files are pruned in SQL
+    /// (avoiding deserializing `extents` JSON for the majority of entries on large scans).
     pub(crate) fn dedup_candidates(&self) -> Result<Vec<DedupCandidate>> {
         let mut st = self.conn.prepare_cached(
             "SELECT id, source, size, path, carved_offset, extents, health FROM entries \
              WHERE kind = 'file' AND size > 0 \
-               AND NOT (carved_offset IS NOT NULL AND overlap_bytes > 0)",
+               AND size IN (\
+                   SELECT size FROM entries WHERE kind = 'file' AND size > 0 \
+                   GROUP BY size HAVING COUNT(*) > 1\
+               )",
         )?;
         let rows = st.query_map([], |r| {
             let source = parse_source(r.get_ref(1)?.as_str()?);
