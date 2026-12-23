@@ -177,6 +177,20 @@ impl Backend {
         }
     }
 
+    /// Like [`Self::checkpoint_recent_with`], using live counters to avoid running a
+    /// full-table `COUNT(*)` on the SQLite writer thread during an active scan.
+    pub(super) fn checkpoint_recent_with_counts(
+        &self,
+        session: &EngineSession,
+        entries_found: u64,
+        carved_found: u64,
+    ) {
+        if let Some(r) = &self.inner.recent {
+            let _ =
+                r.upsert_from_session_with_counts(session, Some((entries_found, carved_found)));
+        }
+    }
+
     /// Refreshes the recent-sessions record of the session file at `path`.
     pub(super) fn checkpoint_recent(&self, path: &Path) {
         if self.inner.recent.is_some() {

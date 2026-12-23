@@ -84,6 +84,16 @@ impl RecentSession {
     /// The registry record of `session`, or `None` for an in-memory session or one that
     /// holds no scan yet.
     pub fn from_session(session: &ScanSession) -> Result<Option<Self>> {
+        Self::from_session_with_counts(session, None)
+    }
+
+    /// Like [`Self::from_session`], but uses caller-supplied `(entries_found, carved_found)`
+    /// counters when provided so periodic live-scan checkpoints avoid running a full-table
+    /// `COUNT(*)` on the SQLite writer thread.
+    pub fn from_session_with_counts(
+        session: &ScanSession,
+        counts: Option<(u64, u64)>,
+    ) -> Result<Option<Self>> {
         let Some(path) = session.path() else {
             return Ok(None);
         };
@@ -91,7 +101,10 @@ impl RecentSession {
             return Ok(None);
         };
         let volume = session.volume()?;
-        let (entries_found, carved_found) = session.found_counts()?;
+        let (entries_found, carved_found) = match counts {
+            Some(c) => c,
+            None => session.found_counts()?,
+        };
         let target_len = meta.target.len_bytes;
         let (bytes_scanned, bytes_total) = if meta.mode.carves() {
             let total = if meta.carve_total > 0 {
@@ -407,7 +420,17 @@ impl RecentSessions {
     /// counts as active in this process, so it is not reported as interrupted. Returns
     /// the record, or `None` for an in-memory session or one without a scan.
     pub fn upsert_from_session(&self, session: &ScanSession) -> Result<Option<RecentSession>> {
-        let Some(rec) = RecentSession::from_session(session)? else {
+        self.upsert_from_session_with_counts(session, None)
+    }
+
+    /// Like [`Self::upsert_from_session`], using caller-maintained `(entries_found, carved_found)`
+    /// counters when available to avoid a full-table count query during active scans.
+    pub fn upsert_from_session_with_counts(
+        &self,
+        session: &ScanSession,
+        counts: Option<(u64, u64)>,
+    ) -> Result<Option<RecentSession>> {
+        let Some(rec) = RecentSession::from_session_with_counts(session, counts)? else {
             return Ok(None);
         };
         {

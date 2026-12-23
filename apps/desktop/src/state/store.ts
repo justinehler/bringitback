@@ -189,11 +189,16 @@ interface State {
   children: Map<string | null, string[]>;
   /** Monotonic per-parent version bumped whenever a folder's direct child list changes. */
   childrenVersion: Map<string | null, number>;
+  /** Folder-only child ids per parent (so incoming files never trigger Sidebar re-sorts). */
+  folderChildren: Map<string | null, string[]>;
+  /** Monotonic per-parent version bumped ONLY when a subfolder is added/moved. */
+  folderChildrenVersion: Map<string | null, number>;
   entryMeta: Map<string, EntryMeta>;
   viewCounts: ViewCounts;
   extCounts: Map<string, number>;
   folderTotals: Map<string, number>;
   folderBytes: Map<string, number>;
+  folderDeletedTotals: Map<string, number>;
   rev: number;
   /** Bumped only when existing entries are mutated/reparented or indexes reset (not pure appends). */
   entryMutationRev: number;
@@ -546,11 +551,15 @@ interface IndexBundle {
   children: Map<string | null, string[]>;
   childIndex: Map<string, number>;
   childrenVersion: Map<string | null, number>;
+  folderChildren: Map<string | null, string[]>;
+  folderChildIndex: Map<string, number>;
+  folderChildrenVersion: Map<string | null, number>;
   entryMeta: Map<string, EntryMeta>;
   viewCounts: ViewCounts;
   extCounts: Map<string, number>;
   folderTotals: Map<string, number>;
   folderBytes: Map<string, number>;
+  folderDeletedTotals: Map<string, number>;
 }
 
 function createEmptyIndexBundle(): IndexBundle {
@@ -559,11 +568,15 @@ function createEmptyIndexBundle(): IndexBundle {
     children: new Map(),
     childIndex: new Map(),
     childrenVersion: new Map(),
+    folderChildren: new Map(),
+    folderChildIndex: new Map(),
+    folderChildrenVersion: new Map(),
     entryMeta: new Map(),
     viewCounts: emptyCounts(),
     extCounts: new Map(),
     folderTotals: new Map(),
     folderBytes: new Map(),
+    folderDeletedTotals: new Map(),
   };
 }
 
@@ -572,24 +585,44 @@ function bumpChildVersion(childrenVersion: Map<string | null, number>, parentId:
 }
 
 /** O(1) child removal using swap-remove with per-entry position tracking. */
-function removeChildO1(bundle: IndexBundle, parentId: string | null, entryId: string) {
+function removeChildO1(bundle: IndexBundle, parentId: string | null, entryId: string, isFolder: boolean) {
   const sibs = bundle.children.get(parentId);
-  if (!sibs) return;
-  let idx = bundle.childIndex.get(entryId);
-  if (idx === undefined || sibs[idx] !== entryId) {
-    idx = sibs.indexOf(entryId);
+  if (sibs) {
+    let idx = bundle.childIndex.get(entryId);
+    if (idx === undefined || sibs[idx] !== entryId) {
+      idx = sibs.indexOf(entryId);
+    }
+    if (idx >= 0) {
+      const lastId = sibs.pop()!;
+      if (idx < sibs.length) {
+        sibs[idx] = lastId;
+        bundle.childIndex.set(lastId, idx);
+      }
+      bundle.childIndex.delete(entryId);
+      bumpChildVersion(bundle.childrenVersion, parentId);
+    }
   }
-  if (idx < 0) return;
-  const lastId = sibs.pop()!;
-  if (idx < sibs.length) {
-    sibs[idx] = lastId;
-    bundle.childIndex.set(lastId, idx);
+  if (isFolder) {
+    const fsibs = bundle.folderChildren.get(parentId);
+    if (fsibs) {
+      let idx = bundle.folderChildIndex.get(entryId);
+      if (idx === undefined || fsibs[idx] !== entryId) {
+        idx = fsibs.indexOf(entryId);
+      }
+      if (idx >= 0) {
+        const lastId = fsibs.pop()!;
+        if (idx < fsibs.length) {
+          fsibs[idx] = lastId;
+          bundle.folderChildIndex.set(lastId, idx);
+        }
+        bundle.folderChildIndex.delete(entryId);
+        bumpChildVersion(bundle.folderChildrenVersion, parentId);
+      }
+    }
   }
-  bundle.childIndex.delete(entryId);
-  bumpChildVersion(bundle.childrenVersion, parentId);
 }
 
-function appendChildO1(bundle: IndexBundle, parentId: string | null, entryId: string) {
+function appendChildO1(bundle: IndexBundle, parentId: string | null, entryId: string, isFolder: boolean) {
   let sibs = bundle.children.get(parentId);
   if (!sibs) {
     sibs = [];
@@ -598,12 +631,23 @@ function appendChildO1(bundle: IndexBundle, parentId: string | null, entryId: st
   bundle.childIndex.set(entryId, sibs.length);
   sibs.push(entryId);
   bumpChildVersion(bundle.childrenVersion, parentId);
+  if (isFolder) {
+    let fsibs = bundle.folderChildren.get(parentId);
+    if (!fsibs) {
+      fsibs = [];
+      bundle.folderChildren.set(parentId, fsibs);
+    }
+    bundle.folderChildIndex.set(entryId, fsibs.length);
+    fsibs.push(entryId);
+    bumpChildVersion(bundle.folderChildrenVersion, parentId);
+  }
 }
 
-function rebuildFolderTotalsOn(bundle: Pick<IndexBundle, "entries" | "folderTotals" | "folderBytes">) {
-  const { entries, folderTotals, folderBytes } = bundle;
+function rebuildFolderTotalsOn(bundle: Pick<IndexBundle, "entries" | "folderTotals" | "folderBytes" | "folderDeletedTotals">) {
+  const { entries, folderTotals, folderBytes, folderDeletedTotals } = bundle;
   folderTotals.clear();
   folderBytes.clear();
+  folderDeletedTotals.clear();
   for (const e of entries.values()) {
     if (e.kind !== "file") continue;
     let p = e.parentId;
@@ -611,6 +655,7 @@ function rebuildFolderTotalsOn(bundle: Pick<IndexBundle, "entries" | "folderTota
     while (p && depth < 128) {
       folderTotals.set(p, (folderTotals.get(p) ?? 0) + 1);
       folderBytes.set(p, (folderBytes.get(p) ?? 0) + e.size);
+      if (e.deleted) folderDeletedTotals.set(p, (folderDeletedTotals.get(p) ?? 0) + 1);
       p = entries.get(p)?.parentId ?? null;
       depth++;
     }
@@ -618,27 +663,28 @@ function rebuildFolderTotalsOn(bundle: Pick<IndexBundle, "entries" | "folderTota
 }
 
 function indexBatchInto(bundle: IndexBundle, list: FsEntry[]): { needsFolderRebuild: boolean; mutatedExisting: boolean } {
-  const { entries, children, entryMeta, viewCounts, extCounts, folderTotals, folderBytes } = bundle;
+  const { entries, children, entryMeta, viewCounts, extCounts, folderTotals, folderBytes, folderDeletedTotals } = bundle;
   let needsFolderRebuild = false;
   let mutatedExisting = false;
 
   for (const e of list) {
     const prev = entries.get(e.id);
     const ext = e.kind === "file" ? extOf(e.name) : "";
+    const isFolder = e.kind === "folder";
     if (prev) {
       const prevMeta = entryMeta.get(e.id);
       applyCountsDelta(viewCounts, extCounts, prev, prevMeta?.ext ?? "", -1);
-      if (prev.parentId !== e.parentId) {
-        removeChildO1(bundle, prev.parentId, e.id);
-        appendChildO1(bundle, e.parentId, e.id);
+      if (prev.parentId !== e.parentId || prev.kind !== e.kind) {
+        removeChildO1(bundle, prev.parentId, e.id, prev.kind === "folder");
+        appendChildO1(bundle, e.parentId, e.id, isFolder);
         needsFolderRebuild = true;
         mutatedExisting = true;
       }
-      if (prev.size !== e.size || prev.health !== e.health) {
+      if (prev.size !== e.size || prev.health !== e.health || prev.deleted !== e.deleted) {
         mutatedExisting = true;
       }
     } else {
-      appendChildO1(bundle, e.parentId, e.id);
+      appendChildO1(bundle, e.parentId, e.id, isFolder);
     }
     entries.set(e.id, e);
     entryMeta.set(e.id, {
@@ -655,6 +701,7 @@ function indexBatchInto(bundle: IndexBundle, list: FsEntry[]): { needsFolderRebu
         while (p && depth < 128) {
           folderTotals.set(p, (folderTotals.get(p) ?? 0) + 1);
           folderBytes.set(p, (folderBytes.get(p) ?? 0) + e.size);
+          if (e.deleted) folderDeletedTotals.set(p, (folderDeletedTotals.get(p) ?? 0) + 1);
           const parent = entries.get(p);
           if (!parent) {
             needsFolderRebuild = true;
@@ -667,12 +714,14 @@ function indexBatchInto(bundle: IndexBundle, list: FsEntry[]): { needsFolderRebu
         // A folder arrived after some of its children: recompute ancestor totals lazily.
         needsFolderRebuild = true;
       }
-    } else if (e.kind === "file" && prev.size !== e.size) {
-      const delta = e.size - prev.size;
+    } else if (e.kind === "file" && (prev.size !== e.size || prev.deleted !== e.deleted)) {
+      const byteDelta = e.size - prev.size;
+      const delDelta = (e.deleted ? 1 : 0) - (prev.deleted ? 1 : 0);
       let p = e.parentId;
       let depth = 0;
       while (p && depth < 128) {
-        folderBytes.set(p, Math.max(0, (folderBytes.get(p) ?? 0) + delta));
+        if (byteDelta !== 0) folderBytes.set(p, Math.max(0, (folderBytes.get(p) ?? 0) + byteDelta));
+        if (delDelta !== 0) folderDeletedTotals.set(p, Math.max(0, (folderDeletedTotals.get(p) ?? 0) + delDelta));
         p = entries.get(p)?.parentId ?? null;
         depth++;
       }
@@ -700,6 +749,7 @@ let folderRebuildTimer: ReturnType<typeof setTimeout> | null = null;
 let folderTotalsDirty = false;
 let lastRevAt = 0;
 let liveChildIndex = new Map<string, number>();
+let liveFolderChildIndex = new Map<string, number>();
 let dupJobId: string | null = null;
 let dupUnsub: Unsubscribe | null = null;
 let dupEpoch = 0;
@@ -736,11 +786,15 @@ export const useApp = create<State & Actions>((set, get) => {
       children: s.children,
       childIndex: liveChildIndex,
       childrenVersion: s.childrenVersion,
+      folderChildren: s.folderChildren,
+      folderChildIndex: liveFolderChildIndex,
+      folderChildrenVersion: s.folderChildrenVersion,
       entryMeta: s.entryMeta,
       viewCounts: s.viewCounts,
       extCounts: s.extCounts,
       folderTotals: s.folderTotals,
       folderBytes: s.folderBytes,
+      folderDeletedTotals: s.folderDeletedTotals,
     };
   };
 
@@ -778,10 +832,14 @@ export const useApp = create<State & Actions>((set, get) => {
     s.children.clear();
     liveChildIndex.clear();
     s.childrenVersion.clear();
+    s.folderChildren.clear();
+    liveFolderChildIndex.clear();
+    s.folderChildrenVersion.clear();
     s.entryMeta.clear();
     s.extCounts.clear();
     s.folderTotals.clear();
     s.folderBytes.clear();
+    s.folderDeletedTotals.clear();
     Object.assign(s.viewCounts, emptyCounts());
     lastRevAt = 0;
     clearTimers();
@@ -816,16 +874,20 @@ export const useApp = create<State & Actions>((set, get) => {
   const commitStagedBundle = (staged: IndexBundle) => {
     clearTimers();
     liveChildIndex = staged.childIndex;
+    liveFolderChildIndex = staged.folderChildIndex;
     lastRevAt = performance.now();
     set((s) => ({
       entries: staged.entries,
       children: staged.children,
       childrenVersion: staged.childrenVersion,
+      folderChildren: staged.folderChildren,
+      folderChildrenVersion: staged.folderChildrenVersion,
       entryMeta: staged.entryMeta,
       viewCounts: staged.viewCounts,
       extCounts: staged.extCounts,
       folderTotals: staged.folderTotals,
       folderBytes: staged.folderBytes,
+      folderDeletedTotals: staged.folderDeletedTotals,
       refreshingListing: false,
       rev: s.rev + 1,
       entryMutationRev: s.entryMutationRev + 1,
@@ -852,7 +914,7 @@ export const useApp = create<State & Actions>((set, get) => {
     }
   };
 
-  const pullEntries = async (sessionId: string, token: number, stagedReset = false) => {
+  const pullEntries = async (sessionId: string, token: number, stagedReset = false, flushImmediate = false) => {
     if (pulling) {
       pullAgain = true;
       return;
@@ -879,10 +941,17 @@ export const useApp = create<State & Actions>((set, get) => {
             stagedDirty = false;
           }
         } else if (page.entries.length > 0) {
-          index(page.entries, false, !page.hasMore);
-        } else if (!page.hasMore) {
-          if (folderTotalsDirty) rebuildFolderTotals();
-          bumpRev(true);
+          // Never force an immediate refresh on routine incremental pulls: respect the
+          // 450ms/900ms rev throttle and 1200ms folder-totals rebuild throttle unless
+          // the scan just settled (`flushImmediate`).
+          index(page.entries, false, flushImmediate && !page.hasMore);
+        } else if (flushImmediate && !page.hasMore) {
+          if (folderTotalsDirty) {
+            rebuildFolderTotals();
+            bumpRev(true, true);
+          } else {
+            bumpRev(true);
+          }
         }
         if (page.hasMore) {
           // Time-sliced yield: keep UI scrolling/clicks responsive at ~60fps without
@@ -1080,7 +1149,7 @@ export const useApp = create<State & Actions>((set, get) => {
         const settled = ev.session.state !== "running" && cur.state === "running";
         if (expected !== lastExpectedPulled || settled) {
           lastExpectedPulled = expected;
-          void pullEntries(ev.session.id, pullToken);
+          void pullEntries(ev.session.id, pullToken, false, settled);
         }
       }
       return;
@@ -1215,11 +1284,14 @@ export const useApp = create<State & Actions>((set, get) => {
     entries: new Map(),
     children: new Map(),
     childrenVersion: new Map(),
+    folderChildren: new Map(),
+    folderChildrenVersion: new Map(),
     entryMeta: new Map(),
     viewCounts: emptyCounts(),
     extCounts: new Map(),
     folderTotals: new Map(),
     folderBytes: new Map(),
+    folderDeletedTotals: new Map(),
     rev: 0,
     entryMutationRev: 0,
     refreshingListing: false,

@@ -297,6 +297,7 @@ CREATE TABLE IF NOT EXISTS entries (
 );
 CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(parent_id, kind, name);
 CREATE INDEX IF NOT EXISTS idx_entries_unresolved ON entries(parent_fs_id) WHERE parent_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_synthetic_dir ON entries(path) WHERE fs_id IS NULL AND carved_offset IS NULL AND kind = 'directory';
 CREATE TABLE IF NOT EXISTS history_points (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,

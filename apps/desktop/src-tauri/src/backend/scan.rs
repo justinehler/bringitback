@@ -766,14 +766,15 @@ impl Backend {
     /// crash leaves a resumable entry with current counts.
     pub(super) fn maybe_checkpoint_recent(&self, h: &ScanHandle, reader: &EngineSession) {
         const EVERY: Duration = Duration::from_secs(5);
-        {
+        let (entries_found, carved_found) = {
             let mut live = lock(&h.live);
             if live.last_recent.is_some_and(|t| t.elapsed() < EVERY) {
                 return;
             }
             live.last_recent = Some(Instant::now());
-        }
-        self.checkpoint_recent_with(reader);
+            (live.counts.found, live.counts.carved)
+        };
+        self.checkpoint_recent_with_counts(reader, entries_found, carved_found);
     }
 
     pub(super) fn on_engine_event(&self, h: &ScanHandle, reader: &EngineSession, ev: EngineEvent) {

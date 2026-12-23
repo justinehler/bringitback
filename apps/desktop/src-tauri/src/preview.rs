@@ -144,9 +144,10 @@ pub fn route(path: &str, query: Option<&str>) -> Option<PreviewRoute> {
 }
 
 /// `true` when a preview request should run on the bounded low-priority thumbnail lane
-/// (`execute_low_bounded`) so grid tile bursts never preempt full `/file/...` previews.
+/// (`execute_low_bounded`) so grid tile bursts (including `HEAD` retry probes) never
+/// preempt full `/file/...` previews.
 pub fn is_low_priority_request(method: &str, path: &str, query: Option<&str>) -> bool {
-    method.eq_ignore_ascii_case("GET")
+    (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
         && matches!(
             route(path, query),
             Some(PreviewRoute::Thumb { .. } | PreviewRoute::ThumbMedia { .. })
@@ -513,6 +514,15 @@ fn serve_unguarded(
         }
         // Grid tiles get a small JPEG/PNG decoded and scaled here (or a photo's EXIF
         // thumbnail), never the full-size original for the webview to decode.
+        // Skip expensive disk reads + raster decoding on `HEAD` probes (used by the UI
+        // to detect 503 vs 404 on thumbnail retries).
+        if head_only && is_thumb_image {
+            return match info.preview {
+                PreviewKind::Image => image(info.mime, Vec::new(), true),
+                PreviewKind::Video => image("image/svg+xml", Vec::new(), true),
+                _ => text(404, "No thumbnail for this file"),
+            };
+        }
         if let (Some(size), PreviewKind::Image) = (thumb_size, info.preview) {
             if let Ok(Some((mime, bytes))) = backend.read_thumbnail_priority(session, entry, size) {
                 return image(mime, bytes, head_only);
@@ -695,6 +705,7 @@ type PoolJob = Box<dyn FnOnce() + Send + 'static>;
 
 struct LowTask {
     job: PoolJob,
+    on_shed: PoolJob,
 }
 
 struct PoolState {
@@ -762,7 +773,9 @@ impl WorkerPool {
                                 break Some((job, false));
                             }
                             if st.active_low < st.max_low {
-                                if let Some(low) = st.low.pop_front() {
+                                // LIFO: serve the most recently requested (currently visible)
+                                // grid tiles first instead of stale off-screen tiles.
+                                if let Some(low) = st.low.pop_back() {
                                     st.active_low += 1;
                                     break Some((low.job, true));
                                 }
@@ -807,11 +820,9 @@ impl WorkerPool {
     }
 
     /// Queues a low-priority `job` (grid thumbnail) with a queue cap
-    /// ([`MAX_QUEUED_THUMBS`]). When a scroll burst overflows the queue, the NEW request
-    /// is shed at once (its `on_shed` answers it, typically with a 503 the grid retries
-    /// when the tile is still on screen): tiles already queued, which are the ones the
-    /// grid asked for first and is still showing, keep their place, and a running
-    /// request is never interrupted.
+    /// ([`MAX_QUEUED_THUMBS`]). Serves newest (visible) tiles LIFO; when a scroll burst
+    /// overflows the queue, the OLDEST queued (scrolled-past) task is shed with its
+    /// `on_shed` (typically a 503) so currently visible tiles run promptly.
     pub fn execute_low_bounded(
         &self,
         job: impl FnOnce() + Send + 'static,
@@ -821,18 +832,26 @@ impl WorkerPool {
             job();
             return;
         }
-        let shed = {
+        let evicted: Option<PoolJob> = {
             let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            if st.closed || st.low.len() >= MAX_QUEUED_THUMBS {
-                true
+            if st.closed {
+                Some(Box::new(on_shed))
             } else {
-                st.low.push_back(LowTask { job: Box::new(job) });
+                let oldest = if st.low.len() >= MAX_QUEUED_THUMBS {
+                    st.low.pop_front().map(|t| t.on_shed)
+                } else {
+                    None
+                };
+                st.low.push_back(LowTask {
+                    job: Box::new(job),
+                    on_shed: Box::new(on_shed),
+                });
                 self.shared.cv.notify_one();
-                false
+                oldest
             }
         };
-        if shed {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_shed));
+        if let Some(shed_fn) = evicted {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(shed_fn));
         }
     }
 
@@ -1046,8 +1065,10 @@ mod tests {
         ));
         assert!(is_low_priority_request("GET", "/thumb-media/s/e", None));
         assert!(is_low_priority_request("get", "/thumb-media%2Fs%2Fe", None));
+        assert!(is_low_priority_request("HEAD", "/thumb/s/e", Some("size=300")));
+        assert!(is_low_priority_request("HEAD", "/thumb-media/s/e", None));
         assert!(!is_low_priority_request("GET", "/file/s/e", None));
-        assert!(!is_low_priority_request("HEAD", "/thumb-media/s/e", None));
+        assert!(!is_low_priority_request("HEAD", "/file/s/e", None));
         assert!(!is_low_priority_request(
             "OPTIONS",
             "/thumb-media/s/e",

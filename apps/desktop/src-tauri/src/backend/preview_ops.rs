@@ -783,10 +783,10 @@ impl Backend {
             return Ok(Some(hit));
         }
         let thumb_key = (session_id.to_string(), format!("{entry_id}#thumb"));
-        if thumb
-            && let Some(hit) = lock(&self.caches().video_remux).get(&thumb_key)
-        {
-            return Ok(Some(hit));
+        if thumb {
+            if let Some(hit) = lock(&self.caches().video_remux).get(&thumb_key) {
+                return Ok(Some(hit));
+            }
         }
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
         let creds = h.creds();

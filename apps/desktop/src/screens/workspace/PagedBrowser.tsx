@@ -394,7 +394,16 @@ export function PagedListView({ pl }: { pl: PagedListing }) {
   }, [measure]);
 
   useEffect(() => {
-    void pl.pager.ensure(range.start, range.end);
+    // Initial page loads immediately; rapid scrollbar drags debounce briefly so intermediate
+    // offsets don't flood SQLite with uncancelled COUNT/OFFSET queries.
+    if (pl.pager.version === 0) {
+      void pl.pager.ensure(range.start, range.end);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void pl.pager.ensure(range.start, range.end);
+    }, 50);
+    return () => clearTimeout(timer);
   }, [pl.pager, range.start, range.end]);
 
   const showPath = pl.mode === "view";
@@ -473,7 +482,7 @@ export function PagedListView({ pl }: { pl: PagedListing }) {
 
 export function PagedGridView({ pl }: { pl: PagedListing }) {
   const { t } = useTranslation();
-  const session = useApp((s) => s.session)!;
+  const sessionId = useApp((s) => s.session?.id ?? "");
   const recoveredIds = useApp((s) => s.recoveredIds);
   const folderBytes = useApp((s) => s.folderBytes);
   const effectiveDup = useEffectiveDuplicateIndex();
@@ -542,7 +551,16 @@ export function PagedGridView({ pl }: { pl: PagedListing }) {
   }, [measure]);
 
   useEffect(() => {
-    void pl.pager.ensure(range.startRow * layout.cols, range.endRow * layout.cols);
+    const start = range.startRow * layout.cols;
+    const end = range.endRow * layout.cols;
+    if (pl.pager.version === 0) {
+      void pl.pager.ensure(start, end);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void pl.pager.ensure(start, end);
+    }, 50);
+    return () => clearTimeout(timer);
   }, [pl.pager, range.startRow, range.endRow, layout.cols]);
 
   const visibleRows: number[] = [];
@@ -574,7 +592,7 @@ export function PagedGridView({ pl }: { pl: PagedListing }) {
                 key={e.id}
                 e={e}
                 idx={idx}
-                sessionId={session.id}
+                sessionId={sessionId}
                 focused={focusedId === e.id}
                 total={isFolder ? (totals.get(e.id) ?? 0) : 1}
                 sel={isFolder ? (selected.get(e.id) ?? 0) : selection.has(e.id) ? 1 : 0}

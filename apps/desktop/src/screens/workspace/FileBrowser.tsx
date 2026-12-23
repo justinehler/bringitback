@@ -121,10 +121,12 @@ interface BrowserChromeProps {
 }
 
 function useShowCheckpointBar() {
-  const view = useApp((s) => s.view);
-  const session = useApp((s) => s.session)!;
-  const isOpticalFs = session.fs === "udf" || session.fs === "iso9660";
-  return session.checkpoints.length > 0 && (view?.kind === "checkpoints" || session.activeCheckpoint !== null || isOpticalFs);
+  const viewKind = useApp((s) => s.view?.kind ?? null);
+  const fs = useApp((s) => s.session?.fs ?? null);
+  const checkpointCount = useApp((s) => s.session?.checkpoints.length ?? 0);
+  const activeCheckpoint = useApp((s) => s.session?.activeCheckpoint ?? null);
+  const isOpticalFs = fs === "udf" || fs === "iso9660";
+  return checkpointCount > 0 && (viewKind === "checkpoints" || activeCheckpoint !== null || isOpticalFs);
 }
 
 function MemoryFileBrowser({ timelineOpen, onToggleTimeline, onCloseTimeline }: BrowserChromeProps) {
@@ -1024,7 +1026,7 @@ function useRowInteractions(listing: ListingResult, indexById: ReadonlyMap<strin
 
 function NestedImageContextMenu({ menu, onClose }: { menu: { entry: FsEntry; x: number; y: number } | null; onClose: () => void }) {
   const { t } = useTranslation();
-  const session = useApp((s) => s.session);
+  const sessionId = useApp((s) => s.session?.id ?? null);
   const refreshDevices = useApp((s) => s.refreshDevices);
   const startScan = useApp((s) => s.startScan);
   const toast = useApp((s) => s.toast);
@@ -1043,13 +1045,13 @@ function NestedImageContextMenu({ menu, onClose }: { menu: { entry: FsEntry; x: 
     };
   }, [menu, onClose]);
 
-  if (!menu || !session) return null;
+  if (!menu || !sessionId) return null;
 
   const inspect = async () => {
     const entry = menu.entry;
     onClose();
     try {
-      const res = await bridge().inspectNestedImage(session.id, entry.id);
+      const res = await bridge().inspectNestedImage(sessionId, entry.id);
       const dev = "device" in res ? res.device : res;
       await refreshDevices();
       toast(t("detail.nestedImageOpenedToast", { name: dev.name }), "success", {
@@ -1353,7 +1355,7 @@ function ListView({ listing, indexById }: { listing: ListingResult; indexById: R
 function GridView({ listing, indexById }: { listing: ListingResult; indexById: ReadonlyMap<string, number> }) {
   const { t } = useTranslation();
   const { items } = listing;
-  const session = useApp((s) => s.session)!;
+  const sessionId = useApp((s) => s.session?.id ?? "");
   const view = useApp((s) => s.view);
   const folderId = useApp((s) => s.folderId);
   const filters = useApp((s) => s.filters);
@@ -1521,7 +1523,7 @@ function GridView({ listing, indexById }: { listing: ListingResult; indexById: R
                     key={e.id}
                     e={e}
                     idx={start + i}
-                    sessionId={session.id}
+                    sessionId={sessionId}
                     focused={focusedId === e.id}
                     total={total}
                     sel={isFolder ? (folderCheck ? folderCheck.selected : (selected.get(e.id) ?? 0)) : selection.has(e.id) ? 1 : 0}

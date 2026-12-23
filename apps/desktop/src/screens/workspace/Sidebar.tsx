@@ -335,8 +335,8 @@ const TreeNode = memo(function TreeNode({
 }) {
   const { t, i18n } = useTranslation();
   const entry = useApp((s) => s.entries.get(id));
-  const children = useApp((s) => s.children);
-  const kidsVersion = useApp((s) => s.childrenVersion.get(id) ?? 0);
+  const folderChildren = useApp((s) => s.folderChildren);
+  const kidsVersion = useApp((s) => s.folderChildrenVersion.get(id) ?? 0);
   const entries = useApp((s) => s.entries);
   const entryMeta = useApp((s) => s.entryMeta);
   const active = useApp((s) => s.folderId === id);
@@ -358,7 +358,7 @@ const TreeNode = memo(function TreeNode({
     void lang;
     if (!entry || depth >= MAX_TREE_DEPTH) return EMPTY_FOLDERS;
     const rawSubs: FsEntry[] = [];
-    for (const c of children.get(id) ?? []) {
+    for (const c of folderChildren.get(id) ?? []) {
       const e = entries.get(c);
       if (e && e.kind === "folder") rawSubs.push(e);
     }
@@ -370,7 +370,7 @@ const TreeNode = memo(function TreeNode({
           const kb = entryMeta.get(b.id)?.nameKey ?? b.name.toLowerCase();
           return ka < kb ? -1 : ka > kb ? 1 : 0;
         });
-  }, [entry, depth, id, kidsVersion, children, entries, entryMeta, lang]);
+  }, [entry, depth, id, kidsVersion, folderChildren, entries, entryMeta, lang]);
 
   if (!entry || depth >= MAX_TREE_DEPTH) return null;
   const total = totals.get(id) ?? 0;
@@ -402,7 +402,7 @@ const TreeNode = memo(function TreeNode({
           checked={total > 0 && sel === total}
           indeterminate={sel > 0 && sel < total}
           disabled={total === 0}
-          onChange={(v) => (paged ? void selectFolders([id], v, null) : toggleSelect(descendantFiles(children, entries, id), v))}
+          onChange={(v) => (paged ? void selectFolders([id], v, null) : toggleSelect(descendantFiles(useApp.getState().children, entries, id), v))}
         />
         <EntryIcon entry={entry} size={14} open={active} />
         <span className={cx("min-w-0 flex-1 truncate", entry.deleted && "text-muted italic")} dir="auto" title={entry.deleted ? t("sidebar.deletedSuffix", { name: entry.name }) : entry.name}>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, CheckCircle2, Disc3, Download, ExternalLink, FileX2, MousePointerClick, RefreshCw, ShieldAlert, Wrench, X } from "lucide-react";
 import { bridge, type DeviceInfo, type FsEntry, type MapfileFileHealth, type NestedImageInfo, type PreviewPayload, type VerifyVerdict } from "@/api/bridge";
@@ -39,7 +39,7 @@ function initialDetailWidth() {
 
 export function DetailPane() {
   const { t } = useTranslation();
-  const session = useApp((s) => s.session);
+  const sessionId = useApp((s) => s.session?.id ?? null);
   const focusedId = useApp((s) => s.focusedId);
   // Paged mode keeps files out of `entries`: the focused row is kept as shown.
   const entry = useApp((s) => (s.focusedId ? (s.entries.get(s.focusedId) ?? (s.focusedEntry?.id === s.focusedId ? s.focusedEntry : undefined)) : undefined));
@@ -99,9 +99,9 @@ export function DetailPane() {
   };
 
   const openPopout = () => {
-    if (!session || !entry || entry.kind === "folder") return;
+    if (!sessionId || !entry || entry.kind === "folder") return;
     void bridge()
-      .openPreviewWindow(session.id, entry.id, entry.name)
+      .openPreviewWindow(sessionId, entry.id, entry.name)
       .catch((err: unknown) => toast(err instanceof Error ? err.message : String(err), "error"));
   };
 
@@ -191,7 +191,7 @@ function FolderSummary({ entry }: { entry: FsEntry }) {
   const { t } = useTranslation();
   const children = useApp((s) => s.children);
   const entries = useApp((s) => s.entries);
-  const rev = useApp((s) => s.rev);
+  const folderDeletedTotals = useApp((s) => s.folderDeletedTotals);
   const toggleSelect = useApp((s) => s.toggleSelect);
   const openFolder = useApp((s) => s.openFolder);
   const paged = useApp((s) => s.paged);
@@ -200,20 +200,6 @@ function FolderSummary({ entry }: { entry: FsEntry }) {
   const selectFolders = useApp((s) => s.selectFolders);
   const { totals, bytes: folderBytes, selected } = useFolderSelection();
   const [pagedDeleted, setPagedDeleted] = useState<{ id: string; count: number } | null>(null);
-  const { files, bytes, deleted } = useMemo(() => {
-    void rev;
-    if (paged) return { files: [] as string[], bytes: 0, deleted: 0 };
-    const list = descendantFiles(children, entries, entry.id);
-    let b = 0;
-    let d = 0;
-    for (const id of list) {
-      const f = entries.get(id);
-      if (!f) continue;
-      b += f.size;
-      if (f.deleted) d++;
-    }
-    return { files: list, bytes: b, deleted: d };
-  }, [children, entries, entry.id, rev, paged]);
   // Paged mode: the files below the folder aren't held, so the database counts the deleted ones.
   useEffect(() => {
     if (!paged || !sessionId) return;
@@ -230,8 +216,12 @@ function FolderSummary({ entry }: { entry: FsEntry }) {
       live = false;
     };
   }, [paged, sessionId, entry.id, pagedSeq]);
-  const shownBytes = paged ? (folderBytes.get(entry.id) ?? 0) : bytes;
-  const shownDeleted = paged ? (pagedDeleted?.id === entry.id ? pagedDeleted.count : 0) : deleted;
+  const shownBytes = folderBytes.get(entry.id) ?? 0;
+  const shownDeleted = paged
+    ? pagedDeleted?.id === entry.id
+      ? pagedDeleted.count
+      : 0
+    : (folderDeletedTotals.get(entry.id) ?? 0);
   const total = totals.get(entry.id) ?? 0;
   const sel = selected.get(entry.id) ?? 0;
   return (
@@ -247,7 +237,15 @@ function FolderSummary({ entry }: { entry: FsEntry }) {
       />
       <div className="flex gap-2">
         <Button onClick={() => openFolder(entry.id)}>{t("detail.openFolder")}</Button>
-        <Button variant={sel === total ? "secondary" : "primary"} disabled={total === 0} onClick={() => (paged ? void selectFolders([entry.id], sel !== total, null) : toggleSelect(files, sel !== total))}>
+        <Button
+          variant={sel === total ? "secondary" : "primary"}
+          disabled={total === 0}
+          onClick={() =>
+            paged
+              ? void selectFolders([entry.id], sel !== total, null)
+              : toggleSelect(descendantFiles(children, entries, entry.id), sel !== total)
+          }
+        >
           {sel === total && total > 0 ? t("detail.deselectAll") : t("detail.selectAllCount", { count: formatCount(total) })}
         </Button>
       </div>
@@ -312,20 +310,26 @@ function FilePreview({ entry }: { entry: FsEntry }) {
     setMapHealth(null);
     setRetryPickerOpen(false);
     setNestedDevice(null);
-    bridge()
-      .getPreview(session.id, entry.id)
-      .then((p) => live && setPayload(p))
-      .catch((err: unknown) => live && setError(err instanceof Error ? err.message : String(err)));
-    void bridge()
-      .getEntryMapfileHealth(session.id, entry.id)
-      .then((h) => {
-        if (live) setMapHealth(h);
-      })
-      .catch(() => {
-        /* Mapfile overlay is strictly optional when no .mapfile exists. */
-      });
+    // Debounce briefly so arrow-key / rapid clicking doesn't queue dozens of reads on
+    // the single interactive preview connection.
+    const timer = setTimeout(() => {
+      if (!live) return;
+      bridge()
+        .getPreview(session.id, entry.id)
+        .then((p) => live && setPayload(p))
+        .catch((err: unknown) => live && setError(err instanceof Error ? err.message : String(err)));
+      void bridge()
+        .getEntryMapfileHealth(session.id, entry.id)
+        .then((h) => {
+          if (live) setMapHealth(h);
+        })
+        .catch(() => {
+          /* Mapfile overlay is strictly optional when no .mapfile exists. */
+        });
+    }, 90);
     return () => {
       live = false;
+      clearTimeout(timer);
     };
   }, [session.id, entry.id]);
 
