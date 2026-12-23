@@ -457,6 +457,7 @@ fn typescript_viewport_requests_deserialize_with_their_defaults() {
     assert!(r.date_basis == ViewportDateBasis::Modified && r.date_from.is_none());
     assert!(r.date_to.is_none() && r.only_ids.is_none());
     assert!(!r.hide_system && !r.only_verified && !r.only_deleted && !r.fold_duplicates);
+    assert!(!r.skip_count && r.after_id.is_none());
     // Every declared field, spelled as TypeScript spells it.
     let full = serde_json::json!({
         "scope": {"kind": "folder", "parentId": "e7"},
@@ -481,6 +482,8 @@ fn typescript_viewport_requests_deserialize_with_their_defaults() {
         "descending": true,
         "offset": 20,
         "limit": 5,
+        "skipCount": true,
+        "afterId": "e42",
     });
     let sent: BTreeSet<String> = full.as_object().unwrap().keys().cloned().collect();
     assert_eq!(
@@ -496,6 +499,7 @@ fn typescript_viewport_requests_deserialize_with_their_defaults() {
         (r.offset, r.limit, r.search.as_deref()),
         (20, 5, Some("IMG"))
     );
+    assert!(r.skip_count && r.after_id.as_deref() == Some("e42"));
     assert_eq!(r.sources, [SourceTier::DeletedRecord, SourceTier::Carved]);
     assert_eq!((r.min_size, r.max_size), (Some(10), Some(2_000_000)));
     assert_eq!(r.date_basis, ViewportDateBasis::Deleted);
