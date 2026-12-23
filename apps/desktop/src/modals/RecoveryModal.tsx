@@ -56,7 +56,9 @@ function RecoveryModalInner() {
   const toast = useApp((s) => s.toast);
 
   const [dest, setDest] = useState<DestinationCheck | null>(null);
+  const [pendingPath, setPendingPath] = useState<string | null>(null);
   const [lastDest, setLastDest] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
   const [checking, setChecking] = useState(false);
   const [conflict, setConflict] = useState<ConflictStrategy>("keepBoth");
   const [hierarchy, setHierarchy] = useState(true);
@@ -188,6 +190,10 @@ function RecoveryModalInner() {
   const choose = async (d: DestinationInfo | null) => {
     if (!d || !session) return;
     const seq = ++pickSeq.current;
+    // Clear the previous destination immediately so the user sees the new folder at once
+    // and can never start recovery into the stale folder while validation is in flight.
+    setDest(null);
+    setPendingPath(d.path);
     setChecking(true);
     try {
       const c = await bridge().checkDestination(d.path, session.id);
@@ -198,17 +204,28 @@ function RecoveryModalInner() {
         setLastDest(c.path);
       }
     } catch (err) {
-      if (mountedRef.current) toast(err instanceof Error ? err.message : String(err), "error");
+      if (mountedRef.current && seq === pickSeq.current) toast(err instanceof Error ? err.message : String(err), "error");
     } finally {
-      if (mountedRef.current && seq === pickSeq.current) setChecking(false);
+      if (mountedRef.current && seq === pickSeq.current) {
+        setPendingPath(null);
+        setChecking(false);
+      }
     }
   };
 
   const pick = async () => {
+    if (picking || starting) return;
+    setPicking(true);
+    let chosen: DestinationInfo | null = null;
     try {
-      await choose(await bridge().pickDestination());
+      chosen = await bridge().pickDestination();
     } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error");
+      if (mountedRef.current) toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      if (mountedRef.current) setPicking(false);
+    }
+    if (chosen && mountedRef.current) {
+      await choose(chosen);
     }
   };
 
@@ -263,7 +280,7 @@ function RecoveryModalInner() {
 
   const effectiveFree = dest?.freeBytes != null ? Math.max(0, dest.freeBytes - pendingDestBytes) : null;
   const noSpace = effectiveFree != null && effectiveFree < stats.bytes;
-  const blocked = !dest || dest.sameDevice || !dest.writable || noSpace || stats.recoverable === 0;
+  const blocked = picking || checking || !dest || dest.sameDevice || !dest.writable || noSpace || stats.recoverable === 0;
 
   const start = async () => {
     if (!session || !dest || blocked) return;
@@ -325,7 +342,8 @@ function RecoveryModalInner() {
       ? t("recovery.recoveringFiles")
       : recoverSummary;
 
-  const showPath = dest !== null;
+  const shownPath = pendingPath ?? dest?.path ?? null;
+  const showPath = shownPath !== null;
 
   return (
     <Modal
@@ -392,16 +410,16 @@ function RecoveryModalInner() {
           <section className="flex flex-col gap-2">
             <h3 className="text-[12.5px] font-semibold">{t("recovery.saveRecoveredTo")}</h3>
             <div className="flex min-w-0 items-center gap-2">
-              <Button icon={<FolderOpen size={14} />} onClick={() => void pick()}>
+              <Button icon={<FolderOpen size={14} />} disabled={picking || starting} onClick={() => void pick()}>
                 {showPath ? t("recovery.changeFolder") : t("recovery.chooseFolder")}
               </Button>
               {checking && <Spinner size={13} />}
-              {showPath && (
+              {shownPath && (
                 <>
-                  <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={dest.path} dir="ltr">
-                    {dest.path}
+                  <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={shownPath} dir="ltr">
+                    {shownPath}
                   </span>
-                  {dest.path === lastDest && <Tag tone="accent">{t("recovery.lastUsed")}</Tag>}
+                  {!checking && dest && dest.path === lastDest && <Tag tone="accent">{t("recovery.lastUsed")}</Tag>}
                 </>
               )}
             </div>

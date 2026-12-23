@@ -140,11 +140,19 @@ impl Backend {
     ) -> BridgeResult<DestinationCheck> {
         let dest = absolute(path)?;
         let h = self.handle(session_id)?;
-        self.open_source(&h.source_path).map_err(|e| {
-            BridgeError::NotFound(format!(
-                "The scanned drive isn't available ({e}), so the destination can't be checked."
-            ))
-        })?;
+        // Reuse the session's already-opened Source handle when the source is still
+        // reachable so changing the recovery folder never re-opens or re-probes the
+        // physical drive (or contends with an active scan).
+        let source_ready =
+            lock(&h.main.shared_source).is_some() && self.source_available(&h.source_path);
+        if !source_ready {
+            let src = self.open_source(&h.source_path).map_err(|e| {
+                BridgeError::NotFound(format!(
+                    "The scanned drive isn't available ({e}), so the destination can't be checked."
+                ))
+            })?;
+            h.main.seed_source(src);
+        }
         let same_device = match self.guard_destination(&h.source_path, &dest) {
             Ok(()) => false,
             Err(BridgeError::SameDevice(_)) => true,

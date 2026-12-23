@@ -79,15 +79,19 @@ export function ImagerModal() {
   const [mapfile, setMapfile] = useState("");
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [dest, setDest] = useState<DestinationCheck | null>(null);
+  const [pendingPath, setPendingPath] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [openingImage, setOpeningImage] = useState(false);
   const wasOpen = useRef(false);
+  const pickSeq = useRef(0);
 
   const device = devices.find((d) => d.id === deviceId);
   const isOptical = device?.media === "optical";
   const ext = isOptical ? "iso" : format === "dmg" ? "dmg" : "img";
   // The backend counts only what is still to be written (a resumed image already holds its rescued bytes).
   const noSpace = dest?.enoughSpace === false;
-  const blocked = !device || !dest || dest.sameDevice || !dest.writable || noSpace;
+  const blocked = picking || checking || !device || !dest || dest.sameDevice || !dest.writable || noSpace;
   const failingDrive = !!device?.smart && (device.smart.status === "failing" || device.smart.status === "warning" || device.smart.recommendImageFirst);
   const defaultRetries = isOptical ? "2" : "1";
   const defaultSkipSize: SkipSize = isOptical ? "1" : "64";
@@ -163,7 +167,11 @@ export function ImagerModal() {
       setMinReadRate("0");
       setPauseOnLatencyCliff(true);
       setReverse(false);
+      pickSeq.current++;
       setDest(null);
+      setPendingPath(null);
+      setPicking(false);
+      setChecking(false);
       job.reset();
       setOpeningImage(false);
       setMapfile("");
@@ -191,12 +199,31 @@ export function ImagerModal() {
   }, [destPath, checkedDeviceId, mapfile]);
 
   const chooseDest = async () => {
-    if (!device) return;
+    if (!device || picking || busy) return;
+    setPicking(true);
+    let d: Awaited<ReturnType<ReturnType<typeof bridge>["pickImageDestination"]>> = null;
     try {
-      const d = await bridge().pickImageDestination(`${device.name}.${ext}`);
-      if (d) setDest(await bridge().checkImageDestination(d.path, device.id, mapfile.trim() || null));
+      d = await bridge().pickImageDestination(`${device.name}.${ext}`);
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setPicking(false);
+    }
+    if (!d) return;
+    const seq = ++pickSeq.current;
+    setDest(null);
+    setPendingPath(d.path);
+    setChecking(true);
+    try {
+      const checked = await bridge().checkImageDestination(d.path, device.id, mapfile.trim() || null);
+      if (seq === pickSeq.current) setDest(checked);
+    } catch (err) {
+      if (seq === pickSeq.current) toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      if (seq === pickSeq.current) {
+        setPendingPath(null);
+        setChecking(false);
+      }
     }
   };
 
@@ -275,8 +302,11 @@ export function ImagerModal() {
                     aria-checked={sel}
                     onClick={() => {
                       const optical = d.media === "optical";
+                      pickSeq.current++;
                       setDeviceId(d.id);
                       setDest(null);
+                      setPendingPath(null);
+                      setChecking(false);
                       setRetries(optical ? "2" : "1");
                       setSkipSize(optical ? "1" : "64");
                       if (optical) setFormat("raw");
@@ -313,8 +343,11 @@ export function ImagerModal() {
                 label={t("imager.imageFormat")}
                 value={format}
                 onChange={(f) => {
+                  pickSeq.current++;
                   setFormat(f);
                   setDest(null);
+                  setPendingPath(null);
+                  setChecking(false);
                 }}
                 options={[
                   { value: "raw", label: t("imager.rawImage") },
@@ -328,13 +361,14 @@ export function ImagerModal() {
 
           <section className="flex flex-col gap-2">
             <h3 className="text-[12.5px] font-semibold">{t("imager.saveImageTo")}</h3>
-            <div className="flex items-center gap-2">
-              <Button icon={<FolderOpen size={14} />} disabled={!device} onClick={() => void chooseDest()}>
+            <div className="flex min-w-0 items-center gap-2">
+              <Button icon={<FolderOpen size={14} />} disabled={!device || picking || busy} onClick={() => void chooseDest()}>
                 {t("imager.chooseLocation")}
               </Button>
-              {dest && (
-                <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={dest.path} dir="ltr">
-                  {dest.path}
+              {checking && <Spinner size={13} />}
+              {(pendingPath ?? dest?.path) && (
+                <span className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={pendingPath ?? dest?.path} dir="ltr">
+                  {pendingPath ?? dest?.path}
                 </span>
               )}
             </div>
