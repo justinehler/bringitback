@@ -19,18 +19,17 @@ const EMPTY_SELECTION_SUMMARY = { count: 0, bytes: 0, partial: 0, overwritten: 0
 
 export function roots(entries: Entries, children: Children) {
   let root: FsEntry | null = null;
-  let lost: FsEntry | null = null;
+  const lostRoots: FsEntry[] = [];
   for (const id of children.get(null) ?? []) {
     const e = entries.get(id);
     if (!e || e.kind !== "folder") continue;
     if (e.source.tier === "orphan") {
-      if (!lost) lost = e;
+      lostRoots.push(e);
     } else if (!root) {
       root = e;
     }
-    if (root && lost) break;
   }
-  return { root, lost };
+  return { root, lost: lostRoots[0] ?? null, lostRoots };
 }
 
 export function descendantFiles(children: Children, entries: Entries, id: string): string[] {
@@ -617,7 +616,6 @@ export function computeListing(input: ComputeListingInput, opts?: { skipSort?: b
   const ctx = makeMatchCtx(filters, entries, entryMeta);
   const skipSort = opts?.skipSort === true;
 
-  const { lost } = roots(entries, children);
   const listFolder = (fid: string): ListingResult => {
     const kids = (children.get(fid) ?? []).map((id) => entries.get(id)!).filter(Boolean);
     const active = filtersActive(filters);
@@ -645,11 +643,11 @@ export function computeListing(input: ComputeListingInput, opts?: { skipSort?: b
 
   if (folderId) return listFolder(folderId);
   const v = view ?? { kind: "all" as const };
-  if (v.kind === "lost") return lost ? listFolder(lost.id) : { items: [], mode: "folder", fileCount: 0 };
   if (
     (v.kind === "deleted" && viewCounts.deleted === 0) ||
     (v.kind === "carved" && viewCounts.carved === 0) ||
-    (v.kind === "checkpoints" && viewCounts.checkpoints === 0)
+    (v.kind === "checkpoints" && viewCounts.checkpoints === 0) ||
+    (v.kind === "lost" && viewCounts.lost === 0)
   ) {
     return { items: [], mode: "view", fileCount: 0 };
   }

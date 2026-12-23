@@ -438,7 +438,6 @@ export function pagedRequestOf(
     sort: s.sort,
     foldDuplicates: s.foldDuplicates && s.duplicateGroups.length > 0,
     excludeIds,
-    lostId: lostFolderId(s.entries, s.children),
     nowMs,
   });
 }

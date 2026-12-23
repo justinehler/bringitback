@@ -23,7 +23,6 @@ import {
   matchingDescendantCounts,
   matchingDescendantFiles,
   pathOf,
-  roots,
   useAvailableExtensions,
   useDuplicateIndex,
   useEffectiveDuplicateIndex,
@@ -473,7 +472,6 @@ function Breadcrumb() {
   const view = useApp((s) => s.view);
   const sessionFs = useApp((s) => s.session?.fs ?? null);
   const entries = useApp((s) => s.entries);
-  const children = useApp((s) => s.children);
   const openFolder = useApp((s) => s.openFolder);
   const setView = useApp((s) => s.setView);
   useApp((s) => s.rev);
@@ -492,20 +490,41 @@ function Breadcrumb() {
             : t(VIEW_TITLE_KEY[view?.kind ?? "all"]!);
     return <h2 className="truncate text-[13.5px] font-semibold">{title}</h2>;
   }
-  const { lost } = roots(entries, children);
   const crumbs = pathOf(entries, folderId);
+  const topCrumb = crumbs[0];
+  const orphanRoot = topCrumb?.parentId === null && topCrumb.source.tier === "orphan";
+  const singleSyntheticOrphanRoot = orphanRoot && topCrumb.name === "$Orphans";
   return (
     <nav aria-label={t("browser.folderPathAria")} className="flex min-w-0 items-center gap-0.5 text-[13px]">
+      {orphanRoot && !singleSyntheticOrphanRoot && (
+        <span className="flex min-w-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setView({ kind: "lost" })}
+            className="truncate rounded px-1 py-0.5 text-muted hover:bg-hover hover:text-fg"
+          >
+            {t("sidebar.lostFolders")}
+          </button>
+          <ChevronRight size={13} className="shrink-0 text-subtle rtl:rotate-180" />
+        </span>
+      )}
       {crumbs.map((c, i) => {
         const last = i === crumbs.length - 1;
-        const name = c.parentId === null ? (c.id === lost?.id ? t("sidebar.lostFolders") : t("sidebar.root")) : c.name;
+        const name =
+          c.parentId === null
+            ? c.source.tier === "orphan"
+              ? c.name === "$Orphans"
+                ? t("sidebar.lostFolders")
+                : c.name
+              : t("sidebar.root")
+            : c.name;
         return (
           <span key={c.id} className="flex min-w-0 items-center gap-0.5">
             {i > 0 && <ChevronRight size={13} className="shrink-0 text-subtle rtl:rotate-180" />}
             <button
               type="button"
               disabled={last}
-              onClick={() => (c.id === lost?.id ? setView({ kind: "lost" }) : openFolder(c.id))}
+              onClick={() => openFolder(c.id)}
               className={cx("truncate rounded px-1 py-0.5", last ? "font-semibold text-fg" : "text-muted hover:bg-hover hover:text-fg")}
             >
               {name}

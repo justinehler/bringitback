@@ -255,7 +255,6 @@ const baseInput = {
   filters: DEFAULT_FILTERS,
   sort: { key: "name" as SortKey, dir: 1 as 1 | -1 },
   foldDuplicates: false,
-  lostId: "8",
   nowMs: Date.UTC(2026, 0, 1),
 };
 
@@ -281,8 +280,9 @@ describe("viewportRequestFor", () => {
     assert.deepEqual(req, { scope: { kind: "all" }, sort: "name", descending: false });
   });
 
-  it("is null for the Lost view of a scan without lost folders, and empty for disjoint categories", () => {
-    assert.equal(viewportRequestFor({ ...baseInput, view: { kind: "lost" }, lostId: null }), null);
+  it("queries orphan sources directly for the Lost view, and returns empty for disjoint categories", () => {
+    const lost = viewportRequestFor({ ...baseInput, view: { kind: "lost" } })!;
+    assert.deepEqual(lost, { scope: { kind: "all" }, sources: ["orphan"], sort: "name", descending: false });
     const req = viewportRequestFor({ ...baseInput, view: { kind: "category", category: "photo" }, filters: { ...DEFAULT_FILTERS, typeFilter: "video" } })!;
     assert.deepEqual(req.onlyIds, []);
   });

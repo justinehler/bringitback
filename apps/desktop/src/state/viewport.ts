@@ -82,8 +82,6 @@ export interface ListingQueryInput {
   foldDuplicates: boolean;
   /** Extra entry ids to leave out of the listing (e.g. folded perceptual duplicates). */
   excludeIds?: readonly string[];
-  /** The top-level orphan folder ("Lost folders"), when the scan has one. */
-  lostId: string | null;
   nowMs?: number;
 }
 
@@ -101,8 +99,7 @@ function filterCategories(t: Filters["typeFilter"]): FileCategory[] | null {
 
 /**
  * The database query of the listing the in-memory browser would compute for the same view,
- * folder, filters and sort (`computeListing`). Null when the listing is empty by definition
- * (the "Lost folders" view of a scan without one).
+ * folder, filters and sort (`computeListing`).
  */
 export function viewportRequestFor(input: ListingQueryInput): ViewportRequest | null {
   const { view, folderId, filters: f, sort } = input;
@@ -111,13 +108,11 @@ export function viewportRequestFor(input: ListingQueryInput): ViewportRequest | 
   let cats: FileCategory[] | null = null;
   if (folderId) {
     req.scope = { kind: "folder", parentId: folderId };
-  } else if (v.kind === "lost") {
-    if (!input.lostId) return null;
-    req.scope = { kind: "folder", parentId: input.lostId };
   } else {
     if (v.kind === "deleted") req.scope = { kind: "deleted" };
     else if (v.kind === "carved") req.scope = { kind: "carved" };
     else if (v.kind === "checkpoints") req.sources = ["checkpoint", "snapshot"];
+    else if (v.kind === "lost") req.sources = ["orphan"];
     cats = viewCategories(v);
   }
   const typeCats = filterCategories(f.typeFilter);

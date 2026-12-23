@@ -276,7 +276,7 @@ function FolderTree() {
   const folderId = useApp((s) => s.folderId);
   const rev = useApp((s) => s.rev);
   const folderChildren = useApp((s) => s.folderChildren);
-  const { root } = roots(entries, folderChildren);
+  const { root, lostRoots } = roots(entries, folderChildren);
   const { totals, selected } = useFolderSelection();
 
   // Keep the Set reference stable across rev bumps when the active ancestor chain didn't change,
@@ -308,13 +308,117 @@ function FolderTree() {
     return next;
   }, [folderId, entries, rev]);
 
-  if (!root) return <div className="px-2 py-1.5 text-[12px] text-subtle">{t("sidebar.scanningFolders")}</div>;
+  if (!root && lostRoots.length === 0) {
+    return <div className="px-2 py-1.5 text-[12px] text-subtle">{t("sidebar.scanningFolders")}</div>;
+  }
+  const singleSyntheticOrphanRoot = lostRoots.length === 1 && lostRoots[0]!.name === "$Orphans";
   return (
     <div role="tree" aria-label={t("sidebar.folders")} className="flex flex-col gap-px">
-      <TreeNode id={root.id} depth={0} totals={totals} selected={selected} activeAncestors={activeAncestors} label={t("sidebar.root")} defaultOpen />
+      {root && <TreeNode id={root.id} depth={0} totals={totals} selected={selected} activeAncestors={activeAncestors} label={t("sidebar.root")} defaultOpen />}
+      {singleSyntheticOrphanRoot ? (
+        <TreeNode id={lostRoots[0]!.id} depth={0} totals={totals} selected={selected} activeAncestors={activeAncestors} label={t("sidebar.lostFolders")} />
+      ) : (
+        lostRoots.length > 0 && (
+          <LostFoldersGroup lostRoots={lostRoots} totals={totals} selected={selected} activeAncestors={activeAncestors} />
+        )
+      )}
     </div>
   );
 }
+
+const LostFoldersGroup = memo(function LostFoldersGroup({
+  lostRoots,
+  totals,
+  selected,
+  activeAncestors,
+}: {
+  lostRoots: FsEntry[];
+  totals: Map<string, number>;
+  selected: Map<string, number>;
+  activeAncestors: Set<string>;
+}) {
+  const { t, i18n } = useTranslation();
+  const folderId = useApp((s) => s.folderId);
+  const view = useApp((s) => s.view);
+  const setView = useApp((s) => s.setView);
+  const entryMeta = useApp((s) => s.entryMeta);
+  const [open, setOpen] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(SUBFOLDER_PAGE_SIZE);
+
+  const containsActive = useMemo(
+    () => lostRoots.some((f) => f.id === folderId || activeAncestors.has(f.id)),
+    [lostRoots, folderId, activeAncestors],
+  );
+  useEffect(() => {
+    if (containsActive) setOpen(true);
+  }, [containsActive]);
+
+  const lang = i18n.language;
+  const sorted = useMemo(() => {
+    void lang;
+    if (lostRoots.length <= 1) return lostRoots;
+    const copy = [...lostRoots];
+    return copy.length <= 2000
+      ? copy.sort((a, b) => NAME_COLLATOR.compare(a.name, b.name))
+      : copy.sort((a, b) => {
+          const ka = entryMeta.get(a.id)?.nameKey ?? a.name.toLowerCase();
+          const kb = entryMeta.get(b.id)?.nameKey ?? b.name.toLowerCase();
+          return ka < kb ? -1 : ka > kb ? 1 : 0;
+        });
+  }, [lostRoots, entryMeta, lang]);
+
+  const totalFiles = useMemo(() => {
+    let sum = 0;
+    for (const f of lostRoots) sum += totals.get(f.id) ?? 0;
+    return sum;
+  }, [lostRoots, totals]);
+
+  const active = !folderId && view?.kind === "lost";
+  const shown = open ? sorted.slice(0, visibleLimit) : [];
+  const hiddenCount = open ? Math.max(0, sorted.length - shown.length) : 0;
+
+  return (
+    <div role="treeitem" aria-expanded={open} aria-selected={active}>
+      <div
+        onClick={() => setView({ kind: "lost" })}
+        className={cx(
+          "group flex h-7 cursor-default items-center gap-1.5 rounded-[7px] pe-2 ps-1 text-[13px] transition-colors",
+          active ? "bg-accent-soft text-fg" : "text-muted hover:bg-hover hover:text-fg",
+        )}
+      >
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={open ? t("sidebar.collapseFolder") : t("sidebar.expandFolder")}
+          onClick={(e) => {
+            e.stopPropagation();
+            setOpen(!open);
+          }}
+          className="flex size-4 shrink-0 items-center justify-center rounded text-subtle hover:text-fg"
+        >
+          <ChevronRight size={12} className={cx("transition-transform", open ? "rotate-90" : "rtl:rotate-180")} />
+        </button>
+        <FolderSearch size={14} className="shrink-0 text-subtle" />
+        <span className="min-w-0 flex-1 truncate italic">{t("sidebar.lostFolders")}</span>
+        <span className="tnum font-mono text-[10.5px] text-subtle">{totalFiles > 0 ? formatCount(totalFiles) : formatCount(lostRoots.length)}</span>
+      </div>
+      {open &&
+        shown.map((f) => (
+          <TreeNode key={f.id} id={f.id} depth={1} totals={totals} selected={selected} activeAncestors={activeAncestors} />
+        ))}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          onClick={() => setVisibleLimit((l) => l + SUBFOLDER_PAGE_SIZE)}
+          className="flex h-6 w-full items-center rounded-[6px] text-start text-[11.5px] text-subtle hover:bg-hover hover:text-fg"
+          style={{ paddingInlineStart: 40 }}
+        >
+          {t("common.showMoreRemaining", { shown: formatCount(Math.min(hiddenCount, SUBFOLDER_PAGE_SIZE)), remaining: formatCount(hiddenCount) })}
+        </button>
+      )}
+    </div>
+  );
+});
 
 const TreeNode = memo(function TreeNode({
   id,
