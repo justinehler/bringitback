@@ -3830,17 +3830,6 @@ impl ScanSession {
                 ));
                 v.search_indexed = true;
             } else {
-                // Path search with a trailing filename fragment of >=3 chars can prune
-                // candidates with the trigram FTS index before checking the full path LIKE.
-                if text.contains('/') && !text.ends_with('/') && fts_ok {
-                    if let Some(tail_phrase) = text.rsplit('/').next().and_then(fts_phrase) {
-                        let tp = v.bind(tail_phrase);
-                        filters.push(format!(
-                            "{A}id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH {tp})"
-                        ));
-                        v.search_indexed = true;
-                    }
-                }
                 let col = if text.contains('/') { "path" } else { "name" };
                 let p = v.bind(escape_like(text));
                 filters.push(format!("{A}{col} LIKE {p} ESCAPE '\\'"));
