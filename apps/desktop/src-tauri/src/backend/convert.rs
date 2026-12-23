@@ -991,11 +991,18 @@ pub fn preview_kind(kind: EntryKind, ext: Option<&str>) -> PreviewKind {
             PreviewKind::Image
         }
         "pdf" => PreviewKind::Pdf,
-        "mp4" | "m4v" | "mov" | "webm" => PreviewKind::Video,
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" => PreviewKind::Video,
         "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "oga" | "opus" => PreviewKind::Audio,
         e if EntryCategory::from_extension(e) == EntryCategory::Text => PreviewKind::Text,
         _ => PreviewKind::None,
     }
+}
+
+/// Video containers remuxed on the fly into a bounded fast-start MP4 for in-app
+/// playback and thumbnails (macOS `WKWebView` / AVFoundation does not support Matroska
+/// natively, even though it hardware-decodes H.264/HEVC/VP9/AV1/AAC/Opus inside MP4).
+pub fn needs_video_remux(ext: Option<&str>) -> bool {
+    matches!(ext.unwrap_or_default(), "mkv")
 }
 
 /// Raster formats the preview server decodes to PNG (or extracts an embedded JPEG

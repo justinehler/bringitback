@@ -344,6 +344,14 @@ trait PreviewStore {
     ) -> BridgeResult<Option<Served>> {
         Ok(None)
     }
+    fn read_remuxed_video_priority(
+        &self,
+        _session: &str,
+        _entry: &str,
+        _thumb: bool,
+    ) -> BridgeResult<Option<std::sync::Arc<[u8]>>> {
+        Ok(None)
+    }
     /// A downscaled grid thumbnail of an image; `None` to stream the original.
     fn read_thumbnail_priority(
         &self,
@@ -397,6 +405,15 @@ impl PreviewStore for Backend {
         thumb: bool,
     ) -> BridgeResult<Option<Served>> {
         Backend::read_video_embedded_thumb_priority(self, session, entry, thumb)
+    }
+
+    fn read_remuxed_video_priority(
+        &self,
+        session: &str,
+        entry: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<std::sync::Arc<[u8]>>> {
+        Backend::read_remuxed_video_priority(self, session, entry, thumb)
     }
 
     fn read_thumbnail_priority(
@@ -546,6 +563,58 @@ fn serve_unguarded(
                 _ => return text(404, "No thumbnail for this file"),
             }
         }
+    }
+    if info.remux_video && !is_thumb_image {
+        let mp4 = match backend.read_remuxed_video_priority(session, entry, is_thumb_media) {
+            Ok(Some(b)) => b,
+            Ok(None) => return text(404, "No playable preview for this video"),
+            Err(e) => return text(500, &e.to_string()),
+        };
+        let size = mp4.len() as u64;
+        let range = parse_range(req.range, size);
+        let (max_chunk, max_whole) = if is_thumb_media {
+            (MAX_THUMB_MEDIA_CHUNK, MAX_THUMB_MEDIA_CHUNK)
+        } else {
+            (MAX_CHUNK, MAX_WHOLE)
+        };
+        let (status, start, end) = match range {
+            RangeSpec::Unsatisfiable => {
+                let mut r = text(416, "Range not satisfiable");
+                r.headers.push(("Content-Range", format!("bytes */{size}")));
+                r.headers.push(("Accept-Ranges", "bytes".into()));
+                return r;
+            }
+            RangeSpec::Bytes(a, b) => (206, a, b.min(a.saturating_add(max_chunk - 1))),
+            RangeSpec::Whole if size == 0 => (200, 0, 0),
+            RangeSpec::Whole if size <= max_whole => (200, 0, size - 1),
+            RangeSpec::Whole => (206, 0, max_chunk - 1),
+        };
+        let len = if size == 0 { 0 } else { end - start + 1 };
+        let body = if head_only || len == 0 {
+            Vec::new()
+        } else {
+            let s = usize::try_from(start).unwrap_or(mp4.len()).min(mp4.len());
+            let e = s
+                .saturating_add(usize::try_from(len).unwrap_or(0))
+                .min(mp4.len());
+            mp4.get(s..e).unwrap_or_default().to_vec()
+        };
+        let sent = if head_only { len } else { body.len() as u64 };
+        let mut headers = base_headers();
+        headers.push(("Content-Type", "video/mp4".into()));
+        headers.push(("Accept-Ranges", "bytes".into()));
+        headers.push(("Content-Length", sent.to_string()));
+        if status == 206 && sent > 0 {
+            headers.push((
+                "Content-Range",
+                format!("bytes {start}-{}/{size}", start + sent - 1),
+            ));
+        }
+        return PreviewResponse {
+            status,
+            headers,
+            body,
+        };
     }
     let size = info.size;
     let range = if is_thumb_image {
@@ -1002,6 +1071,7 @@ mod tests {
             preview,
             is_raw_image,
             transcode,
+            remux_video: false,
         };
         let big = MAX_THUMB + 1;
         assert!(thumb_too_large(&info(big, PreviewKind::Image, false, true)));
@@ -1212,6 +1282,7 @@ mod tests {
                     preview: PreviewKind::Video,
                     is_raw_image: false,
                     transcode: false,
+                    remux_video: false,
                 },
             ),
             (
@@ -1222,6 +1293,7 @@ mod tests {
                     preview: PreviewKind::Video,
                     is_raw_image: false,
                     transcode: false,
+                    remux_video: false,
                 },
             ),
             (
@@ -1232,6 +1304,7 @@ mod tests {
                     preview: PreviewKind::Image,
                     is_raw_image: false,
                     transcode: false,
+                    remux_video: false,
                 },
             ),
             (
@@ -1242,6 +1315,7 @@ mod tests {
                     preview: PreviewKind::Pdf,
                     is_raw_image: false,
                     transcode: false,
+                    remux_video: false,
                 },
             ),
         ]);
@@ -1401,6 +1475,7 @@ mod tests {
                     preview: PreviewKind::Image,
                     is_raw_image: false,
                     transcode: false,
+                    remux_video: false,
                 },
             ),
             (
@@ -1411,6 +1486,7 @@ mod tests {
                     preview: PreviewKind::Image,
                     is_raw_image: false,
                     transcode: false,
+                    remux_video: false,
                 },
             ),
         ]);

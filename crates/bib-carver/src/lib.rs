@@ -81,6 +81,7 @@ mod crc;
 pub mod custom_rules;
 mod dedup;
 mod engine;
+pub mod mkv_preview;
 pub mod mpeg_video;
 pub mod phash;
 pub mod raster_preview;

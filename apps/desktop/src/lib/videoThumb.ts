@@ -106,6 +106,88 @@ async function tryEmbeddedThumb(embeddedThumbUrl: string, signal: AbortSignal): 
   }
 }
 
+/**
+ * Seek positions (as fractions of duration) tried in order to find a representative
+ * non-black thumbnail frame: middle first (avoids opening fades and end credits), then
+ * 25%, 15%, and 75% if a frame is dark or blank.
+ */
+export const VIDEO_THUMB_SEEK_FRACTIONS = [0.5, 0.25, 0.15, 0.75] as const;
+
+export interface FrameAnalysis {
+  /** True when the canvas received opaque pixels (not an uncomposited blank surface). */
+  composited: boolean;
+  /** True when the frame is solid black / near-black fade with almost no visual detail. */
+  isBlack: boolean;
+  /** Higher score = more brightness/contrast detail (used to pick the best fallback). */
+  score: number;
+}
+
+/**
+ * Inspects RGBA pixels from a small thumbnail canvas (sampling the inner 80% to ignore
+ * widescreen letterbox bars) to detect uncomposited blank frames and solid-black fades.
+ */
+export function analyzeFramePixels(data: Uint8ClampedArray, width: number, height: number): FrameAnalysis {
+  if (width <= 0 || height <= 0 || data.length < width * height * 4) {
+    return { composited: false, isBlack: true, score: 0 };
+  }
+  const x0 = Math.floor(width * 0.1);
+  const x1 = Math.max(x0 + 1, Math.ceil(width * 0.9));
+  const y0 = Math.floor(height * 0.1);
+  const y1 = Math.max(y0 + 1, Math.ceil(height * 0.9));
+  const stepX = Math.max(1, Math.floor((x1 - x0) / 20));
+  const stepY = Math.max(1, Math.floor((y1 - y0) / 20));
+
+  let count = 0;
+  let sum = 0;
+  let sumSq = 0;
+  let maxLuma = 0;
+  let maxAlpha = 0;
+  let bright = 0;
+
+  for (let y = y0; y < y1; y += stepY) {
+    const row = y * width;
+    for (let x = x0; x < x1; x += stepX) {
+      const idx = (row + x) * 4;
+      const a = data[idx + 3] ?? 0;
+      if (a > maxAlpha) maxAlpha = a;
+      const r = data[idx] ?? 0;
+      const g = data[idx + 1] ?? 0;
+      const b = data[idx + 2] ?? 0;
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (luma > maxLuma) maxLuma = luma;
+      if (luma >= 24) bright++;
+      sum += luma;
+      sumSq += luma * luma;
+      count++;
+    }
+  }
+
+  if (count === 0 || maxAlpha === 0) {
+    return { composited: false, isBlack: true, score: 0 };
+  }
+  const mean = sum / count;
+  const variance = Math.max(0, sumSq / count - mean * mean);
+  const stdDev = Math.sqrt(variance);
+  const brightFraction = bright / count;
+  const isBlack = maxLuma < 20 || (brightFraction < 0.05 && stdDev < 10);
+  const score = stdDev * 2 + mean;
+  return { composited: true, isBlack, score };
+}
+
+/** Computes deduplicated seek target timestamps (in seconds) for a video of `duration`. */
+export function buildSeekCandidates(duration: number): number[] {
+  if (!Number.isFinite(duration) || duration <= 0.4) return [0];
+  const maxSeek = Math.max(0.1, duration - 0.1);
+  const out: number[] = [];
+  for (const frac of VIDEO_THUMB_SEEK_FRACTIONS) {
+    const t = Math.min(maxSeek, Math.max(0, duration * frac));
+    if (!out.some((prev) => Math.abs(prev - t) < 0.2)) {
+      out.push(t);
+    }
+  }
+  return out.length > 0 ? out : [0];
+}
+
 function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number, signal: AbortSignal): Promise<ExtractOutcome> {
   if (signal.aborted) {
     return Promise.resolve({ kind: "aborted" });
@@ -118,15 +200,48 @@ function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number
     const video = document.createElement("video");
     let settled = false;
     let seeking = false;
+    let waitingReady = false;
+    let kickAttempted = false;
+    let kickInFlight = false;
+    let candidates: number[] = [0];
+    let candidateIdx = 0;
+    let bestCanvas: HTMLCanvasElement | null = null;
+    let bestScore = -1;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let kickTimer: ReturnType<typeof setTimeout> | null = null;
+
+    // Attach 1x1 invisible in the DOM when available so macOS WKWebView (AVFoundation)
+    // allocates a composited video layer and hands real decoded frames to canvas.drawImage.
+    let attachedToBody = false;
+    if (typeof document.body?.appendChild === "function") {
+      try {
+        video.style.position = "fixed";
+        video.style.width = "1px";
+        video.style.height = "1px";
+        video.style.left = "-9999px";
+        video.style.top = "-9999px";
+        video.style.opacity = "0";
+        video.style.pointerEvents = "none";
+        video.setAttribute("aria-hidden", "true");
+        document.body.appendChild(video);
+        attachedToBody = true;
+      } catch {
+        /* stripped/mocked DOM */
+      }
+    }
 
     const cleanup = () => {
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
       }
+      if (kickTimer !== null) {
+        clearTimeout(kickTimer);
+        kickTimer = null;
+      }
       video.removeEventListener("loadedmetadata", onLoadedMetadata);
-      video.removeEventListener("loadeddata", onLoadedData);
+      video.removeEventListener("loadeddata", onFrameReady);
+      video.removeEventListener("canplay", onFrameReady);
       video.removeEventListener("seeked", onSeeked);
       video.removeEventListener("error", onError);
       signal.removeEventListener("abort", onAbort);
@@ -137,6 +252,14 @@ function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number
       } catch {
         /* stripped/mocked media element teardown */
       }
+      if (attachedToBody) {
+        try {
+          video.parentNode?.removeChild(video);
+        } catch {
+          /* ignore */
+        }
+        attachedToBody = false;
+      }
     };
 
     const finish = (outcome: ExtractOutcome) => {
@@ -146,7 +269,82 @@ function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number
       resolve(outcome);
     };
 
-    const captureFrame = () => {
+    const emitCanvas = (canvas: HTMLCanvasElement) => {
+      try {
+        canvas.toBlob(
+          (blob) => {
+            if (signal.aborted) finish({ kind: "aborted" });
+            else if (blob) finish({ kind: "ok", blob });
+            else finish({ kind: "permanent" });
+          },
+          "image/jpeg",
+          0.78,
+        );
+      } catch {
+        finish({ kind: "permanent" });
+      }
+    };
+
+    const seekToCandidate = (idx: number): boolean => {
+      if (idx >= candidates.length) return false;
+      candidateIdx = idx;
+      const targetTime = candidates[idx]!;
+      if (targetTime <= 0) return false;
+      seeking = true;
+      waitingReady = false;
+      try {
+        video.currentTime = targetTime;
+        return true;
+      } catch {
+        seeking = false;
+        return false;
+      }
+    };
+
+    /**
+     * On macOS WKWebView, a freshly seeked paused `<video>` can draw an all-zero frame
+     * until AVFoundation actually presents one frame via playback. Briefly kick muted
+     * playback, pause immediately on the first presented frame (or after a short cap),
+     * and re-sample.
+     */
+    const kickDecodeFrame = () => {
+      kickAttempted = true;
+      kickInFlight = true;
+      const doneKick = () => {
+        if (!kickInFlight || settled || signal.aborted) return;
+        kickInFlight = false;
+        if (kickTimer !== null) {
+          clearTimeout(kickTimer);
+          kickTimer = null;
+        }
+        try {
+          video.pause();
+        } catch {
+          /* ignore */
+        }
+        evaluateCurrentFrame();
+      };
+
+      const rvfc = (video as unknown as { requestVideoFrameCallback?: (cb: () => void) => number }).requestVideoFrameCallback;
+      if (typeof rvfc === "function") {
+        try {
+          rvfc.call(video, doneKick);
+        } catch {
+          /* fall back to timer */
+        }
+      }
+      kickTimer = setTimeout(doneKick, 180);
+      try {
+        const playRes = video.play?.();
+        if (playRes && typeof playRes.catch === "function") {
+          playRes.catch(() => doneKick());
+        }
+      } catch {
+        doneKick();
+      }
+    };
+
+    const evaluateCurrentFrame = () => {
       if (settled || signal.aborted) {
         finish({ kind: "aborted" });
         return;
@@ -170,47 +368,78 @@ function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number
           return;
         }
         ctx.drawImage(video, 0, 0, w, h);
-        canvas.toBlob(
-          (blob) => {
-            if (signal.aborted) finish({ kind: "aborted" });
-            else if (blob) finish({ kind: "ok", blob });
-            else finish({ kind: "permanent" });
-          },
-          "image/jpeg",
-          0.78,
-        );
+
+        let analysis: FrameAnalysis | null = null;
+        if (typeof ctx.getImageData === "function") {
+          try {
+            const img = ctx.getImageData(0, 0, w, h);
+            analysis = analyzeFramePixels(img.data, w, h);
+          } catch {
+            // SecurityError or unimplemented getImageData -> accept drawn frame as-is.
+            analysis = null;
+          }
+        }
+
+        // If the frame is completely blank/uncomposited on first try, kick muted playback
+        // once so WKWebView flushes a real CVPixelBuffer before we give up on this timestamp.
+        if (analysis && (!analysis.composited || (analysis.isBlack && analysis.score < 0.5)) && !kickAttempted && typeof video.play === "function") {
+          kickDecodeFrame();
+          return;
+        }
+
+        if (!analysis || !analysis.isBlack) {
+          emitCanvas(canvas);
+          return;
+        }
+
+        // Keep the highest-detail frame seen so legitimately dark videos still get a thumbnail.
+        if (analysis.score > bestScore) {
+          bestScore = analysis.score;
+          bestCanvas = canvas;
+        }
+
+        // Try the next fallback timestamp (25% -> 15% -> 75%) before settling on a dark frame.
+        if (seekToCandidate(candidateIdx + 1)) {
+          return;
+        }
+
+        emitCanvas(bestCanvas ?? canvas);
       } catch {
         // SecurityError (tainted canvas) or canvas allocation error.
         finish({ kind: "permanent" });
       }
     };
 
-    const onLoadedMetadata = () => {
-      if (settled || signal.aborted) return;
-      const dur = video.duration;
-      const targetTime = Number.isFinite(dur) && dur > 0.4 ? Math.min(1.0, dur * 0.1) : 0;
-      if (targetTime > 0) {
-        seeking = true;
-        try {
-          video.currentTime = targetTime;
-        } catch {
-          seeking = false;
-          if (video.readyState >= 2) captureFrame();
-        }
-      } else if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-        captureFrame();
+    const captureOrWaitReady = () => {
+      if (settled || signal.aborted || kickInFlight) return;
+      if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+        waitingReady = false;
+        evaluateCurrentFrame();
+      } else {
+        waitingReady = true;
       }
     };
 
-    const onLoadedData = () => {
-      if (settled || signal.aborted || seeking) return;
-      captureFrame();
+    const onLoadedMetadata = () => {
+      if (settled || signal.aborted) return;
+      candidates = buildSeekCandidates(video.duration);
+      candidateIdx = 0;
+      if (!seekToCandidate(0)) {
+        captureOrWaitReady();
+      }
+    };
+
+    const onFrameReady = () => {
+      if (settled || signal.aborted || seeking || kickInFlight) return;
+      if (waitingReady || candidates[candidateIdx] === 0) {
+        captureOrWaitReady();
+      }
     };
 
     const onSeeked = () => {
       if (settled || signal.aborted) return;
       seeking = false;
-      captureFrame();
+      captureOrWaitReady();
     };
 
     const onError = () => {
@@ -226,17 +455,23 @@ function extractVideoFrameBlob(mediaUrl: string, size: number, timeoutMs: number
     video.crossOrigin = "anonymous";
     video.muted = true;
     video.playsInline = true;
-    video.preload = "metadata";
+    video.preload = "auto";
 
     video.addEventListener("loadedmetadata", onLoadedMetadata);
-    video.addEventListener("loadeddata", onLoadedData);
+    video.addEventListener("loadeddata", onFrameReady);
+    video.addEventListener("canplay", onFrameReady);
     video.addEventListener("seeked", onSeeked);
     video.addEventListener("error", onError);
     signal.addEventListener("abort", onAbort, { once: true });
 
     timer = setTimeout(() => {
-      // Stalled reads/timeouts are transient and eligible for bounded backoff retry.
-      finish({ kind: "transient" });
+      // If we already captured a dark fallback frame and a later retry seek stalled,
+      // emit the best frame we got instead of throwing the whole thumbnail away!
+      if (bestCanvas) {
+        emitCanvas(bestCanvas);
+      } else {
+        finish({ kind: "transient" });
+      }
     }, timeoutMs);
 
     try {

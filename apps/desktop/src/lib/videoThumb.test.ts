@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { createVideoThumbManager } from "./videoThumb";
+import { analyzeFramePixels, buildSeekCandidates, createVideoThumbManager } from "./videoThumb";
 
 type Listener = () => void;
 
@@ -14,6 +14,7 @@ interface MockVideoElement {
   videoHeight: number;
   readyState: number;
   paused: boolean;
+  playCount: number;
   removedSrc: boolean;
   loadCount: number;
   currentTimeSet: number[];
@@ -25,6 +26,7 @@ interface MockVideoElement {
   addEventListener(type: string, fn: Listener): void;
   removeEventListener(type: string, fn: Listener): void;
   dispatch(type: string): void;
+  play(): Promise<void>;
   pause(): void;
   removeAttribute(name: string): void;
   load(): void;
@@ -36,6 +38,9 @@ interface MockDomEnv {
   revokedUrls: string[];
   throwOnDraw: boolean;
   nullBlob: boolean;
+  /** Optional per-draw pixel generator `(drawIndex, width, height) => Uint8ClampedArray`. */
+  framePixels: ((drawIndex: number, w: number, h: number) => Uint8ClampedArray) | null;
+  drawCount: number;
 }
 
 function installMockDom(): { env: MockDomEnv; restore: () => void } {
@@ -50,6 +55,8 @@ function installMockDom(): { env: MockDomEnv; restore: () => void } {
     revokedUrls: [],
     throwOnDraw: false,
     nullBlob: false,
+    framePixels: null,
+    drawCount: 0,
   };
 
   URL.createObjectURL = () => {
@@ -75,6 +82,7 @@ function installMockDom(): { env: MockDomEnv; restore: () => void } {
           videoHeight: 1080,
           readyState: 2,
           paused: false,
+          playCount: 0,
           removedSrc: false,
           loadCount: 0,
           currentTimeSet: [],
@@ -108,6 +116,11 @@ function installMockDom(): { env: MockDomEnv; restore: () => void } {
           dispatch(type: string) {
             for (const fn of [...(listeners.get(type) ?? [])]) fn();
           },
+          play() {
+            this.playCount++;
+            this.paused = false;
+            return Promise.resolve();
+          },
           pause() {
             this.paused = true;
           },
@@ -125,6 +138,7 @@ function installMockDom(): { env: MockDomEnv; restore: () => void } {
         return v;
       }
       if (tag === "canvas") {
+        let lastDrawIndex = 0;
         return {
           width: 0,
           height: 0,
@@ -132,6 +146,20 @@ function installMockDom(): { env: MockDomEnv; restore: () => void } {
             return {
               drawImage() {
                 if (env.throwOnDraw) throw new Error("SecurityError: tainted canvas");
+                lastDrawIndex = env.drawCount++;
+              },
+              getImageData(_x: number, _y: number, w: number, h: number) {
+                if (env.framePixels) {
+                  return { data: env.framePixels(lastDrawIndex, w, h) };
+                }
+                const data = new Uint8ClampedArray(w * h * 4);
+                for (let i = 0; i < data.length; i += 4) {
+                  data[i] = 120;
+                  data[i + 1] = 140;
+                  data[i + 2] = 160;
+                  data[i + 3] = 255;
+                }
+                return { data };
               },
             };
           },
@@ -323,18 +351,18 @@ describe("videoThumb", () => {
     assert.equal(mgr.isFailed("s1", "bad3"), true);
   });
 
-  it("seeks to min(1.0, duration * 0.1) for normal videos and captures at t=0 for short videos", async () => {
+  it("seeks to the middle frame (50%) for normal videos and captures at t=0 for short videos", async () => {
     const mgr = createVideoThumbManager({ maxConcurrency: 2 });
 
     const rLong = mgr.request("s1", "long", "url-long", 300);
     completeVideo(env.videos[0]!, 30);
     assert.equal(await rLong.promise, "blob:mock-1");
-    assert.deepEqual(env.videos[0]!.currentTimeSet, [1]);
+    assert.deepEqual(env.videos[0]!.currentTimeSet, [15]);
 
     const rMedium = mgr.request("s1", "med", "url-med", 300);
     completeVideo(env.videos[1]!, 4);
     assert.equal(await rMedium.promise, "blob:mock-2");
-    assert.deepEqual(env.videos[1]!.currentTimeSet, [0.4]);
+    assert.deepEqual(env.videos[1]!.currentTimeSet, [2]);
 
     const rShort = mgr.request("s1", "short", "url-short", 300);
     env.videos[2]!.duration = 0.2;
@@ -342,6 +370,54 @@ describe("videoThumb", () => {
     env.videos[2]!.dispatch("loadedmetadata");
     assert.equal(await rShort.promise, "blob:mock-3");
     assert.deepEqual(env.videos[2]!.currentTimeSet, []);
+  });
+
+  it("retries fallback timestamps when the middle frame is black and kicks muted playback on blank frames", async () => {
+    const mgr = createVideoThumbManager({ maxConcurrency: 1, timeoutMs: 2000 });
+    const solid = (w: number, h: number, v: number, a = 255) => {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < data.length; i += 4) {
+        data[i] = v;
+        data[i + 1] = v;
+        data[i + 2] = v;
+        data[i + 3] = a;
+      }
+      return data;
+    };
+
+    // Draw 0 (at 50% = 50s): pure black (all 0) -> triggers 1 muted play/pause kick;
+    // Draw 1 (after kick, still at 50s): still dark (luma=6) -> steps to 25% (25s);
+    // Draw 2 (at 25% = 25s): bright real frame (luma=140) -> accepted!
+    env.framePixels = (idx, w, h) => {
+      if (idx === 0) return solid(w, h, 0, 255);
+      if (idx === 1) return solid(w, h, 6, 255);
+      return solid(w, h, 140, 255);
+    };
+
+    const req = mgr.request("s1", "dark-mid", "url-dark-mid", 300);
+    const v = env.videos[0]!;
+    v.duration = 100;
+    v.dispatch("loadedmetadata");
+    assert.deepEqual(v.currentTimeSet, [50]);
+
+    // First seeked fires -> draws pure black -> kicks play() once.
+    v.dispatch("seeked");
+    assert.equal(v.playCount, 1);
+
+    // Wait for kick timer (180ms) to finish and seek to fallback 25%.
+    await new Promise((r) => setTimeout(r, 220));
+    assert.deepEqual(v.currentTimeSet, [50, 25]);
+    assert.equal(v.paused, true);
+
+    // Second seeked fires -> draws bright frame -> resolves!
+    v.dispatch("seeked");
+    assert.equal(await req.promise, "blob:mock-1");
+
+    // Helper unit assertions.
+    assert.deepEqual(buildSeekCandidates(100), [50, 25, 15, 75]);
+    assert.equal(analyzeFramePixels(solid(20, 20, 0, 0), 20, 20).composited, false);
+    assert.equal(analyzeFramePixels(solid(20, 20, 4, 255), 20, 20).isBlack, true);
+    assert.equal(analyzeFramePixels(solid(20, 20, 128, 255), 20, 20).isBlack, false);
   });
 
   it("retries transient timeouts and MEDIA_ERR_NETWORK with bounded exponential backoff instead of permanently blacklisting", async () => {

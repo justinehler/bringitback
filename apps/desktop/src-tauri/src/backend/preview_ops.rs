@@ -17,6 +17,8 @@ const RAW_CACHE_ENTRIES: usize = 16;
 const RAW_CACHE_MAX_BYTES: usize = 64 << 20;
 const THUMB_CACHE_ENTRIES: usize = 512;
 const THUMB_CACHE_MAX_BYTES: usize = 24 << 20;
+const VIDEO_REMUX_CACHE_ENTRIES: usize = 4;
+const VIDEO_REMUX_CACHE_MAX_BYTES: usize = 64 << 20;
 
 /// Smallest grid thumbnail served (longest side, pixels).
 pub const THUMB_MIN_SIZE: u32 = 64;
@@ -67,6 +69,9 @@ pub(super) struct PreviewCaches {
     raw: Mutex<LruCache<PreviewKey, Arc<RawThumbCacheEntry>>>,
     /// Grid thumbnails, keyed by `(session, "<entry>@<size>")`.
     thumbs: Mutex<LruCache<PreviewKey, Arc<GridThumb>>>,
+    /// Bounded MKV->MP4 remuxed preview clips, keyed by `(session, entry)` or
+    /// `(session, "<entry>#thumb")`.
+    video_remux: Mutex<LruCache<PreviewKey, Arc<[u8]>>>,
 }
 
 impl PreviewCaches {
@@ -90,6 +95,11 @@ impl PreviewCaches {
                 THUMB_CACHE_MAX_BYTES,
                 |t| t.bytes.len(),
             )),
+            video_remux: Mutex::new(LruCache::new(
+                VIDEO_REMUX_CACHE_ENTRIES,
+                VIDEO_REMUX_CACHE_MAX_BYTES,
+                |b| b.len(),
+            )),
         }
     }
 
@@ -101,6 +111,7 @@ impl PreviewCaches {
         lock(&self.transcoded).retain(keep);
         lock(&self.raw).retain(keep);
         lock(&self.thumbs).retain(keep);
+        lock(&self.video_remux).retain(keep);
     }
 }
 
@@ -114,6 +125,8 @@ pub struct StreamInfo {
     /// Served decoded to PNG (or as an embedded JPEG) through the transcoded preview;
     /// the original bytes when that fails.
     pub transcode: bool,
+    /// Served remuxed into a fast-start MP4 clip (e.g. `.mkv`).
+    pub remux_video: bool,
 }
 
 /// Longest side of transcoded raster previews.
@@ -739,17 +752,71 @@ impl Backend {
             ));
         }
         let is_raw_image = convert::is_camera_raw(e.extension.as_deref());
+        let remux_video = convert::needs_video_remux(e.extension.as_deref());
         Ok(StreamInfo {
             size: e.size,
             mime: if is_raw_image {
                 "image/jpeg"
+            } else if remux_video {
+                "video/mp4"
             } else {
                 convert::mime_type(e.extension.as_deref())
             },
             preview: preview_kind(e.kind, e.extension.as_deref()),
             is_raw_image,
             transcode: !is_raw_image && convert::needs_raster_transcode(e.extension.as_deref()),
+            remux_video,
         })
+    }
+
+    /// Remuxes a Matroska (`.mkv`) video into a bounded fast-start MP4 buffer in RAM
+    /// (cached per session/entry) so `<video>` playback and thumbnails work natively
+    /// across macOS, Windows, and Linux without bundling FFmpeg.
+    pub(crate) fn read_remuxed_video_priority(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        thumb: bool,
+    ) -> BridgeResult<Option<Arc<[u8]>>> {
+        let full_key = preview_key(session_id, entry_id);
+        if let Some(hit) = lock(&self.caches().video_remux).get(&full_key) {
+            return Ok(Some(hit));
+        }
+        let thumb_key = (session_id.to_string(), format!("{entry_id}#thumb"));
+        if thumb
+            && let Some(hit) = lock(&self.caches().video_remux).get(&thumb_key)
+        {
+            return Ok(Some(hit));
+        }
+        let (h, view, id) = self.entry_view(session_id, entry_id)?;
+        let creds = h.creds();
+        let e = self.entry_row(&view, creds.as_ref(), id)?;
+        let ext = e
+            .extension
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !convert::needs_video_remux(Some(&ext)) || e.size == 0 {
+            return Ok(None);
+        }
+        let opts = if thumb {
+            bib_carver::mkv_preview::MkvRemuxOptions::thumbnail()
+        } else {
+            bib_carver::mkv_preview::MkvRemuxOptions::full_preview()
+        };
+        let remuxed = {
+            let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
+            view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
+                let reader = EntryReadAt::open(ctx, id)?;
+                Ok(bib_carver::mkv_preview::remux_mkv_preview(&reader, &opts))
+            })?
+        };
+        Ok(remuxed.map(|r| {
+            let bytes: Arc<[u8]> = Arc::from(r.mp4_bytes);
+            let cache_key = if thumb { thumb_key } else { full_key };
+            lock(&self.caches().video_remux).insert(cache_key, Arc::clone(&bytes));
+            bytes
+        }))
     }
 
     /// A display-ready PNG (or embedded JPEG) of a TIFF, PSD, EXR, HDR, WebP, HEIC or
@@ -928,11 +995,17 @@ impl Backend {
             .as_deref()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if !matches!(ext.as_str(), "mp4" | "m4v" | "mov") || e.size == 0 {
+        if !matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") || e.size == 0 {
             return Ok(None);
         }
         let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
         view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
+            if ext == "mkv" {
+                let reader = EntryReadAt::open(ctx, id)?;
+                return Ok(
+                    bib_carver::mkv_preview::inspect_mkv(&reader).and_then(|i| i.cover_art)
+                );
+            }
             let reader = ctx.open_entry_reader(id)?;
             Ok(media::movie_thumbnail(e.size, &mut |off, len| {
                 read_reader_range(&reader, off, len)
@@ -1309,6 +1382,35 @@ impl Backend {
                         None
                     },
                     title: media::pdf_title(&probe),
+                })
+            }
+
+            PreviewKind::Video if ext == "mkv" => {
+                let (_, info) = classified!(|ctx| {
+                    let st = job.probe_status(ctx);
+                    if is_unusable(st) {
+                        return Ok((st, None));
+                    }
+                    let reader = EntryReadAt::open(ctx, id)?;
+                    Ok((st, bib_carver::mkv_preview::inspect_mkv(&reader)))
+                });
+                let playable = info.as_ref().is_some_and(|i| i.playable_preview);
+                let codec = info
+                    .as_ref()
+                    .and_then(|i| match (&i.video_codec, &i.audio_codec) {
+                        (Some(v), Some(a)) => Some(format!("{v} · {a}")),
+                        (Some(v), None) => Some(v.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "MKV".into());
+                Ok(PreviewPayload::Video {
+                    url: playable.then(|| url("file")),
+                    poster_url: url("thumb"),
+                    duration_sec: info.as_ref().map_or(0.0, |i| i.duration_sec),
+                    width: info.as_ref().map_or(0, |i| i.width),
+                    height: info.as_ref().map_or(0, |i| i.height),
+                    codec,
+                    damaged: Vec::new(),
                 })
             }
 
