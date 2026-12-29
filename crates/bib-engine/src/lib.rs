@@ -85,8 +85,9 @@ pub use dedup::{
     PerceptualDuplicateGroup,
 };
 pub use devices::{
-    list_devices, open_source, open_source_with, Source, SourceInfo, SourceOrigin, Target,
-    TargetSpec, VolumeInfo,
+    list_devices, looks_like_raw_device_path, match_physical_device, open_source, open_source_with,
+    DeviceMatch, SessionDeviceQuery, Source, SourceInfo, SourceOrigin, Target, TargetSpec,
+    VolumeInfo,
 };
 pub use error::{EngineError, Result};
 pub use export::{
@@ -106,9 +107,9 @@ pub use scanner::{
 pub use session::{
     scan_lock_path, CheckpointDiff, CheckpointDiffEntry, CheckpointDiffKind, EntryDetails,
     FolderNode, HealthState, LiveScanCounts, ScanLock, ScanMeta, ScanSession, SessionEntry,
-    SessionFilter, SessionPage, SessionStats, SidebarCounts, SortKey, TimelineBucket,
-    ViewCategoryCount, ViewDateBasis, ViewGroupCount, ViewScope, ViewSortKey, ViewSummaryCounts,
-    ViewportKey, ViewportPage, ViewportQuery, ViewportTimeline, MAX_ID_PAGE,
+    SessionFilter, SessionPage, SessionStats, SidebarCounts, SortKey, SourceIdentity,
+    TimelineBucket, ViewCategoryCount, ViewDateBasis, ViewGroupCount, ViewScope, ViewSortKey,
+    ViewSummaryCounts, ViewportKey, ViewportPage, ViewportQuery, ViewportTimeline, MAX_ID_PAGE,
 };
 pub use triage::{
     cloud_stub_finding, run_prescan_triage, TriageAction, TriageCode, TriageFinding, TriageOptions,

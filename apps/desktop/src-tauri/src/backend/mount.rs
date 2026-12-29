@@ -23,7 +23,7 @@ use bib_io::BlockDevice;
 
 #[cfg(not(target_os = "windows"))]
 use super::absolute;
-use super::{lock, Backend, InteractiveBlockDevice};
+use super::{lock, open_session_source, Backend, InteractiveBlockDevice};
 use crate::error::{BridgeError, BridgeResult};
 use crate::models::MountStatus;
 
@@ -208,21 +208,22 @@ impl Backend {
             }
             self.stop_mount(session_id, true)?;
         }
-        #[cfg(not(target_os = "windows"))]
-        if let Some(mp) = &mp {
-            // Never create (or mount onto) a folder on the drive being recovered: check
-            // the destination before `prepare_mountpoint` may create it.
-            self.guard_destination(&h.source_path, mp)?;
-            prepare_mountpoint(mp)?;
-        }
-
         // Reads go through the drive's priority gate one at a time, like recovery: a
         // scan of the same drive pauses only while the mount is being read.
         let view = h.active_view();
         let session = EngineSession::open(&view.path)?;
         let creds = h.creds();
-        let gate = self.inner.io_priority.gate(&h.source_path);
-        let source = self.open_source(&h.source_path)?.map_device(move |d| {
+        let (resolved_path, raw_source) =
+            open_session_source(&self.inner, &session, Some(&h.source_path()))?;
+        #[cfg(not(target_os = "windows"))]
+        if let Some(mp) = &mp {
+            // Never create (or mount onto) a folder on the drive being recovered: check
+            // the destination before `prepare_mountpoint` may create it.
+            self.guard_destination(&resolved_path, mp)?;
+            prepare_mountpoint(mp)?;
+        }
+        let gate = self.inner.io_priority.gate(&resolved_path);
+        let source = raw_source.map_device(move |d| {
             Arc::new(InteractiveBlockDevice {
                 inner: d,
                 gate: Arc::clone(&gate),
@@ -266,7 +267,7 @@ impl Backend {
                 let suggested = if cfg!(target_os = "windows") {
                     PathBuf::from("*")
                 } else {
-                    suggested_mountpoint(&h.source_label)
+                    suggested_mountpoint(&h.source_label())
                 };
                 status.manual_command = manual_command(&handle, &suggested, true);
                 status.note = Some(if cfg!(target_os = "windows") {
@@ -345,7 +346,7 @@ impl Backend {
             session_id.to_string(),
             ActiveMount {
                 handle,
-                source_path: h.source_path.clone(),
+                source_path: resolved_path,
                 mounted_at,
                 status: status.clone(),
             },

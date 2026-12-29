@@ -426,10 +426,10 @@ impl Backend {
             }
             return Ok(Some(p));
         }
-        if let Some(found) = auto_discover_mapfile(&h.source_path) {
+        if let Some(found) = auto_discover_mapfile(&h.source_path()) {
             return Ok(Some(found));
         }
-        for root in self.source_roots(&h.source_path) {
+        for root in self.source_roots(&h.source_path()) {
             if let Some(found) = auto_discover_mapfile(&root) {
                 return Ok(Some(found));
             }
@@ -459,7 +459,7 @@ impl Backend {
         let meta = h
             .main
             .with_session(&self.inner, creds.as_ref(), |s| Ok(s.scan_meta()?))?;
-        let part_offset = slice_base_offset(&h.source_path)
+        let part_offset = slice_base_offset(&h.source_path())
             .saturating_add(meta.as_ref().map_or(0, |m| m.target.offset_bytes));
         let source_size = meta.as_ref().map_or(0, |m| {
             m.source_size
@@ -530,7 +530,7 @@ impl Backend {
             ));
         }
         let h = self.handle(session_id)?;
-        self.guard_output_file(&h.source_path, &out)?;
+        self.guard_output_file(&h.source_path(), &out)?;
         let (part_offset, source_size, extents_list) = self.collect_entry_extents(&h, entry_ids)?;
         let overlay = match self.resolve_session_mapfile(&h, mapfile_path)? {
             Some(mp) => MapfileOverlay::load(&mp, part_offset, 512)?,
@@ -786,7 +786,7 @@ impl Backend {
         let creds = h.creds();
         let threshold = max_distance.unwrap_or(10).min(64);
         let groups = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
-            let _io = self.inner.io_priority.enter(&h.source_path);
+            let _io = self.inner.io_priority.enter(&h.source_path());
             Ok(engine_find_perceptual_duplicates(
                 ctx.session(),
                 ctx,
@@ -842,7 +842,7 @@ impl Backend {
 
         let arg = entry_id.into();
         let (h, view, id) = self.entry_view(session_id, arg.as_str())?;
-        self.guard_output_file(&h.source_path, &out_p)?;
+        self.guard_output_file(&h.source_path(), &out_p)?;
         let (entry, _) = self.details(&h, &view, id)?;
         if entry.kind != EntryKind::File || entry.size == 0 {
             return Err(BridgeError::InvalidInput(
@@ -857,7 +857,7 @@ impl Backend {
 
         let creds = h.creds();
         let broken = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
-            let _io = self.inner.io_priority.enter(&h.source_path);
+            let _io = self.inner.io_priority.enter(&h.source_path());
             let mut reader = ctx.open_entry_reader(id)?;
             let cap = usize::try_from(entry.size).unwrap_or(0);
             let mut buf = Vec::with_capacity(cap);
@@ -991,7 +991,7 @@ impl Backend {
         let wire_id = entry_wire_id(view.xid, id);
         let vdev_id = hash_id("vnest", &[&h.id, &wire_id]);
         let scratch_dir = self.inner.work_dir.join("nested");
-        self.guard_destination(&h.source_path, &scratch_dir)?;
+        self.guard_destination(&h.source_path(), &scratch_dir)?;
         std::fs::create_dir_all(&scratch_dir)?;
 
         let creds = h.creds();
@@ -1004,7 +1004,7 @@ impl Backend {
                 ));
             }
             let bundle_dir = scratch_dir.join(format!("{vdev_id}.sparsebundle"));
-            self.guard_destination(&h.source_path, &bundle_dir)?;
+            self.guard_destination(&h.source_path(), &bundle_dir)?;
             if bundle_dir.exists() {
                 let _ = std::fs::remove_dir_all(&bundle_dir);
             }
@@ -1031,9 +1031,9 @@ impl Backend {
             }
             let ext = sanitize_nested_ext(&entry.name);
             let out_file = scratch_dir.join(format!("{vdev_id}.{ext}"));
-            self.guard_output_file(&h.source_path, &out_file)?;
+            self.guard_output_file(&h.source_path(), &out_file)?;
             let write_res = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
-                let _io = self.inner.io_priority.enter(&h.source_path);
+                let _io = self.inner.io_priority.enter(&h.source_path());
                 let mut reader = ctx.open_entry_reader(id)?;
                 let mut f = std::fs::File::create(&out_file)?;
                 let mut buf = vec![0u8; 64 * 1024];
@@ -1072,10 +1072,10 @@ impl Backend {
         };
         let detail = format!(
             "Nested image from {} · {}",
-            h.source_label,
+            h.source_label(),
             bib_engine::format_bytes(source.len())
         );
-        let roots = self.source_roots(&h.source_path);
+        let roots = self.source_roots(&h.source_path());
         self.register_standalone_virtual(super::virtual_dev::StandaloneVirtualSpec {
             id: vdev_id,
             name: entry.name,
@@ -1101,7 +1101,7 @@ impl Backend {
             std::fs::create_dir_all(&dir_path)?;
         }
         view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
-            let _io = self.inner.io_priority.enter(&h.source_path);
+            let _io = self.inner.io_priority.enter(&h.source_path());
             let mut buf = vec![0u8; 64 * 1024];
             let mut total = 0u64;
             for (fid, path) in plan.files {

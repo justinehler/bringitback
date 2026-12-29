@@ -783,7 +783,9 @@ impl Backend {
             .find(|p| p.sequence == xid)
             .cloned()
             .ok_or_else(|| BridgeError::NotFound(format!("This scan has no checkpoint {xid}.")))?;
-        let source = self.open_source(&h.source_path)?;
+        let main_session = EngineSession::open(&h.main.path)?;
+        let (_, source) = open_session_source(&self.inner, &main_session, Some(&h.source_path()))?;
+        drop(main_session);
         let mut session = EngineSession::create(path)?;
         let config = ScanConfig {
             target: h.target,

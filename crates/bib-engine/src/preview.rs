@@ -81,12 +81,48 @@ impl RecoveryContext {
         let meta = session
             .scan_meta()?
             .ok_or_else(|| EngineError::InvalidArgument("the session holds no scan".into()))?;
-        let source = Source::open(&meta.source_path).map_err(|e| {
-            EngineError::NotFound(format!(
-                "the scanned source {} is not available ({e})",
-                meta.source_path
-            ))
-        })?;
+        let source_path = std::path::Path::new(&meta.source_path);
+        let source = if crate::devices::looks_like_raw_device_path(source_path) {
+            let volume = session.volume()?;
+            let identity = session.source_identity()?;
+            let devices = crate::devices::list_devices().unwrap_or_default();
+            let query = crate::devices::SessionDeviceQuery {
+                recorded_path: &meta.source_path,
+                source_size: meta.source_size,
+                target: meta.target,
+                volume_label: volume.as_ref().and_then(|v| v.label.as_deref()),
+                volume_uuid: volume.as_ref().and_then(|v| v.uuid.as_deref()),
+                fs_kind: volume.as_ref().map(|v| v.kind.as_str()),
+                identity: identity.as_ref(),
+            };
+            match crate::devices::match_physical_device(&query, &devices) {
+                crate::devices::DeviceMatch::Matched(desc) => {
+                    Source::open_with_descriptor(&desc.path, desc.clone())?
+                }
+                crate::devices::DeviceMatch::Ambiguous(_) => {
+                    return Err(EngineError::InvalidArgument(
+                        "multiple connected drives match this scan session".into(),
+                    ));
+                }
+                crate::devices::DeviceMatch::NotFound => {
+                    if devices.is_empty() && crate::devices::is_raw_device_path(source_path) {
+                        Source::open(source_path)?
+                    } else {
+                        return Err(EngineError::NotFound(format!(
+                            "the scanned drive ({}) is not connected",
+                            meta.source_path
+                        )));
+                    }
+                }
+            }
+        } else {
+            Source::open(&meta.source_path).map_err(|e| {
+                EngineError::NotFound(format!(
+                    "the scanned source {} is not available ({e})",
+                    meta.source_path
+                ))
+            })?
+        };
         Self::with_source(registry, session, source, credentials)
     }
 
@@ -114,6 +150,37 @@ impl RecoveryContext {
                 "{} no longer matches the session",
                 describe_target(&meta.target)
             )));
+        }
+        if let Some(id) = session.source_identity()? {
+            if let (Some(want), Some(got)) = (
+                id.disk_id.as_deref(),
+                source.partition_table().disk_id.as_deref(),
+            ) {
+                if !crate::devices::ids_equal(want, got) {
+                    return Err(EngineError::InvalidArgument(
+                        "this session belongs to a different disk (disk identifier mismatch)"
+                            .into(),
+                    ));
+                }
+            }
+            if let Some(want) = id.partition_guid.as_deref() {
+                let got = meta.target.partition.and_then(|part_idx| {
+                    source
+                        .partition_table()
+                        .partitions
+                        .iter()
+                        .find(|p| p.index == part_idx)
+                        .and_then(|p| p.guid.as_deref())
+                });
+                if let Some(got) = got {
+                    if !crate::devices::ids_equal(want, got) {
+                        return Err(EngineError::InvalidArgument(
+                            "this session belongs to a different partition (partition GUID mismatch)"
+                                .into(),
+                        ));
+                    }
+                }
+            }
         }
         let mut fs: Option<Arc<dyn MountedFs>> = None;
         let mut fs_error = None;

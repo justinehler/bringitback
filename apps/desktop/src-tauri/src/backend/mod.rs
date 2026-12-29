@@ -33,10 +33,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bib_engine::{
-    deduplicate, deduplicate_session, export_entries, verify_entry_content, ConflictPolicy,
-    ContentStatus as EngineContentStatus, DriverRegistry, EngineEvent, EntryDetails, ExportOptions,
-    RecentSessions, RecoveryContext, RecoveryTarget, ScanConfig, ScanSession as EngineSession,
-    ScanStatus, Scanner, SessionEntry, Source, SourceInfo, TargetChoice, UnlockCredentials,
+    deduplicate, deduplicate_session, export_entries, looks_like_raw_device_path,
+    match_physical_device, verify_entry_content, ConflictPolicy,
+    ContentStatus as EngineContentStatus, DeviceMatch, DriverRegistry, EngineEvent, EntryDetails,
+    ExportOptions, RecentSessions, RecoveryContext, RecoveryTarget, ScanConfig, ScanMeta,
+    ScanSession as EngineSession, ScanStatus, Scanner, SessionDeviceQuery, SessionEntry, Source,
+    SourceIdentity, SourceInfo, TargetChoice, UnlockCredentials,
 };
 use bib_fs::{EntryKind, FilesystemKind as EngineFs, HistoryPoint as EngineHistory};
 use bib_io::{
@@ -223,6 +225,8 @@ struct Inner {
     preview_reveals: Mutex<HashMap<String, Vec<PathBuf>>>,
     seq: AtomicU64,
     job_delay: Duration,
+    #[cfg(test)]
+    freeze_physical: AtomicBool,
 }
 
 /// A decoded raster preview: `(mime, bytes, source width, source height)`.
@@ -266,6 +270,251 @@ fn open_source_inner(inner: &Inner, path: &Path) -> BridgeResult<Source> {
     }
 }
 
+enum PhysicalResolution {
+    Matched(DeviceDescriptor),
+    Ambiguous(Vec<DeviceDescriptor>),
+    NotFound,
+}
+
+fn match_physical_from_slice(
+    query: &SessionDeviceQuery<'_>,
+    list: &[DeviceDescriptor],
+) -> PhysicalResolution {
+    match match_physical_device(query, list) {
+        DeviceMatch::Matched(d) => PhysicalResolution::Matched(d.clone()),
+        DeviceMatch::Ambiguous(v) => {
+            PhysicalResolution::Ambiguous(v.into_iter().cloned().collect())
+        }
+        DeviceMatch::NotFound => PhysicalResolution::NotFound,
+    }
+}
+
+/// Resolves the physical device matching `query`, refreshing OS device enumeration when
+/// the cached list is empty or does not already have a live, unambiguous match.
+fn resolve_session_physical(
+    inner: &Inner,
+    query: &SessionDeviceQuery<'_>,
+    allow_refresh: bool,
+) -> (Vec<DeviceDescriptor>, PhysicalResolution) {
+    let cached = lock(&inner.physical).clone();
+    if !cached.is_empty() {
+        let first = match_physical_from_slice(query, &cached);
+        #[cfg(test)]
+        if inner.freeze_physical.load(Ordering::Relaxed) {
+            return (cached, first);
+        }
+        if !allow_refresh {
+            return (cached, first);
+        }
+        if let PhysicalResolution::Matched(ref d) = first {
+            if bib_engine::devices::is_raw_device_path(Path::new(&d.path)) {
+                return (cached, first);
+            }
+        }
+    }
+    #[cfg(test)]
+    if inner.freeze_physical.load(Ordering::Relaxed) {
+        let res = match_physical_from_slice(query, &cached);
+        return (cached, res);
+    }
+    let fresh = bib_engine::list_devices().unwrap_or_default();
+    if !fresh.is_empty() {
+        *lock(&inner.physical) = fresh.clone();
+        let res = match_physical_from_slice(query, &fresh);
+        return (fresh, res);
+    }
+    let res = match_physical_from_slice(query, &cached);
+    (cached, res)
+}
+
+fn session_query<'a>(
+    recorded_path: &'a str,
+    meta: &'a ScanMeta,
+    volume: Option<&'a bib_fs::ProbeResult>,
+    identity: Option<&'a SourceIdentity>,
+) -> SessionDeviceQuery<'a> {
+    SessionDeviceQuery {
+        recorded_path,
+        source_size: meta.source_size,
+        target: meta.target,
+        volume_label: volume.and_then(|v| v.label.as_deref()),
+        volume_uuid: volume.and_then(|v| v.uuid.as_deref()),
+        fs_kind: volume.map(|v| v.kind.as_str()),
+        identity,
+    }
+}
+
+fn missing_drive_message(
+    meta: &ScanMeta,
+    volume: Option<&bib_fs::ProbeResult>,
+    identity: Option<&SourceIdentity>,
+) -> String {
+    let label = volume
+        .and_then(|v| v.label.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            identity
+                .and_then(|i| i.device_name.as_deref())
+                .filter(|s| !s.trim().is_empty())
+        });
+    match label {
+        Some(name) => format!(
+            "The scanned drive (“{name}”) isn't connected right now. Connect the drive and try again."
+        ),
+        None => format!(
+            "The scanned drive ({}) isn't connected right now. Connect the drive and try again.",
+            bib_engine::format_bytes(meta.source_size)
+        ),
+    }
+}
+
+fn verify_candidate_source(
+    meta: &ScanMeta,
+    identity: Option<&SourceIdentity>,
+    src: &Source,
+) -> bool {
+    if src.len() != meta.source_size {
+        return false;
+    }
+    let Ok(t) = src.target(meta.target.partition) else {
+        return false;
+    };
+    if t.spec != meta.target {
+        return false;
+    }
+    if let Some(id) = identity {
+        if let (Some(want), Some(got)) = (
+            id.disk_id.as_deref(),
+            src.partition_table().disk_id.as_deref(),
+        ) {
+            if !bib_engine::devices::ids_equal(want, got) {
+                return false;
+            }
+        }
+        if let Some(want) = id.partition_guid.as_deref() {
+            let got = meta.target.partition.and_then(|part_idx| {
+                src.partition_table()
+                    .partitions
+                    .iter()
+                    .find(|p| p.index == part_idx)
+                    .and_then(|p| p.guid.as_deref())
+            });
+            if let Some(got) = got {
+                if !bib_engine::devices::ids_equal(want, got) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Opens the backing [`Source`] for `session`, automatically relocating raw physical
+/// devices whose OS device node number changed across a restart (e.g. macOS `/dev/rdiskN`).
+fn open_session_source(
+    inner: &Inner,
+    session: &EngineSession,
+    preferred_path: Option<&Path>,
+) -> BridgeResult<(PathBuf, Source)> {
+    let meta = session
+        .scan_meta()?
+        .ok_or_else(|| BridgeError::InvalidInput("The scan session has no scan yet.".into()))?;
+    let recorded = preferred_path.unwrap_or_else(|| Path::new(&meta.source_path));
+    if !looks_like_raw_device_path(recorded) {
+        let src = open_source_inner(inner, recorded)?;
+        return Ok((recorded.to_path_buf(), src));
+    }
+    let volume = session.volume()?;
+    let identity = session.source_identity()?;
+    let recorded_str = recorded.to_string_lossy();
+    let query = session_query(&recorded_str, &meta, volume.as_ref(), identity.as_ref());
+    let (devices, mut resolution) = resolve_session_physical(inner, &query, true);
+
+    // If a cached match turns out to have changed underneath us (hot-swap without
+    // revisiting the Drives screen), refresh once and re-match.
+    if let PhysicalResolution::Matched(ref desc) = resolution {
+        let p = PathBuf::from(&desc.path);
+        match open_source_inner(inner, &p) {
+            Ok(src) if verify_candidate_source(&meta, identity.as_ref(), &src) => {
+                return Ok((p, src));
+            }
+            _ => {
+                let fresh = bib_engine::list_devices().unwrap_or_default();
+                if !fresh.is_empty() {
+                    *lock(&inner.physical) = fresh.clone();
+                    resolution = match_physical_from_slice(&query, &fresh);
+                }
+            }
+        }
+    }
+
+    match resolution {
+        PhysicalResolution::Matched(desc) => {
+            let p = PathBuf::from(&desc.path);
+            let src = open_source_inner(inner, &p)?;
+            Ok((p, src))
+        }
+        PhysicalResolution::Ambiguous(candidates) => {
+            let mut valid: Vec<(PathBuf, Source)> = Vec::new();
+            let mut last_err = None;
+            for desc in &candidates {
+                let p = PathBuf::from(&desc.path);
+                match open_source_inner(inner, &p) {
+                    Ok(src) if verify_candidate_source(&meta, identity.as_ref(), &src) => {
+                        valid.push((p, src));
+                    }
+                    Ok(_) => {}
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if valid.len() > 1 {
+                if let Some(want_uuid) = volume.as_ref().and_then(|v| v.uuid.as_deref()) {
+                    let by_uuid: Vec<(PathBuf, Source)> = valid
+                        .into_iter()
+                        .filter(|(_, src)| {
+                            src.target(meta.target.partition)
+                                .ok()
+                                .and_then(|t| inner.registry.best_match(t.device.as_ref()))
+                                .and_then(|m| m.result.uuid)
+                                .is_some_and(|got| bib_engine::devices::ids_equal(want_uuid, &got))
+                        })
+                        .collect();
+                    valid = by_uuid;
+                }
+            }
+            match valid.len() {
+                1 => Ok(valid.remove(0)),
+                0 => Err(last_err.unwrap_or_else(|| {
+                    BridgeError::NotFound(missing_drive_message(
+                        &meta,
+                        volume.as_ref(),
+                        identity.as_ref(),
+                    ))
+                })),
+                _ => Err(BridgeError::InvalidInput(
+                    "Multiple connected drives match this scan session. Disconnect the duplicate \
+                     drive so BringItBack can tell them apart."
+                        .into(),
+                )),
+            }
+        }
+        PhysicalResolution::NotFound => {
+            // In sandboxed environments where OS device enumeration returns nothing,
+            // fall back to opening the recorded node directly and let size/target checks
+            // guard it.
+            if devices.is_empty() && bib_engine::devices::is_raw_device_path(recorded) {
+                let src = open_source_inner(inner, recorded)?;
+                return Ok((recorded.to_path_buf(), src));
+            }
+            Err(BridgeError::NotFound(missing_drive_message(
+                &meta,
+                volume.as_ref(),
+                identity.as_ref(),
+            )))
+        }
+    }
+}
+
 fn open_recovery_ctx_with_source(
     inner: &Inner,
     session: EngineSession,
@@ -277,7 +526,7 @@ fn open_recovery_ctx_with_source(
         .ok_or_else(|| BridgeError::InvalidInput("The scan session has no scan yet.".into()))?;
     let source = match seeded_source {
         Some(s) if s.len() == meta.source_size => s,
-        _ => open_source_inner(inner, Path::new(&meta.source_path))?,
+        _ => open_session_source(inner, &session, None)?.1,
     };
     Ok(RecoveryContext::with_source(
         &inner.registry,
@@ -295,13 +544,9 @@ fn open_recovery_ctx_paced(
     creds: Option<&UnlockCredentials>,
     stop: Arc<AtomicBool>,
 ) -> BridgeResult<RecoveryContext> {
-    let meta = session
-        .scan_meta()?
-        .ok_or_else(|| BridgeError::InvalidInput("The scan session has no scan yet.".into()))?;
-    let src_path = Path::new(&meta.source_path);
-    let gate = inner.io_priority.gate(src_path);
-    let source = open_source_inner(inner, src_path)?
-        .map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop)));
+    let (src_path, raw) = open_session_source(inner, &session, None)?;
+    let gate = inner.io_priority.gate(&src_path);
+    let source = raw.map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop)));
     Ok(RecoveryContext::with_source(
         &inner.registry,
         session,
@@ -373,6 +618,8 @@ impl Backend {
                 preview_reveals: Mutex::new(HashMap::new()),
                 seq: AtomicU64::new(1),
                 job_delay: Duration::from_millis(400),
+                #[cfg(test)]
+                freeze_physical: AtomicBool::new(false),
             }),
         }
     }

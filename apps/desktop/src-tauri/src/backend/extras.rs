@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use bib_carver::custom_rules::{compile_custom_rules, parse_custom_rules, CompiledRule};
-use bib_engine::{RecentSession, ScanSession as EngineSession, ScanStatus};
+use bib_engine::{
+    looks_like_raw_device_path, match_physical_device, DeviceMatch, RecentSession,
+    ScanSession as EngineSession, ScanStatus, SessionDeviceQuery, SourceIdentity,
+};
+use bib_io::DeviceDescriptor;
 use serde_json::json;
 
 use super::convert::{self, entry_wire_id, iso_ms};
@@ -186,8 +190,7 @@ impl Backend {
         carved_found: u64,
     ) {
         if let Some(r) = &self.inner.recent {
-            let _ =
-                r.upsert_from_session_with_counts(session, Some((entries_found, carved_found)));
+            let _ = r.upsert_from_session_with_counts(session, Some((entries_found, carved_found)));
         }
     }
 
@@ -200,24 +203,65 @@ impl Backend {
         }
     }
 
-    fn recent_label(&self, r: &RecentSession) -> String {
+    fn recent_match(r: &RecentSession, physical: &[DeviceDescriptor]) -> (String, bool) {
         let src = r.source_path.as_str();
-        let base = if src.starts_with(VIRTUAL_PREFIX) {
-            "Unlocked or assembled drive".to_string()
+        let path = Path::new(src);
+        let (base, available) = if src.starts_with(VIRTUAL_PREFIX) {
+            (
+                "Unlocked or assembled drive".to_string(),
+                false, // caller overrides via `self.source_available`
+            )
         } else if let Some((_, _, parent)) = parse_slice_path(src) {
-            format!("Recovered partition on {}", display_name(Path::new(parent)))
+            (
+                format!("Recovered partition on {}", display_name(Path::new(parent))),
+                false,
+            )
+        } else if looks_like_raw_device_path(path) {
+            let id = SourceIdentity {
+                disk_id: r.disk_id.clone(),
+                partition_guid: r.partition_guid.clone(),
+                device_name: r.device_name.clone(),
+            };
+            let query = SessionDeviceQuery {
+                recorded_path: src,
+                source_size: r.source_size,
+                target: r.target,
+                volume_label: r.volume_label.as_deref(),
+                volume_uuid: r.volume_uuid.as_deref(),
+                fs_kind: r.fs_kind.as_deref(),
+                identity: (!id.is_empty()).then_some(&id),
+            };
+            match match_physical_device(&query, physical) {
+                DeviceMatch::Matched(d) => (d.name.clone(), true),
+                DeviceMatch::Ambiguous(list) => (
+                    r.device_name
+                        .clone()
+                        .or_else(|| list.first().map(|d| d.name.clone()))
+                        .unwrap_or_else(|| display_name(path)),
+                    true,
+                ),
+                DeviceMatch::NotFound => (
+                    r.device_name.clone().unwrap_or_else(|| display_name(path)),
+                    physical.is_empty() && bib_engine::devices::is_raw_device_path(path),
+                ),
+            }
         } else {
-            let known = self
-                .physical_cached()
-                .into_iter()
-                .find(|d| d.path == src)
-                .map(|d| d.name);
-            known.unwrap_or_else(|| display_name(Path::new(src)))
+            let known = physical
+                .iter()
+                .find(|d| d.path == src && d.size_bytes == r.source_size)
+                .map(|d| d.name.clone());
+            (
+                known
+                    .or_else(|| r.device_name.clone())
+                    .unwrap_or_else(|| display_name(path)),
+                false,
+            )
         };
-        match r.volume_label.as_deref().filter(|l| !l.trim().is_empty()) {
+        let label = match r.volume_label.as_deref().filter(|l| !l.trim().is_empty()) {
             Some(l) => format!("{l} on {base}"),
             None => base,
-        }
+        };
+        (label, available)
     }
 
     /// Scans recorded in the work folder (auto-checkpointed while they run), newest
@@ -252,6 +296,7 @@ impl Backend {
             }
             !history_view
         });
+        let physical = self.physical_cached();
         Ok(list
             .iter()
             .map(|r| {
@@ -260,10 +305,17 @@ impl Backend {
                     .find(|(p, _)| *p == r.session_path)
                     .map(|(_, id)| id.clone());
                 let status = status_of(r, open_id.is_some());
+                let src_path = Path::new(&r.source_path);
+                let (source_label, raw_avail) = Self::recent_match(r, &physical);
+                let source_available = if looks_like_raw_device_path(src_path) {
+                    raw_avail
+                } else {
+                    self.source_available(src_path)
+                };
                 RecentSessionInfo {
                     path: r.session_path.to_string_lossy().into_owned(),
-                    source_label: self.recent_label(r),
-                    source_available: self.source_available(Path::new(&r.source_path)),
+                    source_label,
+                    source_available,
                     fs: r
                         .fs_kind
                         .as_deref()
@@ -455,9 +507,10 @@ impl Backend {
         // Never onto the scanned drive, nor over a source image or through a symbolic
         // link, checked from the recorded source path even when the drive isn't open
         // right now (a reopened scan of a locked or disconnected source).
-        self.guard_output_file(&h.source_path, &file)?;
+        let source_path = h.source_path();
+        self.guard_output_file(&source_path, &file)?;
         let smart = if include_smart {
-            self.source_roots(&h.source_path)
+            self.source_roots(&source_path)
                 .iter()
                 .map(|r| r.to_string_lossy().into_owned())
                 .find(|r| bib_engine::devices::is_raw_device_path(Path::new(r)))
@@ -473,7 +526,7 @@ impl Backend {
         let view = h.active_view();
         let session = EngineSession::open(&view.path)?;
         let opts = bib_engine::ReportOptions {
-            title: Some(format!("Recovery report — {}", h.source_label)),
+            title: Some(format!("Recovery report — {}", h.source_label())),
             smart,
             ..bib_engine::ReportOptions::default()
         };
@@ -538,7 +591,7 @@ impl Backend {
                     "checkpoints": live.counts.checkpoints,
                     "warnings": live.warnings.len(),
                     "failed": live.error.is_some(),
-                    "virtualSource": super::virtual_dev::is_virtual_path(&h.source_path),
+                    "virtualSource": super::virtual_dev::is_virtual_path(&h.source_path()),
                 })
             })
             .collect();

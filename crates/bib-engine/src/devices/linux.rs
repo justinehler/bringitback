@@ -17,12 +17,20 @@ pub(crate) struct LsblkInfo {
     pub model: Option<String>,
     pub tran: Option<String>,
     pub mount_point: Option<String>,
+    pub ptuuid: Option<String>,
+    pub partuuid: Option<String>,
+    pub uuid: Option<String>,
 }
 
 pub(crate) fn list() -> Vec<DeviceDescriptor> {
     let lsblk = run_command(
         "lsblk",
-        &["-J", "-b", "-o", "NAME,LABEL,FSTYPE,MODEL,TRAN,MOUNTPOINT"],
+        &[
+            "-J",
+            "-b",
+            "-o",
+            "NAME,LABEL,FSTYPE,MODEL,TRAN,MOUNTPOINT,PTUUID,PARTUUID,UUID",
+        ],
         Duration::from_secs(10),
     )
     .map(|out| parse_lsblk(&out))
@@ -112,6 +120,7 @@ pub(crate) fn list_from_sysfs(
             is_optical,
             trim_likely: !is_optical && is_ssd && discard,
             bus_type: bus,
+            disk_uuid: info.ptuuid,
             partitions,
         });
     }
@@ -175,6 +184,8 @@ fn partitions(
                 path: Some(path),
                 is_system,
                 is_encrypted,
+                partition_uuid: info.partuuid,
+                volume_uuid: info.uuid,
             })
         })
         .collect();
@@ -263,6 +274,9 @@ pub(crate) fn parse_lsblk(json: &[u8]) -> HashMap<String, LsblkInfo> {
                     model: s("model"),
                     tran: s("tran"),
                     mount_point,
+                    ptuuid: s("ptuuid"),
+                    partuuid: s("partuuid"),
+                    uuid: s("uuid"),
                 },
             );
         }

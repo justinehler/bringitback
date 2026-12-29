@@ -319,9 +319,8 @@ impl Backend {
 
     /// The wire id of the volume a scan reads (`<device>:whole` for whole-device scans).
     pub(super) fn scan_volume_id(h: &ScanHandle) -> String {
-        h.partition_id
-            .clone()
-            .unwrap_or_else(|| partition_id(&h.device_id, None))
+        h.partition_id()
+            .unwrap_or_else(|| partition_id(&h.device_id(), None))
     }
 
     /// Unlock credentials kept for a volume (a partition, or the whole device).

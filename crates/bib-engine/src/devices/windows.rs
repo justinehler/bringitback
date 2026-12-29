@@ -11,9 +11,9 @@ use crate::util::run_command;
 
 const SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue';\
 [pscustomobject]@{\
-disks=@(Get-Disk | Select-Object Number,FriendlyName,Size,BusType,LogicalSectorSize,IsBoot,IsSystem);\
+disks=@(Get-Disk | Select-Object Number,FriendlyName,Size,BusType,LogicalSectorSize,IsBoot,IsSystem,Guid,Signature);\
 physical=@(Get-PhysicalDisk | Select-Object DeviceId,MediaType,BusType);\
-partitions=@(Get-Partition | Select-Object DiskNumber,PartitionNumber,Offset,Size,DriveLetter,Type);\
+partitions=@(Get-Partition | Select-Object DiskNumber,PartitionNumber,Offset,Size,DriveLetter,Type,Guid);\
 volumes=@(Get-Volume | Select-Object DriveLetter,FileSystemLabel,FileSystem);\
 optical=@(Get-CimInstance Win32_CDROMDrive | Select-Object DeviceID,Drive,Name,Size,MediaLoaded,VolumeName)\
 } | ConvertTo-Json -Depth 4 -Compress";
@@ -173,6 +173,10 @@ pub(crate) fn parse(json: &[u8]) -> Vec<DeviceDescriptor> {
             mount_point: letter.map(|l| format!("{l}:\\")),
             is_system,
             is_encrypted: false,
+            partition_uuid: text(p, "Guid")
+                .map(|g| g.trim_matches(|c| c == '{' || c == '}').to_string())
+                .filter(|g| !g.is_empty()),
+            volume_uuid: None,
         });
     }
     let mut out: Vec<DeviceDescriptor> = items(root.get("disks"))
@@ -184,6 +188,14 @@ pub(crate) fn parse(json: &[u8]) -> Vec<DeviceDescriptor> {
             let ssd = media.get(&number).copied().unwrap_or(bus == BusType::Nvme);
             let mut partitions = parts.remove(&number).unwrap_or_default();
             partitions.sort_by_key(|p| p.index);
+            let disk_uuid = text(d, "Guid")
+                .map(|g| g.trim_matches(|c| c == '{' || c == '}').to_string())
+                .filter(|g| !g.is_empty())
+                .or_else(|| {
+                    num(d, "Signature")
+                        .filter(|&sig| sig != 0 && sig <= u64::from(u32::MAX))
+                        .map(|sig| format!("{sig:08x}"))
+                });
             Some(DeviceDescriptor {
                 id: format!("PhysicalDrive{number}"),
                 path: format!("\\\\.\\PhysicalDrive{number}"),
@@ -199,6 +211,7 @@ pub(crate) fn parse(json: &[u8]) -> Vec<DeviceDescriptor> {
                 // Windows sends TRIM to SATA/NVMe SSDs by default (DisableDeleteNotify=0).
                 trim_likely: ssd && !matches!(bus, BusType::Usb | BusType::Virtual),
                 bus_type: bus,
+                disk_uuid,
                 partitions,
             })
         })
@@ -244,6 +257,7 @@ pub(crate) fn parse(json: &[u8]) -> Vec<DeviceDescriptor> {
             is_optical: true,
             trim_likely: false,
             bus_type: BusType::Unknown,
+            disk_uuid: None,
             partitions: Vec::new(),
         });
     }

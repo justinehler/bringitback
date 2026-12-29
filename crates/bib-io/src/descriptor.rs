@@ -76,6 +76,12 @@ pub struct DevicePartition {
     /// `true` when the OS reports the volume as encrypted (FileVault, BitLocker, LUKS).
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_encrypted: bool,
+    /// Unique partition GUID (GPT `DiskUUID` / `PARTUUID` / `Partition.Guid`), if reported by the OS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_uuid: Option<String>,
+    /// Filesystem or APFS container UUID, if reported by the OS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_uuid: Option<String>,
 }
 
 /// Metadata about one recoverable source: a physical disk, a partition or an image file.
@@ -108,6 +114,9 @@ pub struct DeviceDescriptor {
     pub trim_likely: bool,
     /// How the device is attached.
     pub bus_type: BusType,
+    /// Persistent disk identifier reported by the OS (GPT disk GUID / MBR signature), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_uuid: Option<String>,
     /// Partitions reported by the operating system.
     pub partitions: Vec<DevicePartition>,
 }
@@ -134,6 +143,7 @@ impl DeviceDescriptor {
             is_optical: false,
             trim_likely: false,
             bus_type: BusType::Image,
+            disk_uuid: None,
             partitions: Vec::new(),
         })
     }
@@ -181,6 +191,7 @@ mod tests {
             is_optical: false,
             trim_likely: false,
             bus_type: BusType::Usb,
+            disk_uuid: None,
             partitions: vec![DevicePartition {
                 id: "disk2s1".into(),
                 path: Some("/dev/rdisk2s1".into()),

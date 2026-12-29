@@ -622,7 +622,7 @@ impl Backend {
         if e.kind == EntryKind::File && e.size > 0 && lock(&h.live).state != ScanState::Running {
             let creds = h.creds();
             if let Ok(report) = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
-                let _io = self.inner.io_priority.enter(&h.source_path);
+                let _io = self.inner.io_priority.enter(&h.source_path());
                 Ok(bib_engine::verify_entry_deep(ctx, &e))
             }) {
                 if report.verdict.is_some()
@@ -651,7 +651,7 @@ impl Backend {
         let (e, _) = self.details(&h, &view, id)?;
         let creds = h.creds();
         let report = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
-            let _io = self.inner.io_priority.enter(&h.source_path);
+            let _io = self.inner.io_priority.enter(&h.source_path());
             Ok(bib_engine::verify_entry_deep(ctx, &e))
         })?;
         Ok(VerifyResult {
@@ -731,7 +731,7 @@ impl Backend {
         let (h, view, id) = self.entry_view(session_id, entry_id)?;
         let creds = h.creds();
         let bytes = {
-            let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
+            let _io = self.inner.io_priority.enter_for(&h.source_path(), thumb);
             view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
                 Ok(ctx.read_entry_range(id, offset, len)?)
             })?
@@ -805,7 +805,7 @@ impl Backend {
             bib_carver::mkv_preview::MkvRemuxOptions::full_preview()
         };
         let remuxed = {
-            let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
+            let _io = self.inner.io_priority.enter_for(&h.source_path(), thumb);
             view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
                 let reader = EntryReadAt::open(ctx, id)?;
                 Ok(bib_carver::mkv_preview::remux_mkv_preview(&reader, &opts))
@@ -845,7 +845,7 @@ impl Backend {
         // both before CPU raster decoding and PNG encoding so other previews and the
         // background scanner never stall behind pure CPU work.
         let bytes = {
-            let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
+            let _io = self.inner.io_priority.enter_for(&h.source_path(), thumb);
             view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
                 Ok(ctx.read_entry_range(id, 0, usize::try_from(e.size).unwrap_or(0))?)
             })?
@@ -876,7 +876,7 @@ impl Backend {
             return Ok(None);
         }
         let extracted = {
-            let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
+            let _io = self.inner.io_priority.enter_for(&h.source_path(), thumb);
             view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
                 Ok(extract_raw(ctx, id))
             })?
@@ -940,7 +940,7 @@ impl Backend {
         } else {
             let is_jpeg = matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif");
             let read = |len: u64| -> BridgeResult<Vec<u8>> {
-                let _io = self.inner.io_priority.enter_for(&h.source_path, true);
+                let _io = self.inner.io_priority.enter_for(&h.source_path(), true);
                 view.with_ctx_for(&self.inner, creds.as_ref(), true, |ctx| {
                     Ok(ctx.read_entry_range(id, 0, usize::try_from(len).unwrap_or(0))?)
                 })
@@ -998,13 +998,11 @@ impl Backend {
         if !matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") || e.size == 0 {
             return Ok(None);
         }
-        let _io = self.inner.io_priority.enter_for(&h.source_path, thumb);
+        let _io = self.inner.io_priority.enter_for(&h.source_path(), thumb);
         view.with_ctx_for(&self.inner, creds.as_ref(), thumb, |ctx| {
             if ext == "mkv" {
                 let reader = EntryReadAt::open(ctx, id)?;
-                return Ok(
-                    bib_carver::mkv_preview::inspect_mkv(&reader).and_then(|i| i.cover_art)
-                );
+                return Ok(bib_carver::mkv_preview::inspect_mkv(&reader).and_then(|i| i.cover_art));
             }
             let reader = ctx.open_entry_reader(id)?;
             Ok(media::movie_thumbnail(e.size, &mut |off, len| {
@@ -1210,7 +1208,7 @@ impl Backend {
         read: impl FnOnce(&RecoveryContext) -> BridgeResult<(EngineContentStatus, T)>,
     ) -> BridgeResult<Result<(EngineContentStatus, T), PreviewPayload>> {
         let (status, value) = {
-            let _io = self.inner.io_priority.enter(&job.h.source_path);
+            let _io = self.inner.io_priority.enter(&job.h.source_path());
             job.view.with_ctx(&self.inner, job.creds, read)?
         };
         if job.pre_status.is_none() {
@@ -1665,7 +1663,7 @@ impl Backend {
                 .find(|x| offset >= x.logical_offset && offset < x.logical_end())
                 .and_then(|x| Some(x.phys_offset? + (offset - x.logical_offset))),
         };
-        let _io = self.inner.io_priority.enter(&h.source_path);
+        let _io = self.inner.io_priority.enter(&h.source_path());
         let creds = h.creds();
         let bytes = view.with_ctx(&self.inner, creds.as_ref(), |ctx| {
             match ctx.read_entry_range(id, offset, len) {

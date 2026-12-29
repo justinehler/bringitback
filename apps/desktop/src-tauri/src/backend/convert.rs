@@ -1625,6 +1625,7 @@ mod tests {
             is_optical: true,
             trim_likely: false,
             bus_type: BusType::Usb,
+            disk_uuid: None,
             partitions: Vec::new(),
         };
         let fake_smart = SmartHealth {
@@ -1729,6 +1730,7 @@ mod tests {
             is_optical: true,
             trim_likely: false,
             bus_type: BusType::Image,
+            disk_uuid: None,
             partitions: Vec::new(),
         };
         let info = SourceInfo {

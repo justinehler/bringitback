@@ -102,6 +102,7 @@ struct FoldedApfs {
     used_bytes: Option<u64>,
     is_system: bool,
     is_encrypted: bool,
+    volume_uuid: Option<String>,
 }
 
 fn parse_listed_part(d: &Dictionary) -> Option<ListedPart> {
@@ -247,6 +248,7 @@ where
             used_bytes: None,
             is_system: true,
             is_encrypted: false,
+            volume_uuid: None,
         };
     }
 
@@ -268,6 +270,7 @@ where
             used_bytes: None,
             is_system: true,
             is_encrypted: false,
+            volume_uuid: None,
         };
     };
 
@@ -289,6 +292,10 @@ where
     let is_encrypted = info
         .as_ref()
         .is_some_and(|d| b(d, "FileVault").unwrap_or(false) || b(d, "Encryption").unwrap_or(false));
+    let volume_uuid = info
+        .as_ref()
+        .and_then(|d| s(d, "APFSContainerUUID").or_else(|| s(d, "VolumeUUID")))
+        .map(str::to_string);
 
     FoldedApfs {
         label,
@@ -296,6 +303,7 @@ where
         used_bytes,
         is_system: false,
         is_encrypted,
+        volume_uuid,
     }
 }
 
@@ -446,6 +454,14 @@ fn build_descriptor(
                     });
                     (base_label, base_mount, fs_type, base_used, sys, enc)
                 };
+            let partition_uuid = pi.and_then(|d| s(d, "DiskUUID")).map(str::to_string);
+            let volume_uuid = fold
+                .as_ref()
+                .and_then(|f| f.volume_uuid.clone())
+                .or_else(|| {
+                    pi.and_then(|d| s(d, "APFSContainerUUID").or_else(|| s(d, "VolumeUUID")))
+                        .map(str::to_string)
+                });
             DevicePartition {
                 id: listed.id.clone(),
                 path: Some(format!("/dev/r{}", listed.id)),
@@ -460,9 +476,14 @@ fn build_descriptor(
                 mount_point,
                 is_system,
                 is_encrypted,
+                partition_uuid,
+                volume_uuid,
             }
         })
         .collect();
+    let disk_uuid = s(info, "DiskUUID")
+        .or_else(|| s(info, "MediaUUID"))
+        .map(str::to_string);
     DeviceDescriptor {
         id: disk.to_string(),
         path: format!("/dev/r{disk}"),
@@ -484,6 +505,7 @@ fn build_descriptor(
         // with `trimforce`, whose state is not reported per disk.
         trim_likely: !is_optical && ssd && internal,
         bus_type: bus,
+        disk_uuid,
         partitions,
     }
 }

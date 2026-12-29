@@ -38,9 +38,9 @@ use bib_fs::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::devices::{open_volume, open_volume_multi, Source, Target, TargetSpec};
+use crate::devices::{ids_equal, open_volume, open_volume_multi, Source, Target, TargetSpec};
 use crate::error::{EngineError, Result};
-use crate::session::{CarvedInsert, ScanMeta, ScanSession, SessionEntry};
+use crate::session::{CarvedInsert, ScanMeta, ScanSession, SessionEntry, SourceIdentity};
 use crate::util::now_ms;
 
 /// How deep a scan goes.
@@ -869,6 +869,7 @@ impl Scanner {
         source: &Source,
         config: &ScanConfig,
         existing: Option<&ScanMeta>,
+        identity: Option<&SourceIdentity>,
     ) -> Result<Target> {
         if let Some(m) = existing {
             if m.source_size != source.len() {
@@ -905,6 +906,37 @@ impl Scanner {
                     describe_target(&m.target)
                 )));
             }
+            if let Some(id) = identity {
+                if let (Some(want), Some(got)) = (
+                    id.disk_id.as_deref(),
+                    source.partition_table().disk_id.as_deref(),
+                ) {
+                    if !ids_equal(want, got) {
+                        return Err(EngineError::InvalidArgument(
+                            "this session belongs to a different disk (disk identifier mismatch)"
+                                .into(),
+                        ));
+                    }
+                }
+                if let Some(want) = id.partition_guid.as_deref() {
+                    let got = m.target.partition.and_then(|part_idx| {
+                        source
+                            .partition_table()
+                            .partitions
+                            .iter()
+                            .find(|p| p.index == part_idx)
+                            .and_then(|p| p.guid.as_deref())
+                    });
+                    if let Some(got) = got {
+                        if !ids_equal(want, got) {
+                            return Err(EngineError::InvalidArgument(
+                                "this session belongs to a different partition (partition GUID mismatch)"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
             return Ok(t);
         }
         match config.target {
@@ -931,7 +963,13 @@ impl Scanner {
         // tells other processes this scan is running, not interrupted.
         let _lock = session.lock_for_scan()?;
         let existing = session.scan_meta()?;
-        let target = self.resolve_target(source, config, existing.as_ref())?;
+        let existing_identity = session.source_identity()?;
+        let target = self.resolve_target(
+            source,
+            config,
+            existing.as_ref(),
+            existing_identity.as_ref(),
+        )?;
         let resumed = existing.is_some();
 
         let done_rank = existing
@@ -1055,8 +1093,9 @@ impl Scanner {
         }
 
         let now = now_ms();
+        let current_source_path = source.origin().display();
         let mut meta = existing.clone().unwrap_or(ScanMeta {
-            source_path: source.origin().display(),
+            source_path: current_source_path.clone(),
             source_size: source.len(),
             target: target.spec,
             mode: config.mode,
@@ -1071,6 +1110,10 @@ impl Scanner {
             carve_total: 0,
             error: None,
         });
+        // Keep the recorded source path current when resuming a relocated raw device.
+        if !current_source_path.is_empty() {
+            meta.source_path = current_source_path;
+        }
         meta.mode = config.mode;
         meta.status = ScanStatus::Running;
         meta.updated_at = now;
@@ -1089,6 +1132,37 @@ impl Scanner {
         };
         meta.carve_total = target.spec.len_bytes;
         session.put_scan_meta(&meta)?;
+        let identity = SourceIdentity {
+            disk_id: source
+                .partition_table()
+                .disk_id
+                .clone()
+                .or_else(|| existing_identity.as_ref().and_then(|i| i.disk_id.clone())),
+            partition_guid: target
+                .spec
+                .partition
+                .and_then(|part_idx| {
+                    source
+                        .partition_table()
+                        .partitions
+                        .iter()
+                        .find(|p| p.index == part_idx)
+                        .and_then(|p| p.guid.clone())
+                })
+                .or_else(|| {
+                    existing_identity
+                        .as_ref()
+                        .and_then(|i| i.partition_guid.clone())
+                }),
+            device_name: (!source.descriptor().name.trim().is_empty())
+                .then(|| source.descriptor().name.clone())
+                .or_else(|| {
+                    existing_identity
+                        .as_ref()
+                        .and_then(|i| i.device_name.clone())
+                }),
+        };
+        session.set_source_identity(&identity)?;
 
         emit(EngineEvent::Started(ScanStart {
             target: target.spec,
@@ -1776,6 +1850,80 @@ mod tests {
                 .and_then(|v| v.get("source"))
                 .and_then(serde_json::Value::as_str),
             Some("exif")
+        );
+    }
+
+    #[test]
+    fn scanner_updates_relocated_source_path_and_rejects_mismatched_disk_id() {
+        let mut disk_a = vec![0u8; 64 * 512];
+        // Minimal MBR with signature 0x12345678 and one partition.
+        disk_a[440..444].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        disk_a[446 + 4] = 0x83;
+        disk_a[446 + 8..446 + 12].copy_from_slice(&8u32.to_le_bytes());
+        disk_a[446 + 12..446 + 16].copy_from_slice(&40u32.to_le_bytes());
+        disk_a[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+        let mut disk_b = disk_a.clone();
+        // Same exact size and partition table geometry, DIFFERENT MBR disk signature!
+        disk_b[440..444].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+        let src_a_old = Source::from_device(
+            "/dev/rdisk4",
+            Arc::new(bib_io::MemoryBlockDevice::new(disk_a.clone())),
+        )
+        .unwrap();
+        let src_a_new = Source::from_device(
+            "/dev/rdisk8",
+            Arc::new(bib_io::MemoryBlockDevice::new(disk_a)),
+        )
+        .unwrap();
+        let src_b = Source::from_device(
+            "/dev/rdisk9",
+            Arc::new(bib_io::MemoryBlockDevice::new(disk_b)),
+        )
+        .unwrap();
+
+        let mut session = ScanSession::in_memory().unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let cfg = ScanConfig {
+            target: TargetChoice::Partition(1),
+            mode: ScanMode::CarveOnly,
+            stop_flag: stop,
+            ..ScanConfig::default()
+        };
+        Scanner::with_default_drivers()
+            .run(&src_a_old, &cfg, &mut session, &mut |_| {})
+            .unwrap();
+        let id = session.source_identity().unwrap().unwrap();
+        assert_eq!(id.disk_id.as_deref(), Some("12345678"));
+        assert_eq!(
+            session.scan_meta().unwrap().unwrap().source_path,
+            "/dev/rdisk4"
+        );
+
+        // Resuming on the relocated device node succeeds and updates scan.source_path.
+        let cfg_resume = ScanConfig {
+            target: TargetChoice::Partition(1),
+            mode: ScanMode::CarveOnly,
+            ..ScanConfig::default()
+        };
+        let sum = Scanner::with_default_drivers()
+            .run(&src_a_new, &cfg_resume, &mut session, &mut |_| {})
+            .unwrap();
+        assert_eq!(sum.status, ScanStatus::Completed);
+        assert_eq!(
+            session.scan_meta().unwrap().unwrap().source_path,
+            "/dev/rdisk8"
+        );
+
+        // Attempting to open/scan an identical-size, identical-partition-layout disk with a
+        // different disk signature is rejected!
+        let err = Scanner::with_default_drivers()
+            .run(&src_b, &cfg_resume, &mut session, &mut |_| {})
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("disk identifier mismatch"),
+            "unexpected error: {err}"
         );
     }
 }

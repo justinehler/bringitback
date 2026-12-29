@@ -143,17 +143,24 @@ impl Backend {
         // Reuse the session's already-opened Source handle when the source is still
         // reachable so changing the recovery folder never re-opens or re-probes the
         // physical drive (or contends with an active scan).
+        let source_path = h.source_path();
         let source_ready =
-            lock(&h.main.shared_source).is_some() && self.source_available(&h.source_path);
-        if !source_ready {
-            let src = self.open_source(&h.source_path).map_err(|e| {
-                BridgeError::NotFound(format!(
-                    "The scanned drive isn't available ({e}), so the destination can't be checked."
-                ))
-            })?;
+            lock(&h.main.shared_source).is_some() && self.source_available(&source_path);
+        let source_path = if !source_ready {
+            let (resolved, src) = EngineSession::open(&h.main.path)
+                .map_err(BridgeError::from)
+                .and_then(|s| open_session_source(&self.inner, &s, Some(&source_path)))
+                .map_err(|e| {
+                    BridgeError::NotFound(format!(
+                        "The scanned drive isn't available ({e}), so the destination can't be checked."
+                    ))
+                })?;
             h.main.seed_source(src);
-        }
-        let same_device = match self.guard_destination(&h.source_path, &dest) {
+            resolved
+        } else {
+            source_path
+        };
+        let same_device = match self.guard_destination(&source_path, &dest) {
             Ok(()) => false,
             Err(BridgeError::SameDevice(_)) => true,
             Err(e) => return Err(e),
@@ -186,11 +193,13 @@ impl Backend {
         // Refuse the source disk before anything starts, and hand the already-opened
         // source to the recovery worker so it starts copying immediately without
         // re-opening the device or re-parsing the partition table.
-        let source = {
-            let _io = self.inner.io_priority.enter(&h.source_path);
-            let s = self.open_source(&h.source_path)?;
-            self.guard_destination(&h.source_path, &dest)?;
-            s
+        let (source_path, source) = {
+            let cur = h.source_path();
+            let _io = self.inner.io_priority.enter(&cur);
+            let s = EngineSession::open(&h.main.path)?;
+            let (resolved, src) = open_session_source(&self.inner, &s, Some(&cur))?;
+            self.guard_destination(&resolved, &dest)?;
+            (resolved, src)
         };
         if let Some(r) = plan.reference_video_path.as_deref() {
             let r = absolute(r)?;
@@ -200,7 +209,7 @@ impl Backend {
                 ));
             }
         }
-        let job_source = Some(h.source_path.clone());
+        let job_source = Some(source_path);
         self.spawn_job(
             "recovery",
             JobKind::Recovery,
@@ -354,7 +363,7 @@ impl Backend {
         // Recovery reads claim the drive's priority gate one read at a time (never for
         // the whole job), so scans of the same drive pause only while it is reading and
         // scans of other drives are never held up.
-        let gate = self.inner.io_priority.gate(&h.source_path);
+        let gate = self.inner.io_priority.gate(&h.source_path());
         let interactive = |src: Source| {
             let gate = Arc::clone(&gate);
             src.map_device(move |d| {
@@ -404,14 +413,7 @@ impl Backend {
                 .and_then(|s| {
                     let src = match reuse_source.take() {
                         Some(src) => src,
-                        None => {
-                            let meta = s.scan_meta()?.ok_or_else(|| {
-                                BridgeError::InvalidInput(
-                                    "The scan session has no scan yet.".into(),
-                                )
-                            })?;
-                            self.open_source(Path::new(&meta.source_path))?
-                        }
+                        None => open_session_source(&self.inner, &s, Some(&h.source_path()))?.1,
                     };
                     Ok(RecoveryContext::with_source(
                         &self.inner.registry,
@@ -423,7 +425,7 @@ impl Backend {
                 Ok(c) => c,
                 Err(e) => {
                     p.failed.push(FailedFile {
-                        name: h.source_label.clone(),
+                        name: h.source_label(),
                         reason: e.to_string(),
                     });
                     failed_hard = true;

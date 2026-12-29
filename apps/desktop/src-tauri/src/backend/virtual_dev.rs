@@ -2059,7 +2059,7 @@ impl Backend {
     fn stop_users_of(&self, root: &Path) {
         let affected: Vec<Arc<super::ScanHandle>> = lock(&self.inner.sessions)
             .values()
-            .filter(|h| reads_from(&h.source_path, root))
+            .filter(|h| reads_from(&h.source_path(), root))
             .cloned()
             .collect();
         for h in &affected {

@@ -358,6 +358,338 @@ pub fn is_raw_device_path(path: &Path) -> bool {
     }
 }
 
+/// `true` when `path` names an OS raw disk/partition device node, even if that node no
+/// longer exists right now (e.g. `/dev/rdisk7` after a reboot moved the drive to
+/// `/dev/rdisk4`). Regular files (such as disk images) always return `false`.
+pub fn looks_like_raw_device_path(path: &Path) -> bool {
+    if std::fs::metadata(path)
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if is_raw_device_path(path) {
+        return true;
+    }
+    if is_macos_disk_node_name(path) {
+        return true;
+    }
+    let s = path.to_string_lossy();
+    if is_windows_disk_device_path(&s) {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\Volume{") {
+        if let Some((guid, tail)) = rest.split_once('}') {
+            if !guid.is_empty() && (tail.is_empty() || tail == r"\") {
+                return true;
+            }
+        }
+    }
+    if let Some(name) = s.strip_prefix("/dev/") {
+        if !name.is_empty() && !name.contains('/') {
+            let prefixes = [
+                "sd", "hd", "vd", "xvd", "nvme", "mmcblk", "sr", "scd", "cdrom", "dvd", "md",
+                "dm-", "ada", "da", "nvd", "loop",
+            ];
+            if prefixes.iter().any(|p| name.starts_with(p)) {
+                return true;
+            }
+        } else if name.starts_with("disk/by-") || name.starts_with("mapper/") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Case-insensitive comparison of persistent disk/partition/volume identifiers, ignoring
+/// surrounding braces (`{...}`) and hyphen formatting differences.
+pub fn ids_equal(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.trim()
+            .trim_matches(|c| c == '{' || c == '}')
+            .chars()
+            .filter(|c| *c != '-')
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && na == nb
+}
+
+/// Criteria extracted from a `.bibscan` session (or [`RecentSession`](crate::RecentSession))
+/// to locate its backing physical drive even when the OS reassigned device node numbers
+/// across a restart.
+#[derive(Debug, Clone, Default)]
+pub struct SessionDeviceQuery<'a> {
+    /// Device path recorded in the session (e.g. `/dev/rdisk4`).
+    pub recorded_path: &'a str,
+    /// Total byte size of the scanned whole source device.
+    pub source_size: u64,
+    /// Partition (or whole device) scanned.
+    pub target: TargetSpec,
+    /// Volume label recorded in the session, if any.
+    pub volume_label: Option<&'a str>,
+    /// Filesystem or APFS container UUID recorded in the session, if any.
+    pub volume_uuid: Option<&'a str>,
+    /// Filesystem kind string (`apfs`, `ntfs`, ...), if any.
+    pub fs_kind: Option<&'a str>,
+    /// Persistent disk/partition identity recorded in the session, if any.
+    pub identity: Option<&'a crate::session::SourceIdentity>,
+}
+
+/// Outcome of matching a saved session's raw-device criteria against the currently
+/// attached physical drives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceMatch<'a> {
+    /// Unambiguously matched this currently attached physical drive.
+    Matched(&'a DeviceDescriptor),
+    /// Multiple attached drives share the same size/layout and could not be distinguished
+    /// from OS metadata alone.
+    Ambiguous(Vec<&'a DeviceDescriptor>),
+    /// No currently attached drive matches this session.
+    NotFound,
+}
+
+fn partition_geom_rank(p: &bib_io::DevicePartition, target: TargetSpec) -> u8 {
+    if target.len_bytes == 0 || p.size_bytes != target.len_bytes {
+        return 0;
+    }
+    let idx_match = target.partition == Some(p.index);
+    let off_match = p.offset_bytes == target.offset_bytes && target.offset_bytes > 0;
+    let off_compatible = p.offset_bytes == target.offset_bytes || p.offset_bytes == 0;
+    if idx_match && off_match {
+        3
+    } else if off_match || (idx_match && off_compatible) {
+        2
+    } else if off_compatible {
+        1
+    } else {
+        0
+    }
+}
+
+fn matching_partition<'a>(
+    d: &'a DeviceDescriptor,
+    query: &SessionDeviceQuery<'_>,
+) -> Option<(&'a bib_io::DevicePartition, u8)> {
+    let want_part_guid = query.identity.and_then(|i| i.partition_guid.as_deref());
+    if let Some(want) = want_part_guid {
+        if let Some(p) = d.partitions.iter().find(|p| {
+            p.partition_uuid
+                .as_deref()
+                .is_some_and(|g| ids_equal(want, g))
+        }) {
+            return Some((p, 4));
+        }
+    }
+    if query.target.partition.is_some() {
+        return d
+            .partitions
+            .iter()
+            .filter_map(|p| {
+                let r = partition_geom_rank(p, query.target);
+                (r > 0).then_some((p, r))
+            })
+            .max_by_key(|(_, r)| *r);
+    }
+    None
+}
+
+fn fs_kind_matches(os_fs: &str, want_fs: &str) -> bool {
+    let o = os_fs.trim().to_ascii_lowercase();
+    let w = want_fs.trim().to_ascii_lowercase();
+    if o == w {
+        return true;
+    }
+    match w.as_str() {
+        "apfs" => o.contains("apfs"),
+        "hfsplus" | "hfs+" => o.contains("hfs"),
+        "fat" | "fat32" | "fat16" | "fat12" => o.contains("fat") || o.contains("msdos"),
+        "exfat" => o.contains("exfat"),
+        "ntfs" => o.contains("ntfs"),
+        "ext4" | "ext3" | "ext2" => o.starts_with("ext"),
+        _ => o.contains(&w),
+    }
+}
+
+/// Locates the currently attached physical drive for a saved raw-device session, safely
+/// handling OS device-node renumbering across restarts (e.g. macOS `/dev/rdiskN`).
+///
+/// A candidate MUST match `query.source_size` exactly and MUST NOT contradict any known
+/// strong disk/partition/volume UUID. When the recorded device path now belongs to a
+/// different drive (or no longer exists), this finds the drive at its current path.
+pub fn match_physical_device<'a>(
+    query: &SessionDeviceQuery<'_>,
+    devices: &'a [DeviceDescriptor],
+) -> DeviceMatch<'a> {
+    if query.source_size == 0 {
+        return DeviceMatch::NotFound;
+    }
+    let want_disk_id = query.identity.and_then(|i| i.disk_id.as_deref());
+    let want_part_guid = query.identity.and_then(|i| i.partition_guid.as_deref());
+    let want_dev_name = query
+        .identity
+        .and_then(|i| i.device_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let want_vol_label = query.volume_label.map(str::trim).filter(|s| !s.is_empty());
+    let want_vol_uuid = query.volume_uuid.map(str::trim).filter(|s| !s.is_empty());
+    let want_fs = query.fs_kind.map(str::trim).filter(|s| !s.is_empty());
+    let want_path = normalize_dev(query.recorded_path);
+
+    let mut candidates: Vec<&'a DeviceDescriptor> = devices
+        .iter()
+        .filter(|d| d.size_bytes == query.source_size)
+        .filter(|d| {
+            // Reject hard disk-GUID contradictions.
+            if let (Some(want), Some(got)) = (want_disk_id, d.disk_uuid.as_deref()) {
+                if !ids_equal(want, got) {
+                    return false;
+                }
+            }
+            // Reject hard partition-GUID contradictions when the OS reports partition UUIDs.
+            if let Some(want) = want_part_guid {
+                let any_part_uuid = d.partitions.iter().any(|p| p.partition_uuid.is_some());
+                let matched = d.partitions.iter().any(|p| {
+                    p.partition_uuid
+                        .as_deref()
+                        .is_some_and(|g| ids_equal(want, g))
+                });
+                if any_part_uuid && !matched {
+                    return false;
+                }
+            }
+            // Reject hard volume-UUID contradictions on the matching partition.
+            if let Some(want) = want_vol_uuid {
+                if let Some((p, _)) = matching_partition(d, query) {
+                    if let Some(got) = p.volume_uuid.as_deref() {
+                        if !ids_equal(want, got) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return DeviceMatch::NotFound;
+    }
+
+    // 1. Strong unique UUID match (disk GUID, partition GUID, or volume/container UUID).
+    let strong: Vec<&'a DeviceDescriptor> = candidates
+        .iter()
+        .copied()
+        .filter(|d| {
+            let disk_hit = want_disk_id
+                .zip(d.disk_uuid.as_deref())
+                .is_some_and(|(w, g)| ids_equal(w, g));
+            let part_hit = want_part_guid.is_some_and(|w| {
+                d.partitions
+                    .iter()
+                    .any(|p| p.partition_uuid.as_deref().is_some_and(|g| ids_equal(w, g)))
+            });
+            let vol_hit = want_vol_uuid.is_some_and(|w| {
+                d.partitions
+                    .iter()
+                    .any(|p| p.volume_uuid.as_deref().is_some_and(|g| ids_equal(w, g)))
+            });
+            disk_hit || part_hit || vol_hit
+        })
+        .collect();
+    if let [only] = strong.as_slice() {
+        return DeviceMatch::Matched(only);
+    }
+    if !strong.is_empty() {
+        candidates = strong;
+    }
+
+    // 2. Partition geometry filtering when the session targeted a specific partition.
+    if query.target.partition.is_some() {
+        let with_geom: Vec<(&'a DeviceDescriptor, u8)> = candidates
+            .iter()
+            .copied()
+            .filter_map(|d| matching_partition(d, query).map(|(_, r)| (d, r)))
+            .collect();
+        if !with_geom.is_empty() {
+            let best = with_geom.iter().map(|(_, r)| *r).max().unwrap_or(0);
+            candidates = with_geom
+                .into_iter()
+                .filter(|(_, r)| *r == best)
+                .map(|(d, _)| d)
+                .collect();
+        } else {
+            // None of the size-matching drives has a partition with the recorded length.
+            // Keep only drives where the OS sees no partitions (e.g. damaged partition
+            // table) or that sit at the recorded path; reject drives with a clearly
+            // different healthy partition table at a different path.
+            candidates.retain(|d| d.partitions.is_empty() || normalize_dev(&d.path) == want_path);
+            if candidates.is_empty() {
+                return DeviceMatch::NotFound;
+            }
+        }
+    }
+
+    if let [only] = candidates.as_slice() {
+        return DeviceMatch::Matched(only);
+    }
+
+    // 3. Secondary metadata cues (volume label, filesystem type, device model name) to
+    //    disambiguate identical-capacity drives.
+    let score = |d: &&DeviceDescriptor| -> u32 {
+        let mut s = 0u32;
+        if let Some((p, _)) = matching_partition(d, query) {
+            if let (Some(w), Some(g)) = (want_vol_label, p.label.as_deref()) {
+                if g.trim().eq_ignore_ascii_case(w)
+                    || g.trim()
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{} (+", w.to_ascii_lowercase()))
+                {
+                    s += 8;
+                }
+            }
+            if let (Some(w), Some(g)) = (want_fs, p.fs_type.as_deref()) {
+                if fs_kind_matches(g, w) {
+                    s += 4;
+                }
+            }
+        } else if let Some(w) = want_vol_label {
+            if d.partitions.iter().any(|p| {
+                p.label
+                    .as_deref()
+                    .is_some_and(|g| g.trim().eq_ignore_ascii_case(w))
+            }) {
+                s += 4;
+            }
+        }
+        if let Some(w) = want_dev_name {
+            if d.name.trim().eq_ignore_ascii_case(w) {
+                s += 4;
+            }
+        }
+        if normalize_dev(&d.path) == want_path {
+            s += 2;
+        }
+        s
+    };
+
+    let best_score = candidates.iter().map(score).max().unwrap_or(0);
+    if best_score > 0 {
+        let top: Vec<&'a DeviceDescriptor> = candidates
+            .into_iter()
+            .filter(|d| score(d) == best_score)
+            .collect();
+        if let [only] = top.as_slice() {
+            return DeviceMatch::Matched(only);
+        }
+        return DeviceMatch::Ambiguous(top);
+    }
+
+    DeviceMatch::Ambiguous(candidates)
+}
+
 /// `true` when `path` is a character device (macOS `/dev/rdiskN`) or a Windows raw
 /// device, both of which only accept sector-aligned reads.
 fn needs_aligned_reads(path: &Path) -> bool {
@@ -1913,5 +2245,167 @@ pub(crate) mod tests {
             Source::open_encrypted_image(&p, "pw", &reg),
             Err(EngineError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn looks_like_raw_device_path_distinguishes_devices_from_images() {
+        for dev in [
+            "/dev/rdisk4",
+            "/dev/disk8",
+            "/dev/rdisk8s2",
+            "/dev/sdb",
+            "/dev/nvme0n1",
+            "/dev/mmcblk0",
+            "/dev/sr0",
+            "/dev/disk/by-id/usb-WD-1234",
+            r"\\.\PhysicalDrive1",
+            r"\\.\CdRom0",
+            r"\\?\Volume{0b1c2d3e-0000-1111-2222-333344445555}",
+        ] {
+            assert!(
+                looks_like_raw_device_path(Path::new(dev)),
+                "{dev} should be recognized as a raw device path"
+            );
+        }
+        for img in [
+            "/Users/justin/backup.img",
+            "/tmp/disk.dmg",
+            "/dev/shm/test.img",
+            r"C:\images\disk.raw",
+            "bib-virtual:cont-1",
+        ] {
+            assert!(
+                !looks_like_raw_device_path(Path::new(img)),
+                "{img} should NOT be treated as a raw device path"
+            );
+        }
+    }
+
+    #[test]
+    fn match_physical_device_relocates_renumbered_macos_drive_and_rejects_disk_image() {
+        use bib_io::DevicePartition;
+
+        let disk_image = DeviceDescriptor {
+            id: "disk4".into(),
+            path: "/dev/rdisk4".into(),
+            name: "Disk Image".into(),
+            size_bytes: 6_291_456,
+            sector_size: 512,
+            bus_type: BusType::Virtual,
+            ..DeviceDescriptor::default()
+        };
+        let wd_12tb = DeviceDescriptor {
+            id: "disk8".into(),
+            path: "/dev/rdisk8".into(),
+            name: "1KFBX-68EF5N".into(),
+            size_bytes: 12_000_138_625_024,
+            sector_size: 512,
+            is_removable: true,
+            bus_type: BusType::Usb,
+            partitions: vec![
+                DevicePartition {
+                    id: "disk8s1".into(),
+                    path: Some("/dev/rdisk8s1".into()),
+                    index: 1,
+                    offset_bytes: 20_480,
+                    size_bytes: 209_715_200,
+                    label: Some("EFI".into()),
+                    fs_type: Some("msdos".into()),
+                    is_system: true,
+                    ..DevicePartition::default()
+                },
+                DevicePartition {
+                    id: "disk8s2".into(),
+                    path: Some("/dev/rdisk8s2".into()),
+                    index: 2,
+                    offset_bytes: 209_735_680,
+                    size_bytes: 11_999_928_868_864,
+                    label: Some("12TB WD Red".into()),
+                    fs_type: Some("apfs".into()),
+                    partition_uuid: Some("11111111-2222-3333-4444-555555555555".into()),
+                    volume_uuid: Some("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE".into()),
+                    ..DevicePartition::default()
+                },
+            ],
+            ..DeviceDescriptor::default()
+        };
+
+        // Pre-fix legacy session: no SourceIdentity, recorded at /dev/rdisk4 before reboot.
+        let legacy_query = SessionDeviceQuery {
+            recorded_path: "/dev/rdisk4",
+            source_size: 12_000_138_625_024,
+            target: TargetSpec {
+                partition: Some(2),
+                offset_bytes: 209_735_680,
+                len_bytes: 11_999_928_868_864,
+            },
+            volume_label: None,
+            volume_uuid: None,
+            fs_kind: Some("apfs"),
+            identity: None,
+        };
+
+        // Relocates to /dev/rdisk8 instead of matching the 6 MiB Disk Image at /dev/rdisk4.
+        let attached = vec![disk_image.clone(), wd_12tb.clone()];
+        assert_eq!(
+            match_physical_device(&legacy_query, &attached),
+            DeviceMatch::Matched(&attached[1])
+        );
+
+        // When the 12 TB drive is unplugged, NEVER bind to the 6 MiB Disk Image at /dev/rdisk4.
+        let only_image = vec![disk_image.clone()];
+        assert_eq!(
+            match_physical_device(&legacy_query, &only_image),
+            DeviceMatch::NotFound
+        );
+
+        // Identical-capacity twin drives: disambiguated by volume/partition UUID or label,
+        // otherwise reported Ambiguous rather than guessing.
+        let mut twin = wd_12tb.clone();
+        twin.id = "disk9".into();
+        twin.path = "/dev/rdisk9".into();
+        twin.partitions[1].id = "disk9s2".into();
+        twin.partitions[1].label = Some("Backup 12TB".into());
+        twin.partitions[1].partition_uuid = Some("99999999-8888-7777-6666-555555555555".into());
+        twin.partitions[1].volume_uuid = Some("FFFFFFFF-EEEE-DDDD-CCCC-BBBBBBBBBBBB".into());
+
+        let both = vec![disk_image, wd_12tb, twin];
+        assert!(matches!(
+            match_physical_device(&legacy_query, &both),
+            DeviceMatch::Ambiguous(ref v) if v.len() == 2
+        ));
+
+        let by_uuid = SessionDeviceQuery {
+            volume_uuid: Some("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"),
+            ..legacy_query.clone()
+        };
+        assert_eq!(
+            match_physical_device(&by_uuid, &both),
+            DeviceMatch::Matched(&both[1])
+        );
+
+        let by_label = SessionDeviceQuery {
+            volume_label: Some("Backup 12TB"),
+            ..legacy_query.clone()
+        };
+        assert_eq!(
+            match_physical_device(&by_label, &both),
+            DeviceMatch::Matched(&both[2])
+        );
+
+        // Hard UUID contradiction rejects even a same-path, same-size drive.
+        let wrong_id = crate::session::SourceIdentity {
+            partition_guid: Some("00000000-0000-0000-0000-000000000001".into()),
+            ..Default::default()
+        };
+        let mismatched = SessionDeviceQuery {
+            recorded_path: "/dev/rdisk8",
+            identity: Some(&wrong_id),
+            ..legacy_query
+        };
+        assert_eq!(
+            match_physical_device(&mismatched, &both),
+            DeviceMatch::NotFound
+        );
     }
 }

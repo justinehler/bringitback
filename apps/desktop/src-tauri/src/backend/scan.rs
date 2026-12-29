@@ -241,13 +241,17 @@ pub(super) fn capitalize(s: &str) -> String {
     }
 }
 
-pub(super) struct ScanHandle {
-    pub(super) id: String,
+pub(super) struct SourceBinding {
     pub(super) device_id: String,
     pub(super) partition_id: Option<String>,
     pub(super) source_path: PathBuf,
-    pub(super) target: TargetChoice,
     pub(super) source_label: String,
+}
+
+pub(super) struct ScanHandle {
+    pub(super) id: String,
+    pub(super) binding: Mutex<SourceBinding>,
+    pub(super) target: TargetChoice,
     pub(super) mode: ScanMode,
     pub(super) engine_mode: bib_engine::ScanMode,
     pub(super) auto_name_carved: bool,
@@ -272,6 +276,43 @@ pub(super) struct ScanHandle {
 }
 
 impl ScanHandle {
+    pub(super) fn source_path(&self) -> PathBuf {
+        lock(&self.binding).source_path.clone()
+    }
+
+    pub(super) fn device_id(&self) -> String {
+        lock(&self.binding).device_id.clone()
+    }
+
+    pub(super) fn partition_id(&self) -> Option<String> {
+        lock(&self.binding).partition_id.clone()
+    }
+
+    pub(super) fn source_label(&self) -> String {
+        lock(&self.binding).source_label.clone()
+    }
+
+    pub(super) fn rebind_device(
+        &self,
+        desc: &DeviceDescriptor,
+        target_partition: Option<u32>,
+        volume_label: Option<&str>,
+    ) {
+        let mut b = lock(&self.binding);
+        b.device_id = desc.id.clone();
+        b.source_path = PathBuf::from(&desc.path);
+        b.partition_id = target_partition.map(|n| partition_id(&desc.id, Some(n)));
+        let part_name = target_partition
+            .and_then(|n| desc.partitions.iter().find(|p| p.index == n))
+            .and_then(|p| p.label.as_deref())
+            .filter(|l| !l.trim().is_empty())
+            .or_else(|| volume_label.filter(|l| !l.trim().is_empty()));
+        b.source_label = match part_name {
+            Some(p) => format!("{p} on {}", desc.name),
+            None => desc.name.clone(),
+        };
+    }
+
     pub(super) fn creds(&self) -> Option<UnlockCredentials> {
         lock(&self.creds).clone()
     }
@@ -308,11 +349,12 @@ impl ScanHandle {
                 )
             })
             .collect();
+        let binding = lock(&self.binding);
         crate::models::ScanSession {
             id: self.id.clone(),
-            device_id: self.device_id.clone(),
-            partition_id: self.partition_id.clone(),
-            source_label: self.source_label.clone(),
+            device_id: binding.device_id.clone(),
+            partition_id: binding.partition_id.clone(),
+            source_label: binding.source_label.clone(),
             fs: live.fs,
             mode: self.mode,
             state: live.state,
@@ -351,8 +393,8 @@ impl Backend {
         if let Some(existing) = lock(&self.inner.sessions)
             .values()
             .find(|h| {
-                h.device_id == req.device_id
-                    && h.partition_id == req.partition_id
+                h.device_id() == req.device_id
+                    && h.partition_id() == req.partition_id
                     && matches!(lock(&h.live).state, ScanState::Running | ScanState::Paused)
             })
             .cloned()
@@ -442,11 +484,13 @@ impl Backend {
         let creds = self.creds_for(&req.device_id, req.partition_id.as_deref());
         let h = Arc::new(ScanHandle {
             id: id.clone(),
-            device_id: req.device_id.clone(),
-            partition_id: req.partition_id.clone(),
-            source_path: path,
+            binding: Mutex::new(SourceBinding {
+                device_id: req.device_id.clone(),
+                partition_id: req.partition_id.clone(),
+                source_path: path,
+                source_label,
+            }),
             target: resolved_target,
-            source_label,
             mode: req.mode,
             engine_mode,
             auto_name_carved: req.auto_name_carved.unwrap_or(false),
@@ -472,8 +516,8 @@ impl Backend {
             if let Some(existing) = sessions
                 .values()
                 .find(|cur| {
-                    cur.device_id == req.device_id
-                        && cur.partition_id == req.partition_id
+                    cur.device_id() == req.device_id
+                        && cur.partition_id() == req.partition_id
                         && matches!(
                             lock(&cur.live).state,
                             ScanState::Running | ScanState::Paused
@@ -602,17 +646,42 @@ impl Backend {
         }
         // Wrap the background scan's block device so interactive previews and recovery
         // preempt sequential scan sweeps cleanly instead of queuing behind them.
-        let gate = self.inner.io_priority.gate(&h.source_path);
+        let mut session = EngineSession::open_or_create(&h.main.path)?;
+        let reader = EngineSession::open(&h.main.path)?;
+        let current_path = h.source_path();
+        let (resolved_path, raw_source) =
+            if session.scan_meta()?.is_some() && looks_like_raw_device_path(&current_path) {
+                let (p, src) = open_session_source(&self.inner, &session, Some(&current_path))?;
+                if p != current_path {
+                    let p_str = p.to_string_lossy();
+                    let desc = lock(&self.inner.physical)
+                        .iter()
+                        .find(|d| d.path == p_str)
+                        .cloned();
+                    let vol = session.volume().ok().flatten();
+                    let meta = session.scan_meta().ok().flatten();
+                    if let Some(desc) = desc {
+                        h.rebind_device(
+                            &desc,
+                            meta.and_then(|m| m.target.partition),
+                            vol.as_ref().and_then(|v| v.label.as_deref()),
+                        );
+                    } else {
+                        lock(&h.binding).source_path = p.clone();
+                    }
+                }
+                (p, src)
+            } else {
+                (current_path.clone(), self.open_source(&current_path)?)
+            };
+        let gate = self.inner.io_priority.gate(&resolved_path);
         let stop_reads = Arc::clone(stop);
-        let raw_source = self.open_source(&h.source_path)?;
         h.main.seed_source(raw_source.clone());
         let source =
             raw_source.map_device(move |d| Arc::new(PacedBlockDevice::new(d, gate, stop_reads)));
         if stop.load(Ordering::Acquire) {
             return Ok(ScanStatus::Cancelled);
         }
-        let mut session = EngineSession::open_or_create(&h.main.path)?;
-        let reader = EngineSession::open(&h.main.path)?;
         let config = ScanConfig {
             target: h.target,
             mode: h.engine_mode,
@@ -1123,9 +1192,7 @@ impl Backend {
         if stopped() {
             return;
         }
-        let dedup_changed = deduplicate(&ctx)
-            .map(|r| r.duplicates > 0)
-            .unwrap_or(false);
+        let dedup_changed = deduplicate(&ctx).map(|r| r.duplicates > 0).unwrap_or(false);
         if stopped() {
             return;
         }
@@ -1263,9 +1330,57 @@ impl Backend {
             self.emit_progress(&h, true);
             Err(err)
         };
-        if !self.source_available(&h.source_path) {
+        let current_path = h.source_path();
+        if looks_like_raw_device_path(&current_path) {
+            if let Ok(mut s) = EngineSession::open(&h.main.path) {
+                if let Ok(Some(meta)) = s.scan_meta() {
+                    let volume = s.volume().ok().flatten();
+                    let identity = s.source_identity().ok().flatten();
+                    let current_str = current_path.to_string_lossy();
+                    let query =
+                        session_query(&current_str, &meta, volume.as_ref(), identity.as_ref());
+                    let (devices, res) = resolve_session_physical(&self.inner, &query, true);
+                    match res {
+                        PhysicalResolution::Matched(desc) => {
+                            let changed = desc.path != meta.source_path
+                                || Path::new(&desc.path) != current_path;
+                            if changed {
+                                h.rebind_device(
+                                    &desc,
+                                    meta.target.partition,
+                                    volume.as_ref().and_then(|v| v.label.as_deref()),
+                                );
+                                if h.creds().is_none() {
+                                    if let Some(c) =
+                                        self.creds_for(&desc.id, h.partition_id().as_deref())
+                                    {
+                                        *lock(&h.creds) = Some(c);
+                                    }
+                                }
+                                let _ = s.update_source_path(&desc.path);
+                                self.checkpoint_recent_with(&s);
+                            }
+                        }
+                        PhysicalResolution::Ambiguous(_) => {
+                            // `scan_pass` opens candidates and disambiguates on disk.
+                        }
+                        PhysicalResolution::NotFound => {
+                            if !(devices.is_empty()
+                                && bib_engine::devices::is_raw_device_path(&current_path))
+                            {
+                                return unclaim(BridgeError::NotFound(missing_drive_message(
+                                    &meta,
+                                    volume.as_ref(),
+                                    identity.as_ref(),
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !self.source_available(&current_path) {
             return unclaim(BridgeError::NotFound(
-                if virtual_dev::is_virtual_path(&h.source_path) {
+                if virtual_dev::is_virtual_path(&current_path) {
                     "This drive isn't available: unlock the volume, assemble the array or \
                      connect the drive again to continue."
                         .to_string()
@@ -1273,7 +1388,7 @@ impl Backend {
                     format!(
                         "{} isn't available. Connect the drive or put the disk image back to \
                          continue.",
-                        h.source_path.display()
+                        current_path.display()
                     )
                 },
             ));
@@ -1430,12 +1545,12 @@ impl Backend {
         {
             return Ok(h.snapshot());
         }
-        let (meta, volume) = {
+        let (meta, volume, identity) = {
             let s = EngineSession::open(&canonical)?;
             let meta = s.scan_meta()?.ok_or_else(|| {
                 BridgeError::InvalidInput("This scan file doesn't contain a scan yet.".into())
             })?;
-            (meta, s.volume()?)
+            (meta, s.volume()?, s.source_identity()?)
         };
         if is_network_source_path(&meta.source_path) {
             return Err(BridgeError::InvalidInput(
@@ -1444,7 +1559,7 @@ impl Backend {
                     .into(),
             ));
         }
-        let source_path = PathBuf::from(&meta.source_path);
+        let mut source_path = PathBuf::from(&meta.source_path);
         let virtual_ids = virtual_dev::is_virtual_path(&source_path)
             .then(|| self.ids_for_source_path(&meta.source_path))
             .flatten();
@@ -1454,10 +1569,27 @@ impl Backend {
             self.register_image(&source_path)
                 .map(|d| d.id)
                 .unwrap_or_else(|_| format!("missing:{}", meta.source_path))
+        } else if looks_like_raw_device_path(&source_path) {
+            let query = session_query(&meta.source_path, &meta, volume.as_ref(), identity.as_ref());
+            let (_, res) = resolve_session_physical(&self.inner, &query, true);
+            match res {
+                PhysicalResolution::Matched(desc) => {
+                    if desc.path != meta.source_path {
+                        source_path = PathBuf::from(&desc.path);
+                        if let Ok(mut rw) = EngineSession::open(&canonical) {
+                            let _ = rw.update_source_path(&desc.path);
+                        }
+                    }
+                    desc.id
+                }
+                PhysicalResolution::Ambiguous(_) | PhysicalResolution::NotFound => {
+                    format!("missing:{}", meta.source_path)
+                }
+            }
         } else {
             self.physical_cached()
                 .iter()
-                .find(|d| d.path == meta.source_path)
+                .find(|d| d.path == meta.source_path && d.size_bytes == meta.source_size)
                 .map(|d| d.id.clone())
                 .unwrap_or_else(|| format!("missing:{}", meta.source_path))
         };
@@ -1472,7 +1604,19 @@ impl Backend {
         let device_name = device
             .as_ref()
             .map(|d| d.name.clone())
+            .or_else(|| identity.as_ref().and_then(|i| i.device_name.clone()))
             .unwrap_or_else(|| display_name(&source_path));
+        let source_label = match &partition {
+            Some(p) => format!("{} on {device_name}", p.name),
+            None => match volume
+                .as_ref()
+                .and_then(|v| v.label.as_deref())
+                .filter(|l| !l.trim().is_empty())
+            {
+                Some(l) => format!("{l} on {device_name}"),
+                None => device_name,
+            },
+        };
         let state = match meta.status {
             ScanStatus::Completed => ScanState::Done,
             ScanStatus::Failed => ScanState::Failed,
@@ -1504,20 +1648,19 @@ impl Backend {
         let id = self.next_id("scan");
         let h = Arc::new(ScanHandle {
             id: id.clone(),
-            device_id,
-            partition_id: if matches!(&virtual_ids, Some((_, Some(_)))) {
-                Some(pid.clone())
-            } else {
-                meta.target.partition.map(|_| pid.clone())
-            },
-            source_path,
+            binding: Mutex::new(SourceBinding {
+                device_id,
+                partition_id: if matches!(&virtual_ids, Some((_, Some(_)))) {
+                    Some(pid.clone())
+                } else {
+                    meta.target.partition.map(|_| pid.clone())
+                },
+                source_path,
+                source_label,
+            }),
             target: match meta.target.partition {
                 Some(n) => TargetChoice::Partition(n),
                 None => TargetChoice::WholeDevice,
-            },
-            source_label: match &partition {
-                Some(p) => format!("{} on {device_name}", p.name),
-                None => device_name,
             },
             mode: match meta.mode {
                 bib_engine::ScanMode::FastOnly => ScanMode::Quick,
@@ -1792,5 +1935,141 @@ mod tests {
         assert!(!is_network_source_path_for(r"C:\x.img::apfs@1", true));
         // POSIX paths stay local off Windows.
         assert!(!is_network_source_path_for("/dev/sdb", false));
+    }
+
+    #[test]
+    fn load_session_and_recent_relocate_renumbered_raw_drive() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn scan_event(&self, _: &str, _: &ScanEvent) {}
+            fn recovery_progress(&self, _: &RecoveryProgress) {}
+            fn imaging_progress(&self, _: &ImagingProgress) {}
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let session_path = tmp.path().join("scan-12tb.bibscan");
+        let mut s = EngineSession::create(&session_path).unwrap();
+        let now = now_ms();
+        // Simulate an existing in-progress scan recorded on /dev/rdisk4 before a reboot.
+        s.put_scan_meta_for_test(&bib_engine::ScanMeta {
+            source_path: "/dev/rdisk4".into(),
+            source_size: 12_000_138_625_024,
+            target: bib_engine::TargetSpec {
+                partition: Some(2),
+                offset_bytes: 209_735_680,
+                len_bytes: 11_999_928_868_864,
+            },
+            mode: bib_engine::ScanMode::FullWithCarve,
+            history_id: None,
+            status: ScanStatus::Running,
+            started_at: now - 60_000,
+            updated_at: now - 10_000,
+            finished_at: None,
+            metadata_mode: Some(bib_engine::ScanMode::FullWithCarve),
+            carve_done: false,
+            carve_checkpoint: 1_000_000_000,
+            carve_total: 11_999_928_868_864,
+            error: None,
+        })
+        .unwrap();
+        drop(s);
+
+        let disk_image = DeviceDescriptor {
+            id: "disk4".into(),
+            path: "/dev/rdisk4".into(),
+            name: "Disk Image".into(),
+            size_bytes: 6_291_456,
+            sector_size: 512,
+            bus_type: bib_io::BusType::Virtual,
+            ..DeviceDescriptor::default()
+        };
+        let wd_12tb = DeviceDescriptor {
+            id: "disk8".into(),
+            path: "/dev/rdisk8".into(),
+            name: "1KFBX-68EF5N".into(),
+            size_bytes: 12_000_138_625_024,
+            sector_size: 512,
+            is_removable: true,
+            bus_type: bib_io::BusType::Usb,
+            partitions: vec![
+                bib_io::DevicePartition {
+                    id: "disk8s1".into(),
+                    path: Some("/dev/rdisk8s1".into()),
+                    index: 1,
+                    offset_bytes: 20_480,
+                    size_bytes: 209_715_200,
+                    label: Some("EFI".into()),
+                    fs_type: Some("msdos".into()),
+                    is_system: true,
+                    ..bib_io::DevicePartition::default()
+                },
+                bib_io::DevicePartition {
+                    id: "disk8s2".into(),
+                    path: Some("/dev/rdisk8s2".into()),
+                    index: 2,
+                    offset_bytes: 209_735_680,
+                    size_bytes: 11_999_928_868_864,
+                    label: Some("12TB WD Red".into()),
+                    fs_type: Some("apfs".into()),
+                    ..bib_io::DevicePartition::default()
+                },
+            ],
+            ..DeviceDescriptor::default()
+        };
+
+        // 1. When ONLY the 6 MiB Disk Image occupies /dev/rdisk4 (12 TB drive unplugged):
+        //    must NEVER bind to "Disk Image", recent says unavailable, resume fails cleanly.
+        let b_missing = Backend::new(tmp.path().to_path_buf(), Arc::new(NoopSink));
+        b_missing
+            .inner
+            .freeze_physical
+            .store(true, Ordering::Relaxed);
+        *lock(&b_missing.inner.physical) = vec![disk_image.clone()];
+
+        let recent_missing = b_missing.list_recent_sessions().unwrap();
+        assert_eq!(recent_missing.len(), 1);
+        assert!(!recent_missing[0].source_available);
+        assert_ne!(recent_missing[0].source_label, "Disk Image");
+
+        let loaded_missing = b_missing
+            .load_session(session_path.to_str().unwrap())
+            .unwrap();
+        assert!(loaded_missing.device_id.starts_with("missing:"));
+        assert_ne!(loaded_missing.source_label, "Disk Image");
+        let resume_err = b_missing.resume_scan(&loaded_missing.id).unwrap_err();
+        assert!(
+            resume_err.to_string().contains("isn't connected"),
+            "unexpected error: {resume_err}"
+        );
+        b_missing.close_session(&loaded_missing.id).unwrap();
+
+        // 2. When the 12 TB drive is attached as /dev/rdisk8 while /dev/rdisk4 is Disk Image:
+        //    recent list and load_session automatically relocate to /dev/rdisk8!
+        let b_relocated = Backend::new(tmp.path().to_path_buf(), Arc::new(NoopSink));
+        b_relocated
+            .inner
+            .freeze_physical
+            .store(true, Ordering::Relaxed);
+        *lock(&b_relocated.inner.physical) = vec![disk_image, wd_12tb];
+
+        let recent = b_relocated.list_recent_sessions().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].source_available);
+        assert_eq!(recent[0].source_label, "1KFBX-68EF5N");
+
+        let loaded = b_relocated
+            .load_session(session_path.to_str().unwrap())
+            .unwrap();
+        assert_eq!(loaded.device_id, "disk8");
+        assert_eq!(loaded.partition_id.as_deref(), Some("disk8:p2"));
+        assert_eq!(loaded.source_label, "12TB WD Red on 1KFBX-68EF5N");
+        // Verify SQLite scan.source_path was persisted with the relocated node too.
+        let reloaded_meta = EngineSession::open(&session_path)
+            .unwrap()
+            .scan_meta()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded_meta.source_path, "/dev/rdisk8");
+        b_relocated.close_session(&loaded.id).unwrap();
     }
 }

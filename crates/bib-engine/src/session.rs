@@ -408,6 +408,30 @@ impl HealthState {
     }
 }
 
+/// Persistent identifiers for a scanned source so raw physical drives whose OS device
+/// node changes across reboots (`/dev/rdiskN`, `/dev/sdX`, `\\.\PhysicalDriveN`) can be
+/// relocated safely without confusing two drives.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceIdentity {
+    /// GPT disk GUID or MBR disk signature (`PartitionTable::disk_id`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_id: Option<String>,
+    /// GPT unique partition GUID (`PartitionInfo::guid`) of the scanned partition, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_guid: Option<String>,
+    /// Hardware or OS display name of the scanned device (e.g. model name), used when the
+    /// drive is disconnected and as a secondary match cue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+}
+
+impl SourceIdentity {
+    /// `true` when no persistent identity fields are populated.
+    pub fn is_empty(&self) -> bool {
+        self.disk_id.is_none() && self.partition_guid.is_none() && self.device_name.is_none()
+    }
+}
+
 /// How a scan's state is recorded in its session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanMeta {
@@ -2027,6 +2051,50 @@ impl ScanSession {
                 size_to_db(m.carve_total),
                 m.error,
             ],
+        )?;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn put_scan_meta_for_test(&mut self, m: &ScanMeta) -> Result<()> {
+        self.put_scan_meta(m)
+    }
+
+    /// Updates the recorded source path (used when a raw physical drive is relocated to a
+    /// new OS device node after a restart).
+    pub fn update_source_path(&mut self, path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE scan SET source_path = ?1 WHERE id = 1",
+            params![path],
+        )?;
+        Ok(())
+    }
+
+    /// Persistent source identifiers recorded for this session (disk GUID / MBR signature,
+    /// partition GUID, device name), if any.
+    pub fn source_identity(&self) -> Result<Option<SourceIdentity>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'source_identity'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match raw {
+            Some(s) => serde_json::from_str(&s).ok(),
+            None => None,
+        })
+    }
+
+    /// Records persistent source identifiers for this session in the `meta` table.
+    pub fn set_source_identity(&mut self, identity: &SourceIdentity) -> Result<()> {
+        if identity.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('source_identity', ?1)",
+            params![serde_json::to_string(identity)?],
         )?;
         Ok(())
     }

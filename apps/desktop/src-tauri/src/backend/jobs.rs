@@ -637,7 +637,7 @@ impl Backend {
     ) -> BridgeResult<(PathBuf, TargetChoice)> {
         if let Some(sid) = session_id {
             let h = self.handle(sid)?;
-            return Ok((h.source_path.clone(), h.target));
+            return Ok((h.source_path(), h.target));
         }
         let device_id = device_id.ok_or_else(|| {
             BridgeError::InvalidInput("Choose a scan, drive or partition to search.".into())
@@ -1143,7 +1143,7 @@ impl Backend {
     pub fn start_duplicate_scan(&self, session_id: &str) -> BridgeResult<String> {
         let h = self.handle(session_id)?;
         let session_id = session_id.to_string();
-        let job_source = Some(h.source_path.clone());
+        let job_source = Some(h.source_path());
         self.spawn_job(
             "dedup",
             JobKind::DuplicateScan,
@@ -1264,7 +1264,7 @@ impl Backend {
         let view = h.active_view();
         let session_id = session_id.to_string();
         let backup_dir = backup_dir.to_string();
-        let job_source = Some(h.source_path.clone());
+        let job_source = Some(h.source_path());
         self.spawn_job(
             "backupdiff",
             JobKind::BackupDiff,

@@ -1090,6 +1090,7 @@ fn smr_fields_and_deep_verify_and_backward_compat_requests() {
         is_optical: false,
         trim_likely: true,
         bus_type: BusType::Sata,
+        disk_uuid: None,
         partitions: Vec::new(),
     };
     let mut smart = SmartHealth {
@@ -1118,6 +1119,7 @@ fn smr_fields_and_deep_verify_and_backward_compat_requests() {
         is_optical: false,
         trim_likely: true,
         bus_type: BusType::Nvme,
+        disk_uuid: None,
         partitions: Vec::new(),
     };
     let wire_ssd = convert::physical_device(&ssd_desc, None);

@@ -54,6 +54,18 @@ pub struct RecentSession {
     pub fs_kind: Option<String>,
     /// Volume label, if any.
     pub volume_label: Option<String>,
+    /// Filesystem or APFS container UUID, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_uuid: Option<String>,
+    /// Persistent disk identifier (GPT disk GUID / MBR signature), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_id: Option<String>,
+    /// Persistent GPT partition GUID, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_guid: Option<String>,
+    /// Hardware or OS display name of the scanned device, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     /// Recorded scan status.
     pub status: ScanStatus,
     /// Files recovered from filesystem metadata.
@@ -101,6 +113,7 @@ impl RecentSession {
             return Ok(None);
         };
         let volume = session.volume()?;
+        let identity = session.source_identity()?;
         let (entries_found, carved_found) = match counts {
             Some(c) => c,
             None => session.found_counts()?,
@@ -129,7 +142,11 @@ impl RecentSession {
             target: meta.target,
             mode: meta.mode,
             fs_kind: volume.as_ref().map(|v| v.kind.as_str().to_string()),
-            volume_label: volume.and_then(|v| v.label),
+            volume_label: volume.as_ref().and_then(|v| v.label.clone()),
+            volume_uuid: volume.and_then(|v| v.uuid),
+            disk_id: identity.as_ref().and_then(|i| i.disk_id.clone()),
+            partition_guid: identity.as_ref().and_then(|i| i.partition_guid.clone()),
+            device_name: identity.and_then(|i| i.device_name),
             status: meta.status,
             entries_found,
             carved_found,
