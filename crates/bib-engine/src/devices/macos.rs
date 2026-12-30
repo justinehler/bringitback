@@ -237,6 +237,11 @@ where
         .filter(|v| !is_os_apfs_volume(v, has_data))
         .collect();
 
+    let container_uuid = info_fn(&container.id)
+        .as_ref()
+        .and_then(|d| s(d, "APFSContainerUUID").or_else(|| s(d, "DiskUUID")))
+        .map(str::to_string);
+
     if container.os_internal || user_vols.is_empty() {
         let label = non_snaps
             .first()
@@ -248,7 +253,7 @@ where
             used_bytes: None,
             is_system: true,
             is_encrypted: false,
-            volume_uuid: None,
+            volume_uuid: container_uuid,
         };
     }
 
@@ -270,7 +275,7 @@ where
             used_bytes: None,
             is_system: true,
             is_encrypted: false,
-            volume_uuid: None,
+            volume_uuid: container_uuid,
         };
     };
 
@@ -292,10 +297,14 @@ where
     let is_encrypted = info
         .as_ref()
         .is_some_and(|d| b(d, "FileVault").unwrap_or(false) || b(d, "Encryption").unwrap_or(false));
-    let volume_uuid = info
-        .as_ref()
-        .and_then(|d| s(d, "APFSContainerUUID").or_else(|| s(d, "VolumeUUID")))
-        .map(str::to_string);
+    // For APFS, `fs-apfs` reports the container UUID (`nx_uuid`), which macOS exposes on
+    // the synthesized container disk (`DiskUUID`), NOT the individual APFS volume's
+    // `VolumeUUID`.
+    let volume_uuid = container_uuid.or_else(|| {
+        info.as_ref()
+            .and_then(|d| s(d, "APFSContainerUUID"))
+            .map(str::to_string)
+    });
 
     FoldedApfs {
         label,
@@ -679,13 +688,22 @@ mod tests {
             "disk8s2" => {
                 r#"<plist version="1.0"><dict>
                 <key>Content</key><string>Apple_APFS</string>
+                <key>DiskUUID</key><string>D0CF0072-E6A7-4A09-926C-0D45DB73674A</string>
                 <key>PartitionMapPartitionOffset</key><integer>209735680</integer>
+                <key>TotalSize</key><integer>11999928868864</integer>
+            </dict></plist>"#
+            }
+            "disk9" => {
+                r#"<plist version="1.0"><dict>
+                <key>Content</key><string>EF57347C-0000-11AA-AA11-00306543ECAC</string>
+                <key>DiskUUID</key><string>0566202C-171B-4A75-8357-E8AB8C504587</string>
                 <key>TotalSize</key><integer>11999928868864</integer>
             </dict></plist>"#
             }
             "disk9s1" => {
                 r#"<plist version="1.0"><dict>
                 <key>VolumeName</key><string>12TB WD Red</string>
+                <key>VolumeUUID</key><string>024D4819-2DE5-467B-80B3-C8AE8EA86466</string>
                 <key>MountPoint</key><string>/Volumes/12TB WD Red</string>
                 <key>CapacityInUse</key><integer>2738211221504</integer>
                 <key>FileVault</key><false/>
@@ -734,6 +752,15 @@ mod tests {
         );
         assert_eq!(external.partitions[1].used_bytes, Some(2_738_211_221_504));
         assert!(!external.partitions[1].is_encrypted);
+        assert_eq!(
+            external.partitions[1].partition_uuid.as_deref(),
+            Some("D0CF0072-E6A7-4A09-926C-0D45DB73674A")
+        );
+        // Must expose the APFS container UUID (`disk9` DiskUUID), not `disk9s1`'s VolumeUUID.
+        assert_eq!(
+            external.partitions[1].volume_uuid.as_deref(),
+            Some("0566202C-171B-4A75-8357-E8AB8C504587")
+        );
     }
 
     #[test]

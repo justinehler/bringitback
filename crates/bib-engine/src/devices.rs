@@ -560,16 +560,11 @@ pub fn match_physical_device<'a>(
                     return false;
                 }
             }
-            // Reject hard volume-UUID contradictions on the matching partition.
-            if let Some(want) = want_vol_uuid {
-                if let Some((p, _)) = matching_partition(d, query) {
-                    if let Some(got) = p.volume_uuid.as_deref() {
-                        if !ids_equal(want, got) {
-                            return false;
-                        }
-                    }
-                }
-            }
+            // Note: do NOT hard-disqualify on `volume_uuid` mismatch here, because OS
+            // tools and filesystem drivers can format or scope volume UUIDs differently
+            // (e.g. macOS synthetic UUIDs for FAT/HFS+ vs on-disk serials, or APFS
+            // container UUID vs individual volume UUID). Matching `volume_uuid` is still
+            // used below as a strong positive match to pick the right drive.
             true
         })
         .collect();
@@ -2401,11 +2396,22 @@ pub(crate) mod tests {
         let mismatched = SessionDeviceQuery {
             recorded_path: "/dev/rdisk8",
             identity: Some(&wrong_id),
-            ..legacy_query
+            ..legacy_query.clone()
         };
         assert_eq!(
             match_physical_device(&mismatched, &both),
             DeviceMatch::NotFound
+        );
+
+        // OS-formatted volume UUID differences (e.g. macOS synthetic HFS+/FAT UUID vs
+        // driver serial) must not falsely reject the only size+partition-matching drive.
+        let diff_vol_uuid_format = SessionDeviceQuery {
+            volume_uuid: Some("0123456789ABCDEF"),
+            ..legacy_query
+        };
+        assert_eq!(
+            match_physical_device(&diff_vol_uuid_format, &attached),
+            DeviceMatch::Matched(&attached[1])
         );
     }
 }
