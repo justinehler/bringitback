@@ -49,7 +49,7 @@ jobs:
           - macos-apfs-filevault-and-carve
           - macos-hfsplus-exfat-fat32
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build bib CLI (release)
@@ -80,7 +80,7 @@ jobs:
           - linux-ntfs-exfat-fat32
           - linux-crypto-raid-e01
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install filesystem & storage tools
@@ -115,7 +115,7 @@ jobs:
           - windows-ntfs-quickformat-carve
           - windows-exfat-fat32
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build bib CLI (release)
@@ -144,7 +144,7 @@ jobs:
           - macos-latest
           - windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run bib-engine drive_stress (if present)
