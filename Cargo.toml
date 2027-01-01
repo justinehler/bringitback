@@ -66,12 +66,12 @@ apfs-testgen = { path = "crates/apfs-testgen" }
 # and the PNG encoder. No C libraries, no default features.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "bmp", "webp", "hdr", "exr"] }
 memchr = "2.7"
-miniz_oxide = "0.8"
+miniz_oxide = "0.9"
 # Pure-Rust Zstandard decoder (bounded wrappers in `bib_io::codec::zstd`).
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 unicode-normalization = "0.1"
 # Wipes secrets (passwords, keys) from memory on drop.
 zeroize = "1"
