@@ -97,7 +97,11 @@ function applyProgress(jobId: string, next: RecoveryProgress) {
         if (actuallyRecovered.length > 0 && app.session?.id === job.sessionId) {
           app.toggleSelect(actuallyRecovered, false);
         }
-        window.dispatchEvent(new CustomEvent("bib:recovered", { detail: { sessionId: job.sessionId, ids: backendIds } }));
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("bib:recovered", { detail: { sessionId: job.sessionId, ids: backendIds } }));
+        } else if (!app.session || app.session.id === job.sessionId) {
+          app.markRecovered(backendIds);
+        }
       })
       .catch(() => {
         if (next.skipped > 0) return;
@@ -105,7 +109,11 @@ function applyProgress(jobId: string, next: RecoveryProgress) {
         if (fallbackIds.length > 0 && app.session?.id === job.sessionId) {
           app.toggleSelect(fallbackIds, false);
         }
-        window.dispatchEvent(new CustomEvent("bib:recovered", { detail: { sessionId: job.sessionId, ids: fallbackIds } }));
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("bib:recovered", { detail: { sessionId: job.sessionId, ids: fallbackIds } }));
+        } else if (!app.session || app.session.id === job.sessionId) {
+          app.markRecovered(fallbackIds);
+        }
       });
   }
 

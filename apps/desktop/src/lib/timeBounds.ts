@@ -15,7 +15,9 @@ export function parseDateBound(value: string | null, end: boolean): number | nul
   const dateOnly = /^\d{4}-\d{2}-\d{2}$/.exec(value);
   if (dateOnly) {
     const [y, m, d] = value.split("-").map(Number) as [number, number, number];
-    return end ? new Date(y, m - 1, d + 1).getTime() - 1 : new Date(y, m - 1, d).getTime();
+    const start = new Date(y, m - 1, d);
+    if (start.getFullYear() !== y || start.getMonth() !== m - 1 || start.getDate() !== d) return null;
+    return end ? new Date(y, m - 1, d + 1).getTime() - 1 : start.getTime();
   }
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;

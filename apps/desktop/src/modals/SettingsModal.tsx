@@ -17,8 +17,19 @@ export function openSettings(action?: SettingsAction) {
 }
 
 const APP_VERSION = pkg.version;
-const ver = (v: string) => `v${v.replace(/^v/i, "")}`;
+export const formatVersionTag = (v: string) => `v${v.replace(/^v/i, "")}`;
+const ver = formatVersionTag;
 const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+// Prefer full Markdown release notes from GitHub Releases over a bare release URL in latest.json.
+export function pickUpdateNotes(releaseNotes: string | null | undefined, nativeNotes: string | null | undefined): string | null {
+  const clean = (s: string | null | undefined) => s?.trim() || null;
+  const r = clean(releaseNotes);
+  const n = clean(nativeNotes);
+  if (r) return r;
+  if (n && !/^https?:\/\/\S+$/i.test(n)) return n;
+  return n;
+}
 
 export function SettingsModal() {
   const { t } = useTranslation();
@@ -47,16 +58,6 @@ export function SettingsModal() {
   const busy = useRef({ checking: false, exporting: false });
 
   const shownUpdate = update ?? availableUpdate;
-
-  // Prefer full Markdown release notes from GitHub Releases over a bare release URL in latest.json.
-  const pickUpdateNotes = (releaseNotes: string | null | undefined, nativeNotes: string | null | undefined): string | null => {
-    const clean = (s: string | null | undefined) => s?.trim() || null;
-    const r = clean(releaseNotes);
-    const n = clean(nativeNotes);
-    if (r) return r;
-    if (n && !/^https?:\/\/\S+$/i.test(n)) return n;
-    return n;
-  };
 
   const checkUpdates = async () => {
     if (busy.current.checking) return;

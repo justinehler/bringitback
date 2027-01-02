@@ -45,7 +45,7 @@ export async function saveCurrentSession() {
 }
 
 /** Keeps a suggested file name portable: no path separators or characters Windows rejects. */
-const safeFileName = (s: string) =>
+export const safeFileName = (s: string) =>
   s
     .replace(/[\\/:*?"<>|\u0000-\u001f›]+/g, "-")
     .replace(/\s+/g, " ")

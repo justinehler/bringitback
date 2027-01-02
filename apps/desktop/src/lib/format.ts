@@ -52,14 +52,20 @@ export function getNameCollator(): Intl.Collator {
 export function formatBytes(bytes: number, digits = 1): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "—";
   const loc = ensureFormatters();
-  if (bytes < 1000) return `${numFmt.format(Math.round(bytes))} B`;
+  const rounded = Math.round(bytes) || 0;
+  if (rounded < 1000) return `${numFmt.format(rounded)} B`;
   let v = bytes;
   let u = 0;
   while (v >= 1000 && u < UNITS.length - 1) {
     v /= 1000;
     u++;
   }
-  const d = v >= 100 ? 0 : digits;
+  let d = v >= 100 ? 0 : digits;
+  if (u < UNITS.length - 1 && Number(v.toFixed(d)) >= 1000) {
+    v /= 1000;
+    u++;
+    d = v >= 100 ? 0 : digits;
+  }
   let fmt = fixedNumFmts.get(d);
   if (!fmt) {
     fmt = new Intl.NumberFormat(loc, {
@@ -72,6 +78,7 @@ export function formatBytes(bytes: number, digits = 1): string {
 }
 
 export function formatRate(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec < 0) return "—";
   return `${formatBytes(bytesPerSec)}/s`;
 }
 
@@ -91,6 +98,7 @@ export function formatDuration(sec: number | null): string {
 }
 
 export function formatClock(sec: number): string {
+  if (!Number.isFinite(sec)) return "—";
   const s = Math.max(0, Math.floor(sec));
   const m = Math.floor(s / 60);
   const h = Math.floor(m / 60);

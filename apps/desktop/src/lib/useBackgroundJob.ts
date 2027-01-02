@@ -55,6 +55,199 @@ export interface UseBackgroundJobResult<TProgress extends JobProgressBase, TArgs
   reset: () => void;
 }
 
+export interface BackgroundJobState<TProgress extends JobProgressBase> extends JobStatusFlags {
+  progress: TProgress | null;
+  starting: boolean;
+}
+
+export interface BackgroundJobController<TProgress extends JobProgressBase, TArgs extends unknown[]> {
+  getState(): BackgroundJobState<TProgress>;
+  setOptions(next: UseBackgroundJobOptions<TProgress, TArgs>): void;
+  start(...args: TArgs): Promise<void>;
+  cancel(): void;
+  reset(): void;
+  mount(): void;
+  setOpen(open: boolean): void;
+  setResetKey(resetKey: unknown): void;
+  unmount(): void;
+}
+
+/**
+ * Pure, React-independent lifecycle controller for modal-hosted background jobs:
+ * start, subscription, stale-event guarding, user cancellation, close/unmount
+ * teardown, resetKey invalidation, and error/retry recovery.
+ */
+export function createBackgroundJobController<TProgress extends JobProgressBase, TArgs extends unknown[]>(
+  initialOptions: UseBackgroundJobOptions<TProgress, TArgs>,
+  onChange: (state: BackgroundJobState<TProgress>) => void = () => {},
+): BackgroundJobController<TProgress, TArgs> {
+  let opts = initialOptions;
+  let progress: TProgress | null = null;
+  let starting = false;
+  let unsub: Unsubscribe | null = null;
+  let activeJobId: string | null = null;
+  let epoch = 0;
+  let mounted = true;
+  let open = initialOptions.open;
+  let prevResetKey = initialOptions.resetKey;
+
+  const snapshot = (): BackgroundJobState<TProgress> => ({
+    progress,
+    starting,
+    ...deriveJobStatus(progress, starting),
+  });
+
+  const emit = () => {
+    if (mounted) onChange(snapshot());
+  };
+
+  const isRunning = () => starting || progress?.state === "running";
+
+  const stopListening = () => {
+    unsub?.();
+    unsub = null;
+  };
+
+  const teardown = (cancelActive: boolean) => {
+    if (!isRunning() && unsub === null && activeJobId === null) return;
+    epoch++;
+    stopListening();
+    const jobId = activeJobId;
+    if (cancelActive && jobId && isRunning()) {
+      activeJobId = null;
+      starting = false;
+      void opts.cancelJob(jobId).catch(() => undefined);
+      if (progress && progress.state === "running") {
+        progress = { ...progress, state: "cancelled" };
+      }
+      emit();
+    } else if (starting) {
+      starting = false;
+      emit();
+    }
+  };
+
+  const reset = () => {
+    epoch++;
+    stopListening();
+    activeJobId = null;
+    starting = false;
+    progress = null;
+    emit();
+  };
+
+  const start = async (...args: TArgs) => {
+    if (isRunning()) return;
+    const myEpoch = ++epoch;
+    stopListening();
+    activeJobId = null;
+    starting = true;
+    progress = null;
+    emit();
+
+    const cancelOnClose = opts.cancelOnClose ?? false;
+    let settledDuringSubscribe = false;
+
+    try {
+      const jobId = await opts.startJob(...args);
+      if (myEpoch !== epoch || !mounted || (cancelOnClose && (!open || !opts.open))) {
+        if (cancelOnClose) void opts.cancelJob(jobId).catch(() => undefined);
+        return;
+      }
+      activeJobId = jobId;
+      const nextUnsub = await opts.subscribe(jobId, (next) => {
+        if (myEpoch !== epoch || next.jobId !== activeJobId) return;
+        opts.onProgress?.(next);
+        if (!(progress && progress.jobId === next.jobId && progress.state !== "running" && next.state === "running")) {
+          progress = next;
+        }
+        if (next.state !== "running") {
+          settledDuringSubscribe = true;
+          stopListening();
+        }
+        emit();
+      });
+      if (myEpoch !== epoch || !mounted || (cancelOnClose && (!open || !opts.open))) {
+        nextUnsub();
+        if (cancelOnClose) void opts.cancelJob(jobId).catch(() => undefined);
+        return;
+      }
+      if (settledDuringSubscribe) {
+        nextUnsub();
+      } else {
+        unsub = nextUnsub;
+      }
+      if (progress === null) {
+        progress = opts.initialProgress(jobId, ...args);
+      }
+      starting = false;
+      emit();
+    } catch (err) {
+      if (myEpoch === epoch) {
+        const orphanId = activeJobId;
+        activeJobId = null;
+        starting = false;
+        if (orphanId) void opts.cancelJob(orphanId).catch(() => undefined);
+        emit();
+        if (mounted) {
+          opts.onStartError?.(err, () => void start(...args));
+        }
+      }
+    } finally {
+      if (myEpoch === epoch && starting) {
+        starting = false;
+        emit();
+      }
+    }
+  };
+
+  const cancel = () => {
+    const jobId = activeJobId ?? progress?.jobId ?? null;
+    if (!jobId) return;
+    void opts.cancelJob(jobId).catch((err: unknown) => {
+      opts.onCancelError?.(err);
+    });
+    activeJobId = null;
+    starting = false;
+    stopListening();
+    if (progress && progress.state === "running") {
+      progress = { ...progress, state: "cancelled" };
+    }
+    emit();
+  };
+
+  return {
+    getState: snapshot,
+    setOptions(next) {
+      opts = next;
+    },
+    start,
+    cancel,
+    reset,
+    mount() {
+      mounted = true;
+    },
+    setOpen(nextOpen) {
+      open = nextOpen;
+      if (!nextOpen) {
+        teardown(opts.cancelOnClose ?? false);
+      }
+    },
+    setResetKey(nextKey) {
+      if (Object.is(prevResetKey, nextKey)) return;
+      prevResetKey = nextKey;
+      teardown(opts.cancelOnClose ?? false);
+      activeJobId = null;
+      progress = null;
+      emit();
+    },
+    unmount() {
+      mounted = false;
+      teardown(opts.cancelOnClose ?? false);
+    },
+  };
+}
+
 /**
  * Manages the full lifecycle of a modal-hosted background engine job:
  * start, event subscription, stale-event guarding, user cancellation,
@@ -64,149 +257,50 @@ export function useBackgroundJob<TProgress extends JobProgressBase, TArgs extend
   options: UseBackgroundJobOptions<TProgress, TArgs>,
 ): UseBackgroundJobResult<TProgress, TArgs> {
   const { open, cancelOnClose = false, resetKey } = options;
-  const [progress, setProgress] = useState<TProgress | null>(null);
-  const [starting, setStarting] = useState(false);
+  const [, setState] = useState<BackgroundJobState<TProgress>>(() => ({
+    progress: null,
+    starting: false,
+    ...deriveJobStatus(null, false),
+  }));
+  const ctrlRef = useRef<BackgroundJobController<TProgress, TArgs> | null>(null);
+  if (!ctrlRef.current) {
+    ctrlRef.current = createBackgroundJobController(options, (next) => setState(next));
+  }
+  const ctrl = ctrlRef.current;
+  ctrl.setOptions(options);
 
-  const optsRef = useRef(options);
-  optsRef.current = options;
-  const unsubRef = useRef<Unsubscribe | null>(null);
-  const jobIdRef = useRef<string | null>(null);
-  const epochRef = useRef(0);
-  const runningRef = useRef(false);
-  const openRef = useRef(open);
-  openRef.current = open;
-  const mountedRef = useRef(true);
-  const prevResetKeyRef = useRef(resetKey);
-
-  const stopListening = useCallback(() => {
-    unsubRef.current?.();
-    unsubRef.current = null;
-  }, []);
-
-  const teardown = useCallback(
-    (cancelActive: boolean) => {
-      epochRef.current++;
-      stopListening();
-      const activeId = jobIdRef.current;
-      if (cancelActive && activeId && runningRef.current) {
-        jobIdRef.current = null;
-        void optsRef.current.cancelJob(activeId).catch(() => undefined);
-        if (mountedRef.current) {
-          setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
-        }
-      }
-    },
-    [stopListening],
-  );
-
-  // Close cleanup: always unsubscribe; cancel active job when `cancelOnClose` is set.
   useEffect(() => {
-    if (!open) {
-      teardown(cancelOnClose);
-      return;
-    }
+    ctrl.setOpen(open);
+    if (!open) return;
     return () => {
-      teardown(cancelOnClose);
+      ctrl.setOpen(false);
     };
-  }, [open, cancelOnClose, teardown]);
+  }, [ctrl, open, cancelOnClose]);
 
-  // Unmount cleanup.
   useEffect(() => {
-    mountedRef.current = true;
+    ctrl.mount();
     return () => {
-      mountedRef.current = false;
-      teardown(cancelOnClose);
+      ctrl.unmount();
     };
-  }, [cancelOnClose, teardown]);
+  }, [ctrl]);
 
-  // Reset progress when `resetKey` (e.g. scan session) changes.
   useEffect(() => {
-    if (Object.is(prevResetKeyRef.current, resetKey)) return;
-    prevResetKeyRef.current = resetKey;
-    teardown(cancelOnClose);
-    jobIdRef.current = null;
-    setProgress(null);
-  }, [resetKey, cancelOnClose, teardown]);
+    ctrl.setResetKey(resetKey);
+  }, [ctrl, resetKey]);
 
-  const status = deriveJobStatus(progress, starting);
-  runningRef.current = status.running;
+  const start = useCallback((...args: TArgs) => ctrl.start(...args), [ctrl]);
+  const cancel = useCallback(() => ctrl.cancel(), [ctrl]);
+  const reset = useCallback(() => ctrl.reset(), [ctrl]);
 
-  const reset = useCallback(() => {
-    epochRef.current++;
-    stopListening();
-    jobIdRef.current = null;
-    runningRef.current = false;
-    setProgress(null);
-  }, [stopListening]);
-
-  const start = useCallback(
-    async (...args: TArgs) => {
-      if (runningRef.current) return;
-      const epoch = ++epochRef.current;
-      stopListening();
-      jobIdRef.current = null;
-      runningRef.current = true;
-      setStarting(true);
-      setProgress(null);
-
-      try {
-        const jobId = await optsRef.current.startJob(...args);
-        if (epoch !== epochRef.current || !mountedRef.current || (cancelOnClose && !openRef.current)) {
-          if (cancelOnClose) void optsRef.current.cancelJob(jobId).catch(() => undefined);
-          return;
-        }
-        jobIdRef.current = jobId;
-        const unsub = await optsRef.current.subscribe(jobId, (next) => {
-          if (epoch !== epochRef.current || next.jobId !== jobIdRef.current) return;
-          optsRef.current.onProgress?.(next);
-          setProgress((prev) => {
-            if (prev && prev.jobId === next.jobId && prev.state !== "running" && next.state === "running") {
-              return prev;
-            }
-            return next;
-          });
-          if (next.state !== "running") {
-            runningRef.current = false;
-            stopListening();
-          }
-        });
-        if (epoch !== epochRef.current || !mountedRef.current || (cancelOnClose && !openRef.current)) {
-          unsub();
-          if (cancelOnClose) void optsRef.current.cancelJob(jobId).catch(() => undefined);
-          return;
-        }
-        unsubRef.current = unsub;
-        setProgress((prev) => prev ?? optsRef.current.initialProgress(jobId, ...args));
-      } catch (err) {
-        if (epoch === epochRef.current && mountedRef.current) {
-          optsRef.current.onStartError?.(err, () => void start(...args));
-        }
-      } finally {
-        if (epoch === epochRef.current) {
-          if (!jobIdRef.current) runningRef.current = false;
-          if (mountedRef.current) setStarting(false);
-        }
-      }
-    },
-    [cancelOnClose, stopListening],
-  );
-
-  const cancel = useCallback(() => {
-    const jobId = jobIdRef.current ?? progress?.jobId ?? null;
-    if (!jobId) return;
-    void optsRef.current.cancelJob(jobId).catch((err: unknown) => {
-      optsRef.current.onCancelError?.(err);
-    });
-    jobIdRef.current = null;
-    runningRef.current = false;
-    stopListening();
-    setProgress((p) => (p && p.state === "running" ? { ...p, state: "cancelled" } : p));
-  }, [progress?.jobId, stopListening]);
-
+  const cur = ctrl.getState();
   return {
-    progress,
-    starting,
-    ...status,
+    progress: cur.progress,
+    starting: cur.starting,
+    running: cur.running,
+    done: cur.done,
+    failed: cur.failed,
+    cancelled: cur.cancelled,
+    finished: cur.finished,
     start,
     cancel,
     reset,

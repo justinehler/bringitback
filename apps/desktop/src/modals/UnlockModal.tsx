@@ -9,7 +9,7 @@ type Method = "password" | "recoveryKey";
 type Kind = EncryptionInfo["kind"];
 
 /** Formats a FileVault PRK (6×4 alphanumeric), a BitLocker recovery password (8×6 digits) or a ZFS raw key (64 hex digits, 8×8). */
-function formatRecoveryKey(v: string, kind: Kind) {
+export function formatRecoveryKey(v: string, kind: Kind) {
   if (kind === "zfs") {
     const hexDigits = v.toLowerCase().replace(/[^0-9a-f]/g, "").slice(0, 64);
     return hexDigits.match(/.{1,8}/g)?.join(" ") ?? "";
@@ -20,6 +20,36 @@ function formatRecoveryKey(v: string, kind: Kind) {
   }
   const raw = v.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 24);
   return raw.match(/.{1,4}/g)?.join("-") ?? "";
+}
+
+export interface UnlockValidation {
+  keyTarget: number | null;
+  keyDigits: number | null;
+  pimValue: number | null;
+  pimInvalid: boolean;
+  canSubmit: boolean;
+}
+
+export function validateUnlockInput(input: {
+  kind: Kind | undefined;
+  method: Method;
+  secret: string;
+  pim: string;
+  busy: boolean;
+}): UnlockValidation {
+  const { kind, method, secret, pim, busy } = input;
+  const meta: KindMeta = (kind && KIND_META[kind]) || GENERIC_META;
+  const keyTarget = method === "recoveryKey" ? (meta.keyDigits ?? null) : null;
+  const keyDigits =
+    keyTarget === null
+      ? null
+      : kind === "zfs"
+        ? secret.replace(/[^0-9a-fA-F]/g, "").length
+        : secret.replace(/\D/g, "").length;
+  const pimValue = pim.trim() === "" ? null : Number(pim);
+  const pimInvalid = pimValue !== null && (!Number.isInteger(pimValue) || pimValue < 0 || pimValue > 2_147_483_647);
+  const canSubmit = (!!secret || kind === "wdBridge") && !busy && !pimInvalid && (keyDigits === null || keyDigits === keyTarget);
+  return { keyTarget, keyDigits, pimValue, pimInvalid, canSubmit };
 }
 
 interface KindMeta {
@@ -170,11 +200,7 @@ export function UnlockModal() {
     openUnlock(null);
   };
 
-  const keyTarget = method === "recoveryKey" ? (meta.keyDigits ?? null) : null;
-  const keyDigits = keyTarget === null ? null : kind === "zfs" ? secret.replace(/[^0-9a-fA-F]/g, "").length : secret.replace(/\D/g, "").length;
-  const pimValue = pim.trim() === "" ? null : Number(pim);
-  const pimInvalid = pimValue !== null && (!Number.isInteger(pimValue) || pimValue < 0 || pimValue > 2_147_483_647);
-  const canSubmit = (!!secret || kind === "wdBridge") && !busy && !pimInvalid && (keyDigits === null || keyDigits === keyTarget);
+  const { keyTarget, keyDigits, pimValue, pimInvalid, canSubmit } = validateUnlockInput({ kind, method, secret, pim, busy });
 
   const submit = async () => {
     if (!partition || !canSubmit) return;

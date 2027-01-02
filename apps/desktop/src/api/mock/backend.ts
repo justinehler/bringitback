@@ -374,6 +374,10 @@ export function createMockBridge(): BibBridge {
     }, 120);
     jobTimers.set(jobId, timer);
   };
+  const seedJobProgress = <T extends { state: JobState }>(jobId: string, initial: T) => {
+    const j = jobLog.get(jobId);
+    if (j) j.lastProgress = structuredClone(initial);
+  };
   const stopTimedJob = (jobId: string, cancelled: () => void) => {
     if (!jobTimers.has(jobId)) return;
     stopJob(jobId);
@@ -381,8 +385,10 @@ export function createMockBridge(): BibBridge {
   };
   const recoveryListeners = new Map<string, Set<(p: RecoveryProgress) => void>>();
   const recoveryTimers = new Map<string, ReturnType<typeof setInterval>>();
+  const recoveryState = new Map<string, RecoveryProgress>();
   const imagingListeners = new Map<string, Set<(p: ImagingProgress) => void>>();
   const imagingTimers = new Map<string, ReturnType<typeof setInterval>>();
+  const imagingState = new Map<string, ImagingProgress>();
   const pdfUrls = new Map<string, string>();
 
   const findPartition = (pid: string) => {
@@ -500,7 +506,12 @@ export function createMockBridge(): BibBridge {
       label = `${device.name} › ${p.name}`;
     } else {
       // Whole-device raw carve across every readable partition.
-      const parts = device.partitions.filter((p) => !p.encryption?.locked).map((p) => datasetFor(p.id, p.offset, p.size));
+      const parts = device.partitions
+        .filter((p) => !p.encryption?.locked)
+        .map((p) => datasetFor(datasetAlias.get(p.id) ?? p.id, p.offset, p.size));
+      if (parts.length === 0) {
+        throw new BridgeError("locked", `Unlock a volume on “${device.name}” before scanning it.`);
+      }
       const rootId = `${device.id}:raw-root`;
       ds = {
         partitionId: device.id,
@@ -1047,7 +1058,8 @@ export function createMockBridge(): BibBridge {
       // Resuming skips files an earlier export to the same folder already verified.
       const earlier = plan.resume ? (recoveredIds.get(plan.sessionId) ?? new Set<string>()) : null;
       recoveryListeners.set(jobId, new Set());
-      jobLog.set(jobId, { jobId, kind: "recovery", state: "running", startedAt: new Date().toISOString(), lastProgress: null });
+      recoveryState.set(jobId, p);
+      jobLog.set(jobId, { jobId, kind: "recovery", state: "running", startedAt: new Date().toISOString(), lastProgress: { ...p, failed: [] } });
       const perTick = Math.max(total / 45, 1);
       let i = 0;
       let carry = 0;
@@ -1085,6 +1097,7 @@ export function createMockBridge(): BibBridge {
           recoveredIds.set(plan.sessionId, marks);
           clearInterval(timer);
           recoveryTimers.delete(jobId);
+          recoveryState.delete(jobId);
         }
         const log = jobLog.get(jobId);
         if (log) {
@@ -1148,6 +1161,8 @@ export function createMockBridge(): BibBridge {
         mapfilePath: req.mapfilePath ?? `${req.destination}.map`,
       };
       imagingListeners.set(jobId, imagingListeners.get(jobId) ?? new Set());
+      imagingState.set(jobId, p);
+      jobLog.set(jobId, { jobId, kind: "imaging", state: "running", startedAt: new Date().toISOString(), lastProgress: { ...p } });
       const timer = setInterval(() => {
         p.throughput = rateFor(device) * between(Math.random, 0.85, 1.03);
         p.readRateBps = Math.round(p.throughput);
@@ -1174,6 +1189,13 @@ export function createMockBridge(): BibBridge {
           if (p.badBytes === 0 && !req.mapfilePath) delete p.mapfilePath;
           clearInterval(timer);
           imagingTimers.delete(jobId);
+          imagingState.delete(jobId);
+        }
+        const log = jobLog.get(jobId);
+        if (log) {
+          log.state = p.state;
+          log.lastProgress = { ...p };
+          if (p.state !== "running") log.finishedAt ??= new Date().toISOString();
         }
         imagingListeners.get(jobId)?.forEach((l) => l({ ...p }));
       }, 150);
@@ -1209,6 +1231,7 @@ export function createMockBridge(): BibBridge {
       const attachedIds = new Set(device.partitions.filter((p) => p.recovered).map((p) => p.offset));
       for (const f of found) f.attached = attachedIds.has(f.offset);
       const p: PartitionScanProgress = { jobId, deviceId, deep, state: "running", bytesDone: 0, bytesTotal: device.size, hits: 0, found: [], unreadableBytes: 0 };
+      seedJobProgress(jobId, p);
       runJob(
         jobId,
         deep ? 5000 : 2200,
@@ -1485,6 +1508,7 @@ export function createMockBridge(): BibBridge {
         };
       });
       const p: RawSearchProgress = { jobId, state: "running", bytesDone: 0, bytesTotal: total, hits: [], totalHits: 0, hitLimitReached: false, unreadableBytes: 0 };
+      seedJobProgress(jobId, p);
       let sent = 0;
       const flush = () => {
         const fresh = hits.slice(sent).filter((h) => h.offset <= p.bytesDone);
@@ -1621,6 +1645,7 @@ export function createMockBridge(): BibBridge {
             },
           ];
       const p: VideoRebuildProgress = { jobId, state: "running", bytesDone: 0, bytesTotal: total, clips: [] };
+      seedJobProgress(jobId, p);
       runJob(
         jobId,
         4000,
@@ -1721,13 +1746,43 @@ export function createMockBridge(): BibBridge {
     },
 
     async cancelJob(jobId) {
-      for (const timers of [recoveryTimers, imagingTimers]) {
-        const t = timers.get(jobId);
-        if (t) {
-          clearInterval(t);
-          timers.delete(jobId);
-          return;
+      const recTimer = recoveryTimers.get(jobId);
+      if (recTimer) {
+        clearInterval(recTimer);
+        recoveryTimers.delete(jobId);
+        const cur = recoveryState.get(jobId);
+        recoveryState.delete(jobId);
+        if (cur) {
+          cur.state = "cancelled";
+          cur.currentFile = null;
+          const log = jobLog.get(jobId);
+          if (log) {
+            log.state = "cancelled";
+            log.lastProgress = { ...cur, failed: [...cur.failed] };
+            log.finishedAt ??= new Date().toISOString();
+          }
+          recoveryListeners.get(jobId)?.forEach((l) => l({ ...cur, failed: [...cur.failed] }));
         }
+        return;
+      }
+      const imgTimer = imagingTimers.get(jobId);
+      if (imgTimer) {
+        clearInterval(imgTimer);
+        imagingTimers.delete(jobId);
+        const cur = imagingState.get(jobId);
+        imagingState.delete(jobId);
+        if (cur) {
+          cur.state = "cancelled";
+          cur.throughput = 0;
+          const log = jobLog.get(jobId);
+          if (log) {
+            log.state = "cancelled";
+            log.lastProgress = { ...cur };
+            log.finishedAt ??= new Date().toISOString();
+          }
+          imagingListeners.get(jobId)?.forEach((l) => l({ ...cur }));
+        }
+        return;
       }
       stopTimedJob(jobId, () => {
         const last = jobLog.get(jobId)?.lastProgress as { state: JobState; hits?: unknown[] } | null;
@@ -1770,6 +1825,7 @@ export function createMockBridge(): BibBridge {
         });
       }
       const p: DuplicateScanProgress = { jobId, sessionId, state: "running", filesDone: 0, filesTotal: files.length, groups: [], redundantBytes: 0 };
+      seedJobProgress(jobId, p);
       runJob(
         jobId,
         2500,
@@ -1879,6 +1935,7 @@ export function createMockBridge(): BibBridge {
         walkTruncated: false,
       };
       const hashTotal = files.reduce((s, f) => s + Math.min(f.size, 64 * 1024 * 1024), 0);
+      seedJobProgress(jobId, p);
       runJob(
         jobId,
         4200,

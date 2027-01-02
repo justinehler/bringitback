@@ -56,7 +56,7 @@ const CHUNKS: ReadonlyArray<{ value: string; label: string }> = [
   { value: "2048", label: "2 MiB" },
 ];
 
-function formatChunkLabel(kib: number): string {
+export function formatChunkLabel(kib: number): string {
   return kib >= 1024 && kib % 1024 === 0 ? `${kib / 1024} MiB` : `${kib} KiB`;
 }
 
@@ -75,11 +75,11 @@ const RAID10_LAYOUTS = [
   { value: "o2", label: "Offset (o2)" },
 ];
 
-const layoutsFor = (level: ManualLevel) => (level === "raid4" ? RAID4_LAYOUTS : level === "raid5" || level === "raid6" ? PARITY_LAYOUTS : level === "raid10" ? RAID10_LAYOUTS : []);
-const defaultLayout = (level: ManualLevel) => (level === "raid4" ? "parity-last" : level === "raid10" ? "n2" : level === "raid5" || level === "raid6" ? "left-symmetric" : null);
-const tolerated = (level: ManualLevel, n: number) => (level === "raid1" ? n - 1 : level === "raid4" || level === "raid5" || level === "raid10" ? 1 : level === "raid6" ? 2 : 0);
+export const layoutsFor = (level: ManualLevel) => (level === "raid4" ? RAID4_LAYOUTS : level === "raid5" || level === "raid6" ? PARITY_LAYOUTS : level === "raid10" ? RAID10_LAYOUTS : []);
+export const defaultLayout = (level: ManualLevel) => (level === "raid4" ? "parity-last" : level === "raid10" ? "n2" : level === "raid5" || level === "raid6" ? "left-symmetric" : null);
+export const tolerated = (level: ManualLevel, n: number) => (level === "raid1" ? n - 1 : level === "raid4" || level === "raid5" || level === "raid10" ? 1 : level === "raid6" ? 2 : 0);
 
-interface Source {
+export interface Source {
   id: string;
   label: string;
   sub: string;
@@ -88,7 +88,7 @@ interface Source {
 }
 
 /** Whole drives and their partitions, in drive order. Arrays can be built from either. */
-function sourcesOf(devices: DeviceInfo[]): Source[] {
+export function sourcesOf(devices: DeviceInfo[]): Source[] {
   const out: Source[] = [];
   for (const d of devices) {
     if (d.media === "image" && d.imagePath == null && !d.virtualInfo) continue;
@@ -99,6 +99,16 @@ function sourcesOf(devices: DeviceInfo[]): Source[] {
     }
   }
   return out;
+}
+
+export function validateManualRaid(level: ManualLevel, members: ReadonlyArray<string | null>): "minDisks" | "tooManyMissing" | "allMissing" | null {
+  const levelInfo = LEVELS.find((l) => l.value === level)!;
+  const missing = members.filter((m) => m === null).length;
+  const maxMissing = tolerated(level, members.length);
+  if (members.length < levelInfo.min) return "minDisks";
+  if (missing > maxMissing) return "tooManyMissing";
+  if (missing === members.length) return "allMissing";
+  return null;
 }
 
 /**
@@ -203,12 +213,13 @@ export function RaidModal({ open, onClose }: { open: boolean; onClose: () => voi
   const missing = members.filter((m) => m === null).length;
   const maxMissing = tolerated(level, members.length);
   const allowsMissing = level !== "raid0";
+  const manualReason = validateManualRaid(level, members);
   const manualProblem =
-    members.length < levelInfo.min
+    manualReason === "minDisks"
       ? t("raid.levelNeedMin", { level: levelInfo.label, min: levelInfo.min })
-      : missing > maxMissing
+      : manualReason === "tooManyMissing"
         ? t("raid.levelMaxMissing", { level: levelInfo.label, disks: t("common.diskCount", { count: maxMissing }) })
-        : missing === members.length
+        : manualReason === "allMissing"
           ? t("raid.addAtLeastOneDisk")
           : null;
 
