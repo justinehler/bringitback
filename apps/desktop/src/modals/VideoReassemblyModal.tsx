@@ -33,7 +33,7 @@ const CODEC_LABEL: Record<string, string> = {
 };
 
 /** Best-effort camera/camcorder family from the container brand; falls back to the container. */
-function profileOf(c: ReassembledClip): string {
+export function profileOf(c: ReassembledClip): string {
   const brand = c.brand.trim();
   const b = brand.toLowerCase();
   if (b === "xavc") return "Sony XAVC";
@@ -48,7 +48,7 @@ function profileOf(c: ReassembledClip): string {
   return brand ? `${container} · ${brand}` : container;
 }
 
-function codecSummary(c: ReassembledClip): string {
+export function codecSummary(c: ReassembledClip): string {
   const parts = [
     c.codec ? (CODEC_LABEL[c.codec.toLowerCase()] ?? CODEC_LABEL[c.codec] ?? c.codec) : null,
     c.audioCodec ? (CODEC_LABEL[c.audioCodec.toLowerCase()] ?? CODEC_LABEL[c.audioCodec] ?? c.audioCodec) : null,
@@ -56,7 +56,7 @@ function codecSummary(c: ReassembledClip): string {
   return parts.join(" · ") || "—";
 }
 
-const resolutionOf = (c: ReassembledClip) => {
+export const resolutionOf = (c: ReassembledClip) => {
   if (!c.width || !c.height) return null;
   if (c.height === 2160 || c.width === 3840) return "4K";
   if (c.height === 1080) return "1080p";
@@ -341,7 +341,7 @@ function ConfidenceTag({ clip }: { clip: ReassembledClip }) {
   );
 }
 
-function fileName(path: string) {
+export function fileName(path: string) {
   const i = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   return i >= 0 ? path.slice(i + 1) : path;
 }

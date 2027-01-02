@@ -28,8 +28,86 @@ function saveLastDest(path: string) {
   }
 }
 
-const usable = (d: DestinationCheck) => d.writable && !d.sameDevice;
-const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
+export const usableDestination = (d: DestinationCheck) => d.writable && !d.sameDevice;
+export const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
+
+export type RecoverableFileSummary = Pick<FsEntry, "id" | "parentId" | "name" | "size" | "health">;
+
+export function computeRecoveryStats(files: ReadonlyArray<RecoverableFileSummary>, includePartial: boolean) {
+  let bytes = 0;
+  let intact = 0;
+  let partial = 0;
+  let overwritten = 0;
+  for (const f of files) {
+    if (f.health === "overwritten") {
+      overwritten++;
+      continue;
+    }
+    if (f.health === "partial") {
+      partial++;
+      if (!includePartial) continue;
+    } else intact++;
+    bytes += f.size;
+  }
+  return { bytes, intact, partial, overwritten, recoverable: intact + (includePartial ? partial : 0) };
+}
+
+export function findHiddenDotFolders(
+  files: ReadonlyArray<RecoverableFileSummary>,
+  entries: Map<string, FsEntry>,
+  includePartial: boolean,
+): string[] {
+  const found = new Set<string>();
+  const checkedParents = new Set<string | null>();
+  for (const f of files) {
+    if (f.health === "overwritten" || (!includePartial && f.health === "partial")) continue;
+    if (checkedParents.has(f.parentId)) continue;
+    checkedParents.add(f.parentId);
+    for (const anc of pathOf(entries, f.parentId)) {
+      if (anc.name.startsWith(".")) found.add(anc.name);
+    }
+  }
+  return [...found].sort((a, b) => {
+    const aTrash = a.toLowerCase() === ".trashes" || a.toLowerCase() === ".trash" ? 0 : 1;
+    const bTrash = b.toLowerCase() === ".trashes" || b.toLowerCase() === ".trash" ? 0 : 1;
+    return aTrash - bTrash || a.localeCompare(b);
+  });
+}
+
+export function computePendingDestBytes(
+  jobs: ReadonlyArray<{ progress: Pick<RecoveryProgress, "state" | "destination" | "bytesTotal" | "bytesDone"> }>,
+  destPath: string | null | undefined,
+): number {
+  if (!destPath) return 0;
+  let sum = 0;
+  for (const j of jobs) {
+    if (j.progress.state !== "running") continue;
+    if (j.progress.destination === destPath) {
+      sum += Math.max(0, j.progress.bytesTotal - j.progress.bytesDone);
+    }
+  }
+  return sum;
+}
+
+export function countOverlappingActiveFiles(
+  jobs: ReadonlyArray<{ sessionId: string; progress: Pick<RecoveryProgress, "state">; submittedFiles: ReadonlyArray<{ id: string }> }>,
+  sessionId: string | null | undefined,
+  files: ReadonlyArray<{ id: string }>,
+): number {
+  if (!sessionId) return 0;
+  const activeIds = new Set<string>();
+  for (const j of jobs) {
+    if (j.progress.state === "running" && j.sessionId === sessionId) {
+      for (const f of j.submittedFiles) activeIds.add(f.id);
+    }
+  }
+  if (activeIds.size === 0) return 0;
+  let n = 0;
+  for (const f of files) {
+    if (activeIds.has(f.id)) n++;
+  }
+  return n;
+}
 
 const MAX_FAILURES_SHOWN = 200;
 
@@ -106,44 +184,13 @@ function RecoveryModalInner() {
     return out;
   }, [ids, selection, entries, children, rev, fileMeta]);
 
-  const stats = useMemo(() => {
-    let bytes = 0;
-    let intact = 0;
-    let partial = 0;
-    let overwritten = 0;
-    for (const f of files) {
-      if (f.health === "overwritten") {
-        overwritten++;
-        continue;
-      }
-      if (f.health === "partial") {
-        partial++;
-        if (!includePartial) continue;
-      } else intact++;
-      bytes += f.size;
-    }
-    return { bytes, intact, partial, overwritten, recoverable: intact + (includePartial ? partial : 0) };
-  }, [files, includePartial]);
+  const stats = useMemo(() => computeRecoveryStats(files, includePartial), [files, includePartial]);
 
   const hasVideo = useMemo(() => files.some((f) => f.health !== "overwritten" && VIDEO_RE.test(f.name)), [files]);
 
   const hiddenFolders = useMemo(() => {
     void rev;
-    const found = new Set<string>();
-    const checkedParents = new Set<string | null>();
-    for (const f of files) {
-      if (f.health === "overwritten" || (!includePartial && f.health === "partial")) continue;
-      if (checkedParents.has(f.parentId)) continue;
-      checkedParents.add(f.parentId);
-      for (const anc of pathOf(entries, f.parentId)) {
-        if (anc.name.startsWith(".")) found.add(anc.name);
-      }
-    }
-    return [...found].sort((a, b) => {
-      const aTrash = a.toLowerCase() === ".trashes" || a.toLowerCase() === ".trash" ? 0 : 1;
-      const bTrash = b.toLowerCase() === ".trashes" || b.toLowerCase() === ".trash" ? 0 : 1;
-      return aTrash - bTrash || a.localeCompare(b);
-    });
+    return findHiddenDotFolders(files, entries, includePartial);
   }, [files, includePartial, entries, rev]);
 
   const hiddenFolderList = useMemo(() => {
@@ -170,7 +217,7 @@ function RecoveryModalInner() {
       void bridge()
         .checkDestination(last, sessionId)
         .then((c) => {
-          if (mountedRef.current && seq === pickSeq.current && usable(c)) setDest(c);
+          if (mountedRef.current && seq === pickSeq.current && usableDestination(c)) setDest(c);
         })
         .catch(() => undefined)
         .finally(() => mountedRef.current && seq === pickSeq.current && setChecking(false));
@@ -199,7 +246,7 @@ function RecoveryModalInner() {
       const c = await bridge().checkDestination(d.path, session.id);
       if (!mountedRef.current || seq !== pickSeq.current) return;
       setDest(c);
-      if (usable(c)) {
+      if (usableDestination(c)) {
         saveLastDest(c.path);
         setLastDest(c.path);
       }
@@ -250,33 +297,9 @@ function RecoveryModalInner() {
   };
 
   // Account for bytes still being written by active background recovery jobs targeting the same folder.
-  const pendingDestBytes = useMemo(() => {
-    if (!dest) return 0;
-    let sum = 0;
-    for (const j of allJobs) {
-      if (j.progress.state !== "running") continue;
-      if (j.progress.destination === dest.path) {
-        sum += Math.max(0, j.progress.bytesTotal - j.progress.bytesDone);
-      }
-    }
-    return sum;
-  }, [allJobs, dest]);
+  const pendingDestBytes = useMemo(() => computePendingDestBytes(allJobs, dest?.path), [allJobs, dest]);
 
-  const overlappingActive = useMemo(() => {
-    if (!session) return 0;
-    const activeIds = new Set<string>();
-    for (const j of allJobs) {
-      if (j.progress.state === "running" && j.sessionId === session.id) {
-        for (const f of j.submittedFiles) activeIds.add(f.id);
-      }
-    }
-    if (activeIds.size === 0) return 0;
-    let n = 0;
-    for (const f of files) {
-      if (activeIds.has(f.id)) n++;
-    }
-    return n;
-  }, [allJobs, session, files]);
+  const overlappingActive = useMemo(() => countOverlappingActiveFiles(allJobs, session?.id, files), [allJobs, session, files]);
 
   const effectiveFree = dest?.freeBytes != null ? Math.max(0, dest.freeBytes - pendingDestBytes) : null;
   const noSpace = effectiveFree != null && effectiveFree < stats.bytes;

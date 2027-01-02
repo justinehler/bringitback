@@ -690,7 +690,7 @@ function indexBatchInto(bundle: IndexBundle, list: FsEntry[]): { needsFolderRebu
     entries.set(e.id, e);
     entryMeta.set(e.id, {
       nameKey: e.name.toLowerCase(),
-      modMs: e.modified ? Date.parse(e.modified) : 0,
+      modMs: e.modified ? Date.parse(e.modified) || 0 : 0,
       ext,
     });
     applyCountsDelta(viewCounts, extCounts, e, ext, 1);
@@ -754,6 +754,8 @@ let liveFolderChildIndex = new Map<string, number>();
 let dupJobId: string | null = null;
 let dupUnsub: Unsubscribe | null = null;
 let dupEpoch = 0;
+let perceptualEpoch = 0;
+let checkpointDiffEpoch = 0;
 let diffJobId: string | null = null;
 let diffUnsub: Unsubscribe | null = null;
 let diffEpoch = 0;
@@ -1206,6 +1208,8 @@ export const useApp = create<State & Actions>((set, get) => {
     | "backupDiffStarting"
   > => {
     ++diffEpoch;
+    ++perceptualEpoch;
+    ++checkpointDiffEpoch;
     diffUnsub?.();
     diffUnsub = null;
     if (diffJobId) {
@@ -1955,10 +1959,11 @@ export const useApp = create<State & Actions>((set, get) => {
       const s = get().session;
       if (!s || get().perceptualScanning) return;
       const epoch = sessionEpoch;
+      const pEpoch = ++perceptualEpoch;
       set({ perceptualScanning: true });
       try {
         const groups = await bridge().findPerceptualDuplicates(s.id, 8);
-        if (epoch !== sessionEpoch || get().session?.id !== s.id) return;
+        if (epoch !== sessionEpoch || pEpoch !== perceptualEpoch || get().session?.id !== s.id) return;
         set({ perceptualGroups: groups, perceptualScanning: false });
         const copies = groups.reduce((n, g) => n + g.duplicateIds.length, 0);
         if (copies > 0) {
@@ -1967,7 +1972,7 @@ export const useApp = create<State & Actions>((set, get) => {
           get().toast("No visually similar photos found.", "neutral");
         }
       } catch (err) {
-        if (epoch === sessionEpoch) {
+        if (epoch === sessionEpoch && pEpoch === perceptualEpoch) {
           set({ perceptualScanning: false });
           handleActionError(err);
         }
@@ -1988,20 +1993,32 @@ export const useApp = create<State & Actions>((set, get) => {
       const s = get().session;
       if (!s || s.activeCheckpoint === null) return;
       if (get().checkpointDiffOnly) {
+        ++checkpointDiffEpoch;
         set((st) => ({
           checkpointDiffOnly: false,
+          checkpointDiffLoading: false,
           onlyEntryIdsSource: st.onlyEntryIdsSource === "checkpointDiff" ? null : st.onlyEntryIdsSource,
           filters: st.onlyEntryIdsSource === "checkpointDiff" ? { ...st.filters, onlyEntryIds: null } : st.filters,
         }));
         return;
       }
-      const cp = s.checkpoints.find((c) => c.xid === s.activeCheckpoint);
-      const baselineId = cp?.historyId ?? String(s.activeCheckpoint);
+      if (get().checkpointDiffLoading) return;
+      const activeCp = s.activeCheckpoint;
+      const cp = s.checkpoints.find((c) => c.xid === activeCp);
+      const baselineId = cp?.historyId ?? String(activeCp);
       const epoch = sessionEpoch;
+      const cdEpoch = ++checkpointDiffEpoch;
       set({ checkpointDiffLoading: true });
       try {
         const diff = await bridge().diffCheckpoints(s.id, baselineId, null);
-        if (epoch !== sessionEpoch || get().session?.id !== s.id) return;
+        if (
+          epoch !== sessionEpoch ||
+          cdEpoch !== checkpointDiffEpoch ||
+          get().session?.id !== s.id ||
+          get().session?.activeCheckpoint !== activeCp
+        ) {
+          return;
+        }
         // The workspace is currently viewing the baseline checkpoint (`activeCheckpoint`), so
         // only entries present in that view (`deleted` + `baselineModifiedIds`, tagged `x{xid}-{id}`)
         // can match its rows.
@@ -2029,7 +2046,7 @@ export const useApp = create<State & Actions>((set, get) => {
           filters: { ...st.filters, onlyEntryIds: ids },
         }));
       } catch (err) {
-        if (epoch === sessionEpoch) {
+        if (epoch === sessionEpoch && cdEpoch === checkpointDiffEpoch) {
           set({ checkpointDiffLoading: false });
           handleActionError(err);
         }

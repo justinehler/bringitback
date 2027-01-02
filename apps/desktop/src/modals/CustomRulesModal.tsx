@@ -24,7 +24,7 @@ const SIZE_PATTERN = /^[\d_]*\.?[\d_]+\s*(b|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib)
 const INT_PATTERN = /^(0[xX][0-9a-fA-F_]+|\d[\d_]*)$/;
 
 /** Hex bytes like "FF D8 ?? E0", "4D:38:21" or "0xAB1E_E0F0"; ?? matches any byte. */
-function validHex(v: string): boolean {
+export function validHex(v: string): boolean {
   let digits = 0;
   for (const tok of v.split(/[\s:,_-]+/)) {
     if (!tok) continue;
@@ -40,20 +40,27 @@ function validHex(v: string): boolean {
   return digits > 0 && digits % 2 === 0;
 }
 
-interface Lint {
+export interface Lint {
   error: { line: number; message: string } | null;
   rules: CustomRuleSummary[];
 }
 
 /** Strips a trailing `# comment` that is outside a quoted string. */
-function stripComment(line: string): string {
-  let inStr: false | string = false;
+export function stripComment(line: string): string {
+  let inStr: false | '"' | "'" = false;
+  let escaped = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
-    if (ch === '"' || ch === "'") {
-      if (!inStr) inStr = ch;
-      else if (inStr === ch && line[i - 1] !== "\\") inStr = false;
-    } else if (ch === "#" && !inStr) return line.slice(0, i);
+    if (inStr === '"') {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inStr = false;
+    } else if (inStr === "'") {
+      if (ch === "'") inStr = false;
+    } else {
+      if (ch === '"' || ch === "'") inStr = ch;
+      else if (ch === "#") return line.slice(0, i);
+    }
   }
   return line;
 }
@@ -62,7 +69,7 @@ function stripComment(line: string): string {
  * Quick in-editor check of the rules file, so mistakes show up while typing.
  * The engine still validates everything on save (and has the final word).
  */
-function lintRules(toml: string): Lint {
+export function lintRules(toml: string): Lint {
   const lines = toml.split("\n");
   const rules: CustomRuleSummary[] = [];
   let cur: { start: number; values: Map<string, string> } | null = null;

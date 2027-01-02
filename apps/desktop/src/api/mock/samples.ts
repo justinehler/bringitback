@@ -413,15 +413,16 @@ function header(ext: string): number[] {
 
 export function fileBytes(name: string, size: number, seed: string, zeroFill: boolean, overwrittenFrom: number | null, offset: number, length: number): Uint8Array {
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
-  const len = Math.max(0, Math.min(length, size - offset));
+  const safeOffset = Math.max(0, offset);
+  const len = Math.max(0, Math.min(length, size - safeOffset));
   const out = new Uint8Array(len);
   let body: Uint8Array | null = null;
   if (ext === "pdf") body = pdfFor(name);
   else if (["md", "txt", "json", "ts", "tsx", "rs", "csv", "toml"].includes(ext)) body = enc.encode(textSampleFor(name).text);
   const head = header(ext);
-  const r = rng(`${seed}:${Math.floor(offset / 4096)}`);
+  const r = rng(`${seed}:${Math.floor(safeOffset / 4096)}`);
   for (let i = 0; i < len; i++) {
-    const pos = offset + i;
+    const pos = safeOffset + i;
     if (overwrittenFrom !== null && pos >= overwrittenFrom) {
       // TRIMmed SSD blocks read back as zeros; reused HDD blocks hold other data.
       out[i] = zeroFill ? 0 : pos % 4096 < 24 ? enc.encode("<?xml version=\"1.0\" enc")[pos % 4096] ?? 0 : Math.floor(r() * 256);

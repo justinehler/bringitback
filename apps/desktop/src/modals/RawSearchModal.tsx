@@ -8,13 +8,18 @@ import { useBackgroundJob } from "@/lib/useBackgroundJob";
 import { useApp } from "@/state/store";
 
 /** Hits kept in the list; the engine can report up to 100 000. */
-const DISPLAY_CAP = 2_000;
+export const DISPLAY_CAP = 2_000;
 const MAX_HIT_VALUES = ["100", "1000", "10000"] as const;
 type MaxHits = (typeof MAX_HIT_VALUES)[number];
 
 const HEX_RE = /^(0x)?[0-9a-fA-F]{2}([\s:-]*[0-9a-fA-F]{2})*$/;
 
-const offsetHex = (n: number) => `0x${n.toString(16).toUpperCase()}`;
+export const isValidRawSearchHex = (query: string) => HEX_RE.test(query.trim());
+export const offsetHex = (n: number) => `0x${n.toString(16).toUpperCase()}`;
+export function appendRawSearchHits(prev: RawSearchHit[], incoming: RawSearchHit[], cap = DISPLAY_CAP): RawSearchHit[] {
+  if (incoming.length === 0 || prev.length >= cap) return prev;
+  return prev.concat(incoming.slice(0, cap - prev.length));
+}
 
 /** Searches the raw sectors of the open scan's drive or partition for text or a byte pattern. */
 export function RawSearchModal() {
@@ -34,7 +39,7 @@ export function RawSearchModal() {
   const [copied, setCopied] = useState<number | null>(null);
 
   const trimmed = query.trim();
-  const hexInvalid = mode === "hex" && trimmed !== "" && !HEX_RE.test(trimmed);
+  const hexInvalid = mode === "hex" && trimmed !== "" && !isValidRawSearchHex(trimmed);
 
   const job = useBackgroundJob<RawSearchProgress, []>({
     open,
@@ -61,7 +66,7 @@ export function RawSearchModal() {
       unreadableBytes: 0,
     }),
     onProgress: (p) => {
-      if (p.hits.length > 0) setHits((prev) => (prev.length >= DISPLAY_CAP ? prev : prev.concat(p.hits.slice(0, DISPLAY_CAP - prev.length))));
+      if (p.hits.length > 0) setHits((prev) => appendRawSearchHits(prev, p.hits));
       if (p.state === "failed") setError(p.error || t("rawSearch.searchFailedFallback"));
     },
     onStartError: (err) => setError(err instanceof Error ? err.message : String(err)),
