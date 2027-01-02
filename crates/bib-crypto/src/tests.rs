@@ -1260,3 +1260,40 @@ fn bitlocker_paused_conversion_explicit_eow_range_entry() {
     let open = vol.unlock_clear_key(dev).unwrap();
     assert_eq!(read_all(&open), plain);
 }
+
+#[test]
+fn encrypted_qcow2_rejects_cluster_smaller_than_luks_sector_size() {
+    use crate::disk_image::{
+        EncryptedQcow2Device, QCOW2_CRYPT_LUKS, QCOW2_EXT_CRYPTO_HEADER, QCOW2_MAGIC,
+    };
+
+    // Build a valid LUKS2 header with crypto sector_size = 4096 bytes.
+    let luks2 = build_luks2("qcow2-pass", Kdf2::Pbkdf2, 4096, &[], "");
+    let cluster_bits = 9u32; // 512-byte QCOW2 clusters (< 4096-byte LUKS2 sector size!)
+    let cluster_size = 1usize << cluster_bits;
+    let l1_off = cluster_size as u64;
+    let luks_off = (cluster_size * 2) as u64;
+    let luks_len = luks2.len() as u64;
+    let mut img = vec![0u8; luks_off as usize + luks2.len()];
+
+    img[..4].copy_from_slice(QCOW2_MAGIC);
+    img[4..8].copy_from_slice(&3u32.to_be_bytes());
+    img[20..24].copy_from_slice(&cluster_bits.to_be_bytes());
+    img[24..32].copy_from_slice(&(4096u64).to_be_bytes());
+    img[32..36].copy_from_slice(&QCOW2_CRYPT_LUKS.to_be_bytes());
+    img[36..40].copy_from_slice(&1u32.to_be_bytes());
+    img[40..48].copy_from_slice(&l1_off.to_be_bytes());
+    img[100..104].copy_from_slice(&104u32.to_be_bytes());
+    img[104..108].copy_from_slice(&QCOW2_EXT_CRYPTO_HEADER.to_be_bytes());
+    img[108..112].copy_from_slice(&16u32.to_be_bytes());
+    img[112..120].copy_from_slice(&luks_off.to_be_bytes());
+    img[120..128].copy_from_slice(&luks_len.to_be_bytes());
+    img[luks_off as usize..].copy_from_slice(&luks2);
+
+    let dev = mem(img);
+    let res = EncryptedQcow2Device::unlock(dev, b"qcow2-pass");
+    assert!(
+        matches!(res, Err(CryptoError::Corrupt(_))),
+        "QCOW2 cluster_size (512) < LUKS2 sector_size (4096) must be rejected in unlock, got {res:?}"
+    );
+}

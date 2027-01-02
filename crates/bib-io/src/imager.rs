@@ -923,9 +923,25 @@ impl ImagingMap {
     }
 
     /// Loads a map saved by [`ImagingMap::save`] (or by `ddrescue`), detecting the
-    /// format from the content.
+    /// format from the content. Rejects files larger than [`MAX_MAPFILE_BYTES`].
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)?;
+        use std::io::Read as _;
+
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if meta.len() > MAX_MAPFILE_BYTES {
+            return Err(invalid_input(format!(
+                "imaging mapfile exceeds maximum size ({} bytes > {MAX_MAPFILE_BYTES} bytes)",
+                meta.len()
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_MAPFILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_MAPFILE_BYTES {
+            return Err(invalid_input(format!(
+                "imaging mapfile exceeds maximum size ({MAX_MAPFILE_BYTES} bytes)"
+            )));
+        }
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
             Self::from_json(&bytes)
         } else {
@@ -935,6 +951,10 @@ impl ImagingMap {
         }
     }
 }
+
+/// Maximum size in bytes accepted by [`ImagingMap::load`] (256 MiB, aligned with
+/// `bib-engine`'s `MAX_AUTO_DISCOVER_BYTES` so large failing-drive maps can still resume).
+pub const MAX_MAPFILE_BYTES: u64 = 256 << 20;
 
 fn push_merged_range(out: &mut Vec<(u64, u64)>, offset: u64, len: u64) {
     if len == 0 {
@@ -987,17 +1007,57 @@ fn parse_num(s: &str) -> Option<u64> {
     }
 }
 
-/// Writes `bytes` to `path` through a synced temporary file and a rename.
+/// Writes `bytes` to `path` through an exclusively created, synced temporary file and
+/// an atomic rename, retrying on name collision and cleaning up on failure.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::AtomicU64;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_ATTEMPTS: usize = 64;
+
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let rand = RandomState::new().build_hasher().finish();
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".{pid}.{seq:x}.{rand:016x}.tmp"));
+        let tmp = PathBuf::from(tmp);
+
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp);
+        let mut f = match file {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        let res = (|| -> Result<()> {
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        })();
+
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        return Ok(());
     }
-    std::fs::rename(&tmp, path)
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create unique temporary file",
+        )
+    }))
 }
 
 // ------------------------------------------------------------------ options & reports
@@ -2028,17 +2088,7 @@ impl Rescue<'_> {
                 ranges.first().map_or(0, |r| r.0),
             )?;
             for (s, e) in ranges {
-                let mut sectors = Vec::new();
-                let mut p = s;
-                while p < e {
-                    let next = (align_down(p, self.sector) + self.sector).min(e);
-                    sectors.push((p, next));
-                    p = next;
-                }
-                if backward {
-                    sectors.reverse();
-                }
-                for (a, b) in sectors {
+                for (a, b) in SectorRangeIter::new(s, e, self.sector, backward) {
                     if self.stopped() {
                         return Ok(true);
                     }
@@ -3092,5 +3142,176 @@ mod tests {
                 (one_tib - 1536, one_tib - 1024),
             ]
         );
+    }
+
+    #[test]
+    fn imaging_map_load_rejects_oversized_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "bib_io_map_cap_{}_{}",
+            std::process::id(),
+            0x5108u32
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("huge.map");
+        let f = File::create(&big).unwrap();
+        // MAX_MAPFILE_BYTES + 4 KiB sparse file.
+        f.set_len(MAX_MAPFILE_BYTES + 4096).unwrap();
+        drop(f);
+
+        let err = ImagingMap::load(&big).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "expected size-cap error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn write_atomic_does_not_clobber_planted_dot_tmp_and_cleans_up_on_rename_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "bib_io_atomic_{}_{}",
+            std::process::id(),
+            0x5111u32
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let map_path = dir.join("rescue.json");
+        let planted_tmp = dir.join("rescue.json.tmp");
+        std::fs::write(&planted_tmp, b"do-not-clobber").unwrap();
+
+        let m = ImagingMap::new(4096);
+        m.save(&map_path).unwrap();
+        assert_eq!(ImagingMap::load(&map_path).unwrap(), m);
+        assert_eq!(
+            std::fs::read(&planted_tmp).unwrap(),
+            b"do-not-clobber",
+            "write_atomic must not use or overwrite a predictable .tmp path"
+        );
+
+        #[cfg(unix)]
+        {
+            let map2 = dir.join("rescue2.json");
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, b"precious").unwrap();
+            std::os::unix::fs::symlink(&victim, dir.join("rescue2.json.tmp")).unwrap();
+            m.save(&map2).unwrap();
+            assert_eq!(ImagingMap::load(&map2).unwrap(), m);
+            assert_eq!(
+                std::fs::read(&victim).unwrap(),
+                b"precious",
+                "symlink planted at .tmp must never be followed"
+            );
+        }
+
+        // Rename failure (destination is a directory) must clean up its unique temp file.
+        let sub = dir.join("fail_dir");
+        let target_is_dir = sub.join("as_dir.json");
+        std::fs::create_dir_all(&target_is_dir).unwrap();
+        assert!(m.save(&target_is_dir).is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&sub)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            leftovers.is_empty(),
+            "failed write_atomic left temp files behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn rescue_retry_phase_streams_1tib_bad_range_without_oom() {
+        struct HugeBadDisk {
+            len: u64,
+            stop: Arc<AtomicBool>,
+            stop_after: usize,
+            reads: Mutex<Vec<u64>>,
+        }
+        impl BlockDevice for HugeBadDisk {
+            fn read_at(&self, offset: u64, _buf: &mut [u8]) -> Result<usize> {
+                let mut log = self.reads.lock().unwrap();
+                log.push(offset);
+                if log.len() >= self.stop_after {
+                    self.stop.store(true, Ordering::Relaxed);
+                }
+                Err(std::io::Error::other("injected media error"))
+            }
+            fn len(&self) -> u64 {
+                self.len
+            }
+        }
+        struct NoopSink;
+        impl Write for NoopSink {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for NoopSink {
+            fn seek(&mut self, _pos: SeekFrom) -> Result<u64> {
+                Ok(0)
+            }
+        }
+        impl ImageSink for NoopSink {}
+
+        let one_tib: u64 = 1 << 40;
+        for (first_pass, expected) in [
+            (1u32, vec![0u64, 512, 1024]),
+            (2u32, vec![one_tib - 512, one_tib - 1024, one_tib - 1536]),
+        ] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let dev = HugeBadDisk {
+                len: one_tib,
+                stop: Arc::clone(&stop),
+                stop_after: 3,
+                reads: Mutex::new(Vec::new()),
+            };
+            let mut map = ImagingMap::from_blocks(
+                one_tib,
+                [MapBlock {
+                    pos: 0,
+                    size: one_tib,
+                    status: BlockStatus::BadSector,
+                }],
+            )
+            .unwrap();
+            let opts = ImagingOptions {
+                chunk_size: 4096,
+                sector_size: 512,
+                max_retries: 2,
+                stop_flag: stop,
+                ..ImagingOptions::default()
+            };
+            let mut sink = NoopSink;
+            let mut cb = |_: &ImagingProgress| {};
+            let now = Instant::now();
+            let mut rescue = Rescue {
+                opts: &opts,
+                dev: &dev,
+                out: &mut sink,
+                map: &mut map,
+                progress: &mut cb,
+                sector: 512,
+                chunk: 4096,
+                buf: vec![0u8; 4096],
+                rescued_at_start: 0,
+                started: now,
+                last_save: now,
+                last_report: now,
+                latency: LatencyTracker::default(),
+                latency_cliff: None,
+                skipped_slow_bytes: 0,
+            };
+            let cancelled = rescue.retry_phase(first_pass).unwrap();
+            assert!(cancelled);
+            assert_eq!(*dev.reads.lock().unwrap(), expected);
+        }
     }
 }

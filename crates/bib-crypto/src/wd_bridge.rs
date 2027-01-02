@@ -1163,9 +1163,29 @@ impl WdBridgeDevice {
 
     /// Attaches explicit byte ranges known to be unreadable on the underlying image.
     /// Sectors intersecting any bad range are returned as zeros instead of decrypted noise.
-    pub fn with_bad_ranges(mut self, mut ranges: Vec<BadRange>) -> Self {
-        ranges.sort_by_key(|r| r.offset);
-        self.bad_ranges = ranges;
+    pub fn with_bad_ranges(mut self, ranges: Vec<BadRange>) -> Self {
+        let mut intervals: Vec<(u64, u64)> = ranges
+            .into_iter()
+            .filter_map(|r| {
+                let end = r.offset.saturating_add(r.len);
+                (r.offset < end).then_some((r.offset, end))
+            })
+            .collect();
+        intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<BadRange> = Vec::with_capacity(intervals.len());
+        for (s, e) in intervals {
+            match merged.last_mut() {
+                Some(prev) if s <= prev.offset.saturating_add(prev.len) => {
+                    let new_end = prev.offset.saturating_add(prev.len).max(e);
+                    prev.len = new_end - prev.offset;
+                }
+                _ => merged.push(BadRange {
+                    offset: s,
+                    len: e - s,
+                }),
+            }
+        }
+        self.bad_ranges = merged;
         self
     }
 
@@ -1871,5 +1891,51 @@ mod tests {
     fn random_disk_does_not_false_positive() {
         let dev = MemoryBlockDevice::new(noise(64 * 512, 0x123456));
         assert!(probe_wd_bridge(&dev).is_none());
+    }
+
+    #[test]
+    fn overlapping_and_empty_bad_ranges_coalesce_for_binary_search() {
+        let plain = noise(64 * 512, 0x7777);
+        let dek = noise(32, 0x5744_7777);
+        let ks = build_jms538s_key_sector(false, false, None, 64, &dek);
+        let img = encrypt_sectors(WdCipherMode::Aes256EcbSwap32, &dek, &plain, 64, &ks);
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBlockDevice::new(img));
+
+        let open = unlock_wd_bridge(dev, None).unwrap().with_bad_ranges(vec![
+            BadRange {
+                offset: 0,
+                len: 16384,
+            },
+            BadRange {
+                offset: 1024,
+                len: 1024,
+            },
+            BadRange {
+                offset: 4096,
+                len: 0,
+            },
+            BadRange {
+                offset: 24576,
+                len: 4096,
+            },
+        ]);
+
+        // Offset 8192 lies inside [0, 16384) after the nested [1024, 2048) range.
+        let mut sec_bad = [0xFFu8; 512];
+        open.read_exact_at(8192, &mut sec_bad).unwrap();
+        assert!(
+            sec_bad.iter().all(|&b| b == 0),
+            "sector 8192 inside enclosing bad range must be zeroed"
+        );
+
+        // Offset 16384 is outside bad ranges -> decrypts to plaintext.
+        let mut sec_ok = [0u8; 512];
+        open.read_exact_at(16384, &mut sec_ok).unwrap();
+        assert_eq!(&sec_ok[..], &plain[16384..16384 + 512]);
+
+        // Offset 24576 is inside the second bad range -> zeroed.
+        let mut sec_bad2 = [0xFFu8; 512];
+        open.read_exact_at(24576, &mut sec_bad2).unwrap();
+        assert!(sec_bad2.iter().all(|&b| b == 0));
     }
 }
