@@ -52,8 +52,8 @@ pub use apple::{
     assemble_corestorage, AssembledCoreStorage, CoreStorageCredential, FileVault2Device,
 };
 pub use engine::{
-    ConcatPart, Extent, LinearDevice, ParityLayout, Raid10Layout, RaidArrayDevice, RaidGeometry,
-    RaidLevel, RaidMember,
+    ConcatPart, Extent, LinearDevice, ParityLayout, Raid10Layout, Raid6DdfLayout, RaidArrayDevice,
+    RaidGeometry, RaidLevel, RaidMember,
 };
 pub use error::{RaidError, Result};
 pub use finder::{find_raid_parameters, FinderOptions, RaidCandidate};

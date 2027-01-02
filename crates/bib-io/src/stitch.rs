@@ -591,6 +591,9 @@ fn find_duplicate_zone_hit(
 }
 
 /// Refines a coarse boundary `[lo, hi]` down to `SECTOR` (512-byte) granularity.
+///
+/// Scans linearly over the small refined window (at most 16 sectors) so identical zero
+/// sectors inside the pivot block cannot mislead a binary search.
 fn refine_sector(
     dev: &dyn BlockDevice,
     orig_start: u64,
@@ -600,21 +603,30 @@ fn refine_sector(
     lo: u64,
     hi: u64,
 ) -> u64 {
-    let mut lo_s = lo / SECTOR;
-    let mut hi_s = hi.min(total_len) / SECTOR;
-    while lo_s + 1 < hi_s {
-        let mid = lo_s + (hi_s - lo_s) / 2;
-        let x = mid * SECTOR;
-        let len = usize::try_from(SECTOR.min(total_len - x)).unwrap_or(SECTOR as usize);
-        let cmp = compare_at(dev, orig_start, shifted_start, x, len);
-        match (dir, cmp) {
-            (MoveDirection::Left, BlockCmp::Different) => hi_s = mid,
-            (MoveDirection::Left, _) => lo_s = mid,
-            (MoveDirection::Right, BlockCmp::Different) => lo_s = mid,
-            (MoveDirection::Right, _) => hi_s = mid,
+    let lo_s = lo / SECTOR;
+    let hi_s = hi.min(total_len) / SECTOR;
+    match dir {
+        MoveDirection::Left => {
+            for s in lo_s..hi_s {
+                let x = s * SECTOR;
+                let len = usize::try_from(SECTOR.min(total_len - x)).unwrap_or(SECTOR as usize);
+                if compare_at(dev, orig_start, shifted_start, x, len) == BlockCmp::Different {
+                    return x;
+                }
+            }
+            hi_s * SECTOR
+        }
+        MoveDirection::Right => {
+            for s in (lo_s..hi_s).rev() {
+                let x = s * SECTOR;
+                let len = usize::try_from(SECTOR.min(total_len - x)).unwrap_or(SECTOR as usize);
+                if compare_at(dev, orig_start, shifted_start, x, len) == BlockCmp::Different {
+                    return (s + 1) * SECTOR;
+                }
+            }
+            lo_s * SECTOR
         }
     }
-    hi_s * SECTOR
 }
 
 /// Detects whether `[candidate_orig_start, candidate_orig_start + total_len)` was being
@@ -776,7 +788,7 @@ pub fn detect_interrupted_move(
                 total_len,
                 MoveDirection::Left,
                 lo_blk * unit,
-                hi_blk * unit,
+                hi_blk.saturating_add(1).saturating_mul(unit).min(total_len),
             )
         }
         MoveDirection::Right => {
@@ -1013,20 +1025,30 @@ fn partition_table_candidates(dev: &dyn BlockDevice) -> Vec<(u64, u64)> {
             let entry_size = le32(&gpt, 84) as usize;
             if (128..=512).contains(&entry_size) {
                 let table_bytes = num_entries * entry_size;
-                if let Some(tbl) = read_buf(dev, entries_lba * SECTOR, table_bytes) {
-                    for i in 0..num_entries {
-                        let e = slice(&tbl, i * entry_size, entry_size);
-                        let type_guid = slice(e, 0, 16);
-                        if type_guid.iter().all(|&b| b == 0) {
-                            continue;
-                        }
-                        let first_lba = le64(e, 32);
-                        let last_lba = le64(e, 40);
-                        if last_lba > first_lba {
-                            let start = first_lba * SECTOR;
-                            let len = (last_lba - first_lba + 1) * SECTOR;
-                            if start.saturating_add(len) <= dev.len() {
-                                out.push((start, len));
+                if let Some(table_off) = entries_lba.checked_mul(SECTOR) {
+                    if let Some(tbl) = read_buf(dev, table_off, table_bytes) {
+                        for i in 0..num_entries {
+                            let e = slice(&tbl, i * entry_size, entry_size);
+                            let type_guid = slice(e, 0, 16);
+                            if type_guid.iter().all(|&b| b == 0) {
+                                continue;
+                            }
+                            let first_lba = le64(e, 32);
+                            let last_lba = le64(e, 40);
+                            if last_lba > first_lba {
+                                let Some(start) = first_lba.checked_mul(SECTOR) else {
+                                    continue;
+                                };
+                                let Some(len) = last_lba
+                                    .checked_sub(first_lba)
+                                    .and_then(|d| d.checked_add(1))
+                                    .and_then(|sectors| sectors.checked_mul(SECTOR))
+                                else {
+                                    continue;
+                                };
+                                if start.checked_add(len).is_some_and(|end| end <= dev.len()) {
+                                    out.push((start, len));
+                                }
                             }
                         }
                     }
@@ -1484,5 +1506,84 @@ mod tests {
         let part = synth_partition(128 * 1024, 777);
         let completed = simulate_interrupted_move(512 * 1024, 256 * 1024, 0, &part, part.len());
         assert!(detect_interrupted_move(&completed, 256 * 1024, 0, part.len() as u64).is_none());
+    }
+
+    #[test]
+    fn left_move_all_sector_alignments_and_zero_sectors_after_pivot() {
+        let part_len = 256 * 1024;
+        let orig = 128 * 1024;
+        let shifted = 64 * 1024; // MoveDirection::Left, delta = 64 KiB
+        let part = synth_partition(part_len, 808);
+
+        // 1. All 8 sector alignments inside a 4 KiB block (0..8 * 512).
+        for k in 0..8usize {
+            let pivot = 128 * 1024 + k * 512;
+            let disk = simulate_interrupted_move(512 * 1024, orig, shifted, &part, pivot);
+            let layout =
+                detect_interrupted_move(&disk, orig as u64, shifted as u64, part_len as u64);
+            assert!(
+                layout.is_some(),
+                "MoveDirection::Left failed for alignment k={k}"
+            );
+            let layout = layout.unwrap();
+            assert_eq!(layout.direction, MoveDirection::Left);
+            assert_eq!(layout.pivot_offset, pivot as u64, "wrong pivot for k={k}");
+            assert_stitched_exact(&disk, layout, &part);
+        }
+
+        // 2. Adversarial zero sectors immediately after an unaligned pivot inside the same
+        // 4 KiB block (would mislead binary search inside refine_sector even with widened hi).
+        let pivot = 128 * 1024 + 512; // sector 1 of block 32
+        let mut zero_part = synth_partition(part_len, 809);
+        // Zero out the remaining 6 sectors of block 32 so orig and shifted match (as zeros)
+        // at offsets [128 KiB + 1024 .. 132 KiB) even though pivot is at 128 KiB + 512!
+        let mut raw_disk = vec![0u8; 512 * 1024];
+        // Ensure zero_part[pivot..pivot+512] differs from shifted's old content (orig + delta).
+        zero_part[128 * 1024 + 1024..132 * 1024].fill(0);
+        // Also zero the corresponding shifted source area (orig - delta + 128 KiB + 1024)
+        // so both sides read zeros across those 6 trailing sectors.
+        zero_part[64 * 1024 + 1024..68 * 1024].fill(0);
+        raw_disk[orig..orig + part_len].copy_from_slice(&zero_part);
+        let copy_src = zero_part[..pivot].to_vec();
+        raw_disk[shifted..shifted + pivot].copy_from_slice(&copy_src);
+        let disk = MemoryBlockDevice::new(raw_disk);
+
+        let layout = detect_interrupted_move(&disk, orig as u64, shifted as u64, part_len as u64);
+        assert!(
+            layout.is_some(),
+            "MoveDirection::Left must handle zero sectors after unaligned pivot"
+        );
+        let layout = layout.unwrap();
+        assert_eq!(layout.pivot_offset, pivot as u64);
+        assert_stitched_exact(&disk, layout, &zero_part);
+    }
+
+    #[test]
+    fn partition_table_candidates_handles_gpt_lba_overflows() {
+        // 1. GPT entries_lba = u64::MAX must not panic on entries_lba * SECTOR.
+        let mut raw = vec![0u8; 16 * 1024];
+        raw[512..520].copy_from_slice(b"EFI PART");
+        raw[512 + 72..512 + 80].copy_from_slice(&u64::MAX.to_le_bytes());
+        raw[512 + 80..512 + 84].copy_from_slice(&1u32.to_le_bytes());
+        raw[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+        let dev = MemoryBlockDevice::new(raw);
+        assert!(partition_table_candidates(&dev).is_empty());
+
+        // 2. GPT entries with overflowing (last_lba - first_lba + 1) and first_lba * SECTOR.
+        let mut raw2 = vec![0u8; 16 * 1024];
+        raw2[512..520].copy_from_slice(b"EFI PART");
+        raw2[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
+        raw2[512 + 80..512 + 84].copy_from_slice(&2u32.to_le_bytes());
+        raw2[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+        // Entry 0 at LBA 2 (offset 1024): first_lba = 0, last_lba = u64::MAX
+        raw2[1024..1040].fill(0x11);
+        raw2[1024 + 32..1024 + 40].copy_from_slice(&0u64.to_le_bytes());
+        raw2[1024 + 40..1024 + 48].copy_from_slice(&u64::MAX.to_le_bytes());
+        // Entry 1 at offset 1152: first_lba = 1 << 56, last_lba = (1 << 56) + 10
+        raw2[1152..1168].fill(0x22);
+        raw2[1152 + 32..1152 + 40].copy_from_slice(&(1u64 << 56).to_le_bytes());
+        raw2[1152 + 40..1152 + 48].copy_from_slice(&((1u64 << 56) + 10).to_le_bytes());
+        let dev2 = MemoryBlockDevice::new(raw2);
+        assert!(partition_table_candidates(&dev2).is_empty());
     }
 }

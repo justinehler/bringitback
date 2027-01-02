@@ -566,6 +566,19 @@ pub struct EncryptedSparsebundleInfo {
     pub from_backup_plist: bool,
 }
 
+/// Fails unless `path` itself is a real directory (never a symbolic link).
+fn real_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_symlink() && meta.is_dir() {
+        Ok(())
+    } else {
+        Err(CryptoError::Unsupported(format!(
+            "refusing symlinked or non-directory path in sparsebundle: {}",
+            path.display()
+        )))
+    }
+}
+
 /// Resolves the root directory of a `.sparsebundle` from a path to the bundle or one of
 /// its top-level files (`Info.plist`, `Info.bckup`, `token`).
 fn sparsebundle_root(path: &Path) -> Option<PathBuf> {
@@ -573,7 +586,7 @@ fn sparsebundle_root(path: &Path) -> Option<PathBuf> {
         dir.is_dir()
             && (dir.join("Info.plist").is_file() || dir.join("Info.bckup").is_file())
             && dir.join("token").is_file()
-            && dir.join("bands").is_dir()
+            && real_dir(&dir.join("bands")).is_ok()
     };
     if path.is_dir() {
         return is_bundle(path).then(|| path.to_path_buf());
@@ -589,7 +602,7 @@ fn sparsebundle_root(path: &Path) -> Option<PathBuf> {
 /// Reads a regular file (refusing symlinks/FIFOs) up to `max_bytes`.
 fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(CryptoError::Unsupported(format!(
             "refusing non-regular file in sparsebundle: {}",
             path.display()
@@ -650,9 +663,16 @@ fn load_sparsebundle_plist(root: &Path) -> Result<(u64, u64, bool)> {
 /// Probes `path` for an encrypted Apple `.sparsebundle` directory.
 pub fn probe_encrypted_sparsebundle(path: impl AsRef<Path>) -> Option<EncryptedSparsebundleInfo> {
     let root = sparsebundle_root(path.as_ref())?;
-    let token_raw = read_regular_file(&root.join("token"), MAX_BUNDLE_META).ok()?;
+    let root_canon = fs::canonicalize(&root).ok()?;
+    let bands_path = root_canon.join("bands");
+    real_dir(&bands_path).ok()?;
+    let bands_dir = fs::canonicalize(&bands_path).ok()?;
+    if !bands_dir.starts_with(&root_canon) {
+        return None;
+    }
+    let token_raw = read_regular_file(&root_canon.join("token"), MAX_BUNDLE_META).ok()?;
     let token = EncrcdsaHeader::parse(&token_raw).ok()?;
-    let (size, band_size, from_backup_plist) = load_sparsebundle_plist(&root).ok()?;
+    let (size, band_size, from_backup_plist) = load_sparsebundle_plist(&root_canon).ok()?;
     Some(EncryptedSparsebundleInfo {
         size,
         band_size,
@@ -663,12 +683,16 @@ pub fn probe_encrypted_sparsebundle(path: impl AsRef<Path>) -> Option<EncryptedS
 
 /// Bounded cache of open band [`FileBlockDevice`] handles.
 struct BandHandleCache {
+    root_canon: PathBuf,
+    bands_dir: PathBuf,
     entries: Vec<(u64, Arc<FileBlockDevice>)>,
 }
 
 impl BandHandleCache {
-    fn new() -> Self {
+    fn new(root_canon: PathBuf, bands_dir: PathBuf) -> Self {
         Self {
+            root_canon,
+            bands_dir,
             entries: Vec::new(),
         }
     }
@@ -679,14 +703,35 @@ impl BandHandleCache {
                 return Ok(entry.1);
             }
         }
+        let bands_meta = fs::symlink_metadata(&self.bands_dir)?;
+        if bands_meta.file_type().is_symlink() || !bands_meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "refusing symlinked or non-directory sparsebundle bands folder",
+            ));
+        }
+        let bands_now = fs::canonicalize(&self.bands_dir)?;
+        if bands_now != self.bands_dir || !bands_now.starts_with(&self.root_canon) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "sparsebundle bands directory escaped bundle root",
+            ));
+        }
         let meta = fs::symlink_metadata(path)?;
-        if !meta.file_type().is_file() {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "refusing non-regular band file",
             ));
         }
-        let dev = Arc::new(FileBlockDevice::open(path)?);
+        let band_canon = fs::canonicalize(path)?;
+        if !band_canon.starts_with(&self.bands_dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "sparsebundle band file escaped bands directory",
+            ));
+        }
+        let dev = Arc::new(FileBlockDevice::open(&band_canon)?);
         if self.entries.len() >= SPARSEBUNDLE_MAX_HANDLES {
             self.entries.remove(0);
         }
@@ -719,13 +764,23 @@ impl EncryptedSparsebundleDevice {
     /// Opens and unlocks an encrypted `.sparsebundle` at `path` with `passphrase`.
     pub fn open(path: impl AsRef<Path>, passphrase: &[u8]) -> Result<Self> {
         let root = sparsebundle_root(path.as_ref()).ok_or(CryptoError::NotEncrypted)?;
-        let token_raw = read_regular_file(&root.join("token"), MAX_BUNDLE_META)?;
+        let root_canon = fs::canonicalize(&root)?;
+        let bands_path = root_canon.join("bands");
+        real_dir(&bands_path)?;
+        let bands_dir = fs::canonicalize(&bands_path)?;
+        if !bands_dir.starts_with(&root_canon) {
+            return Err(CryptoError::Unsupported(format!(
+                "sparsebundle bands directory escapes root: {}",
+                bands_path.display()
+            )));
+        }
+        let token_raw = read_regular_file(&root_canon.join("token"), MAX_BUNDLE_META)?;
         let token = EncrcdsaHeader::parse(&token_raw)?;
-        let (size, band_size, from_backup_plist) = load_sparsebundle_plist(&root)?;
+        let (size, band_size, from_backup_plist) = load_sparsebundle_plist(&root_canon)?;
         let keys = token.unwrap_keys(passphrase)?;
 
         let mut bands = HashMap::new();
-        for entry in fs::read_dir(root.join("bands"))? {
+        for entry in fs::read_dir(&bands_dir)? {
             let entry = entry?;
             let fname = entry.file_name();
             let Some(s) = fname.to_str() else {
@@ -745,7 +800,7 @@ impl EncryptedSparsebundleDevice {
             },
             keys,
             bands,
-            handles: Mutex::new(BandHandleCache::new()),
+            handles: Mutex::new(BandHandleCache::new(root_canon, bands_dir)),
         })
     }
 
@@ -754,18 +809,20 @@ impl EncryptedSparsebundleDevice {
         &self.info
     }
 
-    /// Reads raw ciphertext bytes for `[byte_off, byte_off + out.len())` across bands;
-    /// returns `true` if any underlying band bytes were present (false = pure sparse hole).
-    fn read_raw_from_bands(&self, byte_off: u64, out: &mut [u8]) -> bib_io::Result<bool> {
+    /// Reads raw ciphertext bytes for `[byte_off, byte_off + out.len())` across bands,
+    /// zero-filling any absent tail. Returns the contiguous present prefix length
+    /// starting at `out[0]` (`0` for a pure sparse hole).
+    fn read_raw_from_bands(&self, byte_off: u64, out: &mut [u8]) -> bib_io::Result<usize> {
         out.fill(0);
         let band_size = self.info.band_size;
-        let mut any_data = false;
+        let mut present_prefix = 0usize;
         let mut cursor = 0usize;
         while cursor < out.len() {
             let pos = byte_off + cursor as u64;
             let band_idx = pos / band_size;
             let in_band = pos % band_size;
             let take = ((band_size - in_band) as usize).min(out.len() - cursor);
+            let mut got = 0usize;
             if let Some(band_path) = self.bands.get(&band_idx) {
                 let dev = {
                     let mut guard = self
@@ -778,13 +835,19 @@ impl EncryptedSparsebundleDevice {
                     let avail = (dev.len() - in_band).min(take as u64) as usize;
                     if let Some(dst) = out.get_mut(cursor..cursor + avail) {
                         dev.read_exact_at(in_band, dst)?;
-                        any_data = true;
+                        got = avail;
                     }
                 }
             }
+            if present_prefix == cursor {
+                present_prefix += got;
+            }
+            if got < take {
+                break;
+            }
             cursor += take;
         }
-        Ok(any_data)
+        Ok(present_prefix)
     }
 }
 
@@ -812,9 +875,15 @@ impl BlockDevice for EncryptedSparsebundleDevice {
                 )
             })?;
             let in_chunk = (pos % bs) as usize;
-            let has_data = self.read_raw_from_bands(chunk_start, &mut chunk_buf)?;
-            if has_data {
-                self.keys.decrypt_chunk(chunk_u32, &mut chunk_buf);
+            let present = self.read_raw_from_bands(chunk_start, &mut chunk_buf)?;
+            let ct_len = present - (present % 16);
+            if ct_len > 0 {
+                if let Some(slice) = chunk_buf.get_mut(..ct_len) {
+                    self.keys.decrypt_chunk(chunk_u32, slice);
+                }
+            }
+            if let Some(tail) = chunk_buf.get_mut(ct_len..) {
+                tail.fill(0);
             }
             let take = ((bs as usize).saturating_sub(in_chunk)).min((want - done) as usize);
             let (Some(dst), Some(src)) = (
@@ -1060,10 +1129,17 @@ impl EncryptedQcow2Device {
             parsed.crypto_header_length,
         );
         let luks = luks::unlock(Arc::new(luks_slice), passphrase)?;
+        let cluster_size = 1u64 << parsed.cluster_bits;
+        let ss = luks.crypto_sector_size();
+        if ss == 0 || cluster_size < ss || !cluster_size.is_multiple_of(ss) {
+            return Err(CryptoError::Corrupt(format!(
+                "QCOW2 cluster size ({cluster_size}) is incompatible with LUKS sector size ({ss})"
+            )));
+        }
         let info = EncryptedQcow2Info {
             version: parsed.version,
             virtual_size: parsed.size,
-            cluster_size: 1u64 << parsed.cluster_bits,
+            cluster_size,
             crypto_header_offset: parsed.crypto_header_offset,
             crypto_header_length: parsed.crypto_header_length,
             luks_header: luks.header().clone(),
@@ -1673,5 +1749,126 @@ mod tests {
         ));
         let keys = hdr.unwrap_keys(b"bringitback-real-macos-aes256").unwrap();
         assert_eq!(keys.key_bits(), 256);
+    }
+
+    #[test]
+    fn encrypted_sparsebundle_short_band_tail_stays_zero_without_cbc_garbage() {
+        let dir = std::env::temp_dir().join(format!(
+            "bib_crypto_sparsebundle_short_{}_{}",
+            std::process::id(),
+            0x5B00u32
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bands")).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let aes_key = noise(16, 0x5B01);
+        let hmac_key: [u8; 20] = noise(20, 0x5B02).try_into().unwrap();
+        let band_size = 65536usize;
+        let total_size = 8192usize;
+
+        let chunk0 = noise(4096, 0x5B03);
+        let chunk1 = noise(4096, 0x5B04);
+        let mut full_plain = Vec::with_capacity(total_size);
+        full_plain.extend_from_slice(&chunk0);
+        full_plain.extend_from_slice(&chunk1);
+
+        let aes = Aes::new(&aes_key).unwrap();
+        let mut ct = Vec::new();
+        for (i, ch) in full_plain.chunks(4096).enumerate() {
+            let mut block = ch.to_vec();
+            let mac = hmac_sha1(&hmac_key, &(i as u32).to_be_bytes());
+            let mut iv = [0u8; 16];
+            iv.copy_from_slice(&mac[..16]);
+            cbc_encrypt(&aes, iv, &mut block);
+            ct.extend_from_slice(&block);
+        }
+        // Truncate band 0 to 5125 bytes: full 4096 B chunk 0 + 1029 B of chunk 1
+        // (1024 B of complete 16-byte AES blocks + 5 partial trailing bytes).
+        fs::write(dir.join("bands/0"), &ct[..5125]).unwrap();
+
+        let token = build_encrcdsa_header(
+            b"short-band-pw",
+            4096,
+            total_size as u64,
+            0,
+            &aes_key,
+            &hmac_key,
+            true,
+        );
+        fs::write(dir.join("token"), &token).unwrap();
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>band-size</key><integer>{band_size}</integer>
+<key>size</key><integer>{total_size}</integer>
+</dict></plist>"#
+        );
+        fs::write(dir.join("Info.plist"), plist.as_bytes()).unwrap();
+
+        let dev = EncryptedSparsebundleDevice::open(&dir, b"short-band-pw").unwrap();
+        let mut got = vec![0xAAu8; total_size];
+        dev.read_exact_at(0, &mut got).unwrap();
+
+        assert_eq!(&got[..4096], &chunk0[..]);
+        assert_eq!(&got[4096..5120], &chunk1[..1024]);
+        assert!(
+            got[5120..].iter().all(|&b| b == 0),
+            "trimmed/short band tail [5120..8192) must remain zero-filled, not CBC garbage"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encrypted_sparsebundle_rejects_symlinked_bands_dir_and_band_file() {
+        let base = std::env::temp_dir().join(format!(
+            "bib_crypto_sparsebundle_sym_{}_{}",
+            std::process::id(),
+            0x5C00u32
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let _guard = TempDirGuard(base.clone());
+        fs::write(outside.join("0"), vec![0x5Au8; 4096]).unwrap();
+
+        let aes_key = noise(16, 0x5C01);
+        let hmac_key: [u8; 20] = noise(20, 0x5C02).try_into().unwrap();
+        let token = build_encrcdsa_header(b"sym-pw", 4096, 65536, 0, &aes_key, &hmac_key, true);
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>band-size</key><integer>65536</integer>
+<key>size</key><integer>65536</integer>
+</dict></plist>"#;
+
+        // 1. Symlinked `bands` directory pointing outside the bundle root.
+        let bundle_sym_dir = base.join("symdir.sparsebundle");
+        fs::create_dir_all(&bundle_sym_dir).unwrap();
+        fs::write(bundle_sym_dir.join("token"), &token).unwrap();
+        fs::write(bundle_sym_dir.join("Info.plist"), plist.as_bytes()).unwrap();
+        std::os::unix::fs::symlink(&outside, bundle_sym_dir.join("bands")).unwrap();
+
+        assert!(
+            probe_encrypted_sparsebundle(&bundle_sym_dir).is_none(),
+            "probe must reject symlinked bands directory"
+        );
+        assert!(
+            EncryptedSparsebundleDevice::open(&bundle_sym_dir, b"sym-pw").is_err(),
+            "open must reject symlinked bands directory"
+        );
+
+        // 2. Real `bands` directory containing a symlinked band file `0 -> outside/0`.
+        let bundle_sym_band = base.join("symband.sparsebundle");
+        fs::create_dir_all(bundle_sym_band.join("bands")).unwrap();
+        fs::write(bundle_sym_band.join("token"), &token).unwrap();
+        fs::write(bundle_sym_band.join("Info.plist"), plist.as_bytes()).unwrap();
+        std::os::unix::fs::symlink(outside.join("0"), bundle_sym_band.join("bands/0")).unwrap();
+
+        let dev = EncryptedSparsebundleDevice::open(&bundle_sym_band, b"sym-pw").unwrap();
+        let mut buf = [0u8; 512];
+        assert!(
+            dev.read_at(0, &mut buf).is_err(),
+            "reading symlinked band file must fail"
+        );
     }
 }

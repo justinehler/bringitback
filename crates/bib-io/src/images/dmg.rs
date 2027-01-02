@@ -22,6 +22,7 @@
 //! Compressed chunks are decoded on demand and kept in a small LRU cache. Sectors no
 //! chunk covers read as zeros. Encrypted (`encrcdsa`) and segmented images are rejected.
 
+use std::collections::BinaryHeap;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
@@ -76,12 +77,116 @@ impl DmgChunkKind {
 #[derive(Debug, Clone, Copy)]
 struct Chunk {
     kind: DmgChunkKind,
-    /// Virtual byte range.
+    /// Virtual byte range `[start, start + len)`.
     start: u64,
     len: u64,
     /// Source byte range in the image file.
     src: u64,
     src_len: u64,
+    /// Full uncompressed byte length of the underlying chunk stream.
+    decoded_len: u64,
+    /// Byte offset within the decoded chunk payload where this slice begins.
+    decoded_off: u64,
+}
+
+fn slice_chunk(c: &Chunk, sub_start: u64, sub_end: u64) -> Chunk {
+    let shift = sub_start - c.start;
+    let new_len = sub_end - sub_start;
+    match c.kind {
+        DmgChunkKind::Raw => Chunk {
+            kind: c.kind,
+            start: sub_start,
+            len: new_len,
+            src: c.src + shift,
+            src_len: c.src_len.saturating_sub(shift),
+            decoded_len: new_len,
+            decoded_off: 0,
+        },
+        DmgChunkKind::Zero | DmgChunkKind::Ignored => Chunk {
+            kind: c.kind,
+            start: sub_start,
+            len: new_len,
+            src: c.src,
+            src_len: c.src_len,
+            decoded_len: new_len,
+            decoded_off: 0,
+        },
+        _ => Chunk {
+            kind: c.kind,
+            start: sub_start,
+            len: new_len,
+            src: c.src,
+            src_len: c.src_len,
+            decoded_len: c.decoded_len,
+            decoded_off: c.decoded_off + shift,
+        },
+    }
+}
+
+/// Sorts chunks by virtual offset and splits any overlapping ranges into strictly
+/// disjoint slices (later `blkx`/`mish` entries take precedence over earlier ones,
+/// while uncovered prefixes and tails of wider chunks are preserved).
+fn normalize_chunks(chunks: Vec<Chunk>) -> Vec<Chunk> {
+    if chunks.len() <= 1 {
+        return chunks;
+    }
+    let mut ordered: Vec<(usize, Chunk)> = chunks.into_iter().enumerate().collect();
+    ordered.sort_by_key(|&(order, c)| (c.start, order));
+
+    let has_overlap = ordered.windows(2).any(|w| match (w.first(), w.get(1)) {
+        (Some((_, a)), Some((_, b))) => a.start.saturating_add(a.len) > b.start,
+        _ => false,
+    });
+    if !has_overlap {
+        return ordered.into_iter().map(|(_, c)| c).collect();
+    }
+
+    let mut active: BinaryHeap<(usize, u64, usize)> = BinaryHeap::new();
+    let mut out: Vec<(usize, Chunk)> = Vec::with_capacity(ordered.len());
+    let mut next_idx = 0usize;
+    let mut cur = ordered.first().map_or(0, |(_, c)| c.start);
+
+    loop {
+        while let Some(&(order, c)) = ordered.get(next_idx) {
+            if c.start <= cur {
+                active.push((order, c.start.saturating_add(c.len), next_idx));
+                next_idx += 1;
+            } else {
+                break;
+            }
+        }
+        while active.peek().is_some_and(|&(_, end, _)| end <= cur) {
+            active.pop();
+        }
+        let Some(&(top_order, top_end, top_idx)) = active.peek() else {
+            if let Some(&(_, next_c)) = ordered.get(next_idx) {
+                cur = next_c.start;
+                continue;
+            }
+            break;
+        };
+        let next_start = ordered.get(next_idx).map_or(u64::MAX, |(_, c)| c.start);
+        let seg_end = top_end.min(next_start);
+        if seg_end > cur {
+            if let Some((_, src_chunk)) = ordered.get(top_idx) {
+                let piece = slice_chunk(src_chunk, cur, seg_end);
+                match out.last_mut() {
+                    Some((prev_order, prev))
+                        if *prev_order == top_order
+                            && prev.start.saturating_add(prev.len) == piece.start =>
+                    {
+                        prev.len += piece.len;
+                        if prev.kind == DmgChunkKind::Raw {
+                            prev.decoded_len = prev.len;
+                        }
+                    }
+                    _ => out.push((top_order, piece)),
+                }
+            }
+            cur = seg_end;
+        }
+    }
+    out.into_iter().map(|(_, c)| c).collect()
 }
 
 /// The fields of the `koly` trailer the reader uses.
@@ -158,6 +263,8 @@ fn parse_mish(m: &[u8], data_fork: u64, out: &mut Vec<Chunk>) -> Result<()> {
             len,
             src,
             src_len,
+            decoded_len: len,
+            decoded_off: 0,
         });
     }
     Ok(())
@@ -241,7 +348,7 @@ impl DmgBlockDevice {
         for table in blkx_tables(&xml)? {
             parse_mish(&table, koly.data_fork_offset, &mut chunks)?;
         }
-        chunks.sort_by_key(|c| c.start);
+        let chunks = normalize_chunks(chunks);
         let end = chunks
             .iter()
             .map(|c| c.start.saturating_add(c.len))
@@ -281,7 +388,8 @@ impl DmgBlockDevice {
                 MAX_UNIT_BYTES * 2,
                 "DMG compressed chunk",
             )?;
-            let want = usize::try_from(chunk.len).map_err(|_| corrupt("DMG chunk too large"))?;
+            let want =
+                usize::try_from(chunk.decoded_len).map_err(|_| corrupt("DMG chunk too large"))?;
             let out = match chunk.kind {
                 DmgChunkKind::Adc => codec::adc::decode(&src, want)?,
                 DmgChunkKind::Zlib => {
@@ -358,7 +466,7 @@ impl BlockDevice for DmgBlockDevice {
                         }
                         _ => {
                             let data = self.decode(i, c)?;
-                            super::util::copy_padded(&data, within, dst);
+                            super::util::copy_padded(&data, c.decoded_off + within, dst);
                         }
                     }
                 }
@@ -494,5 +602,103 @@ mod tests {
 
         let err = DmgBlockDevice::new(mem(bad)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn overlapping_blkx_chunks_preserve_wider_chunk_tail_raw_and_compressed() {
+        // Construct a minimal valid UDIF DMG with two overlapping pairs:
+        // 1) Raw [0..4096) overlapped by Zero [512..1024): tail [1024..4096) must keep Raw bytes.
+        // 2) Zlib [4096..8192) overlapped by Raw [4608..5120): both prefix [4096..4608) and
+        //    tail [5120..8192) must decode and return the Zlib chunk's bytes.
+        let raw_wide = pattern(4096);
+        let zlib_wide_plain = pattern(4096)
+            .into_iter()
+            .map(|b| b ^ 0x5A)
+            .collect::<Vec<_>>();
+        let zlib_wide_comp = miniz_oxide::deflate::compress_to_vec_zlib(&zlib_wide_plain, 6);
+        let raw_overlay = vec![0xE7u8; 512];
+
+        let mut data_fork = Vec::new();
+        let off_raw_wide = data_fork.len() as u64;
+        data_fork.extend_from_slice(&raw_wide);
+        let off_zlib_wide = data_fork.len() as u64;
+        data_fork.extend_from_slice(&zlib_wide_comp);
+        let off_raw_overlay = data_fork.len() as u64;
+        data_fork.extend_from_slice(&raw_overlay);
+
+        let push_entry = |mish: &mut Vec<u8>,
+                          ty: u32,
+                          sec_start: u64,
+                          sec_count: u64,
+                          src_off: u64,
+                          src_len: u64| {
+            mish.extend_from_slice(&ty.to_be_bytes());
+            mish.extend_from_slice(&0u32.to_be_bytes());
+            mish.extend_from_slice(&sec_start.to_be_bytes());
+            mish.extend_from_slice(&sec_count.to_be_bytes());
+            mish.extend_from_slice(&src_off.to_be_bytes());
+            mish.extend_from_slice(&src_len.to_be_bytes());
+        };
+
+        let mut mish = vec![0u8; 204];
+        mish[0..4].copy_from_slice(b"mish");
+        mish[4..8].copy_from_slice(&1u32.to_be_bytes());
+        mish[8..16].copy_from_slice(&0u64.to_be_bytes()); // first_sector = 0
+        mish[16..24].copy_from_slice(&16u64.to_be_bytes()); // 16 sectors = 8192 bytes
+        mish[24..32].copy_from_slice(&0u64.to_be_bytes()); // data_offset = 0
+        mish[200..204].copy_from_slice(&5u32.to_be_bytes()); // 4 data chunks + terminator
+        push_entry(&mut mish, 0x0000_0001, 0, 8, off_raw_wide, 4096); // Raw [0..4096)
+        push_entry(&mut mish, 0x0000_0000, 1, 1, 0, 0); // Zero [512..1024)
+        push_entry(
+            &mut mish,
+            0x8000_0005,
+            8,
+            8,
+            off_zlib_wide,
+            zlib_wide_comp.len() as u64,
+        ); // Zlib [4096..8192)
+        push_entry(&mut mish, 0x0000_0001, 9, 1, off_raw_overlay, 512); // Raw [4608..5120)
+        push_entry(&mut mish, 0xFFFF_FFFF, 0, 0, 0, 0);
+
+        let mut entry = plist::Dictionary::new();
+        entry.insert("Data".into(), plist::Value::Data(mish));
+        let mut rfork = plist::Dictionary::new();
+        rfork.insert(
+            "blkx".into(),
+            plist::Value::Array(vec![plist::Value::Dictionary(entry)]),
+        );
+        let mut root = plist::Dictionary::new();
+        root.insert("resource-fork".into(), plist::Value::Dictionary(rfork));
+        let mut xml = Vec::new();
+        plist::Value::Dictionary(root)
+            .to_writer_xml(&mut xml)
+            .unwrap();
+
+        let xml_off = data_fork.len() as u64;
+        let mut img = data_fork;
+        img.extend_from_slice(&xml);
+
+        let mut koly = vec![0u8; 512];
+        koly[0..4].copy_from_slice(b"koly");
+        koly[4..8].copy_from_slice(&4u32.to_be_bytes());
+        koly[8..12].copy_from_slice(&512u32.to_be_bytes());
+        koly[24..32].copy_from_slice(&0u64.to_be_bytes()); // data_fork_offset
+        koly[32..40].copy_from_slice(&xml_off.to_be_bytes()); // data_fork_length
+        koly[60..64].copy_from_slice(&1u32.to_be_bytes()); // segment_count
+        koly[216..224].copy_from_slice(&xml_off.to_be_bytes());
+        koly[224..232].copy_from_slice(&(xml.len() as u64).to_be_bytes());
+        koly[492..500].copy_from_slice(&16u64.to_be_bytes()); // sector_count
+        img.extend_from_slice(&koly);
+
+        let dev = DmgBlockDevice::new(mem(img)).unwrap();
+        let mut expected = vec![0u8; 8192];
+        expected[0..512].copy_from_slice(&raw_wide[0..512]);
+        expected[512..1024].fill(0);
+        expected[1024..4096].copy_from_slice(&raw_wide[1024..4096]);
+        expected[4096..4608].copy_from_slice(&zlib_wide_plain[0..512]);
+        expected[4608..5120].copy_from_slice(&raw_overlay);
+        expected[5120..8192].copy_from_slice(&zlib_wide_plain[1024..4096]);
+
+        assert_reads_match(&dev, &expected);
     }
 }

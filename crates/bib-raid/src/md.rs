@@ -396,7 +396,7 @@ fn assemble_group(group: Vec<(MdSuperblock, Arc<dyn BlockDevice>)>) -> MdArray {
         let Some(role) = s.role.map(|r| r as usize).filter(|&r| r < n) else {
             continue;
         };
-        if s.events + 1 < max_events {
+        if s.events.saturating_add(1) < max_events {
             stale.push((role, s, d));
             continue;
         }

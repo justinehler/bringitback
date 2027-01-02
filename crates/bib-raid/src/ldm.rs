@@ -301,17 +301,26 @@ type DiskDev = (PrivHead, Arc<dyn BlockDevice>);
 /// Reads every `VBLK` record of the database described by `ph`.
 fn read_vblks(dev: &dyn BlockDevice, ph: &PrivHead) -> Result<Vec<Vblk>> {
     let base = ph.config_start;
-    let mut vmdb_sector = base + OFF_VMDB;
-    if let Ok(t) = read_vec(dev, (base + 1) * 512, 512) {
-        if t.get(..8) == Some(TOCBLOCK_MAGIC)
-            && text(t.get(0x24..0x2E).unwrap_or_default()) == "config"
-        {
-            if let Some(s) = be64(&t, 0x2E).filter(|&s| s > 0 && s < ph.config_size) {
-                vmdb_sector = base + s;
+    let mut vmdb_sector = base
+        .checked_add(OFF_VMDB)
+        .ok_or_else(|| RaidError::Corrupt("LDM VMDB sector overflow".into()))?;
+    if let Some(toc_off) = base.checked_add(1).and_then(|s| s.checked_mul(512)) {
+        if let Ok(t) = read_vec(dev, toc_off, 512) {
+            if t.get(..8) == Some(TOCBLOCK_MAGIC)
+                && text(t.get(0x24..0x2E).unwrap_or_default()) == "config"
+            {
+                if let Some(s) = be64(&t, 0x2E).filter(|&s| s > 0 && s < ph.config_size) {
+                    vmdb_sector = base
+                        .checked_add(s)
+                        .ok_or_else(|| RaidError::Corrupt("LDM TOC VMDB sector overflow".into()))?;
+                }
             }
         }
     }
-    let vmdb = read_vec(dev, vmdb_sector * 512, 512)?;
+    let vmdb_off = vmdb_sector
+        .checked_mul(512)
+        .ok_or_else(|| RaidError::Corrupt("LDM VMDB byte offset overflow".into()))?;
+    let vmdb = read_vec(dev, vmdb_off, 512)?;
     if vmdb.get(..4) != Some(VMDB_MAGIC) {
         return Err(RaidError::Corrupt("VMDB not found".into()));
     }
@@ -321,8 +330,13 @@ fn read_vblks(dev: &dyn BlockDevice, ph: &PrivHead) -> Result<Vec<Vblk>> {
     if !(64..=512).contains(&vblk_size) || last_seq > 1 << 20 {
         return Err(RaidError::Corrupt("VMDB VBLK geometry".into()));
     }
-    let end = (vblk_size * last_seq).min(ph.config_size.saturating_mul(512));
-    let region = read_vec(dev, vmdb_sector * 512, end as usize)?;
+    let end = vblk_size
+        .checked_mul(last_seq)
+        .ok_or_else(|| RaidError::Corrupt("LDM VBLK region size overflow".into()))?
+        .min(ph.config_size.saturating_mul(512));
+    let end_usize =
+        usize::try_from(end).map_err(|_| RaidError::Corrupt("LDM VBLK region too large".into()))?;
+    let region = read_vec(dev, vmdb_off, end_usize)?;
     // Each fragment slot needs its own VBLK: a record claiming more fragments than the
     // region holds, or a table growing past that (or a hard cap), is corrupt and would
     // otherwise allocate without bound.
@@ -332,11 +346,11 @@ fn read_vblks(dev: &dyn BlockDevice, ph: &PrivHead) -> Result<Vec<Vblk>> {
     let mut out = Vec::new();
     let mut frags: BTreeMap<u32, Fragments> = BTreeMap::new();
     let mut pos = vblk_off;
-    while pos + vblk_size <= end {
-        let Some(v) = region.get(pos as usize..(pos + vblk_size) as usize) else {
+    while let Some(next_pos) = pos.checked_add(vblk_size).filter(|&p| p <= end) {
+        let Some(v) = region.get(pos as usize..next_pos as usize) else {
             break;
         };
-        pos += vblk_size;
+        pos = next_pos;
         if v.get(..4) != Some(VBLK_MAGIC) {
             continue;
         }
@@ -638,15 +652,21 @@ fn build_component(
         // Concatenated: simple or spanned, ordered by offset within the volume.
         2 => {
             parts.sort_by_key(|p| p.1);
-            let ext = parts
-                .iter()
-                .map(|&(start, vo, size, disk, _)| Extent {
-                    logical: vo * 512,
-                    len: size * 512,
+            let mut ext = Vec::with_capacity(parts.len());
+            for &(start, vo, size, disk, _) in &parts {
+                let logical = vo.checked_mul(512).ok_or_else(|| {
+                    RaidError::Corrupt("LDM partition volume offset overflow".into())
+                })?;
+                let len = size
+                    .checked_mul(512)
+                    .ok_or_else(|| RaidError::Corrupt("LDM partition size overflow".into()))?;
+                ext.push(Extent {
+                    logical,
+                    len,
                     dev: slice(start, size, disk),
                     physical: 0,
-                })
-                .collect();
+                });
+            }
             let kind = if parts.len() > 1 {
                 LdmVolumeKind::Spanned
             } else {
@@ -655,22 +675,99 @@ fn build_component(
             Ok((kind, Arc::new(LinearDevice::new(ext)?)))
         }
         1 | 3 => {
-            parts.sort_by_key(|p| (p.4, p.1));
-            let n = (*columns).max(parts.len() as u64) as usize;
-            let mut members: Vec<Option<RaidMember>> = parts
-                .iter()
-                .map(|&(start, _, size, disk, _)| {
-                    slice(start, size, disk).map(|d| RaidMember::new(d, 0))
-                })
-                .collect();
-            members.resize(n, None);
-            let size = parts.iter().map(|p| p.2 * 512).min().unwrap_or(0);
+            if !(1..=256).contains(columns) {
+                return Err(RaidError::Corrupt(format!(
+                    "LDM column count {columns} out of range 1..=256"
+                )));
+            }
+            let n = *columns as usize;
+            if parts.is_empty() {
+                return Err(RaidError::Corrupt(
+                    "LDM striped/RAID-5 component has no partitions".into(),
+                ));
+            }
+            if parts.len() > n {
+                return Err(RaidError::Corrupt(format!(
+                    "LDM component has {} partitions for {n} columns",
+                    parts.len()
+                )));
+            }
+            let mut members: Vec<Option<RaidMember>> = vec![None; n];
+            if parts.len() == n && parts.iter().all(|p| p.4.is_none()) {
+                // Indexless database with every column present: preserve offset ordering.
+                parts.sort_by_key(|p| p.1);
+                for (slot, &(start, _, size, disk, _)) in members.iter_mut().zip(&parts) {
+                    *slot = slice(start, size, disk).map(|d| RaidMember::new(d, 0));
+                }
+            } else {
+                // Place each partition into its recorded slot only when 0-based vs 1-based
+                // indexing is unambiguous; never guess and risk silently shifting slots.
+                let mut raw_indices = Vec::with_capacity(parts.len());
+                for p in &parts {
+                    let Some(idx) = p.4 else {
+                        return Err(RaidError::Corrupt(
+                            "LDM striped/RAID-5 partition missing column index".into(),
+                        ));
+                    };
+                    raw_indices.push(usize::from(idx));
+                }
+                let min_idx = raw_indices.iter().copied().min().unwrap_or(0);
+                let max_idx = raw_indices.iter().copied().max().unwrap_or(0);
+                let fits_zero_based = max_idx < n;
+                let fits_one_based = min_idx >= 1 && max_idx <= n;
+                let base = match (fits_zero_based, fits_one_based) {
+                    (true, false) => 0usize,
+                    (false, true) => 1usize,
+                    (true, true) => {
+                        return Err(RaidError::Corrupt(
+                            "ambiguous LDM partition column indexing (could be 0-based or 1-based)"
+                                .into(),
+                        ));
+                    }
+                    (false, false) => {
+                        return Err(RaidError::Corrupt(format!(
+                            "LDM partition column index out of range for {n} columns"
+                        )));
+                    }
+                };
+                let mut seen = vec![false; n];
+                for (p, raw_idx) in parts.iter().zip(raw_indices) {
+                    let slot_idx = raw_idx - base;
+                    let Some(used) = seen.get_mut(slot_idx) else {
+                        return Err(RaidError::Corrupt(format!(
+                            "LDM partition column index {raw_idx} out of range"
+                        )));
+                    };
+                    if *used {
+                        return Err(RaidError::Corrupt(format!(
+                            "duplicate LDM partition column index {raw_idx}"
+                        )));
+                    }
+                    *used = true;
+                    if let Some(slot) = members.get_mut(slot_idx) {
+                        *slot = slice(p.0, p.2, p.3).map(|d| RaidMember::new(d, 0));
+                    }
+                }
+            }
+            let mut size = u64::MAX;
+            for p in &parts {
+                let bytes =
+                    p.2.checked_mul(512)
+                        .ok_or_else(|| RaidError::Corrupt("LDM partition size overflow".into()))?;
+                size = size.min(bytes);
+            }
+            if size == u64::MAX {
+                size = 0;
+            }
+            let chunk_bytes = chunk
+                .checked_mul(512)
+                .ok_or_else(|| RaidError::Corrupt("LDM stripe chunk size overflow".into()))?;
             let (level, kind) = if *ctype == 1 {
                 (RaidLevel::Raid0, LdmVolumeKind::Striped)
             } else {
                 (RaidLevel::Raid5, LdmVolumeKind::Raid5)
             };
-            let geom = RaidGeometry::new(level, n as u32, chunk * 512)
+            let geom = RaidGeometry::new(level, n as u32, chunk_bytes)
                 .with_parity(raid5)
                 .with_member_size(size);
             Ok((kind, Arc::new(RaidArrayDevice::new(geom, members)?)))

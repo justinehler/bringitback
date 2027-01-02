@@ -87,6 +87,44 @@ impl ParityLayout {
     }
 }
 
+/// SNIA DDF / Linux `dm-raid` rotating RAID 6 layouts (`md/raid5.c` algorithms 8–10).
+///
+/// Unlike standard md RAID 6 layouts ([`ParityLayout`]), all three DDF rotating layouts
+/// set `ddf_layout = 1`, meaning each data disk's Reed–Solomon Q-syndrome exponent is its
+/// raw disk index (with P and Q treated as zero-filled holes) rather than counting data
+/// disks starting after Q.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Raid6DdfLayout {
+    /// md `ALGORITHM_ROTATING_ZERO_RESTART` (8) / LVM `raid6` & `raid6_zr`.
+    RotatingZeroRestart,
+    /// md `ALGORITHM_ROTATING_N_RESTART` (9) / LVM `raid6_nr`.
+    RotatingNRestart,
+    /// md `ALGORITHM_ROTATING_N_CONTINUE` (10) / LVM `raid6_nc`.
+    RotatingNContinue,
+}
+
+impl Raid6DdfLayout {
+    /// Decodes an md DDF RAID 6 algorithm number (8, 9, or 10).
+    pub fn from_md(n: u32) -> Option<Self> {
+        Some(match n {
+            8 => Self::RotatingZeroRestart,
+            9 => Self::RotatingNRestart,
+            10 => Self::RotatingNContinue,
+            _ => return None,
+        })
+    }
+
+    /// md algorithm number.
+    pub fn md_code(self) -> u32 {
+        match self {
+            Self::RotatingZeroRestart => 8,
+            Self::RotatingNRestart => 9,
+            Self::RotatingNContinue => 10,
+        }
+    }
+}
+
 /// RAID 10 copy placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Raid10Layout {
@@ -133,6 +171,9 @@ pub struct RaidGeometry {
     pub raid10: Raid10Layout,
     /// Bytes of each member used for array data (`None` = smallest present member).
     pub member_size: Option<u64>,
+    /// Optional SNIA DDF / `dm-raid` rotating RAID 6 layout (overrides `parity` for RAID 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raid6_ddf: Option<Raid6DdfLayout>,
 }
 
 impl RaidGeometry {
@@ -153,12 +194,19 @@ impl RaidGeometry {
                 offset: false,
             },
             member_size: None,
+            raid6_ddf: None,
         }
     }
 
     /// Builder: parity layout.
     pub fn with_parity(mut self, p: ParityLayout) -> Self {
         self.parity = p;
+        self
+    }
+
+    /// Builder: SNIA DDF / `dm-raid` rotating RAID 6 layout.
+    pub fn with_raid6_ddf(mut self, layout: Raid6DdfLayout) -> Self {
+        self.raid6_ddf = Some(layout);
         self
     }
 
@@ -227,6 +275,14 @@ impl RaidGeometry {
             let l = self.raid10;
             if l.near == 0 || l.far == 0 || l.copies() > u64::from(n) {
                 return bad("RAID 10 copies exceed the member count");
+            }
+        }
+        if self.raid6_ddf.is_some() {
+            if self.level != RaidLevel::Raid6 {
+                return bad("DDF rotating RAID 6 layout requires RAID 6");
+            }
+            if n > 255 {
+                return bad("DDF RAID 6 supports at most 255 members");
             }
         }
         Ok(())
@@ -385,33 +441,73 @@ impl RaidArrayDevice {
         let nd = n - if raid6 { 2 } else { 1 };
         let mut data = Vec::with_capacity(nd);
         let (p, q) = if raid6 {
-            let (p, q) = match self.geom.parity {
-                ParityLayout::LeftAsymmetric | ParityLayout::LeftSymmetric => {
-                    let p = n - 1 - s;
-                    (p, (p + 1) % n)
-                }
-                ParityLayout::RightAsymmetric | ParityLayout::RightSymmetric => (s, (s + 1) % n),
-                ParityLayout::ParityFirst => (0, 1),
-                ParityLayout::ParityLast => (n - 2, n - 1),
-            };
-            for dd in 0..nd {
-                let disk = match self.geom.parity {
-                    ParityLayout::LeftSymmetric | ParityLayout::RightSymmetric => (p + 2 + dd) % n,
-                    ParityLayout::LeftAsymmetric | ParityLayout::RightAsymmetric => {
-                        if p == n - 1 {
-                            dd + 1
-                        } else if dd >= p {
-                            dd + 2
-                        } else {
-                            dd
-                        }
+            if let Some(ddf) = self.geom.raid6_ddf {
+                let (p, q) = match ddf {
+                    Raid6DdfLayout::RotatingZeroRestart => {
+                        let p = s;
+                        let q = if p == n - 1 { 0 } else { p + 1 };
+                        (p, q)
                     }
-                    ParityLayout::ParityFirst => dd + 2,
-                    ParityLayout::ParityLast => dd,
+                    Raid6DdfLayout::RotatingNRestart => {
+                        let p = n - 1 - ((s + 1) % n);
+                        let q = if p == n - 1 { 0 } else { p + 1 };
+                        (p, q)
+                    }
+                    Raid6DdfLayout::RotatingNContinue => {
+                        let p = n - 1 - s;
+                        let q = (p + n - 1) % n;
+                        (p, q)
+                    }
                 };
-                data.push(disk);
+                for dd in 0..nd {
+                    let disk = match ddf {
+                        Raid6DdfLayout::RotatingZeroRestart | Raid6DdfLayout::RotatingNRestart => {
+                            if p == n - 1 {
+                                dd + 1
+                            } else if dd >= p {
+                                dd + 2
+                            } else {
+                                dd
+                            }
+                        }
+                        Raid6DdfLayout::RotatingNContinue => (p + 1 + dd) % n,
+                    };
+                    data.push(disk);
+                }
+                (p, Some(q))
+            } else {
+                let (p, q) = match self.geom.parity {
+                    ParityLayout::LeftAsymmetric | ParityLayout::LeftSymmetric => {
+                        let p = n - 1 - s;
+                        (p, (p + 1) % n)
+                    }
+                    ParityLayout::RightAsymmetric | ParityLayout::RightSymmetric => {
+                        (s, (s + 1) % n)
+                    }
+                    ParityLayout::ParityFirst => (0, 1),
+                    ParityLayout::ParityLast => (n - 2, n - 1),
+                };
+                for dd in 0..nd {
+                    let disk = match self.geom.parity {
+                        ParityLayout::LeftSymmetric | ParityLayout::RightSymmetric => {
+                            (p + 2 + dd) % n
+                        }
+                        ParityLayout::LeftAsymmetric | ParityLayout::RightAsymmetric => {
+                            if p == n - 1 {
+                                dd + 1
+                            } else if dd >= p {
+                                dd + 2
+                            } else {
+                                dd
+                            }
+                        }
+                        ParityLayout::ParityFirst => dd + 2,
+                        ParityLayout::ParityLast => dd,
+                    };
+                    data.push(disk);
+                }
+                (p, Some(q))
             }
-            (p, Some(q))
         } else {
             let p = match self.geom.parity {
                 ParityLayout::LeftAsymmetric | ParityLayout::LeftSymmetric => n - 1 - s,
@@ -436,18 +532,30 @@ impl RaidArrayDevice {
             }
             (p, None)
         };
-        // md's syndrome order: walk the disks starting after Q, skipping P and Q.
         let mut slot = vec![usize::MAX; n];
         if let Some(q) = q {
-            let d0 = if q == n - 1 { 0 } else { q + 1 };
-            let mut c = 0;
-            for k in 0..n {
-                let i = (d0 + k) % n;
-                if i != p && i != q {
-                    if let Some(x) = slot.get_mut(i) {
-                        *x = c;
+            if self.geom.raid6_ddf.is_some() {
+                // DDF (`ddf_layout = 1`): Q coefficient exponent is the raw disk index,
+                // with P and Q treated as zero-filled holes.
+                for i in 0..n {
+                    if i != p && i != q {
+                        if let Some(x) = slot.get_mut(i) {
+                            *x = i;
+                        }
                     }
-                    c += 1;
+                }
+            } else {
+                // Standard md syndrome order: walk disks starting after Q, skipping P and Q.
+                let d0 = if q == n - 1 { 0 } else { q + 1 };
+                let mut c = 0;
+                for k in 0..n {
+                    let i = (d0 + k) % n;
+                    if i != p && i != q {
+                        if let Some(x) = slot.get_mut(i) {
+                            *x = c;
+                        }
+                        c += 1;
+                    }
                 }
             }
         }
@@ -841,7 +949,9 @@ impl LinearDevice {
                 dev: Some(dev),
                 physical: off,
             });
-            logical += len;
+            logical = logical
+                .checked_add(len)
+                .ok_or_else(|| RaidError::InvalidGeometry("extent overflows".into()))?;
         }
         Self::new(ext)
     }

@@ -1856,3 +1856,198 @@ fn linear_device_gaps_and_overlaps() {
     ])
     .is_err());
 }
+
+#[test]
+fn linear_device_concat_overflow_returns_err() {
+    let a = mem(vec![0u8; 64]);
+    let res = LinearDevice::concat(vec![Some((a.clone(), 0, u64::MAX - 10)), Some((a, 0, 100))]);
+    assert!(
+        matches!(res, Err(crate::RaidError::InvalidGeometry(_))),
+        "expected InvalidGeometry on concat overflow, got {res:?}"
+    );
+}
+
+#[test]
+fn md_events_u64_max_does_not_overflow_or_drop_freshest_member() {
+    let uuid = [0xAAu8; 16];
+    let data_offset = 64 * KIB as u64;
+    let data_size = 64 * KIB as u64;
+    let fresh_data = pattern(data_size as usize, 901);
+    let stale_data = pattern(data_size as usize, 902);
+
+    let make_disk = |role: u16, events: u64, payload: &[u8]| -> Arc<dyn BlockDevice> {
+        let mut d = vec![0u8; (data_offset + data_size) as usize];
+        let sb = crate::md::build_v1(uuid, 1, 0, 0, 2, role, data_offset, data_size, 4096, events);
+        d[4096..8192].copy_from_slice(&sb);
+        d[data_offset as usize..].copy_from_slice(payload);
+        mem(d)
+    };
+
+    // Disk 0 has events == u64::MAX (freshest), disk 1 has u64::MAX - 2 (stale).
+    let d0 = make_disk(0, u64::MAX, &fresh_data);
+    let d1_stale = make_disk(1, u64::MAX - 2, &stale_data);
+    let arrays = crate::md::assemble_md(&[d0.clone(), d1_stale]);
+    assert_eq!(arrays.len(), 1);
+    let a = &arrays[0];
+    assert!(a.members[0].is_some(), "freshest u64::MAX member kept");
+    assert!(a.members[1].is_none(), "stale u64::MAX - 2 member excluded");
+    assert_eq!(read_all(&**a.device.as_ref().unwrap()), fresh_data);
+
+    // Disk 0 has events == u64::MAX, disk 1 has u64::MAX - 1 (within 1 event -> both active).
+    let d1_fresh = make_disk(1, u64::MAX - 1, &fresh_data);
+    let arrays2 = crate::md::assemble_md(&[d0, d1_fresh]);
+    assert_eq!(arrays2.len(), 1);
+    assert!(arrays2[0].members[0].is_some());
+    assert!(arrays2[0].members[1].is_some());
+    assert_eq!(read_all(&**arrays2[0].device.as_ref().unwrap()), fresh_data);
+}
+
+#[test]
+fn ldm_missing_partition_vblk_respects_unambiguous_column_index_and_rejects_ambiguous() {
+    use crate::ldm::testgen as lg;
+
+    let size = 4 * MIB;
+    let ls = 2048u64;
+    let cs = (size / 512) as u64 - 2048;
+    let chunk = 64 * KIB;
+    let col_sectors = 512u64; // 256 KiB per column
+    let logical = pattern(2 * (col_sectors as usize) * 512, 777);
+    let cols = encode_parity(5, 2, 3, chunk, &logical);
+
+    let guids = [G1, G2, G3];
+    let build_disks = |part_recs: Vec<Vec<u8>>| -> Vec<Arc<dyn BlockDevice>> {
+        let mut recs = vec![
+            lg::disk(1, "Disk1", G1),
+            lg::disk(2, "Disk2", G2),
+            lg::disk(3, "Disk3", G3),
+            lg::volume(40, "Raid5Vol", "raid5", 1, 2 * col_sectors),
+            lg::component(41, 40, 3, 3, (chunk / 512) as u64, 3),
+        ];
+        recs.extend(part_recs);
+        (0..3)
+            .map(|i| {
+                let mut d = vec![0u8; size];
+                let off = (ls as usize) * 512;
+                d[off..off + cols[i].len()].copy_from_slice(&cols[i]);
+                lg::write_ldm(&mut d, guids[i], GROUP, ls, cs, &recs);
+                mem(d)
+            })
+            .collect()
+    };
+
+    // 1. Missing partition VBLK for middle column with unambiguous 0-based indices [0, 2].
+    let devs_0based = build_disks(vec![
+        lg::partition(42, 0, 0, col_sectors, 41, 1, Some(0)),
+        lg::partition(44, 0, 0, col_sectors, 41, 3, Some(2)),
+    ]);
+    let g = &ldm::assemble_ldm(&devs_0based)[0];
+    assert!(g.volumes[0].device.is_ok(), "0-based [0,2] must assemble");
+    assert_eq!(
+        read_all(&**g.volumes[0].device.as_ref().unwrap()),
+        logical,
+        "0-based [0, 2] must place disk 3 in slot 2 and reconstruct slot 1"
+    );
+
+    // 2. Missing partition VBLK for middle column with unambiguous 1-based indices [1, 3].
+    let devs_1based = build_disks(vec![
+        lg::partition(42, 0, 0, col_sectors, 41, 1, Some(1)),
+        lg::partition(44, 0, 0, col_sectors, 41, 3, Some(3)),
+    ]);
+    let g = &ldm::assemble_ldm(&devs_1based)[0];
+    assert!(g.volumes[0].device.is_ok(), "1-based [1,3] must assemble");
+    assert_eq!(
+        read_all(&**g.volumes[0].device.as_ref().unwrap()),
+        logical,
+        "1-based [1, 3] must place disk 3 in slot 2 and reconstruct slot 1"
+    );
+
+    // 3. Intact 1-based indices [1, 2, 3].
+    let devs_1based_all = build_disks(vec![
+        lg::partition(42, 0, 0, col_sectors, 41, 1, Some(1)),
+        lg::partition(43, 0, 0, col_sectors, 41, 2, Some(2)),
+        lg::partition(44, 0, 0, col_sectors, 41, 3, Some(3)),
+    ]);
+    let g = &ldm::assemble_ldm(&devs_1based_all)[0];
+    assert!(g.volumes[0].device.is_ok(), "1-based [1,2,3] must assemble");
+    assert_eq!(read_all(&**g.volumes[0].device.as_ref().unwrap()), logical);
+
+    // 4. Ambiguous indices [1, 2] for 3 columns: could be 0-based missing 0 OR 1-based missing 3.
+    let devs_ambig = build_disks(vec![
+        lg::partition(43, 0, 0, col_sectors, 41, 2, Some(1)),
+        lg::partition(44, 0, 0, col_sectors, 41, 3, Some(2)),
+    ]);
+    let g = &ldm::assemble_ldm(&devs_ambig)[0];
+    assert!(
+        g.volumes[0].device.is_err(),
+        "ambiguous [1, 2] indices for 3 columns must return an error, not guess"
+    );
+
+    // 5. Missing column index when a partition VBLK is missing must return an error.
+    let devs_noindex = build_disks(vec![
+        lg::partition(42, 0, 0, col_sectors, 41, 1, None),
+        lg::partition(44, 0, 0, col_sectors, 41, 3, Some(2)),
+    ]);
+    let g = &ldm::assemble_ldm(&devs_noindex)[0];
+    assert!(
+        g.volumes[0].device.is_err(),
+        "missing column index on degraded LDM RAID-5 must return an error"
+    );
+}
+
+#[test]
+fn ldm_rejects_unbounded_columns_and_u64_overflows() {
+    use crate::ldm::testgen as lg;
+
+    let size = 4 * MIB;
+    let ls = 2048u64;
+    let cs = (size / 512) as u64 - 2048;
+
+    // 1. Crafted PRIVHEAD with config_start = u64::MAX - 5 must not panic on base + OFF_VMDB.
+    let mut bad_ph_disk = vec![0u8; size];
+    lg::write_ldm(&mut bad_ph_disk, G1, GROUP, ls, cs, &[]);
+    bad_ph_disk[6 * 512 + 0x12B..6 * 512 + 0x133].copy_from_slice(&(u64::MAX - 5).to_be_bytes());
+    let g_ph = ldm::assemble_ldm(&[mem(bad_ph_disk)]);
+    assert_eq!(g_ph.len(), 1);
+    assert!(!g_ph[0].warnings.is_empty());
+
+    // 2. Crafted component with huge columns (257, 0x4000_0000, u64::MAX) must fail cleanly without OOM/panic.
+    for bad_cols in [0u64, 257, 0x4000_0000, u64::MAX] {
+        let mut huge_col_disk = vec![0u8; size];
+        let recs = vec![
+            lg::disk(1, "Disk1", G1),
+            lg::volume(10, "HugeCols", "gen", 1, 1024),
+            lg::component(11, 10, 1, 1, 128, bad_cols),
+            lg::partition(12, 0, 0, 1024, 11, 1, Some(0)),
+        ];
+        lg::write_ldm(&mut huge_col_disk, G1, GROUP, ls, cs, &recs);
+        let g_col = ldm::assemble_ldm(&[mem(huge_col_disk)]);
+        assert_eq!(g_col.len(), 1);
+        assert!(
+            g_col[0].volumes[0].device.is_err(),
+            "columns = {bad_cols} must be rejected"
+        );
+    }
+
+    // 3. Crafted partition with overflowing vol_offset / size / chunk * 512 must return Err.
+    let overflow_sectors = (u64::MAX / 512) + 1;
+    let mut ovf_disk = vec![0u8; size];
+    let recs_ovf = vec![
+        lg::disk(1, "Disk1", G1),
+        lg::volume(10, "OvfConcat", "gen", 1, 1024),
+        lg::component(11, 10, 2, 1, 0, 0),
+        lg::partition(12, 0, overflow_sectors, 1024, 11, 1, None),
+        lg::volume(20, "OvfStripe", "gen", 1, 1024),
+        lg::component(21, 20, 1, 1, overflow_sectors, 1),
+        lg::partition(22, 0, 0, 1024, 21, 1, Some(0)),
+    ];
+    lg::write_ldm(&mut ovf_disk, G1, GROUP, ls, cs, &recs_ovf);
+    let g_ovf = ldm::assemble_ldm(&[mem(ovf_disk)]);
+    assert_eq!(g_ovf.len(), 1);
+    for v in &g_ovf[0].volumes {
+        assert!(
+            v.device.is_err(),
+            "volume {} should fail on overflow",
+            v.name
+        );
+    }
+}

@@ -152,13 +152,11 @@ impl InterruptedConversion {
     }
 
     /// Conversion paused at `offset` with explicit encrypted byte ranges `[start, end)`.
-    pub fn paused_at(offset: u64, mut encrypted_ranges: Vec<(u64, u64)>) -> Self {
-        encrypted_ranges.retain(|&(a, b)| a < b);
-        encrypted_ranges.sort_by_key(|&(a, _)| a);
+    pub fn paused_at(offset: u64, encrypted_ranges: Vec<(u64, u64)>) -> Self {
         Self {
             mode: ConversionState::PausedAt(offset),
             conversion_offset: offset,
-            encrypted_ranges,
+            encrypted_ranges: coalesce_ranges(encrypted_ranges),
         }
     }
 
@@ -1057,6 +1055,23 @@ impl BitLockerDevice {
     }
 }
 
+/// Drops empty/inverted ranges, sorts by start offset, and coalesces overlapping or
+/// adjacent `[start, end)` intervals so `partition_point` on `end <= offset` is monotonic.
+fn coalesce_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|&(a, b)| a < b);
+    ranges.sort_unstable_by_key(|&(a, b)| (a, b));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some((_, prev_end)) if start <= *prev_end => {
+                *prev_end = (*prev_end).max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
 /// Derives an [`InterruptedConversion`] from FVE metadata header conversion fields.
 fn derive_conversion_state(
     curr_state: u16,
@@ -1065,11 +1080,12 @@ fn derive_conversion_state(
     dev_len: u64,
     explicit_ranges: Vec<(u64, u64)>,
 ) -> InterruptedConversion {
-    if !explicit_ranges.is_empty() {
+    let ranges = coalesce_ranges(explicit_ranges);
+    if !ranges.is_empty() {
         let off = if encrypted_size > 0 {
             encrypted_size.min(dev_len)
         } else {
-            explicit_ranges.first().map_or(0, |&(a, _)| a)
+            ranges.first().map_or(0, |&(a, _)| a)
         };
         let mode = match (curr_state, next_state) {
             (conversion_state::DECRYPTING, _)
@@ -1082,8 +1098,6 @@ fn derive_conversion_state(
             }
             _ => ConversionState::PausedAt(off),
         };
-        let mut ranges = explicit_ranges;
-        ranges.sort_by_key(|&(a, _)| a);
         return InterruptedConversion {
             mode,
             conversion_offset: off,
@@ -1485,5 +1499,52 @@ mod tests {
         open.read_exact_at(above_off as u64, &mut sec_above)
             .unwrap();
         assert_eq!(sec_above, vec![0x6Au8; ss]);
+    }
+
+    #[test]
+    fn overlapping_and_empty_encrypted_ranges_coalesce_for_binary_search() {
+        let conv = InterruptedConversion::paused_at(
+            65536,
+            vec![
+                (0, 65536),
+                (4096, 8192),
+                (4096, 4096),
+                (8192, 4096),
+                (100_000, 200_000),
+                (150_000, 250_000),
+            ],
+        );
+        assert_eq!(conv.encrypted_ranges, vec![(0, 65536), (100_000, 250_000)]);
+        assert!(conv.is_encrypted(0));
+        assert!(conv.is_encrypted(16384));
+        assert!(conv.is_encrypted(65535));
+        assert!(!conv.is_encrypted(65536));
+        assert!(conv.is_encrypted(220_000));
+        assert!(!conv.is_encrypted(250_000));
+
+        let derived = derive_conversion_state(
+            conversion_state::PAUSED_ENCRYPTING,
+            0,
+            65536,
+            300_000,
+            vec![(0, 65536), (4096, 8192), (8192, 8192), (100_000, 200_000)],
+        );
+        assert_eq!(
+            derived.encrypted_ranges,
+            vec![(0, 65536), (100_000, 200_000)]
+        );
+        assert!(derived.is_encrypted(16384));
+        assert!(!derived.is_encrypted(70_000));
+        assert!(derived.is_encrypted(150_000));
+
+        // Explicit list containing only empty/inverted ranges drops them cleanly.
+        let empty_only = derive_conversion_state(
+            conversion_state::PAUSED_ENCRYPTING,
+            0,
+            65536,
+            300_000,
+            vec![(4096, 4096), (8192, 4096)],
+        );
+        assert_eq!(empty_only.encrypted_ranges, vec![(0, 65536)]);
     }
 }

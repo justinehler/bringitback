@@ -30,8 +30,8 @@ use bib_io::BlockDevice;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    Extent, LinearDevice, ParityLayout, Raid10Layout, RaidArrayDevice, RaidGeometry, RaidLevel,
-    RaidMember,
+    Extent, LinearDevice, ParityLayout, Raid10Layout, Raid6DdfLayout, RaidArrayDevice,
+    RaidGeometry, RaidLevel, RaidMember,
 };
 use crate::error::{RaidError, Result};
 use crate::util::{array, crc32_raw, le32, le64, read_vec, text, MAX_READ};
@@ -159,14 +159,20 @@ fn read_mda(dev: &dyn BlockDevice, start: u64, size: u64) -> Result<String> {
     let off = le64(&h, 40).unwrap_or(0);
     let len = le64(&h, 48).unwrap_or(0);
     let want_crc = le32(&h, 56).unwrap_or(0);
-    if off == 0 || len == 0 || len > size || len > 16 << 20 {
+    if off < 512 || off >= size || len == 0 || len > size.saturating_sub(512) || len > 16 << 20 {
         return Err(RaidError::NotFound);
     }
     // Circular buffer: text that runs past the end continues after the 512-byte header.
-    let first = len.min(size.saturating_sub(off));
-    let mut t = read_vec(dev, start + off, first as usize)?;
+    let first = len.min(size - off);
+    let first_off = start
+        .checked_add(off)
+        .ok_or_else(|| RaidError::Corrupt("metadata-area offset overflow".into()))?;
+    let mut t = read_vec(dev, first_off, first as usize)?;
     if first < len {
-        t.extend(read_vec(dev, start + 512, (len - first) as usize)?);
+        let wrap_off = start
+            .checked_add(512)
+            .ok_or_else(|| RaidError::Corrupt("metadata-area wrap offset overflow".into()))?;
+        t.extend(read_vec(dev, wrap_off, (len - first) as usize)?);
     }
     if lvm_crc(&t) != want_crc {
         return Err(RaidError::Corrupt("metadata text checksum".into()));
@@ -1252,21 +1258,33 @@ fn parse_ref_list(items: &[ConfigValue]) -> Vec<StripeRef> {
     out
 }
 
-/// Maps an LVM2 `raid*` segment type string to `(RaidLevel, ParityLayout)`.
-fn parse_lvm_raid_kind(kind: &str) -> Option<(RaidLevel, ParityLayout)> {
+/// Maps an LVM2 `raid*` segment type string to `(RaidLevel, ParityLayout, Option<Raid6DdfLayout>)`.
+fn parse_lvm_raid_kind(kind: &str) -> Option<(RaidLevel, ParityLayout, Option<Raid6DdfLayout>)> {
     Some(match kind {
-        "raid0" | "raid0_meta" => (RaidLevel::Raid0, ParityLayout::LeftSymmetric),
-        "raid1" => (RaidLevel::Raid1, ParityLayout::LeftSymmetric),
-        "raid4" => (RaidLevel::Raid4, ParityLayout::ParityLast),
-        "raid5" | "raid5_ls" => (RaidLevel::Raid5, ParityLayout::LeftSymmetric),
-        "raid5_la" => (RaidLevel::Raid5, ParityLayout::LeftAsymmetric),
-        "raid5_ra" => (RaidLevel::Raid5, ParityLayout::RightAsymmetric),
-        "raid5_rs" => (RaidLevel::Raid5, ParityLayout::RightSymmetric),
-        "raid6" | "raid6_zr" => (RaidLevel::Raid6, ParityLayout::LeftSymmetric),
-        "raid6_nr" => (RaidLevel::Raid6, ParityLayout::RightSymmetric),
-        "raid6_nc" => (RaidLevel::Raid6, ParityLayout::LeftAsymmetric),
-        "raid6_n_6" => (RaidLevel::Raid6, ParityLayout::ParityLast),
-        "raid10" => (RaidLevel::Raid10, ParityLayout::LeftSymmetric),
+        "raid0" | "raid0_meta" => (RaidLevel::Raid0, ParityLayout::LeftSymmetric, None),
+        "raid1" => (RaidLevel::Raid1, ParityLayout::LeftSymmetric, None),
+        "raid4" => (RaidLevel::Raid4, ParityLayout::ParityLast, None),
+        "raid5" | "raid5_ls" => (RaidLevel::Raid5, ParityLayout::LeftSymmetric, None),
+        "raid5_la" => (RaidLevel::Raid5, ParityLayout::LeftAsymmetric, None),
+        "raid5_ra" => (RaidLevel::Raid5, ParityLayout::RightAsymmetric, None),
+        "raid5_rs" => (RaidLevel::Raid5, ParityLayout::RightSymmetric, None),
+        "raid6" | "raid6_zr" => (
+            RaidLevel::Raid6,
+            ParityLayout::RightAsymmetric,
+            Some(Raid6DdfLayout::RotatingZeroRestart),
+        ),
+        "raid6_nr" => (
+            RaidLevel::Raid6,
+            ParityLayout::LeftAsymmetric,
+            Some(Raid6DdfLayout::RotatingNRestart),
+        ),
+        "raid6_nc" => (
+            RaidLevel::Raid6,
+            ParityLayout::LeftSymmetric,
+            Some(Raid6DdfLayout::RotatingNContinue),
+        ),
+        "raid6_n_6" => (RaidLevel::Raid6, ParityLayout::ParityLast, None),
+        "raid10" => (RaidLevel::Raid10, ParityLayout::LeftSymmetric, None),
         _ => return None,
     })
 }
@@ -1653,16 +1671,26 @@ fn map_lv(
                 continue; // gaps read as zeros
             }
             "striped" | "linear" => {
-                let resolve_pv = |s: &StripeRef| -> (Option<Arc<dyn BlockDevice>>, u64) {
+                let resolve_pv = |s: &StripeRef| -> std::result::Result<
+                    (Option<Arc<dyn BlockDevice>>, u64),
+                    String,
+                > {
                     let pv = pvs.iter().find(|p| p.key == s.pv);
                     let dev = pv.and_then(|p| devs.get(&norm_uuid(&p.uuid))).cloned();
-                    let base = pv.map_or(0, |p| p.pe_start) + s.start_extent.saturating_mul(extent);
-                    (dev, base)
+                    let pe_start = pv.map_or(0, |p| p.pe_start);
+                    let ext_off = s
+                        .start_extent
+                        .checked_mul(extent)
+                        .ok_or_else(|| format!("LV {}: stripe start extent overflows", lv.name))?;
+                    let base = pe_start
+                        .checked_add(ext_off)
+                        .ok_or_else(|| format!("LV {}: physical offset overflows", lv.name))?;
+                    Ok((dev, base))
                 };
                 match seg.stripes.as_slice() {
                     [] => return Err("segment without stripes".into()),
                     [one] => {
-                        let (dev, base) = resolve_pv(one);
+                        let (dev, base) = resolve_pv(one)?;
                         any_extent = true;
                         if dev.is_some() {
                             any_present = true;
@@ -1681,17 +1709,15 @@ fn map_lv(
                             return Err("invalid stripe size".into());
                         }
                         let per = len / n;
-                        let members: Vec<Option<RaidMember>> = many
-                            .iter()
-                            .map(resolve_pv)
-                            .map(|(dev, base)| {
-                                dev.map(|d| RaidMember {
-                                    dev: d,
-                                    data_offset: base,
-                                    data_size: Some(per),
-                                })
-                            })
-                            .collect();
+                        let mut members: Vec<Option<RaidMember>> = Vec::with_capacity(many.len());
+                        for sref in many {
+                            let (dev, base) = resolve_pv(sref)?;
+                            members.push(dev.map(|d| RaidMember {
+                                dev: d,
+                                data_offset: base,
+                                data_size: Some(per),
+                            }));
+                        }
                         let geom =
                             RaidGeometry::new(RaidLevel::Raid0, n as u32, ss).with_member_size(per);
                         let dev: Option<Arc<dyn BlockDevice>> =
@@ -1954,7 +1980,7 @@ fn map_lv(
                 ));
             }
             k if parse_lvm_raid_kind(k).is_some() => {
-                let Some((level, parity)) = parse_lvm_raid_kind(k) else {
+                let Some((level, parity, raid6_ddf)) = parse_lvm_raid_kind(k) else {
                     return Err(format!("unsupported RAID kind {k}"));
                 };
                 let images = raid_image_refs(seg);
@@ -2020,6 +2046,9 @@ fn map_lv(
                     return Err(format!("RAID segment {k} missing stripe_size"));
                 };
                 let mut geom = RaidGeometry::new(level, n as u32, chunk).with_parity(parity);
+                if let Some(ddf) = raid6_ddf {
+                    geom = geom.with_raid6_ddf(ddf);
+                }
                 if level == RaidLevel::Raid10 {
                     let c = seg.data_copies.unwrap_or(2).max(1);
                     let r10 = match seg.raid10_format.as_deref() {
@@ -2854,14 +2883,42 @@ raids = ["r_0", 0, "r_1", 0, "r_2", 0, "r_3", 0]
                 "unexpected error for {takeover}: {err}"
             );
         }
-        // True fixed-P/Q `raid6_n_6` and rotating-Q variants remain supported.
+        // True fixed-P/Q `raid6_n_6` and DDF rotating-Q variants map to exact kernel layouts.
         assert_eq!(
             parse_lvm_raid_kind("raid6_n_6"),
-            Some((RaidLevel::Raid6, ParityLayout::ParityLast))
+            Some((RaidLevel::Raid6, ParityLayout::ParityLast, None))
+        );
+        assert_eq!(
+            parse_lvm_raid_kind("raid6"),
+            Some((
+                RaidLevel::Raid6,
+                ParityLayout::RightAsymmetric,
+                Some(Raid6DdfLayout::RotatingZeroRestart)
+            ))
         );
         assert_eq!(
             parse_lvm_raid_kind("raid6_zr"),
-            Some((RaidLevel::Raid6, ParityLayout::LeftSymmetric))
+            Some((
+                RaidLevel::Raid6,
+                ParityLayout::RightAsymmetric,
+                Some(Raid6DdfLayout::RotatingZeroRestart)
+            ))
+        );
+        assert_eq!(
+            parse_lvm_raid_kind("raid6_nr"),
+            Some((
+                RaidLevel::Raid6,
+                ParityLayout::LeftAsymmetric,
+                Some(Raid6DdfLayout::RotatingNRestart)
+            ))
+        );
+        assert_eq!(
+            parse_lvm_raid_kind("raid6_nc"),
+            Some((
+                RaidLevel::Raid6,
+                ParityLayout::LeftSymmetric,
+                Some(Raid6DdfLayout::RotatingNContinue)
+            ))
         );
     }
 
@@ -3101,5 +3158,322 @@ cow_store = "cow_snap"
         let got = read_all(&**snap.device.as_ref().unwrap());
         assert_eq!(&got[..4096], &old_chunk0[..]);
         assert_eq!(&got[4096..ext], &orig0[4096..]);
+    }
+
+    /// Independent GF(2^8) multiplication (polynomial 0x11D) for RAID-6 reference tests.
+    fn ref_gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut out = 0u8;
+        for _ in 0..8 {
+            if b & 1 != 0 {
+                out ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1D;
+            }
+            b >>= 1;
+        }
+        out
+    }
+
+    fn ref_gf_pow2(exp: usize) -> u8 {
+        let mut v = 1u8;
+        for _ in 0..exp {
+            v = ref_gf_mul(v, 2);
+        }
+        v
+    }
+
+    /// Reads `dev` via unaligned chunk-straddling slices to exercise the single-chunk
+    /// reconstruction path in addition to full-stripe batched reads.
+    fn read_unaligned(dev: &dyn BlockDevice) -> Vec<u8> {
+        let len = dev.len() as usize;
+        let mut out = vec![0u8; len];
+        let mut pos = 0usize;
+        let steps = [513usize, 1024, 4097, 777, 8191, 3333];
+        let mut si = 0usize;
+        while pos < len {
+            let take = steps[si % steps.len()].min(len - pos);
+            dev.read_exact_at(pos as u64, &mut out[pos..pos + take])
+                .unwrap();
+            pos += take;
+            si += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn raid6_rotating_ddf_layouts_kernel_formulas() {
+        // Independent Linux kernel `md/raid5.c:3070-3106` & `dm-raid.c:306-309` formulas
+        // for N = 5 disks and 6 stripes (>= N), covering healthy, all 5 single-disk
+        // failures, and all 10 pair failures across both batched and single-chunk paths.
+        const N: usize = 5;
+        const ND: usize = N - 2; // 3 data disks per stripe
+        const STRIPES: usize = 6;
+        let chunk = 4 * KIB; // 8 sectors
+        let per_disk = STRIPES * chunk; // 24 KiB = 48 sectors (1 extent = 24 KiB)
+        let ext = per_disk;
+        let logical = pattern(STRIPES * ND * chunk, 0x600D_F00D);
+
+        let pv_uuids = [
+            "R6DDF000111122223333444455556660",
+            "R6DDF000111122223333444455556661",
+            "R6DDF000111122223333444455556662",
+            "R6DDF000111122223333444455556663",
+            "R6DDF000111122223333444455556664",
+        ];
+
+        for lvm_type in ["raid6", "raid6_zr", "raid6_nr", "raid6_nc", "raid6_n_6"] {
+            let mut rimages = vec![vec![0u8; per_disk]; N];
+            for s in 0..STRIPES {
+                let (p, q, data_disks): (usize, usize, [usize; ND]) = match lvm_type {
+                    "raid6" | "raid6_zr" => {
+                        // ALGORITHM_ROTATING_ZERO_RESTART (8), ddf_layout = 1
+                        let p = s % N;
+                        let q = if p == N - 1 { 0 } else { p + 1 };
+                        let mut d = [0usize; ND];
+                        for (dd, slot) in d.iter_mut().enumerate() {
+                            *slot = if p == N - 1 {
+                                dd + 1
+                            } else if dd >= p {
+                                dd + 2
+                            } else {
+                                dd
+                            };
+                        }
+                        (p, q, d)
+                    }
+                    "raid6_nr" => {
+                        // ALGORITHM_ROTATING_N_RESTART (9), ddf_layout = 1
+                        let p = N - 1 - ((s + 1) % N);
+                        let q = if p == N - 1 { 0 } else { p + 1 };
+                        let mut d = [0usize; ND];
+                        for (dd, slot) in d.iter_mut().enumerate() {
+                            *slot = if p == N - 1 {
+                                dd + 1
+                            } else if dd >= p {
+                                dd + 2
+                            } else {
+                                dd
+                            };
+                        }
+                        (p, q, d)
+                    }
+                    "raid6_nc" => {
+                        // ALGORITHM_ROTATING_N_CONTINUE (10), ddf_layout = 1
+                        let p = N - 1 - (s % N);
+                        let q = (p + N - 1) % N;
+                        let mut d = [0usize; ND];
+                        for (dd, slot) in d.iter_mut().enumerate() {
+                            *slot = (p + 1 + dd) % N;
+                        }
+                        (p, q, d)
+                    }
+                    "raid6_n_6" => (N - 2, N - 1, [0, 1, 2]),
+                    _ => unreachable!(),
+                };
+
+                let row = s * chunk..(s + 1) * chunk;
+                let mut p_buf = vec![0u8; chunk];
+                let mut q_buf = vec![0u8; chunk];
+                for (dd, &disk) in data_disks.iter().enumerate() {
+                    let src = &logical[(s * ND + dd) * chunk..(s * ND + dd + 1) * chunk];
+                    rimages[disk][row.clone()].copy_from_slice(src);
+                    // For ddf_layout = 1 (zr/nr/nc) AND ParityLast (raid6_n_6 where
+                    // disk == dd), the Q coefficient is g^(raw disk index).
+                    let coeff = ref_gf_pow2(disk);
+                    for i in 0..chunk {
+                        p_buf[i] ^= src[i];
+                        q_buf[i] ^= ref_gf_mul(src[i], coeff);
+                    }
+                }
+                rimages[p][row.clone()].copy_from_slice(&p_buf);
+                rimages[q][row].copy_from_slice(&q_buf);
+            }
+
+            let vg_text = format!(
+                r#"vgr6 {{
+id = "R6VG00-1111-2222-3333-4444-5555-666666"
+seqno = 1
+extent_size = {ext_sectors}
+physical_volumes {{
+pv0 {{ id = "{p0}" pe_start = 2048 pe_count = 2 }}
+pv1 {{ id = "{p1}" pe_start = 2048 pe_count = 2 }}
+pv2 {{ id = "{p2}" pe_start = 2048 pe_count = 2 }}
+pv3 {{ id = "{p3}" pe_start = 2048 pe_count = 2 }}
+pv4 {{ id = "{p4}" pe_start = 2048 pe_count = 2 }}
+}}
+logical_volumes {{
+r6_rmeta_0 {{ status = ["READ", "WRITE"] segment1 {{ start_extent = 0 extent_count = 1 type = "striped" stripes = ["pv0", 0] }} }}
+r6_rmeta_1 {{ status = ["READ", "WRITE"] segment1 {{ start_extent = 0 extent_count = 1 type = "striped" stripes = ["pv1", 0] }} }}
+r6_rmeta_2 {{ status = ["READ", "WRITE"] segment1 {{ start_extent = 0 extent_count = 1 type = "striped" stripes = ["pv2", 0] }} }}
+r6_rmeta_3 {{ status = ["READ", "WRITE"] segment1 {{ start_extent = 0 extent_count = 1 type = "striped" stripes = ["pv3", 0] }} }}
+r6_rmeta_4 {{ status = ["READ", "WRITE"] segment1 {{ start_extent = 0 extent_count = 1 type = "striped" stripes = ["pv4", 0] }} }}
+r6_rimage_0 {{ status = ["READ", "WRITE"] segment1 {{ start_extent = 0 extent_count = 1 type = "striped" stripes = ["pv0", 1] }} }}
+r6_rimage_1 {{ status = ["READ", "WRITE"] segment1 {{ start_extent = 0 extent_count = 1 type = "striped" stripes = ["pv1", 1] }} }}
+r6_rimage_2 {{ status = ["READ", "WRITE"] segment1 {{ start_extent = 0 extent_count = 1 type = "striped" stripes = ["pv2", 1] }} }}
+r6_rimage_3 {{ status = ["READ", "WRITE"] segment1 {{ start_extent = 0 extent_count = 1 type = "striped" stripes = ["pv3", 1] }} }}
+r6_rimage_4 {{ status = ["READ", "WRITE"] segment1 {{ start_extent = 0 extent_count = 1 type = "striped" stripes = ["pv4", 1] }} }}
+r6 {{
+id = "R6LV00-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE", "VISIBLE"]
+segment1 {{
+start_extent = 0
+extent_count = {nd}
+type = "{lvm_type}"
+device_count = {N}
+region_size = 4096
+stripe_size = {chunk_sectors}
+raids = [
+"r6_rmeta_0", 0, "r6_rimage_0", 0,
+"r6_rmeta_1", 0, "r6_rimage_1", 0,
+"r6_rmeta_2", 0, "r6_rimage_2", 0,
+"r6_rmeta_3", 0, "r6_rimage_3", 0,
+"r6_rmeta_4", 0, "r6_rimage_4", 0
+]
+}}
+}}
+}}
+}}"#,
+                ext_sectors = ext / 512,
+                chunk_sectors = chunk / 512,
+                nd = ND,
+                p0 = dashed(pv_uuids[0]),
+                p1 = dashed(pv_uuids[1]),
+                p2 = dashed(pv_uuids[2]),
+                p3 = dashed(pv_uuids[3]),
+                p4 = dashed(pv_uuids[4]),
+            );
+
+            let devs: Vec<Arc<dyn BlockDevice>> = (0..N)
+                .map(|i| {
+                    let mut pe = vec![0u8; 2 * ext];
+                    pe[ext..2 * ext].copy_from_slice(&rimages[i]);
+                    build_pv(pv_uuids[i], &vg_text, &pe)
+                })
+                .collect();
+
+            // 1. Healthy (all 5 disks present)
+            let vgs = assemble_lvm(&devs);
+            assert_eq!(vgs.len(), 1, "{lvm_type} healthy vg count");
+            let lv = vgs[0].lvs.iter().find(|l| l.name == "r6").unwrap();
+            let dev = lv.device.as_ref().expect(lvm_type);
+            assert_eq!(read_all(&**dev), logical, "{lvm_type} healthy full read");
+            assert_eq!(
+                read_unaligned(&**dev),
+                logical,
+                "{lvm_type} healthy unaligned read"
+            );
+
+            // 2. Every single disk missing (5 cases)
+            for gone in 0..N {
+                let subset: Vec<Arc<dyn BlockDevice>> = devs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != gone)
+                    .map(|(_, d)| d.clone())
+                    .collect();
+                let vgs = assemble_lvm(&subset);
+                let lv = vgs[0].lvs.iter().find(|l| l.name == "r6").unwrap();
+                let dev = lv.device.as_ref().expect(lvm_type);
+                assert_eq!(
+                    read_all(&**dev),
+                    logical,
+                    "{lvm_type} missing disk {gone} batched read"
+                );
+                assert_eq!(
+                    read_unaligned(&**dev),
+                    logical,
+                    "{lvm_type} missing disk {gone} single-chunk read"
+                );
+            }
+
+            // 3. Every pair of disks missing (10 cases)
+            for a in 0..N {
+                for b in (a + 1)..N {
+                    let subset: Vec<Arc<dyn BlockDevice>> = devs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != a && *i != b)
+                        .map(|(_, d)| d.clone())
+                        .collect();
+                    let vgs = assemble_lvm(&subset);
+                    let lv = vgs[0].lvs.iter().find(|l| l.name == "r6").unwrap();
+                    let dev = lv.device.as_ref().expect(lvm_type);
+                    assert_eq!(
+                        read_all(&**dev),
+                        logical,
+                        "{lvm_type} missing disks ({a}, {b}) batched read"
+                    );
+                    assert_eq!(
+                        read_unaligned(&**dev),
+                        logical,
+                        "{lvm_type} missing disks ({a}, {b}) single-chunk read"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lvm_mda_and_extent_overflows_return_errors_without_panic() {
+        // 1. Crafted MDA header with valid CRC and off = u64::MAX (or off < 512) must fail cleanly.
+        for bad_off in [u64::MAX, 16u64, (MIB - 4096) as u64] {
+            let pv_uuid = "OVFMDA11112222333344445555666677";
+            let dev = build_pv(pv_uuid, "vg {}\n", &vec![0u8; 64 * KIB]);
+            let mut raw = vec![0u8; dev.len() as usize];
+            dev.read_exact_at(0, &mut raw).unwrap();
+            let m = 4096usize;
+            raw[m + 40..m + 48].copy_from_slice(&bad_off.to_le_bytes());
+            raw[m + 48..m + 56].copy_from_slice(&16u64.to_le_bytes());
+            let crc = lvm_crc(&raw[m + 4..m + 512]);
+            raw[m..m + 4].copy_from_slice(&crc.to_le_bytes());
+            let bad_dev = MemoryBlockDevice::new(raw);
+            let pv = read_pv_label(&bad_dev).unwrap();
+            assert!(
+                read_metadata_text(&bad_dev, &pv).is_err(),
+                "bad MDA offset {bad_off} must return Err"
+            );
+        }
+
+        // 2. Overflowing `pe_start + start_extent * extent` must fail cleanly without panic.
+        let pv_uuid = "OVFEXT11112222333344445555666677";
+        let vg_text = format!(
+            r#"vg_ovf {{
+id = "VGOVF0-1111-2222-3333-4444-5555-666666"
+seqno = 1
+extent_size = 8192
+physical_volumes {{
+pv0 {{
+id = "{pv}"
+pe_start = 2048
+pe_count = 4
+}}
+}}
+logical_volumes {{
+ovf_lv {{
+id = "LVOVF0-1111-2222-3333-4444-5555-666666"
+status = ["READ", "WRITE", "VISIBLE"]
+segment1 {{
+start_extent = 0
+extent_count = 1
+type = "striped"
+stripe_count = 1
+stripes = ["pv0", 9223372036854775807]
+}}
+}}
+}}
+}}"#,
+            pv = dashed(pv_uuid),
+        );
+        let dev = build_pv(pv_uuid, &vg_text, &vec![0u8; 64 * KIB]);
+        let vgs = assemble_lvm(&[dev]);
+        assert_eq!(vgs.len(), 1);
+        let lv = vgs[0].lvs.iter().find(|l| l.name == "ovf_lv").unwrap();
+        assert!(
+            lv.device.is_err(),
+            "overflowing stripe start_extent must fail cleanly"
+        );
     }
 }
