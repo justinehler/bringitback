@@ -89,15 +89,15 @@ struct Chunk {
     decoded_off: u64,
 }
 
-fn slice_chunk(c: &Chunk, sub_start: u64, sub_end: u64) -> Chunk {
+fn slice_chunk(c: &Chunk, sub_start: u64, sub_end: u64) -> Result<Chunk> {
     let shift = sub_start - c.start;
     let new_len = sub_end - sub_start;
-    match c.kind {
+    Ok(match c.kind {
         DmgChunkKind::Raw => Chunk {
             kind: c.kind,
             start: sub_start,
             len: new_len,
-            src: c.src + shift,
+            src: add(c.src, shift)?,
             src_len: c.src_len.saturating_sub(shift),
             decoded_len: new_len,
             decoded_off: 0,
@@ -118,17 +118,17 @@ fn slice_chunk(c: &Chunk, sub_start: u64, sub_end: u64) -> Chunk {
             src: c.src,
             src_len: c.src_len,
             decoded_len: c.decoded_len,
-            decoded_off: c.decoded_off + shift,
+            decoded_off: add(c.decoded_off, shift)?,
         },
-    }
+    })
 }
 
 /// Sorts chunks by virtual offset and splits any overlapping ranges into strictly
 /// disjoint slices (later `blkx`/`mish` entries take precedence over earlier ones,
 /// while uncovered prefixes and tails of wider chunks are preserved).
-fn normalize_chunks(chunks: Vec<Chunk>) -> Vec<Chunk> {
+fn normalize_chunks(chunks: Vec<Chunk>) -> Result<Vec<Chunk>> {
     if chunks.len() <= 1 {
-        return chunks;
+        return Ok(chunks);
     }
     let mut ordered: Vec<(usize, Chunk)> = chunks.into_iter().enumerate().collect();
     ordered.sort_by_key(|&(order, c)| (c.start, order));
@@ -138,7 +138,7 @@ fn normalize_chunks(chunks: Vec<Chunk>) -> Vec<Chunk> {
         _ => false,
     });
     if !has_overlap {
-        return ordered.into_iter().map(|(_, c)| c).collect();
+        return Ok(ordered.into_iter().map(|(_, c)| c).collect());
     }
 
     let mut active: BinaryHeap<(usize, u64, usize)> = BinaryHeap::new();
@@ -169,13 +169,13 @@ fn normalize_chunks(chunks: Vec<Chunk>) -> Vec<Chunk> {
         let seg_end = top_end.min(next_start);
         if seg_end > cur {
             if let Some((_, src_chunk)) = ordered.get(top_idx) {
-                let piece = slice_chunk(src_chunk, cur, seg_end);
+                let piece = slice_chunk(src_chunk, cur, seg_end)?;
                 match out.last_mut() {
                     Some((prev_order, prev))
                         if *prev_order == top_order
                             && prev.start.saturating_add(prev.len) == piece.start =>
                     {
-                        prev.len += piece.len;
+                        prev.len = add(prev.len, piece.len)?;
                         if prev.kind == DmgChunkKind::Raw {
                             prev.decoded_len = prev.len;
                         }
@@ -186,7 +186,7 @@ fn normalize_chunks(chunks: Vec<Chunk>) -> Vec<Chunk> {
             cur = seg_end;
         }
     }
-    out.into_iter().map(|(_, c)| c).collect()
+    Ok(out.into_iter().map(|(_, c)| c).collect())
 }
 
 /// The fields of the `koly` trailer the reader uses.
@@ -348,7 +348,7 @@ impl DmgBlockDevice {
         for table in blkx_tables(&xml)? {
             parse_mish(&table, koly.data_fork_offset, &mut chunks)?;
         }
-        let chunks = normalize_chunks(chunks);
+        let chunks = normalize_chunks(chunks)?;
         let end = chunks
             .iter()
             .map(|c| c.start.saturating_add(c.len))

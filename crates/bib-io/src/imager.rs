@@ -952,8 +952,9 @@ impl ImagingMap {
     }
 }
 
-/// Maximum size in bytes accepted by [`ImagingMap::load`] (64 MiB).
-pub const MAX_MAPFILE_BYTES: u64 = 64 << 20;
+/// Maximum size in bytes accepted by [`ImagingMap::load`] (256 MiB, aligned with
+/// `bib-engine`'s `MAX_AUTO_DISCOVER_BYTES` so large failing-drive maps can still resume).
+pub const MAX_MAPFILE_BYTES: u64 = 256 << 20;
 
 fn push_merged_range(out: &mut Vec<(u64, u64)>, offset: u64, len: u64) {
     if len == 0 {
@@ -3154,8 +3155,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let big = dir.join("huge.map");
         let f = File::create(&big).unwrap();
-        // 64 MiB + 4 KiB sparse file.
-        f.set_len((64u64 << 20) + 4096).unwrap();
+        // MAX_MAPFILE_BYTES + 4 KiB sparse file.
+        f.set_len(MAX_MAPFILE_BYTES + 4096).unwrap();
         drop(f);
 
         let err = ImagingMap::load(&big).unwrap_err();

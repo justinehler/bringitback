@@ -238,14 +238,14 @@ impl RaidGeometry {
         match self.level {
             RaidLevel::Linear => member.saturating_mul(n),
             RaidLevel::Raid1 => member,
-            RaidLevel::Raid0 => chunks * chunk * n,
-            RaidLevel::Raid4 | RaidLevel::Raid5 | RaidLevel::Raid6 => {
-                chunks * chunk * n.saturating_sub(u64::from(self.parity_disks()))
-            }
+            RaidLevel::Raid0 => chunks.saturating_mul(chunk).saturating_mul(n),
+            RaidLevel::Raid4 | RaidLevel::Raid5 | RaidLevel::Raid6 => chunks
+                .saturating_mul(chunk)
+                .saturating_mul(n.saturating_sub(u64::from(self.parity_disks()))),
             RaidLevel::Raid10 => {
                 let l = self.raid10;
-                let per_far = chunks / u64::from(l.far);
-                per_far * n / u64::from(l.near) * chunk
+                let per_far = chunks / u64::from(l.far.max(1));
+                (per_far.saturating_mul(n) / u64::from(l.near.max(1))).saturating_mul(chunk)
             }
         }
     }
