@@ -169,7 +169,10 @@ export function createBackgroundJobController<TProgress extends JobProgressBase,
       });
       if (myEpoch !== epoch || !mounted || (cancelOnClose && (!open || !opts.open))) {
         nextUnsub();
-        if (cancelOnClose) void opts.cancelJob(jobId).catch(() => undefined);
+        if (cancelOnClose && activeJobId === jobId) {
+          activeJobId = null;
+          void opts.cancelJob(jobId).catch(() => undefined);
+        }
         return;
       }
       if (settledDuringSubscribe) {
@@ -187,6 +190,7 @@ export function createBackgroundJobController<TProgress extends JobProgressBase,
         const orphanId = activeJobId;
         activeJobId = null;
         starting = false;
+        progress = null;
         if (orphanId) void opts.cancelJob(orphanId).catch(() => undefined);
         emit();
         if (mounted) {
@@ -204,6 +208,7 @@ export function createBackgroundJobController<TProgress extends JobProgressBase,
   const cancel = () => {
     const jobId = activeJobId ?? progress?.jobId ?? null;
     if (!jobId) return;
+    epoch++;
     void opts.cancelJob(jobId).catch((err: unknown) => {
       opts.onCancelError?.(err);
     });

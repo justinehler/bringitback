@@ -550,6 +550,7 @@ describe("checkpoints, Checkpoint Diff & stale-response race guards", () => {
   it("switches checkpoints while preserving recoveredIds, toggles Checkpoint Diff, and rejects stale/re-entrant diff responses", async () => {
     let diffCalls = 0;
     let resolveDiff!: (d: CheckpointDiff) => void;
+    let rejectDiff!: (err: unknown) => void;
     const cpEntries = [
       makeFolder("root", "/", null),
       makeFile("x100-1", "deleted-doc.pdf", "root", { category: "document", deleted: true }),
@@ -565,8 +566,9 @@ describe("checkpoints, Checkpoint Diff & stale-response race guards", () => {
         setCheckpoint: async (_sid, xid) => makeSession({ id: "s-cp", activeCheckpoint: xid }),
         diffCheckpoints: async () => {
           diffCalls++;
-          return new Promise<CheckpointDiff>((r) => {
-            resolveDiff = r;
+          return new Promise<CheckpointDiff>((resolve, reject) => {
+            resolveDiff = resolve;
+            rejectDiff = reject;
           });
         },
         closeSession: async () => {},
@@ -626,6 +628,41 @@ describe("checkpoints, Checkpoint Diff & stale-response race guards", () => {
         assert.equal(useApp.getState().session?.activeCheckpoint, 200);
         assert.equal(useApp.getState().checkpointDiffOnly, false);
         assert.equal(useApp.getState().filters.onlyEntryIds, null);
+
+        // Error path: active diff rejection resets checkpointDiffLoading, emits a toast, and allows retry.
+        useApp.setState({ toasts: [] });
+        const errDiffPromise = useApp.getState().toggleCheckpointDiffOnly();
+        assert.equal(useApp.getState().checkpointDiffLoading, true);
+        rejectDiff(new Error("diff I/O error"));
+        await errDiffPromise;
+        assert.equal(useApp.getState().checkpointDiffLoading, false);
+        assert.equal(useApp.getState().checkpointDiffOnly, false);
+        assert.equal(useApp.getState().toasts.length, 1);
+
+        // Retry after rejection works (re-entrancy guard was properly cleared).
+        const retryPromise = useApp.getState().toggleCheckpointDiffOnly();
+        assert.equal(useApp.getState().checkpointDiffLoading, true);
+        resolveDiff({
+          baselineHistoryId: "cp-200",
+          targetHistoryId: null,
+          baselineModifiedIds: [],
+          added: [],
+          deleted: [{ kind: "deleted", path: "/deleted-doc.pdf", entryId: "x100-1", baselineSize: 4096, currentSize: null }],
+          modified: [],
+        });
+        await retryPromise;
+        assert.equal(useApp.getState().checkpointDiffLoading, false);
+        assert.equal(useApp.getState().checkpointDiffOnly, true);
+        useApp.getState().setFilters({ onlyEntryIds: null });
+
+        // Stale rejection after checkpoint switch must not emit a toast or leave loading stuck.
+        useApp.setState({ toasts: [] });
+        const staleErrPromise = useApp.getState().toggleCheckpointDiffOnly();
+        await useApp.getState().setCheckpoint(100);
+        rejectDiff(new Error("stale checkpoint diff error"));
+        await staleErrPromise;
+        assert.equal(useApp.getState().checkpointDiffLoading, false);
+        assert.equal(useApp.getState().toasts.length, 0);
       },
     );
   });
@@ -933,6 +970,7 @@ describe("filter presets, duplicates, backup diff, SMART guard, updates & errors
     let emitDup: ((p: DuplicateScanProgress) => void) | null = null;
     let cancelledJob: string | null = null;
     let resolvePerceptual!: (g: PerceptualDuplicateGroup[]) => void;
+    let rejectPerceptual!: (err: unknown) => void;
 
     const exactGroups: DuplicateGroupInfo[] = [
       { sha256: "aaa", size: 1000, canonicalId: "f1", duplicateIds: ["f2", "f3"], redundantBytes: 2000 },
@@ -955,8 +993,9 @@ describe("filter presets, duplicates, backup diff, SMART guard, updates & errors
           cancelledJob = jid;
         },
         findPerceptualDuplicates: async () =>
-          new Promise<PerceptualDuplicateGroup[]>((r) => {
-            resolvePerceptual = r;
+          new Promise<PerceptualDuplicateGroup[]>((resolve, reject) => {
+            resolvePerceptual = resolve;
+            rejectPerceptual = reject;
           }),
         setCheckpoint: async (_sid, xid) => makeSession({ id: "s-dup", activeCheckpoint: xid }),
         closeSession: async () => {},
@@ -1007,12 +1046,32 @@ describe("filter presets, duplicates, backup diff, SMART guard, updates & errors
         assert.equal(useApp.getState().perceptualGroups.length, 0);
         assert.equal(useApp.getState().foldPerceptualDuplicates, false);
 
-        // Fresh perceptual scan on active checkpoint completes and enables folding.
+        // Error path: active perceptual scan rejection clears perceptualScanning, emits a toast, and allows retry.
+        useApp.setState({ toasts: [] });
+        const pErr = useApp.getState().runPerceptualDuplicateScan();
+        assert.equal(useApp.getState().perceptualScanning, true);
+        rejectPerceptual(new Error("perceptual scan failed"));
+        await pErr;
+        assert.equal(useApp.getState().perceptualScanning, false);
+        assert.equal(useApp.getState().toasts.length, 1);
+
+        // Fresh perceptual scan retry succeeds and enables folding.
         const pScan2 = useApp.getState().runPerceptualDuplicateScan();
+        assert.equal(useApp.getState().perceptualScanning, true);
         resolvePerceptual(percGroups);
         await pScan2;
+        assert.equal(useApp.getState().perceptualScanning, false);
         assert.equal(useApp.getState().perceptualGroups.length, 1);
         assert.equal(useApp.getState().foldPerceptualDuplicates, true);
+
+        // Stale rejection after checkpoint switch must not emit a toast or leave scanning stuck.
+        useApp.setState({ toasts: [] });
+        const pStaleErr = useApp.getState().runPerceptualDuplicateScan();
+        await useApp.getState().setCheckpoint(200);
+        rejectPerceptual(new Error("stale perceptual failure"));
+        await pStaleErr;
+        assert.equal(useApp.getState().perceptualScanning, false);
+        assert.equal(useApp.getState().toasts.length, 0);
       },
     );
   });

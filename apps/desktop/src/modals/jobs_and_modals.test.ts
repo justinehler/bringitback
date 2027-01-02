@@ -158,16 +158,20 @@ describe("useBackgroundJob lifecycle controller & deriveJobStatus", () => {
     assert.equal(ctrl1.getState().running, true);
     ctrl1.unmount();
 
-    // 2. Regression test: subscribe failure cancels orphaned job, clears running, and allows immediate retry.
+    // 2. Regression test: subscribe failure (even after emitting a running event) cancels orphaned job,
+    //    clears running + progress, and allows immediate synchronous retry.
     const orphanedCancelled: string[] = [];
     let subAttempt = 0;
     let subErrSeen = false;
     const ctrl2 = createBackgroundJobController<TestJobProgress, []>({
       open: true,
       startJob: async () => `orphan-${subAttempt + 1}`,
-      subscribe: async () => {
+      subscribe: async (jobId, cb) => {
         subAttempt++;
-        if (subAttempt === 1) throw new Error("event bridge failed");
+        if (subAttempt === 1) {
+          cb({ jobId, state: "running", step: 1 });
+          throw new Error("event bridge failed");
+        }
         return () => {};
       },
       cancelJob: async (jid) => {
@@ -227,15 +231,121 @@ describe("useBackgroundJob lifecycle controller & deriveJobStatus", () => {
     assert.deepEqual(raceCancelled, ["late-job"]);
     assert.equal(ctrl4.getState().running, false);
 
-    // 5. cancelOnClose=false unsubscribes on close without cancelling the backend job, and onCancelError fires on cancel rejection.
-    const cancelErrs: unknown[] = [];
-    let unsub5 = 0;
-    const ctrl5 = createBackgroundJobController<TestJobProgress, []>({
+    // 4b. Race protection: closing modal while subscribe() is in flight (cancelOnClose=true).
+    let resolveSubTrue!: (unsub: () => void) => void;
+    const subRaceCancelledTrue: string[] = [];
+    let subRaceUnsubTrue = 0;
+    const ctrl4b = createBackgroundJobController<TestJobProgress, []>({
+      open: true,
+      cancelOnClose: true,
+      startJob: async () => "sub-race-true",
+      subscribe: () =>
+        new Promise<() => void>((r) => {
+          resolveSubTrue = r;
+        }),
+      cancelJob: async (jid) => {
+        subRaceCancelledTrue.push(jid);
+      },
+      initialProgress: (jobId) => ({ jobId, state: "running", step: 0 }),
+    });
+    const pendingSubTrue = ctrl4b.start();
+    await new Promise((r) => setTimeout(r, 0));
+    ctrl4b.setOpen(false);
+    resolveSubTrue(() => {
+      subRaceUnsubTrue++;
+    });
+    await pendingSubTrue;
+    assert.equal(subRaceUnsubTrue, 1, "post-subscribe guard must unsubscribe when closed mid-subscribe");
+    assert.deepEqual(subRaceCancelledTrue, ["sub-race-true"]);
+    assert.equal(ctrl4b.getState().running, false);
+    assert.equal(ctrl4b.getState().progress, null);
+
+    // 4c. Race protection: closing modal while subscribe() is in flight (cancelOnClose=false).
+    let resolveSubFalse!: (unsub: () => void) => void;
+    const subRaceCancelledFalse: string[] = [];
+    let subRaceUnsubFalse = 0;
+    const ctrl4c = createBackgroundJobController<TestJobProgress, []>({
+      open: true,
+      cancelOnClose: false,
+      startJob: async () => "sub-race-false",
+      subscribe: () =>
+        new Promise<() => void>((r) => {
+          resolveSubFalse = r;
+        }),
+      cancelJob: async (jid) => {
+        subRaceCancelledFalse.push(jid);
+      },
+      initialProgress: (jobId) => ({ jobId, state: "running", step: 0 }),
+    });
+    const pendingSubFalse = ctrl4c.start();
+    await new Promise((r) => setTimeout(r, 0));
+    ctrl4c.setOpen(false);
+    resolveSubFalse(() => {
+      subRaceUnsubFalse++;
+    });
+    await pendingSubFalse;
+    assert.equal(subRaceUnsubFalse, 1);
+    assert.deepEqual(subRaceCancelledFalse, [], "cancelOnClose=false must not cancel backend job on close mid-subscribe");
+    assert.equal(ctrl4c.getState().running, false);
+    assert.equal(ctrl4c.getState().progress, null);
+
+    // 4d. Race protection: explicit cancel() while subscribe() is in flight bumps epoch and unsubscribes once resolved.
+    let resolveSubCancel!: (unsub: () => void) => void;
+    const midSubCancelled: string[] = [];
+    let midSubUnsub = 0;
+    const ctrl4d = createBackgroundJobController<TestJobProgress, []>({
+      open: true,
+      cancelOnClose: true,
+      startJob: async () => "sub-cancel-job",
+      subscribe: () =>
+        new Promise<() => void>((r) => {
+          resolveSubCancel = r;
+        }),
+      cancelJob: async (jid) => {
+        midSubCancelled.push(jid);
+      },
+      initialProgress: (jobId) => ({ jobId, state: "running", step: 0 }),
+    });
+    const pendingSubCancel = ctrl4d.start();
+    await new Promise((r) => setTimeout(r, 0));
+    ctrl4d.cancel();
+    resolveSubCancel(() => {
+      midSubUnsub++;
+    });
+    await pendingSubCancel;
+    assert.equal(midSubUnsub, 1);
+    assert.deepEqual(midSubCancelled, ["sub-cancel-job"]);
+    assert.equal(ctrl4d.getState().running, false);
+
+    // 5a. cancelOnClose=false unsubscribes on setOpen(false) without cancelling the backend job.
+    const bgCancelled: string[] = [];
+    let unsub5a = 0;
+    const ctrl5a = createBackgroundJobController<TestJobProgress, []>({
       open: true,
       cancelOnClose: false,
       startJob: async () => "bg-job",
       subscribe: async () => () => {
-        unsub5++;
+        unsub5a++;
+      },
+      cancelJob: async (jid) => {
+        bgCancelled.push(jid);
+      },
+      initialProgress: (jobId) => ({ jobId, state: "running", step: 0 }),
+    });
+    await ctrl5a.start();
+    ctrl5a.setOpen(false);
+    assert.equal(unsub5a, 1);
+    assert.deepEqual(bgCancelled, []);
+
+    // 5b. Explicit cancel() forwards cancelJob rejections to onCancelError and unsubscribes cleanly.
+    const cancelErrs: unknown[] = [];
+    let unsub5b = 0;
+    const ctrl5b = createBackgroundJobController<TestJobProgress, []>({
+      open: true,
+      cancelOnClose: false,
+      startJob: async () => "cancel-err-job",
+      subscribe: async () => () => {
+        unsub5b++;
       },
       cancelJob: async () => {
         throw new Error("cancel failed");
@@ -243,11 +353,11 @@ describe("useBackgroundJob lifecycle controller & deriveJobStatus", () => {
       initialProgress: (jobId) => ({ jobId, state: "running", step: 0 }),
       onCancelError: (err) => cancelErrs.push(err),
     });
-    await ctrl5.start();
-    ctrl5.cancel();
+    await ctrl5b.start();
+    ctrl5b.cancel();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(cancelErrs.length, 1);
-    assert.equal(unsub5, 1);
+    assert.equal(unsub5b, 1);
 
     // 6. React StrictMode remount (`unmount` -> `mount`) and render-phase `setOptions({ open: false })` before effect `setOpen(false)`.
     let emitCount = 0;
